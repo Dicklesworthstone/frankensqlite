@@ -27,6 +27,12 @@ const WASM_LINEAR_MEMORY_PAGE_BYTES: usize = 64 * 1024;
 #[derive(Debug)]
 struct FileStorage {
     data: Vec<u8>,
+    /// Bumped by every change to `data` through any handle, so a
+    /// [`MemoryFileReader`] can refuse bytes newer than its snapshot.
+    write_generation: u64,
+    /// `MemoryFile` handles on this storage that have not been dropped,
+    /// counted under the VFS lock that opens take.
+    open_handles: usize,
     identity_id: u64,
     wal_header_readers: u32,
     wal_header_writers: u32,
@@ -42,11 +48,62 @@ impl FileStorage {
         }
         Ok(Self {
             data,
+            write_generation: 0,
+            open_handles: 0,
             identity_id: next_memory_identity_id(),
             wal_header_readers: 0,
             wal_header_writers: 0,
             wal_header_writers_waiting: 0,
         })
+    }
+
+    fn note_write(&mut self) {
+        self.write_generation = self.write_generation.wrapping_add(1);
+    }
+}
+
+/// A reader of one memory file's bytes that other threads can share.
+///
+/// bd-w4pr1.13.11.2: for a file held in process memory, it is what
+/// [`VfsFile::positional_reader`]'s descriptor is for a file on disk, so
+/// readers of one committed snapshot of a `:memory:` database can copy its
+/// pages on threads outside the connection.
+///
+/// It reads the bytes the file held when it was made. Once any handle
+/// writes to or truncates the file, every read fails with `BusySnapshot`,
+/// never returning bytes of a later state.
+#[derive(Debug, Clone)]
+pub struct MemoryFileReader {
+    storage: Arc<Mutex<FileStorage>>,
+    generation: u64,
+}
+
+impl MemoryFileReader {
+    /// Copy the bytes at `offset` into `buf`, as many as the file holds
+    /// there, and return how many were copied (0 at or past its end).
+    ///
+    /// # Errors
+    ///
+    /// `BusySnapshot` once the file has changed since this reader was made.
+    #[allow(clippy::significant_drop_tightening)] // the copy reads under the lock
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        let storage = self.storage.lock().map_err(|_| lock_err())?;
+        if storage.write_generation != self.generation {
+            return Err(FrankenError::BusySnapshot {
+                conflicting_pages: "memory file changed after its snapshot reader was made"
+                    .to_owned(),
+            });
+        }
+        let Some(available) = usize::try_from(offset)
+            .ok()
+            .and_then(|start| storage.data.len().checked_sub(start))
+        else {
+            return Ok(0);
+        };
+        let copied = buf.len().min(available);
+        let start = storage.data.len() - available;
+        buf[..copied].copy_from_slice(&storage.data[start..start + copied]);
+        Ok(copied)
     }
 }
 
@@ -450,6 +507,8 @@ impl Vfs for MemoryVfs {
                 path: resolved_path,
             });
         };
+        // Nothing below can fail: the handle built from it is dropped once.
+        storage.lock().map_err(|_| lock_err())?.open_handles += 1;
 
         drop(inner);
 
@@ -708,6 +767,7 @@ impl MemoryFile {
 
             storage.data[offset..end].copy_from_slice(buf);
         }
+        storage.note_write();
 
         inner.usage.apply_file_change(
             old_len,
@@ -1022,6 +1082,11 @@ impl Drop for MemoryFile {
         self.lock_level = LockLevel::None;
         let _ = self.release_shm_owner_state(self.delete_on_close);
         let _ = self.remove_delete_on_close_storage();
+        let mut storage = self
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        storage.open_handles = storage.open_handles.saturating_sub(1);
     }
 }
 
@@ -1052,6 +1117,20 @@ impl VfsFile for MemoryFile {
         let namespace = self.vfs.lock().map_err(|_| lock_err())?.namespace_id;
         let object = self.storage.lock().map_err(|_| lock_err())?.identity_id;
         Ok(Some(FileIdentity::from_memory_parts(namespace, object)))
+    }
+
+    /// Offered only while this is the file's one open handle (bd-w4pr1.13.11.2),
+    /// so no other handle can have changed the bytes since the caller's
+    /// snapshot. Opens count their handle under the VFS lock held here.
+    /// Readers are not handles: they never write.
+    #[allow(clippy::significant_drop_tightening)] // both locks span the check
+    fn memory_reader(&self) -> Option<MemoryFileReader> {
+        let _opens = self.vfs.lock().ok()?;
+        let storage = self.storage.lock().ok()?;
+        (storage.open_handles == 1).then(|| MemoryFileReader {
+            storage: Arc::clone(&self.storage),
+            generation: storage.write_generation,
+        })
     }
 
     // The in-memory backend completes synchronously, but `VfsFile` requires a
@@ -1185,6 +1264,7 @@ impl VfsFile for MemoryFile {
                 storage.data[offset..end].copy_from_slice(data);
             }
         }
+        storage.note_write();
         inner.usage.apply_file_change(
             old_len,
             old_reserved,
@@ -1208,6 +1288,7 @@ impl VfsFile for MemoryFile {
         }
         if new_len < old_len {
             storage.data.truncate(new_len);
+            storage.note_write();
 
             // Opportunistically shrink allocation if we've truncated significantly.
             if storage.data.capacity() > 1024 && new_len < storage.data.capacity() / 2 {
@@ -1759,6 +1840,72 @@ mod tests {
 
     fn make_vfs() -> MemoryVfs {
         MemoryVfs::new()
+    }
+
+    /// bd-w4pr1.13.11.2: a memory reader is offered only to a file's one open
+    /// handle, reads the bytes the file held when it was made (zeros past the
+    /// end are the caller's: it reports how many it copied), and refuses
+    /// every read once any handle writes, batch-writes or truncates. Growing
+    /// by truncate is a write too. Live earlier readers are not handles.
+    #[test]
+    fn memory_reader_reads_one_state_of_a_sole_handle_and_refuses_later_bytes() {
+        let cx = Cx::new();
+        let vfs = make_vfs();
+        let path = Path::new("reader.db");
+        let flags = VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+        let (mut file, _) = vfs.open(&cx, Some(path), flags).unwrap();
+        file.write(&cx, b"0123456789", 0).unwrap();
+
+        let reader = file.memory_reader().expect("a sole handle offers a reader");
+        let mut buf = [0xAA_u8; 4];
+        assert_eq!(reader.read_at(&mut buf, 2).unwrap(), 4);
+        assert_eq!(&buf, b"2345");
+        let mut tail = [0xAA_u8; 4];
+        assert_eq!(reader.read_at(&mut tail, 8).unwrap(), 2);
+        assert_eq!(&tail[..2], b"89");
+        assert_eq!(reader.read_at(&mut tail, 10).unwrap(), 0);
+        assert_eq!(reader.read_at(&mut tail, u64::MAX).unwrap(), 0);
+        let clone = reader.clone();
+        assert_eq!(clone.read_at(&mut buf, 0).unwrap(), 4);
+        assert_eq!(&buf, b"0123");
+
+        // A second handle on the same file: no reader while it is open.
+        let (second, _) = vfs.open(&cx, Some(path), flags).unwrap();
+        assert!(file.memory_reader().is_none(), "a second handle is open");
+        assert!(second.memory_reader().is_none(), "a second handle is open");
+        // The earlier reader still reads the unchanged bytes.
+        assert_eq!(reader.read_at(&mut buf, 0).unwrap(), 4);
+        // Any handle's write ends every earlier reader.
+        second.write(&cx, b"x", 0).unwrap();
+        for stale in [&reader, &clone] {
+            assert!(matches!(
+                stale.read_at(&mut buf, 0),
+                Err(FrankenError::BusySnapshot { .. })
+            ));
+        }
+        drop(second);
+
+        let mutations: [&dyn Fn(&mut MemoryFile); 4] = [
+            &|f| f.write(&cx, b"y", 3).unwrap(),
+            &|f| f.write_page_batch(&cx, &[(0, b"ab"), (20, b"cd")]).unwrap(),
+            &|f| f.truncate(&cx, 4).unwrap(),
+            &|f| f.truncate(&cx, 64).unwrap(),
+        ];
+        for mutate in mutations {
+            let reader = file.memory_reader().expect("sole handle again");
+            assert!(reader.read_at(&mut buf, 0).is_ok());
+            mutate(&mut file);
+            assert!(matches!(
+                reader.read_at(&mut buf, 0),
+                Err(FrankenError::BusySnapshot { .. })
+            ));
+        }
+        // Reads, syncs and an empty write leave a reader valid.
+        let reader = file.memory_reader().unwrap();
+        file.write(&cx, b"", 0).unwrap();
+        file.sync(&cx, SyncFlags::NORMAL).unwrap();
+        let _ = file.read(&cx, &mut buf, 0).unwrap();
+        assert!(reader.read_at(&mut buf, 0).is_ok());
     }
 
     #[test]

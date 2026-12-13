@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard};
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::PageNumber;
-use fsqlite_vfs::ReadOnlyMmapView;
+use fsqlite_vfs::{MemoryFileReader, ReadOnlyMmapView};
 use fsqlite_wal::checksum::{
     WAL_HEADER_SIZE, WalFrameHeader, WalHeader, compute_wal_frame_checksum, wal_header_checksum,
 };
@@ -120,11 +120,23 @@ pub struct SnapshotPageReader {
     inner: Arc<SnapshotPages>,
 }
 
+/// Where a snapshot reads the pages it does not find in the WAL.
+#[derive(Debug)]
+enum DbImage {
+    /// A database file, through its descriptor and an optional bounded
+    /// read-only OS mapping captured from `PRAGMA mmap_size`.
+    File {
+        file: Arc<File>,
+        mmap: Option<ReadOnlyMmapView>,
+    },
+    /// An in-memory database's file (bd-w4pr1.13.11.2). It refuses every
+    /// read once the file changes.
+    Memory(MemoryFileReader),
+}
+
 #[derive(Debug)]
 struct SnapshotPages {
-    db_file: Arc<File>,
-    /// Optional bounded read-only OS mapping captured from `PRAGMA mmap_size`.
-    db_mmap: Option<ReadOnlyMmapView>,
+    db: DbImage,
     /// `None` when the snapshot sees no committed WAL frame.
     wal: Option<WalSnapshotFrames>,
     /// Only successful admission is cached; a failed read can be retried after
@@ -235,9 +247,36 @@ impl SnapshotPageReader {
         let wal = wal.filter(|frames| frames.publication.last_commit_frame.is_some());
         Self {
             inner: Arc::new(SnapshotPages {
-                db_file,
-                db_mmap,
+                db: DbImage::File {
+                    file: db_file,
+                    mmap: db_mmap,
+                },
                 wal,
+                wal_header: OnceLock::new(),
+                page_size,
+                db_size,
+                page_cipher,
+                lifetime: None,
+            }),
+        }
+    }
+
+    /// A reader of the committed image of an in-memory database, whose file
+    /// `db` holds `db_size` pages of `page_size` bytes (bd-w4pr1.13.11.2).
+    /// Such a database has no WAL. `db` refuses bytes written after it was
+    /// made; the caller still keeps the snapshot pinned until all readers
+    /// finish.
+    #[must_use]
+    pub(crate) fn new_memory(
+        db: MemoryFileReader,
+        page_size: usize,
+        db_size: u32,
+        page_cipher: PageCipherSlot,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SnapshotPages {
+                db: DbImage::Memory(db),
+                wal: None,
                 wal_header: OnceLock::new(),
                 page_size,
                 db_size,
@@ -258,7 +297,17 @@ impl SnapshotPageReader {
     /// Mapped byte prefix captured by this snapshot reader (`0` when unmapped).
     #[must_use]
     pub fn mapped_bytes(&self) -> usize {
-        self.inner.db_mmap.as_ref().map_or(0, ReadOnlyMmapView::len)
+        match &self.inner.db {
+            DbImage::File { mmap, .. } => mmap.as_ref().map_or(0, ReadOnlyMmapView::len),
+            DbImage::Memory(_) => 0,
+        }
+    }
+
+    /// Whether the snapshot reads an in-memory database's file: every page is
+    /// a copy taken under that file's one lock, and no read waits on I/O.
+    #[must_use]
+    pub fn reads_memory_image(&self) -> bool {
+        matches!(self.inner.db, DbImage::Memory(_))
     }
 
     /// Page size of the database in bytes.
@@ -408,23 +457,28 @@ impl SnapshotPageReader {
         }
         let offset = u64::from(pgno - 1) * page_size as u64;
         let page = &mut buf.bytes[..page_size];
-        let read = if let Some(mmap) = &pages.db_mmap {
-            let copied = {
-                let _guard = pages
-                    .lifetime
-                    .as_ref()
-                    .map(|lifetime| lifetime.mapped_read_guard())
-                    .transpose()?;
-                mmap.read_exact_at(offset, page)
-            };
-            if copied {
-                page_size
-            } else {
-                mmap.record_pread_fallback();
-                pread_full(&pages.db_file, page, offset)?
+        let read = match &pages.db {
+            DbImage::File {
+                file,
+                mmap: Some(mmap),
+            } => {
+                let copied = {
+                    let _guard = pages
+                        .lifetime
+                        .as_ref()
+                        .map(|lifetime| lifetime.mapped_read_guard())
+                        .transpose()?;
+                    mmap.read_exact_at(offset, page)
+                };
+                if copied {
+                    page_size
+                } else {
+                    mmap.record_pread_fallback();
+                    pread_full(file, page, offset)?
+                }
             }
-        } else {
-            pread_full(&pages.db_file, page, offset)?
+            DbImage::File { file, mmap: None } => pread_full(file, page, offset)?,
+            DbImage::Memory(memory) => memory.read_at(page, offset)?,
         };
         if let Some(active) = pages.page_cipher.get() {
             if read < page_size {

@@ -1146,7 +1146,9 @@ pub(crate) fn block_on_test_io<F: std::future::Future>(
     })
 }
 
-pub use memory::{MemoryFile, MemoryVfs, MemoryVfsConfig, MemoryVfsUsageSnapshot};
+pub use memory::{
+    MemoryFile, MemoryFileReader, MemoryVfs, MemoryVfsConfig, MemoryVfsUsageSnapshot,
+};
 pub use metrics::{GLOBAL_VFS_METRICS, TracingFile, VfsMetrics};
 #[cfg(all(feature = "native", any(unix, windows)))]
 pub use namespace::{

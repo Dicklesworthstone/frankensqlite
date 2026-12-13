@@ -12390,9 +12390,73 @@ impl<F: VfsFile + 'static> PendingGroupCommitLogicalCleanupOperation
 /// Committed private-memory images that must outlive an abandoned retained owner.
 /// The bitmap selects committed images; current speculative writes are never moved.
 struct RetainedMemoryOverlay {
-    page_nos: BTreeSet<PageNumber>,
+    page_nos: DeferredMemoryPages,
     pages: SmallPageReadCache,
     committed_db_size: u32,
+}
+
+/// bd-w4pr1.13.11.2: the pages of private `:memory:` commits whose flush to
+/// the memory file was deferred (`defer_private_memory_flush`). While a set
+/// holds pages, whether its retained transaction or a detached exit owns it,
+/// it counts once in its pager's `deferred_memory_overlays`, so a snapshot
+/// reader of the memory file can tell that the file lags the committed image.
+#[derive(Debug)]
+struct DeferredMemoryPages {
+    pages: BTreeSet<PageNumber>,
+    deferred: Arc<AtomicUsize>,
+}
+
+impl DeferredMemoryPages {
+    const fn new(deferred: Arc<AtomicUsize>) -> Self {
+        Self {
+            pages: BTreeSet::new(),
+            deferred,
+        }
+    }
+
+    fn extend(&mut self, page_nos: impl IntoIterator<Item = PageNumber>) {
+        let was_empty = self.pages.is_empty();
+        self.pages.extend(page_nos);
+        if was_empty && !self.pages.is_empty() {
+            self.deferred.fetch_add(1, AtomicOrdering::AcqRel);
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.pages.is_empty() {
+            self.pages.clear();
+            self.deferred.fetch_sub(1, AtomicOrdering::AcqRel);
+        }
+    }
+
+    /// Move the pages, and their place in the count, to a new owner.
+    fn take(&mut self) -> Self {
+        Self {
+            pages: std::mem::take(&mut self.pages),
+            deferred: Arc::clone(&self.deferred),
+        }
+    }
+
+    /// Whether any set of this pager holds pages not yet in the file.
+    fn pager_has_deferred(&self) -> bool {
+        self.deferred.load(AtomicOrdering::Acquire) != 0
+    }
+}
+
+/// Reads only: every change goes through the methods above, which keep the
+/// pager's count of non-empty sets.
+impl std::ops::Deref for DeferredMemoryPages {
+    type Target = BTreeSet<PageNumber>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pages
+    }
+}
+
+impl Drop for DeferredMemoryPages {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 async fn flush_retained_memory_overlay_pages_to_db_file<F: VfsFile>(
@@ -19195,6 +19259,9 @@ struct PublishedPagerState {
     // F2: Hybrid published pages - atomic direct slots for the hot low-page
     // range, with sharded overflow for large page numbers.
     pages: PublishedPages,
+    /// bd-w4pr1.13.11.2: how many [`DeferredMemoryPages`] sets of this pager
+    /// hold pages a private `:memory:` commit has not yet written to its file.
+    deferred_memory_overlays: Arc<AtomicUsize>,
     // Bounded recycler for uniquely-owned evicted/drained `Arc<[u8]>` page
     // snapshots (`bd-ih8ak` Lever 5 v6), completely separate from `PageBufPool`
     // so pool capacity budgets remain untouched.
@@ -19229,6 +19296,7 @@ impl PublishedPagerState {
             read_retry_count: StripedCounter64::new(),
             published_page_hits: StripedCounter64::new(),
             pages: PublishedPages::new(db_size),
+            deferred_memory_overlays: Arc::new(AtomicUsize::new(0)),
             recycled_page_arcs: Mutex::new(SmallVec::new()),
         }
     }
@@ -21133,7 +21201,9 @@ where
             txn_read_cache: RefCell::new(SmallPageReadCache::default()),
             txn_read_cache_page_budget: state.txn_read_cache_page_budget,
             txn_read_cache_incomplete: Cell::new(false),
-            retained_memory_overlay_dirty_pages: BTreeSet::new(),
+            retained_memory_overlay_dirty_pages: DeferredMemoryPages::new(Arc::clone(
+                &self.published.deferred_memory_overlays,
+            )),
             scratch_arena: bumpalo::Bump::new(),
             scratch_arena_used: Cell::new(false),
         })
@@ -30738,7 +30808,7 @@ where
     /// deferred for the private `:memory:` retained-autocommit fast path.
     /// These pages stay authoritative in `txn_read_cache` until a real
     /// release boundary flushes them once.
-    retained_memory_overlay_dirty_pages: BTreeSet<PageNumber>,
+    retained_memory_overlay_dirty_pages: DeferredMemoryPages,
     /// Per-transaction bumpalo scratch arena (IMPL-3 / AG-4B).
     ///
     /// Amortizes transient allocations over the transaction's lifetime.
@@ -31735,6 +31805,48 @@ where
             }
             self.cache.prefetch_page_hint(page_no);
         }
+    }
+
+    /// bd-w4pr1.13.11.2: the private `:memory:` case of
+    /// [`TransactionHandle::snapshot_page_reader`], for a transaction that
+    /// already passed its checks.
+    fn memory_snapshot_page_reader(&self) -> Option<crate::snapshot_reader::SnapshotPageReader> {
+        // A retained commit that defers its flush (`defer_private_memory_flush`)
+        // leaves committed pages outside the file, in its transaction's
+        // overlay and then in its detached exit, until they are written.
+        if self.retained_memory_overlay_dirty_pages.pager_has_deferred() {
+            return None;
+        }
+        // The reader fixes the file's write generation first, so a commit
+        // that lands after this point fails its reads. One published since
+        // this transaction bound its snapshot may already be in the bytes:
+        // that is refused here.
+        let db = self.db_file.try_read().ok()?.memory_reader()?;
+        if self.published.visible_commit_seq() != self.published_visible_commit_seq.get() {
+            return None;
+        }
+        Some(
+            crate::snapshot_reader::SnapshotPageReader::new_memory(
+                db,
+                self.pool.page_size(),
+                self.published_db_size.get(),
+                self.page_cipher.clone(),
+            )
+            .with_lifetime(self.shared_snapshot_reader_lifetime()),
+        )
+    }
+
+    /// The expiry token every snapshot reader of this transaction shares.
+    fn shared_snapshot_reader_lifetime(
+        &self,
+    ) -> Arc<crate::snapshot_reader::SnapshotReaderLifetime> {
+        Arc::clone(
+            self.snapshot_reader_lifetime
+                .borrow_mut()
+                .get_or_insert_with(|| {
+                    Arc::new(crate::snapshot_reader::SnapshotReaderLifetime::new())
+                }),
+        )
     }
 
     /// Check if single-connection fast path is enabled.
@@ -42630,12 +42742,18 @@ where
     /// written, freed and allocated nothing, whose captured snapshot has an
     /// authoritative page index, and whose backend still pins exactly that
     /// snapshot. Every lock is tried, never waited for: contention declines.
+    ///
+    /// bd-w4pr1.13.11.2: also offered, under the same conditions on the
+    /// transaction, for a private `:memory:` database. It has no WAL: every
+    /// commit flushes its final image into the memory file (the
+    /// `memory_db_bump_alloc` branch of commit), so the file holds exactly
+    /// this snapshot while no commit has followed it. The reader refuses
+    /// every read once the file changes.
     fn snapshot_page_reader(&self) -> Option<crate::snapshot_reader::SnapshotPageReader> {
-        if self.journal_mode != JournalMode::Wal
-            || !matches!(
-                self.mode,
-                TransactionMode::ReadOnly | TransactionMode::Concurrent | TransactionMode::Deferred
-            )
+        if !matches!(
+            self.mode,
+            TransactionMode::ReadOnly | TransactionMode::Concurrent | TransactionMode::Deferred
+        )
             || self.is_writer
             || self.writes_observed
             || self.finished
@@ -42648,6 +42766,12 @@ where
             || !self.allocated_from_freelist.is_empty()
             || !self.page_lease.is_empty()
         {
+            return None;
+        }
+        if self.memory_db_bump_alloc {
+            return self.memory_snapshot_page_reader();
+        }
+        if self.journal_mode != JournalMode::Wal {
             return None;
         }
         let captured = self.wal_conflict_snapshot?;
@@ -42666,13 +42790,6 @@ where
             let guard = self.db_file.try_read().ok()?;
             (guard.positional_reader()?, guard.read_only_mmap_view())
         };
-        let lifetime = Arc::clone(
-            self.snapshot_reader_lifetime
-                .borrow_mut()
-                .get_or_insert_with(|| {
-                    Arc::new(crate::snapshot_reader::SnapshotReaderLifetime::new())
-                }),
-        );
         Some(
             crate::snapshot_reader::SnapshotPageReader::new_with_cipher_and_mmap(
                 db_file,
@@ -42682,7 +42799,7 @@ where
                 self.page_cipher.clone(),
                 db_mmap,
             )
-            .with_lifetime(lifetime),
+            .with_lifetime(self.shared_snapshot_reader_lifetime()),
         )
     }
 
@@ -43698,7 +43815,7 @@ where
 
         let retained_memory_overlay =
             (!self.retained_memory_overlay_dirty_pages.is_empty()).then(|| RetainedMemoryOverlay {
-                page_nos: std::mem::take(&mut self.retained_memory_overlay_dirty_pages),
+                page_nos: self.retained_memory_overlay_dirty_pages.take(),
                 pages: std::mem::take(self.txn_read_cache.get_mut()),
                 committed_db_size: self.original_db_size,
             });
@@ -48930,6 +49047,120 @@ mod tests {
         SimplePager::open(MemoryVfs::new(), Path::new("/:memory:"), PageSize::DEFAULT)
             .await
             .unwrap()
+    }
+
+    /// bd-w4pr1.13.11.2: a private `:memory:` read transaction offers a
+    /// reader of its committed image, which other threads can share. A commit
+    /// after the reader was made fails its reads; a commit after the
+    /// transaction bound its snapshot declines the offer even before a reader
+    /// exists. A transaction that wrote and a memory file that is not the
+    /// private `:memory:` database offer none, and neither does any
+    /// transaction while a retained commit's flush to the file is deferred.
+    #[test]
+    fn private_memory_snapshot_reader_reads_only_its_committed_image() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let pager = private_memory_pager().await;
+            let pages = gh525_seed_snapshot_pages(&pager, &cx).await;
+            let reader_txn = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let reader = reader_txn
+                .snapshot_page_reader()
+                .expect("a private memory read transaction offers a reader");
+            let mut buf = reader.new_buffer();
+            for &(page_no, marker) in &pages {
+                let threaded = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let mut own = reader.new_buffer();
+                            reader.read_page(page_no, &mut own).unwrap().to_vec()
+                        })
+                        .join()
+                        .unwrap()
+                });
+                assert_eq!(threaded, sample_page(marker), "page {}", page_no.get());
+            }
+            let past = PageNumber::new(reader.db_size() + 1).unwrap();
+            assert!(reader.read_page(past, &mut buf).is_err());
+
+            let mut writer = pager
+                .begin(&cx, TransactionMode::Concurrent)
+                .await
+                .unwrap();
+            writer
+                .write_page(&cx, pages[0].0, &sample_page(0xEE))
+                .await
+                .unwrap();
+            assert!(writer.snapshot_page_reader().is_none(), "it wrote");
+            writer.commit(&cx).await.unwrap();
+            assert!(matches!(
+                reader.read_page(pages[1].0, &mut buf),
+                Err(FrankenError::BusySnapshot { .. })
+            ));
+            assert!(
+                reader_txn.snapshot_page_reader().is_none(),
+                "a commit followed this snapshot"
+            );
+            drop(reader);
+            drop(reader_txn);
+
+            let fresh = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let reader = fresh.snapshot_page_reader().expect("a fresh snapshot");
+            assert_eq!(
+                reader.read_page(pages[0].0, &mut buf).unwrap(),
+                sample_page(0xEE).as_slice()
+            );
+            drop(reader);
+            drop(fresh);
+
+            // A retained commit on the only connection defers its flush: the
+            // file keeps the old image while the commit is visible.
+            let bound = private_memory_pager().await;
+            bound.bind_shared_connection_count(Arc::new(AtomicUsize::new(1)));
+            let pages = gh525_seed_snapshot_pages(&bound, &cx).await;
+            let (page_no, old_marker) = pages[2];
+            let offset = u64::from(page_no.get() - 1) * PageSize::DEFAULT.as_usize() as u64;
+            let txn = bound.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            assert!(txn.snapshot_page_reader().is_some(), "nothing deferred yet");
+            drop(txn);
+            let mut writer = bound.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            writer
+                .write_page(&cx, page_no, &sample_page(0xD1))
+                .await
+                .unwrap();
+            assert!(writer.commit_and_retain(&cx).await.unwrap());
+            assert!(
+                writer.retained_memory_overlay_dirty_pages.contains(&page_no),
+                "the commit deferred its flush"
+            );
+            let mut file_page = vec![0_u8; PageSize::DEFAULT.as_usize()];
+            writer
+                .db_file
+                .try_read()
+                .unwrap()
+                .memory_reader()
+                .unwrap()
+                .read_at(&mut file_page, offset)
+                .unwrap();
+            assert_eq!(file_page, sample_page(old_marker), "the file lags the commit");
+            let txn = bound.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            assert!(txn.snapshot_page_reader().is_none(), "a flush is deferred");
+            drop(txn);
+            writer.commit(&cx).await.unwrap();
+            drop(writer);
+            let txn = bound.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let reader = txn.snapshot_page_reader().expect("the deferred pages are written");
+            assert_eq!(
+                reader.read_page(page_no, &mut buf).unwrap(),
+                sample_page(0xD1).as_slice()
+            );
+            drop(reader);
+            drop(txn);
+
+            let (named, _) = test_pager().await;
+            let _ = gh525_seed_snapshot_pages(&named, &cx).await;
+            let txn = named.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            assert!(txn.snapshot_page_reader().is_none(), "not the private database");
+        });
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

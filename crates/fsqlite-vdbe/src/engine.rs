@@ -23315,7 +23315,12 @@ impl VdbeEngine {
                         // checkpoint) every SNAPSHOT_COUNT_CHECKPOINT_PAGES
                         // pages. Any failure or stop falls back to the serial
                         // cursor count, which reports errors and cancellation as
-                        // it always has.
+                        // it always has. bd-w4pr1.13.11.2: an in-memory image
+                        // is counted on this thread too. Counting reads one
+                        // header per page, no read waits on I/O, and each page
+                        // is copied under the file's one lock, so more threads
+                        // only contend: 200k rows took 687 us on 8 threads
+                        // against 184 us here (587 us through the cursor).
                         let reader = self.snapshot_scan_reader();
                         let workers = self.parallel_workers;
                         let sc = self
@@ -23323,7 +23328,9 @@ impl VdbeEngine {
                             .get_mut(&cursor_id)
                             .ok_or_else(|| FrankenError::internal("Count cursor vanished"))?;
                         let parallel = match (&reader, &sc.cursor) {
-                            (Some(reader), CursorBackend::Txn(btree)) if workers > 1 => {
+                            (Some(reader), CursorBackend::Txn(btree))
+                                if workers > 1 && !reader.reads_memory_image() =>
+                            {
                                 let cx = &sc.cx;
                                 fsqlite_btree::snapshot_walk::count_entries_parallel(
                                     reader,

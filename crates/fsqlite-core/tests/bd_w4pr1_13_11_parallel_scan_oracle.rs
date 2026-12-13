@@ -1266,3 +1266,117 @@ fn parallel_top_n_reads_one_committed_snapshot_while_a_writer_commits() {
     });
     writer.join().expect("writer thread");
 }
+
+/// bd-w4pr1.13.11.2: a `:memory:` database has no WAL. Each commit writes its
+/// image into the memory file, so an autocommit read of that file on several
+/// threads must answer exactly as the serial loop does: before and after
+/// writes of every kind, each of which changes the bytes the next reader
+/// reads. Inside an explicit transaction the reads stay serial and see the
+/// transaction's own deletes.
+#[test]
+fn memory_databases_run_parallel_scans_on_their_committed_image() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        top_n_table(&f, &r, 80_000).await;
+        // `count(*)` walks a memory image on the statement's own thread at
+        // every worker count: more threads would only contend for its lock.
+        let count = "SELECT count(*) FROM t;";
+        let counted_here = |when: &str| {
+            assert_eq!(take_last_parallel_walk(), None, "{when}: `{count}` ran a parallel walk");
+            let record = take_last_snapshot_count()
+                .unwrap_or_else(|| panic!("{when}: `{count}` did not walk the snapshot"));
+            assert!(
+                record.counted && record.leaves_walked >= SNAPSHOT_COUNT_MIN_LEAF_PAGES,
+                "{when}: {record:?}"
+            );
+        };
+        let parallel = [
+            "SELECT count(*), sum(a) FROM t WHERE a > 500;",
+            "SELECT count(*), sum(a), min(a), max(a), count(b) FROM t;",
+            "SELECT id, a FROM t WHERE a IS NOT NULL ORDER BY a LIMIT 1000;",
+            "SELECT * FROM t ORDER BY a DESC LIMIT 25;",
+        ];
+        for write in [
+            None,
+            Some("UPDATE t SET a = a + 1 WHERE id % 7 = 0;"),
+            Some("DELETE FROM t WHERE id BETWEEN 20000 AND 26000;"),
+            Some("INSERT INTO t SELECT id + 100000, a, b, c FROM t WHERE id % 5 = 0;"),
+        ] {
+            if let Some(sql) = write {
+                both(&f, &r, sql).await;
+            }
+            for sql in parallel {
+                let threads = same_at_every_worker_count(&f, &r, sql).await;
+                assert!(
+                    took_parallel_path(threads),
+                    "after {write:?}: `{sql}` did not run in parallel: {threads:?}"
+                );
+            }
+            for workers in WORKERS {
+                set_workers(&f, workers).await;
+                let _ = take_last_parallel_walk();
+                let _ = take_last_snapshot_count();
+                assert_eq!(frank(&f, count).await, stock(&r, count), "workers={workers}");
+                counted_here(&format!("after {write:?}, workers={workers}"));
+            }
+        }
+        set_workers(&f, 8).await;
+        both(&f, &r, "BEGIN;").await;
+        both(&f, &r, "DELETE FROM t WHERE id % 3 = 0;").await;
+        for sql in parallel.into_iter().chain([count]) {
+            let _ = take_last_parallel_walk();
+            let _ = take_last_snapshot_count();
+            assert_eq!(frank(&f, sql).await, stock(&r, sql), "in the transaction: `{sql}`");
+            assert_eq!(take_last_parallel_walk(), None, "transaction ran `{sql}` in parallel");
+            assert_eq!(take_last_snapshot_count(), None, "transaction walked `{sql}`");
+        }
+        both(&f, &r, "COMMIT;").await;
+        for sql in parallel {
+            let _ = take_last_parallel_walk();
+            assert_eq!(frank(&f, sql).await, stock(&r, sql), "after COMMIT: `{sql}`");
+            assert!(took_parallel_path(take_last_parallel_walk()), "after COMMIT: `{sql}`");
+        }
+        let _ = take_last_snapshot_count();
+        assert_eq!(frank(&f, count).await, stock(&r, count), "after COMMIT");
+        counted_here("after COMMIT");
+    });
+}
+
+/// The shell's sequence: autocommit writes straight before the scan, with no
+/// statement between them that could flush or drop the parked writer.
+#[test]
+fn memory_scans_straight_after_autocommit_writes() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        set_workers(&f, 8).await;
+        both(&f, &r, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL);").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 200000) \
+             INSERT INTO t SELECT v, (v * 7919) % 1000, 'row-' || v, v * 1.5 FROM s;",
+        )
+        .await;
+        for write in [
+            None,
+            Some("UPDATE t SET a = a + 1 WHERE id % 10 = 0;"),
+            Some("DELETE FROM t WHERE id % 7 = 0;"),
+            Some("UPDATE t SET b = 'x' WHERE id = 5;"),
+        ] {
+            if let Some(write) = write {
+                both(&f, &r, write).await;
+            }
+            for sql in [
+                "SELECT sum(a), max(c), count(b) FROM t;",
+                "SELECT id, b FROM t ORDER BY a DESC, id LIMIT 7;",
+            ] {
+                let _ = take_last_parallel_walk();
+                assert_eq!(frank(&f, sql).await, stock(&r, sql), "after {write:?}: `{sql}`");
+                let walk = take_last_parallel_walk();
+                assert!(took_parallel_path(walk), "after {write:?}: `{sql}`: {walk:?}");
+            }
+        }
+    });
+}

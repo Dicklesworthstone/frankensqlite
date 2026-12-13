@@ -1594,6 +1594,18 @@ pub trait VfsFile: Send + Sync {
         None
     }
 
+    /// For a file held in process memory, a reader of its bytes that threads
+    /// outside the connection can share: what [`Self::positional_reader`] is
+    /// for a file on disk, for readers of one committed snapshot of an
+    /// in-memory database (bd-w4pr1.13.11.2).
+    ///
+    /// `None`, the default, for any other backend, and whenever another
+    /// handle could change the bytes between the caller's snapshot and the
+    /// reader. A reader fails every read once the file changes.
+    fn memory_reader(&self) -> Option<crate::memory::MemoryFileReader> {
+        None
+    }
+
     /// Write `buf` starting at byte offset `offset`.
     fn write<'a>(
         &'a self,
