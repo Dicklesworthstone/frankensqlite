@@ -94,6 +94,52 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-13 - KEPT (LANDED d4a9d77ef; bd-956o7: a prepared read after a commit rebuilds the file-backed row mirror only once reads have paid for it; INSERT then rowid lookup 443x -> 3.12x stock 3.54.1 live)
+
+- Target: on a file connection whose image fits the 8 MiB hydration budget, a prepared read with a mirror
+  fast-path shape refreshed the MemDatabase in PreparedFastPath mode. Any commit moves the visible commit
+  sequence, so the first such read after every write re-decoded every row (reload_memdb_from_txn_with_mode,
+  inflate_table_row_values_*, parse_record: about 29 us a page) to serve one ~2 us read. INSERT then rowid
+  lookup on a 100k-row table: 26.5-30.4 ms a pair against stock's 47 us. Touched:
+  `crates/fsqlite-core/src/connection.rs` (`memdb_row_rebuild_rent`, `memdb_row_rebuild_paid_for`,
+  `note_memdb_row_rebuild_rent`; the PreparedFastPath arm of the hydration decision); probe workloads
+  rw_point_rowid / rw_point_index in `crates/fsqlite/benches/blocking_vs_rusqlite_bench.rs` (500 pairs).
+- Design: ski rental. A fast-path read that finds the rows unloaded pays one unit; the rebuild is allowed once the
+  rent reaches (pages - 16) x 2; a read that finds the rows loaded clears it. Within about 2x of the better of
+  always and never rebuilding on any read/write mix. Images of 16 pages or fewer and :memory: are unchanged.
+- Arms: A = ce9d13ce9's code + the probes (ELF 7183f1e0), B = A + this change (ELF 5d2d09a3); release-perf, frame
+  pointers, one clone, one host; stock live in every process. ABBA, 8 rounds, B/A median [range]:
+  rw_point_rowid 0.003 [0.003, 0.003] (30.4 ms -> 94 us a pair; F/C 443x -> 3.12x; prediction below 0.01 met);
+  point_rowid 0.995 (F/C 0.68); point_index 1.003; insert_autocommit 1.014 [0.823, 1.067]; rw_point_index 0.980.
+  Kill line (point_rowid or point_index above 1.03) clear.
+- Keeper: `test_file_backed_prepared_read_rebuilds_mirror_rows_only_once_rent_is_paid` (schedule pinned on a
+  ~45-page image, plus a 2-row image that rebuilds at once); mutants "paid_for always true" (fails read 1) and "rent
+  never clears" (fails read 59).
+- Retry / extend: what remains on rw_point_rowid (3.12x) is the read's own ~60k Ir spread over prepare, begin and
+  finish (callgrind 2026-12-13: no reload transaction per read, no single dominant cost). A rebuild that patches
+  only the pages a commit changed, instead of renting a full rebuild, is the next step if workloads alternate one
+  write with a few reads on images near the budget.
+
+## 2026-12-13 - KEPT on bd-956o7 / REJECTED alone (LANDED 60a3b4244; bd-y9q4i: a prepared indexed = on an INTEGER or NUMERIC column answers from the row mirror; point_index 4.90x -> 0.88x stock 3.54.1 live, images within the 8 MiB budget)
+
+- Target: SimpleIndexedEqualityLookup admitted only TEXT-affinity columns, so a prepared `WHERE a = ?1` on an
+  INTEGER index ran the full VDBE statement in a pager read transaction (about 50k Ir and five syscalls a query).
+  Touched: `crates/fsqlite-core/src/connection.rs` (`numeric_key` on the lookup, `indexed_equality_numeric_key`,
+  `indexed_equality_probe_fits`; executors accept a Text probe for TEXT keys and an Integer probe for numeric keys;
+  Text '7' / Real probes of numeric keys still run the statement; the retained-overlay arm is not extended).
+- Alone (A = ce9d13ce9's code + probes, ELF 7183f1e0, against A + this, ELF 6dd941a6; 8 rounds): point_index
+  0.172 (F/C 5.05x -> 0.89x) but rw_point_index 834x (81 ms a pair): every commit moves the map's key and forced
+  the full mirror rebuild. REJECTED in that form; it lands only after bd-956o7.
+- On bd-956o7 (R = 5d2d09a3, RY = e5d022a4; ABBA 8 rounds, RY/R median [range]): point_index 0.179
+  [0.175, 0.182], F/C 4.90x -> 0.88x (2.53 us against stock's 2.89 us in the same processes); rw_point_index 1.017
+  [0.897, 1.079]; point_rowid 0.996; rw_point_rowid 0.993.
+- Keeper: `test_prepared_integer_indexed_equality_takes_fast_path_for_integer_probes_only` (:memory: and file;
+  '7', 7.0, 2.5, 'seven' fall back with the same rows; a peer's commit is seen); the mutant that accepts Text probes
+  for numeric keys fails it (a = '7' returned no rows).
+- Retry / extend: images over 8 MiB still run the statement (point_index on a large file is unmeasured here and is
+  the scorecard's job); Real probes and the retained-overlay arm could take the same lookup with the comparison's
+  affinity applied to the probe first.
+
 ## 2026-12-12 - KEPT (LANDED 7072ee92b; bd-e7101: balance_nonroot gathers sibling cells without per-cell overhead; insert_index_txn 5.35x -> 5.02x stock 3.54.1 live)
 
 - Target: every insert into a full leaf runs `balance_nonroot`, which gathers every cell of up to three siblings
