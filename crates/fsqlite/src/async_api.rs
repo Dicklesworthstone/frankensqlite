@@ -1,6 +1,7 @@
 //! Async-native wrapper around [`Connection`] for use with asupersync's `Cx` capability context.
 //!
-//! Because [`Connection`] is `!Send` (it uses `Rc<RefCell<..>>` internally), this module
+//! Because the engine's futures borrow the [`Connection`], which is `Send` but not `Sync`,
+//! they are not `Send` and cannot run on a work-stealing executor. This module
 //! provides an [`AsyncConnection`] that runs a dedicated worker thread owning the
 //! `Connection`. All SQL operations are dispatched to the worker via a command channel
 //! and results are returned through response channels.
@@ -2126,7 +2127,7 @@ fn async_admission_err<T>(error: async_mpsc::SendError<T>) -> FrankenError {
 /// [`fsqlite_types::cx::MaskGuard`].
 ///
 /// The connection itself lives on a dedicated large-stack worker thread (because
-/// [`Connection`] is `!Send`). Commands are dispatched via an internal channel
+/// its futures are not `Send`). Commands are dispatched via an internal channel
 /// and results flow back through response waiters owned by the caller runtime.
 ///
 /// # Shutdown
@@ -2440,8 +2441,8 @@ impl AsyncConnection {
 
         let path = path.into();
 
-        // The raw engine lives on a dedicated large-stack thread. The
-        // connection is !Send, so it must be born on and stay on that thread.
+        // The raw engine lives on a dedicated large-stack thread. Its futures
+        // are not Send, so every operation runs to completion on that thread.
         // Open admission and its response use native async channels and do not
         // require a blocking pool.
         let state = Arc::new(WorkerState::new());

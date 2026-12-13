@@ -31,8 +31,9 @@ use fsqlite_pager::{TransactionHandle, prefetch_l1_read};
 use fsqlite_types::cx::Cx;
 use fsqlite_types::limits::BTREE_MAX_DEPTH;
 use fsqlite_types::record::{
-    RecordProfileScope, decode_value_with_encoding, enter_record_profile_scope, parse_record,
-    parse_record_prefix, parse_record_projected_column_offsets, parse_record_with_encoding,
+    RecordProfileScope, decode_scalar_value, decode_value_with_encoding,
+    enter_record_profile_scope, parse_record, parse_record_prefix,
+    parse_record_projected_column_offsets, parse_record_with_encoding,
 };
 use fsqlite_types::serial_type::{
     SerialTypeClass, classify_serial_type, read_varint, serial_type_len, varint_len, write_varint,
@@ -284,6 +285,160 @@ fn cell_ptrs_are_descending(ptrs: &[u16]) -> bool {
     ptrs.windows(2).all(|pair| pair[0] > pair[1])
 }
 
+/// A compact leaf delete's move: the content from `old_content_offset` up to
+/// the removed cell, which starts at `removed_cell`, moves to
+/// `new_content_offset`.
+#[derive(Debug, Clone, Copy)]
+struct CompactLeafRemoval {
+    old_content_offset: usize,
+    removed_cell: usize,
+    new_content_offset: usize,
+}
+
+/// Plans removing cell `delete_idx` from a leaf, table or index, whose cell
+/// area is compact (no freeblock, no fragmented byte, its lowest cell at the
+/// content offset): the cells below the removed one move up by its size, which
+/// leaves the page byte for byte as a full defragmentation would.
+///
+/// On success `ptrs` has lost the removed pointer, the pointers below it have
+/// risen by its size, and `header` holds the new count and content offset.
+/// `Ok(None)` when the pointers do not descend and the page is larger than the
+/// 4,096 offsets the physical-neighbor scan tracks: the caller rebuilds then.
+/// `ptr_array_end` is where the pointer array ends once the cell is gone.
+fn plan_compact_leaf_removal(
+    ptrs: &mut Vec<u16>,
+    header: &mut BtreePageHeader,
+    delete_idx: usize,
+    ptrs_descend: bool,
+    usable_size: u32,
+    ptr_array_end: usize,
+    leaf_page_no: PageNumber,
+) -> Result<Option<CompactLeafRemoval>> {
+    let usable = usable_size as usize;
+    let deleted_ptr = usize::from(ptrs[delete_idx]);
+    // The removed cell ends where the next higher cell begins (or at the end
+    // of the usable space): in a leaf whose pointers descend that is the
+    // previous pointer.
+    let deleted_upper = if ptrs_descend {
+        if delete_idx == 0 {
+            usable
+        } else {
+            usize::from(ptrs[delete_idx - 1])
+        }
+    } else if usable_size <= 4096 {
+        // Updates and out-of-order index keys disturb the pointer order, so
+        // a linear scan for the next higher physical offset finds the same
+        // bound without sorting every pointer. The bitmap refuses a
+        // duplicated offset.
+        let mut seen_offsets = [0_u64; 64];
+        let mut deleted_upper = usable;
+        for (idx, &off) in ptrs.iter().enumerate() {
+            let ptr = usize::from(off);
+            if ptr >= usable {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "compact leaf cell offset exceeds usable page size".to_owned(),
+                });
+            }
+            let seen_word = &mut seen_offsets[ptr / 64];
+            let seen_bit = 1_u64 << (ptr % 64);
+            if (*seen_word & seen_bit) != 0 {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "compact leaf cell offsets are not monotone: duplicate offset"
+                        .to_owned(),
+                });
+            }
+            *seen_word |= seen_bit;
+            if idx != delete_idx && ptr > deleted_ptr && ptr < deleted_upper {
+                deleted_upper = ptr;
+            }
+        }
+        deleted_upper
+    } else {
+        return Ok(None);
+    };
+    if deleted_ptr >= deleted_upper {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: "compact leaf cell offsets are not monotone".to_owned(),
+        });
+    }
+    let deleted_size = deleted_upper - deleted_ptr;
+    let old_content_offset = header.content_offset(usable_size);
+    if old_content_offset > deleted_ptr {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: "compact leaf content offset exceeds deleted cell".to_owned(),
+        });
+    }
+    let new_content_offset = old_content_offset
+        .checked_add(deleted_size)
+        .ok_or_else(|| FrankenError::DatabaseCorrupt {
+            detail: "leaf cell size overflow during delete defragmentation".to_owned(),
+        })?;
+    if new_content_offset > usable || new_content_offset < ptr_array_end {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: "leaf cell content overlaps pointer array during delete defragmentation"
+                .to_owned(),
+        });
+    }
+    if ptrs_descend {
+        // The pointers below the removed one follow it in the array and are
+        // all lower than it, so each raised pointer stays below
+        // `deleted_upper`, itself a pointer or the usable size: none can leave
+        // the u16 range. Converting each pointer separately cost 2,300
+        // instructions per delete on a 150-cell leaf.
+        let pointer_shift =
+            u16::try_from(deleted_size).map_err(|_| FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "leaf cell size {} exceeds u16 range on page {}",
+                    deleted_size,
+                    leaf_page_no.get()
+                ),
+            })?;
+        for ptr_slot in &mut ptrs[delete_idx + 1..] {
+            *ptr_slot += pointer_shift;
+        }
+    } else {
+        for ptr_slot in ptrs.iter_mut() {
+            let ptr = usize::from(*ptr_slot);
+            if ptr < deleted_ptr {
+                let adjusted =
+                    ptr.checked_add(deleted_size)
+                        .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                            detail: "leaf cell offset overflow during delete".to_owned(),
+                        })?;
+                *ptr_slot = u16::try_from(adjusted).map_err(|_| FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "leaf cell offset {} exceeds u16 range on page {}",
+                        adjusted,
+                        leaf_page_no.get()
+                    ),
+                })?;
+            }
+        }
+    }
+    ptrs.remove(delete_idx);
+    header.first_freeblock = 0;
+    header.fragmented_free_bytes = 0;
+    header.cell_content_offset =
+        u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
+            detail: format!(
+                "leaf cell content offset {} exceeds u32 range on page {}",
+                new_content_offset,
+                leaf_page_no.get()
+            ),
+        })?;
+    header.cell_count = u16::try_from(ptrs.len()).map_err(|_| FrankenError::DatabaseCorrupt {
+        detail: format!(
+            "leaf page {} cell count exceeds u16 range during delete",
+            leaf_page_no.get()
+        ),
+    })?;
+    Ok(Some(CompactLeafRemoval {
+        old_content_offset,
+        removed_cell: deleted_ptr,
+        new_content_offset,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Page reader trait (for testability)
 // ---------------------------------------------------------------------------
@@ -341,6 +496,24 @@ pub trait PageReader {
         None
     }
 
+    /// Borrow the bytes of an already-resident B-tree page synchronously
+    /// without forcing a published `Arc<[u8]>` clone of a pool-backed staged
+    /// page (`bd-ih8ak` Lever 5).
+    fn try_visit_resident_btree_page_bytes(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> Option<Result<()>> {
+        match self.read_resident_btree_page_data(cx, page_no)? {
+            Ok(page) => {
+                visitor(page.as_bytes());
+                Some(Ok(()))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     /// [`Self::read_btree_page_data`] for a caller that
     /// [`Self::read_resident_btree_page_data`] has just answered `None` for
     /// the same page, with nothing run on this reader in between: an
@@ -362,6 +535,20 @@ pub trait PageReader {
 
     /// Record a granular read witness for fine-grained SSI validation.
     fn record_read_witness(&self, _cx: &Cx, _key: WitnessKey) {}
+
+    /// Record page-level read witnesses for an interior descent path plus leaf
+    /// page in a single batch (`bd-ih8ak` Lever 5 v15).
+    fn record_read_page_witnesses(
+        &self,
+        cx: &Cx,
+        interior_pages: &[PageNumber],
+        leaf_page: PageNumber,
+    ) {
+        for &page in interior_pages {
+            self.record_read_witness(cx, WitnessKey::Page(page));
+        }
+        self.record_read_witness(cx, WitnessKey::Page(leaf_page));
+    }
 
     /// Returns `true` if the page has been modified in the current transaction.
     fn is_dirty(&self, _page_no: PageNumber) -> bool {
@@ -421,6 +608,55 @@ pub trait PageWriter: PageReader {
         data: PageData,
     ) -> impl Future<Output = Result<()>> + 'a {
         async move { self.write_page(cx, page_no, data.as_bytes()).await }
+    }
+
+    /// Synchronous fast path for [`Self::write_page_data`] (`bd-ih8ak` Lever 4 v2).
+    ///
+    /// Returns `Ok(None)` when the write succeeded synchronously, or
+    /// `Ok(Some(data))` without mutating state when the caller must fall back
+    /// to async [`Self::write_page_data`].
+    fn try_write_page_data_sync(
+        &mut self,
+        _cx: &Cx,
+        _page_no: PageNumber,
+        data: PageData,
+    ) -> Result<Option<PageData>> {
+        Ok(Some(data))
+    }
+
+    /// Stage an already-resident page directly into a pool-backed write-set
+    /// buffer (or mutate an existing staged page in place) and run `mutate`
+    /// synchronously (`bd-ih8ak` Lever 5).
+    fn try_stage_resident_page_and_mutate_sync(
+        &mut self,
+        _cx: &Cx,
+        _page_no: PageNumber,
+        _mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Like [`Self::try_stage_resident_page_and_mutate_sync`], validating the
+    /// resident source bytes via `check` BEFORE staging or copying (`bd-ih8ak`
+    /// Lever 5 v11).
+    fn try_stage_resident_page_and_mutate_checked_sync(
+        &mut self,
+        _cx: &Cx,
+        _page_no: PageNumber,
+        _check: &mut dyn FnMut(&[u8]) -> bool,
+        _mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Mutate an already-staged page's raw bytes in place without requiring an
+    /// `Owned(PageData)` backing (`bd-ih8ak` Lever 5).
+    fn try_mutate_staged_page_bytes_sync(
+        &mut self,
+        _page_no: PageNumber,
+        _mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> bool {
+        false
     }
 
     /// Temporarily take ownership of an unpublished staged page image.
@@ -678,6 +914,16 @@ impl<T: TransactionHandle + ?Sized> PageReader for TransactionPageIo<'_, T> {
         self.txn.get_resident_page(cx, page_no)
     }
 
+    fn try_visit_resident_btree_page_bytes(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> Option<Result<()>> {
+        self.txn
+            .try_visit_resident_page_bytes_sync(cx, page_no, visitor)
+    }
+
     fn read_nonresident_btree_page_data<'a>(
         &'a self,
         cx: &'a Cx,
@@ -775,6 +1021,46 @@ impl<T: TransactionHandle + ?Sized> PageWriter for TransactionPageIo<'_, T> {
             return false;
         }
         <T as TransactionHandle>::try_mutate_staged_page_data(self.txn, page_no, f)
+    }
+
+    fn try_stage_resident_page_and_mutate_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        if self.txn.pointer_map_page_sizes().is_some() {
+            return Ok(false);
+        }
+        <T as TransactionHandle>::try_stage_resident_page_and_mutate_sync(
+            self.txn, cx, page_no, mutate,
+        )
+    }
+
+    fn try_stage_resident_page_and_mutate_checked_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        check: &mut dyn FnMut(&[u8]) -> bool,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        if self.txn.pointer_map_page_sizes().is_some() {
+            return Ok(false);
+        }
+        <T as TransactionHandle>::try_stage_resident_page_and_mutate_checked_sync(
+            self.txn, cx, page_no, check, mutate,
+        )
+    }
+
+    fn try_mutate_staged_page_bytes_sync(
+        &mut self,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> bool {
+        if self.txn.pointer_map_page_sizes().is_some() {
+            return false;
+        }
+        <T as TransactionHandle>::try_mutate_staged_page_bytes_sync(self.txn, page_no, mutate)
     }
 
     fn restore_staged_page_data<'a>(
@@ -1642,6 +1928,12 @@ impl RoutingKeyMemo {
         self.root_searches >= ROUTING_KEY_FIRST_MIN_SEARCHES
     }
 
+    /// [`Self::is_ready`] once the next descent is counted.
+    #[inline]
+    fn ready_after_next_descent(&self) -> bool {
+        self.root_searches.saturating_add(1) >= ROUTING_KEY_FIRST_MIN_SEARCHES
+    }
+
     /// Kept routing keys and child pointers for `entry`'s exact immutable image.
     #[inline]
     fn lookup(&self, entry: &StackEntry) -> Option<(&[i64], &[PageNumber])> {
@@ -1788,6 +2080,10 @@ impl StackEntry {
 impl Drop for StackEntry {
     fn drop(&mut self) {
         recycle_cell_pointers(std::mem::take(&mut self.cell_pointers));
+        // bd-w37wf: a page the pager fetched for this cursor gives its buffer
+        // to the next fetch's copy instead of to the allocator (one bit test
+        // for any other image).
+        self.page_data.give_back_fetch_copy_buffer();
     }
 }
 
@@ -2332,6 +2628,143 @@ struct RightmostLeafCacheEntry {
     page_data: PageData,
     header: BtreePageHeader,
     cell_pointers: Vec<u16>,
+}
+
+/// Zero-allocation hint for a rightmost table leaf staged directly in a
+/// pool-backed `StagedPageBacking::Buffered` write-set slot (`bd-ih8ak` Lever 5).
+///
+/// Tracks `write_epoch` so any intervening mutation by another cursor in the
+/// same transaction is detected in O(1) without storing a `PageData` clone or
+/// eagerly parsing `cell_pointers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RightmostStagedLeafHint {
+    page_no: PageNumber,
+    rowid: i64,
+    tree_depth: u32,
+    header: BtreePageHeader,
+    write_epoch: u64,
+}
+
+/// Mutually-exclusive rightmost-leaf append slot (`bd-ih8ak` Lever 5).
+///
+/// Keeps the hot `Staged` hint inline (zero heap allocation on the common
+/// write path) while boxing the cold `Cached` entry so `BtCursor` and
+/// `VdbeEngine` shrink below the baseline inline-size budget.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum RightmostLeafSlot {
+    #[default]
+    None,
+    Cached(Box<RightmostLeafCacheEntry>),
+    Staged(RightmostStagedLeafHint),
+}
+
+const _: () = assert!(
+    std::mem::size_of::<RightmostLeafSlot>()
+        <= std::mem::size_of::<Option<RightmostLeafCacheEntry>>()
+);
+
+impl RightmostLeafSlot {
+    #[cfg(test)]
+    #[inline]
+    const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    const fn is_staged(&self) -> bool {
+        matches!(self, Self::Staged(_))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn expect(self, msg: &str) -> RightmostLeafCacheEntry {
+        match self {
+            Self::Cached(entry) => *entry,
+            Self::None | Self::Staged(_) => panic!("{msg}"),
+        }
+    }
+
+    #[inline]
+    fn as_ref(&self) -> Option<&RightmostLeafCacheEntry> {
+        match self {
+            Self::Cached(entry) => Some(entry),
+            Self::None | Self::Staged(_) => None,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        *self = Self::None;
+    }
+
+    #[inline]
+    fn set_cached(&mut self, entry: RightmostLeafCacheEntry) {
+        *self = Self::Cached(Box::new(entry));
+    }
+
+    #[inline]
+    fn set_cached_box(&mut self, entry: Box<RightmostLeafCacheEntry>) {
+        *self = Self::Cached(entry);
+    }
+
+    #[inline]
+    fn set_staged(&mut self, hint: RightmostStagedLeafHint) {
+        *self = Self::Staged(hint);
+    }
+
+    #[inline]
+    fn take_cached_box(&mut self) -> Option<Box<RightmostLeafCacheEntry>> {
+        if matches!(self, Self::Cached(_)) {
+            match std::mem::replace(self, Self::None) {
+                Self::Cached(entry) => Some(entry),
+                Self::None | Self::Staged(_) => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn take_staged(&mut self) -> Option<RightmostStagedLeafHint> {
+        if matches!(self, Self::Staged(_)) {
+            match std::mem::replace(self, Self::None) {
+                Self::Staged(hint) => Some(hint),
+                Self::None | Self::Cached(_) => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TableLeafLocalAppendPlan {
+    updated_header: BtreePageHeader,
+    new_cell_offset: u16,
+    new_content_offset: usize,
+    ptr_offset: usize,
+    payload_varint: [u8; 9],
+    payload_len: usize,
+    rowid_varint: [u8; 9],
+    rowid_len: usize,
+}
+
+impl TableLeafLocalAppendPlan {
+    #[inline]
+    fn write_into_page(&self, page_bytes: &mut [u8], header_offset: usize, payload: &[u8]) {
+        let mut write_offset = self.new_content_offset;
+        page_bytes[write_offset..write_offset + self.payload_len]
+            .copy_from_slice(&self.payload_varint[..self.payload_len]);
+        write_offset += self.payload_len;
+        page_bytes[write_offset..write_offset + self.rowid_len]
+            .copy_from_slice(&self.rowid_varint[..self.rowid_len]);
+        write_offset += self.rowid_len;
+        page_bytes[write_offset..write_offset + payload.len()].copy_from_slice(payload);
+        page_bytes[self.ptr_offset..self.ptr_offset + 2]
+            .copy_from_slice(&self.new_cell_offset.to_be_bytes());
+        self.updated_header.write(page_bytes, header_offset);
+    }
 }
 
 impl Drop for RightmostLeafCacheEntry {
@@ -3505,13 +3938,14 @@ pub struct BtCursor<P> {
     /// Set on successful leaf insert or balance-for-insert.  Used by the VDBE
     /// engine to implement `sqlite3_last_insert_rowid()` on a per-cursor basis.
     pub last_insert_rowid: Option<i64>,
-    /// bd-udl9m: Cached rightmost leaf page plus its maximum rowid.
+    /// bd-udl9m / bd-ih8ak: Cached rightmost leaf page (or inline staged-leaf
+    /// append hint) plus its maximum rowid.
     ///
     /// Sequential inserts can try this page directly and skip a full
-    /// root-to-leaf descent plus leaf binary search. The cache is updated
+    /// root-to-leaf descent plus leaf binary search. The slot is updated
     /// after successful right-edge inserts and cleared conservatively when a
     /// mutating operation could have invalidated the tree's right edge.
-    rightmost_leaf_cache: Option<RightmostLeafCacheEntry>,
+    rightmost_leaf_cache: RightmostLeafSlot,
     /// Best-known depth for this tree, even when a hot append helper leaves
     /// the cursor stack empty on purpose.
     last_known_depth: Option<usize>,
@@ -3564,7 +3998,7 @@ impl<P> BtCursor<P> {
     pub fn invalidate(&mut self) {
         self.at_eof = true;
         self.stack.clear();
-        self.rightmost_leaf_cache = None;
+        self.rightmost_leaf_cache.clear();
         self.last_known_depth = None;
         self.seek_cache.clear();
         self.cached_leaf_image = CachedLeafImage::None;
@@ -3646,7 +4080,12 @@ impl<P> BtCursor<P> {
     }
 
     pub fn clear_rightmost_leaf_cache(&mut self) {
-        self.rightmost_leaf_cache = None;
+        self.rightmost_leaf_cache.clear();
+    }
+
+    #[inline]
+    fn set_rightmost_leaf_cache(&mut self, entry: RightmostLeafCacheEntry) {
+        self.rightmost_leaf_cache.set_cached(entry);
     }
 
     fn bump_row_image_epoch(&mut self) {
@@ -4126,7 +4565,7 @@ impl<P: PageReader> BtCursor<P> {
             cell_slot_cache: RefCell::new(CellSlotCache::default()),
             current_cell_memo: std::cell::Cell::new(None),
             last_insert_rowid: None,
-            rightmost_leaf_cache: None,
+            rightmost_leaf_cache: RightmostLeafSlot::None,
             last_known_depth: None,
             decoded_pages: DecodedPageMemo::default(),
             routing_keys: RoutingKeyMemo::default(),
@@ -6343,6 +6782,272 @@ impl<P: PageReader> BtCursor<P> {
         Ok(res)
     }
 
+    /// Synchronous [`BtreeCursorOps::index_move_to`] (`upper_bound` false) or
+    /// [`BtreeCursorOps::index_move_to_upper_bound`] (`upper_bound` true) for a
+    /// descent over pages the transaction already holds, so an indexed lookup
+    /// need not leave the VDBE's synchronous lane (bd-mue5a).
+    ///
+    /// Returns `Ok(None)` with the cursor untouched whenever the general path
+    /// is needed: a table cursor, btree debug tracing on, a page on the path
+    /// the reader does not hold (`read_resident_btree_page_data`), a compared
+    /// key that spills to an overflow page, or a target past the last key of
+    /// its leaf while a parent still has a key after it (the general path
+    /// steps to that key). Otherwise it does what `index_seek_with_bias` does:
+    /// the same descent and comparisons, the cursor landed on the same cell
+    /// with the same EOF state, the same point witness, and the depth gauge
+    /// refreshed as the seek's postlude would.
+    pub fn try_index_move_to_resident(
+        &mut self,
+        cx: &Cx,
+        target_key: &[u8],
+        upper_bound: bool,
+    ) -> Result<Option<SeekResult>> {
+        if self.is_table || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(None);
+        }
+        observe_cursor_cancellation(cx)?;
+        let bias = if upper_bound {
+            IndexSeekBias::UpperBound
+        } else {
+            IndexSeekBias::LowerBound
+        };
+        let parsed_target = {
+            let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+            self.decode_index_key_for_compare(target_key)
+        };
+        // The path is built aside and becomes the cursor's stack only once the
+        // seek is answered, so a decline leaves the cursor where it stood.
+        let mut path = CursorStack::new();
+        let mut current_page = self.root_page;
+        let (found, at_eof) = loop {
+            observe_cursor_cancellation(cx)?;
+            if path.len() >= BTREE_MAX_DEPTH as usize {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!("B-tree depth exceeds maximum of {}", BTREE_MAX_DEPTH),
+                });
+            }
+            let page_data = match self.pager.read_resident_btree_page_data(cx, current_page) {
+                Some(resident) => resident?,
+                None => return Ok(None),
+            };
+            self.note_page_visit(current_page);
+            let mut entry = self.stack_entry_for_page(current_page, page_data)?;
+            if entry.header.page_type.is_table() {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "index_seek called on table page (type {:?}, page {}, root {}): \
+                         cursor is_table flag likely incorrect",
+                        entry.header.page_type, current_page, self.root_page
+                    ),
+                });
+            }
+            let Some(search) = self.try_binary_search_index_page_local(
+                cx,
+                &entry,
+                target_key,
+                parsed_target.as_deref(),
+                bias,
+            )?
+            else {
+                return Ok(None);
+            };
+            match search {
+                BinarySearchResult::Found(idx) => {
+                    entry.cell_idx = idx;
+                    path.push(entry);
+                    break (true, false);
+                }
+                BinarySearchResult::NotFound(idx) if entry.header.page_type.is_leaf() => {
+                    if idx < entry.header.cell_count {
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (false, false);
+                    }
+                    // Past the leaf's last key. `index_seek_with_bias` steps to
+                    // the next key up the tree when a parent has one.
+                    if path
+                        .iter()
+                        .any(|parent| parent.cell_idx < parent.header.cell_count)
+                    {
+                        return Ok(None);
+                    }
+                    entry.cell_idx = entry.header.cell_count.saturating_sub(1);
+                    path.push(entry);
+                    break (false, true);
+                }
+                BinarySearchResult::NotFound(idx) => {
+                    let child = Self::read_interior_child_inline(&entry, idx)?;
+                    entry.cell_idx = idx;
+                    path.push(entry);
+                    self.issue_prefetch_hint(cx, child);
+                    current_page = child;
+                }
+            }
+        };
+        instrumentation::record_operation(BtreeOpType::Seek);
+        let leaf_page = path
+            .last()
+            .map_or(self.root_page, |landing| landing.page_no);
+        self.stack = path;
+        self.at_eof = at_eof;
+        self.record_point_witness(
+            cx,
+            WitnessKey::Cell {
+                btree_root: self.root_page,
+                leaf_page,
+                tag: Self::cell_tag_from_index_key(target_key),
+            },
+        );
+        self.last_known_depth = Some(self.stack.len());
+        instrumentation::set_depth_gauge(self.stack.len());
+        Ok(Some(if found {
+            SeekResult::Found
+        } else {
+            SeekResult::NotFound
+        }))
+    }
+
+    /// [`BtreeCursorOps::table_move_to`] without waiting, for a descent over
+    /// pages the transaction already holds, so a rowid seek the seek cache
+    /// cannot answer (a fresh cursor's first seek, a target off the cached
+    /// leaves, a leaf this transaction changed) need not leave the VDBE's
+    /// synchronous lane.
+    ///
+    /// `Ok(None)` leaves the cursor untouched, routing-key memo included, and
+    /// the seek to `table_move_to`: an index cursor, btree debug tracing on, a
+    /// page on the path the reader does not hold
+    /// (`read_resident_btree_page_data`), or a target past the last key of its
+    /// leaf while a parent still has a key after it (`table_seek` steps to that
+    /// successor). Otherwise it lands where `table_seek`'s descent lands: the
+    /// same root-to-leaf path, cell and EOF state, the landing remembered in the
+    /// seek cache, the same point witness, the routing-key memo advanced as the
+    /// descent advances it, and the depth gauge refreshed as the seek's
+    /// postlude refreshes it.
+    pub fn try_table_move_to_resident(
+        &mut self,
+        cx: &Cx,
+        target_rowid: i64,
+    ) -> Result<Option<SeekResult>> {
+        if !self.is_table || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(None);
+        }
+        observe_cursor_cancellation(cx)?;
+        // `table_seek_for_insert` counts the descent before it starts and,
+        // once the memo is warm, searches interior pages through it. Here the
+        // memo is only read during the descent; the counting and the misses it
+        // records (`missed_levels`, one bit a depth) are applied once the seek
+        // is answered, in path order, which leaves it as the descent would.
+        let routing_ready = self.routing_keys.ready_after_next_descent();
+        let mut missed_levels = 0_u32;
+        // The path is built aside and becomes the cursor's stack only once the
+        // seek is answered, so a decline leaves the cursor where it stood.
+        let mut path = CursorStack::new();
+        let mut current_page = self.root_page;
+        let (found, at_eof, landed_idx) = loop {
+            observe_cursor_cancellation(cx)?;
+            if path.len() >= BTREE_MAX_DEPTH as usize {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!("B-tree depth exceeds maximum of {}", BTREE_MAX_DEPTH),
+                });
+            }
+            let page_data = match self.pager.read_resident_btree_page_data(cx, current_page) {
+                Some(resident) => resident?,
+                None => return Ok(None),
+            };
+            self.note_page_visit(current_page);
+            let mut entry = self.stack_entry_for_page(current_page, page_data)?;
+            if !entry.header.page_type.is_table() {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "table_seek called on index page (type {:?}, page {}, root {}): \
+                         cursor is_table flag likely incorrect",
+                        entry.header.page_type, current_page, self.root_page
+                    ),
+                });
+            }
+            if entry.header.page_type.is_leaf() {
+                let cell_count = entry.header.cell_count;
+                match Self::search_integer_key_table_leaf(cx, &entry, target_rowid)? {
+                    BinarySearchResult::Found(idx) => {
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (true, false, idx);
+                    }
+                    BinarySearchResult::NotFound(idx) if idx < cell_count => {
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (false, false, idx);
+                    }
+                    BinarySearchResult::NotFound(_) => {
+                        // Past the leaf's last key. `table_seek` steps to the
+                        // next key up the tree when a parent has one.
+                        if path
+                            .iter()
+                            .any(|parent| parent.cell_idx < parent.header.cell_count)
+                        {
+                            return Ok(None);
+                        }
+                        let idx = cell_count.saturating_sub(1);
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (false, true, idx);
+                    }
+                }
+            }
+            let kept = if routing_ready {
+                self.routing_keys.lookup(&entry)
+            } else {
+                None
+            };
+            let (child_idx, child) = if let Some((keys, children)) = kept {
+                let child_idx = Self::binary_search_routing_keys(keys, target_rowid)?;
+                (child_idx, children[usize::from(child_idx)])
+            } else {
+                if routing_ready {
+                    missed_levels |= 1 << path.len();
+                }
+                let child_idx = Self::binary_search_table_interior(cx, &entry, target_rowid)?;
+                (
+                    child_idx,
+                    Self::read_interior_child_inline(&entry, child_idx)?,
+                )
+            };
+            entry.cell_idx = child_idx;
+            path.push(entry);
+            self.issue_prefetch_hint(cx, child);
+            current_page = child;
+        };
+        self.routing_keys.note_descent();
+        for (depth, interior) in path.iter().enumerate() {
+            if missed_levels & (1 << depth) != 0 {
+                self.routing_keys.note_miss_cold(interior);
+            }
+        }
+        instrumentation::record_operation(BtreeOpType::Seek);
+        let leaf_page = path.last().map_or(self.root_page, |leaf| leaf.page_no);
+        self.stack = path;
+        self.at_eof = at_eof;
+        // The slot scan hint `try_table_seek_within_leaf` left for this probe
+        // is the seek cache's, which this descent did not consult.
+        let _ = self.seek_cache.take_hint(target_rowid);
+        self.remember_table_landing(target_rowid, leaf_page, landed_idx);
+        self.record_point_witness(
+            cx,
+            WitnessKey::Cell {
+                btree_root: self.root_page,
+                leaf_page,
+                tag: Self::cell_tag_from_rowid(target_rowid),
+            },
+        );
+        self.last_known_depth = Some(self.stack.len());
+        instrumentation::set_depth_gauge(self.stack.len());
+        Ok(Some(if found {
+            SeekResult::Found
+        } else {
+            SeekResult::NotFound
+        }))
+    }
+
     /// Internal seek used by INSERT that anchors the cursor on the leaf where
     /// the target belongs, even if it falls off the right edge.
     async fn index_seek_for_insert(&mut self, cx: &Cx, target_key: &[u8]) -> Result<SeekResult> {
@@ -6594,22 +7299,40 @@ impl<P: PageReader> BtCursor<P> {
 
         let mut lo = 0u16;
         let mut hi = count;
-        let leading_probe = self.leading_integer_probe(parsed_target);
+        let leading_probe = self.leading_probe(parsed_target);
+        let local_cells = LocalIndexCells::new(entry);
 
         while lo < hi {
             observe_cursor_cancellation(cx)?;
             let mid = lo + (hi - lo) / 2;
-            // Parsed directly: see `parse_cell_at_uncached`.
-            let cell = self.parse_cell_at_uncached(entry, mid)?;
-            let ord = if let Some(ord) = leading_probe
-                .and_then(|probe| probe.order_local_cell(&cell, entry.page_data.as_bytes()))
-            {
-                ord
+            // A cell held whole on the page is compared from its record bytes
+            // without parsing it first (`LocalIndexCells`).
+            let ord = if let Some(record) = local_cells.record(mid) {
+                leading_probe
+                    .and_then(|probe| probe.order_record(record))
+                    .unwrap_or_else(|| {
+                        let _record_profile_scope =
+                            enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                        self.compare_index_key_bytes_with_bias(record, target, parsed_target, bias)
+                    })
             } else {
-                let key = self.read_cell_payload(cx, entry, &cell).await?;
-                let _record_profile_scope =
-                    enter_record_profile_scope(RecordProfileScope::BtreeCursor);
-                self.compare_index_key_bytes_with_bias(key.as_ref(), target, parsed_target, bias)
+                // Parsed directly: see `parse_cell_at_uncached`.
+                let cell = self.parse_cell_at_uncached(entry, mid)?;
+                if let Some(ord) = leading_probe
+                    .and_then(|probe| probe.order_local_cell(&cell, entry.page_data.as_bytes()))
+                {
+                    ord
+                } else {
+                    let key = self.read_cell_payload(cx, entry, &cell).await?;
+                    let _record_profile_scope =
+                        enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                    self.compare_index_key_bytes_with_bias(
+                        key.as_ref(),
+                        target,
+                        parsed_target,
+                        bias,
+                    )
+                }
             };
 
             match ord {
@@ -6621,23 +7344,105 @@ impl<P: PageReader> BtCursor<P> {
         Ok(BinarySearchResult::NotFound(lo))
     }
 
-    /// The probe's leading term as a [`LeadingIntegerProbe`], when it is an
-    /// INTEGER and this index compares stored keys as their bytes (the
-    /// precondition of [`Self::compare_index_key_record_with_values`]). The
-    /// binary searches then order a cell held whole on its page from the page
-    /// bytes whenever that term decides it, with nothing awaited.
-    fn leading_integer_probe(
+    /// The binary search of [`Self::binary_search_index_leaf_with_bias`] and
+    /// [`Self::binary_search_index_interior_with_bias`] (the two searches are
+    /// the same) for a caller that cannot wait, comparing only keys held whole
+    /// on the page. `None` when a compared cell's key spills to an overflow
+    /// page, which only the waiting search reads.
+    fn try_binary_search_index_page_local(
         &self,
+        cx: &Cx,
+        entry: &StackEntry,
+        target: &[u8],
         parsed_target: Option<&[SqliteValue]>,
-    ) -> Option<LeadingIntegerProbe> {
-        let Some([SqliteValue::Integer(value), ..]) = parsed_target else {
-            return None;
-        };
+        bias: IndexSeekBias,
+    ) -> Result<Option<BinarySearchResult>> {
+        let count = entry.header.cell_count;
+        if count == 0 {
+            return Ok(Some(BinarySearchResult::NotFound(0)));
+        }
+
+        let page = entry.page_data.as_bytes();
+        let mut lo = 0u16;
+        let mut hi = count;
+        let leading_probe = self.leading_probe(parsed_target);
+        let local_cells = LocalIndexCells::new(entry);
+        // One check for the page: the search waits on nothing and probes at
+        // most log2(cell count) + 1 cells.
+        observe_cursor_cancellation(cx)?;
+
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            // A cell held whole on the page is compared from its record bytes,
+            // as below, without parsing the cell first.
+            if let Some(record) = local_cells.record(mid) {
+                let ord = leading_probe
+                    .and_then(|probe| probe.order_record(record))
+                    .unwrap_or_else(|| {
+                        let _record_profile_scope =
+                            enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                        self.compare_index_key_bytes_with_bias(record, target, parsed_target, bias)
+                    });
+                match ord {
+                    std::cmp::Ordering::Equal => return Ok(Some(BinarySearchResult::Found(mid))),
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                }
+                continue;
+            }
+            let cell = self.parse_cell_at_uncached(entry, mid)?;
+            let ord = if let Some(ord) =
+                leading_probe.and_then(|probe| probe.order_local_cell(&cell, page))
+            {
+                ord
+            } else if cell.overflow_page.is_none() {
+                let _record_profile_scope =
+                    enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                self.compare_index_key_bytes_with_bias(
+                    cell.local_payload(page),
+                    target,
+                    parsed_target,
+                    bias,
+                )
+            } else {
+                return Ok(None);
+            };
+
+            match ord {
+                std::cmp::Ordering::Equal => return Ok(Some(BinarySearchResult::Found(mid))),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Ok(Some(BinarySearchResult::NotFound(lo)))
+    }
+
+    /// The probe's leading term as a [`LeadingProbe`], when this index
+    /// compares stored keys as their bytes (the precondition of
+    /// [`Self::compare_index_key_record_with_values`]) and the term is an
+    /// INTEGER, or TEXT on a key term with no named collation (which that
+    /// comparison orders with BINARY). The binary searches then order a cell
+    /// held whole on its page from the page bytes whenever that term decides
+    /// it, with nothing awaited.
+    fn leading_probe<'a>(
+        &self,
+        parsed_target: Option<&'a [SqliteValue]>,
+    ) -> Option<LeadingProbe<'a>> {
+        let first = parsed_target?.first()?;
         if !matches!(self.index_key_compare_encoding(), TextEncoding::Utf8) {
             return None;
         }
-        Some(LeadingIntegerProbe {
-            value: *value,
+        let term = match first {
+            SqliteValue::Integer(value) => LeadingTerm::Integer(*value),
+            SqliteValue::Text(text)
+                if self.index_collations.first().is_none_or(Option::is_none) =>
+            {
+                LeadingTerm::Text(text.as_bytes_direct())
+            }
+            _ => return None,
+        };
+        Some(LeadingProbe {
+            term,
             descending: self.index_desc_flags.first().copied().unwrap_or(false),
         })
     }
@@ -6681,22 +7486,40 @@ impl<P: PageReader> BtCursor<P> {
 
         let mut lo = 0u16;
         let mut hi = count;
-        let leading_probe = self.leading_integer_probe(parsed_target);
+        let leading_probe = self.leading_probe(parsed_target);
+        let local_cells = LocalIndexCells::new(entry);
 
         while lo < hi {
             observe_cursor_cancellation(cx)?;
             let mid = lo + (hi - lo) / 2;
-            // Parsed directly: see `parse_cell_at_uncached`.
-            let cell = self.parse_cell_at_uncached(entry, mid)?;
-            let ord = if let Some(ord) = leading_probe
-                .and_then(|probe| probe.order_local_cell(&cell, entry.page_data.as_bytes()))
-            {
-                ord
+            // A cell held whole on the page is compared from its record bytes
+            // without parsing it first (`LocalIndexCells`).
+            let ord = if let Some(record) = local_cells.record(mid) {
+                leading_probe
+                    .and_then(|probe| probe.order_record(record))
+                    .unwrap_or_else(|| {
+                        let _record_profile_scope =
+                            enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                        self.compare_index_key_bytes_with_bias(record, target, parsed_target, bias)
+                    })
             } else {
-                let key = self.read_cell_payload(cx, entry, &cell).await?;
-                let _record_profile_scope =
-                    enter_record_profile_scope(RecordProfileScope::BtreeCursor);
-                self.compare_index_key_bytes_with_bias(key.as_ref(), target, parsed_target, bias)
+                // Parsed directly: see `parse_cell_at_uncached`.
+                let cell = self.parse_cell_at_uncached(entry, mid)?;
+                if let Some(ord) = leading_probe
+                    .and_then(|probe| probe.order_local_cell(&cell, entry.page_data.as_bytes()))
+                {
+                    ord
+                } else {
+                    let key = self.read_cell_payload(cx, entry, &cell).await?;
+                    let _record_profile_scope =
+                        enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                    self.compare_index_key_bytes_with_bias(
+                        key.as_ref(),
+                        target,
+                        parsed_target,
+                        bias,
+                    )
+                }
             };
 
             // Note: target vs key comparison direction
@@ -8086,24 +8909,35 @@ impl IndexSeekBias {
     }
 }
 
-/// The leading term of an index probe key that is an INTEGER, on an index
-/// whose keys are compared as their stored bytes (bd-w4pr1.13.15).
+/// The leading term of an index probe key, on an index whose keys are
+/// compared as their stored bytes: an INTEGER (bd-w4pr1.13.15), or TEXT whose
+/// key term has no named collation (bd-9olbs).
 ///
 /// Most cells an index binary search visits differ from the probe in the
 /// leading term, and that term alone then orders them. Stock picks a
-/// comparator for this shape too (`vdbeRecordCompareInt`).
+/// comparator for these shapes too (`vdbeRecordCompareInt`,
+/// `vdbeRecordCompareString`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LeadingIntegerProbe {
-    value: i64,
+struct LeadingProbe<'a> {
+    term: LeadingTerm<'a>,
     descending: bool,
 }
 
-/// The leading field of the index key `record` when it is an INTEGER (serial
-/// types 1-6, 8, 9) and the record is well formed. The whole header is
-/// checked, as [`BtCursor::compare_index_key_record_with_values`] checks it,
-/// so every record that comparison falls back on (to byte order) is `None`
-/// here and left to it.
-fn record_leading_integer(record: &[u8]) -> Option<i64> {
+/// The value of a [`LeadingProbe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeadingTerm<'a> {
+    Integer(i64),
+    /// UTF-8 bytes, ordered as BINARY orders them.
+    Text(&'a [u8]),
+}
+
+/// The leading field of the index key `record`, its serial type and value
+/// bytes, when the record is well formed. The whole header is checked, as
+/// [`BtCursor::compare_index_key_record_with_values`] checks it, so every
+/// record that comparison falls back on (to byte order) is `None` here and
+/// left to it.
+#[inline]
+fn record_leading_field_checked(record: &[u8]) -> Option<(u64, &[u8])> {
     let (header_size, header_varint_len) = read_varint(record)?;
     let header_size = usize::try_from(header_size).ok()?;
     if header_size > record.len() || header_size < header_varint_len {
@@ -8127,21 +8961,7 @@ fn record_leading_integer(record: &[u8]) -> Option<i64> {
         return None;
     }
     let (serial_type, start, len) = leading?;
-    if !matches!(
-        classify_serial_type(serial_type),
-        SerialTypeClass::Integer | SerialTypeClass::Zero | SerialTypeClass::One
-    ) {
-        return None;
-    }
-    match decode_value_with_encoding(
-        serial_type,
-        &record[start..start + len],
-        TextEncoding::Utf8,
-        false,
-    ) {
-        Some(SqliteValue::Integer(value)) => Some(value),
-        _ => None,
-    }
+    Some((serial_type, &record[start..start + len]))
 }
 
 /// The leading field of `record`: its serial type and value bytes, when both
@@ -8158,17 +8978,34 @@ fn record_leading_field(record: &[u8]) -> Option<(u64, &[u8])> {
     Some((serial_type, body))
 }
 
-impl LeadingIntegerProbe {
+impl LeadingProbe<'_> {
     /// The order of the stored key `record` against the probe, when its
     /// leading term decides it: what
     /// [`BtCursor::compare_index_key_record_with_values`] returns for that
     /// record, read without collecting its fields. `None` when the leading
-    /// terms are equal, when the stored leading term is not an integer, or
-    /// when the record is malformed; the full comparison decides those, with
-    /// its byte-order fallback for a malformed record.
+    /// terms are equal, when the stored leading term is not of the probe's
+    /// class (an INTEGER for an INTEGER probe, TEXT for a TEXT one), or when
+    /// the record is malformed; the full comparison decides those, with its
+    /// byte-order fallback for a malformed record.
+    #[inline]
     fn order_record(self, record: &[u8]) -> Option<std::cmp::Ordering> {
-        let stored = record_leading_integer(record)?;
-        match stored.cmp(&self.value) {
+        let (serial_type, field) = record_leading_field_checked(record)?;
+        let ord = match (self.term, classify_serial_type(serial_type)) {
+            // `decode_scalar_value` returns the value
+            // `decode_value_with_encoding` returns for these classes.
+            (
+                LeadingTerm::Integer(value),
+                SerialTypeClass::Integer | SerialTypeClass::Zero | SerialTypeClass::One,
+            ) => match decode_scalar_value(serial_type, field) {
+                Some(SqliteValue::Integer(stored)) => stored.cmp(&value),
+                _ => return None,
+            },
+            (LeadingTerm::Text(probe), SerialTypeClass::Text) => {
+                binary_text_cmp(field, probe, TextEncoding::Utf8)
+            }
+            _ => return None,
+        };
+        match ord {
             std::cmp::Ordering::Equal => None,
             ord if self.descending => Some(ord.reverse()),
             ord => Some(ord),
@@ -8181,6 +9018,56 @@ impl LeadingIntegerProbe {
             return None;
         }
         self.order_record(cell.local_payload(page))
+    }
+}
+
+/// The cells of one index page image as a binary search probes them: each
+/// probe reads its cell's record straight from the page bytes instead of
+/// parsing the cell into a [`CellRef`] first.
+#[derive(Clone, Copy)]
+struct LocalIndexCells<'a> {
+    /// The page's usable prefix, the bytes [`CellRef::parse`] reads.
+    page: &'a [u8],
+    /// The page's checked cell pointers.
+    pointers: &'a [u16],
+    /// An interior cell starts with its 4-byte left child.
+    interior: bool,
+    /// The largest payload an index cell holds whole on the page.
+    max_local: usize,
+}
+
+impl<'a> LocalIndexCells<'a> {
+    fn new(entry: &'a StackEntry) -> Self {
+        let page_type = entry.header.page_type;
+        Self {
+            page: entry.usable_bytes(),
+            pointers: &entry.cell_pointers,
+            interior: page_type.is_interior(),
+            max_local: cell::max_local_payload(entry.usable_size, page_type) as usize,
+        }
+    }
+
+    /// The record of cell `idx`, the bytes `CellRef::parse(..).local_payload(..)`
+    /// returns for it, when the cell holds its whole payload on the page and
+    /// parses. `None` for every other cell (one that spills to an overflow
+    /// page, or that `CellRef::parse` refuses), which the caller parses in
+    /// full so that it reports what it reported before.
+    #[inline]
+    fn record(self, idx: u16) -> Option<&'a [u8]> {
+        let mut pos = usize::from(*self.pointers.get(usize::from(idx))?);
+        if self.interior {
+            if self.page.get(pos..pos.checked_add(4)?)? == [0; 4] {
+                return None;
+            }
+            pos += 4;
+        }
+        let (payload_size, varint_len) = read_varint(self.page.get(pos..)?)?;
+        let payload_size = usize::try_from(payload_size).ok()?;
+        if payload_size > self.max_local {
+            return None;
+        }
+        let start = pos + varint_len;
+        self.page.get(start..start.checked_add(payload_size)?)
     }
 }
 
@@ -8208,17 +9095,57 @@ pub enum TeardownTask {
     },
 }
 
+/// A leaf-cell insert planned against the leaf's image
+/// ([`BtCursor::plan_leaf_insert`]): the slot the cell takes, its pointer and
+/// the header after it.
+#[derive(Debug, Clone, Copy)]
+struct LeafInsertPlan {
+    /// Offset of the page's b-tree header.
+    header_offset: usize,
+    /// Cells on the leaf before the insert.
+    old_len: usize,
+    /// Index the new cell takes in the pointer array.
+    insert_at: usize,
+    /// Bytes the cell occupies, padding included.
+    alloc_len: usize,
+    /// Offset of the cell's first byte.
+    new_cell_offset: u16,
+    /// The leaf's header after the insert.
+    new_header: BtreePageHeader,
+    /// Whether the cell takes a freeblock, which the plan unlinked on the
+    /// image it was made from.
+    used_freeblock: bool,
+}
+
+impl LeafInsertPlan {
+    /// Writes the cell, its padding, its pointer and the new header into
+    /// `page_bytes`, which hold the image the plan was made from.
+    fn write(&self, page_bytes: &mut [u8], cell_data: &[u8]) {
+        let ptr_array_start =
+            self.header_offset + usize::from(self.new_header.page_type.header_size());
+        let old_ptr_end = ptr_array_start + self.old_len * 2;
+        let ins_off = ptr_array_start + self.insert_at * 2;
+        let cell_start = usize::from(self.new_cell_offset);
+        page_bytes[cell_start..cell_start + cell_data.len()].copy_from_slice(cell_data);
+        if self.alloc_len > cell_data.len() {
+            // Zero any allocation padding past the encoded cell bytes so
+            // page images stay deterministic.
+            page_bytes[cell_start + cell_data.len()..cell_start + self.alloc_len].fill(0);
+        }
+        if self.insert_at < self.old_len {
+            page_bytes.copy_within(ins_off..old_ptr_end, ins_off + 2);
+        }
+        page_bytes[ins_off..ins_off + 2].copy_from_slice(&self.new_cell_offset.to_be_bytes());
+        self.new_header.write(page_bytes, self.header_offset);
+    }
+}
+
 /// How a table-leaf delete changes its page, decided after every check that
 /// can refuse the delete.
 enum TableLeafDeleteRewrite {
-    /// The cell area is compact: the content from `old_content_offset` up to
-    /// the removed cell at `removed_offset` moves to `new_content_offset`,
-    /// then the header and the pointer array are rewritten.
-    CompactMove {
-        old_content_offset: usize,
-        removed_offset: usize,
-        new_content_offset: usize,
-    },
+    /// The cell area is compact: the move is made, then the header and the
+    /// pointer array are rewritten.
+    CompactMove(CompactLeafRemoval),
     /// The page was rebuilt into this new image.
     Rebuilt(PageData),
 }
@@ -8744,6 +9671,128 @@ impl<P: PageWriter> BtCursor<P> {
         pending: &mut Vec<TeardownTask>,
         budget: usize,
     ) -> Result<()> {
+        let mut entries = 0;
+        self.free_teardown_frontier(cx, pending, budget, &mut entries)
+            .await
+    }
+
+    /// Empty this b-tree in one pass, as stock's `sqlite3BtreeClearTable` does
+    /// for `OP_Clear` (the DELETE truncate optimization): free every page
+    /// below the root and every overflow chain, then rewrite the root as an
+    /// empty leaf of the same kind. The root page keeps its number, so the
+    /// schema still points at the (now empty) object.
+    ///
+    /// Returns the entries removed, counted as stock's `clearDatabasePage`
+    /// counts them for `changes()`: the leaf cells of a table b-tree, every
+    /// cell of an index b-tree.
+    pub async fn clear_tree(&mut self, cx: &Cx) -> Result<usize> {
+        let root = self.root_page;
+        let root_data = self.pager.read_btree_page_data(cx, root).await?;
+        let mut pending = Vec::new();
+        let mut entries = 0;
+        let (root_type, overflow_heads) =
+            self.queue_teardown_children(root, root_data.as_bytes(), &mut pending, &mut entries)?;
+        for head in overflow_heads {
+            pending.push(TeardownTask::Overflow {
+                page: head,
+                visited: 1,
+            });
+        }
+        self.free_teardown_frontier(cx, &mut pending, usize::MAX, &mut entries)
+            .await?;
+
+        let header_offset = cell::header_offset_for_page(root);
+        let mut page = vec![0u8; self.page_size as usize];
+        if header_offset > 0 {
+            page[..header_offset].copy_from_slice(&root_data.as_bytes()[..header_offset]);
+        }
+        BtreePageHeader {
+            page_type: if root_type.is_table() {
+                BtreePageType::LeafTable
+            } else {
+                BtreePageType::LeafIndex
+            },
+            first_freeblock: 0,
+            cell_count: 0,
+            cell_content_offset: self.usable_size,
+            fragmented_free_bytes: 0,
+            right_child: None,
+        }
+        .write(&mut page, header_offset);
+        self.pager
+            .write_page_data(cx, root, PageData::from_vec(page))
+            .await?;
+        self.invalidate();
+        Ok(entries)
+    }
+
+    /// Queue everything reachable through one b-tree page on the teardown
+    /// frontier: its children now, and its cells' overflow heads returned for
+    /// the caller to queue once the page itself is dealt with. Adds the page's
+    /// entries to `entries` as stock's `clearDatabasePage` counts them: an
+    /// interior table cell only repeats a rowid and does not count; every
+    /// other cell is a row or an index entry.
+    fn queue_teardown_children(
+        &self,
+        page_no: PageNumber,
+        page: &[u8],
+        pending: &mut Vec<TeardownTask>,
+        entries: &mut usize,
+    ) -> Result<(BtreePageType, Vec<PageNumber>)> {
+        let header = cell::parse_page_header(page, page_no)?;
+        let header_offset = cell::header_offset_for_page(page_no);
+        let ptrs = cell::read_cell_pointers(page, &header, header_offset)?;
+        if header.page_type != BtreePageType::InteriorTable {
+            *entries += ptrs.len();
+        }
+
+        // Collect the overflow heads on ALL cells (both interior and leaf).
+        // Interior cells of index B-trees carry key payloads that can
+        // overflow; table B-tree interior cells only carry rowids. These
+        // are queued on the frontier rather than freed inline, so each
+        // overflow page costs its own budget unit (bd-fmhvo). Capturing the
+        // head page numbers here is what frees this b-tree page to go now:
+        // nothing reads its cells again.
+        let mut overflow_heads = Vec::new();
+        for ptr in &ptrs {
+            let cell = CellRef::parse(page, usize::from(*ptr), header.page_type, self.usable_size)?;
+            if let Some(first_overflow) = cell.overflow_page {
+                overflow_heads.push(first_overflow);
+            }
+            if header.page_type.is_interior() {
+                let left_child = cell
+                    .left_child
+                    .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "interior page {} cell is missing left child",
+                            page_no.get()
+                        ),
+                    })?;
+                pending.push(TeardownTask::Subtree(left_child));
+            }
+        }
+
+        if header.page_type.is_interior() {
+            let right_child = header
+                .right_child
+                .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                    detail: format!("interior page {} is missing right child", page_no.get()),
+                })?;
+            pending.push(TeardownTask::Subtree(right_child));
+        }
+        Ok((header.page_type, overflow_heads))
+    }
+
+    /// The teardown walk behind [`Self::free_subtree_pages_bounded`] and
+    /// [`Self::clear_tree`], adding the entries of every b-tree page it frees
+    /// to `entries`.
+    async fn free_teardown_frontier(
+        &mut self,
+        cx: &Cx,
+        pending: &mut Vec<TeardownTask>,
+        budget: usize,
+        entries: &mut usize,
+    ) -> Result<()> {
         // One masked child for the whole batch, so freeing an overflow page
         // stays atomic between its read and its free without paying a
         // `create_child` per page. Masking the child does not mask `cx`, so the
@@ -8787,60 +9836,8 @@ impl<P: PageWriter> BtCursor<P> {
             };
 
             let page_data = self.pager.read_btree_page_data(cx, current_page).await?;
-            let header = cell::parse_page_header(page_data.as_bytes(), current_page)?;
-            let header_offset = cell::header_offset_for_page(current_page);
-            let ptrs = cell::read_cell_pointers(page_data.as_bytes(), &header, header_offset)?;
-
-            // Collect the overflow heads on ALL cells (both interior and leaf).
-            // Interior cells of index B-trees carry key payloads that can
-            // overflow; table B-tree interior cells only carry rowids. These
-            // are queued on the frontier rather than freed inline, so each
-            // overflow page costs its own budget unit (bd-fmhvo). Capturing the
-            // head page numbers here is what frees this b-tree page to go now:
-            // nothing reads its cells again.
-            let mut overflow_heads = Vec::new();
-            for ptr in &ptrs {
-                let cell = CellRef::parse(
-                    page_data.as_bytes(),
-                    usize::from(*ptr),
-                    header.page_type,
-                    self.usable_size,
-                )?;
-                if let Some(first_overflow) = cell.overflow_page {
-                    overflow_heads.push(first_overflow);
-                }
-            }
-
-            if header.page_type.is_interior() {
-                for ptr in &ptrs {
-                    let cell = CellRef::parse(
-                        page_data.as_bytes(),
-                        usize::from(*ptr),
-                        header.page_type,
-                        self.usable_size,
-                    )?;
-                    let left_child =
-                        cell.left_child
-                            .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                                detail: format!(
-                                    "interior page {} cell is missing left child",
-                                    current_page.get()
-                                ),
-                            })?;
-                    pending.push(TeardownTask::Subtree(left_child));
-                }
-
-                let right_child =
-                    header
-                        .right_child
-                        .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "interior page {} is missing right child",
-                                current_page.get()
-                            ),
-                        })?;
-                pending.push(TeardownTask::Subtree(right_child));
-            }
+            let (_, overflow_heads) =
+                self.queue_teardown_children(current_page, page_data.as_bytes(), pending, entries)?;
 
             self.pager.free_page(cx, current_page).await?;
             if current_page == self.root_page
@@ -9904,7 +10901,7 @@ impl<P: PageWriter> BtCursor<P> {
                 header: entry.header,
                 cell_pointers: entry.cell_pointers.clone(),
             }) {
-                self.rightmost_leaf_cache = Some(cache_entry);
+                self.set_rightmost_leaf_cache(cache_entry);
                 return Ok(());
             }
         }
@@ -9923,7 +10920,7 @@ impl<P: PageWriter> BtCursor<P> {
                     cell_pointers: entry.cell_pointers.clone(),
                 })
                 .ok_or_else(|| FrankenError::internal("cursor lost rightmost leaf after insert"))?;
-            self.rightmost_leaf_cache = Some(cache_entry);
+            self.set_rightmost_leaf_cache(cache_entry);
         } else {
             self.clear_rightmost_leaf_cache();
         }
@@ -10117,17 +11114,13 @@ impl<P: PageWriter> BtCursor<P> {
         Ok((out, overflow))
     }
 
-    /// Encode an index leaf cell into the provided buffer, returning the
-    /// overflow head page (if any).
-    async fn encode_index_leaf_cell_into(
-        &mut self,
-        cx: &Cx,
-        key: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<Option<PageNumber>> {
+    /// The part of the index leaf cell for `key` held on the page, written
+    /// into `out`: the payload-size varint and the key bytes that stay local.
+    /// Returns how many key bytes that is; fewer than `key.len()` leaves the
+    /// rest to an overflow chain.
+    fn encode_index_leaf_cell_local_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<usize> {
         out.clear();
         let payload_size = u32::try_from(key.len()).map_err(|_| FrankenError::TooBig)?;
-        let payload_size_u64 = u64::from(payload_size);
         let local_size = cell::local_payload_size(
             payload_size,
             self.usable_size,
@@ -10136,10 +11129,21 @@ impl<P: PageWriter> BtCursor<P> {
         let local_size = local_size.min(key.len());
 
         let mut varint = [0u8; 9];
-        let p_len = write_varint(&mut varint, payload_size_u64);
+        let p_len = write_varint(&mut varint, u64::from(payload_size));
         out.extend_from_slice(&varint[..p_len]);
         out.extend_from_slice(&key[..local_size]);
+        Ok(local_size)
+    }
 
+    /// Encode an index leaf cell into the provided buffer, returning the
+    /// overflow head page (if any).
+    async fn encode_index_leaf_cell_into(
+        &mut self,
+        cx: &Cx,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<PageNumber>> {
+        let local_size = self.encode_index_leaf_cell_local_into(key, out)?;
         if local_size < key.len() {
             let first_overflow = self
                 .write_overflow_chain_for_insert(cx, &key[local_size..])
@@ -10396,6 +11400,96 @@ impl<P: PageWriter> BtCursor<P> {
         Ok(None)
     }
 
+    /// Plans the insert of a `cell_len`-byte cell at `insert_idx` on the leaf
+    /// `entry` shows: the freeblock or content-area slot the cell takes, its
+    /// pointer and the header after it (bd-eb4on, bd-9oroq). `None` when the
+    /// leaf needs a balance or a defragment first. A plan that takes a
+    /// freeblock has already unlinked it on `entry`'s image.
+    fn plan_leaf_insert(
+        entry: &mut StackEntry,
+        usable_size: u32,
+        insert_idx: u16,
+        cell_len: usize,
+    ) -> Result<Option<LeafInsertPlan>> {
+        if !entry.header.page_type.is_leaf() {
+            return Err(FrankenError::internal(
+                "try_insert_on_leaf requires a leaf stack entry",
+            ));
+        }
+        let leaf_page_no = entry.page_no;
+        let header_offset = cell::header_offset_for_page(leaf_page_no);
+        let content_offset = entry.header.content_offset(usable_size);
+        let old_len = entry.cell_pointers.len();
+        let insert_at = usize::from(insert_idx).min(old_len);
+        let ptr_array_end =
+            header_offset + usize::from(entry.header.page_type.header_size()) + (old_len + 1) * 2;
+        // SQLite format floor (bd-bfnlm): allocate at least
+        // MIN_CELL_ALLOCATION bytes per cell; sub-4-byte leaf-index cells
+        // carry padding inside their allocation.
+        let alloc_len = cell_len.max(cell::MIN_CELL_ALLOCATION);
+        if ptr_array_end > content_offset {
+            debug!(
+                page_number = leaf_page_no.get(),
+                requested_insert_idx = insert_idx,
+                reason = "pointer_array_overlap",
+                "leaf insert requires balance or compaction"
+            );
+            return Ok(None);
+        }
+        let mut used_freeblock = false;
+        let mut new_header = entry.header;
+        let new_cell_offset = if entry.header.first_freeblock != 0
+            && let Some(reused_offset) =
+                Self::try_allocate_table_leaf_freeblock(entry, alloc_len, usable_size)?
+        {
+            used_freeblock = true;
+            new_header = entry.header;
+            reused_offset
+        } else if let Some(new_content_offset) = content_offset.checked_sub(alloc_len)
+            && ptr_array_end <= new_content_offset
+        {
+            new_header.cell_content_offset =
+                u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "new leaf content offset {} exceeds u32 range on page {}",
+                        new_content_offset,
+                        leaf_page_no.get()
+                    ),
+                })?;
+            u16::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "new leaf cell offset {} exceeds u16 range on page {}",
+                    new_content_offset,
+                    leaf_page_no.get()
+                ),
+            })?
+        } else {
+            debug!(
+                page_number = leaf_page_no.get(),
+                requested_insert_idx = insert_idx,
+                reason = "content_underflow",
+                "leaf insert requires balance or compaction"
+            );
+            return Ok(None);
+        };
+        new_header.cell_count =
+            u16::try_from(old_len + 1).map_err(|_| FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "leaf page {} cell count exceeds u16 range during insert",
+                    leaf_page_no.get()
+                ),
+            })?;
+        Ok(Some(LeafInsertPlan {
+            header_offset,
+            old_len,
+            insert_at,
+            alloc_len,
+            new_cell_offset,
+            new_header,
+            used_freeblock,
+        }))
+    }
+
     /// Try to insert a cell directly onto the leaf page at the top of the
     /// cursor stack. Returns `Ok(true)` if the cell was inserted, or
     /// `Ok(false)` if the page is full and balance is needed.
@@ -10416,120 +11510,25 @@ impl<P: PageWriter> BtCursor<P> {
         // the transaction's already-staged page image directly in place and
         // shift only `[insert_at..old_len]` in the cell-pointer array instead
         // of cloning 4KB via `Arc::make_mut` and rewriting every pointer.
-        let (
-            leaf_page_no,
-            header_offset,
+        let Some(plan) = Self::plan_leaf_insert(
+            &mut self.stack[depth - 1],
+            self.usable_size,
+            insert_idx,
+            cell_data.len(),
+        )?
+        else {
+            return Ok(false);
+        };
+        let LeafInsertPlan {
             old_len,
             insert_at,
-            alloc_len,
             new_cell_offset,
             new_header,
             used_freeblock,
-        ) = {
-            let entry = &mut self.stack[depth - 1];
-            if !entry.header.page_type.is_leaf() {
-                return Err(FrankenError::internal(
-                    "try_insert_on_leaf requires a leaf stack entry",
-                ));
-            }
-            let leaf_page_no = entry.page_no;
-            let header_offset = cell::header_offset_for_page(leaf_page_no);
-            let content_offset = entry.header.content_offset(self.usable_size);
-            let old_len = entry.cell_pointers.len();
-            let insert_at = usize::from(insert_idx).min(old_len);
-            let ptr_array_end = header_offset
-                + usize::from(entry.header.page_type.header_size())
-                + (old_len + 1) * 2;
-            // SQLite format floor (bd-bfnlm): allocate at least
-            // MIN_CELL_ALLOCATION bytes per cell; sub-4-byte leaf-index cells
-            // carry padding inside their allocation.
-            let alloc_len = cell_data.len().max(cell::MIN_CELL_ALLOCATION);
-            if ptr_array_end > content_offset {
-                debug!(
-                    page_number = leaf_page_no.get(),
-                    requested_insert_idx = insert_idx,
-                    reason = "pointer_array_overlap",
-                    "leaf insert requires balance or compaction"
-                );
-                return Ok(false);
-            }
-            let mut used_freeblock = false;
-            let mut next_header = entry.header;
-            let new_cell_offset = if entry.header.first_freeblock != 0
-                && let Some(reused_offset) =
-                    Self::try_allocate_table_leaf_freeblock(entry, alloc_len, self.usable_size)?
-            {
-                used_freeblock = true;
-                next_header = entry.header;
-                reused_offset
-            } else if let Some(new_content_offset) = content_offset.checked_sub(alloc_len)
-                && ptr_array_end <= new_content_offset
-            {
-                next_header.cell_content_offset =
-                    u32::try_from(new_content_offset).map_err(|_| {
-                        FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "new leaf content offset {} exceeds u32 range on page {}",
-                                new_content_offset,
-                                leaf_page_no.get()
-                            ),
-                        }
-                    })?;
-                u16::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "new leaf cell offset {} exceeds u16 range on page {}",
-                        new_content_offset,
-                        leaf_page_no.get()
-                    ),
-                })?
-            } else {
-                debug!(
-                    page_number = leaf_page_no.get(),
-                    requested_insert_idx = insert_idx,
-                    reason = "content_underflow",
-                    "leaf insert requires balance or compaction"
-                );
-                return Ok(false);
-            };
-            next_header.cell_count =
-                u16::try_from(old_len + 1).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "leaf page {} cell count exceeds u16 range during insert",
-                        leaf_page_no.get()
-                    ),
-                })?;
-            (
-                leaf_page_no,
-                header_offset,
-                old_len,
-                insert_at,
-                alloc_len,
-                new_cell_offset,
-                next_header,
-                used_freeblock,
-            )
-        };
-
-        let ptr_array_start = header_offset + usize::from(new_header.page_type.header_size());
-        let old_ptr_end = ptr_array_start + old_len * 2;
-        let ins_off = ptr_array_start + insert_at * 2;
-        let new_cell_offset_usize = usize::from(new_cell_offset);
-        let mut rewrite = |page_bytes: &mut [u8]| {
-            page_bytes[new_cell_offset_usize..new_cell_offset_usize + cell_data.len()]
-                .copy_from_slice(cell_data);
-            if alloc_len > cell_data.len() {
-                // Zero any allocation padding past the encoded cell bytes so
-                // page images stay deterministic.
-                page_bytes
-                    [new_cell_offset_usize + cell_data.len()..new_cell_offset_usize + alloc_len]
-                    .fill(0);
-            }
-            if insert_at < old_len {
-                page_bytes.copy_within(ins_off..old_ptr_end, ins_off + 2);
-            }
-            page_bytes[ins_off..ins_off + 2].copy_from_slice(&new_cell_offset.to_be_bytes());
-            new_header.write(page_bytes, header_offset);
-        };
+            ..
+        } = plan;
+        let leaf_page_no = self.stack[depth - 1].page_no;
+        let mut rewrite = |page_bytes: &mut [u8]| plan.write(page_bytes, cell_data);
 
         let staged_image = if !used_freeblock {
             self.try_rewrite_top_page_in_staged_image(depth, leaf_page_no, &mut rewrite)
@@ -11209,7 +12208,7 @@ impl<P: PageWriter> BtCursor<P> {
                         self.stack.clear();
                         self.at_eof = true;
                         self.last_known_depth = Some(2);
-                        self.rightmost_leaf_cache = Some(RightmostLeafCacheEntry {
+                        self.set_rightmost_leaf_cache(RightmostLeafCacheEntry {
                             page_no: result.new_pgno,
                             rowid,
                             tree_depth: 2,
@@ -11308,7 +12307,7 @@ impl<P: PageWriter> BtCursor<P> {
                             self.stack.clear();
                             self.at_eof = true;
                             self.last_known_depth = Some(depth);
-                            self.rightmost_leaf_cache = Some(RightmostLeafCacheEntry {
+                            self.set_rightmost_leaf_cache(RightmostLeafCacheEntry {
                                 page_no: result.new_pgno,
                                 rowid,
                                 tree_depth: depth,
@@ -11344,7 +12343,7 @@ impl<P: PageWriter> BtCursor<P> {
                             .await?
                             {
                                 self.note_split_event();
-                                self.rightmost_leaf_cache = None;
+                                self.clear_rightmost_leaf_cache();
                                 rightmost_parent_split_outcome = Some(outcome);
                             }
                         }
@@ -12013,9 +13012,25 @@ impl<P: PageWriter> BtCursor<P> {
         Ok(())
     }
 
+    /// [`Self::try_rewrite_entry_page_in_staged_image`] for stack entry
+    /// `depth - 1`, whose page is `page_no`.
+    fn try_rewrite_top_page_in_staged_image(
+        &mut self,
+        depth: usize,
+        page_no: PageNumber,
+        rewrite: &mut dyn FnMut(&mut [u8]),
+    ) -> Option<PageData> {
+        Self::try_rewrite_entry_page_in_staged_image(
+            &mut self.pager,
+            &mut self.stack[depth - 1],
+            page_no,
+            rewrite,
+        )
+    }
+
     /// Applies `rewrite` to the transaction's staged image of `page_no`, the
-    /// page of stack entry `depth - 1`, when that staged image is the one the
-    /// entry shows, and returns the rewritten image for the entry.
+    /// page `entry` shows, when that staged image is the one the entry shows,
+    /// and returns the rewritten image for the entry.
     ///
     /// The images are compared by `PageData::image_token`, which clones keep
     /// and every mutable access replaces, so equal tokens mean equal bytes and
@@ -12029,13 +13044,12 @@ impl<P: PageWriter> BtCursor<P> {
     /// `None` when the transaction holds no unpublished staged image of the
     /// page or holds a different one; the entry then shows its page as before
     /// and the caller writes a rewritten copy through `write_page_data`.
-    fn try_rewrite_top_page_in_staged_image(
-        &mut self,
-        depth: usize,
+    fn try_rewrite_entry_page_in_staged_image(
+        pager: &mut P,
+        entry: &mut StackEntry,
         page_no: PageNumber,
         rewrite: &mut dyn FnMut(&mut [u8]),
     ) -> Option<PageData> {
-        let entry = &mut self.stack[depth - 1];
         let shown_token = entry.page_data.image_token();
         let mut shown = Some(std::mem::replace(
             &mut entry.page_data,
@@ -12050,31 +13064,244 @@ impl<P: PageWriter> BtCursor<P> {
             rewrite(staged.as_bytes_mut());
             rewritten = Some(staged.clone_shared());
         };
-        let ran = self
-            .pager
-            .try_mutate_staged_page_data(page_no, &mut rewrite_staged);
+        let ran = pager.try_mutate_staged_page_data(page_no, &mut rewrite_staged);
         if let Some(image) = rewritten {
             debug_assert!(ran, "a store that ran the rewrite must report it");
             return Some(image);
         }
         if let Some(page_data) = shown {
-            self.stack[depth - 1].page_data = page_data;
+            entry.page_data = page_data;
         }
         None
+    }
+
+    /// [`BtreeCursorOps::index_insert`] without waiting, for a key that goes
+    /// into a leaf with room, ahead of the index's last key, over pages the
+    /// transaction already holds (bd-9oroq).
+    ///
+    /// The descent is the insert seek's (`index_seek_for_insert`, lower-bound
+    /// bias) made over resident pages with the binary search the resident
+    /// seek uses (bd-mue5a), and it records the same point witness. The leaf
+    /// insert is planned and written as [`Self::try_insert_on_leaf`] plans and
+    /// writes it: in place when the transaction holds the leaf staged as the
+    /// image the descent read, and otherwise through
+    /// [`PageWriter::try_stage_resident_page_and_mutate_checked_sync`], which
+    /// takes the leaf's page lock as an awaited write does and journals the
+    /// leaf for an open savepoint.
+    ///
+    /// Returns `false`, having changed nothing, when b-tree tracing is on, a
+    /// page is not resident, the key or a compared cell spills to an overflow
+    /// page, the key equals an interior cell's, the key sorts after every key
+    /// in the index (the VDBE appends those from the cursor's position), or
+    /// the leaf has no room. When the store then refuses
+    /// the write it also returns `false`, having lost the cursor's position as
+    /// an awaited insert's seek loses it.
+    pub fn try_index_insert_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<bool> {
+        if self.is_table || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(false);
+        }
+        observe_cursor_cancellation(cx)?;
+        let mut cell_data = std::mem::take(&mut self.cell_buf);
+        let inserted = self.try_index_insert_resident_sync_with(cx, key, &mut cell_data);
+        self.cell_buf = cell_data;
+        inserted
+    }
+
+    /// The body of [`Self::try_index_insert_resident_sync`], encoding the
+    /// cell into `cell_data`.
+    fn try_index_insert_resident_sync_with(
+        &mut self,
+        cx: &Cx,
+        key: &[u8],
+        cell_data: &mut Vec<u8>,
+    ) -> Result<bool> {
+        if self.encode_index_leaf_cell_local_into(key, cell_data)? < key.len() {
+            return Ok(false);
+        }
+        let parsed_target = {
+            let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+            self.decode_index_key_for_compare(key)
+        };
+        // The path is built aside and becomes the cursor's stack only once
+        // the cell is written, so a decline leaves the cursor where it stood.
+        let mut path = CursorStack::new();
+        let mut current_page = self.root_page;
+        let (found, at_eof) = loop {
+            observe_cursor_cancellation(cx)?;
+            if path.len() >= BTREE_MAX_DEPTH as usize {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!("B-tree depth exceeds maximum of {}", BTREE_MAX_DEPTH),
+                });
+            }
+            let page_data = match self.pager.read_resident_btree_page_data(cx, current_page) {
+                Some(resident) => resident?,
+                None => return Ok(false),
+            };
+            self.note_page_visit(current_page);
+            let mut entry = self.stack_entry_for_page(current_page, page_data)?;
+            if entry.header.page_type.is_table() {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "index_seek called on table page (type {:?}, page {}, root {}): \
+                         cursor is_table flag likely incorrect",
+                        entry.header.page_type, current_page, self.root_page
+                    ),
+                });
+            }
+            let is_leaf = entry.header.page_type.is_leaf();
+            let Some(search) = self.try_binary_search_index_page_local(
+                cx,
+                &entry,
+                key,
+                parsed_target.as_deref(),
+                IndexSeekBias::LowerBound,
+            )?
+            else {
+                return Ok(false);
+            };
+            match search {
+                BinarySearchResult::Found(idx) if is_leaf => {
+                    entry.cell_idx = idx;
+                    path.push(entry);
+                    break (true, false);
+                }
+                // The awaited insert descends to the right subtree's leftmost
+                // leaf; equal index keys are rare enough to leave it that.
+                BinarySearchResult::Found(_) => return Ok(false),
+                BinarySearchResult::NotFound(idx) if is_leaf => {
+                    if idx < entry.header.cell_count {
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (false, false);
+                    }
+                    // Past the leaf's last key: the insert seek keeps the
+                    // path on this leaf and marks EOF.
+                    entry.cell_idx = entry.header.cell_count.saturating_sub(1);
+                    path.push(entry);
+                    break (false, true);
+                }
+                BinarySearchResult::NotFound(idx) => {
+                    let child = Self::read_interior_child_inline(&entry, idx)?;
+                    entry.cell_idx = idx;
+                    path.push(entry);
+                    current_page = child;
+                }
+            }
+        };
+        let Some((leaf, ancestors)) = path.split_last() else {
+            return Ok(false);
+        };
+        // `insert_seek_is_past_rightmost_key` on this path.
+        if at_eof
+            && (leaf.page_no == self.root_page || !ancestors.is_empty())
+            && ancestors
+                .iter()
+                .all(|entry| entry.cell_idx == entry.header.cell_count)
+        {
+            return Ok(false);
+        }
+        let insert_idx = {
+            let at = if at_eof {
+                leaf.header.cell_count
+            } else {
+                leaf.cell_idx
+            };
+            if found { at.saturating_add(1) } else { at }
+        };
+        let Some(leaf) = path.last_mut() else {
+            return Ok(false);
+        };
+        // An index leaf's freeblocks are never reused (the allocator takes
+        // them on table leaves only), so planning leaves the entry as read.
+        let Some(plan) =
+            Self::plan_leaf_insert(leaf, self.usable_size, insert_idx, cell_data.len())?
+        else {
+            return Ok(false);
+        };
+        debug_assert!(!plan.used_freeblock, "index leaves allocate from the gap");
+        let leaf_page_no = leaf.page_no;
+
+        // The cursor's old position may hold this leaf's staged image, which
+        // would then change by copy instead of in place.
+        self.stack.clear();
+        self.clear_seek_cache();
+        let mut write = |page_bytes: &mut [u8]| plan.write(page_bytes, cell_data);
+        let image = if let Some(image) = Self::try_rewrite_entry_page_in_staged_image(
+            &mut self.pager,
+            leaf,
+            leaf_page_no,
+            &mut write,
+        ) {
+            image
+        } else {
+            // First touch: the store copies its resident image of the leaf
+            // into the write set, refusing when that image is not the bytes
+            // the plan was made from.
+            let shown = leaf.page_data.as_bytes();
+            let mut is_shown =
+                |source: &[u8]| std::ptr::eq(source.as_ptr(), shown.as_ptr()) || source == shown;
+            match self.pager.try_stage_resident_page_and_mutate_checked_sync(
+                cx,
+                leaf_page_no,
+                &mut is_shown,
+                &mut write,
+            ) {
+                Ok(true) => {}
+                // The awaited insert repeats the write and reports its error.
+                Ok(false) | Err(_) => return Ok(false),
+            }
+            match self.pager.read_resident_btree_page_data(cx, leaf_page_no) {
+                Some(Ok(image)) => image,
+                _ => {
+                    let mut image = leaf.page_data.clone();
+                    plan.write(image.as_bytes_mut(), cell_data);
+                    image
+                }
+            }
+        };
+        leaf.header = plan.new_header;
+        leaf.cell_pointers
+            .insert(plan.insert_at, plan.new_cell_offset);
+        leaf.mutation_counter = Self::page_mutation_counter(&image);
+        leaf.page_data = image;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            leaf.cell_idx = plan.insert_at as u16;
+        }
+        self.stack = path;
+        self.at_eof = false;
+        self.cached_leaf_image = CachedLeafImage::None;
+        self.last_index_insert_past_rightmost = false;
+        self.record_point_witness(
+            cx,
+            WitnessKey::Cell {
+                btree_root: self.root_page,
+                leaf_page: leaf_page_no,
+                tag: Self::cell_tag_from_index_key(key),
+            },
+        );
+        self.last_known_depth = Some(self.stack.len());
+        instrumentation::set_depth_gauge(self.stack.len());
+        instrumentation::record_operation(BtreeOpType::Insert);
+        instrumentation::record_no_split_reuse_hit();
+        self.bump_row_image_epoch();
+        Ok(true)
     }
 
     /// The plain delete of a table-leaf cell, without waiting
     /// (bd-w4pr1.13.20, lever SD).
     ///
     /// Runs when the cursor stands on a cell of a table leaf it reached from
-    /// the root, the leaf is compact with descending pointers, the cell is
-    /// neither the leaf's only nor its last one and has no overflow chain,
-    /// b-tree tracing is off, and the store holds the leaf staged as the very
-    /// image the cursor shows. The leaf then ends byte for byte as the compact
-    /// descending branch of [`Self::remove_table_cell_from_leaf_deferred`]
-    /// leaves it (only the pointers from the removed index on are written; the
-    /// others are the same there too), and the cursor stands on the removed
-    /// cell's successor, as [`BtreeCursorOps::delete`] leaves it.
+    /// the root, the leaf is compact, the cell is neither the leaf's only nor
+    /// its last one and has no overflow chain, b-tree tracing is off, and the
+    /// store holds the leaf staged as the very image the cursor shows. The leaf
+    /// then ends byte for byte as the compact branches of
+    /// [`Self::remove_table_cell_from_leaf_deferred`] leave it (with descending
+    /// pointers only those from the removed index on are written; the others
+    /// are the same there too; other orders go through
+    /// [`Self::try_remove_compact_leaf_cell_in_staged_image`]), and the cursor
+    /// stands on the removed cell's successor, as [`BtreeCursorOps::delete`]
+    /// leaves it.
     ///
     /// Returns `false`, having changed nothing, in every other case. Those
     /// take the ordinary delete, which balances a drained leaf, repairs the
@@ -12106,9 +13333,13 @@ impl<P: PageWriter> BtCursor<P> {
         let content_offset = header.content_offset(self.usable_size);
         let known_descending = self.cached_leaf_image
             == CachedLeafImage::DescendingDelete(leaf_page_no, top.page_data.image_token());
-        if usize::from(top.cell_pointers[cell_count - 1]) != content_offset
-            || !(known_descending || cell_ptrs_are_descending(&top.cell_pointers))
-        {
+        if !(known_descending || cell_ptrs_are_descending(&top.cell_pointers)) {
+            // A reinsert puts its cell at the top of the cell area and its
+            // pointer mid-array, so a delete-and-reinsert workload's leaves
+            // stop descending after their first reinsert (bd-gr02y).
+            return self.try_remove_compact_leaf_cell_in_staged_image(depth, false, None);
+        }
+        if usize::from(top.cell_pointers[cell_count - 1]) != content_offset {
             return false;
         }
         match self.parse_cell_at_uncached(top, top.cell_idx) {
@@ -12197,6 +13428,189 @@ impl<P: PageWriter> BtCursor<P> {
         true
     }
 
+    /// Removes the cell the cursor stands on from the leaf at `depth`, table
+    /// or index, as [`plan_compact_leaf_removal`] plans it, in the
+    /// transaction's staged image of the leaf (bd-gr02y).
+    ///
+    /// The caller has checked that the entry is a leaf reached from the root,
+    /// its cell count matches its pointers, it has no freeblock or fragmented
+    /// byte, and the cell is neither its only nor its last one; `ptrs_descend`
+    /// says whether its pointers descend. The bytes written are the ones the
+    /// awaited delete of that page type writes (the table delete's compact
+    /// move, or the index delete's in `remove_cell_from_leaf`), scrubbing
+    /// included, and the cursor ends on the removed cell's successor in the
+    /// same leaf. With `first_touch`, a leaf the transaction has not staged is
+    /// staged from its resident image when that is the image the cursor shows.
+    ///
+    /// `false`, having changed nothing, when the lowest cell is not at the
+    /// content offset, the cell has an overflow chain, the planner declines or
+    /// finds the page malformed (the awaited delete rebuilds or reports it),
+    /// or the store refuses.
+    fn try_remove_compact_leaf_cell_in_staged_image(
+        &mut self,
+        depth: usize,
+        ptrs_descend: bool,
+        first_touch: Option<&Cx>,
+    ) -> bool {
+        let top = &self.stack[depth - 1];
+        let header = top.header;
+        let delete_idx = usize::from(top.cell_idx);
+        let lowest_ptr = if ptrs_descend {
+            top.cell_pointers.last().copied()
+        } else {
+            top.cell_pointers.iter().copied().min()
+        };
+        if lowest_ptr.map(usize::from) != Some(header.content_offset(self.usable_size)) {
+            return false;
+        }
+        match self.parse_cell_at_uncached(top, top.cell_idx) {
+            Ok(cell_ref) if cell_ref.overflow_page.is_none() => {}
+            _ => return false,
+        }
+        let leaf_page_no = top.page_no;
+        let header_offset = cell::header_offset_for_page(leaf_page_no);
+        let ptr_array_end = header_offset
+            + usize::from(header.page_type.header_size())
+            + (top.cell_pointers.len() - 1) * 2;
+        let mut ptrs = take_pooled_cell_pointers();
+        ptrs.extend_from_slice(&top.cell_pointers);
+        let mut new_header = header;
+        let plan = match plan_compact_leaf_removal(
+            &mut ptrs,
+            &mut new_header,
+            delete_idx,
+            ptrs_descend,
+            self.usable_size,
+            ptr_array_end,
+            leaf_page_no,
+        ) {
+            Ok(Some(plan)) => plan,
+            Ok(None) | Err(_) => {
+                recycle_cell_pointers(ptrs);
+                return false;
+            }
+        };
+        let scrub_cells = self.pager.secure_delete_mode().scrubs_cells();
+        let is_table = self.is_table;
+        let image = {
+            let mut rewrite = |page: &mut [u8]| {
+                if plan.old_content_offset < plan.removed_cell {
+                    page.copy_within(
+                        plan.old_content_offset..plan.removed_cell,
+                        plan.new_content_offset,
+                    );
+                }
+                new_header.write(page, header_offset);
+                cell::write_cell_pointers(page, header_offset, &new_header, &ptrs);
+                // The awaited table delete scrubs the interval the cells left,
+                // the awaited index delete everything past the pointer array.
+                if scrub_cells {
+                    if is_table {
+                        page[plan.old_content_offset..plan.new_content_offset].fill(0);
+                    } else if plan.new_content_offset > ptr_array_end {
+                        page[ptr_array_end..plan.new_content_offset].fill(0);
+                    }
+                }
+            };
+            if let Some(image) = Self::try_rewrite_entry_page_in_staged_image(
+                &mut self.pager,
+                &mut self.stack[depth - 1],
+                leaf_page_no,
+                &mut rewrite,
+            ) {
+                Some(image)
+            } else if let Some(cx) = first_touch {
+                let shown = self.stack[depth - 1].page_data.as_bytes();
+                let mut is_shown = |source: &[u8]| {
+                    std::ptr::eq(source.as_ptr(), shown.as_ptr()) || source == shown
+                };
+                match self.pager.try_stage_resident_page_and_mutate_checked_sync(
+                    cx,
+                    leaf_page_no,
+                    &mut is_shown,
+                    &mut rewrite,
+                ) {
+                    Ok(true) => match self.pager.read_resident_btree_page_data(cx, leaf_page_no) {
+                        Some(Ok(image)) => Some(image),
+                        _ => {
+                            let mut image = self.stack[depth - 1].page_data.clone();
+                            rewrite(image.as_bytes_mut());
+                            Some(image)
+                        }
+                    },
+                    // The awaited delete repeats the write and reports its error.
+                    Ok(false) | Err(_) => None,
+                }
+            } else {
+                None
+            }
+        };
+        let Some(image) = image else {
+            recycle_cell_pointers(ptrs);
+            return false;
+        };
+        let top = &mut self.stack[depth - 1];
+        recycle_cell_pointers(std::mem::replace(&mut top.cell_pointers, ptrs));
+        top.header = new_header;
+        top.mutation_counter = Self::page_mutation_counter(&image);
+        top.page_data = image;
+        self.at_eof = false;
+        self.cached_leaf_image = CachedLeafImage::None;
+
+        // What `with_btree_op` and `delete` do around the ordinary delete.
+        instrumentation::record_operation(BtreeOpType::Delete);
+        self.clear_rightmost_leaf_cache();
+        self.clear_seek_cache();
+        self.last_known_depth = Some(depth);
+        instrumentation::set_depth_gauge(depth);
+        self.bump_row_image_epoch();
+        true
+    }
+
+    /// The VDBE's `IdxDelete` of a key without waiting (bd-gr02y): the seek
+    /// [`BtreeCursorOps::index_move_to`] makes, over resident pages
+    /// ([`Self::try_index_move_to_resident`], lower bound), then the
+    /// [`BtreeCursorOps::delete`] of the entry it finds, made in place in the
+    /// transaction's staged image of the leaf, or by staging the leaf's
+    /// resident image on its first write.
+    ///
+    /// `Ok(Some(true))`: the entry is gone and the cursor stands on its
+    /// successor in the same leaf. `Ok(Some(false))`: every page was resident,
+    /// the key is not in the index, nothing changed, and the cursor stands
+    /// where the waiting seek leaves it. `Ok(None)` declines: a page not
+    /// resident, a table b-tree, tracing, a match on an interior page or on a
+    /// leaf's only or last cell, a cell with an overflow chain, a leaf with a
+    /// freeblock or fragmented bytes, or a store that refuses. The seek may
+    /// then have moved the cursor, and the awaited arm's own seek moves it
+    /// again.
+    pub fn try_index_delete_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<Option<bool>> {
+        let Some(seek) = self.try_index_move_to_resident(cx, key, false)? else {
+            return Ok(None);
+        };
+        if !seek.is_found() {
+            return Ok(Some(false));
+        }
+        let depth = self.stack.len();
+        if depth == 0 || self.at_eof || self.stack[0].page_no != self.root_page {
+            return Ok(None);
+        }
+        let top = &self.stack[depth - 1];
+        let header = top.header;
+        let cell_count = top.cell_pointers.len();
+        if header.page_type != cell::BtreePageType::LeafIndex
+            || header.first_freeblock != 0
+            || header.fragmented_free_bytes != 0
+            || cell_count != usize::from(header.cell_count)
+            || usize::from(top.cell_idx) + 1 >= cell_count
+        {
+            return Ok(None);
+        }
+        let ptrs_descend = cell_ptrs_are_descending(&top.cell_pointers);
+        Ok(self
+            .try_remove_compact_leaf_cell_in_staged_image(depth, ptrs_descend, Some(cx))
+            .then_some(true))
+    }
+
     async fn remove_table_cell_from_leaf_deferred(&mut self, cx: &Cx) -> Result<(PageNumber, u16)> {
         let depth = self.stack.len();
         if depth == 0 || self.at_eof {
@@ -12270,187 +13684,21 @@ impl<P: PageWriter> BtCursor<P> {
         // Every check that can refuse the delete runs before any page byte
         // changes: the compact branches only plan the move, which may then be
         // made in the transaction's own staged image of the leaf.
-        let rewrite = if compact_cell_area && ptrs_descend {
-            let deleted_ptr = usize::from(ptrs[delete_idx]);
-            let deleted_upper = if delete_idx == 0 {
-                self.usable_size as usize
-            } else {
-                usize::from(ptrs[delete_idx - 1])
-            };
-            if deleted_ptr >= deleted_upper {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "compact table leaf cell offsets are not monotone".to_owned(),
-                });
-            }
-            let deleted_size = deleted_upper - deleted_ptr;
-            let old_content_offset = header.content_offset(self.usable_size);
-            if old_content_offset > deleted_ptr {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "compact table leaf content offset exceeds deleted cell".to_owned(),
-                });
-            }
-            let new_content_offset =
-                old_content_offset
-                    .checked_add(deleted_size)
-                    .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                        detail: "table leaf cell size overflow during delete defragmentation"
-                            .to_owned(),
-                    })?;
-            if new_content_offset > self.usable_size as usize || new_content_offset < ptr_array_end
-            {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "table leaf cell content overlaps pointer array during delete defragmentation"
-                        .to_owned(),
-                });
-            }
-
-            // The cells below the removed one move up by its size. Their
-            // pointers follow it in the array and are all lower than it (the
-            // order was checked above), so each raised pointer stays below
-            // `deleted_upper`, itself a pointer or the usable size: none can
-            // leave the u16 range. Converting each pointer separately cost
-            // 2,300 instructions per delete on a 150-cell leaf.
-            let pointer_shift =
-                u16::try_from(deleted_size).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf cell size {} exceeds u16 range on page {}",
-                        deleted_size,
-                        leaf_page_no.get()
-                    ),
-                })?;
-            for ptr_slot in &mut ptrs[delete_idx + 1..] {
-                *ptr_slot += pointer_shift;
-            }
-            ptrs.remove(delete_idx);
-            header.first_freeblock = 0;
-            header.fragmented_free_bytes = 0;
-            header.cell_content_offset =
-                u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf cell content offset {} exceeds u32 range on page {}",
-                        new_content_offset,
-                        leaf_page_no.get()
-                    ),
-                })?;
-
-            header.cell_count =
-                u16::try_from(ptrs.len()).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf page {} cell count exceeds u16 range during delete",
-                        leaf_page_no.get()
-                    ),
-                })?;
-
-            TableLeafDeleteRewrite::CompactMove {
-                old_content_offset,
-                removed_offset: deleted_ptr,
-                new_content_offset,
-            }
-        } else if compact_cell_area && self.usable_size <= 4096 {
-            let deleted_ptr = usize::from(ptrs[delete_idx]);
-
-            // Compact table leaves have a contiguous physical cell-content
-            // interval. The deleted cell's byte extent is bounded by the next
-            // higher physical cell pointer (or the usable page end), independent
-            // of logical/key pointer order. Updates often disturb pointer order,
-            // so use this linear physical-neighbor scan instead of sorting all
-            // cell pointers just to recover the same interval.
-            let mut seen_offsets = [0_u64; 64];
-            let mut deleted_upper = self.usable_size as usize;
-            for (idx, &off) in ptrs.iter().enumerate() {
-                let ptr = usize::from(off);
-                if ptr >= self.usable_size as usize {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: "compact table leaf cell offset exceeds usable page size"
-                            .to_owned(),
-                    });
-                }
-                let seen_word = &mut seen_offsets[ptr / 64];
-                let seen_bit = 1_u64 << (ptr % 64);
-                if (*seen_word & seen_bit) != 0 {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail:
-                            "compact table leaf cell offsets are not monotone: duplicate offset"
-                                .to_owned(),
-                    });
-                }
-                *seen_word |= seen_bit;
-
-                if idx != delete_idx && ptr > deleted_ptr && ptr < deleted_upper {
-                    deleted_upper = ptr;
-                }
-            }
-
-            if deleted_ptr >= deleted_upper {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "compact table leaf cell offsets are not monotone".to_owned(),
-                });
-            }
-            let deleted_size = deleted_upper - deleted_ptr;
-            let old_content_offset = header.content_offset(self.usable_size);
-            if old_content_offset > deleted_ptr {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "compact table leaf content offset exceeds deleted cell".to_owned(),
-                });
-            }
-            let new_content_offset =
-                old_content_offset
-                    .checked_add(deleted_size)
-                    .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                        detail: "table leaf cell size overflow during delete defragmentation"
-                            .to_owned(),
-                    })?;
-            if new_content_offset > self.usable_size as usize || new_content_offset < ptr_array_end
-            {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "table leaf cell content overlaps pointer array during delete defragmentation"
-                        .to_owned(),
-                });
-            }
-            for ptr_slot in &mut ptrs {
-                let ptr = usize::from(*ptr_slot);
-                if ptr < deleted_ptr {
-                    let adjusted = ptr.checked_add(deleted_size).ok_or_else(|| {
-                        FrankenError::DatabaseCorrupt {
-                            detail: "table leaf cell offset overflow during delete".to_owned(),
-                        }
-                    })?;
-                    *ptr_slot =
-                        u16::try_from(adjusted).map_err(|_| FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "table leaf cell offset {} exceeds u16 range on page {}",
-                                adjusted,
-                                leaf_page_no.get()
-                            ),
-                        })?;
-                }
-            }
-
-            ptrs.remove(delete_idx);
-            header.first_freeblock = 0;
-            header.fragmented_free_bytes = 0;
-            header.cell_content_offset =
-                u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf cell content offset {} exceeds u32 range on page {}",
-                        new_content_offset,
-                        leaf_page_no.get()
-                    ),
-                })?;
-
-            header.cell_count =
-                u16::try_from(ptrs.len()).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf page {} cell count exceeds u16 range during delete",
-                        leaf_page_no.get()
-                    ),
-                })?;
-
-            TableLeafDeleteRewrite::CompactMove {
-                old_content_offset,
-                removed_offset: deleted_ptr,
-                new_content_offset,
-            }
+        let compact_move = if compact_cell_area {
+            plan_compact_leaf_removal(
+                &mut ptrs,
+                &mut header,
+                delete_idx,
+                ptrs_descend,
+                self.usable_size,
+                ptr_array_end,
+                leaf_page_no,
+            )?
+        } else {
+            None
+        };
+        let rewrite = if let Some(plan) = compact_move {
+            TableLeafDeleteRewrite::CompactMove(plan)
         } else {
             let mut page_data = self.stack[depth - 1].page_data.clone();
             let mut cells_to_move = std::mem::take(&mut self.defrag_cells_scratch);
@@ -12565,20 +13813,18 @@ impl<P: PageWriter> BtCursor<P> {
         };
 
         let (refreshed_page_data, page_to_write) = match rewrite {
-            TableLeafDeleteRewrite::CompactMove {
-                old_content_offset,
-                removed_offset,
-                new_content_offset,
-            } => {
+            TableLeafDeleteRewrite::CompactMove(plan) => {
                 let mut move_cells = |page_bytes: &mut [u8]| {
-                    if old_content_offset < removed_offset {
-                        page_bytes
-                            .copy_within(old_content_offset..removed_offset, new_content_offset);
+                    if plan.old_content_offset < plan.removed_cell {
+                        page_bytes.copy_within(
+                            plan.old_content_offset..plan.removed_cell,
+                            plan.new_content_offset,
+                        );
                     }
                     header.write(page_bytes, header_offset);
                     cell::write_cell_pointers(page_bytes, header_offset, &header, &ptrs);
                     if scrub_cells {
-                        page_bytes[old_content_offset..new_content_offset].fill(0);
+                        page_bytes[plan.old_content_offset..plan.new_content_offset].fill(0);
                     }
                 };
                 if let Some(rewritten) =
@@ -12710,12 +13956,72 @@ impl<P: PageWriter> BtCursor<P> {
             self.defrag_ptrs_scratch = ptrs;
             return Err(err);
         }
-        ptrs.remove(delete_idx);
 
-        // Defragment the page to reclaim the space used by the deleted cell.
-        // This avoids maintaining a complex freeblock list and keeps fragmented_free_bytes at 0.
+        // Reclaim the deleted cell's space by compacting the page, so it keeps
+        // no freeblock list and fragmented_free_bytes stays 0.
         let ptr_array_end =
-            header_offset + usize::from(header.page_type.header_size()) + ptrs.len() * 2;
+            header_offset + usize::from(header.page_type.header_size()) + (ptrs.len() - 1) * 2;
+        let scrub_cells = self.pager.secure_delete_mode().scrubs_cells();
+
+        // A compact page (bd-nbmnl): only the cells below the removed one move,
+        // as one block, which is the page the defragmentation below would
+        // write. Index keys arrive out of order, so an index leaf's pointers
+        // rarely descend and take the physical-neighbor scan.
+        let no_free_gaps = header.first_freeblock == 0 && header.fragmented_free_bytes == 0;
+        let ptrs_descend = no_free_gaps && cell_ptrs_are_descending(&ptrs);
+        let lowest_ptr = if ptrs_descend {
+            ptrs.last().copied()
+        } else {
+            ptrs.iter().copied().min()
+        };
+        let compact_cell_area = no_free_gaps
+            && lowest_ptr.is_some_and(|lowest| {
+                usize::from(lowest) == header.content_offset(self.usable_size)
+            });
+        let compact_move = if compact_cell_area {
+            match plan_compact_leaf_removal(
+                &mut ptrs,
+                &mut header,
+                delete_idx,
+                ptrs_descend,
+                self.usable_size,
+                ptr_array_end,
+                leaf_page_no,
+            ) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    self.defrag_ptrs_scratch = ptrs;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(plan) = compact_move {
+            let page_bytes = page_data.as_bytes_mut();
+            if plan.old_content_offset < plan.removed_cell {
+                page_bytes.copy_within(
+                    plan.old_content_offset..plan.removed_cell,
+                    plan.new_content_offset,
+                );
+            }
+            if scrub_cells && plan.new_content_offset > ptr_array_end {
+                page_bytes[ptr_array_end..plan.new_content_offset].fill(0);
+            }
+            header.write(page_bytes, header_offset);
+            cell::write_cell_pointers(page_bytes, header_offset, &header, &ptrs);
+            return self
+                .finish_leaf_cell_removal(
+                    cx,
+                    leaf_page_no,
+                    page_data,
+                    ptrs,
+                    delete_idx,
+                    overflow_head,
+                )
+                .await;
+        }
+        ptrs.remove(delete_idx);
 
         // OPT-A4: reuse the cursor-owned cells-to-move scratch; clear keeps
         // the backing allocation.
@@ -12785,8 +14091,7 @@ impl<P: PageWriter> BtCursor<P> {
 
             // Both secure modes erase the removed key and the stale copies
             // left behind by compaction on this already-modified page.
-            if self.pager.secure_delete_mode().scrubs_cells() && new_content_offset > ptr_array_end
-            {
+            if scrub_cells && new_content_offset > ptr_array_end {
                 page_bytes[ptr_array_end..new_content_offset].fill(0);
             }
 
@@ -12801,12 +14106,29 @@ impl<P: PageWriter> BtCursor<P> {
             header.write(page_bytes, header_offset);
             cell::write_cell_pointers(page_bytes, header_offset, &header, &ptrs);
         }
+        self.defrag_cells_scratch = cells_to_move;
+        self.finish_leaf_cell_removal(cx, leaf_page_no, page_data, ptrs, delete_idx, overflow_head)
+            .await
+    }
+
+    /// Writes the leaf a delete rewrote, gives the pointer scratch back, moves
+    /// the cursor to the entry after the removed one (or EOF), then frees the
+    /// removed cell's overflow chain.
+    async fn finish_leaf_cell_removal(
+        &mut self,
+        cx: &Cx,
+        leaf_page_no: PageNumber,
+        page_data: PageData,
+        ptrs: Vec<u16>,
+        delete_idx: usize,
+        overflow_head: Option<PageNumber>,
+    ) -> Result<(PageNumber, u16)> {
+        let depth = self.stack.len();
         let write_result = self
             .pager
             .write_page_data(cx, leaf_page_no, page_data)
             .await;
         self.defrag_ptrs_scratch = ptrs;
-        self.defrag_cells_scratch = cells_to_move;
         write_result?;
 
         // Refresh the stack entry.
@@ -13390,6 +14712,84 @@ impl<P: PageWriter> BtCursor<P> {
     /// without awaiting; returns `Ok(false)` without changing tree bytes on any
     /// cache miss, stale token, unstaged page, full leaf, or overflow payload so
     /// callers fall back cleanly to the async insert path.
+    fn plan_table_leaf_local_append(
+        usable_size: u32,
+        leaf_page_no: PageNumber,
+        header: &BtreePageHeader,
+        rowid: i64,
+        payload_byte_len: usize,
+    ) -> Result<Option<TableLeafLocalAppendPlan>> {
+        let payload_size = u32::try_from(payload_byte_len).map_err(|_| FrankenError::TooBig)?;
+        let local_size =
+            cell::local_payload_size(payload_size, usable_size, cell::BtreePageType::LeafTable)
+                as usize;
+        if local_size < payload_byte_len {
+            return Ok(None);
+        }
+
+        let mut payload_varint = [0u8; 9];
+        let payload_len = write_varint(&mut payload_varint, u64::from(payload_size));
+        let mut rowid_varint = [0u8; 9];
+        let rowid_len = write_varint(&mut rowid_varint, u64::from_ne_bytes(rowid.to_ne_bytes()));
+        let cell_len = payload_len + rowid_len + payload_byte_len;
+
+        let header_offset = cell::header_offset_for_page(leaf_page_no);
+        let insert_idx = header.cell_count;
+        let content_offset = header.content_offset(usable_size);
+        let Some(new_content_offset) = content_offset.checked_sub(cell_len) else {
+            return Ok(None);
+        };
+
+        let ptr_array_end = header_offset
+            + usize::from(header.page_type.header_size())
+            + (usize::from(insert_idx) + 1) * 2;
+        if ptr_array_end > new_content_offset {
+            return Ok(None);
+        }
+
+        let new_cell_offset =
+            u16::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "new leaf cell offset {} exceeds u16 range on page {}",
+                    new_content_offset,
+                    leaf_page_no.get()
+                ),
+            })?;
+        let new_cell_count =
+            insert_idx
+                .checked_add(1)
+                .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "leaf page {} cell count overflow while appending",
+                        leaf_page_no.get()
+                    ),
+                })?;
+        let ptr_offset = header_offset
+            + usize::from(header.page_type.header_size())
+            + usize::from(insert_idx) * 2;
+
+        let mut updated_header = *header;
+        updated_header.cell_count = new_cell_count;
+        updated_header.cell_content_offset =
+            u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "new leaf content offset {} exceeds u32 range on page {}",
+                    new_content_offset,
+                    leaf_page_no.get()
+                ),
+            })?;
+        Ok(Some(TableLeafLocalAppendPlan {
+            updated_header,
+            new_cell_offset,
+            new_content_offset,
+            ptr_offset,
+            payload_varint,
+            payload_len,
+            rowid_varint,
+            rowid_len,
+        }))
+    }
+
     pub fn try_table_append_in_staged_rightmost_leaf(
         &mut self,
         cx: &Cx,
@@ -13400,18 +14800,79 @@ impl<P: PageWriter> BtCursor<P> {
             return Ok(false);
         }
         observe_cursor_cancellation(cx)?;
-        let Some(mut cached) = self.rightmost_leaf_cache.take() else {
+
+        if let Some(mut hint) = self.rightmost_leaf_cache.take_staged() {
+            if rowid <= hint.rowid || self.pager.write_epoch() != Some(hint.write_epoch) {
+                self.stack.clear();
+                self.at_eof = true;
+                return Ok(false);
+            }
+            let Some(plan) = Self::plan_table_leaf_local_append(
+                self.usable_size,
+                hint.page_no,
+                &hint.header,
+                rowid,
+                payload.len(),
+            )?
+            else {
+                self.stack.clear();
+                self.at_eof = true;
+                return Ok(false);
+            };
+            let header_offset = cell::header_offset_for_page(hint.page_no);
+            let min_page_len = usize::try_from(self.usable_size).unwrap_or(usize::MAX);
+            let expected_header = hint.header;
+            let mutate_start = instrumentation::profile_start();
+            let mutated =
+                self.pager
+                    .try_mutate_staged_page_bytes_sync(hint.page_no, &mut |page_bytes| {
+                        if page_bytes.len() < min_page_len
+                            || BtreePageHeader::parse(page_bytes, header_offset).ok()
+                                != Some(expected_header)
+                        {
+                            return false;
+                        }
+                        plan.write_into_page(page_bytes, header_offset, payload);
+                        true
+                    });
+            if !mutated {
+                self.stack.clear();
+                self.at_eof = true;
+                return Ok(false);
+            }
+            instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
+            self.last_insert_rowid = Some(rowid);
+            self.last_known_depth = Some(usize::try_from(hint.tree_depth).unwrap_or(1));
+            if let Some(write_epoch) = self.pager.write_epoch() {
+                hint.rowid = rowid;
+                hint.header = plan.updated_header;
+                hint.write_epoch = write_epoch;
+                self.rightmost_leaf_cache.set_staged(hint);
+            }
+            self.stack.clear();
+            self.at_eof = true;
+            self.cached_leaf_image = CachedLeafImage::None;
+            self.clear_seek_cache();
+            self.clear_cell_slot_caches();
+            self.record_range_page_witness(cx, hint.page_no);
+            self.note_page_visit(hint.page_no);
+            instrumentation::record_operation(BtreeOpType::Insert);
+            self.bump_row_image_epoch();
+            return Ok(true);
+        }
+
+        let Some(mut cached) = self.rightmost_leaf_cache.take_cached_box() else {
             return Ok(false);
         };
         if rowid <= cached.rowid {
-            self.rightmost_leaf_cache = Some(cached);
+            self.rightmost_leaf_cache.set_cached_box(cached);
             return Ok(false);
         }
         let appended =
             match self.try_append_in_staged_image_of_cached_leaf(&mut cached, rowid, payload)? {
                 StagedLeafAppend::Ran(Some(appended)) => appended,
                 StagedLeafAppend::Ran(None) | StagedLeafAppend::NotStaged => {
-                    self.rightmost_leaf_cache = Some(cached);
+                    self.rightmost_leaf_cache.set_cached_box(cached);
                     return Ok(false);
                 }
                 StagedLeafAppend::StaleToken => {
@@ -13452,10 +14913,170 @@ impl<P: PageWriter> BtCursor<P> {
             });
         }
         self.at_eof = false;
-        self.rightmost_leaf_cache = Some(cached);
+        self.rightmost_leaf_cache.set_cached_box(cached);
         self.cached_leaf_image = CachedLeafImage::None;
         self.clear_seek_cache();
         self.clear_cell_slot_caches();
+        self.record_range_page_witness(cx, leaf_page_no);
+        self.note_page_visit(leaf_page_no);
+        instrumentation::record_operation(BtreeOpType::Insert);
+        self.bump_row_image_epoch();
+        Ok(true)
+    }
+
+    /// Synchronous first-touch rightmost-leaf append for a freshly opened table
+    /// cursor whose root-to-rightmost-leaf pages are already resident in the
+    /// pager cache (`bd-ih8ak` Lever 4 v2).
+    ///
+    /// Returns `Ok(true)` once the new cell is staged via
+    /// [`PageWriter::try_write_page_data_sync`] and cursor state (including
+    /// `rightmost_leaf_cache`) is updated. Returns `Ok(false)` with zero
+    /// persistent or cursor-state mutation on any cache miss, non-append rowid,
+    /// overflow payload, full/defragment-needed leaf, or contended page lock so
+    /// the caller falls back cleanly to async `table_insert`.
+    pub fn try_table_append_resident_first_touch_sync(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        if !self.is_table || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(false);
+        }
+        observe_cursor_cancellation(cx)?;
+
+        const MAX_DESCEND_DEPTH: usize = 20;
+        let mut pgno = self.root_page;
+        let mut interior_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        let mut depth = 0_usize;
+        let min_page_len = usize::try_from(self.usable_size).unwrap_or(usize::MAX);
+
+        let (leaf_page_no, leaf_header, rowid_is_strictly_greater) = loop {
+            depth += 1;
+            if depth > MAX_DESCEND_DEPTH {
+                return Ok(false);
+            }
+            let header_offset = cell::header_offset_for_page(pgno);
+            let mut step: Option<(BtreePageHeader, Option<bool>)> = None;
+            let Some(visit_res) =
+                self.pager
+                    .try_visit_resident_btree_page_bytes(cx, pgno, &mut |bytes| {
+                        if bytes.len() < min_page_len {
+                            return;
+                        }
+                        let Ok(header) = BtreePageHeader::parse(bytes, header_offset) else {
+                            return;
+                        };
+                        match header.page_type {
+                            BtreePageType::InteriorTable => {
+                                step = Some((header, None));
+                            }
+                            BtreePageType::LeafTable => {
+                                let greater = if header.cell_count == 0 {
+                                    depth == 1
+                                } else {
+                                    let last_ptr_off = header_offset
+                                        + usize::from(header.page_type.header_size())
+                                        + (usize::from(header.cell_count) - 1) * 2;
+                                    bytes
+                                        .get(last_ptr_off..last_ptr_off + 2)
+                                        .and_then(|ptr_slice| {
+                                            let cell_off = usize::from(u16::from_be_bytes([
+                                                ptr_slice[0],
+                                                ptr_slice[1],
+                                            ]));
+                                            bytes.get(cell_off..)
+                                        })
+                                        .and_then(|cell_tail| {
+                                            let (_, payload_vlen) = read_varint(cell_tail)?;
+                                            let rowid_tail = cell_tail.get(payload_vlen..)?;
+                                            let (last_rowid_u64, _) = read_varint(rowid_tail)?;
+                                            let last_rowid =
+                                                i64::from_ne_bytes(last_rowid_u64.to_ne_bytes());
+                                            Some(rowid > last_rowid)
+                                        })
+                                        .unwrap_or(false)
+                                };
+                                step = Some((header, Some(greater)));
+                            }
+                            _ => {}
+                        }
+                    })
+            else {
+                return Ok(false);
+            };
+            visit_res?;
+            let Some((header, leaf_greater)) = step else {
+                return Ok(false);
+            };
+            match leaf_greater {
+                None => {
+                    let Some(right_child) = header.right_child else {
+                        return Ok(false);
+                    };
+                    interior_pages.push(pgno);
+                    pgno = right_child;
+                }
+                Some(greater) => break (pgno, header, greater),
+            }
+        };
+
+        if !rowid_is_strictly_greater {
+            return Ok(false);
+        }
+
+        let Some(plan) = Self::plan_table_leaf_local_append(
+            self.usable_size,
+            leaf_page_no,
+            &leaf_header,
+            rowid,
+            payload.len(),
+        )?
+        else {
+            return Ok(false);
+        };
+
+        // Stage directly into a pool-backed write-set buffer (or mutate an
+        // existing staged buffer in place) without `PageData::as_bytes_mut`
+        // heap allocation, post-commit `into_cache_buf` re-copying, or eager
+        // `cell_pointers` decoding (`bd-ih8ak` Lever 5).
+        let header_offset = cell::header_offset_for_page(leaf_page_no);
+        let mutate_start = instrumentation::profile_start();
+        let staged = self.pager.try_stage_resident_page_and_mutate_sync(
+            cx,
+            leaf_page_no,
+            &mut |page_bytes| {
+                plan.write_into_page(page_bytes, header_offset, payload);
+            },
+        )?;
+        if !staged {
+            return Ok(false);
+        }
+        instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
+
+        self.last_insert_rowid = Some(rowid);
+        self.last_known_depth = Some(depth);
+        self.stack.clear();
+        self.at_eof = true;
+        if let Some(write_epoch) = self.pager.write_epoch() {
+            self.rightmost_leaf_cache
+                .set_staged(RightmostStagedLeafHint {
+                    page_no: leaf_page_no,
+                    rowid,
+                    tree_depth: u32::try_from(depth).unwrap_or(u32::MAX),
+                    header: plan.updated_header,
+                    write_epoch,
+                });
+        } else {
+            self.rightmost_leaf_cache.clear();
+        }
+        self.cached_leaf_image = CachedLeafImage::None;
+        self.clear_seek_cache();
+        self.clear_cell_slot_caches();
+        for interior_pgno in interior_pages {
+            self.record_range_page_witness(cx, interior_pgno);
+            self.note_page_visit(interior_pgno);
+        }
         self.record_range_page_witness(cx, leaf_page_no);
         self.note_page_visit(leaf_page_no);
         instrumentation::record_operation(BtreeOpType::Insert);
@@ -13470,7 +15091,7 @@ impl<P: PageWriter> BtCursor<P> {
         data: &[u8],
     ) -> Result<CachedRightmostAppend> {
         observe_cursor_cancellation(cx)?;
-        let Some(mut cached) = self.rightmost_leaf_cache.take() else {
+        let Some(mut cached) = self.rightmost_leaf_cache.take_cached_box() else {
             return Ok(CachedRightmostAppend::FallbackToHinted);
         };
         if rowid <= cached.rowid {
@@ -13516,7 +15137,7 @@ impl<P: PageWriter> BtCursor<P> {
                 cell_idx: insert_idx,
             });
             self.at_eof = false;
-            self.rightmost_leaf_cache = Some(cached);
+            self.rightmost_leaf_cache.set_cached_box(cached);
             return Ok(CachedRightmostAppend::Appended);
         }
 
@@ -13542,7 +15163,7 @@ impl<P: PageWriter> BtCursor<P> {
             Ok(overflow_head) => overflow_head,
             Err(error) => {
                 self.cell_buf = cell_data;
-                self.rightmost_leaf_cache = Some(cached);
+                self.rightmost_leaf_cache.set_cached_box(cached);
                 return Err(error);
             }
         };
@@ -13576,7 +15197,7 @@ impl<P: PageWriter> BtCursor<P> {
                     cell_idx: insert_idx,
                 });
                 self.at_eof = false;
-                self.rightmost_leaf_cache = Some(cached);
+                self.rightmost_leaf_cache.set_cached_box(cached);
                 Ok(CachedRightmostAppend::Appended)
             }
             Ok(None) => {
@@ -13694,7 +15315,7 @@ impl<P: PageWriter> BtCursor<P> {
                     header: entry.header,
                     cell_pointers: entry.cell_pointers.clone(),
                 }) {
-                    self.rightmost_leaf_cache = Some(cache_entry);
+                    self.set_rightmost_leaf_cache(cache_entry);
                 } else {
                     self.clear_rightmost_leaf_cache();
                 }
@@ -13741,6 +15362,27 @@ impl<P: PageWriter> BtCursor<P> {
         let hinted_tree_depth = self.last_known_depth.unwrap_or(1);
         self.stack.clear();
         self.at_eof = true;
+
+        if !refresh_cursor_cache
+            && rowid > hinted_last_rowid
+            && let Some(updated_hint) = try_append_known_last_rowid_table_leaf_hint_sync_inner(
+                &mut self.pager,
+                cx,
+                self.usable_size,
+                hinted_leaf_page,
+                hinted_last_rowid,
+                hinted_tree_depth,
+                rowid,
+                data,
+                false,
+            )?
+        {
+            self.last_insert_rowid = Some(rowid);
+            self.last_known_depth = Some(hinted_tree_depth);
+            self.record_range_page_witness(cx, hinted_leaf_page);
+            self.clear_rightmost_leaf_cache();
+            return Ok(Some(updated_hint));
+        }
 
         let mut page_data = match self.pager.read_btree_page_data(cx, hinted_leaf_page).await {
             Ok(page_data) => page_data,
@@ -13837,7 +15479,7 @@ impl<P: PageWriter> BtCursor<P> {
                 });
                 self.at_eof = false;
                 let parent_page = self.current_parent_page_hint_from_stack();
-                self.rightmost_leaf_cache = Some(RightmostLeafCacheEntry {
+                self.set_rightmost_leaf_cache(RightmostLeafCacheEntry {
                     page_no: hinted_leaf_page,
                     rowid,
                     tree_depth: hinted_tree_depth,
@@ -13920,7 +15562,7 @@ impl<P: PageWriter> BtCursor<P> {
                     });
                     self.at_eof = false;
                     let parent_page = self.current_parent_page_hint_from_stack();
-                    self.rightmost_leaf_cache = Some(RightmostLeafCacheEntry {
+                    self.set_rightmost_leaf_cache(RightmostLeafCacheEntry {
                         page_no: hinted_leaf_page,
                         rowid,
                         tree_depth: hinted_tree_depth,
@@ -13985,6 +15627,49 @@ impl<P: PageWriter> BtCursor<P> {
 
         self.record_range_page_witness(cx, hint.leaf_page);
         let usable_size = self.usable_size;
+        // Pool-backed `StagedPageBacking::Buffered(PageBuf)` pages cannot be
+        // mutated through `try_mutate_staged_page_data`; mutate them directly
+        // in place via `try_mutate_staged_page_bytes_sync` (`bd-ih8ak` L5v4).
+        if let Some(plan) = Self::plan_table_leaf_local_append(
+            usable_size,
+            hint.leaf_page,
+            &hint.header,
+            rowid,
+            data.len(),
+        )? {
+            let header_offset = cell::header_offset_for_page(hint.leaf_page);
+            let min_page_len = usize::try_from(usable_size).unwrap_or(usize::MAX);
+            let expected_header = hint.header;
+            let mut header_mismatch = false;
+            let mutate_start = instrumentation::profile_start();
+            let mutated =
+                self.pager
+                    .try_mutate_staged_page_bytes_sync(hint.leaf_page, &mut |page_bytes| {
+                        if page_bytes.len() < min_page_len
+                            || BtreePageHeader::parse(page_bytes, header_offset).ok()
+                                != Some(expected_header)
+                        {
+                            header_mismatch = true;
+                            return false;
+                        }
+                        plan.write_into_page(page_bytes, header_offset, data);
+                        true
+                    });
+            if mutated {
+                instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
+                self.last_insert_rowid = Some(rowid);
+                self.last_known_depth = Some(hint.tree_depth);
+                hint.header = plan.updated_header;
+                hint.last_rowid = rowid;
+                hint.clear_page_data();
+                self.clear_rightmost_leaf_cache();
+                return Ok(true);
+            }
+            if header_mismatch {
+                hint.clear_page_data();
+                return Ok(false);
+            }
+        }
         let mut mutate_payload_result: Result<Option<(u16, u16)>> = Ok(None);
         let mut staged_page_moved_on = false;
         let mut mutate_payload_only = |staged_page: &mut PageData| {
@@ -14428,7 +16113,7 @@ impl<P: PageWriter> BtCursor<P> {
                 hint.parent_page = Some(parent_page);
                 hint.page_data = Some(result.new_page_data.clone());
                 hint.header = result.new_header;
-                self.rightmost_leaf_cache = Some(RightmostLeafCacheEntry {
+                self.set_rightmost_leaf_cache(RightmostLeafCacheEntry {
                     page_no: result.new_pgno,
                     rowid,
                     tree_depth: hint.tree_depth,
@@ -16832,6 +18517,446 @@ impl<P: PageWriter> BtreeCursorOps for BtCursor<P> {
     }
 }
 
+/// Cursor-free synchronous append onto an already-staged table rightmost leaf
+/// described by `hint` (`bd-ih8ak` Lever 5 v4).
+///
+/// Mutates pool-backed or owned staged bytes directly via
+/// [`PageWriter::try_mutate_staged_page_bytes_sync`] after verifying the live
+/// page header still matches `hint.header`. Returns `Ok(true)` once mutated
+/// and `hint` has been updated; returns `Ok(false)` with zero page mutation on
+/// any non-monotonic rowid, overflow/full leaf, unstaged page, or header drift
+/// so callers fall back cleanly.
+///
+/// # Errors
+///
+/// Returns an error if `cx` is cancelled or if payload sizing / cell offsets
+/// violate SQLite B-tree page invariants.
+pub fn try_append_cached_table_leaf_hint_sync<P: PageReader + PageWriter>(
+    pager: &mut P,
+    cx: &Cx,
+    usable_size: u32,
+    hint: &mut TableAppendHint,
+    rowid: i64,
+    payload: &[u8],
+) -> Result<bool> {
+    observe_cursor_cancellation(cx)?;
+    if rowid <= hint.last_rowid
+        || hint.header.page_type != cell::BtreePageType::LeafTable
+        || hint.header.cell_count == 0
+    {
+        return Ok(false);
+    }
+    let Some(plan) = BtCursor::<P>::plan_table_leaf_local_append(
+        usable_size,
+        hint.leaf_page,
+        &hint.header,
+        rowid,
+        payload.len(),
+    )?
+    else {
+        return Ok(false);
+    };
+    let header_offset = cell::header_offset_for_page(hint.leaf_page);
+    let min_page_len = usize::try_from(usable_size).unwrap_or(usize::MAX);
+    let expected_header = hint.header;
+    let mut header_mismatch = false;
+    let mutate_start = instrumentation::profile_start();
+    let mutated = pager.try_mutate_staged_page_bytes_sync(hint.leaf_page, &mut |page_bytes| {
+        if page_bytes.len() < min_page_len
+            || BtreePageHeader::parse(page_bytes, header_offset).ok() != Some(expected_header)
+        {
+            header_mismatch = true;
+            return false;
+        }
+        plan.write_into_page(page_bytes, header_offset, payload);
+        true
+    });
+    if mutated {
+        instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
+        hint.header = plan.updated_header;
+        hint.last_rowid = rowid;
+        hint.clear_page_data();
+        pager.record_read_witness(cx, WitnessKey::Page(hint.leaf_page));
+        instrumentation::record_operation(BtreeOpType::Insert);
+        return Ok(true);
+    }
+    if header_mismatch {
+        hint.clear_page_data();
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_append_known_last_rowid_table_leaf_hint_sync_inner<P: PageReader + PageWriter>(
+    pager: &mut P,
+    cx: &Cx,
+    usable_size: u32,
+    hinted_leaf_page: PageNumber,
+    hinted_last_rowid: i64,
+    hinted_tree_depth: usize,
+    rowid: i64,
+    payload: &[u8],
+    record_op_and_witness: bool,
+) -> Result<Option<TableAppendHint>> {
+    observe_cursor_cancellation(cx)?;
+    if rowid <= hinted_last_rowid {
+        return Ok(None);
+    }
+    let header_offset = cell::header_offset_for_page(hinted_leaf_page);
+    let min_page_len = usize::try_from(usable_size).unwrap_or(usize::MAX);
+    let mut verified_header: Option<BtreePageHeader> = None;
+    let Some(visit_res) =
+        pager.try_visit_resident_btree_page_bytes(cx, hinted_leaf_page, &mut |bytes| {
+            if bytes.len() < min_page_len {
+                return;
+            }
+            let Ok(header) = BtreePageHeader::parse(bytes, header_offset) else {
+                return;
+            };
+            if header.page_type != cell::BtreePageType::LeafTable || header.cell_count == 0 {
+                return;
+            }
+            let last_ptr_off = header_offset
+                + usize::from(header.page_type.header_size())
+                + (usize::from(header.cell_count) - 1) * 2;
+            let Some(ptr_slice) = bytes.get(last_ptr_off..last_ptr_off + 2) else {
+                return;
+            };
+            let cell_off = usize::from(u16::from_be_bytes([ptr_slice[0], ptr_slice[1]]));
+            let Some(actual_last_rowid) =
+                cell::read_table_leaf_rowid_at_offset(&bytes[..min_page_len], cell_off)
+            else {
+                return;
+            };
+            if actual_last_rowid == hinted_last_rowid {
+                verified_header = Some(header);
+            }
+        })
+    else {
+        return Ok(None);
+    };
+    visit_res?;
+    let Some(leaf_header) = verified_header else {
+        return Ok(None);
+    };
+    let Some(plan) = BtCursor::<P>::plan_table_leaf_local_append(
+        usable_size,
+        hinted_leaf_page,
+        &leaf_header,
+        rowid,
+        payload.len(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let mutate_start = instrumentation::profile_start();
+    let staged =
+        pager.try_stage_resident_page_and_mutate_sync(cx, hinted_leaf_page, &mut |page_bytes| {
+            plan.write_into_page(page_bytes, header_offset, payload);
+        })?;
+    if !staged {
+        return Ok(None);
+    }
+    instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
+    if record_op_and_witness {
+        pager.record_read_witness(cx, WitnessKey::Page(hinted_leaf_page));
+        instrumentation::record_operation(BtreeOpType::Insert);
+    }
+    Ok(Some(TableAppendHint {
+        leaf_page: hinted_leaf_page,
+        last_rowid: rowid,
+        tree_depth: hinted_tree_depth,
+        parent_page: None,
+        page_data: None,
+        header: plan.updated_header,
+    }))
+}
+
+/// Cursor-free synchronous append onto a resident hinted rightmost table leaf
+/// after verifying `actual_last_rowid == hinted_last_rowid` (`bd-ih8ak` Lever 5 v4).
+///
+/// Stages the leaf directly into a pool-backed buffer via
+/// [`PageWriter::try_stage_resident_page_and_mutate_sync`]. Returns `Ok(None)`
+/// with zero mutation on cache miss, last-rowid drift, full/overflow leaf, or
+/// contended page lock.
+///
+/// # Errors
+///
+/// Returns an error on cancellation, pager corruption, MVCC snapshot conflict,
+/// or B-tree invariant violation.
+#[allow(clippy::too_many_arguments)]
+pub fn try_append_known_last_rowid_table_leaf_hint_sync<P: PageReader + PageWriter>(
+    pager: &mut P,
+    cx: &Cx,
+    usable_size: u32,
+    hinted_leaf_page: PageNumber,
+    hinted_last_rowid: i64,
+    hinted_tree_depth: usize,
+    rowid: i64,
+    payload: &[u8],
+) -> Result<Option<TableAppendHint>> {
+    try_append_known_last_rowid_table_leaf_hint_sync_inner(
+        pager,
+        cx,
+        usable_size,
+        hinted_leaf_page,
+        hinted_last_rowid,
+        hinted_tree_depth,
+        rowid,
+        payload,
+        true,
+    )
+}
+
+/// Cursor-free synchronous root-to-rightmost-leaf append onto resident pages
+/// (`bd-ih8ak` Lever 5 v4).
+///
+/// Descends from `root_page` along `right_child` pointers using zero-copy
+/// [`PageReader::try_visit_resident_btree_page_bytes`], resolves either a
+/// strictly-greater `explicit_rowid` or an implicit `last_rowid + 1` (or `1`
+/// on an empty single-page table), plans local cell placement, and stages the
+/// mutated leaf directly into a pool-backed write-set buffer via
+/// [`PageWriter::try_stage_resident_page_and_mutate_sync`].
+///
+/// Returns `Ok(Some((assigned_rowid, updated_hint)))` on success or `Ok(None)`
+/// with zero persistent mutation on any cache miss, non-monotonic rowid,
+/// `i64::MAX` saturation, overflow payload, full leaf, or contended page lock.
+///
+/// # Errors
+///
+/// Returns an error on cancellation, pager corruption, MVCC snapshot conflict,
+/// or B-tree invariant violation.
+/// Result of [`try_append_resident_rightmost_leaf_with_path_sync`].
+///
+/// Carries the updated rightmost-leaf hint and the interior ancestor pages
+/// visited during descent so cross-autocommit callers can preserve exact SSI
+/// read witnesses (`bd-ih8ak` Lever 5 v11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightmostLeafAppendOutcome {
+    pub rowid: i64,
+    pub leaf_hint: TableAppendHint,
+    pub interior_pages: smallvec::SmallVec<[PageNumber; 8]>,
+}
+
+/// Cursor-free synchronous append onto a prevalidated resident rightmost table
+/// leaf (`bd-ih8ak` Lever 5 v11).
+///
+/// Intended for callers that proved the visible commit horizon and schema have
+/// not changed since `hint` was recorded (e.g. consecutive autocommit inserts
+/// on the same connection). Before staging or copying any bytes, checks that
+/// the resident leaf page's parsed [`BtreePageHeader`] still matches
+/// `hint.header` exactly, then writes the new cell in place, updates `hint`,
+/// and records SSI read witnesses for `interior_pages` and `hint.leaf_page`.
+///
+/// # Errors
+///
+/// Returns an error if `cx` is cancelled, payload sizing violates SQLite
+/// B-tree invariants, or staging fails.
+#[allow(clippy::too_many_arguments)]
+pub fn try_append_prevalidated_table_leaf_sync<P: PageReader + PageWriter>(
+    pager: &mut P,
+    cx: &Cx,
+    usable_size: u32,
+    hint: &mut TableAppendHint,
+    interior_pages: &[PageNumber],
+    rowid: i64,
+    payload: &[u8],
+) -> Result<bool> {
+    observe_cursor_cancellation(cx)?;
+    if rowid <= hint.last_rowid
+        || hint.header.page_type != cell::BtreePageType::LeafTable
+        || hint.header.cell_count == 0
+    {
+        return Ok(false);
+    }
+    let Some(plan) = BtCursor::<P>::plan_table_leaf_local_append(
+        usable_size,
+        hint.leaf_page,
+        &hint.header,
+        rowid,
+        payload.len(),
+    )?
+    else {
+        return Ok(false);
+    };
+    let header_offset = cell::header_offset_for_page(hint.leaf_page);
+    let min_page_len = usize::try_from(usable_size).unwrap_or(usize::MAX);
+    let expected_header = hint.header;
+    let mutate_start = instrumentation::profile_start();
+    let staged = pager.try_stage_resident_page_and_mutate_checked_sync(
+        cx,
+        hint.leaf_page,
+        &mut |source_bytes| {
+            source_bytes.len() >= min_page_len
+                && BtreePageHeader::parse(source_bytes, header_offset).ok() == Some(expected_header)
+        },
+        &mut |page_bytes| {
+            plan.write_into_page(page_bytes, header_offset, payload);
+        },
+    )?;
+    if !staged {
+        return Ok(false);
+    }
+    instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
+    pager.record_read_page_witnesses(cx, interior_pages, hint.leaf_page);
+    hint.header = plan.updated_header;
+    hint.last_rowid = rowid;
+    hint.clear_page_data();
+    instrumentation::record_operation(BtreeOpType::Insert);
+    Ok(true)
+}
+
+/// Synchronous rightmost-leaf append returning the traversed interior path.
+///
+/// Like [`try_append_resident_rightmost_leaf_sync`], additionally returns the
+/// interior ancestor pages traversed so callers can record exact SSI read
+/// witnesses on subsequent prevalidated appends (`bd-ih8ak` Lever 5 v11).
+///
+/// # Errors
+///
+/// Returns an error on cancellation, pager corruption, MVCC snapshot conflict,
+/// or B-tree invariant violation.
+pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWriter>(
+    pager: &mut P,
+    cx: &Cx,
+    root_page: PageNumber,
+    usable_size: u32,
+    explicit_rowid: Option<i64>,
+    payload: &[u8],
+) -> Result<Option<RightmostLeafAppendOutcome>> {
+    observe_cursor_cancellation(cx)?;
+
+    const MAX_DESCEND_DEPTH: usize = 20;
+    let mut pgno = root_page;
+    let mut interior_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+    let mut depth = 0_usize;
+    let min_page_len = usize::try_from(usable_size).unwrap_or(usize::MAX);
+
+    let (leaf_page_no, leaf_header, target_rowid) = loop {
+        depth += 1;
+        if depth > MAX_DESCEND_DEPTH {
+            return Ok(None);
+        }
+        let header_offset = cell::header_offset_for_page(pgno);
+        let mut step: Option<(BtreePageHeader, Option<Option<i64>>)> = None;
+        let Some(visit_res) = pager.try_visit_resident_btree_page_bytes(cx, pgno, &mut |bytes| {
+            if bytes.len() < min_page_len {
+                return;
+            }
+            let Ok(header) = BtreePageHeader::parse(bytes, header_offset) else {
+                return;
+            };
+            match header.page_type {
+                cell::BtreePageType::InteriorTable => {
+                    step = Some((header, None));
+                }
+                cell::BtreePageType::LeafTable => {
+                    let resolved_rowid = if header.cell_count == 0 {
+                        if depth == 1 {
+                            Some(explicit_rowid.unwrap_or(1))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let last_ptr_off = header_offset
+                            + usize::from(header.page_type.header_size())
+                            + (usize::from(header.cell_count) - 1) * 2;
+                        bytes
+                            .get(last_ptr_off..last_ptr_off + 2)
+                            .and_then(|ptr_slice| {
+                                let cell_off =
+                                    usize::from(u16::from_be_bytes([ptr_slice[0], ptr_slice[1]]));
+                                cell::read_table_leaf_rowid_at_offset(
+                                    &bytes[..min_page_len],
+                                    cell_off,
+                                )
+                            })
+                            .and_then(|last_rowid| match explicit_rowid {
+                                Some(r) if r > last_rowid => Some(r),
+                                Some(_) => None,
+                                None => last_rowid.checked_add(1),
+                            })
+                    };
+                    step = Some((header, Some(resolved_rowid)));
+                }
+                _ => {}
+            }
+        }) else {
+            return Ok(None);
+        };
+        visit_res?;
+        let Some((header, leaf_rowid_opt)) = step else {
+            return Ok(None);
+        };
+        match leaf_rowid_opt {
+            None => {
+                let Some(right_child) = header.right_child else {
+                    return Ok(None);
+                };
+                interior_pages.push(pgno);
+                pgno = right_child;
+            }
+            Some(Some(rowid)) => break (pgno, header, rowid),
+            Some(None) => return Ok(None),
+        }
+    };
+
+    let Some(plan) = BtCursor::<P>::plan_table_leaf_local_append(
+        usable_size,
+        leaf_page_no,
+        &leaf_header,
+        target_rowid,
+        payload.len(),
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let header_offset = cell::header_offset_for_page(leaf_page_no);
+    let mutate_start = instrumentation::profile_start();
+    let staged =
+        pager.try_stage_resident_page_and_mutate_sync(cx, leaf_page_no, &mut |page_bytes| {
+            plan.write_into_page(page_bytes, header_offset, payload);
+        })?;
+    if !staged {
+        return Ok(None);
+    }
+    instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
+    pager.record_read_page_witnesses(cx, &interior_pages, leaf_page_no);
+    instrumentation::record_operation(BtreeOpType::Insert);
+    Ok(Some(RightmostLeafAppendOutcome {
+        rowid: target_rowid,
+        leaf_hint: TableAppendHint {
+            leaf_page: leaf_page_no,
+            last_rowid: target_rowid,
+            tree_depth: depth,
+            parent_page: None,
+            page_data: None,
+            header: plan.updated_header,
+        },
+        interior_pages,
+    }))
+}
+
+pub fn try_append_resident_rightmost_leaf_sync<P: PageReader + PageWriter>(
+    pager: &mut P,
+    cx: &Cx,
+    root_page: PageNumber,
+    usable_size: u32,
+    explicit_rowid: Option<i64>,
+    payload: &[u8],
+) -> Result<Option<(i64, TableAppendHint)>> {
+    Ok(try_append_resident_rightmost_leaf_with_path_sync(
+        pager,
+        cx,
+        root_page,
+        usable_size,
+        explicit_rowid,
+        payload,
+    )?
+    .map(|outcome| (outcome.rowid, outcome.leaf_hint)))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -17129,6 +19254,10 @@ mod tests {
         resident: Rc<RefCell<Vec<u32>>>,
         /// A page whose resident answer is an error.
         resident_refusal: Rc<RefCell<Option<u32>>>,
+        /// When set, a resident page is answered as the same image every
+        /// time (as a transaction answers a page it holds), not as a new
+        /// image a read.
+        stable_images: Rc<RefCell<Option<std::collections::HashMap<u32, PageData>>>>,
     }
 
     impl SeekProbeStore {
@@ -17138,6 +19267,7 @@ mod tests {
                 read_pages: Rc::new(RefCell::new(Vec::new())),
                 resident: Rc::new(RefCell::new(Vec::new())),
                 resident_refusal: Rc::new(RefCell::new(None)),
+                stable_images: Rc::new(RefCell::new(None)),
             }
         }
 
@@ -17174,13 +19304,23 @@ mod tests {
             if !self.resident.borrow().contains(&page_no.get()) {
                 return None;
             }
-            Some(
-                self.inner
-                    .pages
-                    .get(&page_no.get())
-                    .map(|page| PageData::from_vec(page.clone()))
-                    .ok_or_else(|| FrankenError::internal("page not found")),
-            )
+            let mut stable = self.stable_images.borrow_mut();
+            if let Some(image) = stable
+                .as_ref()
+                .and_then(|images| images.get(&page_no.get()))
+            {
+                return Some(Ok(image.clone()));
+            }
+            let image = self
+                .inner
+                .pages
+                .get(&page_no.get())
+                .map(|page| PageData::from_vec(page.clone()))
+                .ok_or_else(|| FrankenError::internal("page not found"));
+            if let (Some(images), Ok(image)) = (stable.as_mut(), &image) {
+                images.insert(page_no.get(), image.clone());
+            }
+            Some(image)
         }
 
         fn prefetch_page_hint(&self, cx: &Cx, page_no: PageNumber) {
@@ -17322,6 +19462,13 @@ mod tests {
         offer_previous_image: bool,
         page_writes: usize,
         in_place_changes: usize,
+        /// With [`Self::with_resident_reads`], every page is resident: a kept
+        /// image is read as itself and any other page as its stored bytes, and
+        /// `try_stage_resident_page_and_mutate_checked_sync` stages a page by
+        /// keeping a changed image of it (bd-9oroq).
+        resident_reads: bool,
+        /// Pages staged that way that had no kept image.
+        first_touch_stages: usize,
     }
 
     impl ImageKeepingStore {
@@ -17333,7 +19480,14 @@ mod tests {
                 offer_previous_image,
                 page_writes: 0,
                 in_place_changes: 0,
+                resident_reads: false,
+                first_touch_stages: 0,
             }
+        }
+
+        fn with_resident_reads(mut self) -> Self {
+            self.resident_reads = true;
+            self
         }
 
         /// The bytes a reader of `page_no` gets.
@@ -17372,10 +19526,65 @@ mod tests {
                 self.inner.read_page_data(cx, page_no).await
             }
         }
+
+        fn read_resident_btree_page_data(
+            &self,
+            _cx: &Cx,
+            page_no: PageNumber,
+        ) -> Option<Result<PageData>> {
+            if !self.resident_reads {
+                return None;
+            }
+            if let Some(image) = self.images.get(&page_no.get()) {
+                return Some(Ok(image.clone()));
+            }
+            Some(
+                self.inner
+                    .pages
+                    .get(&page_no.get())
+                    .map(|page| PageData::from_vec(page.clone()))
+                    .ok_or_else(|| FrankenError::internal("page not found")),
+            )
+        }
     }
 
     #[allow(clippy::manual_async_fn)]
     impl PageWriter for ImageKeepingStore {
+        fn try_stage_resident_page_and_mutate_checked_sync(
+            &mut self,
+            _cx: &Cx,
+            page_no: PageNumber,
+            check: &mut dyn FnMut(&[u8]) -> bool,
+            mutate: &mut dyn FnMut(&mut [u8]),
+        ) -> Result<bool> {
+            if !self.resident_reads {
+                return Ok(false);
+            }
+            let key = page_no.get();
+            let kept = self.images.get(&key).cloned();
+            let first_touch = kept.is_none();
+            let mut image = match kept {
+                Some(image) => image,
+                None => match self.inner.pages.get(&key) {
+                    Some(page) => PageData::from_vec(page.clone()),
+                    None => return Ok(false),
+                },
+            };
+            if !check(image.as_bytes()) {
+                return Ok(false);
+            }
+            mutate(image.as_bytes_mut());
+            if first_touch {
+                self.first_touch_stages += 1;
+            } else {
+                self.in_place_changes += 1;
+            }
+            self.inner.pages.insert(key, image.as_bytes().to_vec());
+            self.inner.set_page_slot_present(page_no, true);
+            self.images.insert(key, image);
+            Ok(true)
+        }
+
         fn secure_delete_mode(&self) -> SecureDeleteMode {
             self.inner.secure_delete_mode()
         }
@@ -21519,7 +23728,7 @@ mod tests {
             );
             for probe in &probes {
                 let leading_probe = cursor
-                    .leading_integer_probe(Some(probe.as_slice()))
+                    .leading_probe(Some(probe.as_slice()))
                     .expect("an INTEGER leading probe term on a UTF-8 index");
                 for record in &records {
                     let stored = parse_record(record).expect("stored record");
@@ -21544,7 +23753,7 @@ mod tests {
                         Some(ord) => {
                             decided += 1;
                             if desc {
-                                let ascending = LeadingIntegerProbe {
+                                let ascending = LeadingProbe {
                                     descending: false,
                                     ..leading_probe
                                 };
@@ -21566,7 +23775,7 @@ mod tests {
             BtCursor::new_with_index_desc(MemPageStore::new(USABLE), pn(2), USABLE, false, vec![]);
         let probe = [SqliteValue::Integer(0)];
         let leading_probe = cursor
-            .leading_integer_probe(Some(&probe[..]))
+            .leading_probe(Some(&probe[..]))
             .expect("an INTEGER leading probe term");
         for malformed in [
             vec![],
@@ -21592,14 +23801,17 @@ mod tests {
             );
         }
 
-        // No leading-integer comparison for a probe that does not start with
-        // an INTEGER, or for an index that compares canonical UTF-16 text.
-        assert_eq!(
-            cursor.leading_integer_probe(Some(&[SqliteValue::Float(1.0)][..])),
-            None
-        );
-        assert_eq!(cursor.leading_integer_probe(Some(&[][..])), None);
-        assert_eq!(cursor.leading_integer_probe(None), None);
+        // No leading comparison for a probe that starts with a REAL, BLOB or
+        // NULL, or for an index that compares canonical UTF-16 text.
+        for first in [
+            SqliteValue::Float(1.0),
+            SqliteValue::Blob(Arc::from(&[0x01_u8][..])),
+            SqliteValue::Null,
+        ] {
+            assert_eq!(cursor.leading_probe(Some(&[first][..])), None);
+        }
+        assert_eq!(cursor.leading_probe(Some(&[][..])), None);
+        assert_eq!(cursor.leading_probe(None), None);
         let mut utf16 =
             BtCursor::new_with_index_desc(MemPageStore::new(USABLE), pn(2), USABLE, false, vec![]);
         utf16.set_index_collation_context(
@@ -21607,7 +23819,270 @@ mod tests {
             Arc::new(Mutex::new(CollationRegistry::new())),
             fsqlite_types::TextEncoding::Utf16le,
         );
-        assert_eq!(utf16.leading_integer_probe(Some(&probe[..])), None);
+        assert_eq!(utf16.leading_probe(Some(&probe[..])), None);
+    }
+
+    #[test]
+    fn test_leading_text_order_agrees_with_the_record_comparison() {
+        // bd-9olbs: whenever a TEXT leading probe term decides a stored key,
+        // the order read from the stored bytes is the record comparison's
+        // order, under both directions and both biases. It decides every
+        // stored key whose leading term is a different TEXT and nothing else:
+        // not an equal leading text (the later terms decide), not a NULL,
+        // INTEGER, REAL or BLOB leading term, not a malformed record.
+        let utf8 = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("UTF-8");
+        // Two-byte and four-byte UTF-8 (U+00E9, U+1F600): byte order is code
+        // point order, and the first sorts after every ASCII text.
+        let accented = utf8(&[0x63, 0x61, 0x66, 0xC3, 0xA9]);
+        let emoji = utf8(&[0xF0, 0x9F, 0x98, 0x80]);
+        let texts: Vec<String> = ["", "a", "ab", "abc", "abd", "b", "B", "7", "zz"]
+            .iter()
+            .map(|text| (*text).to_owned())
+            .chain([accented.clone(), emoji.clone()])
+            .collect();
+        let mut leading: Vec<SqliteValue> = vec![
+            SqliteValue::Null,
+            SqliteValue::Integer(-1),
+            SqliteValue::Integer(7),
+            SqliteValue::Float(1.5),
+            SqliteValue::Blob(Arc::from(&b"ab"[..])),
+        ];
+        leading.extend(
+            texts
+                .iter()
+                .map(|text| SqliteValue::Text(text.as_str().into())),
+        );
+        let tails = [SqliteValue::Integer(5), SqliteValue::Text("x".into())];
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        for first in &leading {
+            records.push(serialize_record(std::slice::from_ref(first)));
+            for tail in &tails {
+                records.push(serialize_record(&[first.clone(), tail.clone()]));
+            }
+        }
+        let mut probes = Vec::new();
+        for text in texts.iter().map(String::as_str).chain(["aa", "c", "caf"]) {
+            let text = SqliteValue::Text(text.into());
+            probes.push(vec![text.clone()]);
+            probes.push(vec![text.clone(), SqliteValue::Integer(5)]);
+            probes.push(vec![text, SqliteValue::Integer(4)]);
+        }
+
+        let mut decided = 0_usize;
+        let mut tied = 0_usize;
+        let mut reversed_by_desc = 0_usize;
+        for desc in [false, true] {
+            let cursor = BtCursor::new_with_index_desc(
+                MemPageStore::new(USABLE),
+                pn(2),
+                USABLE,
+                false,
+                vec![desc, false],
+            );
+            for probe in &probes {
+                let leading_probe = cursor
+                    .leading_probe(Some(probe.as_slice()))
+                    .expect("a TEXT leading probe term on a BINARY UTF-8 index");
+                for record in &records {
+                    let stored = parse_record(record).expect("stored record");
+                    let fast = leading_probe.order_record(record);
+                    for bias in [IndexSeekBias::LowerBound, IndexSeekBias::UpperBound] {
+                        if let Some(ord) = fast {
+                            assert_eq!(
+                                cursor.compare_index_key_record_with_values(record, probe, bias),
+                                Some(ord),
+                                "{stored:?} vs {probe:?}, desc {desc}, {bias:?}"
+                            );
+                        }
+                    }
+                    let stored_text = matches!(stored.first(), Some(SqliteValue::Text(_)));
+                    let leading_differs = stored.first() != probe.first();
+                    assert_eq!(
+                        fast.is_some(),
+                        stored_text && leading_differs,
+                        "{stored:?} vs {probe:?}, desc {desc}"
+                    );
+                    match fast {
+                        Some(ord) => {
+                            decided += 1;
+                            if desc {
+                                let ascending = LeadingProbe {
+                                    descending: false,
+                                    ..leading_probe
+                                };
+                                assert_eq!(ascending.order_record(record), Some(ord.reverse()));
+                                reversed_by_desc += 1;
+                            }
+                        }
+                        None if stored_text => tied += 1,
+                        None => {}
+                    }
+                }
+            }
+        }
+        assert!(decided > 0 && tied > 0 && reversed_by_desc > 0);
+
+        // A leading term with a named collation is not ordered by its bytes:
+        // under NOCASE "B" equals "b", which BINARY orders after "B". An
+        // INTEGER probe is unaffected by the collation.
+        let mut nocase =
+            BtCursor::new_with_index_desc(MemPageStore::new(USABLE), pn(2), USABLE, false, vec![]);
+        nocase.set_index_collation_context(
+            vec![Some("NOCASE".to_owned())],
+            Arc::new(Mutex::new(CollationRegistry::new())),
+            fsqlite_types::TextEncoding::Utf8,
+        );
+        let upper = [SqliteValue::Text("B".into())];
+        assert_eq!(nocase.leading_probe(Some(&upper[..])), None);
+        assert_eq!(
+            nocase.compare_index_key_record_with_values(
+                &serialize_record(&[SqliteValue::Text("b".into())]),
+                &upper,
+                IndexSeekBias::LowerBound
+            ),
+            Some(std::cmp::Ordering::Equal)
+        );
+        assert!(
+            nocase
+                .leading_probe(Some(&[SqliteValue::Integer(3)][..]))
+                .is_some()
+        );
+        // A later term's collation does not matter.
+        let mut second_nocase =
+            BtCursor::new_with_index_desc(MemPageStore::new(USABLE), pn(2), USABLE, false, vec![]);
+        second_nocase.set_index_collation_context(
+            vec![None, Some("NOCASE".to_owned())],
+            Arc::new(Mutex::new(CollationRegistry::new())),
+            fsqlite_types::TextEncoding::Utf8,
+        );
+        assert!(second_nocase.leading_probe(Some(&upper[..])).is_some());
+
+        // Malformed records are left to the full comparison.
+        let leading_probe = second_nocase
+            .leading_probe(Some(&upper[..]))
+            .expect("a TEXT leading probe term");
+        for malformed in [vec![], vec![0, 1, 5], vec![2, 15], vec![2, 15, 0x41, 0x42]] {
+            assert_eq!(
+                leading_probe.order_record(&malformed),
+                None,
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_local_index_cell_records_are_what_parsing_the_cell_finds() {
+        // A probe reads a cell's record straight from the page only where
+        // parsing the cell finds that record held whole on the page; for an
+        // overflowing, truncated or corrupt cell it reads nothing and leaves
+        // the cell to the parse, which reports what it reported before.
+        let usable = USABLE as usize;
+        for interior in [false, true] {
+            let page_type = if interior {
+                BtreePageType::InteriorIndex
+            } else {
+                BtreePageType::LeafIndex
+            };
+            let max_local = cell::max_local_payload(USABLE, page_type) as usize;
+            let min_local = cell::min_local_payload(USABLE) as usize;
+            let mut page = vec![0_u8; usable];
+            let mut pointers = Vec::new();
+            // Writes a cell at `at` (its left child first on an interior page)
+            // whose payload size says `payload_size` and whose bytes after it
+            // are `body`.
+            let put = |page: &mut [u8],
+                       pointers: &mut Vec<u16>,
+                       at: usize,
+                       child: [u8; 4],
+                       payload_size: usize,
+                       body: &[u8]|
+             -> usize {
+                let mut bytes = Vec::new();
+                if interior {
+                    bytes.extend_from_slice(&child);
+                }
+                let mut varint = [0_u8; 9];
+                let len = write_varint(&mut varint, payload_size as u64);
+                bytes.extend_from_slice(&varint[..len]);
+                bytes.extend_from_slice(body);
+                let end = (at + bytes.len()).min(page.len());
+                page[at..end].copy_from_slice(&bytes[..end - at]);
+                pointers.push(u16::try_from(at).unwrap());
+                at + bytes.len() + 4
+            };
+            let body = |len: usize| -> Vec<u8> {
+                (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+            };
+            let mut at = 64_usize;
+            // Held whole: one- and two-byte payload sizes, up to max_local.
+            for len in [1, 5, 127, 128, 300, max_local] {
+                at = put(&mut page, &mut pointers, at, [0, 0, 0, 7], len, &body(len));
+            }
+            // Spills to an overflow page: min_local bytes, then the page number.
+            at = put(
+                &mut page,
+                &mut pointers,
+                at,
+                [0, 0, 0, 7],
+                max_local + 1,
+                &body(min_local + 4),
+            );
+            // An interior cell with no left child.
+            if interior {
+                put(&mut page, &mut pointers, at, [0, 0, 0, 0], 5, &body(5));
+            }
+            // A payload that runs off the end of the page, a cell that starts
+            // at the end, and a payload size cut off by the end.
+            put(
+                &mut page,
+                &mut pointers,
+                usable - 100,
+                [0, 0, 0, 7],
+                max_local,
+                &[],
+            );
+            pointers.push(u16::try_from(usable).unwrap());
+            let cut = usable - 1 - usize::from(interior) * 4;
+            put(&mut page, &mut pointers, cut, [0, 0, 0, 7], 0, &[]);
+            page[usable - 1] = 0x81;
+
+            let cells = LocalIndexCells {
+                page: &page,
+                pointers: &pointers,
+                interior,
+                max_local,
+            };
+            let (mut whole, mut declined) = (0, 0);
+            for idx in 0..u16::try_from(pointers.len()).unwrap() {
+                let expected = match CellRef::parse(
+                    &page,
+                    usize::from(pointers[usize::from(idx)]),
+                    page_type,
+                    USABLE,
+                ) {
+                    Ok(parsed) if parsed.overflow_page.is_none() => {
+                        whole += 1;
+                        Some(parsed.local_payload(&page))
+                    }
+                    _ => {
+                        declined += 1;
+                        None
+                    }
+                };
+                assert_eq!(
+                    cells.record(idx),
+                    expected,
+                    "interior {interior} cell {idx}"
+                );
+            }
+            assert_eq!(whole, 6, "interior {interior}");
+            assert_eq!(
+                declined,
+                if interior { 5 } else { 4 },
+                "interior {interior}"
+            );
+            assert_eq!(cells.record(u16::try_from(pointers.len()).unwrap()), None);
+        }
     }
 
     #[test]
@@ -21679,6 +24154,875 @@ mod tests {
                             ),
                         ],
                     ] {
+                        let probe_key = serialize_record(&probe);
+                        for bias in [IndexSeekBias::LowerBound, IndexSeekBias::UpperBound] {
+                            let expected = ordered.iter().find(|stored| {
+                                cursor.compare_index_key_values(stored, &probe, bias)
+                                    != Some(std::cmp::Ordering::Less)
+                            });
+                            if bias == IndexSeekBias::LowerBound {
+                                cursor.index_move_to(&cx, &probe_key).await.unwrap();
+                            } else {
+                                cursor
+                                    .index_move_to_upper_bound(&cx, &probe_key)
+                                    .await
+                                    .unwrap();
+                            }
+                            let landed = if cursor.eof() {
+                                None
+                            } else {
+                                Some(parse_record(&cursor.payload(&cx).await.unwrap()).unwrap())
+                            };
+                            assert_eq!(
+                                landed.as_ref(),
+                                expected,
+                                "{probe:?}, desc {desc}, {bias:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_try_index_move_to_resident_lands_where_the_waiting_seek_does_or_declines_untouched() {
+        // bd-mue5a: a multi-level index of mixed storage classes in which some
+        // keys spill to overflow pages, and whose rightmost leaf the reader
+        // does not hold. A cursor that seeks through
+        // `try_index_move_to_resident` first, and through the waiting seek
+        // only when it declines, stands where a cursor using the waiting
+        // seeks alone stands after every lower- and upper-bound seek, with the
+        // same witnesses. A decline leaves the cursor untouched, and the
+        // declines are the ones the contract names.
+        run_async(async {
+            let cx = Cx::new();
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, build_leaf_index(&[]));
+            let mut builder = BtCursor::new(store, pn(2), USABLE, false);
+            let spilled_tail: Arc<[u8]> = Arc::from(vec![0xA5_u8; 2_000]);
+            let mut spilled = Vec::new();
+            let keys: Vec<Vec<u8>> = (0..1_200_i32)
+                .map(|i| {
+                    let leading = match i % 12 {
+                        0 => SqliteValue::Float(f64::from(i) / 4.0 - 100.5),
+                        1 => SqliteValue::Text(format!("t{i}").as_str().into()),
+                        2 => SqliteValue::Null,
+                        _ => SqliteValue::Integer(i64::from(i / 4)),
+                    };
+                    // Three keys spill (a 2,000-byte BLOB). Few, because a
+                    // spilled divider declines every descent compared with it.
+                    let key = if matches!(i, 7 | 603 | 1_195) {
+                        let key = vec![leading, SqliteValue::Blob(Arc::clone(&spilled_tail))];
+                        spilled.push(key.clone());
+                        key
+                    } else {
+                        vec![leading, SqliteValue::Integer(i64::from(i))]
+                    };
+                    serialize_record(&key)
+                })
+                .collect();
+            for step in 0..keys.len() {
+                builder
+                    .index_insert(&cx, &keys[(step * 7 + 3) % keys.len()])
+                    .await
+                    .unwrap();
+            }
+            let pages = builder.pager.pages.clone();
+            assert!(pages.len() > 3, "the index has interior pages");
+            let store_of_the_index = || {
+                let mut inner = MemPageStore::new(USABLE);
+                inner.pages.clone_from(&pages);
+                SeekProbeStore::new(inner)
+            };
+
+            let mut scout = BtCursor::new(store_of_the_index(), pn(2), USABLE, false);
+            assert!(scout.first(&cx).await.unwrap());
+            let leftmost_leaf = *scout.current_page_path().last().unwrap();
+            let mut leftmost_leaf_last_key = scout.payload(&cx).await.unwrap();
+            while scout.next(&cx).await.unwrap()
+                && scout.current_page_path().last() == Some(&leftmost_leaf)
+            {
+                leftmost_leaf_last_key = scout.payload(&cx).await.unwrap();
+            }
+            assert!(scout.last(&cx).await.unwrap());
+            let rightmost_leaf = *scout.current_page_path().last().unwrap();
+            let last_key = scout.payload(&cx).await.unwrap();
+            assert_ne!(leftmost_leaf, rightmost_leaf);
+            let mut reference = BtCursor::new(store_of_the_index(), pn(2), USABLE, false);
+            assert!(reference.first(&cx).await.unwrap());
+
+            let fast_store = store_of_the_index();
+            fast_store.resident.borrow_mut().extend(
+                pages
+                    .keys()
+                    .copied()
+                    .filter(|page| *page != rightmost_leaf.get()),
+            );
+            let mut fast = BtCursor::new(fast_store.clone(), pn(2), USABLE, false);
+
+            // A seek the resident pages cannot answer declines untouched.
+            let assert_declines = |fast: &mut BtCursor<SeekProbeStore>, key: &[u8], upper| {
+                let before = (fast.position_stamp(), fast.eof(), fast.current_page_path());
+                assert_eq!(
+                    fast.try_index_move_to_resident(&cx, key, upper).unwrap(),
+                    None,
+                    "{:?}",
+                    parse_record(key)
+                );
+                assert_eq!(
+                    (fast.position_stamp(), fast.eof(), fast.current_page_path()),
+                    before
+                );
+            };
+            assert!(fast.first(&cx).await.unwrap());
+            // The rightmost leaf is not held.
+            assert_declines(&mut fast, &last_key, false);
+            // Past the leftmost leaf's last key, with the next key up the tree.
+            assert_declines(&mut fast, &leftmost_leaf_last_key, true);
+            // A spilled key is compared with its own cell, on an overflow page.
+            for key in &spilled {
+                assert_declines(&mut fast, &serialize_record(key), false);
+            }
+
+            let position = |stamp: Option<CursorPositionStamp>| {
+                stamp.map(|stamp| (stamp.page_no(), stamp.cell_idx(), stamp.row_image_epoch()))
+            };
+            let mut probes: Vec<Vec<SqliteValue>> = Vec::new();
+            for value in (-5_i64..=305).step_by(3) {
+                probes.push(vec![SqliteValue::Integer(value)]);
+                probes.push(vec![
+                    SqliteValue::Integer(value),
+                    SqliteValue::Integer(value * 4 + 1),
+                ]);
+            }
+            probes.extend([
+                vec![SqliteValue::Null],
+                vec![SqliteValue::Float(-50.25)],
+                vec![SqliteValue::Text("t49".into())],
+                vec![SqliteValue::Text("u".into())],
+                vec![SqliteValue::Blob(Arc::from(&b"\x01"[..]))],
+            ]);
+            probes.extend(spilled.iter().cloned());
+            probes.push(parse_record(&leftmost_leaf_last_key).unwrap());
+            probes.push(parse_record(&last_key).unwrap());
+            let (mut answered, mut declined) = (0_usize, 0_usize);
+            for probe in &probes {
+                let key = serialize_record(probe);
+                for upper_bound in [false, true] {
+                    let expected = if upper_bound {
+                        reference
+                            .index_move_to_upper_bound(&cx, &key)
+                            .await
+                            .unwrap();
+                        None
+                    } else {
+                        Some(reference.index_move_to(&cx, &key).await.unwrap())
+                    };
+                    let before = fast.position_stamp();
+                    let landed = match fast.try_index_move_to_resident(&cx, &key, upper_bound) {
+                        Ok(Some(result)) => {
+                            answered += 1;
+                            Some(result)
+                        }
+                        Ok(None) => {
+                            assert_eq!(fast.position_stamp(), before, "{probe:?}");
+                            declined += 1;
+                            if upper_bound {
+                                fast.index_move_to_upper_bound(&cx, &key).await.unwrap();
+                                None
+                            } else {
+                                Some(fast.index_move_to(&cx, &key).await.unwrap())
+                            }
+                        }
+                        Err(err) => panic!("{probe:?}: {err}"),
+                    };
+                    let context = format!("{probe:?}, upper bound {upper_bound}");
+                    if let (Some(landed), Some(expected)) = (landed, expected) {
+                        assert_eq!(landed.is_found(), expected.is_found(), "{context}");
+                    }
+                    assert_eq!(fast.eof(), reference.eof(), "{context}");
+                    assert_eq!(
+                        fast.current_page_path(),
+                        reference.current_page_path(),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        position(fast.position_stamp()),
+                        position(reference.position_stamp()),
+                        "{context}"
+                    );
+                    if !fast.eof() {
+                        assert_eq!(
+                            fast.payload(&cx).await.unwrap(),
+                            reference.payload(&cx).await.unwrap(),
+                            "{context}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                answered > 3 * declined,
+                "{answered} answered, {declined} declined"
+            );
+            assert!(
+                declined > spilled.len(),
+                "{answered} answered, {declined} declined"
+            );
+            assert_eq!(fast.witness_keys(), reference.witness_keys());
+
+            // Held, the rightmost leaf answers like the waiting seek.
+            fast_store.resident.borrow_mut().push(rightmost_leaf.get());
+            assert!(
+                fast.try_index_move_to_resident(&cx, &last_key, false)
+                    .unwrap()
+                    .is_some_and(|result| result.is_found())
+            );
+            assert_eq!(fast.payload(&cx).await.unwrap(), last_key);
+
+            // A resident read that fails is the seek's error, as it is for the
+            // waiting seek, and a table cursor is left to `table_move_to`.
+            *fast_store.resident_refusal.borrow_mut() = Some(2);
+            assert!(
+                fast.try_index_move_to_resident(&cx, &last_key, false)
+                    .is_err()
+            );
+            assert!(fast.index_move_to(&cx, &last_key).await.is_err());
+            let mut table = BtCursor::new(MemPageStore::new(USABLE), pn(2), USABLE, true);
+            assert_eq!(
+                table
+                    .try_index_move_to_resident(&cx, &last_key, false)
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn test_try_table_move_to_resident_lands_where_the_waiting_seek_does_or_declines_untouched() {
+        // A table of three or more levels with a few spilled rows, rowids 10,
+        // 20, .., whose rightmost leaf the reader does not hold and whose
+        // first leaf lost its last cell below an unchanged divider, so a target
+        // between that leaf's keys and its divider lands past the leaf's end
+        // with a successor. For
+        // every probe, a fresh cursor seeking through
+        // `try_table_move_to_resident`, and through the waiting seek only when
+        // it declines, stands where a fresh cursor using `table_move_to`
+        // stands: same result, EOF state, page path, cell, row, witnesses and
+        // seek-cache landings. A decline leaves the cursor untouched, and the
+        // declines are the ones the contract names. Two long-lived cursors
+        // then keep the same routing-key memo through its warm-up.
+        run_async(async {
+            let cx = Cx::new();
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, build_leaf_table(&[]));
+            let mut builder = BtCursor::new(store, pn(2), USABLE, true);
+            for i in 1..=6_000_i64 {
+                let len = if i % 997 == 0 {
+                    9_000
+                } else {
+                    200 + usize::try_from(i % 200).unwrap()
+                };
+                let payload = vec![u8::try_from(i % 251).unwrap(); len];
+                builder.table_insert(&cx, i * 10, &payload).await.unwrap();
+            }
+            assert!(builder.first(&cx).await.unwrap());
+            let first_leaf = *builder.current_page_path().last().unwrap();
+            let mut first_leaf_last = builder.rowid(&cx).await.unwrap();
+            while builder.next(&cx).await.unwrap()
+                && builder.current_page_path().last() == Some(&first_leaf)
+            {
+                first_leaf_last = builder.rowid(&cx).await.unwrap();
+            }
+            // Cut the first leaf's last cell off below its divider, which still
+            // names it: what stock leaves after deleting a leaf's maximum (it
+            // does not tighten a table divider; our delete does).
+            let mut pages = builder.pager.pages.clone();
+            let leaf = pages.get_mut(&first_leaf.get()).unwrap();
+            let count_at = cell::header_offset_for_page(first_leaf) + 3;
+            let count = u16::from_be_bytes([leaf[count_at], leaf[count_at + 1]]);
+            leaf[count_at..count_at + 2].copy_from_slice(&(count - 1).to_be_bytes());
+            let mut inner = MemPageStore::new(USABLE);
+            inner.pages.clone_from(&pages);
+            let held = SeekProbeStore::new(inner);
+            let mut scout = BtCursor::new(held.clone(), pn(2), USABLE, true);
+            assert!(scout.last(&cx).await.unwrap());
+            // The path below the root: an interior level, then the leaf.
+            let path = scout.current_page_path();
+            assert!(path.len() >= 2, "the table has three levels: {path:?}");
+            let rightmost_leaf = *path.last().unwrap();
+            assert_ne!(first_leaf, rightmost_leaf);
+            held.resident.borrow_mut().extend(
+                pages
+                    .keys()
+                    .copied()
+                    .filter(|page| *page != rightmost_leaf.get()),
+            );
+
+            let position = |stamp: Option<CursorPositionStamp>| {
+                stamp.map(|stamp| (stamp.page_no(), stamp.cell_idx(), stamp.row_image_epoch()))
+            };
+            // Each cursor's reads are its own images, so two cursors' memos
+            // are compared without their image tokens.
+            let memo_shape = |memo: &RoutingKeyMemo| {
+                let text = format!("{memo:?}");
+                let mut pieces = text.split("image_token: ");
+                let mut shape = pieces.next().unwrap_or_default().to_owned();
+                for piece in pieces {
+                    shape.push_str(piece.trim_start_matches(|c: char| c.is_ascii_digit()));
+                }
+                shape
+            };
+            let mut probes: Vec<i64> = vec![i64::MIN, -1, 0, 5, 10, 11, 60_000, 60_001, i64::MAX];
+            probes.extend((0..=6_002_i64).step_by(13).map(|i| i * 10));
+            probes.extend((0..=6_002_i64).step_by(17).map(|i| i * 10 + 3));
+            // Past the trimmed leaf's last key, below its divider: the waiting
+            // seek steps to the next leaf.
+            probes.extend([first_leaf_last - 5, first_leaf_last]);
+            let (mut answered, mut declined) = (0_usize, 0_usize);
+            for &target in &probes {
+                let mut reference = BtCursor::new(held.clone(), pn(2), USABLE, true);
+                let expected = reference.table_move_to(&cx, target).await.unwrap();
+                let mut fast = BtCursor::new(held.clone(), pn(2), USABLE, true);
+                let landed = match fast.try_table_move_to_resident(&cx, target) {
+                    Ok(Some(result)) => {
+                        answered += 1;
+                        result
+                    }
+                    Ok(None) => {
+                        assert_eq!(fast.position_stamp(), None, "{target}");
+                        assert!(fast.current_page_path().is_empty(), "{target}");
+                        assert!(fast.witness_keys().is_empty(), "{target}");
+                        assert_eq!(fast.routing_keys.root_searches, 0, "{target}");
+                        declined += 1;
+                        fast.table_move_to(&cx, target).await.unwrap()
+                    }
+                    Err(err) => panic!("{target}: {err}"),
+                };
+                assert_eq!(landed.is_found(), expected.is_found(), "{target}");
+                assert_eq!(fast.eof(), reference.eof(), "{target}");
+                assert_eq!(
+                    fast.current_page_path(),
+                    reference.current_page_path(),
+                    "{target}"
+                );
+                // Each read of a page is a new image (its token); the position
+                // is the page, the cell and the row-image epoch.
+                assert_eq!(
+                    position(fast.position_stamp()),
+                    position(reference.position_stamp()),
+                    "{target}"
+                );
+                assert_eq!(fast.witness_keys(), reference.witness_keys(), "{target}");
+                assert_eq!(
+                    fast.seek_cache.iter().collect::<Vec<_>>(),
+                    reference.seek_cache.iter().collect::<Vec<_>>(),
+                    "{target}"
+                );
+                assert_eq!(
+                    memo_shape(&fast.routing_keys),
+                    memo_shape(&reference.routing_keys),
+                    "{target}"
+                );
+                if !fast.eof() {
+                    assert_eq!(
+                        fast.rowid(&cx).await.unwrap(),
+                        reference.rowid(&cx).await.unwrap(),
+                        "{target}"
+                    );
+                }
+            }
+            assert!(
+                answered > 10 * declined,
+                "{answered} answered, {declined} declined"
+            );
+            // At least 60,000, 60,001 and i64::MAX on the unheld rightmost
+            // leaf, and a target in the trimmed leaf's gap.
+            assert!(declined >= 4, "{answered} answered, {declined} declined");
+
+            // The declines the contract names leave a positioned cursor where
+            // it stood: the rightmost leaf not held, and a target past the
+            // trimmed leaf's last key with a key after it up the tree.
+            let mut fast = BtCursor::new(held.clone(), pn(2), USABLE, true);
+            assert!(fast.table_move_to(&cx, 30_000).await.unwrap().is_found());
+            for target in [60_000, first_leaf_last - 5] {
+                let before = (
+                    fast.position_stamp(),
+                    fast.eof(),
+                    fast.current_page_path(),
+                    fast.witness_keys().to_vec(),
+                    format!("{:?}", fast.routing_keys),
+                );
+                assert_eq!(
+                    fast.try_table_move_to_resident(&cx, target).unwrap(),
+                    None,
+                    "{target}"
+                );
+                assert_eq!(
+                    (
+                        fast.position_stamp(),
+                        fast.eof(),
+                        fast.current_page_path(),
+                        fast.witness_keys().to_vec(),
+                        format!("{:?}", fast.routing_keys),
+                    ),
+                    before,
+                    "{target}"
+                );
+            }
+
+            // Long-lived cursors: with the seek cache emptied before every
+            // seek, both descend from the root each time, and the resident
+            // descent keeps the routing-key memo the waiting one keeps, through
+            // its warm-up and once it searches kept keys.
+            // Every page is held now, each as one image, so kept keys stay
+            // valid from one descent to the next.
+            held.resident.borrow_mut().push(rightmost_leaf.get());
+            *held.stable_images.borrow_mut() = Some(std::collections::HashMap::new());
+            let mut warm_fast = BtCursor::new(held.clone(), pn(2), USABLE, true);
+            let mut warm_reference = BtCursor::new(held.clone(), pn(2), USABLE, true);
+            let mut warm_answered = 0_usize;
+            for step in 0..600_i64 {
+                let target = (step * 7_919) % 60_100;
+                warm_fast.clear_seek_cache();
+                warm_reference.clear_seek_cache();
+                let expected = warm_reference.table_move_to(&cx, target).await.unwrap();
+                // Only a target in the trimmed leaf's gap can decline now.
+                let landed = if let Some(landed) =
+                    warm_fast.try_table_move_to_resident(&cx, target).unwrap()
+                {
+                    warm_answered += 1;
+                    landed
+                } else {
+                    warm_fast.table_move_to(&cx, target).await.unwrap()
+                };
+                assert_eq!(landed.is_found(), expected.is_found(), "{target}");
+                assert_eq!(
+                    warm_fast.current_page_path(),
+                    warm_reference.current_page_path(),
+                    "{target}"
+                );
+                assert_eq!(warm_fast.eof(), warm_reference.eof(), "{target}");
+                assert_eq!(
+                    format!("{:?}", warm_fast.routing_keys),
+                    format!("{:?}", warm_reference.routing_keys),
+                    "{target}"
+                );
+            }
+            assert!(warm_answered >= 595, "{warm_answered} of 600 answered");
+            assert!(
+                warm_fast.routing_keys.lookup(&warm_fast.stack[0]).is_some(),
+                "the warm descents searched kept routing keys"
+            );
+            assert_eq!(warm_fast.witness_keys(), warm_reference.witness_keys());
+
+            // A resident read that fails is the seek's error, as it is for the
+            // waiting seek; an index cursor is left to `index_move_to`; an
+            // empty table lands where the waiting seek lands.
+            *held.resident_refusal.borrow_mut() = Some(2);
+            assert!(fast.try_table_move_to_resident(&cx, 60_000).is_err());
+            assert!(fast.table_move_to(&cx, 60_000).await.is_err());
+            let mut index = BtCursor::new(MemPageStore::new(USABLE), pn(2), USABLE, false);
+            assert_eq!(index.try_table_move_to_resident(&cx, 1).unwrap(), None);
+            let mut empty_store = MemPageStore::new(USABLE);
+            empty_store.pages.insert(2, build_leaf_table(&[]));
+            let empty = SeekProbeStore::new(empty_store);
+            empty.resident.borrow_mut().push(2);
+            let mut fast = BtCursor::new(empty.clone(), pn(2), USABLE, true);
+            let mut reference = BtCursor::new(empty, pn(2), USABLE, true);
+            assert!(
+                !fast
+                    .try_table_move_to_resident(&cx, 7)
+                    .unwrap()
+                    .unwrap()
+                    .is_found()
+            );
+            assert!(!reference.table_move_to(&cx, 7).await.unwrap().is_found());
+            assert_eq!(
+                (fast.eof(), fast.current_page_path()),
+                (reference.eof(), reference.current_page_path())
+            );
+        });
+    }
+
+    #[test]
+    fn test_try_index_insert_resident_sync_builds_the_index_the_awaited_insert_builds() {
+        // bd-9oroq: an index of mixed storage classes with a few spilled keys,
+        // built out of order. Its committed part, which deletes left with
+        // freeblocks, is touched for the first time by the inserts that
+        // follow. A cursor that inserts through
+        // `try_index_insert_resident_sync`, and through the awaited insert
+        // only when it declines, builds the same pages as a cursor using the
+        // awaited insert alone, stands where it stands after every insert and
+        // records the same witnesses. A decline changes nothing; most inserts
+        // answer, on first touch and in place.
+        run_async(async {
+            let cx = Cx::new();
+            let spilled_tail: Arc<[u8]> = Arc::from(vec![0x5A_u8; 2_000]);
+            let keys: Vec<Vec<u8>> = (0..1_600_i32)
+                .map(|i| {
+                    let leading = match i % 10 {
+                        0 => SqliteValue::Float(f64::from(i) / 3.0 - 70.25),
+                        1 => SqliteValue::Text(format!("k{i}").as_str().into()),
+                        2 => SqliteValue::Null,
+                        _ => SqliteValue::Integer(i64::from(i / 5)),
+                    };
+                    let tail = if matches!(i, 11 | 805 | 1_401) {
+                        SqliteValue::Blob(Arc::clone(&spilled_tail))
+                    } else {
+                        SqliteValue::Integer(i64::from(i))
+                    };
+                    serialize_record(&[leading, tail])
+                })
+                .collect();
+            // A permutation of 0..n for a step coprime with n.
+            let order = |n: usize, step: usize| (0..n).map(move |i| (i * step + 5) % n);
+
+            let mut base = BtCursor::new(
+                MemPageStore::with_empty_index(pn(2), USABLE),
+                pn(2),
+                USABLE,
+                false,
+            );
+            for i in order(700, 13) {
+                base.index_insert(&cx, &keys[i]).await.unwrap();
+            }
+            for i in (0..700).step_by(6) {
+                assert!(base.index_move_to(&cx, &keys[i]).await.unwrap().is_found());
+                base.delete(&cx).await.unwrap();
+            }
+            let committed = base.pager.clone();
+            assert!(committed.pages.len() > 3, "the index has interior pages");
+            let mut reference = BtCursor::new(committed.clone(), pn(2), USABLE, false);
+            let mut fast = BtCursor::new(
+                ImageKeepingStore::new(committed, false).with_resident_reads(),
+                pn(2),
+                USABLE,
+                false,
+            );
+
+            // The rest of the keys, out of order, with three that sort after
+            // every key in the index when they come (a leading BLOB).
+            let mut inserts: Vec<Vec<u8>> = order(900, 7).map(|i| keys[700 + i].clone()).collect();
+            for (at, len) in [(100_usize, 1_usize), (450, 2), (899, 3)] {
+                inserts.insert(
+                    at,
+                    serialize_record(&[
+                        SqliteValue::Blob(Arc::from(vec![0xFF_u8; len])),
+                        SqliteValue::Integer(9_000),
+                    ]),
+                );
+            }
+            let position = |stamp: Option<CursorPositionStamp>| {
+                stamp.map(|stamp| (stamp.page_no(), stamp.cell_idx(), stamp.row_image_epoch()))
+            };
+            let (mut answered, mut declined) = (0_usize, 0_usize);
+            for key in &inserts {
+                let context = format!("{:?}", parse_record(key));
+                reference.index_insert(&cx, key).await.unwrap();
+                let before = (
+                    position(fast.position_stamp()),
+                    fast.eof(),
+                    fast.current_page_path(),
+                    fast.witness_keys().len(),
+                );
+                if fast.try_index_insert_resident_sync(&cx, key).unwrap() {
+                    answered += 1;
+                    assert_eq!(fast.payload(&cx).await.unwrap(), *key, "{context}");
+                } else {
+                    declined += 1;
+                    let after = (
+                        position(fast.position_stamp()),
+                        fast.eof(),
+                        fast.current_page_path(),
+                        fast.witness_keys().len(),
+                    );
+                    assert_eq!(after, before, "{context}");
+                    fast.index_insert(&cx, key).await.unwrap();
+                }
+                assert_eq!(fast.eof(), reference.eof(), "{context}");
+                assert_eq!(
+                    fast.current_page_path(),
+                    reference.current_page_path(),
+                    "{context}"
+                );
+                assert_eq!(
+                    position(fast.position_stamp()),
+                    position(reference.position_stamp()),
+                    "{context}"
+                );
+                assert_eq!(
+                    fast.last_index_insert_was_past_rightmost(),
+                    reference.last_index_insert_was_past_rightmost(),
+                    "{context}"
+                );
+            }
+            assert_eq!(fast.pager.inner.pages, reference.pager.pages);
+            assert_eq!(fast.witness_keys(), reference.witness_keys());
+            assert!(
+                answered > 4 * declined,
+                "{answered} answered, {declined} declined"
+            );
+            // At least the two spilled keys and the three past the last key.
+            assert!(declined >= 5, "{answered} answered, {declined} declined");
+            assert!(
+                fast.pager.first_touch_stages > 0
+                    && fast.pager.in_place_changes > fast.pager.first_touch_stages,
+                "{} first-touch stages, {} in-place changes",
+                fast.pager.first_touch_stages,
+                fast.pager.in_place_changes
+            );
+
+            // A table cursor and a store with no resident pages decline.
+            let mut table = BtCursor::new(MemPageStore::new(USABLE), pn(2), USABLE, true);
+            assert!(!table.try_index_insert_resident_sync(&cx, &keys[3]).unwrap());
+            let mut unheld = BtCursor::new(
+                ImageKeepingStore::new(reference.pager.clone(), false),
+                pn(2),
+                USABLE,
+                false,
+            );
+            assert!(
+                !unheld
+                    .try_index_insert_resident_sync(&cx, &keys[3])
+                    .unwrap()
+            );
+            assert_eq!(unheld.pager.page_writes + unheld.pager.in_place_changes, 0);
+        });
+    }
+
+    #[test]
+    fn test_try_index_delete_resident_sync_deletes_what_the_awaited_idx_delete_deletes() {
+        // bd-gr02y: an index of mixed storage classes with spilled keys, built
+        // out of order so its leaves' pointers do not descend, loses most of
+        // its keys (and is probed for keys it never had), with reinserts in
+        // between. A cursor that deletes through
+        // `try_index_delete_resident_sync`, and through the awaited probe and
+        // delete only when it declines, leaves the same pages as a cursor
+        // using the awaited ones alone, stands where it stands after every
+        // delete and records the same witnesses (a declined delete repeats
+        // its seek's witness). Most deletes answer, on first touch and in
+        // place; spilled keys, interior keys and leaves' last cells decline.
+        run_async(async {
+            let cx = Cx::new();
+            let spilled_tail: Arc<[u8]> = Arc::from(vec![0x5A_u8; 2_000]);
+            let key = |i: i32| {
+                let leading = match i % 10 {
+                    0 => SqliteValue::Float(f64::from(i) / 3.0 - 70.25),
+                    1 => SqliteValue::Text(format!("k{i}").as_str().into()),
+                    2 => SqliteValue::Null,
+                    _ => SqliteValue::Integer(i64::from(i / 5)),
+                };
+                let tail = if matches!(i, 11 | 805 | 1_401) {
+                    SqliteValue::Blob(Arc::clone(&spilled_tail))
+                } else {
+                    SqliteValue::Integer(i64::from(i))
+                };
+                serialize_record(&[leading, tail])
+            };
+            let keys: Vec<Vec<u8>> = (0..1_600_i32).map(key).collect();
+            // A permutation of 0..n for a step coprime with n.
+            let order = |n: usize, step: usize| (0..n).map(move |i| (i * step + 5) % n);
+
+            let mut base = BtCursor::new(
+                MemPageStore::with_empty_index(pn(2), USABLE),
+                pn(2),
+                USABLE,
+                false,
+            );
+            for i in order(1_600, 13) {
+                base.index_insert(&cx, &keys[i]).await.unwrap();
+            }
+            let committed = base.pager.clone();
+            assert!(committed.pages.len() > 3, "the index has interior pages");
+            let mut reference = BtCursor::new(committed.clone(), pn(2), USABLE, false);
+            let mut fast = BtCursor::new(
+                ImageKeepingStore::new(committed, false).with_resident_reads(),
+                pn(2),
+                USABLE,
+                false,
+            );
+
+            let position = |stamp: Option<CursorPositionStamp>| {
+                stamp.map(|stamp| (stamp.page_no(), stamp.cell_idx(), stamp.row_image_epoch()))
+            };
+            let (mut deleted, mut absent, mut declined, mut unordered) = (0, 0, 0, 0);
+            for (step, i) in order(1_600, 7).take(1_300).enumerate() {
+                // Every tenth step probes a key the index never had; every
+                // seventh puts back a key deleted earlier.
+                let probe = if step % 10 == 9 {
+                    serialize_record(&[
+                        SqliteValue::Integer(i64::try_from(i).unwrap() * 1_000 + 7),
+                        SqliteValue::Integer(-1),
+                    ])
+                } else {
+                    keys[i].clone()
+                };
+                let context = format!("step {step}: {:?}", parse_record(&probe));
+                let found = reference
+                    .index_move_to(&cx, &probe)
+                    .await
+                    .unwrap()
+                    .is_found();
+                if found {
+                    reference.delete(&cx).await.unwrap();
+                }
+                match fast.try_index_delete_resident_sync(&cx, &probe).unwrap() {
+                    Some(true) => {
+                        assert!(found, "{context}");
+                        deleted += 1;
+                    }
+                    Some(false) => {
+                        assert!(!found, "{context}");
+                        absent += 1;
+                    }
+                    None => {
+                        declined += 1;
+                        let again = fast.index_move_to(&cx, &probe).await.unwrap().is_found();
+                        assert_eq!(again, found, "{context}");
+                        if again {
+                            fast.delete(&cx).await.unwrap();
+                        }
+                    }
+                }
+                assert_eq!(fast.eof(), reference.eof(), "{context}");
+                assert_eq!(
+                    fast.current_page_path(),
+                    reference.current_page_path(),
+                    "{context}"
+                );
+                assert_eq!(
+                    position(fast.position_stamp()),
+                    position(reference.position_stamp()),
+                    "{context}"
+                );
+                if !fast.eof() {
+                    assert_eq!(
+                        fast.payload(&cx).await.unwrap(),
+                        reference.payload(&cx).await.unwrap(),
+                        "{context}"
+                    );
+                    if !cell_ptrs_are_descending(&fast.stack.last().unwrap().cell_pointers) {
+                        unordered += 1;
+                    }
+                }
+                // The key deleted three steps back, unless that step probed.
+                if step % 7 == 6 && (step - 3) % 10 != 9 {
+                    let back = &keys[order(1_600, 7).nth(step - 3).unwrap()];
+                    reference.index_insert(&cx, back).await.unwrap();
+                    fast.index_insert(&cx, back).await.unwrap();
+                }
+            }
+            assert_eq!(fast.pager.inner.pages, reference.pager.pages);
+            let witnesses = |cursor_witnesses: &[WitnessKey]| {
+                let mut witnesses = cursor_witnesses.to_vec();
+                witnesses.dedup();
+                witnesses
+            };
+            assert_eq!(
+                witnesses(fast.witness_keys()),
+                witnesses(reference.witness_keys())
+            );
+            assert!(absent >= 120, "{absent} absent keys answered");
+            assert!(
+                deleted > 8 * declined,
+                "{deleted} deleted, {declined} declined"
+            );
+            // At least the deleted spilled keys, and some interior keys and
+            // leaves' last cells.
+            assert!(declined >= 10, "{deleted} deleted, {declined} declined");
+            assert!(unordered > 100, "{unordered} deletes on unordered leaves");
+            assert!(
+                fast.pager.first_touch_stages > 0
+                    && fast.pager.in_place_changes > fast.pager.first_touch_stages,
+                "{} first-touch stages, {} in-place changes",
+                fast.pager.first_touch_stages,
+                fast.pager.in_place_changes
+            );
+
+            // A table cursor and a store with no resident pages decline.
+            let mut table = BtCursor::new(MemPageStore::new(USABLE), pn(2), USABLE, true);
+            assert_eq!(
+                table.try_index_delete_resident_sync(&cx, &keys[3]).unwrap(),
+                None
+            );
+            let mut unheld = BtCursor::new(
+                ImageKeepingStore::new(reference.pager.clone(), false),
+                pn(2),
+                USABLE,
+                false,
+            );
+            assert_eq!(
+                unheld
+                    .try_index_delete_resident_sync(&cx, &keys[4])
+                    .unwrap(),
+                None
+            );
+            assert_eq!(unheld.pager.page_writes + unheld.pager.in_place_changes, 0);
+        });
+    }
+
+    #[test]
+    fn test_index_seeks_with_a_text_leading_probe_land_where_a_scan_says() {
+        // bd-9olbs: a multi-level index whose leading terms mix TEXT (three
+        // keys per value, some of them prefixes of others) with INTEGER,
+        // REAL, BLOB and NULL, built out of order, in both directions: every
+        // lower- and upper-bound seek for a TEXT-led probe lands on the key a
+        // scan in decoded order picks.
+        run_async(async {
+            let cx = Cx::new();
+            let text = |n: i32| {
+                if n % 7 == 0 {
+                    format!("k{}", n / 10)
+                } else {
+                    format!("k{n:04}")
+                }
+            };
+            for desc in [false, true] {
+                let mut store = MemPageStore::new(USABLE);
+                store.pages.insert(2, build_leaf_index(&[]));
+                let mut cursor =
+                    BtCursor::new_with_index_desc(store, pn(2), USABLE, false, vec![desc, false]);
+                let keys: Vec<Vec<u8>> = (0..1_500_i32)
+                    .map(|i| {
+                        let leading = match i % 10 {
+                            0 => SqliteValue::Float(f64::from(i) / 4.0 - 150.5),
+                            1 => SqliteValue::Integer(i64::from(i)),
+                            2 => SqliteValue::Null,
+                            3 => SqliteValue::Blob(Arc::from(text(i).as_bytes())),
+                            _ => SqliteValue::Text(text(i / 3).as_str().into()),
+                        };
+                        serialize_record(&[leading, SqliteValue::Integer(i64::from(i))])
+                    })
+                    .collect();
+                for step in 0..keys.len() {
+                    cursor
+                        .index_insert(&cx, &keys[(step * 7 + 3) % keys.len()])
+                        .await
+                        .unwrap();
+                }
+                assert!(cursor.pager.pages.len() > 3, "the index has interior pages");
+
+                let mut ordered = Vec::new();
+                if cursor.first(&cx).await.unwrap() {
+                    loop {
+                        ordered.push(parse_record(&cursor.payload(&cx).await.unwrap()).unwrap());
+                        if !cursor.next(&cx).await.unwrap() {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(ordered.len(), keys.len());
+
+                let mut probe_texts: Vec<String> = (0..520).step_by(3).map(text).collect();
+                probe_texts.extend(["", "a", "k", "k0", "k00", "kz", "l"].map(str::to_owned));
+                for probe_text in probe_texts {
+                    let leading = SqliteValue::Text(probe_text.as_str().into());
+                    for probe in [
+                        vec![leading.clone()],
+                        vec![leading.clone(), SqliteValue::Integer(700)],
+                    ] {
+                        assert!(cursor.leading_probe(Some(&probe[..])).is_some());
                         let probe_key = serialize_record(&probe);
                         for bias in [IndexSeekBias::LowerBound, IndexSeekBias::UpperBound] {
                             let expected = ordered.iter().find(|stored| {
@@ -24601,6 +27945,164 @@ mod tests {
         });
     }
 
+    /// The page a full defragmentation writes when it removes cell `removed`
+    /// from the leaf `original` (bd-nbmnl): every remaining cell sized from
+    /// its varints, then packed against the end of the usable space in
+    /// descending offset order, the scrub (when on) zeroing the free gap. This
+    /// is what every index-leaf delete wrote before the compact move.
+    fn defragmented_without(original: &[u8], removed: usize, scrub: bool) -> Vec<u8> {
+        let mut header = BtreePageHeader::parse(original, 0).unwrap();
+        let mut ptrs = cell::read_cell_pointers(original, &header, 0).unwrap();
+        ptrs.remove(removed);
+        let mut cells: Vec<(usize, usize, usize)> = ptrs
+            .iter()
+            .enumerate()
+            .map(|(index, &ptr)| {
+                let ptr = usize::from(ptr);
+                let size =
+                    cell::cell_on_page_size_fast(original, ptr, header.page_type, USABLE).unwrap();
+                (ptr, size, index)
+            })
+            .collect();
+        cells.sort_unstable_by_key(|cell| std::cmp::Reverse(cell.0));
+        let mut page = original.to_vec();
+        let mut end = USABLE as usize;
+        for (ptr, size, index) in cells {
+            end -= size;
+            page.copy_within(ptr..ptr + size, end);
+            ptrs[index] = u16::try_from(end).unwrap();
+        }
+        let ptr_array_end = usize::from(header.page_type.header_size()) + ptrs.len() * 2;
+        if scrub && end > ptr_array_end {
+            page[ptr_array_end..end].fill(0);
+        }
+        header.cell_count = u16::try_from(ptrs.len()).unwrap();
+        header.cell_content_offset = u32::try_from(end).unwrap();
+        header.first_freeblock = 0;
+        header.fragmented_free_bytes = 0;
+        header.write(&mut page, 0);
+        cell::write_cell_pointers(&mut page, 0, &header, &ptrs);
+        page
+    }
+
+    /// Delete each key of the root index leaf `original` in turn, each from a
+    /// fresh copy, and require the page the delete writes to equal
+    /// [`defragmented_without`] byte for byte, with the remaining keys read
+    /// back in order.
+    async fn assert_each_index_delete_matches_defragmentation(
+        original: &[u8],
+        keys: &[Vec<u8>],
+        mode: SecureDeleteMode,
+    ) {
+        let header = BtreePageHeader::parse(original, 0).unwrap();
+        let ptrs = cell::read_cell_pointers(original, &header, 0).unwrap();
+        assert_eq!(ptrs.len(), keys.len());
+        for (removed, removed_key) in keys.iter().enumerate() {
+            let mut store = MemPageStore::new(USABLE);
+            store.set_secure_delete_mode(mode);
+            store.pages.insert(2, original.to_vec());
+            let cx = Cx::new();
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, false);
+            assert!(
+                cursor
+                    .index_move_to(&cx, removed_key)
+                    .await
+                    .unwrap()
+                    .is_found()
+            );
+            cursor.delete(&cx).await.unwrap();
+            let page = cursor.pager.read_page(&cx, pn(2)).await.unwrap();
+            assert!(
+                page == defragmented_without(original, removed, mode.scrubs_cells()),
+                "mode {mode:?}, removing key {removed}: the page differs from the defragmented one"
+            );
+            let mut remaining = keys.iter().filter(|key| *key != removed_key);
+            let mut positioned = cursor.first(&cx).await.unwrap();
+            while positioned {
+                let expected = remaining
+                    .next()
+                    .expect("the leaf holds a key the fixture does not");
+                assert_eq!(&cursor.payload(&cx).await.unwrap(), expected);
+                positioned = cursor.next(&cx).await.unwrap();
+            }
+            assert!(
+                remaining.next().is_none(),
+                "removing key {removed}: a key was lost"
+            );
+        }
+    }
+
+    #[test]
+    fn test_index_delete_moves_only_the_cells_below_the_removed_one() {
+        run_async(async {
+            // Distinct lengths: a pointer raised by any size but the removed
+            // cell's own lands inside another cell. More than 20 keys, so the
+            // full defragmentation's sort is the general one.
+            let keys: Vec<Vec<u8>> = (0_u8..40)
+                .map(|n| {
+                    let mut key = format!("{n:03}").into_bytes();
+                    key.extend(std::iter::repeat_n(b'a' + n % 26, usize::from(n % 11) + 1));
+                    key
+                })
+                .collect();
+            let modes = [SecureDeleteMode::Off, SecureDeleteMode::On];
+
+            // A leaf written in key order: its pointers descend.
+            let slices: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            let ordered = build_leaf_index(&slices);
+            let ordered_header = BtreePageHeader::parse(&ordered, 0).unwrap();
+            let ordered_ptrs = cell::read_cell_pointers(&ordered, &ordered_header, 0).unwrap();
+            assert!(cell_ptrs_are_descending(&ordered_ptrs));
+            for mode in modes {
+                assert_each_index_delete_matches_defragmentation(&ordered, &keys, mode).await;
+            }
+
+            // The same keys inserted out of order, as index keys arrive: the
+            // pointers follow key order, the cells insertion order.
+            let mut store = MemPageStore::with_empty_index(pn(2), USABLE);
+            store.set_secure_delete_mode(SecureDeleteMode::Off);
+            let cx = Cx::new();
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, false);
+            for step in 0..keys.len() {
+                cursor
+                    .index_insert(&cx, &keys[(step * 17) % keys.len()])
+                    .await
+                    .unwrap();
+            }
+            let disturbed = cursor.pager.read_page(&cx, pn(2)).await.unwrap();
+            let disturbed_header = BtreePageHeader::parse(&disturbed, 0).unwrap();
+            let disturbed_ptrs =
+                cell::read_cell_pointers(&disturbed, &disturbed_header, 0).unwrap();
+            assert_eq!(disturbed_header.cell_count, 40, "one leaf holds every key");
+            assert!(!cell_ptrs_are_descending(&disturbed_ptrs));
+            assert_eq!(disturbed_header.first_freeblock, 0);
+            assert_eq!(disturbed_header.fragmented_free_bytes, 0);
+            for mode in modes {
+                assert_each_index_delete_matches_defragmentation(&disturbed, &keys, mode).await;
+            }
+
+            // Negative case: a page with fragmented bytes is not compact. Open
+            // a 3-byte gap above the lowest cell and record it: only the full
+            // defragmentation closes it, so a compact move taken here would
+            // leave the gap and differ from the reference page.
+            let mut gapped = ordered.clone();
+            let lowest = usize::from(*ordered_ptrs.last().unwrap());
+            let lowest_size =
+                cell::cell_on_page_size_fast(&ordered, lowest, ordered_header.page_type, USABLE)
+                    .unwrap();
+            gapped.copy_within(lowest..lowest + lowest_size, lowest - 3);
+            let mut gapped_header = ordered_header;
+            gapped_header.cell_content_offset = u32::try_from(lowest - 3).unwrap();
+            gapped_header.fragmented_free_bytes = 3;
+            gapped_header.write(&mut gapped, 0);
+            let mut gapped_ptrs = ordered_ptrs.clone();
+            *gapped_ptrs.last_mut().unwrap() -= 3;
+            cell::write_cell_pointers(&mut gapped, 0, &gapped_header, &gapped_ptrs);
+            assert_each_index_delete_matches_defragmentation(&gapped, &keys, SecureDeleteMode::Off)
+                .await;
+        });
+    }
+
     #[test]
     fn test_secure_delete_erases_compacted_table_cells_without_extra_writes() {
         run_async(async {
@@ -25121,8 +28623,49 @@ mod tests {
             small.table_insert(&cx, 30, b"after").await.unwrap();
             refused(&mut small, &cx, 20, "a cell with an overflow chain").await;
             small.table_insert(&cx, 15, b"late").await.unwrap();
-            refused(&mut small, &cx, 15, "a leaf whose pointers do not descend").await;
-            refused(&mut small, &cx, 10, "a leaf whose pointers do not descend").await;
+
+            // bd-gr02y: a leaf whose pointers no longer descend is deleted
+            // from as well, and ends as the ordinary delete leaves it.
+            let mut ordinary = BtCursor::new(
+                MemPageStore::with_empty_table(pn(2), USABLE),
+                pn(2),
+                USABLE,
+                true,
+            );
+            let spilled = [b'o'; 6_000];
+            for (rowid, payload) in [
+                (10, &b"only"[..]),
+                (20, &spilled[..]),
+                (30, &b"after"[..]),
+                (15, &b"late"[..]),
+            ] {
+                ordinary.table_insert(&cx, rowid, payload).await.unwrap();
+            }
+            for rowid in [10, 15] {
+                assert!(small.table_move_to(&cx, rowid).await.unwrap().is_found());
+                assert!(
+                    !cell_ptrs_are_descending(&small.stack.last().unwrap().cell_pointers),
+                    "row {rowid}: the pointers do not descend"
+                );
+                assert!(
+                    small.try_delete_table_leaf_cell_in_staged_image(),
+                    "row {rowid}"
+                );
+                assert!(ordinary.table_move_to(&cx, rowid).await.unwrap().is_found());
+                ordinary.delete(&cx).await.unwrap();
+                assert_eq!(
+                    small.rowid(&cx).await.unwrap(),
+                    ordinary.rowid(&cx).await.unwrap(),
+                    "row {rowid}: the cursor stands on the successor"
+                );
+            }
+            for (page_no, bytes) in ordinary.pager.pages_iter() {
+                assert_eq!(
+                    small.pager.page_bytes(*page_no).as_deref(),
+                    Some(bytes),
+                    "page {page_no}"
+                );
+            }
         });
     }
 
@@ -27594,12 +31137,13 @@ mod tests {
 
             let cached = cursor
                 .rightmost_leaf_cache
-                .clone()
+                .as_ref()
+                .cloned()
                 .expect("sequential inserts should seed the rightmost-leaf cache");
             cursor.stack.clear();
             cursor.at_eof = true;
             cursor.last_known_depth = Some(cached.tree_depth);
-            cursor.rightmost_leaf_cache = Some(cached.clone());
+            cursor.rightmost_leaf_cache.set_cached(cached.clone());
 
             cursor.pager.clear_reads();
             cursor
@@ -32598,5 +36142,403 @@ mod tests {
             ),
             Some(std::cmp::Ordering::Equal)
         );
+    }
+
+    #[test]
+    fn bd_ih8ak_rightmost_staged_leaf_hint_rejects_intervening_write_epoch() {
+        #[derive(Clone)]
+        struct StagedHintStore {
+            inner: MemPageStore,
+            staged: BTreeSet<u32>,
+            epoch: u64,
+        }
+
+        impl PageReader for StagedHintStore {
+            async fn read_page(&self, cx: &Cx, page_no: PageNumber) -> Result<Vec<u8>> {
+                self.inner.read_page(cx, page_no).await
+            }
+
+            fn write_epoch(&self) -> Option<u64> {
+                Some(self.epoch)
+            }
+
+            fn try_visit_resident_btree_page_bytes(
+                &self,
+                _cx: &Cx,
+                page_no: PageNumber,
+                visit: &mut dyn FnMut(&[u8]),
+            ) -> Option<Result<()>> {
+                let bytes = self.inner.pages.get(&page_no.get())?;
+                visit(bytes);
+                Some(Ok(()))
+            }
+        }
+
+        impl PageWriter for StagedHintStore {
+            async fn write_page(
+                &mut self,
+                cx: &Cx,
+                page_no: PageNumber,
+                data: &[u8],
+            ) -> Result<()> {
+                self.inner.write_page(cx, page_no, data).await?;
+                self.staged.insert(page_no.get());
+                self.epoch = self.epoch.wrapping_add(1);
+                Ok(())
+            }
+
+            fn try_stage_resident_page_and_mutate_sync(
+                &mut self,
+                _cx: &Cx,
+                page_no: PageNumber,
+                mutate: &mut dyn FnMut(&mut [u8]),
+            ) -> Result<bool> {
+                let Some(bytes) = self.inner.pages.get_mut(&page_no.get()) else {
+                    return Ok(false);
+                };
+                mutate(bytes);
+                self.staged.insert(page_no.get());
+                self.epoch = self.epoch.wrapping_add(1);
+                Ok(true)
+            }
+
+            fn try_mutate_staged_page_bytes_sync(
+                &mut self,
+                page_no: PageNumber,
+                mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+            ) -> bool {
+                if !self.staged.contains(&page_no.get()) {
+                    return false;
+                }
+                let Some(bytes) = self.inner.pages.get_mut(&page_no.get()) else {
+                    return false;
+                };
+                if !mutate(bytes) {
+                    return false;
+                }
+                self.epoch = self.epoch.wrapping_add(1);
+                true
+            }
+
+            async fn allocate_page(&mut self, cx: &Cx) -> Result<PageNumber> {
+                self.epoch = self.epoch.wrapping_add(1);
+                self.inner.allocate_page(cx).await
+            }
+
+            async fn free_page(&mut self, cx: &Cx, page_no: PageNumber) -> Result<()> {
+                self.staged.remove(&page_no.get());
+                self.epoch = self.epoch.wrapping_add(1);
+                self.inner.free_page(cx, page_no).await
+            }
+
+            fn record_write_witness(&mut self, _cx: &Cx, _key: WitnessKey) {}
+        }
+
+        run_async(async {
+            let root = pn(2);
+            let mut inner = MemPageStore::with_empty_table(root, USABLE);
+            let cx = Cx::new();
+            // Seed row 1 so the leaf is non-empty, then start a clean transaction view
+            // (root resident, not yet staged).
+            {
+                let mut seed = BtCursor::new(inner, root, USABLE, true);
+                seed.table_insert(&cx, 1, b"row-1").await.unwrap();
+                inner = seed.pager;
+            }
+            let store = StagedHintStore {
+                inner,
+                staged: BTreeSet::new(),
+                epoch: 10,
+            };
+            let mut cursor = BtCursor::new(store, root, USABLE, true);
+
+            // First-touch resident append stages the page and arms the inline `Staged` hint.
+            assert!(
+                cursor
+                    .try_table_append_resident_first_touch_sync(&cx, 2, b"row-2")
+                    .unwrap(),
+                "first-touch resident append should stage via pooled/in-place callback"
+            );
+            assert!(cursor.rightmost_leaf_cache.is_staged());
+            assert!(cursor.rightmost_leaf_cache.as_ref().is_none());
+
+            // Second sequential append hits `try_table_append_in_staged_rightmost_leaf` via hint.
+            assert!(
+                cursor
+                    .try_table_append_in_staged_rightmost_leaf(&cx, 3, b"row-3")
+                    .unwrap(),
+                "consecutive sequential append should mutate staged rightmost leaf in place"
+            );
+            let epoch_before = cursor.pager.write_epoch();
+            assert!(cursor.rightmost_leaf_cache.is_staged());
+
+            // Simulate an intervening write on another cursor inserting rowid 5 and bumping epoch.
+            let mut other = BtCursor::new(cursor.pager.clone(), root, USABLE, true);
+            other.table_insert(&cx, 5, b"row-5").await.unwrap();
+            cursor.pager = other.pager;
+            assert_ne!(
+                cursor.pager.write_epoch(),
+                epoch_before,
+                "intervening write must advance write_epoch"
+            );
+
+            // Now `try_table_append_in_staged_rightmost_leaf` for rowid 4 MUST reject the
+            // stale hint (return Ok(false)) rather than blindly appending 4 after 5!
+            assert!(
+                !cursor
+                    .try_table_append_in_staged_rightmost_leaf(&cx, 4, b"row-4")
+                    .unwrap(),
+                "stale rightmost_staged_hint must be rejected when write_epoch changed"
+            );
+            assert!(cursor.rightmost_leaf_cache.is_none());
+
+            // Fallback `table_insert` inserts rowid 4 in sorted position without losing rowid 5.
+            cursor.table_insert(&cx, 4, b"row-4").await.unwrap();
+            assert_eq!(
+                scan_table_rows(&mut cursor).await,
+                BTreeMap::from([
+                    (1, b"row-1".to_vec()),
+                    (2, b"row-2".to_vec()),
+                    (3, b"row-3".to_vec()),
+                    (4, b"row-4".to_vec()),
+                    (5, b"row-5".to_vec()),
+                ])
+            );
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_cursor_free_sync_append_helpers_preserve_invariants() {
+        use std::cell::RefCell;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        #[derive(Clone)]
+        struct WitnessStagedStore {
+            inner: MemPageStore,
+            staged: BTreeSet<u32>,
+            witnesses: RefCell<Vec<PageNumber>>,
+        }
+
+        impl WitnessStagedStore {
+            fn new(inner: MemPageStore) -> Self {
+                Self {
+                    inner,
+                    staged: BTreeSet::new(),
+                    witnesses: RefCell::new(Vec::new()),
+                }
+            }
+
+            fn take_witnesses(&self) -> Vec<PageNumber> {
+                std::mem::take(&mut *self.witnesses.borrow_mut())
+            }
+        }
+
+        impl PageReader for WitnessStagedStore {
+            async fn read_page(&self, cx: &Cx, page_no: PageNumber) -> Result<Vec<u8>> {
+                self.inner.read_page(cx, page_no).await
+            }
+
+            fn try_visit_resident_btree_page_bytes(
+                &self,
+                _cx: &Cx,
+                page_no: PageNumber,
+                visit: &mut dyn FnMut(&[u8]),
+            ) -> Option<Result<()>> {
+                let bytes = self.inner.pages.get(&page_no.get())?;
+                visit(bytes);
+                Some(Ok(()))
+            }
+
+            fn record_read_witness(&self, _cx: &Cx, key: WitnessKey) {
+                if let WitnessKey::Page(pgno) = key {
+                    self.witnesses.borrow_mut().push(pgno);
+                }
+            }
+        }
+
+        impl PageWriter for WitnessStagedStore {
+            async fn write_page(
+                &mut self,
+                cx: &Cx,
+                page_no: PageNumber,
+                data: &[u8],
+            ) -> Result<()> {
+                self.inner.write_page(cx, page_no, data).await?;
+                self.staged.insert(page_no.get());
+                Ok(())
+            }
+
+            fn try_stage_resident_page_and_mutate_sync(
+                &mut self,
+                _cx: &Cx,
+                page_no: PageNumber,
+                mutate: &mut dyn FnMut(&mut [u8]),
+            ) -> Result<bool> {
+                let Some(bytes) = self.inner.pages.get_mut(&page_no.get()) else {
+                    return Ok(false);
+                };
+                mutate(bytes);
+                self.staged.insert(page_no.get());
+                Ok(true)
+            }
+
+            fn try_mutate_staged_page_bytes_sync(
+                &mut self,
+                page_no: PageNumber,
+                mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+            ) -> bool {
+                if !self.staged.contains(&page_no.get()) {
+                    return false;
+                }
+                let Some(bytes) = self.inner.pages.get_mut(&page_no.get()) else {
+                    return false;
+                };
+                mutate(bytes)
+            }
+
+            async fn allocate_page(&mut self, cx: &Cx) -> Result<PageNumber> {
+                self.inner.allocate_page(cx).await
+            }
+
+            async fn free_page(&mut self, cx: &Cx, page_no: PageNumber) -> Result<()> {
+                self.staged.remove(&page_no.get());
+                self.inner.free_page(cx, page_no).await
+            }
+
+            fn record_write_witness(&mut self, _cx: &Cx, _key: WitnessKey) {}
+        }
+
+        run_async(async {
+            let root = pn(2);
+            let cx = Cx::new();
+            let mut store = WitnessStagedStore::new(MemPageStore::with_empty_table(root, USABLE));
+
+            // 1. Empty single-page table: implicit rowid resolves to 1.
+            let (rid1, mut hint) =
+                try_append_resident_rightmost_leaf_sync(&mut store, &cx, root, USABLE, None, b"r1")
+                    .unwrap()
+                    .expect("empty single-page root should accept sync append");
+            assert_eq!(rid1, 1);
+            assert_eq!(hint.leaf_page(), root);
+            assert_eq!(hint.last_rowid(), 1);
+            assert!(!hint.retains_page_data());
+            assert_eq!(store.take_witnesses(), vec![root]);
+
+            // 2. Cached staged hint appends row 2 in place without cursor creation.
+            assert!(
+                try_append_cached_table_leaf_hint_sync(
+                    &mut store, &cx, USABLE, &mut hint, 2, b"r2"
+                )
+                .unwrap()
+            );
+            assert_eq!(hint.last_rowid(), 2);
+            assert_eq!(store.take_witnesses(), vec![root]);
+
+            // 3. Non-monotonic rowid MUST be rejected cleanly with zero mutation.
+            let bytes_before_dup = store.inner.pages.get(&root.get()).unwrap().clone();
+            assert!(
+                !try_append_cached_table_leaf_hint_sync(
+                    &mut store, &cx, USABLE, &mut hint, 2, b"dup"
+                )
+                .unwrap()
+            );
+            assert!(
+                try_append_resident_rightmost_leaf_sync(
+                    &mut store,
+                    &cx,
+                    root,
+                    USABLE,
+                    Some(2),
+                    b"dup"
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(
+                store.inner.pages.get(&root.get()).unwrap(),
+                &bytes_before_dup
+            );
+
+            // 4. Header-drift guard: external write advances page header; stale hint MUST reject.
+            let stale_hint_before_drift = hint.clone();
+            let mut other_cursor = BtCursor::new(store.clone(), root, USABLE, true);
+            other_cursor.table_insert(&cx, 5, b"r5").await.unwrap();
+            store = other_cursor.pager;
+            let bytes_after_r5 = store.inner.pages.get(&root.get()).unwrap().clone();
+
+            let mut stale_hint = stale_hint_before_drift;
+            assert!(
+                !try_append_cached_table_leaf_hint_sync(
+                    &mut store,
+                    &cx,
+                    USABLE,
+                    &mut stale_hint,
+                    3,
+                    b"stale-r3"
+                )
+                .unwrap(),
+                "stale TableAppendHint header must be rejected without mutating page bytes"
+            );
+            assert_eq!(store.inner.pages.get(&root.get()).unwrap(), &bytes_after_r5);
+
+            // 5. Known-last-rowid helper rejects stale last_rowid and accepts exact last_rowid.
+            assert!(
+                try_append_known_last_rowid_table_leaf_hint_sync(
+                    &mut store, &cx, USABLE, root, 2, 1, 6, b"stale"
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(store.inner.pages.get(&root.get()).unwrap(), &bytes_after_r5);
+
+            let fresh_hint = try_append_known_last_rowid_table_leaf_hint_sync(
+                &mut store, &cx, USABLE, root, 5, 1, 6, b"r6",
+            )
+            .unwrap()
+            .expect("exact known-last-rowid hint must succeed");
+            assert_eq!(fresh_hint.last_rowid(), 6);
+
+            // 6. Multi-level tree: fill past 1 page to force root split, then verify sync
+            //    descent records both interior and leaf witnesses and appends cleanly.
+            let mut expected = BTreeMap::from([
+                (1_i64, b"r1".to_vec()),
+                (2_i64, b"r2".to_vec()),
+                (5_i64, b"r5".to_vec()),
+                (6_i64, b"r6".to_vec()),
+            ]);
+            let mut fill_cursor = BtCursor::new(store, root, USABLE, true);
+            for rid in 7_i64..=120_i64 {
+                let payload = vec![u8::try_from(rid % 251).unwrap(); 64];
+                fill_cursor.table_insert(&cx, rid, &payload).await.unwrap();
+                expected.insert(rid, payload);
+            }
+            store = fill_cursor.pager;
+            store.staged.clear();
+            let _ = store.take_witnesses();
+
+            let (rid121, multi_hint) = try_append_resident_rightmost_leaf_sync(
+                &mut store,
+                &cx,
+                root,
+                USABLE,
+                None,
+                b"multi-121",
+            )
+            .unwrap()
+            .expect("multi-level resident rightmost leaf must accept implicit append");
+            assert_eq!(rid121, 121);
+            assert!(multi_hint.tree_depth() >= 2);
+            assert_ne!(multi_hint.leaf_page(), root);
+            let witnesses = store.take_witnesses();
+            assert!(witnesses.contains(&root), "must witness interior root page");
+            assert!(
+                witnesses.contains(&multi_hint.leaf_page()),
+                "must witness rightmost leaf page"
+            );
+            expected.insert(121, b"multi-121".to_vec());
+
+            let mut verify_cursor = BtCursor::new(store, root, USABLE, true);
+            assert_eq!(scan_table_rows(&mut verify_cursor).await, expected);
+        });
     }
 }

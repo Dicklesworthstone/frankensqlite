@@ -958,12 +958,27 @@ fn wal_path(db: &Path) -> PathBuf {
     PathBuf::from(format!("{}-wal", db.display()))
 }
 
-/// The WAL header's salts (bytes 16..24); `None` while there is no header.
-fn wal_salts(db: &Path) -> Option<[u8; 8]> {
-    let bytes = std::fs::read(wal_path(db)).ok()?;
-    bytes
-        .get(16..24)
-        .map(|salts| salts.try_into().expect("eight salt bytes"))
+/// The `-wal` as one moment saw it; `None` while there is no `-wal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalFileState {
+    inode: u64,
+    len: u64,
+    /// The header's salts (bytes 16..24); `None` while there is no header.
+    salts: Option<[u8; 8]>,
+}
+
+fn wal_file_state(db: &Path) -> Option<WalFileState> {
+    use std::os::unix::fs::MetadataExt;
+    let path = wal_path(db);
+    let metadata = std::fs::metadata(&path).ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    Some(WalFileState {
+        inode: metadata.ino(),
+        len: metadata.len(),
+        salts: bytes
+            .get(16..24)
+            .map(|salts| salts.try_into().expect("eight salt bytes")),
+    })
 }
 
 fn stock_h(db: &Path) -> i64 {
@@ -1040,8 +1055,8 @@ impl Drop for ReleasePeer {
 struct OpenAcrossPeerCommit {
     _dir: tempfile::TempDir,
     db: PathBuf,
-    /// The WAL header salts just before and just after the peer's commit.
-    wal_salts: (Option<[u8; 8]>, Option<[u8; 8]>),
+    /// The `-wal` just before and just after the peer's commit.
+    wal_files: (Option<WalFileState>, Option<WalFileState>),
     commit: Result<(), FrankenError>,
     open_after_commit: bool,
     /// What a second COMMIT reported, when the first was refused.
@@ -1169,7 +1184,7 @@ fn open_transaction_across_peer_commit(
                 Step::ReadRowid => format!("rowid {}", conn.last_insert_rowid()),
             });
         }
-        let before = wal_salts(&db_for_salts);
+        let before = wal_file_state(&db_for_salts);
         let child = peer_slot.insert(HolderGuard::new(
             Command::new(std::env::current_exe().expect("test binary path"))
                 .args([
@@ -1196,7 +1211,7 @@ fn open_transaction_across_peer_commit(
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        let after = wal_salts(&db_for_salts);
+        let after = wal_file_state(&db_for_salts);
         let commit = conn.execute("COMMIT").await.map(|_| ());
         let rowid_after_commit = conn.last_insert_rowid();
         let open_after_commit = conn.in_transaction();
@@ -1226,7 +1241,7 @@ fn open_transaction_across_peer_commit(
         ));
     });
     let (
-        wal_salts,
+        wal_files,
         commit,
         open_after_commit,
         second_commit,
@@ -1244,7 +1259,7 @@ fn open_transaction_across_peer_commit(
     OpenAcrossPeerCommit {
         _dir: dir,
         db,
-        wal_salts,
+        wal_files,
         commit,
         open_after_commit,
         second_commit,
@@ -1256,13 +1271,25 @@ fn open_transaction_across_peer_commit(
 }
 
 /// The stock peer's commit is what started a new WAL generation in place:
-/// without it these cases would not reach the defect.
+/// without it these cases would not reach the defect. The `-wal` the fsqlite
+/// connection created holds no frame (since 3ec355b58 it is the zero-byte,
+/// headerless file stock creates; before, a 32-byte header), and the peer's
+/// commit gives that same inode a header with other salts.
 fn assert_generation_started_in_place(run: &OpenAcrossPeerCommit) {
-    let (before, after) = run.wal_salts;
+    let (before, after) = run.wal_files;
+    let in_place = match (before, after) {
+        (Some(before), Some(after)) => {
+            before.len <= 32
+                && after.inode == before.inode
+                && after.salts.is_some()
+                && after.salts != before.salts
+        }
+        _ => false,
+    };
     assert!(
-        before.is_some() && after.is_some() && before != after,
+        in_place,
         "shape: the fsqlite connection's frame-less WAL got a new header from the stock \
-         commit: {before:?} -> {after:?}"
+         commit on the same inode: {before:?} -> {after:?}"
     );
 }
 
@@ -1633,8 +1660,8 @@ fn transaction_open_across_an_fsqlite_commit_on_another_table_commits() {
     if let Err(error) = &run.commit {
         panic!(
             "COMMIT after an fsqlite commit on another table must commit, got {error:?} \
-             (WAL salts {:?})",
-            run.wal_salts
+             (WAL before and after the peer's commit {:?})",
+            run.wal_files
         );
     }
     assert!(!run.open_after_commit);

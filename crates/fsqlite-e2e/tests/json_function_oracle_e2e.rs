@@ -308,3 +308,115 @@ fn json_arrow_operators_in_table_context() {
         .await;
     });
 }
+
+/// bd-uqev8: JSON5 lexemes the json5 crate read differently from stock, and
+/// SQL REAL infinities read as the document or inserted by an edit function.
+/// Stock keeps a raw control character inside a string (all but NUL) and
+/// re-escapes it on output, reads inf / infinity / nan in any letter case,
+/// refuses a signed NaN, and spells an infinite REAL argument `9e999`, while
+/// the SQL-value appender (json_array, json_object, json_quote, json_group_*)
+/// keeps `9.0e+999`. A query that fails on both engines passes, so the
+/// refusals are asserted through json_valid(X, 2), which answers 0 instead.
+#[test]
+// The JSON5 object literals ('{inf:1}', '{a:INF}') look like format args to clippy.
+#[allow(clippy::literal_string_with_formatting_args)]
+fn json5_lexemes_and_real_infinity_arguments() {
+    asupersync::test_utils::run_test(|| async {
+        scenario(
+            &[
+                "CREATE TABLE r (id INTEGER PRIMARY KEY, x REAL)",
+                "INSERT INTO r VALUES (1, 1e400), (2, -1e400), (3, 1.5)",
+            ],
+            &[
+                // Raw control characters inside strings.
+                r#"SELECT json('"a' || char(9) || 'b"'), json('["a' || char(10) || 'b", ''c' || char(13) || 'd'']')"#,
+                r#"SELECT json('{"k' || char(9) || '":1, "x":"' || char(1) || char(31) || char(27) || char(11) || char(8) || char(12) || '"}')"#,
+                r#"SELECT json('[1, // c''x' || char(10) || ' "y' || char(10) || 'z"]'), json('[1, /* "q' || char(10) || ' */ ''r' || char(9) || 's'']')"#,
+                r#"SELECT json('"a\' || char(13, 10) || 'b"'), json('''a\' || char(10) || 'b''')"#,
+                r#"SELECT json('[''\v'', "\x01", "\0"]')"#,
+                r#"SELECT json_extract('["a' || char(9) || 'b", 1]', '$'), ('["a' || char(9) || 'b"]') -> '$[0]', (('{"x":"' || char(10) || '"}') ->> '$.x') = char(10)"#,
+                r#"SELECT json_array_length('[inf, nan, "a' || char(10) || 'b"]'), json_set('["a' || char(13) || '"]', '$[1]', 1)"#,
+                // inf / infinity / nan in any letter case.
+                "SELECT json('[inf, -inf, +inf, INF, Inf, iNf, infinity, -INFINITY, nan, NAN, nAn, Infinity, NaN]')",
+                "SELECT json('[1,/*x' || char(10) || '*/inf]'), json(' INF '), json('-inf'), json('{a:nan, b:[Infinity, -Infinity]}')",
+                "SELECT json_type('[nan]', '$[0]'), json_type('[-inf]', '$[0]'), json_extract('{a:INF}', '$.a'), json_extract('[-Infinity]', '$[0]')",
+                "SELECT json_set('[inf]', '$[1]', 1), json_remove('[nan, 1]', '$[1]'), json_insert('{a:-INF}', '$.b', 2)",
+                // Valid under the JSON5 flag only.
+                r#"SELECT json_valid('[inf]', 2), json_valid('[inf]', 1), json_valid('"a' || char(9) || 'b"', 2), json_valid('"a' || char(9) || 'b"', 1)"#,
+                // Refused by stock: a signed NaN, a split sign, an identifier that
+                // only starts like a keyword, a keyword as a bare key, a raw NUL.
+                "SELECT json_valid('[-NaN]', 2), json_valid('[+nan]', 2), json_valid('-nan', 2), json_valid('[- inf]', 2), json_valid('[infinityx]', 2)",
+                r#"SELECT json_valid('{inf:1}', 2), json_valid('{Infinity:1}', 2), json_valid('{nan:1}', 2), json_valid('["a' || char(0) || 'b"]', 2)"#,
+                "SELECT json_error_position('[-NaN]'), json_error_position('[inf]'), json_error_position('{inf:1}')",
+                // An infinite REAL as the document or as an inserted value: 9e999.
+                "SELECT json(1e400), json(-1e400), jsonb(1e400) = jsonb('9e999'), json_type(-1e400), json_extract(1e400, '$')",
+                "SELECT 1e400 -> '$', 1e400 ->> '$', json_remove(1e400), json_pretty(-1e400), json_patch('{}', 1e400)",
+                r#"SELECT json_set('[]', '$[0]', 1e400), json_insert('{}', '$.a', -1e400), json_replace('{"a":0}', '$.a', 1e400), json_array_insert('[1]', '$[0]', 1e400)"#,
+                "SELECT json(jsonb_set('[]', '$[0]', -1e400)), json_valid(1e400, 2), json_valid(-1e400, 6), json_valid(1e400)",
+                "SELECT json(x), json_set('[]', '$[0]', x), x -> '$' FROM r ORDER BY id",
+                // The SQL-value appender keeps 9.0e+999.
+                "SELECT json_array(1e400, -1e400), json_object('k', 1e400), json_quote(-1e400)",
+                "SELECT json_group_array(x) FROM r",
+                "SELECT json_group_object('k' || id, x) FROM r",
+            ],
+            "json5_lexemes_and_real_infinity_arguments",
+        )
+        .await;
+    });
+}
+
+/// bd-9vz1e: json_valid checks JSONB only for a BLOB. A TEXT or numeric
+/// argument is read as JSON text, so under the JSONB flags alone (4, 8, 12) it
+/// is never valid, even when its bytes are JSONB: char(1) is the one-byte
+/// JSONB `true`. A BLOB keeps every flag.
+#[test]
+fn json_valid_jsonb_flags_apply_to_blobs_only() {
+    asupersync::test_utils::run_test(|| async {
+        scenario(
+            &[],
+            &[
+                "SELECT json_valid(char(1), 8), json_valid(char(1), 4), json_valid(char(2), 12), json_valid(char(1), 9)",
+                "SELECT json_valid(x'01', 8), json_valid(x'01', 4), json_valid(x'01', 1), json_valid(CAST(char(1) AS BLOB), 8)",
+                "SELECT json_valid('[1]', 9), json_valid('[1]', 4), json_valid(1, 12), json_valid(1.5, 6)",
+            ],
+            "json_valid_jsonb_flags_apply_to_blobs_only",
+        )
+        .await;
+    });
+}
+
+/// bd-vnxnx: a string value or object label whose source wrote escapes keeps
+/// that spelling in every output, as stock copies TEXTJ / TEXT5 nodes: extract,
+/// ->, the editors, json_patch, json_pretty, json() of JSONB and the JSONB
+/// bytes themselves. SQL values and path lookups use the decoded text. The
+/// documents are built with `~` for each backslash. The last row is a crafted
+/// TEXT5 payload (a backslash before a two-byte character) that json() renders.
+#[test]
+fn json_escape_spellings_survive_every_output() {
+    asupersync::test_utils::run_test(|| async {
+        scenario(
+            &[
+                "CREATE TABLE d(k, v)",
+                r#"INSERT INTO d VALUES ('1strict', replace('["~u0041", "a~/b", "~u000a", "x~ty", {"~u0042": "~"q~""}, 1E+2]', '~', char(92)))"#,
+                r#"INSERT INTO d VALUES ('2json5', replace('[''~x41'', ''it~''s'', {''~x43'': ''a~' || char(10) || 'b'', "e": ''~u0044~v''}]', '~', char(92)))"#,
+                r#"INSERT INTO d VALUES ('3object', replace('{"~u0041": {"~u0042": 1}, "c": "~u0063"}', '~', char(92)))"#,
+                r#"INSERT INTO d VALUES ('4plain', '["A", "' || char(233) || '", {"B": "q"}]')"#,
+                "CREATE TABLE p(pv)",
+                r#"INSERT INTO p VALUES (replace('{"~u0041": {"z": 2}, "~u0064": "~u0065"}', '~', char(92)))"#,
+            ],
+            &[
+                "SELECT k, json_extract(v, '$'), v -> '$', json_set(v, '$[#]', 1), json_insert(v, '$.zz', 1) FROM d ORDER BY k",
+                "SELECT k, json_replace(v, '$[1]', 2), json_remove(v, '$[1]'), json_array_insert(v, '$[0]', 0), json_pretty(v) FROM d ORDER BY k",
+                "SELECT k, json_patch(v, (SELECT pv FROM p)), hex(jsonb_patch(v, (SELECT pv FROM p))) FROM d ORDER BY k",
+                "SELECT k, json(jsonb(v)), hex(jsonb(v)), hex(jsonb_extract(v, '$')), hex(jsonb_set(v, '$[#]', 1)) FROM d ORDER BY k",
+                "SELECT k, key, value, type FROM d, json_each(d.v) ORDER BY k, key",
+                "SELECT json_extract(v, '$[0]'), v ->> '$[2]', json_extract(v, '$[4].B') FROM d WHERE k = '1strict'",
+                "SELECT json_extract(v, '$[2].C') FROM d WHERE k = '2json5'",
+                "SELECT json_extract(v, '$.A.B'), json_set(v, '$.A.B', 7) FROM d WHERE k = '3object'",
+                "SELECT json(x'4B395CC3A9')",
+            ],
+            "json_escape_spellings_survive_every_output",
+        )
+        .await;
+    });
+}

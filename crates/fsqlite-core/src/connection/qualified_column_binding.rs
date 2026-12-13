@@ -307,12 +307,28 @@ impl Connection {
         }
         let index = self.view_index_for_scope(name, scope)?;
         let view = self.views.borrow().get(index)?.clone();
-        let columns = view_output_column_names(&view).or_else(|| {
-            let resolved = Self::deduplicate_relation_column_names(
-                self.select_result_column_names(&view.query, &[], &mut Vec::new()),
-            );
-            (!resolved.is_empty()).then_some(resolved)
-        });
+        let columns = view
+            .dqs_quoted_spans
+            .is_empty()
+            .then(|| view_output_column_names(&view))
+            .flatten()
+            .or_else(|| {
+                let mut query = view.query.clone();
+                if !view.temporary {
+                    qualify_persistent_view_relations(&mut query);
+                }
+                self.resolve_view_query_dqs(
+                    &view.dqs_quoted_spans,
+                    &view.create_sql,
+                    &mut query,
+                    None,
+                );
+                let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
+                let resolved = Self::deduplicate_relation_column_names(
+                    self.select_result_column_names(&query, &[], &mut Vec::new()),
+                );
+                (!resolved.is_empty()).then_some(resolved)
+            });
         Some(QualifiedColumnRelation::opaque(database, columns))
     }
 
@@ -958,6 +974,7 @@ impl<'a> QualifiedColumnBinder<'a> {
                 join_type,
                 table,
                 constraint,
+                ..
             } = join;
             self.register_source(table, constraint.as_ref(), join_type.natural, scope);
         }
@@ -1470,9 +1487,13 @@ impl<'a> QualifiedColumnBinder<'a> {
                     TrueFalseLookup::Literal => {}
                 }
             }
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.expr(message);
+                }
+            }
             Expr::Literal(..)
             | Expr::BoundOuterValue { .. }
-            | Expr::Raise { .. }
             | Expr::Placeholder(..) => {}
         }
     }
@@ -2276,10 +2297,8 @@ fn expr_needs_binding(expr: &Expr) -> bool {
         }
         Expr::JsonAccess { expr, path, .. } => expr_needs_binding(expr) || expr_needs_binding(path),
         Expr::RowValue(items, _) => items.iter().any(expr_needs_binding),
-        Expr::Literal(..)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Raise { .. }
-        | Expr::Placeholder(..) => false,
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_needs_binding),
+        Expr::Literal(..) | Expr::BoundOuterValue { .. } | Expr::Placeholder(..) => false,
     }
 }
 

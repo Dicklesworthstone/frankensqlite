@@ -143,6 +143,22 @@ fn math_log_base_semantics() {
                 ("SELECT log(2.0, 8.0)", &["3"]), // base-2 of 8
                 ("SELECT log(0.0)", &["NULL"]),
                 ("SELECT log(-5.0)", &["NULL"]),
+                // bd-sh10z: logFunc returns NULL when ln(B) <= 0, so for any
+                // base at or below 1 ...
+                (
+                    "SELECT log(0.5, 8.0), log(0.25, 0.5), log(1, 8)",
+                    &["NULL", "NULL", "NULL"],
+                ),
+                // ... and reads X with sqlite3_value_double (numeric prefix of
+                // TEXT or BLOB), while B keeps the numeric-type check.
+                (
+                    "SELECT log(2, '8abc'), log(2, ' 16x'), log(2, x'38')",
+                    &["3", "4", "3"],
+                ),
+                (
+                    "SELECT log('8abc', 8), log(x'32', 8), log(2, 'x')",
+                    &["NULL", "NULL", "NULL"],
+                ),
             ],
             "math_log_base_semantics",
         )

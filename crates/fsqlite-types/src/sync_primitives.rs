@@ -235,6 +235,187 @@ mod wasm_sync {
 pub use wasm_sync::{Condvar, Mutex, MutexGuard, Once, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // ---------------------------------------------------------------------------
+// Owner cells — `RefCell`-shaped state that moves between threads
+// ---------------------------------------------------------------------------
+
+/// A `RefCell`-shaped cell for state one owner uses at a time that must move
+/// between threads with that owner (bd-a85uz).
+///
+/// A connection shares some state among its own parts through an `Arc`. A
+/// `RefCell` there is never `Sync`, so the `Arc` is never `Send` and neither
+/// is the connection. `OwnerCell<T>` is `Sync` whenever `T: Send`. A borrow
+/// never waits: any borrow while another is live panics, as a conflicting
+/// `RefCell` borrow does. Both `borrow` and `borrow_mut` are exclusive; use
+/// [`SharedOwnerCell`] where shared borrows nest.
+pub struct OwnerCell<T>(Mutex<T>);
+
+impl<T> OwnerCell<T> {
+    /// Create a cell holding `value`.
+    pub const fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    /// Borrow the value. Exclusive, like [`Self::borrow_mut`].
+    ///
+    /// # Panics
+    /// Panics if the value is already borrowed.
+    #[inline]
+    #[track_caller]
+    pub fn borrow(&self) -> MutexGuard<'_, T> {
+        self.borrow_mut()
+    }
+
+    /// Borrow the value mutably.
+    ///
+    /// # Panics
+    /// Panics if the value is already borrowed.
+    #[inline]
+    #[track_caller]
+    pub fn borrow_mut(&self) -> MutexGuard<'_, T> {
+        self.0.try_lock().expect("OwnerCell already borrowed")
+    }
+
+    /// Replace the value, returning the old one.
+    ///
+    /// # Panics
+    /// Panics if the value is already borrowed.
+    #[track_caller]
+    pub fn replace(&self, value: T) -> T {
+        std::mem::replace(&mut *self.borrow_mut(), value)
+    }
+
+    /// Take the value, leaving `T::default()`.
+    ///
+    /// # Panics
+    /// Panics if the value is already borrowed.
+    #[track_caller]
+    pub fn take(&self) -> T
+    where
+        T: Default,
+    {
+        std::mem::take(&mut *self.borrow_mut())
+    }
+
+    /// Mutable access through a unique reference; never panics.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+
+    /// Consume the cell, returning the value.
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+impl<T: Default> Default for OwnerCell<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+/// Clones the value, as `RefCell`'s `Clone` does; panics if it is borrowed.
+impl<T: Clone> Clone for OwnerCell<T> {
+    #[track_caller]
+    fn clone(&self) -> Self {
+        Self::new(self.borrow().clone())
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for OwnerCell<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.try_lock() {
+            Some(value) => f.debug_tuple("OwnerCell").field(&&*value).finish(),
+            None => f.write_str("OwnerCell(<borrowed>)"),
+        }
+    }
+}
+
+/// [`OwnerCell`] whose shared borrows nest, as a `RefCell`'s do. It is `Sync`
+/// only when `T: Send + Sync`. A mutable borrow while any borrow is live, or
+/// a shared borrow while a mutable one is, panics.
+pub struct SharedOwnerCell<T>(RwLock<T>);
+
+impl<T> SharedOwnerCell<T> {
+    /// Create a cell holding `value`.
+    pub const fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
+
+    /// Borrow the value; shared borrows may nest.
+    ///
+    /// # Panics
+    /// Panics if the value is mutably borrowed.
+    #[inline]
+    #[track_caller]
+    pub fn borrow(&self) -> RwLockReadGuard<'_, T> {
+        self.0
+            .try_read()
+            .expect("SharedOwnerCell already mutably borrowed")
+    }
+
+    /// Borrow the value, or `None` while it is mutably borrowed.
+    #[inline]
+    pub fn try_borrow(&self) -> Option<RwLockReadGuard<'_, T>> {
+        self.0.try_read()
+    }
+
+    /// Borrow the value mutably.
+    ///
+    /// # Panics
+    /// Panics if the value is already borrowed.
+    #[inline]
+    #[track_caller]
+    pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {
+        self.0
+            .try_write()
+            .expect("SharedOwnerCell already borrowed")
+    }
+
+    /// Replace the value, returning the old one.
+    ///
+    /// # Panics
+    /// Panics if the value is already borrowed.
+    #[track_caller]
+    pub fn replace(&self, value: T) -> T {
+        std::mem::replace(&mut *self.borrow_mut(), value)
+    }
+
+    /// Mutable access through a unique reference; never panics.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+
+    /// Consume the cell, returning the value.
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+impl<T: Default> Default for SharedOwnerCell<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+/// Clones the value, as `RefCell`'s `Clone` does; panics if it is mutably
+/// borrowed.
+impl<T: Clone> Clone for SharedOwnerCell<T> {
+    #[track_caller]
+    fn clone(&self) -> Self {
+        Self::new(self.borrow().clone())
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SharedOwnerCell<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.try_read() {
+            Some(value) => f.debug_tuple("SharedOwnerCell").field(&&*value).finish(),
+            None => f.write_str("SharedOwnerCell(<borrowed>)"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Time polyfill — Instant / SystemTime / Duration
 // ---------------------------------------------------------------------------
 
@@ -348,6 +529,60 @@ mod tests {
     fn rwlock_into_inner() {
         let rw = RwLock::new(42);
         assert_eq!(rw.into_inner(), 42);
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn owner_cells_move_between_threads_and_refuse_conflicting_borrows() {
+        // `Cell` is `Send` but not `Sync`: an `OwnerCell` of it is still
+        // `Sync`, a `SharedOwnerCell` of a `Sync` value is too.
+        assert_send_sync::<OwnerCell<std::cell::Cell<u32>>>();
+        assert_send_sync::<SharedOwnerCell<Vec<u32>>>();
+
+        let owned = std::sync::Arc::new(OwnerCell::new(vec![1_u32]));
+        let moved = std::sync::Arc::clone(&owned);
+        std::thread::spawn(move || moved.borrow_mut().push(2))
+            .join()
+            .unwrap();
+        assert_eq!(*owned.borrow(), vec![1, 2]);
+        assert_eq!(owned.replace(vec![7]), vec![1, 2]);
+
+        // Every borrow is exclusive: a second one panics, as RefCell's
+        // conflicting borrow does, instead of waiting.
+        let held = owned.borrow();
+        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(owned.borrow());
+        }));
+        assert!(second.is_err(), "a second OwnerCell borrow must panic");
+        drop(held);
+        assert_eq!(owned.take(), vec![7]);
+        assert!(owned.borrow().is_empty());
+
+        // Shared borrows nest; a mutable one alongside either kind panics.
+        let shared = SharedOwnerCell::new(5_u32);
+        {
+            let first = shared.borrow();
+            let nested = shared.borrow();
+            assert_eq!(*first + *nested, 10);
+            let mutable = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(shared.borrow_mut());
+            }));
+            assert!(
+                mutable.is_err(),
+                "borrow_mut under a shared borrow must panic"
+            );
+        }
+        *shared.borrow_mut() = 6;
+        {
+            let writer = shared.borrow_mut();
+            let reader = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(shared.borrow());
+            }));
+            assert!(reader.is_err(), "borrow under a mutable borrow must panic");
+            drop(writer);
+        }
+        assert_eq!(shared.into_inner(), 6);
     }
 
     #[cfg(target_arch = "wasm32")]

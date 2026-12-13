@@ -300,3 +300,234 @@ fn window_named_window_clause() {
         .await;
     });
 }
+
+/// bd-fqo6y: a window call in ORDER BY that is not a result column is one of
+/// the SELECT's windows, and stock sorts by it. fsqlite reported "no such
+/// function: ROW_NUMBER/0", or sorted by a result column whose call differed
+/// only in its OVER or FILTER clause, or (GROUP BY, join) sorted wrongly.
+/// Every `k` case pins stock's answer, which the old build failed. The `c`
+/// cases already matched and must stay so. The compound case must keep
+/// stock's error, since a compound's ORDER BY names output columns only. Runs
+/// in memory and file-backed against live rusqlite.
+#[test]
+fn window_in_order_by_sorts_like_stock_bd_fqo6y() {
+    asupersync::test_utils::run_test(|| async {
+        let setup_sql = [
+            "CREATE TABLE w(g, v)",
+            "CREATE TABLE z(g, n)",
+            "CREATE TABLE f(g, v)",
+            "INSERT INTO w VALUES (1,10),(1,20),(2,5),(2,NULL),(2,7)",
+            "INSERT INTO z VALUES (1,'one'),(2,'two')",
+            "INSERT INTO f VALUES (1,1),(1,100),(2,40)",
+            "CREATE TABLE o(g, v)",
+            "INSERT INTO o SELECT g, v FROM w ORDER BY row_number() OVER (ORDER BY v DESC)",
+        ];
+        let by_v_desc: &[&[&str]] = &[
+            &["1", "20"],
+            &["1", "10"],
+            &["2", "7"],
+            &["2", "5"],
+            &["2", "NULL"],
+        ];
+        let by_v_asc: &[&[&str]] = &[
+            &["2", "NULL"],
+            &["2", "5"],
+            &["2", "7"],
+            &["1", "10"],
+            &["1", "20"],
+        ];
+        let cases: [(&str, &[&[&str]]); 25] = [
+            (
+                "SELECT g, v FROM w ORDER BY row_number() OVER (ORDER BY v DESC)",
+                by_v_desc,
+            ),
+            (
+                "SELECT g, v FROM w ORDER BY rank() OVER (ORDER BY g DESC), v",
+                by_v_asc,
+            ),
+            (
+                "SELECT g, v FROM w ORDER BY -row_number() OVER (ORDER BY v)",
+                by_v_desc,
+            ),
+            (
+                "SELECT g, v FROM w ORDER BY lag(v) OVER (ORDER BY v), v",
+                by_v_asc,
+            ),
+            (
+                "SELECT g, v FROM w ORDER BY row_number() OVER (ORDER BY v DESC) LIMIT 2",
+                &[&["1", "20"], &["1", "10"]],
+            ),
+            (
+                "SELECT * FROM (SELECT g, v FROM w \
+                 ORDER BY row_number() OVER (ORDER BY v DESC) LIMIT 3)",
+                &[&["1", "20"], &["1", "10"], &["2", "7"]],
+            ),
+            (
+                "SELECT g, v, row_number() OVER (ORDER BY v DESC) FROM w \
+                 ORDER BY row_number() OVER (ORDER BY v ASC)",
+                &[
+                    &["2", "NULL", "5"],
+                    &["2", "5", "4"],
+                    &["2", "7", "3"],
+                    &["1", "10", "2"],
+                    &["1", "20", "1"],
+                ],
+            ),
+            (
+                "SELECT g FROM w GROUP BY g ORDER BY rank() OVER (ORDER BY sum(v))",
+                &[&["2"], &["1"]],
+            ),
+            (
+                "SELECT n, v FROM w JOIN z USING (g) ORDER BY row_number() OVER (ORDER BY v DESC)",
+                &[
+                    &["'one'", "20"],
+                    &["'one'", "10"],
+                    &["'two'", "7"],
+                    &["'two'", "5"],
+                    &["'two'", "NULL"],
+                ],
+            ),
+            (
+                "SELECT g, v, sum(v) OVER (PARTITION BY g) FROM f ORDER BY sum(v) OVER (), v",
+                &[&["1", "1", "101"], &["2", "40", "40"], &["1", "100", "101"]],
+            ),
+            (
+                "SELECT g, sum(v) FILTER (WHERE v < 50) FROM f GROUP BY g ORDER BY sum(v)",
+                &[&["2", "40"], &["1", "1"]],
+            ),
+            (
+                "SELECT g, sum(v) FROM f GROUP BY g ORDER BY sum(v) FILTER (WHERE v < 50)",
+                &[&["1", "101"], &["2", "40"]],
+            ),
+            (
+                "SELECT n, sum(v) FILTER (WHERE v < 50) FROM f JOIN z USING (g) \
+                 GROUP BY n ORDER BY sum(v)",
+                &[&["'two'", "40"], &["'one'", "1"]],
+            ),
+            (
+                "SELECT rowid, g, v FROM o ORDER BY rowid",
+                &[
+                    &["1", "1", "20"],
+                    &["2", "1", "10"],
+                    &["3", "2", "7"],
+                    &["4", "2", "5"],
+                    &["5", "2", "NULL"],
+                ],
+            ),
+            (
+                "SELECT g, v FROM w ORDER BY row_number() OVER (ORDER BY v DESC) COLLATE NOCASE",
+                by_v_desc,
+            ),
+            (
+                "SELECT g, v FROM w WINDOW win AS (ORDER BY v) \
+                 ORDER BY row_number() OVER win DESC",
+                by_v_desc,
+            ),
+            (
+                "SELECT g, v, row_number() OVER win FROM w WINDOW win AS (ORDER BY v) \
+                 ORDER BY row_number() OVER (ORDER BY v DESC)",
+                &[
+                    &["1", "20", "5"],
+                    &["1", "10", "4"],
+                    &["2", "7", "3"],
+                    &["2", "5", "2"],
+                    &["2", "NULL", "1"],
+                ],
+            ),
+            (
+                "SELECT g, v FROM w ORDER BY sum(v) OVER (PARTITION BY g), v",
+                by_v_asc,
+            ),
+            (
+                "SELECT g, v, row_number() OVER (ORDER BY v DESC) AS rn FROM w ORDER BY rn",
+                &[
+                    &["1", "20", "1"],
+                    &["1", "10", "2"],
+                    &["2", "7", "3"],
+                    &["2", "5", "4"],
+                    &["2", "NULL", "5"],
+                ],
+            ),
+            (
+                "SELECT g, v, row_number() OVER (ORDER BY v DESC) FROM w \
+                 ORDER BY row_number() OVER (ORDER BY v DESC)",
+                &[
+                    &["1", "20", "1"],
+                    &["1", "10", "2"],
+                    &["2", "7", "3"],
+                    &["2", "5", "4"],
+                    &["2", "NULL", "5"],
+                ],
+            ),
+            (
+                "SELECT g FROM (SELECT DISTINCT g FROM w \
+                 ORDER BY max(v) OVER (PARTITION BY g) DESC)",
+                &[&["1"], &["2"]],
+            ),
+            (
+                "SELECT g, v FROM w WHERE v > 6 ORDER BY count(*) OVER (), v",
+                &[&["2", "7"], &["1", "10"], &["1", "20"]],
+            ),
+            (
+                "SELECT sum(v) FROM w ORDER BY row_number() OVER ()",
+                &[&["42"]],
+            ),
+            (
+                "SELECT g, sum(v) FILTER (WHERE v < 50) AS s FROM f GROUP BY g ORDER BY s",
+                &[&["1", "1"], &["2", "40"]],
+            ),
+            (
+                "SELECT g, sum(v) FROM f GROUP BY g ORDER BY sum(v)",
+                &[&["2", "40"], &["1", "101"]],
+            ),
+        ];
+        let compound = "SELECT g FROM w UNION SELECT 3 ORDER BY row_number() OVER ()";
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            for s in setup_sql {
+                fconn
+                    .execute(s)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+                rconn
+                    .execute_batch(s)
+                    .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+            }
+            for (q, stock) in cases {
+                let pinned: Vec<Vec<String>> = stock
+                    .iter()
+                    .map(|row| row.iter().map(|v| (*v).to_owned()).collect())
+                    .collect();
+                let expected =
+                    sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock `{q}`: {e}"));
+                assert_eq!(expected, pinned, "stock answer: {q}");
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                assert_eq!(frank, expected, "bd-fqo6y (file_backed={file_backed}): {q}");
+            }
+            let stock_err = sqlite_rows(&rconn, compound).expect_err("stock compound error");
+            let frank_err = frank_rows(&fconn, compound)
+                .await
+                .expect_err("frank compound error");
+            for err in [&stock_err, &frank_err] {
+                assert!(
+                    err.contains("1st ORDER BY term does not match any column in the result set"),
+                    "compound ORDER BY window (file_backed={file_backed}): {err}"
+                );
+            }
+        }
+    });
+}

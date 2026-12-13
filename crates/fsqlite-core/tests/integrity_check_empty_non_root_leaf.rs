@@ -151,6 +151,47 @@ fn stock_reports(path: &std::path::Path, pragma: &str) -> Vec<String> {
     stock_connection_reports(&conn, pragma)
 }
 
+#[test]
+fn integrity_pragmas_detect_persisted_rows_without_any_serial_types() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("one-null.db");
+        let bad = dir.path().join("no-fields.db");
+        {
+            let stock = rusqlite::Connection::open(&good).unwrap();
+            stock.execute_batch("PRAGMA page_size=512; CREATE TABLE t(v);
+                INSERT INTO t VALUES(NULL); ALTER TABLE t ADD COLUMN later DEFAULT 7;").unwrap();
+        }
+        let mut image = std::fs::read(&good).unwrap();
+        let page = header_page_size(&image);
+        assert_eq!(image[page], 0x0d, "table root is a leaf");
+        let offset = page + usize::from(u16::from_be_bytes([image[page+8], image[page+9]]));
+        assert_eq!(&image[offset..offset+4], &[2, 1, 2, 0]);
+        // The old TEMP VACUUM emitted this exact four-byte leaf cell. It
+        // looks like a valid NULL row if a reader just pads missing columns.
+        image[offset..offset+4].copy_from_slice(&[1, 1, 1, 0]);
+        std::fs::write(&bad, image).unwrap();
+        for (path, valid) in [(&good, true), (&bad, false)] {
+            let db = Connection::open(path.to_str().unwrap()).await.unwrap();
+            for pragma in ["PRAGMA integrity_check", "PRAGMA quick_check",
+                           "PRAGMA integrity_check(t)", "PRAGMA quick_check(t)"] {
+                let expected = stock_reports(path, pragma);
+                for prepared in [false, true] {
+                    let got = native_reports(&db, pragma, prepared).await;
+                    if valid {
+                        assert_eq!(expected, ["ok"]);
+                        assert_eq!(got, expected);
+                    } else {
+                        let detail = "Tree 2 page 2 cell 0: Bad cell header size";
+                        assert!(expected.iter().any(|row| row.contains(detail)), "{expected:?}");
+                        assert!(got.iter().any(|row| row.contains(detail)), "{got:?}");
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn stock_connection_reports(conn: &rusqlite::Connection, pragma: &str) -> Vec<String> {
     conn.prepare(pragma)
         .expect("prepare stock check")

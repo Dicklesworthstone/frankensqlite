@@ -67,6 +67,9 @@ asupersync = { workspace = true, features = ["test-internals"] }
 # `printf('%!.20g', x)` is byte-for-byte what a `sqlite3` shell of the same
 # version prints.
 rusqlite = { workspace = true }
+# GH#507 keeper: reads the stack the shell thread reports, with the same probe
+# fsqlite-core uses to decide whether a statement needs a new stack segment.
+stacker = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

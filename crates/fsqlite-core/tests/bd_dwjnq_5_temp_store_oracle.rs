@@ -206,6 +206,92 @@ fn spilled_temp_ddl_rollback_restores_row_width_and_unique_keys() {
     });
 }
 
+#[test]
+fn live_temp_rows_determine_the_heap_limit_after_replacement_deletion_and_rollback() {
+    const SETUP: &str = "PRAGMA temp_store=MEMORY;
+        CREATE TEMP TABLE t(k INTEGER PRIMARY KEY, payload BLOB);
+        INSERT INTO t VALUES(1,x'00'),(2,zeroblob(32768));";
+    const READ: &str = "SELECT k,length(payload) FROM t ORDER BY k";
+    run_test(|| async {
+        let db = Connection::open(":memory:").await.unwrap();
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        // SQLite's own hard limit is process-global; keep the parallel stock tests isolated.
+        db.execute("PRAGMA hard_heap_limit=2097152").await.unwrap();
+        stock.execute_batch(SETUP).unwrap();
+        db.execute_batch(SETUP).await.unwrap();
+        for operation in [
+            "INSERT OR REPLACE INTO t VALUES(2,zeroblob(32768));",
+            "DELETE FROM t WHERE k=2; INSERT INTO t VALUES(2,zeroblob(32768));",
+            "SAVEPOINT s; INSERT INTO t VALUES(3,zeroblob(32768)); ROLLBACK TO s; RELEASE s;",
+        ] {
+            let repeated = operation.repeat(96);
+            stock.execute_batch(&repeated).unwrap();
+            db.execute_batch(&repeated).await.unwrap();
+            assert_eq!(fsqlite_query(&db, READ).await, rusqlite_query(&stock, READ));
+        }
+        // Growing the live table beyond the same budget must still fail, and
+        // rolling back must restore the two original rows and free the charge.
+        db.execute("SAVEPOINT grow").await.unwrap();
+        let mut inserted = 0;
+        for _ in 0..96 {
+            match db.execute("INSERT INTO t(payload) VALUES(zeroblob(32768))").await {
+                Ok(_) => inserted += 1,
+                Err(FrankenError::OutOfMemory) => break,
+                Err(err) => panic!("unexpected insert error: {err}"),
+            }
+        }
+        assert!(inserted > 0 && inserted < 96, "{inserted} rows inserted");
+        db.execute_batch("ROLLBACK TO grow; RELEASE grow;").await.unwrap();
+        let retry = "INSERT INTO t VALUES(3,x'AB')";
+        stock.execute_batch(retry).unwrap();
+        db.execute(retry).await.unwrap();
+        assert_eq!(fsqlite_query(&db, READ).await, rusqlite_query(&stock, READ));
+    });
+}
+
+#[test]
+fn vacuum_rebuilds_only_main_while_temp_tables_shadow_persistent_rows() {
+    const MAIN: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY,v BLOB);
+        CREATE TABLE items(n); CREATE INDEX permanent_idx ON items(n);
+        INSERT INTO t VALUES(1,x'00FF'),(2,x'0123');";
+    const CATALOG: &str = "SELECT type,name,sql FROM main.sqlite_schema ORDER BY type,name";
+    const ROWS: &str = "SELECT id,hex(v) FROM main.t ORDER BY id";
+    run_test(|| async {
+        for mode in ["MEMORY", "FILE"] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("source.db");
+            let native = Connection::open(path.to_str().unwrap()).await.unwrap();
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let setup = format!("{MAIN} PRAGMA temp_store={mode}; PRAGMA temp.cache_size=1;
+                CREATE TEMP TABLE t(id TEXT,v BLOB);
+                INSERT INTO temp.t VALUES('local',zeroblob(9216));
+                CREATE INDEX temp.temp_idx ON t(id);
+                CREATE TEMP TABLE scratch(k); INSERT INTO scratch VALUES(17);");
+            native.execute_batch(&setup).await.unwrap();
+            stock.execute_batch(&setup).unwrap();
+            if mode == "FILE" {
+                assert!(native.temp_store_stats().temp_table_spill_events > 0);
+            }
+            let backup = dir.path().join("backup.db");
+            let into = format!("VACUUM main INTO '{}'", backup.display());
+            native.execute(&into).await.unwrap();
+            native.execute("VACUUM main").await.unwrap();
+            stock.execute_batch("VACUUM main").unwrap();
+            for sql in [ROWS, "SELECT id,length(v) FROM temp.t", "SELECT k FROM scratch"] {
+                assert_eq!(fsqlite_query(&native, sql).await, rusqlite_query(&stock, sql));
+            }
+            native.close().await.unwrap();
+            for file in [path, backup] {
+                let reopened = rusqlite::Connection::open(&file).unwrap();
+                for sql in [CATALOG, ROWS, "PRAGMA integrity_check", "PRAGMA quick_check"] {
+                    assert_eq!(rusqlite_query(&reopened, sql), rusqlite_query(&stock, sql),
+                        "{mode} {} {sql}", file.display());
+                }
+            }
+        }
+    });
+}
+
 /// Inspecting native VFS backend that records every physical file created in
 /// `dir`, verifies the file exists on disk while open, captures raw bytes
 /// written (for optional zero-plaintext inspection), and can inject disk-full

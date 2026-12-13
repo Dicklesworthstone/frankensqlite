@@ -602,7 +602,13 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
             ExprWriteTask::JoinType(join_type) => write!(f, "{join_type}")?,
             ExprWriteTask::UnaryOp(op) => write!(f, "{op}")?,
             ExprWriteTask::LikeOp(op) => write!(f, "{op}")?,
-            ExprWriteTask::TypeName(type_name) => write!(f, "{type_name}")?,
+            // A CAST's type as written: its affinity is read from that text
+            // (`"x"INT` is NUMERIC, its words `x INT` INTEGER), so SQL
+            // rendered from the tree and parsed again keeps it. bd-eqzqs.
+            ExprWriteTask::TypeName(type_name) => match type_name.source.as_deref() {
+                Some(source) => f.write_str(source)?,
+                None => write!(f, "{type_name}")?,
+            },
             ExprWriteTask::Placeholder(placeholder) => write!(f, "{placeholder}")?,
             ExprWriteTask::QualifiedName(name) => write!(f, "{name}")?,
             ExprWriteTask::ParenthesizedSelect(select) => {
@@ -1309,11 +1315,13 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
                 Expr::Raise {
                     action, message, ..
                 } => {
-                    write!(f, "RAISE({action}")?;
                     if let Some(message) = message {
-                        write!(f, ", '{}'", message.replace('\'', "''"))?;
+                        tasks.push(ExprWriteTask::Text(")"));
+                        tasks.push(ExprWriteTask::Expr(message));
+                        write!(f, "RAISE({action}, ")?;
+                    } else {
+                        write!(f, "RAISE({action})")?;
                     }
-                    f.write_str(")")?;
                 }
                 Expr::JsonAccess {
                     expr, path, arrow, ..
@@ -1456,6 +1464,7 @@ impl fmt::Display for PlaceholderType {
             Self::ColonNamed(s) => write!(f, ":{s}"),
             Self::AtNamed(s) => write!(f, "@{s}"),
             Self::DollarNamed(s) => write!(f, "${s}"),
+            Self::HashNamed(s) => write!(f, "#{s}"),
         }
     }
 }
@@ -2820,6 +2829,7 @@ mod expr_display_tests {
                 },
                 table: TableOrSubquery::ParenJoin(Box::new(nested_from(height))),
                 constraint: None,
+                omitted_using: Vec::new(),
             };
             let select_core_root = SelectCore::Select {
                 distinct: Distinctness::All,
@@ -2969,6 +2979,7 @@ mod expr_display_tests {
                     BinaryOp::Eq,
                     column("b_id"),
                 ))),
+                omitted_using: Vec::new(),
             }],
         };
         assert_eq!(joined.to_string(), "a INNER JOIN b ON a_id = b_id");
@@ -3118,6 +3129,7 @@ mod expr_display_tests {
                                 BinaryOp::Eq,
                                 column("b_id"),
                             ))),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: Some(Box::new(binary(column("a_id"), BinaryOp::Gt, integer(0)))),

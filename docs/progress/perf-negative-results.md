@@ -94,6 +94,974 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-13 - KEPT, prediction missed (LANDED e1d296e72; bd-w4pr1.13.11.1: ORDER BY ... LIMIT n over a rowid-table scan runs on several cores; order_by_text_limit10 1.75x -> 0.61x stock 3.54.1 live, order_by_int_limit100 1.81x -> 0.37x)
+
+- Target: a bounded-sorter scan (`SELECT ... FROM t [WHERE ...] ORDER BY keys LIMIT n`, BINARY keys, plain
+  columns) ran one row at a time through the VDBE loop; no serial lever was left after TN1. Touched:
+  `crates/fsqlite-vdbe/src/codegen.rs` (ParallelTopNPlan attach), `engine.rs` (try_parallel_top_n),
+  `parallel_aggregate.rs` (run_parallel_top_n, offer_row, for_each_leaf_row shared with the aggregate fold),
+  `crates/fsqlite-btree/src/cell.rs` (table_leaf_local_record forced inline). Bound LIMIT + OFFSET <= 1024.
+- Arms: stock 3.54.1 (d4b2b954); A = 5397808cb (ELF ce1e8c44); B = this change on 5397808cb (ELF 22860419);
+  thinkstation1, load ~8, 11 interleaved reps, 1M-row file-backed WAL table, default workers. Wall / CPU
+  (child user+sys) / instructions:u summed over threads:
+  order_by_text_limit10 stock 0.0676 s; A 0.1185 s (x1.75); B 0.0415 s (x0.61), CPU 0.197 s (1.66x A);
+  order_by_int_limit100 stock 0.0721 s; A 0.1303 s (x1.81); B 0.0268 s (x0.37), CPU 0.072 s (0.55x A).
+  scan_filter_agg / count_star / group_by_1000_groups / window_row_number B/A Ir 1.0043 / 1.0006 / 1.0000 /
+  1.0000. parallel_workers = 1: serial rows' Ir identical to A.
+- Prediction (pre-registered on the bead) for order_by_text_limit10: wall x0.33-0.57 stock, CPU within 1.3x
+  of serial. MISSED on both (x0.61, 1.66x). Kill lines (wall not below stock, any answer different, a serial
+  row above +0.5% Ir) not hit. Kept under the no-discard rule.
+- Attribution of the extra CPU (callgrind, symbolized B): the comparison chain, dyn key closure ->
+  compare_sorter_rows -> cmp_binary_in -> binary_text_cmp -> memcmp, about 1.2G of 2.8G Ir. The `row-N` keys
+  rise within each decade, so under DESC nearly every row displaces its run's heap root and sifts about three
+  levels (~7 comparisons a row); the serial bounded sorter pays the same churn.
+- Negative sub-result: refactoring the aggregate leaf loop into a closure shared with the top-N made LLVM
+  outline table_leaf_local_record and the fold: scan_filter_agg +5.2% Ir (+23.9M, deterministic). Forcing
+  both inline brought it to +0.43%. A shared hot leaf loop needs its callees forced inline.
+- Keepers: 5 parallel_top_n_* tests in `crates/fsqlite-core/tests/bd_w4pr1_13_11_parallel_scan_oracle.rs`
+  (ties at the LIMIT/OFFSET boundary, mixed storage classes, aliases/short rows/overflow, declines, one
+  snapshot while a writer commits); mutant "ties not broken by rowid" fails 3 of them.
+- Retry / extend: cut comparisons, not the walk. A per-run buffer of max(2n, 64) rows with a threshold key
+  and select_nth_unstable when full would take ~1 comparison a row plus an amortized partition instead of a
+  sift, and a comparator monomorphic in the key orders (no dyn closure, BINARY UTF-8 text as a byte compare)
+  would shrink each one. Worth it when order_by_text_limit10's CPU, not its wall, is the gate.
+
+## 2026-12-13 - KEPT (LANDED d4a9d77ef; bd-956o7: a prepared read after a commit rebuilds the file-backed row mirror only once reads have paid for it; INSERT then rowid lookup 443x -> 3.12x stock 3.54.1 live)
+
+- Target: on a file connection whose image fits the 8 MiB hydration budget, a prepared read with a mirror
+  fast-path shape refreshed the MemDatabase in PreparedFastPath mode. Any commit moves the visible commit
+  sequence, so the first such read after every write re-decoded every row (reload_memdb_from_txn_with_mode,
+  inflate_table_row_values_*, parse_record: about 29 us a page) to serve one ~2 us read. INSERT then rowid
+  lookup on a 100k-row table: 26.5-30.4 ms a pair against stock's 47 us. Touched:
+  `crates/fsqlite-core/src/connection.rs` (`memdb_row_rebuild_rent`, `memdb_row_rebuild_paid_for`,
+  `note_memdb_row_rebuild_rent`; the PreparedFastPath arm of the hydration decision); probe workloads
+  rw_point_rowid / rw_point_index in `crates/fsqlite/benches/blocking_vs_rusqlite_bench.rs` (500 pairs).
+- Design: ski rental. A fast-path read that finds the rows unloaded pays one unit; the rebuild is allowed once the
+  rent reaches (pages - 16) x 2; a read that finds the rows loaded clears it. Within about 2x of the better of
+  always and never rebuilding on any read/write mix. Images of 16 pages or fewer and :memory: are unchanged.
+- Arms: A = ce9d13ce9's code + the probes (ELF 7183f1e0), B = A + this change (ELF 5d2d09a3); release-perf, frame
+  pointers, one clone, one host; stock live in every process. ABBA, 8 rounds, B/A median [range]:
+  rw_point_rowid 0.003 [0.003, 0.003] (30.4 ms -> 94 us a pair; F/C 443x -> 3.12x; prediction below 0.01 met);
+  point_rowid 0.995 (F/C 0.68); point_index 1.003; insert_autocommit 1.014 [0.823, 1.067]; rw_point_index 0.980.
+  Kill line (point_rowid or point_index above 1.03) clear.
+- Keeper: `test_file_backed_prepared_read_rebuilds_mirror_rows_only_once_rent_is_paid` (schedule pinned on a
+  ~45-page image, plus a 2-row image that rebuilds at once); mutants "paid_for always true" (fails read 1) and "rent
+  never clears" (fails read 59).
+- Retry / extend: what remains on rw_point_rowid (3.12x) is the read's own ~60k Ir spread over prepare, begin and
+  finish (callgrind 2026-12-13: no reload transaction per read, no single dominant cost). A rebuild that patches
+  only the pages a commit changed, instead of renting a full rebuild, is the next step if workloads alternate one
+  write with a few reads on images near the budget.
+
+## 2026-12-13 - KEPT on bd-956o7 / REJECTED alone (LANDED 60a3b4244; bd-y9q4i: a prepared indexed = on an INTEGER or NUMERIC column answers from the row mirror; point_index 4.90x -> 0.88x stock 3.54.1 live, images within the 8 MiB budget)
+
+- Target: SimpleIndexedEqualityLookup admitted only TEXT-affinity columns, so a prepared `WHERE a = ?1` on an
+  INTEGER index ran the full VDBE statement in a pager read transaction (about 50k Ir and five syscalls a query).
+  Touched: `crates/fsqlite-core/src/connection.rs` (`numeric_key` on the lookup, `indexed_equality_numeric_key`,
+  `indexed_equality_probe_fits`; executors accept a Text probe for TEXT keys and an Integer probe for numeric keys;
+  Text '7' / Real probes of numeric keys still run the statement; the retained-overlay arm is not extended).
+- Alone (A = ce9d13ce9's code + probes, ELF 7183f1e0, against A + this, ELF 6dd941a6; 8 rounds): point_index
+  0.172 (F/C 5.05x -> 0.89x) but rw_point_index 834x (81 ms a pair): every commit moves the map's key and forced
+  the full mirror rebuild. REJECTED in that form; it lands only after bd-956o7.
+- On bd-956o7 (R = 5d2d09a3, RY = e5d022a4; ABBA 8 rounds, RY/R median [range]): point_index 0.179
+  [0.175, 0.182], F/C 4.90x -> 0.88x (2.53 us against stock's 2.89 us in the same processes); rw_point_index 1.017
+  [0.897, 1.079]; point_rowid 0.996; rw_point_rowid 0.993.
+- Keeper: `test_prepared_integer_indexed_equality_takes_fast_path_for_integer_probes_only` (:memory: and file;
+  '7', 7.0, 2.5, 'seven' fall back with the same rows; a peer's commit is seen); the mutant that accepts Text probes
+  for numeric keys fails it (a = '7' returned no rows).
+- Retry / extend: images over 8 MiB still run the statement (point_index on a large file is unmeasured here and is
+  the scorecard's job); Real probes and the retained-overlay arm could take the same lookup with the comparison's
+  affinity applied to the probe first.
+
+## 2026-12-12 - KEPT (LANDED 7072ee92b; bd-e7101: balance_nonroot gathers sibling cells without per-cell overhead; insert_index_txn 5.35x -> 5.02x stock 3.54.1 live)
+
+- Target: every insert into a full leaf runs `balance_nonroot`, which gathers every cell of up to three siblings
+  and rebuilds the pages. On insert_index_txn it was 1.32G of the timed loop's 5.04G Ir (26%), about 131 Ir a
+  gathered cell: an out-of-line `gathered_cell_span` per cell (page type and usable size re-read), two
+  `PageData::as_bytes` a cell, an overflow-slot test on every cell and a u16 size nobody read. Touched:
+  `crates/fsqlite-btree/src/balance.rs` (`gather_sibling_cells`, `local_leaf_cell_span`; pointers split at the
+  overflow slot; `GatheredCell` drops `size`, balance_deeper/balance_shallower keep their too-large check on the
+  data length).
+- Arms: A = ce9d13ce9's code (ELF e48baf34), C = A + this change (ELF a8f36692); release-perf, frame pointers, one
+  clone; bundled SQLite 3.54.1 live in every process.
+- Callgrind of the timed loop: insert_index_txn 5,038M -> 4,582M Ir (-9.0%); balance_nonroot inclusive 1,319M ->
+  866M (-34%); build_page 329M unchanged; insert_txn -0.41%; point_index +0.03%.
+- Native, B/A median of fsqlite ns [per-round range], 8 alternated rounds: insert_index_txn 0.961 [0.937, 0.985],
+  F/C 5.35x -> 5.02x; point_rowid 1.013; point_index 0.984; insert_txn 1.014. Prediction 0.90-0.95 missed; kill
+  line 0.97 cleared.
+- Rejected inside this change: writing build_page's cell pointers straight into the page instead of
+  `write_cell_pointers` measured build_page +33M Ir (bounds-checked writes); build_page is unchanged.
+- Keeper: `test_local_leaf_cell_span_declines_what_it_cannot_size` plus the bd-9hfsp span proptest; the overflow cell
+  placed after the last cell turns 22 btree tests red, a loosened max_local check 5.
+- Retry / extend: stock's balance costs about 940 Ir per insert against about 6k here, because it edits the
+  existing pages in place (editPage) when the cell distribution allows instead of rebuilding every sibling. An
+  incremental rebuild of only the cells that move is the next lever on this row; the remaining gather cost is
+  small.
+
+## 2026-12-12 - KEPT (LANDED ce9d13ce9; bd-go24j: a prepared DML statement is boxed apart from its autocommit begin and commit; insert_index_txn 5.65x -> 5.31x stock 3.54.1 live)
+
+- Target: every prepared INSERT, UPDATE and DELETE boxed `execute_prepared_dml_entry`, a 15,392-byte future
+  (rustc -Zprint-type-sizes, release-perf), so each statement copied 15 KB to the heap. Its size came from awaits
+  the statement does not suspend in with a transaction open: the autocommit begin and resolve, the table-program
+  lane's own begin and resolve, REPLACE-victim FK enforcement, the insert dispatcher's direct-insert fallback, FK
+  and AUTOINCREMENT awaits, statement-end FK validation and the memdb reload after a failed statement. Touched:
+  `crates/fsqlite-core/src/connection.rs` (`execute_prepared_dml_entry` boxes either `execute_prepared_dml_statement`
+  or `execute_prepared_dml_autocommit_entry`; the cold awaits go through `fsqlite_types::boxed_future`).
+- Ledger preflight: bd-j0270 (2026-12-11, KEPT) boxed the two cold awaits of the prepared execute path; the
+  2026-12-11 NOT BUILT entry rejects boxing a hot await. Every await boxed here is cold with a transaction open.
+- Arms: A = df4b3caed (ELF 65e3b91f), B = A + this change (ELF e48baf34); release-perf, frame pointers, one clone;
+  bundled SQLite 3.54.1 live and interleaved in every process.
+- Sizes: an in-transaction INSERT copies 2,624 bytes (was 15,392), an in-transaction UPDATE/DELETE 1,712; the
+  autocommit entry is 10,456.
+- Native, B/A median of fsqlite ns [per-round range], 8 alternated rounds: insert_index_txn 0.920 [0.878, 0.945],
+  F/C 5.65x -> 5.31x; insert_txn 0.991; point_rowid 0.997; adhoc_update 0.990; 16 rounds: point_index 1.005
+  [0.984, 1.050], insert_autocommit 0.997 [0.902, 1.075].
+- Callgrind of the timed loop: insert_index_txn 7.20G -> 5.03G Ir (-30%, mostly the copy, which callgrind counts per
+  byte); insert_txn -0.3%; point_index +0.009%; insert_autocommit -0.14%.
+- Prediction miss: insert_txn was predicted -8% to -20%. Its rows take the synchronous direct-append lane and never
+  enter the DML entry.
+- Keeper: `autocommit_txn_tests::prepared_dml_statement_future_stays_small_beside_the_autocommit_entry` requires the
+  statement future under half the autocommit entry's; with the REPLACE-victim await put back inline it fails
+  (12,392 B beside 12,624 B).
+- Retry / extend: the autocommit entry (10,456 B) still copies its whole future once per autocommit statement; its
+  size is the begin and resolve chain, whose largest awaitee is the write commit (bd-bvlwy, the same commit future
+  sizes every prepared query).
+
+## 2026-12-12 - KEPT, KILL LINE CROSSED (65fdb4150; bd-2pzjz: a rowid SeekRowid the seek cache misses descends resident pages in the synchronous VDBE lane; fk_delete 0.975 wall, -9.0k Ir a DELETE, 83% of it a copy callgrind counts per byte)
+
+- Target: `execute_seek_rowid_hot` (`crates/fsqlite-vdbe/src/engine.rs`) had only the seek cache's within-leaf seek, so
+  a miss returned YieldToAsync and the statement resumed in the async interpreter. New `BtCursor::
+  try_table_move_to_resident` (`crates/fsqlite-btree/src/cursor.rs`) runs the root-to-leaf descent over pages the
+  transaction holds, declining untouched on a page not held or a successor step.
+- Ledger preflight: bd-mue5a (resident index seek, KEPT 5e3cc7119) is the shape; bd-fpr5g lever 8 covered only a
+  single-leaf root; no entry rejected a resident table descent.
+- Arms: A = main 93cd3bec1 + bd-fq1xx (ELF a9e5ad7b), B = A + this change (ELF 35f6a00e); release-perf, frame
+  pointers, one clone; bundled SQLite 3.54.1 live and interleaved in every process; thinkstation1, 10 alternated ABBA
+  rounds.
+- Native, B/A median [per-round range]: fk_delete 0.975 [0.887, 1.005] (B below A in 9 of 10 rounds), F/C 3.29x ->
+  3.20x; adhoc_update 0.988 (F/C 3.08x -> 2.97x); fk_update 1.000; fk_delete_index 1.008; controls point_rowid 0.992,
+  insert_txn 1.001, insert_index_txn 1.003.
+- Callgrind: fk_delete -314.9M Ir (-9.0k a DELETE, -1.2%), resumes 74,484 -> 44,471; point_rowid +0.13%, insert_txn
+  +0.08% (VDBE path unchanged; the run-to-run floor is about 0.1%).
+- Prediction miss and kill line: predicted fk_delete 0.85-0.95, kill above 0.97; measured 0.975. Attribution: 262.7M
+  of the 314.9M Ir drop (83%) is `__memcpy_avx_unaligned_erms` of the resume future (8.75k "Ir" an avoided resume),
+  which callgrind counts per byte and the CPU copies in about 60 ns; the rest is about 1.5k Ir a DELETE. Together
+  about 0.2 us of the 8.9 us pair, the measured 2.5%. Kept under the owner's 2026-12-01 no-discard rule (real gain,
+  attributed, no control moved).
+- Lesson for ranking: here an avoided resume was worth about 0.3 us natively (0.27 us a pair for 0.86 avoided resumes
+  a pair), far less than its callgrind count suggests; rank sync-lane levers by the non-memcpy Ir they remove.
+- Keepers: fsqlite-btree `test_try_table_move_to_resident_lands_where_the_waiting_seek_does_or_declines_untouched`;
+  mutations (successor decline dropped, root routing miss skipped, kept-key child off by one) each turn it red.
+- Retry / extend: 44,471 resumes remain in fk_delete, from the reinsert's mid-table insert (the synchronous Insert arm
+  takes only appends and in-place overwrites). A synchronous mid-table insert is worth only its non-memcpy Ir (about
+  1.5k a statement by this entry's numbers): retry it once a mid-table insert's async-path Ir, less the resume copy,
+  is above 5% of fk_delete's per-pair Ir.
+
+## 2026-12-12 - KEPT (2c2b25de1; bd-fq1xx: DELETE ... WHERE rowid = <constant> deletes where its seek lands, in one pass, as stock's ONEPASS_SINGLE; fk_delete 3.59x -> 3.25x stock 3.54.1 live)
+
+- Target: `codegen_delete` in `crates/fsqlite-vdbe/src/codegen.rs` compiled a rowid-equality DELETE as two passes
+  (SeekRowid, RowSetAdd; RowSetRead, SeekRowid, index deletes, Delete). The second seek followed a RowSetRead, so it ran
+  the awaited `table_advance_to` (35,000 calls, about 2.2k Ir each, in a fk_delete callgrind) on top of the RowSet
+  opcodes, which have no synchronous arm. `rowid_deletes_in_one_pass` (rowid target, no RETURNING) deletes where the
+  seek landed; RETURNING keeps the two passes.
+- Ledger preflight: no entry rejected a one-pass rowid delete; the scan one-pass landed with the second pass's re-seek
+  named as its cost (3,800 Ir a row).
+- Arms: A = main 93cd3bec1 (ELF e334a7cb), B = A + this change (ELF a9e5ad7b); release-perf, frame pointers, one
+  clone; bundled SQLite 3.54.1 live and interleaved in every process; thinkstation1, 10 alternated ABBA rounds.
+- Native, B/A median [per-round range]: fk_delete 0.940 [0.850, 0.979], F/C 3.59x -> 3.25x; fk_delete_index 0.990
+  [0.785, 1.080]; controls point_rowid 0.993, insert_txn 0.991, insert_index_txn 1.010, adhoc_update 1.011.
+- Callgrind: fk_delete 26,202,268,305 -> 26,052,384,207 Ir (-4,282 a DELETE; prediction -2.5k to -6k met);
+  fk_delete_index -0.02%; point_rowid +0.055%, insert_txn -0.07%.
+- Prediction miss: fk_delete_index was predicted 0.90-0.97. It deletes by an indexed column (`a = ?1`), not by rowid, so
+  this change does not reach it; the prediction named the wrong shape.
+- Keepers: fsqlite-vdbe `test_codegen_delete_by_rowid`, `test_codegen_delete_where_bare_rowid_eq`; fsqlite-core
+  `bd_fq1xx_one_pass_rowid_delete_oracle` (every key storage class, triggers, cascade child, partial and expression
+  indexes, savepoints; digests and integrity_check equal stock). Mutation: dropping the one-pass index deletes turns
+  the oracle red.
+- Retry / extend: fk_delete still resumes into the async interpreter once a DELETE (74,484 resumes, unchanged by this
+  change), and its reinsert is a mid-table insert the synchronous Insert arm declines; see bd-2pzjz and the sync
+  mid-table insert lever. An index-key DELETE (`WHERE a = ?`, fk_delete_index) still compiles two passes: retry a
+  one-pass index-key delete when fk_delete_index's RowSet opcodes and second seek exceed 5% of its Ir.
+
+## 2026-12-12 - KEPT (LANDED 93cd3bec1; bd-rrzfs: index binary-search probes read the probed cell's record straight from the page instead of parsing the cell; point_index -6.6% Ir a query, insert_index_txn 6.05x -> 5.61x stock 3.54.1 live)
+
+- Target: every probe of an index binary search over a page image (`try_binary_search_index_page_local` and the awaited
+  leaf and interior searches in `crates/fsqlite-btree/src/cursor.rs`) ran `CellRef::parse` and built the leading
+  value: about 390 Ir a probe on point_index, against about 40 for stock's record compare. `LocalIndexCells::record`
+  reads the record from the cell pointer, optional left child and payload-size varint, and answers only where the
+  record lies whole on the page; any other cell goes to the parse path unchanged. The leading term decodes with
+  `decode_scalar_value`.
+- Ledger preflight: 2026-11-14 rejected stripping frames from the table seek (LTO had inlined them; what stayed was the
+  varint decode, the bounds checks and per-probe cancellation). This removes the parse and the value construction. The
+  2026-05-14 revert hoisted cancellation out of a retained DELETE search; here the synchronous search checks once a
+  page, and its caller checks every page.
+- Arms: A = main + bd-gr02y (ELF 9036a1f7), B = A + this change (ELF e334a7cb); release-perf, frame pointers, one
+  clone; bundled SQLite 3.54.1 live and interleaved in every process; thinkstation1, 10 alternated ABBA rounds.
+- Native, B/A median [per-round range]: point_index 0.989 [0.961, 1.035]; insert_index_txn 0.963 [0.888, 0.993],
+  F/C 6.05x -> 5.61x; fk_update_index 0.950; fk_delete_index 0.974; controls point_rowid 1.005 [0.984, 1.019],
+  insert_txn 1.010 [0.932, 1.083].
+- Callgrind: point_index 53,045 -> 49,562 Ir a query (-6.6%; prediction -2.0k to -4.5k met), the binary search 2,341 ->
+  1,144 Ir a call; insert_index_txn 51,904 -> 49,069 Ir an insert (-5.5%), the synchronous index insert 10.6k -> 7.8k;
+  point_rowid -0.08% a query, insert_txn -0.13% on its inserts.
+- Prediction miss: point_index wall was predicted -3% to -8% and came in at -1.1%. Its wall is mostly the read
+  transaction's begin and commit (about 44k cycles a query, largely kernel), which the Ir count does not see.
+- Keepers: fsqlite-btree `test_local_index_cell_records_are_what_parsing_the_cell_finds` (every cell shape on leaf and
+  interior pages, including overflow, a zero left child, a payload past the page end, a cell at the page end and a cut
+  payload-size varint). Mutations: accepting a payload a million bytes past max_local, and declining a left child of
+  [9; 4] instead of [0; 4], each turn it red.
+- Retry / extend: point_index's remaining cost is the read transaction's begin and commit (begin_pager_txn 8.7k Ir,
+  the autocommit commit 4.6k) and `DecodedPageMemo::remember` for one-shot cursors; the first waits for the owner's
+  tamper-resistance decision (path-identity probes, the WAL certificate), the second is an open lever. A probe
+  now costs about 190 Ir (1,144 Ir a search, about 6 probes a search) against stock's 40: retry the probe only once
+  point_index's binary search is again above 5% of its Ir.
+
+## 2026-12-12 - KEPT (LANDED c1de6ce29; bd-gr02y: a keyed IdxDelete on a resident index leaf runs in the synchronous VDBE lane; fk_delete 4.12x -> 3.54x stock 3.54.1 live, fk_delete_index 3.08x -> 2.56x)
+
+- Target: the DELETE-then-reinsert rows (fk_delete, fk_delete_index), whose DELETE program left the synchronous lane at
+  its first IdxDelete (no synchronous arm) and resumed the awaited interpreter for every index entry. Touched:
+  `crates/fsqlite-btree/src/cursor.rs` (`try_index_delete_resident_sync`; `try_delete_table_leaf_cell_in_staged_image`
+  removes a cell whose pointers do not descend through `try_remove_compact_leaf_cell_in_staged_image`),
+  `crates/fsqlite-vdbe/src/engine.rs` (`execute_idx_delete_hot`, routed from `run_hot_opcodes_sync`).
+- Ledger preflight: bd-9oroq (the synchronous IdxInsert, landed b6a3eddf7) is the shape this follows; no entry
+  rejected a synchronous IdxDelete.
+- Arms: A = E (b3c71a6e4 + bd-9oroq + bd-589a3, ELF 2bfb5859), B = A + this change (ELF 9036a1f7); release-perf,
+  frame pointers, one clone; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled SQLite 3.54.1 live and
+  interleaved in every process.
+- Native (thinkstation1, 6 alternated ABBA passes): fk_delete B/A 0.860 [0.809, 0.895] (prediction 0.88-0.94, kill
+  0.97), F/C 4.12x -> 3.54x; fk_delete_index 0.882 [0.853, 0.913], F/C 3.08x -> 2.56x; controls point_rowid 1.005,
+  insert_txn 1.006, insert_index_txn 0.987, adhoc_update 0.979.
+- Callgrind: fk_delete 26,974M -> 26,755M Ir (-0.8%); insert_txn 22,403.1M -> 22,405.96M (+0.013%, under the 0.5%
+  kill). The wall gain is far larger than the Ir gain: the DELETE still yields at its first SeekRowid
+  (`try_table_seek_within_leaf` declines a dirty leaf and a fresh cursor's empty seek cache; awaited table_move_to and
+  table_advance_to run 35,000 times each), so the new IdxDelete and Delete arms run inside the async resume (74,484
+  resumes, unchanged). What went is the awaited index delete and its futures.
+- Keepers: fsqlite-btree `test_try_index_delete_resident_sync_deletes_what_the_awaited_idx_delete_deletes` and the
+  updated leaf-delete keeper; fsqlite-core `bd_gr02y_sync_index_delete_oracle` (local only). Mutations: skipping the
+  index pointer rewrite (btree keeper red at step 1, both oracle tests red); an off-by-one cell bound (keeper red at
+  step 148). A change count gated on an impossible p5 survived the oracle, because no keyed IdxDelete carries p5; the
+  shipped arm declines any p5 instead.
+- Test lesson: a two-writer oracle driven from one thread must roll a writer back as soon as its statement is refused
+  (and give both writers a short busy timeout). A refused statement keeps its transaction and page locks, as in stock,
+  and the other writer waited them out: 201 page-lock timeouts and a 1,005 s failure, on trunc without this change too.
+- Retry / extend: `DELETE FROM t WHERE id = ?` on a table with an index compiles to two passes (SeekRowid, RowSetAdd,
+  RowSetRead, a second SeekRowid, then the deletes) where stock 3.46/3.54 compiles one (SeekRowid, IdxDelete, Delete):
+  the rowid-target branch of `codegen_delete` never takes the one-pass route the scan branch has. A one-pass rowid
+  DELETE removes a seek and two opcodes without a synchronous arm per row. After that: a resident table descent for a
+  rowid seek the seek cache cannot answer, and a synchronous mid-table Insert for the reinsert (needs the concurrent
+  rowid claim and the rowid floor bump).
+
+## 2026-12-12 - KEPT (LANDED c53231f2c; bd-589a3: a concurrent statement savepoint no longer counts the transaction's whole page-state map for a field only a unit test read; fk_delete -4.4% fsqlite time, 3.95x stock 3.54.1 live; `concurrent_savepoint` 3,725 -> 146 Ir a call)
+
+- Target: `concurrent_savepoint` (`crates/fsqlite-mvcc/src/begin_concurrent.rs`) filled
+  `ConcurrentSavepoint.write_set_len` with `handle.write_set_len()`, a filter-count over every `page_states` entry.
+  `with_internal_statement_savepoint_and_cx` opens one for every DML statement of a concurrent transaction, so a
+  transaction touching N pages paid O(N) per statement. Only `captured_len()` read the field, and only
+  `test_savepoint_within_concurrent` called that. Removed both; the test asserts the handle's write set instead.
+- Ledger preflight: no entry on statement-savepoint cost in concurrent transactions.
+- Arms: A = b3c71a6e4 + bd-9oroq (ELF 939fee3ca522216c), B = A + this change (ELF 2bfb58594a3fe735), release-perf
+  built locally with frame pointers, bundled rusqlite 3.54.1 live and interleaved in every process, thinkstation1
+  (Threadripper PRO 5975WX), governor performance, 6 ABBA passes.
+  - fk_delete B/A 0.956 [0.932, 1.003], F/C 4.13x -> 3.95x; insert_index_txn 0.977 [0.949, 0.984];
+    fk_delete_index 0.982 [0.951, 1.025].
+  - callgrind fk_delete: `concurrent_savepoint` 633.3M -> 24.9M Ir over 170,000 calls; whole process
+    27,578M -> 26,974M.
+  - Controls: point_rowid B/A 1.017 [0.998, 1.026] (read-only, opens no statement savepoint), insert_txn 0.988;
+    insert_txn whole-process Ir 22,405.5M -> 22,403.1M (-0.01%).
+  - Prediction fk_delete -1.5% to -3.5%, insert_index_txn -0.5% to -3%; kill line fk_delete above 0.995: not hit.
+    The predicted quadratic growth did not show at A: a CLI probe of one transaction of 20,000 vs 80,000 two-row
+    INSERT statements into an indexed table ran 27 vs 24 us a statement. The cost is per statement, not growth
+    the probe could see at these sizes.
+- Gate: mvcc lib 1190/0 (with the reworded `test_savepoint_within_concurrent`); the bd-9oroq gate below ran with
+  this change in the tree.
+- Retry/extend when: another per-statement walk of the write set appears in the statement savepoint
+  (`refresh_savepoint_snapshot_cache` is O(pages dirtied since the last savepoint) and stays).
+
+## 2026-12-12 - KEPT (LANDED b6a3eddf7; bd-9oroq: a plain IdxInsert whose index pages are resident inserts in the VDBE's sync lane, and a staged page a read has published can still be rewritten in place; insert_index_txn 7.30x -> 6.06x stock 3.54.1 live, -16.3% fsqlite time, -18.5% fsqlite Ir; fk_delete -5.8% fsqlite time)
+
+- Target: every plain `IdxInsert` (p5 == 0) left `run_hot_opcodes_sync`, so each prepared INSERT into an indexed
+  table boxed `finish_table_program_with_db_async` (8.7 KB) and ran `BtCursor::index_insert` through the async
+  interpreter. Touched: `crates/fsqlite-btree/src/cursor.rs` (`try_index_insert_resident_sync`: the insert seek's
+  descent over resident pages, the leaf plan `try_insert_on_leaf` uses, then an in-place rewrite of the staged leaf
+  or a first-touch stage), `crates/fsqlite-vdbe/src/engine.rs` (`execute_idx_insert_hot`, which then does what the
+  async arm does after a plain insert), and `crates/fsqlite-pager/src/pager.rs` (`try_mutate_staged_page_data`).
+  It declines with the cursor untouched on a nonresident page, a key or compared cell that spills, an interior
+  match, an insert past the index's rightmost key, a leaf with no room, a table b-tree, tracing, or conflict-skip.
+- The pager half: the first build answered in place almost never (callgrind: ~116k of 240k inserts went through
+  first-touch staging, a 4 KB copy each, and the bench's 100k-row setup declined ~99.6k times at ~10k Ir apiece,
+  so controls rose ~+0.9G Ir). Every descent reads the staged leaf through `published_page()`, and
+  `try_mutate_staged_page_data` refused any page a read had published. It now drops the published copy and writes
+  in place; a reader holding the image keeps its bytes by copy on write, as when a write replaces the page. The
+  same refusal had been turning away the table gap insert (bd-eb4on).
+- Ledger preflight: bd-mue5a (resident index seek) and bd-fpr5g lever 8 (sync lane) covered seeks and table
+  inserts; no entry tried a sync index insert or the published-page refusal.
+- Arms: A = b3c71a6e4 (ELF 70f68e77f3f39157), B = A + this change (ELF 939fee3ca522216c), release-perf built
+  locally with frame pointers; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled rusqlite 3.54.1 live
+  and interleaved in every process. thinkstation1 (Threadripper PRO 5975WX), governor performance, 6 ABBA passes.
+  - insert_index_txn fsqlite 5,200 -> 4,324 ns/row, B/A 0.837 [0.812, 0.875], F/C 7.30x -> 6.06x.
+  - fk_delete B/A 0.942 [0.873, 0.961]; fk_delete_index 0.925 [0.810, 1.032]. (Their F/C columns moved more, 4.59x ->
+    3.58x and 3.30x -> 2.83x, because stock ran slower in the B passes; B/A is the figure.)
+  - callgrind insert_index_txn: fsqlite `raw_execute` 15,633M -> 12,744M Ir (-18.5%); boxed finish-future polls
+    240,016 -> 10,026, awaited `index_insert` 239,975 -> 8,881 (leaf splits); whole process 31,974M -> 29,090M.
+  - Controls: point_rowid B/A 1.000, insert_txn 0.997, adhoc_update 0.984 wall; whole-process Ir point_rowid
+    27,694M -> 26,520M, insert_txn 23,578M -> 22,405M (the setup's index inserts; the timed rows under callgrind
+    fell too: 242,556 -> 231,522 and 40,243 -> 37,893).
+  - Prediction B/A 0.88-0.94, fsqlite Ir -10% to -16%; kill line above 0.97, or a no-IdxInsert row up more than
+    0.5% Ir: not hit (beat the prediction).
+- Gate (local, thinkstation1, 2026-12-12): clippy -D warnings btree, vdbe, pager, mvcc all targets and fsqlite-core lib
+  + the new keeper; btree lib 617/0 (keeper mutation-checked: at_eof handling, past-rightmost decline and the witness
+  each turn it red); pager lib 1700/0 (`test_staged_page_read_then_mutated_in_place_leaves_the_reader_its_image`, red
+  with the old refusal restored); vdbe lib + golden_bytecode_snapshots + hot_arm_stream_reachability 1340/0; mvcc lib
+  1190/0; 23 fsqlite-core index, savepoint and upsert targets 89/0, including the new
+  `bd_9oroq_sync_index_insert_oracle` against stock 3.54.1 (red with the pending index entry skipped); fsqlite-core
+  lib 4309/0; fsqlite-e2e concurrent-writer and savepoint targets 48/0; harness native_historical_queries 8/0.
+- Remaining: insert_index_txn is still 6.1x stock. A leaf split costs ~270k Ir (`balance_nonroot` 2.39G for 8,806
+  calls; stock's `balance_nonroot` self is 184M for the same work), and the split path still yields to the async
+  interpreter. Past-rightmost (ascending) index inserts and UNIQUE indexes (p5 & 1) still take the async arm.
+
+## 2026-12-12 - REJECTED (bd-m1zet: the compact leaf delete planner's out-of-order branch without early exits or checked conversions; fk_delete B/A 1.014, fk_delete_index 1.007, kill line under -2%; the planner's own Ir fell only 9.7%)
+
+- Target: `plan_compact_leaf_removal` (`crates/fsqlite-btree/src/cursor.rs`), the branch for a leaf whose pointers do
+  not descend, which every fk_delete delete takes after its leaf's first reinsert. A callgrind line profile of fk_delete
+  put ~23 Ir a pointer and ~8.2k a call on it (70,000 calls, all timed: the table leaf and the index leaf of each
+  delete). The change split the scan into an exit-free min/max loop and a bitmap loop with a deferred duplicate check,
+  and shifted pointers with an unchecked u16 add behind a select, every corruption refusal kept.
+- Arms: A = f29c326c9 (ELF 26b2b26b0c4cd04a), B = a41e8768d + this change (ELF af3705b2ff435064; a41e8768d only
+  touched .beads), release-perf locally with frame pointers, stock 3.54.1 live and interleaved, thinkstation1,
+  6 ABBA passes: fk_delete 12,406 -> 12,583 ns (1.014), fk_delete_index 1.007, adhoc_update 0.992, insert_txn 0.976,
+  point_rowid 0.993.
+- Why: the loops did not vectorize. The release-perf baseline is SSE2, which has no unsigned 16-bit min or compare, so
+  the rewrite still cost ~22 Ir a pointer (self 575M -> 519M Ir). And the branches it removed were never mispredicted:
+  in wall time the planner is a few hundred nanoseconds of a 26 us pair, which callgrind's flat instruction count
+  overstates.
+- Retry when: a sampled profile (perf, not callgrind) puts plan_compact_leaf_removal above 5% of a named workload's
+  cycles, or the leaf keeps its pointers in descending order through reinserts (the descending branch is already
+  O(cells below)). The keeper written for it compares the planner with a sorting reference over shuffled compact
+  leaves and refuses duplicated and out-of-range offsets; it passes on the old planner too and can be revived with
+  any retry.
+
+## 2026-12-12 - KEPT (LANDED 5e3cc7119; bd-mue5a: a SeekGE/SeekGT on a pager-backed index whose pages are all resident seeks in the VDBE's sync lane instead of yielding the whole statement to the async interpreter; point_index 5.62x -> 5.01x stock 3.54.1 live, -9.1% fsqlite time, -7.8% Ir)
+
+- Target: `execute_index_seek_hot` (`crates/fsqlite-vdbe/src/engine.rs`, renamed from
+  `execute_sorted_autoindex_seek_hot`) handled only sorted-autoindex cursors. A seek on a b-tree index therefore
+  returned `YieldToAsync` from `run_hot_opcodes_sync`, and `execute_table_program_with_db` boxed
+  `finish_table_program_with_db_async` (an 11.7 KB future) and resumed the program in the async interpreter, once per
+  prepared `point_index` lookup. Touched: `crates/fsqlite-btree/src/cursor.rs` (`try_index_move_to_resident`, the
+  waiting seek's descent over resident pages only, and `try_binary_search_index_page_local`). It declines with the
+  cursor untouched on a nonresident page, a spilled key it would have to compare, a table b-tree, debug tracing, or
+  a landing past a leaf's end that has a successor. The engine change makes `CursorBackend::try_index_move_to_resident`
+  the SeekGE/SeekGT arm for non-table b-trees.
+- Ledger preflight: bd-fpr5g lever 8 (the sync lane) covered table seeks and sorted autoindexes only; no entry tried
+  a resident index seek.
+- Arms: A = f29c326c9 (ELF 26b2b26b0c4cd04a), B = A + this change (ELF af7869eeb00faacc), both release-perf built
+  locally with frame pointers; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled rusqlite 3.54.1 live
+  and interleaved in every process. thinkstation1 (Threadripper PRO 5975WX), governor performance, 6 ABBA passes.
+  - point_index fsqlite 16,238 -> 14,763 ns, B/A 0.909 (A 15,762-16,795, B 14,123-15,408); async column 0.900;
+    F/C 5.62x -> 5.01x. callgrind, whole process (about 12.5G of it is the bench hashing its own ELF, the same
+    in both arms): 40,496M -> 37,326M Ir (-7.8%); `resume_after_sync_attempt`
+    380,001 -> 101,952 calls (the remaining ones are the setup's inserts), `index_move_to` 280,000 -> 1,109.
+  - Controls: point_rowid B/A 0.979 wall, callgrind 27,929M -> 27,927M Ir (-0.01%); insert_txn 0.991 wall,
+    23,828M -> 23,835M Ir (+0.03%).
+  - Prediction -7% to -12% point_index wall and Ir; kill line under -3%, or a control up more than +0.5% Ir: not hit.
+- Gate (local, thinkstation1, 2026-12-12): clippy -D warnings fsqlite-btree and fsqlite-vdbe all targets; new keeper
+  `test_try_index_move_to_resident_lands_where_the_waiting_seek_does_or_declines_untouched` (1,200 mixed-class keys,
+  three spilled; every probe both biases, answer = waiting seek's page path, cell, payload and witness; declines leave
+  the cursor where it was; resident read errors propagate; mutation-checked: disabling the successor decline or
+  comparing a spilled cell's local payload turns it red); btree lib 613/0; fsqlite-core index targets (26) 302/0;
+  vdbe lib 1329/0; core lib 4309/0; fsqlite 1153/2, both reds also red on the base f29c326c9
+  (eq_rowid_bounded_seek_oracle's partial-index pin, stale against stock 3.54.1's covering plan;
+  gh538_vacuum_peer_extent, VACUUM beside a peer returns BusyRecovery).
+- Remaining: point_index is still 5.0x stock. Per lookup about 52k Ir: the seek itself ~12.5k (cell parsing and
+  record compare ~5k, 3 page fetches ~1.9k, re-decoding every page's cell pointers ~1.8k because the decoded-page memo
+  keys on an image token that `PageData::from_shared` renews on every fetch), read-transaction begin ~10k, finish
+  ~4.7k; and about 6 us of kernel time (3 statx, 2 fcntl).
+- Retry / extend when: a profile shows SeekLE/SeekLT or IdxGE-family opcodes yielding to the async interpreter on a
+  named workload (this change takes SeekGE/SeekGT only), or the decline rate on a workload's seeks is high because
+  its keys spill.
+
+## 2026-12-12 - KEPT (LANDED a6481b0aa; bd-9olbs: an index search orders a cell by a TEXT leading probe term straight from the page when the term compares with BINARY, as the INTEGER probe does; a TEXT-keyed NOT EXISTS over 200k rows 5.39x -> 4.44x stock 3.54.1 in user instructions (-17.7%), a TEXT join -17.6%, 100k inserts into a TEXT index -7.0%)
+
+- Target: the two index binary searches in `crates/fsqlite-btree/src/cursor.rs`, reached by every index seek and
+  every index insert. A probe whose first term is TEXT took the full comparison on every step: an awaited payload
+  read, the record-profile scope twice, a header walk into a SmallVec and the per-term collation lookup, about
+  700 Ir a step (callgrind, symbolized CLI: 17.8 steps and 3 page loads per seek, 14,000 Ir per seek). The
+  INTEGER leading probe (bd-w4pr1.13.15) becomes `LeadingProbe` with a TEXT term: when the index compares stored
+  UTF-8 bytes and its first key term has no named collation, a cell held whole on its page whose validated leading
+  field is TEXT is ordered by `binary_text_cmp` of the field against the probe text, reversed for DESC. Equal
+  texts, a non-TEXT stored term, a malformed record, an overflowing cell and a collated first term keep the full
+  comparison.
+- Ledger preflight: 2026-11-12 WIN bd-w4pr1.13.15 (the INTEGER probe; its "still open" is that probe's own cost,
+  not TEXT); no entry tried a TEXT leading order.
+- Arms: the fsqlite CLI built locally with release-perf, A = main 7d57230d4 (ELF e4c7b95627f50573), B = A + this
+  change (ELF 485b65f27b4b0da4), against the stock 3.54.1 shell (ELF e82be4ba9f1c98b4), alternated, 5 runs each,
+  median, thinkstation1; user instructions from perf stat (spread under 0.03%) and wall; every answer equal to
+  stock's. Files built by stock: p(c TEXT UNIQUE) and ch(z TEXT), 200,000 rows each.
+  - NOT EXISTS (SELECT 1 FROM p WHERE p.c = ch.z): 3,535.2M -> 2,909.4M Ir, B/A 0.823; stock 655.3M (5.39x ->
+    4.44x); wall 0.348 -> 0.301 s, stock 0.071 s.
+  - ch JOIN p ON p.c = ch.z: 3,561.7M -> 2,935.9M, 0.824 (6.36x -> 5.24x); wall 0.347 -> 0.293 s, stock 0.062.
+  - 100,000 out-of-order inserts into a TEXT-indexed table (:memory:): 4,256.2M -> 3,959.0M, 0.930 (5.44x ->
+    5.06x); wall 0.414 -> 0.388 s.
+  - controls, Ir B/A 1.0000 both: an INTEGER PRIMARY KEY NOT EXISTS (445.1M, 1.25x stock) and 200k rowid
+    lookups into a 1M-row table (1,829.8M, 3.98x stock).
+  - Prediction -20% to -30% on the NOT EXISTS: missed (-17.7%). Kill line under -10%: not hit.
+- Gate (local thinkstation1, rch hz4 offline, 2026-12-12): clippy -D warnings fsqlite-btree all targets; btree lib
+  612/0 three runs; 26 index suites 294 passed, and the two bd_gtjlv probe-width pins red on 7d57230d4 without this
+  change (stale since bd-j7m37 picks stock's m_ax; re-pinned in 53a0570fc); vdbe lib 1329/0; core lib 4309/0.
+  Mutation: swapping binary_text_cmp's arguments fails both new tests. The commit also makes
+  copy_profile_thread_override_isolates_concurrent_threads tolerate other threads' records (it failed 3 of 3
+  full btree runs once the new seek test existed; base 3 of 3 clean); an override-ignoring mutant still fails it.
+- Remaining: a TEXT seek is still 4.4x stock; the fast order still validates the whole header and the loop still
+  parses each visited cell (`parse_cell_at_uncached`, ~108 Ir) and checks cancellation every step.
+- Retry / extend when: a profile of a named workload shows the full comparison on a collated (NOCASE, RTRIM)
+  first key term above 10% of its time; or bd-w4pr1.13.15's step cost is attacked (one-byte header and serial-type
+  shortcut, cell parse) for both probe classes.
+
+## 2026-12-12 - KEPT (LANDED 4a194c6c7; bd-6dt1u: a correlated EXISTS whose equalities pin two leading key terms of a multi-column index seeks that index; a composite foreign key's NOT EXISTS on 50,000 x 50,000 rows 2.196 s -> 0.068 s on a file, stock 3.54.1 0.0128 s live; PRAGMA foreign_key_check 2.262 s -> 0.072 s, stock 0.0096 s)
+
+- Target: `emit_exists_subquery` in `crates/fsqlite-vdbe/src/codegen.rs` had a rowid probe and a single-column
+  index probe (GH#432), so SELECT routing (`select_correlated_exists_where_requires_fallback`,
+  `crates/fsqlite-core/src/connection.rs`) sent `EXISTS (SELECT 1 FROM p WHERE p.c = ch.z AND p.d = ch.w)` over
+  UNIQUE(c, d) to the per-outer-row fallback, a nested statement per child row. The emitter now takes
+  `extract_composite_index_probe` (bd-rl7ak's scalar-subquery probe) when it pins two or more key terms: a prefix
+  record, SeekGE, a walk that stops at the first entry whose leading keys differ, the table read only for at most
+  one non-correlated residual. Routing admits the same shape through
+  `correlated_exists_subquery_composite_probe_residuals`, on files and with rows loaded in memory. PRAGMA
+  foreign_key_check wrote `main."p"`, which the subquery gate refuses; it now writes the bare name unless a TEMP
+  table or view shadows it.
+- Ledger preflight: GH#432 (single-column probe, kept); bd-rl7ak (composite probe for scalar subqueries, kept);
+  no entry tried a composite EXISTS probe.
+- Arms: the fsqlite CLI built locally with release-perf, base ca1e0a741 (ELF a8aa9f3be253ff13) and base + this
+  change (ELF f48f241cce66da45), against the stock 3.54.1 shell (ELF e82be4ba9f1c98b4), each query its own process,
+  3 runs each, median, same run on thinkstation1. Parent p(c, d) UNIQUE(c, d) and child ch(z, w), 50,000 rows each,
+  3 orphans; every answer equal to stock's.
+  - file NOT EXISTS: stock 0.0128 s, base 2.196 s, change 0.0677 s. EXISTS: 0.0100, 2.207, 0.0675.
+  - file PRAGMA foreign_key_check (pragma_foreign_key_check TVF): 0.0096, 2.262, 0.0715.
+  - :memory: (setup in the same process, setup-only run 0.032 / 0.140 / 0.142 s): foreign_key_check 0.0368,
+    2.408, 0.1997; NOT EXISTS 0.0396, 0.2508, 0.1981.
+- Gate (rch, 2026-12-12, on the tree that landed): clippy -D warnings fsqlite-vdbe all targets and fsqlite-core
+  with the new test; new test bd_6dt1u_composite_exists_probe_oracle 2/0 (file and :memory:: six seek shapes pinned
+  off the fallback, three kept on it, NULL keys, affinity, a TEMP parent shadowing main's); vdbe 1355/0 with the
+  golden bytecode snapshots; 24 correlated-EXISTS suites 99/0; 16 foreign_key_check suites 1359/0; e2e FK and
+  pragma oracles 43/0; core lib foreign_key 13/0; core lib 4308/1 (the native_stack test, fixed in cbcee4a5e).
+- Remaining: about 1.2 us per outer row against stock's 0.2 us, so still about 6x on a file: a MakeRecord and a
+  SeekGE per row.
+- Retry / extend when: a composite EXISTS with a correlated residual, or a schema-qualified subquery source
+  (`main.p` written by a user), shows the fallback in EXPLAIN QUERY PLAN on a named workload.
+
+## 2026-12-12 - KEPT (LANDED 62243d0cf; bd-nbmnl: deleting an index entry moves only the cells stored below it instead of sorting the pointers and rebuilding the leaf; fk_delete (delete a row by id and reinsert it, one index) 5.79x -> 4.99x stock 3.54.1 live, -17.8% fsqlite time; fk_delete_index 4.39x -> 3.64x, -17.0%)
+
+- Target: `remove_cell_from_leaf` in `crates/fsqlite-btree/src/cursor.rs`, which every index-entry delete reaches.
+  It sorted the cell pointers and defragmented the whole content area on each delete. Now a leaf with no freeblock
+  or fragmented byte whose content area is packed takes `plan_compact_leaf_removal`, already used by table leaves
+  (bd-w4pr1.7 CompactMove), now shared: the cells physically below the removed one move up by its size
+  (`copy_within`), one pointer is dropped and the shifted pointers are adjusted. When the pointers descend in
+  content order the neighbor gives the bound directly; otherwise a 64-word bitmap over the page finds it; pages
+  over 4,096 bytes and leaves with gaps keep the old path. Secure delete scrubs the vacated bytes.
+- Ledger preflight: 2026-05-06 single-freeblock compact table-leaf DELETE (rejected: a different, per-row
+  freeblock lever); bd-w4pr1.7 CompactMove for table leaves (this extends it to index leaves).
+- Arms: A = ca1e0a741 plus the four FK bench workloads (ELF 12f3263570ca5cc4), B = A + this change (ELF
+  749e0223578f43da), both built locally with release-perf; blocking_vs_rusqlite_bench self-reports its ELF
+  sha256; stock 3.54.1 live and interleaved in every process. thinkstation1 (Threadripper PRO 5975WX), governor
+  performance, 8 alternated passes; B/A of fsqlite ns, median [min, max]:
+  - fk_delete 16,570 -> 13,569 ns/op, 0.822 [0.798, 0.842]; F/C 5.79x -> 4.99x.
+  - fk_delete_index 18,948 -> 15,506, 0.830 [0.795, 0.855]; F/C 4.39x -> 3.64x.
+  - controls: fk_update_index 0.998 (no index entry changes), point_rowid 0.998, insert_txn 0.986. A/A 0.96-1.00.
+  - Prediction fk_delete -8% to -15%; kill line under 4% or a control past 1.5%: not hit.
+- Gate (rch hz3, 2026-12-12, and again on the rebased commit): clippy -D warnings fsqlite-btree all targets and
+  fsqlite-core with the new test; new test bd_nbmnl_index_delete_compact_oracle 1/0 (2,000 rows through 3,000
+  DELETE/UPDATE/REPLACE steps over four indexes and a WITHOUT ROWID table, then stock's integrity_check on fsqlite's
+  file); btree lib 610/0, with a unit test checking every delete of 40 keys against defragmentation for ordered,
+  disturbed and gapped leaves, secure delete off and on (each compact branch, mutated to skip its copy, fails it);
+  13 index suites 122/0; vdbe lib 1329/0; core lib 4309/0.
+- Remaining: fk_delete is still 4.99x stock.
+- Retry / extend when: a profile of a named delete-heavy workload shows `remove_cell_from_leaf`'s defragment path
+  (a fragmented leaf, or pages over 4,096 bytes) above 5% of its time.
+
+## 2026-12-12 - REJECTED (bd-eywmw: with foreign_keys=ON, skip the general UPDATE/DELETE arm's row-collecting SELECT on tables no foreign key touches; no measured shape reaches that arm: fk_update 0.990, fk_delete 1.017, fk_update_index 1.008, fk_delete_index 1.000 B/A, kill line a 10% move)
+
+- Target: the Statement::Update and Statement::Delete arms of `Connection`'s dispatch
+  (`crates/fsqlite-core/src/connection.rs`). With foreign_keys=ON they collect every target row through
+  `collect_update_trigger_rows` / `collect_delete_trigger_rows` for `check_fk_on_update` / `check_fk_on_delete`,
+  which find no work on a table outside every foreign key. The change gated the collection on
+  `table_is_foreign_key_parent` (DELETE) and `table_has_foreign_key_work` (UPDATE).
+- Why nothing moved: prepared UPDATE and DELETE, by rowid and by an indexed column, run through
+  `execute_precompiled_prepared_update_or_delete`, whose `PreparedUpdateDeleteFastPath::foreign_key_work` already
+  makes this test. A perf profile of fk_delete_index and fk_update_index on the base arm has no sample in
+  `collect_*_trigger_rows`: the statements never reach the arm the change edits.
+- Arms: A = ca1e0a741 plus the four FK bench workloads (ELF 12f3263570ca5cc4), B = A + the change (ELF
+  f0a73680b8cb7866), both built locally with release-perf; stock 3.54.1 live in every process; thinkstation1,
+  governor performance, 8 alternated passes. B/A of fsqlite ns, median [min, max]: fk_update 0.990 [0.952, 1.037],
+  fk_delete 1.017 [0.988, 1.066], fk_update_index 1.008 [0.943, 1.043], fk_delete_index 1.000 [0.979, 1.036];
+  controls point_rowid 0.982, insert_txn 0.991.
+- Correctness gate passed (rch hetzner2): stock differential with a CASCADE child and a NO ACTION child 2/0, the FK
+  suites 116/0, the DML suites 128/0. Not landed. The FK bench workloads landed with bd-nbmnl (62243d0cf), whose A/B uses them:
+  fk_delete measures an index-leaf delete.
+- Retry when: a profile of a named workload with foreign_keys=ON shows `collect_update_trigger_rows` or
+  `collect_delete_trigger_rows` on a table with no foreign-key work, that is a statement the prepared lanes refuse
+  (a multi-row WHERE, a correlated SET subquery).
+
+## 2026-12-12 - KEPT (LANDED 74d1d801c; bd-pjuj8: `DELETE FROM t` with no WHERE empties the table and index b-trees with Clear instead of deleting row by row; insert_txn, whose rounds each open with `DELETE FROM u` of 20,000 rows, 3.54x -> 2.86x stock 3.54.1 live, -16.8% fsqlite time, about 3.7 ms less per 20,000-row DELETE)
+
+- Target: a DELETE with no WHERE, RETURNING, ORDER BY or LIMIT on a main-schema rowid or WITHOUT ROWID table that
+  no trigger, foreign key (as child or parent) or virtual table involves. Stock compiles it to `OP_Clear` per b-tree
+  (its truncate optimization); fsqlite deleted every row and index entry through the cursor. Touched:
+  `crates/fsqlite-btree/src/cursor.rs` (`clear_tree`: frees every page below the root and empties the root; the
+  bounded subtree teardown now shares its frontier walk), `crates/fsqlite-vdbe/src/engine.rs` (Opcode::Clear on
+  storage b-trees, change count through p3), `crates/fsqlite-vdbe/src/lib.rs` (Clear is no longer memdb-only; root
+  usage is a write), `crates/fsqlite-vdbe/src/codegen.rs` (`codegen_delete_truncate`),
+  `crates/fsqlite-core/src/connection.rs` (`delete_may_truncate`, the eligibility check).
+- Ledger preflight: no entry tried a storage-backed Clear for DELETE. The 2026-05-06 single-freeblock compact
+  table-leaf DELETE rejection is a different lever (per-row).
+- Arms: A = ca1e0a741 (ELF 710331616f537bee), B = A + this change (ELF e881d0b231a5f554), both built locally with
+  release-perf; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled rusqlite 3.54.1 live and
+  interleaved in every process. thinkstation1 (Threadripper PRO 5975WX), governor performance, 8 alternated passes.
+  - insert_txn fsqlite 1,081 -> 898 ns/row, B/A median 0.832 [0.810, 0.856]; F/C 3.54x -> 2.86x. The workload
+    times `DELETE FROM u` of the previous round's 20,000 rows, BEGIN, 20,000 prepared INSERTs, COMMIT and a count,
+    so the saving is the DELETE's: (1,081 - 898) x 20,000 = 3.7 ms per DELETE. Stock runs the same statement.
+  - point_rowid control 1.003 [0.982, 1.009]. A/A 0.99-1.00.
+  - Prediction -18% insert_txn; kill line under 5%: not hit.
+- Gate (rch hz4, 2026-12-12): clippy -D warnings fsqlite-btree, fsqlite-vdbe, fsqlite-core; new test
+  bd_pjuj8_delete_truncate_clear 8/0 (truncate vs stock with overflow rows and a UNIQUE index, next rowid,
+  AUTOINCREMENT sequence kept, rollback, WITHOUT ROWID change count, triggers/FK/filters keep the row path, two
+  concurrent-writer cases); the delete suites 44/2, the two failures being real_reader_gauge_tracks_held_snapshots,
+  red on base (bd-63bdn); btree lib 609/0; vdbe lib 1355/0; core lib 4309/0; fsqlite lib 773/0.
+- Remaining: insert_txn is still 2.86x stock; the prepared INSERT itself is the rest.
+- Retry / extend when: a profile shows a whole-table DELETE that `delete_may_truncate` refuses (a trigger, a
+  foreign key, a WHERE that is always true) costing a named workload, with stock's plan for the same statement
+  checked first.
+
+## 2026-12-12 - KEPT (LANDED c5de53e2c; bd-w4pr1.23: `fsqlite::blocking::block_on` pins the caller's future in place instead of moving it twice; insert_txn 3.44x -> 2.89x stock 3.54.1 live, -15.3% fsqlite time; point_rowid -7.9%)
+
+- Target: `block_on` moved its future into the `maybe_grow` closure and again into `drive_on_current_stack`, which
+  pinned it: two copies of the whole state machine per blocking call, 6,664 bytes each for a prepared execute.
+  Touched: `crates/fsqlite/src/blocking.rs` (pin once in `block_on`, pass `Pin<&mut F>`).
+- Ledger preflight: 2026-12-11 bd-j0270 (boxing cold awaits shrank the future, the copies stayed); 2026-11-10
+  facade-driver entry (the park-based driver this keeps).
+- Arms: A = ca1e0a741 (ELF 710331616f537bee), B = A + this change (ELF aa745813d2a26cda), both built locally with
+  release-perf in one clone; stock 3.54.1 live and interleaved in every process. thinkstation1, governor
+  performance, 8 alternated passes; B/A of fsqlite ns, median [min, max]:
+  - insert_txn 1,056 -> 886, 0.847 [0.807, 0.898]; F/C 3.44x -> 2.89x.
+  - point_rowid 2,395 -> 2,202, 0.921 [0.900, 0.952] (a blocking call per row, so the copies were per row too).
+  - point_index 0.971 [0.909, 1.042]; insert_autocommit 0.946 [0.892, 1.004]; adhoc_update 0.966 [0.906, 1.003].
+  - A/A 0.97-1.00.
+- Gate (rch hz3, 2026-12-12): blocking-facade targets (bd_8svl6, bd_w9s20, compat_tests) 103/0; fsqlite-c-api 77/0;
+  fsqlite lib 773/0; clippy -D warnings fsqlite and fsqlite-c-api all targets.
+- Remaining: the async API inside one block_on is still 824 ns per prepared INSERT; that is engine time.
+- Retry / extend when: fsqlite-c-api's per-call driver shows the same move in a profile (it has its own driver).
+
+## 2026-12-11 - KEPT (LANDED; bd-w4pr1.7 L1+L2+L3: one-row-per-transaction writers, mt-mvcc-bench separate tables 8w 18,756 -> 22,501 wps [+20.0%], 4w +22.1%, 2w +16.2%; shared tables 8w +4.3%, 4w +8.9%, 2w +8.9%; writer CPU per transaction -17..-21% at 2-8 writers on separate tables; stock 3.54.1 live in every run and every row still loses [F/C 0.29-0.62]: MAINTENANCE, not a win)
+
+- Target: bd-w4pr1.7, where one-row-per-transaction writers stay flat as the writer count grows. The workload is
+  `mt-mvcc-bench --one-row-per-transaction --iters=3 --stage-profile` on separate and shared tables, at 1/2/4/8
+  writers, with synchronous=NORMAL and the release-perf build. It ran on thinkstation1 (governor performance), with
+  bundled rusqlite 3.54.1 run in the same process and invocation as each fsqlite run.
+- Attribution comes from perf frame-pointer profiles of symbolized release-perf builds of base 54aaf46a8, at
+  8 writers on separate tables, as shares of worker-thread samples:
+  - `execute_begin` 41.6%. Of that, `bind_pager_publication` is 26.5%: a publication refresh repeating the one the
+    pager transaction opened by BEGIN does anyway.
+  - `latest_authorized_durable_certificate_record` 10.9%, including `wal_frame_payload_digest` at 5.2%: each
+    connection re-hashes the newest commit's frames, which another connection of the process has already proven.
+  - `current_parallel_wal_db_size_floor` 6.05%, inside the serialized flush. It reads the WAL tail, the commit
+    marker and the certificate sidecar before the append gate and again under it. A connection remembered only the
+    floor of its own last flush, and with several committers the last flush is a peer's.
+- L1 (`crates/fsqlite-core/src/connection.rs`): a concurrent BEGIN in WAL mode, with the mirror reload deferred,
+  binds the pager's published snapshot. The transaction it opens replaces that snapshot with its own visibility,
+  instead of running a second publication refresh.
+  - Effect: `bind_pager_publication` 26.5% -> 0.03% of worker samples, and `execute_begin` 41.6% -> 35.1%. Both
+    are measured with L1+L2+L3 together.
+  - Keeper `test_w4pr1_7_concurrent_begin_snapshot_follows_open_txn_after_peer_commit`. The mutant that keeps the
+    stale snapshot fails it at round 0, and also fails the bd-eidzn stock oracle.
+  - Two hot-path cost tests now pin 0 publication refreshes for a file-backed WAL BEGIN instead of 1. The refresh
+    they counted is the one removed.
+- L2 (`crates/fsqlite-core/src/wal_adapter.rs`): `InProcessAuthorizedCertificate` keeps one slot per `-wal` path
+  per process, and one per backend on a memory VFS. It holds the newest record a backend digested or published
+  itself. Another backend of that path accepts it only when it is equal in every byte and lies inside the reader's
+  frame snapshot. That is the test the per-backend cache already applies.
+  - Effect: `wal_frame_payload_digest` 5.2% -> 2.0%, and `latest_authorized_durable_certificate_record`
+    10.9% -> 7.2%, of worker samples.
+  - Keeper `authorized_certificate_verdict_is_shared_only_within_one_wal_path`: UnixVfs, two paths, a tampered
+    frame on the other path. Two mutants each fail it: "one slot for every path" and "slot consulted outside the
+    horizon guard".
+  - Keeper `in_process_certificate_verdict_holds_the_newest_record_exactly`.
+- L3 (`crates/fsqlite-pager/src/pager.rs`): `GroupCommitQueue.published_db_size_floor` holds the last flush's
+  `DurableDbSizeFloor`, tagged with the maintenance image generation it was published under. A flush that shrank or
+  replaced the image publishes none. A flusher takes the published floor only while no image replacement
+  intervened, and only under the same header-equality checks it applies to its own floor.
+  - Effect: `current_parallel_wal_db_size_floor` 6.05% -> 0 worker samples.
+  - Keeper `process_floor_is_not_reused_after_another_process_grows_the_file`: a child process grows the file
+    between a writer's BEGIN and COMMIT, over four rounds, with the stock view checked. The mutant that drops the
+    header equality fails it with BusySnapshot "page 109 > snapshot db_size 108", while the older keeper in that
+    file passes.
+- Arms ran on one host, in one invocation, over 5 alternating rounds: H = 54aaf46a8 (ELF sha256 146ad0b8ddd76028)
+  and W3 = H + L1 + L2 + L3 (1f300585123f6339). The shas are `sha256sum` of the copied ELFs, not self-reported by
+  the process. Columns are medians.
+
+  | shape | writers | H wps | W3 wps | change | writer CPU us/txn H -> W3 | BEGIN CPU us/txn H -> W3 | F/C H -> W3 |
+  |---|---|---|---|---|---|---|---|
+  | separate | 1 | 14,845 | 15,384 | +3.6% | 66.9 -> 65.0 | 18.3 -> 16.6 | 0.61 -> 0.56 |
+  | separate | 2 | 11,374 | 13,215 | +16.2% | 159.0 -> 131.8 | 48.1 -> 32.8 | 0.39 -> 0.38 |
+  | separate | 4 | 13,780 | 16,830 | +22.1% | 180.5 -> 142.1 | 66.1 -> 44.2 | 0.40 -> 0.44 |
+  | separate | 8 | 18,756 | 22,501 | +20.0% | 206.3 -> 164.8 | 86.3 -> 57.5 | 0.47 -> 0.53 |
+  | shared | 1 | 14,972 | 15,445 | +3.2% | 66.3 -> 65.1 | 18.0 -> 16.6 | 0.62 -> 0.62 |
+  | shared | 2 | 10,534 | 11,470 | +8.9% | 73.9 -> 73.6 | 20.6 -> 18.7 | 0.36 -> 0.38 |
+  | shared | 4 | 9,202 | 10,022 | +8.9% | 148.1 -> 119.3 | 44.1 -> 30.0 | 0.27 -> 0.29 |
+  | shared | 8 | 11,176 | 11,661 | +4.3% | 204.9 -> 166.8 | 69.4 -> 43.4 | 0.30 -> 0.35 |
+
+  F/C is fsqlite over the stock run of the same invocation. Stock varied between 24k and 42k wps across runs, so
+  the wps and CPU columns measure the change, and F/C measures the remaining gap.
+- Gate, three rch runs:
+  - hz3, tree L1 + L2 v2 + L3 (v2 differs from the landed L2 only inside `InProcessAuthorizedCertificate`):
+    clippy -D warnings clean (fsqlite-pager, fsqlite-core, fsqlite-e2e, fsqlite; all targets); new tests 8,
+    flush-floor keepers 185, core keepers 28, e2e keepers 120 (13 targets), pager lib 1,189, fsqlite lib 773,
+    core lib 4,308; 0 failed.
+  - vmi1152480, final tree (L1-L4): clippy clean; new tests 16, flush-floor keepers 208, 0 failed. e2e keepers
+    119 passed and 1 failed: `concurrent_scaling_ratio_does_not_degrade`, which requires 4-thread wall under 8x
+    1-thread wall. Re-run as a same-worker A/B on hz4 (12 interleaved rounds, ELFs 3df020d1285386bf final and
+    509531e4407c6edc base): final tree median 5.31x (4.75-5.67x), base 54aaf46a8 6.09x (5.77-6.44x), and no
+    failure in either arm. The trip was host noise on a VPS, and the levers lower the ratio.
+  - hz3, the four commits as landed: core lib 4,309, fsqlite lib 773, pager lib 1,189, e2e keepers 120 (13 targets,
+    `concurrent_scaling_ratio_does_not_degrade` among them); 0 failed.
+- Kept. What remains, from the W3 profile at 8 writers on separate tables, as shares of worker samples:
+  - `refresh_runtime_committed_state` 26.1% (the BEGIN and COMMIT refreshes)
+  - `statx` 8.9% (path identity; the owner's floor is once per transaction)
+  - `pread` 9.3%, `pwrite` 4.4%, `fcntl` 4.5%
+
+  Most of it is revalidation that stock does not do. Stock trusts the checksum-valid wal-index header and keeps no
+  per-connection frame proof. Removing that revalidation waits for the owner's answer on what tamper resistance
+  requires (open since 2026-11-23).
+
+## 2026-12-11 - KEPT (LANDED; bd-w4pr1.7 L4: a read admission's WAL refresh reuses the header its path check just read; -0.87 pread64 and -0.61 fcntl per transaction at 8 writers [strace, two repetitions]; time inside noise; stock 3.54.1 live)
+
+- Target: a BEGIN after a peer commit read the WAL header twice through the same handle, within microseconds, each
+  time under the WAL header lock:
+  - once in the path check, `path_header_matches_current_handle_observed` (3.1% of worker samples at 8 writers);
+  - again inside `refresh_with_observed_header` (6.6% in all, which also scans the new frames).
+
+  The admission's reader mark is held across both reads, so no writer can restart the WAL in between.
+- Change (`crates/fsqlite-core/src/wal_adapter.rs`): the one-shot path receipt `WalPathReceipt` already carried
+  bd-w4pr1.13.10's empty-headerless proof. It now also carries the checksum-valid header the path check read on the
+  begin path, and `begin_native_read_inner` hands it to `refresh_with_observed_header`, as bd-ih8ak's writers do
+  under the append gate. A header is recorded only from a fresh locked read that matched this handle's generation;
+  a mismatch still reopens the WAL and records nothing.
+- Keeper `begin_after_peer_commit_reads_the_wal_header_once`: a peer commits a second frame, and the admission must
+  be Ready, absorb that frame as the newest commit, and read the WAL file header exactly once. The mutant that passes no header to the refresh (the pre-L4 behavior) fails it, with 2 reads.
+  The fault
+  VFS reports path identities only when a test asks for them.
+- Arms ran in one invocation over 7 alternating rounds: W3 (L1+L2+L3, ELF 1f300585123f6339) against W4 (+L4,
+  36e21f22f3514d43). Medians, W3 -> W4:
+  - BEGIN CPU us/txn, separate tables: 8w 57.2 -> 55.6, 4w 44.1 -> 43.4, 2w 32.8 -> 33.7.
+  - BEGIN CPU us/txn, shared tables: 8w 43.9 -> 41.6, 4w 33.0 -> 31.6, 2w 18.7 -> 18.7.
+  - Writer CPU us/txn: separate 8w 163.4 -> 163.0, 4w 141.5 -> 143.9, 2w 133.8 -> 138.2; shared 8w 172.9 -> 163.9,
+    4w 134.6 -> 128.5, 2w 73.7 -> 73.9.
+  - wps: -0.5% to +1.1%.
+- Syscalls per 8,000-commit run at 8 writers on separate tables, from `strace -f -c`, two repetitions per arm.
+  The process also runs the stock arm, whose code is the same in both binaries:
+  - pread64: 63,479 / 64,352 -> 56,596 / 57,238
+  - fcntl: 192,106 / 194,726 -> 187,975 / 189,175
+- Kept under the no-discard rule: it is an exact reduction in syscalls with no measured regression.
+- Retry (to get time out of it): not as a standalone lever. The remaining BEGIN header read can go only with an
+  owner decision to trust the checksum-valid shm header for the WAL generation, as stock does.
+
+## 2026-12-11 - NOT BUILT (bd-w4pr1.7: a flusher that keeps flushing promoted epochs instead of handing off; the handoff gap it removes is 12 us of a 95 us epoch at 8 writers on separate tables, and the pipeline is idle for other reasons on shared tables)
+
+- Hypothesis: at 8 writers, 22,501 wps at a mean batch of 2.59 put epochs about 115 us apart, against about 63 us
+  of flusher CPU per epoch. Each
+  completed flush wakes a parked next-epoch waiter to claim the vacancy, so about half the serial pipeline was taken
+  to be handoff wake latency.
+- Measurement: a scratch-only probe in `GroupCommitConsolidator`, never committed, timed `begin_flush` ->
+  `complete_flush` and the idle time from each completion to the next begin. It ran on the landed tree
+  (54aaf46a8 + L1-L4), with mt-mvcc-bench one-row transactions, 1 iteration, thinkstation1.
+
+  | tables, writers | epochs | flush wall per epoch | promoted-handoff gap | idle gap (no promoted batch) | mean batch |
+  |---|---|---|---|---|---|
+  | separate, 8 | 3,000 | 81 us | 12.3 us (2,889 handoffs) | 52 us (110) | 2.59 |
+  | separate, 4 | 2,000 | 62 us | 9.0 us | 27 us | 1.56 |
+  | shared, 8 | 6,000 | 56 us | 9.2 us | 80 us (3,512) | 1.17 |
+  | shared, 4 | 4,000 | 30 us | none | 109 us (3,998) | 1.00 |
+
+  At most about 13% of the 8-writer separate-tables epoch is handoff. On shared tables the pipeline is idle most of
+  the time: same-page conflicts, retries and per-transaction CPU limit throughput there, not the flush.
+- Retry when: the gap probe shows the promoted-handoff gap at 25% of epoch wall or more in some shape. This needs a
+  shorter flush. Chaining must then keep bd-6a8a5's durable-join wait at FULL, and must not fail the flusher's own
+  durable commit when a chained epoch fails.
+
+## 2026-12-11 - REJECTED (bd-w4pr1.7 L2 v2: keep the last 16 proven certificate records per `-wal` path instead of the newest; writer CPU not lower in any row)
+
+- Target: the 2.0% of worker samples still in `wal_frame_payload_digest` with L2 in (W3 profile, 8 writers,
+  separate tables). The working assumption was that these are readers stepping back past a peer's newer commit to
+  a record that is no longer the newest.
+- Change: `InProcessAuthorizedCertificate` held a `VecDeque` of the last 16 proven records, and `holds` scanned it.
+- Arms ran in one invocation over 5 alternating rounds: W3 (L2 v1, ELF 1f300585123f6339) against W3b (v2,
+  408d17bbd9964693). The prediction was -6 us/txn at 8 writers.
+- Measured writer CPU in us, W3 -> W3b. No row improved:
+
+  | tables | 8w | 4w | 2w |
+  |---|---|---|---|
+  | separate | 164.8 -> 168.5 | 142.1 -> 145.5 | 131.8 -> 133.4 |
+  | shared | 166.8 -> 178.4 | 119.3 -> 133.7 | 73.6 -> 73.3 |
+
+- Retry when a profile shows `wal_frame_payload_digest` at 3% of worker samples or more, and the record it hashes is
+  identified as one a peer of the same process already proved. Log the record's frame range against the shared
+  slot's before building a cache for it.
+
+## 2026-12-11 - LANDED (join_100k -329.5 Ir per extra page read, -6.6%; rowid_lookups_200k -2.05%, tb_join_200k -0.29%; every other row inside its line; stock 3.54.1 live): page fetch copies recycle their buffers through a per-thread pool fed only by fetch copies the b-tree cursor drops (bd-w37wf, lever C3 v4, rebased onto main; supersedes the 2026-12-01 C3 rejection)
+
+- Target: the page-image copies of a page fetch on file-backed reads larger than the cache: a page-size Vec malloc'd
+  per fetch and freed when the cursor moves on. Per extra page read on b3f37229d: 5,044.5 Ir against stock 3.54.1's
+  348.6, of which the copies and their heap lifecycle were 1,427 (bd-ci4kt comment df5f90b2a).
+- Ledger preflight: the 2026-12-01 C3 entry (this lever, rejected on tb_join_200k, join_no_index_5k_x_5k and
+  w_insert_1000_autocommit; v4 meets its retry condition), 2026-11-15 P1 (bd-05xlf: `PageData` keeps its size and
+  fields), 2026-11-14 V2 (bd-i3csr.4: a buffer reuse whose take/refill overhead ate its saving).
+- Touched: `crates/fsqlite-types/src/lib.rs` (`PageData::from_fetch_copy` marks the image with the top bit of its
+  `image_token`, which clones keep and any mutable access clears; `PageData::give_back_fetch_copy_buffer`; the
+  per-thread pool, one page size at a time, at most 32 buffers and 128 KiB, at least 2; `copy_page_image`; unit
+  tests `bd_w37wf_*`), `crates/fsqlite-pager/src/page_cache.rs` (the miss copy-out and the hit copies take a pooled
+  buffer), `crates/fsqlite-pager/src/pager.rs` (`get_nonresident_page` builds its image with `from_fetch_copy`),
+  `crates/fsqlite-btree/src/cursor.rs` (`StackEntry::drop` gives the buffer back), keeper
+  `crates/fsqlite-core/tests/bd_w37wf_page_buffer_recycle_oracle.rs`.
+- Versions (each prediction posted on bd-w37wf before its build): v2 = `Drop for PageData` (per extra read -654.9,
+  but join_no_index +0.26%, join_1M_to_pk_1000 +0.26%, w_insert_batch_100k +1.67%: every `PageData` drop glue went
+  out of line); v3 = the recycle out of line (join_1M_to_pk_1000 +0.149%, w_insert_batch_100k +0.727%: any `Drop` on
+  `PageData` moved drop-glue inlining in the cursor's stack truncation); v4 = no `Drop` on `PageData`; the existing
+  `StackEntry::drop` gives a marked image's buffer back (one bit test for any other image). On 2485e82d8 (2026-12-02)
+  v4 measured -633.1 per extra read (-12.6%), rowid_lookups_200k -1.93%, tb_join_200k -0.84%.
+- Result on main (2026-12-10; P = e761fbf16, C = P + v4, CLI arms built in one rch job, release-perf, not stripped,
+  ELF P b1395d3c28ac1f3f, C 418f1a26b11ec2c5; callgrind on thinkstation1, governor performance, io_uring refused,
+  stock sqlite3 3.54.1 live in the same runs; prediction and kill lines posted on bd-w37wf first; artifacts
+  /data/tmp/fsq_bench/c3v4meas/{run.log,verdict.txt}):
+  - join_100k per extra page read 4,970.7 -> 4,641.3 (-329.5, -6.6%; stock 348.6). Predicted band -350..-680, kill
+    line -300: a band miss, inside the kill line. ten cold (-2000) -1.473%; all cached (-128000) +0.069%.
+  - rowid_lookups_200k -2.053% (band -0.3..-2.0%); tb_join_200k -0.291% (band -0.2..-0.9%).
+  - join_no_index_5k_x_5k -0.050%, join_1M_to_pk_1000 +0.052% (band +-0.05%, kill +0.1%); w_update_point_1000
+    -0.144%, w_insert_batch_100k -0.022% (band -0.2..+0.1%, kill +0.2%).
+  - Answers equal between P and C and equal to stock's on every row; read syscalls equal on every read row.
+  - Why half of the 12-02 gain: 88793d773 (bd-05xlf P1 v2) made shared-cache hits on checkpointed WAL share the
+    cached image instead of copying it, so fewer copies are left to recycle; the miss copy-out is unchanged.
+- Keepers: keeper bd_w37wf_page_buffer_recycle_oracle (green on parent and fix; mutant m1 red) and unit tests bd_w37wf_*
+  (m1, m2, m3 each red); libs types/pager/btree/vdbe/core green on main 0ea52a17c + C3 (hz3, 2026-12-11); the
+  core and e2e keeper batteries' only reds are main's (bd_9ag5r EXPLAIN, fixed 93ad369ca; observed_disjoint_
+  writer_overlap_for_certificate, red on main without C3)
+- Remaining gap and next: about 4,640 Ir per extra read against stock's 349 (13x); bd-w37wf's 3x probe is not met.
+  Next costs on the 12-02 profile: in-flight read and cache-insertion bookkeeping ~1,150, eviction 789, fetch
+  dispatch ~780, the read wrapper 513. A fetched image dropped outside a cursor stack entry (overflow pages,
+  pager-internal reads) is still freed, not recycled.
+
+## 2026-12-11 - NOT BUILT (point_index: the 12,288-byte copy per prepared query is sized by hot awaits, so j0270's box-the-cold-awaits recipe does not apply)
+
+- Target: point_index, the worst single-thread row (F/C 5.6-5.8x; ~16.5 us vs stock's ~2.9 us per query).
+  Callgrind of a symbolized blocking_vs_rusqlite_bench at a32c3c98c (release-perf, frame pointers, not stripped)
+  puts ~12.4 KB of memcpy per query under `query_prepared_with_params_after_background_status`, the same shape
+  bd-j0270 removed from the execute path.
+- Evidence: rustc -Zprint-type-sizes (release-perf, a32c3c98c; /data/tmp/fsq_bench/sym/ts_block.txt). The function's
+  `Box::pin(async { .. })` block is 12,288 bytes. The suspend points that size it are on the read path itself:
+  `execute_program_with_postprocess` 11,664, `try_execute_retained_autocommit_query_fast_path` 11,440,
+  `execute_table_query` 10,704, `prepare_connection_for_prepared_read` 10,296, `finish_prepared_read_autocommit`
+  10,144 (seven sites). The cold ones are small already: `run_prepared_schema_statement` 64, RETURNING DML (boxed) 16,
+  `execute_prepared_autocommit_with_conflict_retry` 544, the memdb fast paths 5,240.
+- Why not built: boxing a hot await moves the same bytes into its own allocation (one more malloc per query, nothing
+  saved). In release `lean_future` is the future inline by design.
+- Worth retrying when: the read path's own futures shrink (a synchronous VDBE run for reads, or the engine state
+  of `execute_program_with_postprocess` kept out of line); the outer copy shrinks with them. Estimated native cost
+  of the copy: ~0.3 us of point_index's ~16.5 us (ERMS rate, not measured). The larger per-query costs on that row
+  are syscalls (two path statx, an -shm fstat, two fcntl; about 7 us) and committed-state refresh.
+
+## 2026-12-11 - KEPT (LANDED; bd-j0270: the two cold awaits that sized every prepared execute's future are boxed; insert_txn 4.29x -> 3.78x stock 3.54.1 live, -13.2% fsqlite time)
+
+- Target: the `Box::pin(async move { .. })` in `execute_prepared_with_params_after_background_status`, which copies
+  `size_of::<F>()` bytes to the heap on every prepared execute. F was 9,936 bytes (rustc -Zprint-type-sizes,
+  release-perf, 49cb8d695): the inline 8,744-byte `execute_prepared_direct_simple_insert_async_fallback` future and
+  the inline 5,856-byte `refresh_prepared_schema_state` future set its size. Touched:
+  `crates/fsqlite-core/src/connection.rs` (both awaits go through `fsqlite_types::boxed_future`, as the fallback's two
+  other call sites already did).
+- Ledger preflight: 2026-12-06 debug-stack `Box::pin` frame entries (boxed_future / lean_future exist for this);
+  no entry rejected boxing a cold await on the prepared path.
+- Arms: P = 49cb8d695 (ELF e86333e0), L = P + this change (ELF 9a907a36), both built locally with release-perf in one
+  clone; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled rusqlite 3.54.1 live and interleaved in
+  every process.
+- Native: thinkstation1, governor performance, 6 alternated passes, one workload per process, medians of fsqlite ns:
+  - insert_txn blocking 1,186 -> 1,029 (-13.2%), async 882 -> 788 (-10.6%; prediction -40..-100 ns); F/C 4.29x ->
+    3.78x, per-pass ranges 4.16-4.39 vs 3.56-4.02.
+  - insert_autocommit -1.2%, point_rowid -1.0%, point_index -1.2% (async -3.0%), adhoc_update -0.6%.
+  - Kill line (under 3% on insert_txn, or any row worse by more than 1%): not hit.
+- Callgrind: the whole delta is memcpy (insert_txn 18.70G -> 14.96G Ir; `__memcpy_avx_unaligned_erms` 7.06G ->
+  3.31G). Callgrind counts each byte of an ERMS copy as one Ir, so native time is the measure here.
+- Gate (rch): clippy -D warnings fsqlite-core and fsqlite all targets; bd_5310l 6/0; fsqlite lib 773/0; bd_w9s20 3/0;
+  core lib 4298/5, of which three are red on main and two behave identically with the change reversed in one job
+  on one worker.
+- Remaining: insert_txn is still 3.78x stock. A row that misses the synchronous append now pays one allocation for
+  the boxed fallback.
+- Retry / extend when: -Zprint-type-sizes shows another prepared-path future over ~1 KB that is awaited only on a
+  cold branch, or the `Box::pin` itself can go (the recursion it breaks is triggers and FK cascades).
+
+## 2026-12-11 - REJECTED on rebase (bd-fuwx0 lever K8 v2: cheaper child-Cx construction; no row moves on main 0a1013b46)
+
+- Target: pager `cleanup_child_cx` builds a child `Cx` whose e-process oracle `OnceLock` is initialized after
+  construction and which clones the parent's busy-wait budget. K8 passes the parent's oracle into `CxInner::new` and
+  gives the cleanup child no busy budget (`Cx::create_child_without_busy_wait_budget`). Touched (not landed):
+  `crates/fsqlite-types/src/cx.rs`, `crates/fsqlite-pager/src/pager.rs`.
+- Ledger preflight: the 2026-12-01 K8 measurement (bd-fuwx0) was KEEP on the CLI rows of that time: about -950 Ir
+  per autocommit INSERT outside the allocator, -1k per ten-row transaction, -250..-360 per point read.
+- Gate (hz3, rebased by hand): keeper `bd_fuwx0_cleanup_child_keeps_lineage_and_drops_only_the_busy_budget` green,
+  mutants m8a-m8e red, clippy and the types / pager / core libs show only main's reds.
+- Arms: P = 0a1013b46 (ELF 92f01c8b), K = P + K8 (ELF 9514982b), blocking_vs_rusqlite_bench, release-perf, one
+  clone; callgrind exact Ir on thinkstation1, bundled rusqlite 3.54.1 live in every process: insert_autocommit
+  +0.009%, insert_txn +0.017%, point_rowid -0.000%, point_index +0.002%, adhoc_update -0.014%. Prediction not met
+  on any row.
+- Probable reason (not verified; the ELFs are stripped): since 6370a88dc these rows insert and commit on the
+  synchronous paths, which build no pager cleanup child; 20 `cleanup_child_cx` call sites remain on async and
+  fallback paths.
+- Retry when: a measured row's symbolized profile shows `cleanup_child_cx` plus the oracle `OnceLock` initialize at
+  1% of Ir or more (a contended or fallback-heavy commit path). The rebased patch is commit 9f4f3e1d2, kept as
+  the local ref `refs/salvage/bd-fuwx0-k8v2` in the main checkout (not on origin).
+
+## 2026-12-11 - KEPT (LANDED; bd-8svl6: blocking `execute(sql, [])` runs literal-only statements through their parameterized program; adhoc_update 3.84x -> 3.01x stock 3.54.1 live, -29.8% fsqlite time, -105k Ir per UPDATE)
+
+- Target: blocking_vs_rusqlite_bench `adhoc_update` (GATE 1 probe B, 3.80x at 3e63f0430):
+  `conn.execute(&format!("UPDATE t SET b = '...' WHERE id = {k}"), [])` in a loop.
+  Touched: `crates/fsqlite/src/blocking.rs` (`Connection::execute`),
+  `crates/fsqlite-core/src/connection.rs` (new `Connection::literal_parameterized_form`),
+  `crates/fsqlite-core/src/connection/literal_params.rs` (drops a `cfg_attr(not(test), allow(dead_code))`).
+- Ledger preflight: 2026-12-06 bd-w4pr1.13.35 v5 already parameterizes literal statements in the engine's own
+  `query()` / `execute()`. The facade's `execute(sql, params)` never reached that path: it called
+  `prepare(sql)?.execute(params)`, so each distinct literal text was parsed, planned and compiled. This entry wires
+  the facade into the existing recognizer (bd-5310l); it does not widen it. Not a retry of the 2026-05 one-entry
+  prepared caches (rejected): the template goes through the existing compiled-program cache.
+- Arms: P = 49cb8d695 (ELF e86333e0), C = P + this change (ELF 2aada375). Both built locally on thinkstation1 in one
+  session; the bench self-reports its ELF sha256. Bundled rusqlite 3.54.1 is live and interleaved in every process.
+- Callgrind, exact, whole process, one process per workload and arm:
+  - adhoc_update -1,467.1M Ir over 14,000 UPDATEs = -105k Ir per UPDATE (prediction -80k).
+  - point_rowid -0.011%, point_index +0.006%, insert_txn +0.034%, insert_autocommit +0.003%.
+- Native: thinkstation1, governor performance, load 1.9-2.5. Arms alternate P C / C P per pass, one workload per
+  process. adhoc_update over 4 passes, insert rows over 12; medians of fsqlite ns per op:
+  - adhoc_update 141,692 -> 99,489 (-29.8%); F/C 3.84x -> 3.01x, per-pass ranges 3.67-3.96 vs 2.60-3.24 do not
+    overlap. Prediction 2.6-3.0x: met at its upper edge.
+  - point_rowid -2.7%, point_index -1.4% (4 passes); insert_txn +0.21%, insert_autocommit +0.11% (12 passes).
+    The insert rows' F/C medians move +2.0% / +1.1% only through the stock arm, which is identical code in both
+    binaries (its A/A twin reads 0.91-1.02).
+  - Kill line (any prepared row worse by more than 1%): not hit on fsqlite time or Ir.
+- Keeper: `crates/fsqlite/tests/bd_8svl6_literal_execute_parameterization_oracle.rs`. Engagement: 20 literal UPDATEs
+  add at most one compiled program, and the parent adds 20. Parity with stock covers change counts,
+  last_insert_rowid, every row as quote() text, a schema change, a non-rowid key, a bound parameter on a literal
+  statement, and a missing column. Gate (rch, on c07aaeee8): clippy clean; the parent fails the keeper on
+  engagement (20 programs), the change passes 2/2; fsqlite lib 773/0, bd_5310l oracle 6/0, literal_params unit 11/0.
+- Still 3.0x stock. What remains per UPDATE is the autocommit transaction around it (begin, commit, WAL append),
+  the same per-commit floor as insert_autocommit (2.3x) and bd-w4pr1.7.
+- Retry condition: none for this seam. Literal shapes the recognizer rejects (RETURNING, OR REPLACE, ON CONFLICT,
+  comments, multiple statements, a non-rowid key in UPDATE/DELETE) still compile per text. Widen the recognizer
+  (literal_params.rs) only with a measured row that uses one of those shapes.
+
+## 2026-12-07 - KEPT (LANDED; bd-w4pr1.13.10 Lever 1 v5: disk_1m_open_select1 30.092 -> 3.847 ms [-87.2% / 7.82x faster, 1.48x live stock 3.54.1, tot_Ir 14.41M -> 7.95M, pf 1110 -> 593, syscalls 528 -> 281 tied with stock's 281, clone3 3 -> 1, fdatasync/fsync/pwrite64 = 0/0/0], disk_1m_join_no_index_5k 29.464 -> 6.472 ms [-78.0%, 1.31x stock], disk_1m_count_star 19.748 -> 6.771 ms [0.45x stock], tmpfs_1m_open_select1 6.440 -> 3.545 ms [1.48x stock, tot_Ir 7.83M], open_loop_tmpfs_cold 0.583 -> 0.426 ms [1.03x stock, user_Ir 459.0k = 0.69x stock, tot_Ir 1033.9k = 0.72x stock, syscalls 103.3 = 0.69x stock], open_loop_tmpfs_warm 0.286 -> 0.232 ms [0.60x stock], memory_select1 4.706 -> 2.849 ms [-39.5%, 1.54x stock], full 17-row ext4 scorecard all 17/17 <= 1.90x stock with 0 wrong answers [open 35.1 -> 7.7 ms = 1.47x stock], interleaved write controls all <= +2.29% ext4 / -1.23% tmpfs; held L1, L1v2, L1v3, L1v4 recorded below)
+
+- Target: P1 `bd-w4pr1.13.10` (blocks GATE 1 `bd-w4pr1.25`) — cutting fixed open+`SELECT 1` cost on cleanly closed WAL `.db` files (`disk_1m_open_select1` started at `30.092 ms = 11.61x` stock `2.591 ms` on real `ext4`, `open` row on `user_shape_scorecard.py` at `35.1 ms = 6.7x` stock).
+- Baseline (`P0 = 6370a88dc`, as-shipped fat-LTO `--profile release-perf` CLI `fsqlite_6370a88dc_P0_shipped`, `sha256=4764741343ec4ed290d8ae463f7349708c773e4df89f083af71155557db8e4f6`) and live stock SQLite `3.54.1` (`/tmp/stock354/sqlite3`, `sha256=e82be4ba9f1c98b4b44875d635826d97b7c8772d86f7c26d11ba8130ece16d01`) interleaved in the same invocation across all runs (`scratch/bench_open_bd_w4pr1_13_10.py`, 11 reps; `scripts/user_shape_scorecard.py`, 5 reps, 4 arms on `/data/tmp` ext4).
+- Pre-registered kill lines (all 6/6 satisfied on `L1v5` without weakening):
+  1. `disk_1m_open_select1` (`ext4`): `<= 6.5 ms` AND `<= 2.50x` stock, `fdatasync=0, fsync=0, pwrite64=0`, 0 leftover sidecars.
+  2. `disk_1m_join_no_index_5k` (`ext4`): `<= 10.0 ms` AND `<= 2.00x` stock.
+  3. `tmpfs_1m_open_select1`: `tot_Ir <= 10.5M`, `syscalls <= 455`, `clone3 <= 2`, `wall <= 2.25x` stock.
+  4. `open_loop_tmpfs_cold`: `<= 1.05x` stock wall, `<= 145` syscalls/open, `fdatasync=0, fsync=0, pwrite64=0`.
+  5. Controls & full 17-row `ext4` scorecard: all 17/17 rows `< 3.00x` stock, 0 wrong answers, controls `<= +3%` vs `P0`.
+  6. Keepers + planted-mutant RED -> revert -> GREEN proof.
+- Files touched (18 source/test/bench files across 8 crates + scorecard): `fsqlite-cli` (`main.rs`), `fsqlite-core` (`connection.rs`, `connection/insert_batch.rs`, `wal_adapter.rs`), `fsqlite-mvcc` (`core_types.rs`), `fsqlite-observability` (`lib.rs`), `fsqlite-pager` (`page_cache.rs`, `pager.rs`, `traits.rs`), `fsqlite-vdbe` (`lib.rs`), `fsqlite-vfs` (`metrics.rs`, `namespace.rs`, `traits.rs`, `unix.rs`, `unix_shm.rs`, `uring.rs`), `fsqlite-wal` (`wal.rs`), `scripts/user_shape_scorecard.py` (added `"open": "SELECT 1;"` row).
+- **Held intermediates (each strictly held without weakening pre-registered kill lines, cumulative wins carried into L1v5):**
+  - **L1 (`sha256=6d8039af6175638a`, `scratch/confirm_L1_vs_P0_stock354.json`, load `15.40->14.89`)**: lazy headerless WAL open on cleanly closed WAL `.db` + deferred `UNIXFILE_DIRSYNC` (`sync_parent_directory` on first header write under append gate) + CLI `blocking_threads(0, 2)` (`clone3 3->2`). `disk_1m_open_select1 15.888 -> 5.371 ms (2.11x stock, -66.2%)`, `disk_sc 541 -> 447`, `fdatasync/fsync/pwrite64 1/1/1 -> 0/0/0`, `disk_1m_join_no_index_5k 18.251 -> 7.977 ms (1.65x)`. **Held** on `tmpfs_1m_open_select1 tot_Ir 11.79M` (missed `<= 10.5M`), `open_loop_tmpfs_cold 0.529 ms = 1.35x stock` (missed `<= 1.05x`), and `164.7` syscalls/open (missed `<= 145`).
+  - **L1v2 (`sha256=80860bf37e401e45`, `scratch/confirm_L1v2_vs_P0_stock354.json`, load `19.60->19.67`)**: lazy `RuntimeContext.config` + lazy `Connection.parallel_workers` + single `canonicalize` + contiguous `WAL_RECOVERY` range locks + zero-byte headerless WAL fast path + lazy chunked `FlatPageSlots` (`pf 1028 -> 614`). `tmpfs_1m_open_select1 tot_Ir 8.73M` (cleared `<= 10.5M`), `disk_1m_open_select1 4.572 ms (1.95x)`, `disk_sc 406`, `cold 0.471 ms (1.18x stock, 131.4 sc)`. **Held** on `open_loop_tmpfs_cold 1.18x` (missed `<= 1.05x`).
+  - **L1v3 (`sha256=89e1223ac650f6fc`, `scratch/confirm_L1v3_vs_P0_stock354.json`, `scratch/scorecard_L1v3_vs_P0_stock354_ext4.json`, load `9.74->9.22`)**: skip redundant CLI `"shell"` thread spawn when main stack `>= 4 MiB` (`clone3 2->1`), `DEFERRED_CLOSE_FILES_TOTAL` fast skip, `namespace.rs` cached `known_use_len` + `read_exact_at`. `disk_1m_open_select1 3.947 ms (1.62x)`, `disk_sc 303`, `memory_select1 4.686 -> 2.875 ms (-38.6%)`, `cold 0.474 ms (1.08x stock, 121.0 sc)`. **Held** on `open_loop_tmpfs_cold 1.08x` (missed `<= 1.05x`).
+  - **L1v4 (`sha256=c31c037b8ad2c5e8`, `scratch/confirm_L1v4_vs_P0_stock354.json` [loaded `88.07->86.46`], `scratch/confirm_L1v4_quiet_vs_P0_stock354.json` [quiet `11.81->11.55`])**: zero-syscall `promote_held_shared_to_wal_lifetime_claim`, `ShmInfo::new_with_inode`, preloaded `page1` cached into `ShardedPageCache`, unified open snapshot + schema load (`begin_read_only_for_open`), `EmptyHeaderlessWalReceipt` one-shot receipt. `disk_1m_open_select1 3.670 ms (1.64x)`, `disk_sc 282`, `cold 0.418 ms (1.06x stock, 103.7 sc)`. **Held** by `0.01x` on `open_loop_tmpfs_cold 1.06x` (missed `<= 1.05x`).
+- **Kept candidate L1v5 (`hz3` `j-30097323753230182`, `sha256=c09c7a4d1732b6da06e3eecf2cbd8e14f78d8a74b4383308b272b61bdc401df2`; adds lazy ~140 KiB/open allocation deferral: `RingBuf::new` lazy `Vec::new()` in `fsqlite-observability`, lazy `OnceLock<Box<[...; LOCK_TABLE_SHARDS]>>` fallback shards in `CommitIndex` and `InProcessPageLockTable` [`fsqlite-mvcc`] preserving zero-overhead `1..=65536` fast path, and `LruCache::sparse(...)` across all 10 `Connection` caches; plus real pre-existing `6370a88dc` P0 bugfix `WalBackend::can_try_append_frames_tracked_sync` in `traits.rs`/`wal_adapter.rs`/`pager.rs` preventing oversized `> 63`-page explicit commits from crashing after `-wal-cert` persist):**
+  - Quiet-host 3-arm confirmation (`scratch/confirm_L1v5_vs_P0_stock354.json`, load `10.98->11.18`, 11 reps, `stock354` live in same invocation):
+    - `disk_1m_open_select1`: `P0 30.092 ms (11.61x) -> L1v5 3.847 ms (1.48x stock 2.591 ms, -87.2% / 7.82x faster)`, `tot_Ir 14.41M -> 7.95M (-44.8%)`, `pf 1110 -> 593 (-46.6%)`, `syscalls 528 -> 281` (tied with stock's `281`), `clone3 3 -> 1`, `fdatasync=0, fsync=0, pwrite64=0`, 0 leftover sidecars.
+    - `disk_1m_join_no_index_5k`: `P0 29.464 ms (5.98x) -> L1v5 6.472 ms (1.31x stock 4.930 ms, -78.0%)`.
+    - `disk_1m_count_star`: `P0 19.748 ms (1.31x) -> L1v5 6.771 ms (0.45x stock 15.104 ms, 2.23x faster than stock)`.
+    - `tmpfs_1m_open_select1`: `P0 6.440 ms (2.70x) -> L1v5 3.545 ms (1.48x stock 2.388 ms)`, `tot_Ir 7.83M`, `syscalls 281`, `clone3 1`.
+    - `memory_select1`: `P0 4.706 ms (2.55x) -> L1v5 2.849 ms (1.54x stock 1.848 ms, -39.5%)`, `tot_Ir 6.62M`, `pf 552`.
+    - `open_loop_tmpfs_cold`: `P0 0.583 ms (1.42x) -> L1v5 0.426 ms (1.03x stock 0.412 ms)`, `user_Ir 459.0k (0.69x stock 668.2k)`, `tot_Ir 1033.9k (0.72x stock 1436.8k)`, `syscalls 103.3 (0.69x stock 149.0, -45.6% vs P0)`, `0/0/0`.
+    - `open_loop_tmpfs_warm`: `P0 0.286 ms (0.73x) -> L1v5 0.232 ms (0.60x stock 0.389 ms)`, `tot_Ir 603.3k (0.48x stock)`, `syscalls 73.4 (0.50x stock)`.
+  - Full 17-row `ext4` scorecard (`scratch/scorecard_L1v5_vs_P0_stock354_ext4.json`, 5 reps, 4 arms on `/data/tmp` ext4): **all 17/17 rows `<= 1.90x` live stock `3.54.1`**, `17/17 eq=True`, `0` errors/timeouts (`open 35.1 -> 7.7 ms = 1.47x stock`, `scan_filter_agg 0.28x`, `group_by_1000_groups 0.51x`, `count_star 0.54x`, `window_row_number 0.72x`, `join_no_index_5k_x_5k 1.20x`, `multiproc_8x500 1.54x [+0.2%]`). Interleaved 5-rep A/B/C/D control verification (`scratch/check_write_controls_interleaved.py`, `scratch/diag_autocommit_5k.py`) resolving sequential ext4 drift: `create_index_int_300k +0.81%`, `update_10pct_300k +1.07%`, `delete_14pct_300k -3.72%`, `txn_1000x10_rows +0.96% (0.99x stock)`, `autocommit_5k_inserts -1.23% wall / -0.53% Ir on tmpfs, +2.29% on ext4 (0.83x stock)` — all `<= +3%`.
+  - Verification & Planted Mutant receipts: 8-crate `cargo clippy --lib --bins -- -D warnings` exit=0 (`hz4` `j-30097323753230381` pre-rebase; `ovh-a` `j-30097323753230459` post-rebase); `rustfmt --edition 2024 --check` 0 diffs; `ubs --only=rust --diff` 0 new Criticals; all 4 `concurrent_mode` defaults `true`; unit/oracle/E2E/CLI keepers all GREEN (`fsqlite-observability` 79/79 `j-30097323753230180`, `fsqlite-mvcc` 91/91 `j-30097323753230181`, `fsqlite-vfs` 554/554 `j-30097323753230170`, `fsqlite-wal` 1222/1222 `j-30097323753230173`, `fsqlite-pager` 38/38 `j-30097323753230175`, `fsqlite-core` lib open keepers 14/14 `j-30097323753230304`, `gh528_truncated_shm_first_attacher` 10/10 `j-30097323753230325`, `bd_w4pr1_13_11_parallel_scan_oracle` 14/14 `j-30097323753230344`, `stock_headerless_wal_e2e` 5/5 `j-30097323753230354`, `wal_durability_oracle_e2e` 7/7 `j-30097323753230409`, `correctness_concurrent_writes` 7/7 `j-30097323753230424`, `fsqlite-cli` 111/111 `j-30097323753230427`). Planted mutant commenting out `self.vfs.sync_parent_directory(cx, &self.wal_path)?;` in `wal_adapter.rs:8254` failed `test_bd_w4pr1_13_10_lazy_headerless_wal_open_defers_dirsync_until_first_write` RED (`hz3` `j-30097323753230438`, `exit=101`, `left: []` vs expected `-wal` path); cleanly reverted (`0` `PLANTED_MUTANT` hits) and verified GREEN post-rebase (`hz3` `j-30097323753230463`, `14 passed; 0 failed`).
+- **Retry condition for residual open cost (`3.85 ms` vs stock `2.59 ms` = `1.48x` on one-shot CLI open, `0.426 ms` vs `0.412 ms` = `1.03x` on in-process cold `.open` loop):** Do not pursue further micro-allocations inside `Connection::open` unless a fresh profile shows per-open user/kernel cost exceeding `1.20x` stock on `open_loop_tmpfs_cold` or `> 1.50x` on `disk_1m_open_select1`; the remaining ~`1.25 ms` gap on one-shot CLI startup is dominated by process/ELF/allocator startup and the remaining `asupersync` reactor thread (`clone3=1`, ~`2.85 ms` even for `:memory:`) and requires either a synchronous single-thread CLI runtime mode (zero reactor thread spawn on one-shot non-interactive invocations) or binary size/page-fault reduction (`pf 552` vs stock `153`) under GATE 2 (`bd-w4pr1.26`).
+
+## 2026-12-07 - KEPT (LANDED; bd-ih8ak Lever 5 v16 [C1-C39]: autocommit user_Ir -49.63% [1.87x stock 3.54.1] / tot_Ir -29.38% [2.00x stock, 71.7 -> 39.3 us/txn, steady malloc 0.19/txn], autocommit_5k_inserts user_Ir -50.89% / kern_Ir -18.01% / tot_Ir -32.33% [2.38x stock, wall 0.3800s -> 0.1986s = 2.76x stock, total_5k_syscalls 77,712, fsync_5k 16], txn10 user_Ir -42.02% [0.74x stock] / tot_Ir -32.98% [1.01x stock, 97.3 -> 52.7 us], txn_1000x10_rows user_Ir -41.46% / tot_Ir -31.18% [1.06x stock, wall 0.1062s -> 0.0604s = 1.67x stock, statx(-shm) 1.07/txn], all 3 controls improved [-3.78% / -0.49% / -0.36%], multiproc_8x500 7-rep 7/7 ok -29.57% [0.4883s -> 0.3439s = 1.27x stock], steady syscalls 15.12/txn preserving exact owner floor 2 statx(.db) + 2 statx(-wal) + 1 statx(-shm), 7/7 eq=True, max |A/A|=1.308%; rejected L5v1, pwritev, L5v7, L5v15 and held L5v2-v6, L5v8-v14 recorded below)
+
+- Target: P1 `bd-ih8ak` (blocks GATE 1 `bd-w4pr1.25`) — closing the remaining file-backed autocommit/explicit WAL commit, begin, staging, MVCC, SHM, and syscall-wrapper overhead on `autocommit_5k_inserts` (started at `3.50x` live stock on `P0=05fe27e30`) and `txn_1000x10_rows` (`1.56x` stock).
+- Baseline (`P0 = 05fe27e30`, as-shipped fat-LTO `release-perf` CLI `fsqlite_05fe27e30_P0_shipped`, `sha256=fe2199c5d07d5023722e564321faedf79efbe754d3e6a7aeee48c298204d583d`) and live stock SQLite `3.54.1` (`/tmp/stock354/sqlite3`, `sha256=e82be4ba9f1c98b4b44875d635826d97b7c8772d86f7c26d11ba8130ece16d01`) interleaved in the same invocation across all runs.
+- Files touched (28 source/test files across 10 crates): `fsqlite-vfs` (`unix.rs`, `shm.rs`, `namespace.rs`), `fsqlite-wal` (`wal.rs`, `wal_index.rs`, `parallel_wal.rs`, `group_commit.rs`, `checkpoint_executor_impl.rs`, `checksum.rs`, `wal_fec_replay.rs`, `native_recovery_tests.rs`, `lib.rs`), `fsqlite-pager` (`pager.rs`, `traits.rs`), `fsqlite-mvcc` (`begin_concurrent.rs`, `rowid_alloc.rs`), `fsqlite-btree` (`cursor.rs`, `lib.rs`), `fsqlite-vdbe` (`engine.rs`), `fsqlite-core` (`connection.rs`, `connection/literal_params.rs`, `connection/txn_replay.rs`, `wal_adapter.rs`, `tests/bd_5310l_literal_parameterization_oracle.rs`), `fsqlite-cli` (`main.rs`), `fsqlite-observability` (`metrics.rs`), `fsqlite-types` (`cx.rs`, `lib.rs`).
+- **Rejected experiments (honestly rejected on pre-registered gates / micro-benchmarks, never weakened):**
+  - **L5v1 (`vmi1152480` `j-30097323753228642`, `sha256=397468a8a56f450a`, `scratch/bd_ih8ak_L5_confirm.json` vs `506a45b6b`)**: Component 4b (inlining `FallbackStatementFuture` via `with_fallback_statement_inline`) bloated the `query_literal_statement_parameterized`/`query` async state machine on the stack, adding `+5,000..+6,172 user_Ir/stmt` (`ctl_point_lookups_20k +8.86%`, `ctl_select_autocommit_1k +11.16%`, `txn10 +24.43%`, `txn_1000x10_rows +24.02%`, `autocommit +4.44% user_Ir`). Permanently dropped. *Retry condition*: never inline multi-await statement futures into `query_impl`; use synchronous fast paths outside the async frame instead (as done in C16d/L5v10+).
+  - **`pwritev` 2-iovec vs single `pwrite64` (`scratch/bench_pwritev.c`, 5000x4120B on host ext4)**: `pwritev` saved `-15k user_Ir` across 5,000 writes but added `+1.81M kern_Ir` (`+362 kern_Ir/call`) in the Linux VFS iovec copy path. Permanently dropped. *Retry condition*: only if a multi-frame batch writes >= 4 frames per call and hardware `perf stat` shows net negative `tot_Ir` (`user_Ir + kern_Ir`) on ext4.
+  - **L5v7 (`sha256=5cf6c69a5e53714a`, `scratch/bd_ih8ak_L5v7_confirm.json`)**: `autocommit_5k_inserts tot_Ir -22.16%` (`2.75x` stock), **rejected on `multiproc_8x500`** (`5/7 ok`, 2 reps hit `Unix WAL append cannot overlap another append or maintenance attempt`) because early `None` returns on `lock_external_wal_append`/`lock_external_shared_snapshot` errors skipped `restore_external_*_attempt` cleanup before async fallback. Fixed in L5v8 (`7/7 ok`, plus `10/10` stress).
+  - **L5v15 (`ovh-a` `j-30097323753229797`, `sha256=0afbe86715387ccd`, `scratch/bd_ih8ak_L5v15_confirm.json`, `99.06%` idle)**: linear dedup over `ConcurrentHandle::global_read_witnesses` in `record_read_witness` was `O(N^2)` on 20,000 distinct cell/range witnesses inside one transaction, causing `ctl_point_lookups_20k +605.67% tot_Ir` (`+627.96% user_Ir`), plus `autocommit user_Ir -48.71%` (missed `<= -49.0%`) and `autocommit_5k user_Ir -49.99%` (missed `<= -50.0%`). Caught immediately by the control gate; fixed in C35 (L5v16) by making `global_read_witnesses` strictly `O(1)` push and scoping dedup only to bounded (`len() <= 4`) per-page `read_index` slots (`ctl_point_lookups_20k` restored to `-0.36%`). *Retry condition*: do not add linear scans over `global_read_witnesses`; any dedup of cell/range witnesses requires an `O(1)` hashed index proven net-negative on both `ctl_point_lookups_20k` and `txn10`.
+- **Held intermediates (each strictly held without weakening pre-registered kill lines, cumulative wins carried into L5v16):**
+  - **L5v2 (`3ad71e1e`, `scratch/bd_ih8ak_L5v2_confirm.json`)**: post-ckpt stale-tail preflight + BEGIN `region_zero` reuse at COMMIT + pooled `StagedPage` + `SimpleTransaction` recycling + Dekker `KeyedWaitSlot::signal` -> `autocommit_5k tot_Ir -8.05%` (`3.24x` stock), steady syscalls `17.10 -> 15.12/txn`, post-ckpt `18.86 -> 16.08/txn`; held on `autocommit_5k user_Ir -5.99%` (`<= -8.0%`) and `autocommit user_Ir -5.10%` (`<= -6.0%`).
+  - **L5v3 (`85fa074f`, `scratch/bd_ih8ak_L5v3_confirm.json`)**: C6-C8 (fast deferred autocheckpoint snapshot, single-writer `GroupCommitConsolidator::submit_or_begin_immediate_flush`, cached `SharedTxnPageIo`) -> `autocommit_5k user_Ir -9.74%` / `tot_Ir -8.71%` (`3.20x` stock), post-ckpt `15.76/txn`; held on `-10.0%`/`-10.5%` gates and load A/A `-2.627%`.
+  - **L5v4 (`df8baa14`, `scratch/bd_ih8ak_L5v4_confirm.json`)**: C9-C11 (cursor-free sync `try_append_table_leaf_hint_sync`, batched SHM reader-mark copy, precomputed `PreparedDirectSimpleInsert` flags, LUT `literal_params::Scan`) -> `txn10 user_Ir -18.15%` (`1.04x` stock), `autocommit_5k user_Ir -16.10%` / `tot_Ir -11.85%` (`3.09x` stock); held on `-12.0%` `tot_Ir` and `16.29` vs `<= 15.8` post-ckpt syscalls.
+  - **L5v5 (`bc838f32`, `scratch/bd_ih8ak_L5v5_confirm.json`)**: C12-C14 (same-gate prevalidated `SharedWalIndexAppendPlan`, stack `EncodedCertificateRecord`, SmallVec parallel-WAL structs, single-`Rc` `SharedTxnPageIo`) -> `autocommit_5k user_Ir -21.02%` / `tot_Ir -14.08%` (`3.01x` stock); held on `< 3.00x` / `-14.5%` gate by `0.01x`.
+  - **L5v6 (`40131923`, `scratch/bd_ih8ak_L5v6_confirm.json`)**: C15a-f (masked-cx uncontended `FastAsyncRwLock`, unique-`Arc<[u8]>` recycler on `PublishedPagerState`, inline `PagerCommittedSnapshot`) -> broke `< 3.00x` (`2.98x` stock, malloc `20.43 -> 8.44/txn`); held on `autocommit_5k user_Ir -22.62%` (`<= -24.0%`) after `TransactionFrameBatch` SmallVec grew future frame `9896B -> 11448B`.
+  - **L5v8 (`bdb984da`, `scratch/bd_ih8ak_L5v8_confirm.json`)**: fixed L5v7 external lock restore (`multiproc_8x500 7/7 ok -16.15%` + `10/10` stress); held because `time_travel_capture_enabled` (default `true`) gated off C16d sync autocommit (`malloc/txn` still `2.46`).
+  - **L5v9 (`1f359afd`, `scratch/bd_ih8ak_L5v9_quiet_confirm.json`, `91.4%` idle)**: enabled C16d sync autocommit (`malloc/txn 1.47`, `autocommit user_Ir -40.89%`, `autocommit_5k 2.73x` stock); held on `autocommit_5k tot_Ir -22.22%` (`<= -23.0%`) because `should_skip_adaptive_autocheckpoint_sync` only checked `< 750` frames (`10808B` box still fired 3528/5000x).
+  - **L5v10 (`9b191864`, `scratch/bd_ih8ak_L5v10_confirm.json`)**: full synchronous `try_skip_adaptive_autocheckpoint_sync` + sync explicit `try_execute_begin_sync` / `try_execute_commit_sync` + `0ec905ef6` (`bd-1vq1j`) harmonization -> `txn10 -32.10%` (`0.86x` stock), `txn_1000x10_rows 1.22x` stock (`statx(-shm) 2.08 -> 1.08`), `multiproc_8x500 -27.90%`, `malloc/txn 1.17`; held on `autocommit user_Ir -40.83%` (`<= -41.5%`) and `5k -42.45%` (`<= -43.0%`).
+  - **L5v11 (`fc94e43f`, `scratch/bd_ih8ak_L5v11_confirm.json`, `93.55%` idle)**: commit-seq cross-autocommit append hint + single-copy recycled `Arc<[u8]>` staging + recycled `Arc<ParallelWalCommitCertificate>` (`malloc/txn 1.17 -> 0.18`, `SIZE 128` eliminated) + non-cumulative `Histogram::observe` + 1-slot direct-insert MRU -> `autocommit_5k user_Ir -44.98%` / `tot_Ir -23.74%`; held by `0.02 pp` on `-45.0%` `5k` and `-43.36%` vs `-43.5%` autocommit.
+  - **L5v12 (`cb3905d8`, `scratch/bd_ih8ak_L5v12_confirm.json`, `93.57%` idle)**: C18-C22 (zero-rewrite direct literal INSERT fast matcher, zero-copy `BufRead::fill_buf` CLI shell scan, `visible_commit_seq_fast` seqlock, single outer `MaskGuard`, stack-in-place cert encode, `ConcurrentRegistry` single-slot `gc_horizon`) -> `autocommit_5k tot_Ir -28.09%` (`2.567x` stock, wall `2.87x` stock), `txn10 -40.09%` (`0.76x` stock); held on `autocommit user_Ir -46.33%` (`<= -47.0%`) and `5k -47.81%` (`<= -48.0%`).
+  - **L5v13 (`5ea5b7e1`, `scratch/bd_ih8ak_L5v13_confirm.json`, `99.24%` idle)**: C23-C28 (Ordering-specialized SHM word loops + batched `atomic_revalidate_wal_reader_ne`, direct register-part WAL checksum, zero-memset record header serialize, single-shot sync txn metrics) -> `autocommit user_Ir -47.37%` (`1.96x` stock), `5k -48.79%`, `txn10 1.09x` stock; held on over-tight `-48.5%` / `-49.0%` gates.
+  - **L5v14 (`f0c81c75`, `scratch/bd_ih8ak_L5v14_confirm.json`, `97.92%` idle)**: C29-C31 (direct Linux `libc::statx` with cached `CString` + `ENOSYS` fallback preserving exact `2+2+1` owner floor, single-page `write_set` bypass, zero-`Arc::clone` MRU) -> `autocommit tot_Ir -31.73%` (`1.95x` stock, `34.7 us`), `5k tot_Ir -29.59%` (`2.51x` stock, `wall 0.1901s`), `txn10 1.03x` stock; held by `0.01 pp` (`8 Ir/txn`) on `autocommit user_Ir -48.49%` vs `<= -48.50%`.
+- **Kept candidate L5v16 (C1-C39; adds C32-C39: in-place `SharedTxnPageIo::refill_concurrent_refs`, fused single-lock `try_stage_resident_page_and_mutate_sync_inner` + `has_staged_write_marker_only`, zero-`Arc::clone` `ensure_cached_concurrent_session_id`, O(1) `global_read_witnesses` + bounded `<= 4` per-page dedup, `ConcurrentRegistry::single_active` inline slot collapsing `active_snapshot_highs`, direct Linux `libc::fcntl(F_OFD_SETLK/GETLK)`, `#[inline]` `PublishedPagerState::snapshot` + single-lock `track_pending_conflict_pages_with_registry`, and `is_collecting_commit_evidence` fast path):**
+  - Evidence (`ovh-a` `j-30097323753229818`, `scratch/fsqlite_ih8ak_L5v16_shipped` `sha256=b63c083789a2430db3f90bc0f67d6ddbb17ac63106d945a22342d1682b35bc04`, quiet host `98.80%` idle, `scratch/bd_ih8ak_L5v16_confirm.json`, live stock SQLite `3.54.1` `e82be4ba9f1c98b4` in same invocation, `7/7 eq=True`, `max |A/A|=1.308% <= 2.0%`, 100% of pre-registered kill lines PASSED on first run):
+    - `autocommit` (5-rep): `user_Ir 83,213 -> 41,912` (**`-49.63%`**, **`1.87x` stock** `22,395`), `kern_Ir -12.82%`, `tot_Ir 185,028 -> 130,668` (**`-29.38%`**, **`2.00x` stock** `65,470`), `us/txn 71.7 -> 39.3`, steady `malloc/txn = 0.19` (`<= 0.30`).
+    - `autocommit_5k_inserts` (3-rep): `user_Ir 434.80M -> 213.53M` (**`-50.89%`**), `kern_Ir 563.71M -> 462.16M` (**`-18.01%`**), `tot_Ir 998.51M -> 675.69M` (**`-32.33%`**, **`2.38x` stock** `284.10M` — cleanly under GATE 1 `3.00x`), `wall 0.3800s -> 0.1986s` (`2.76x` stock `0.0719s`), `total_5k_syscalls = 77,712` (`<= 82,000`), `fsync_5k = 16` (`<= 42`), `post_ckpt = 15.49/txn` (`<= 16.5`).
+    - `txn10` (5-rep): `user_Ir 200,443 -> 116,220` (**`-42.02%`**, **`0.74x` stock** `158,084` — **faster than stock SQLite in user instructions!**), `kern_Ir -16.13%`, `tot_Ir 308,939 -> 207,047` (**`-32.98%`**, **`1.01x` stock** `204,471`), `us/txn 97.3 -> 52.7`.
+    - `txn_1000x10_rows` (3-rep): `user_Ir 204.06M -> 119.46M` (**`-41.46%`**), `kern_Ir -14.11%`, `tot_Ir 326.97M -> 225.04M` (**`-31.18%`**, **`1.06x` stock** `211.52M`), `wall 0.1062s -> 0.0604s` (`1.67x` stock `0.0362s`), `statx(-shm) = 1.07/txn` (`<= 1.20`).
+    - Controls (5-rep, kill `<= +0.5%`): `ctl_select_autocommit_1k -3.78%`, `ctl_scan_agg_200k -0.49%`, `ctl_point_lookups_20k -0.36%` (all 3 improved).
+    - `multiproc_8x500` (7-rep interleaved): `7/7 ok` (exact 4000 rows + stock `PRAGMA integrity_check=ok`), median wall `0.4883s -> 0.3439s` (**`-29.57%`**, **`1.27x` stock** `0.2716s`).
+    - Steady-state syscalls: `17.10 -> 15.12/txn` (`5 fcntl(-shm) + 2 fcntl(.db) + 1 pread64(-wal-cert) + 0.12 preadv2(-wal) + 1 pwrite64(-wal) + 1 pwrite64(-wal-cert) + 1 statx(-shm) + 2 statx(-wal) + 2 statx(.db)` — exact owner floor `2+2+1 statx` + `bd-759e1` + `bd-yfdb6` + `-wal-cert` preserved).
+  - Verification: 10-crate `clippy -D warnings` PASS (`ovh-a` `j-30097323753229815`); `rustfmt --edition 2024 --check` clean; `ubs --only=rust --diff` 0 new Criticals; all 4 `concurrent_mode` defaults `true`; unit/oracle/E2E suites GREEN (`fsqlite-vfs` `bd_ih8ak_l5v14_statx` + `ofd` `2/2` & `shm::tests` `59/59`, `fsqlite-mvcc` `begin_concurrent` `115/115`, `fsqlite-wal` `162/162`, `fsqlite-pager` `8/8`, `fsqlite-btree` `2/2`, `fsqlite-vdbe` `26/26`, `fsqlite-observability` `35/35`, `fsqlite-cli` `2/2`, `fsqlite-core` `bd_5310l_literal_parameterization_oracle` `6/6` & `gh528_truncated_shm_first_attacher` `10/10`, `fsqlite-e2e` `correctness_concurrent_writes` `7/7` & `wal_durability_oracle_e2e` `7/7` & `multiprocess_autocommit_busy_timeout_e2e` `11/12` with `mixed-explicit` hitting pre-existing `bd-ze4zu` proven strictly better than `P0` in 3-rep interleaved CLI A/B: `0` vs `4` fsqlite BusySnapshot errors); Planted Mutant RED (`vmi1156319` `j-30097323753229999`, exit 101 at `unix.rs:7426`) -> clean revert (`0` hits) -> post-revert Keeper GREEN (`vmi1156319` `j-30097323753230011`, exit 0).
+- Next-lever / retry condition: `bd-ih8ak` is closed — autocommit `tot_Ir` is `2.00x` stock (`user_Ir` `1.87x`), `autocommit_5k_inserts` is `2.38x` stock (`wall 2.76x`), `txn10` is `1.01x` stock (`user_Ir 0.74x`), `txn_1000x10_rows` is `1.06x` stock, and `multiproc_8x500` is `1.27x` stock. Further autocommit kernel-syscall cuts beyond `15.12/txn` require an explicit owner decision to relax the `2 statx(.db) + 2 statx(-wal) + 1 statx(-shm)` path-identity floor or `-wal-cert` durability sidecar; remaining single-thread GATE 1 wins now live in `bd-w4pr1.13.7` / `.13.4` / `.13.8` / `bd-s3fifo-forget-trace-cost-hv2rd`.
+
+## 2026-12-06 - KEPT (LANDED; bd-w4pr1.13.35 v5: single-row literal INSERT -> cached `PreparedDirectSimpleInsert` in both `query()` and `execute()` + zero-alloc `SmallText` literal string scan + file-backed UTF-8 preserialized records + zero-hash `len <= 4` `is_autoincrement_target` — hardware `perf stat` 5-rep interleaved vs live `/tmp/stock354/sqlite3` `3.54.1`: `txn_1000x10_rows` `-22.90%` user_Ir [`318.06M -> 245.21M`, `tot_Ir -17.26%`, Callgrind `-23.04%`, `2.08x -> 1.61x` stock], `autocommit_5k_inserts` `-10.65%` user_Ir [`584.22M -> 522.02M`, `tot_Ir -4.34%`, Callgrind `-9.92%`, `5.35x -> 4.78x` stock], `txn_1000x10_explicit_id` `-22.63%` user_Ir [`328.21M -> 253.92M`, `tot_Ir -16.99%`, Callgrind `-23.09%`, `1.82x -> 1.41x` stock]; controls all within `<= +0.2%` kill line: `txn_500x10_indexed` `+0.10%` [cg `-0.32%`], `txn_500x10_autoinc` `-0.85%`, `point_select_2000` `+0.084%` [cg `+0.071%`]; v2/v3/v4 rejected on control kill lines)
+
+- Target: P1 `bd-w4pr1.13.35` (unblocks `bd-w4pr1.25` GATE 1) — closing single-row literal `INSERT` overhead outside VDBE on `txn_1000x10_rows` and `autocommit_5k_inserts`.
+- Files touched: `crates/fsqlite-core/src/connection/literal_params.rs`, `crates/fsqlite-core/src/connection.rs`, `crates/fsqlite-core/tests/bd_5310l_literal_parameterization_oracle.rs`.
+- Step 1 attribution (`P`, commit `1d1e38162`, `release-perf` unstripped `fsqlite` CLI, `hz3` `j-30097323753228426`, `sha256=246f4f61ac9d28bac09736817fde235ad7d595fb404c565b85e0b09a21fb5912`, live stock `/tmp/stock354/sqlite3` `3.54.1` `sha256=e82be4ba9f1c98b4b44875d635826d97b7c8772d86f7c26d11ba8130ece16d01`):
+  - `txn_10_plain` (`31,601.1 Ir/stmt` vs stock `15,289.8`, `2.07x`): `query_literal_statement_parameterized` rewrote literal `INSERT INTO e(w,s) VALUES(...)` to `?1,?2` and then still ran `cached_parse_multi` -> `execute_statement_after_background_status` -> full VDBE engine + statement savepoint (`~13.5k Ir/stmt` on `txn_10_plain`, `~23k Ir/stmt` on `autocommit_plain`) instead of using the already-implemented `PreparedDirectSimpleInsert` lane; `literal_params::Scan::string` also heap-allocated a `String` for every unescaped `<= 23B` string literal before copying it into `SmallText::Inline`.
+- **Rejected intermediate candidates (honestly rejected on pre-registered `<= +0.2%` control kill lines without weakening gates):**
+  - **`v2` (`hz2` `j-30097323753228436`, `sha256=a7797b59fa188193`, `scratch/bd_w4pr1_13_35_step3/report.json`)**: routed literal INSERTs through `prepared_cache` -> `PreparedStatementTemplate::instantiate` -> `execute_prepared_autocommit_with_conflict_retry`. Cut `txn_1000x10_rows -19.58%`, `autocommit_5k_inserts -9.46%`, `txn_1000x10_explicit_id -19.38%`, `txn_500x10_indexed -0.18%`, **but** tripped the `<= +0.2%` control kill line on `point_select_2000` (`+0.22%`) and `txn_500x10_autoinc` (`+0.26%`) because embedding `try_execute_literal_insert_via_prepared_direct` unboxed inside `query_literal_statement_parameterized` bloated `query_impl`'s future frame (`+13.35 Ir/op` `__memcpy` on every `query()` call). Rejected.
+  - **`v3` (`hz2` `j-30097323753228448`, `sha256=20e7ba5d65da3009`, `scratch/bd_w4pr1_13_35_step3_v3/report.json`)**: added cached in-txn direct dispatch (skipping `instantiate` + inner `FallbackStatementFuture`) and enabled file-backed UTF-8 preserialized records (`-144 Ir/row` net win), pushing `txn_1000x10_rows` to `-23.23%` and `txn_1000x10_explicit_id` to `-23.03%`. **However**, triple-boxing regressed `autocommit_5k_inserts` from `-9.46%` to `-8.55%` (`+259k Ir` over 200 inserts), and adding 2 call sites of `note_connection_statement_execution_count` caused LLVM to de-inline it crate-wide (`+24.7k` on `point_select_rowid`), keeping `point_select_2000` at `+0.23%` and `txn_500x10_autoinc` at `+0.22%`. Rejected.
+  - **`v4` (`hz2` `j-30097323753228459`, `sha256=a6ffa3d34d7ec519`, `scratch/bd_w4pr1_13_35_step3_v4/report.json`)**: unified `query_literal_statement_parameterized` to a single `.await` over `FallbackStatementFuture<Result<Vec<Row>>>`, added direct single-box cached autocommit dispatch (pushing `autocommit_5k_inserts` to `-10.54%`), and marked `Connection::note_connection_statement_execution_count` `#[inline]`. Per-function Callgrind diff showed LLVM then de-inlined inner `SharedMvccState::note_connection_statement_execution_count` (`+21.4k`), inlined `query_literal_insert_via_prepared_direct_future` into `query_impl` (`+22.6k`), and `is_autoincrement_target` hashed the table name through `RandomState::hash_one` + `Sip13Rounds` on `txn_500x10_autoinc` (`+136.5k` across 500 rows), leaving `txn_500x10_autoinc +0.28%` and `point_select_2000 +0.30%`. Rejected.
+- **Kept candidate `v5` (`hz2` `j-30097323753228468`, `sha256=40b6d6f287322cedd5e2dcbc1ef93d509940961648f554ea3cd018bff47f565d`, plus cold-path trigger refinement `table_has_insert_trigger` gated behind `triggers.is_empty()` and rebased cleanly onto `506a45b6b` preserving `literal_params_sql_scratch` reuse):**
+  - Added direct `SqliteValue::Text(SmallText::new(text))` in `literal_params::Scan::string` (zero heap allocation for unescaped `<= 23B` strings; harmonized with `506a45b6b`'s identical `string_escaped` on rebase), `#[inline(never)]` on `query_literal_insert_via_prepared_direct_future`, `#[inline]` on `SharedMvccState::note_connection_statement_execution_count` + `note_statement_execution_count_should_refresh_activity`, and a `len() <= 4` linear scan fast path in `is_autoincrement_target`.
+  - Evidence (`scratch/bd_w4pr1_13_35_step3_v5/report.json` + equal-arm-label `scratch/bd_w4pr1_13_35_step3_v5_eqname/report.json`, 5 interleaved reps, live `/tmp/stock354/sqlite3` `3.54.1` in same invocation, 100% output parity):
+    - `txn_1000x10_rows`: `P0 318.06M -> v5 245.21M` (`-22.90%` user_Ir, `tot_Ir -17.26%`, Callgrind `31,590.4 -> 24,311.9` = `-23.04%`, live stock `152.71M`: `2.08x -> 1.61x`).
+    - `autocommit_5k_inserts`: `P0 584.22M -> v5 522.02M` (`-10.65%` user_Ir, `tot_Ir -4.34%`, Callgrind `109,227.1 -> 98,391.4` = `-9.92%`, live stock `109.14M`: `5.35x -> 4.78x`).
+    - `txn_1000x10_explicit_id`: `P0 328.21M -> v5 253.92M` (`-22.63%` user_Ir, `tot_Ir -16.99%`, Callgrind `32,650.4 -> 25,110.8` = `-23.09%`, live stock `180.52M`: `1.82x -> 1.41x`).
+    - Controls (`<= +0.2%` kill line): `txn_500x10_indexed` `260.08M -> 260.34M` (`+0.10%`; Callgrind `-0.32%`; asymmetric-label run `-0.36%`), `txn_500x10_autoinc` `330.20M -> 327.38M` (`-0.85%`, `tot_Ir -0.88%`), `point_select_2000` `90.96M -> 91.04M` (`+0.084%`; equal-path standalone 5-rep `+0.189%`; Callgrind full script `+0.185%`; Callgrind `Ir/op` `+0.071%`; note asymmetric 1-char `P` vs 2-char `v5` DB path length shifted glibc heap alignment by `+0.25%` on that tiny 90M run).
+  - Keepers, Mutant, & Gates:
+    - Added `bd_w4pr1_13_35_literal_direct_insert_parity_and_negative_controls` + direct-lane engagement assertions in `crates/fsqlite-core/tests/bd_5310l_literal_parameterization_oracle.rs` (live bundled `rusqlite` `3.54.1` differential across `query()` & `execute()`, explicit-txn/autocommit/`SAVEPOINT`/`ROLLBACK`, inline/heap/escaped strings, `query_only`, post-`CREATE UNIQUE INDEX`, post-`CREATE TRIGGER`, 6 `AUTOINCREMENT` tables, and multi-connection shared `ConcurrentRowIdAllocator` peer visibility).
+    - Planted Mutant RED (`vmi1149989` `j-30097323753228488`, `exit 101`): dropping `self.pragma_state.borrow().query_only` in `cached_entry_direct_simple_insert_dispatch` failed `bd_w4pr1_13_35_literal_direct_insert_parity_and_negative_controls` at line 1410 (`query_only must reject literal query INSERT`); cleanly reverted.
+    - Post-revert GREEN: `literal_params` unit tests `10/10` (`hz3` `j-30097323753228496`); 4 `fsqlite-core` oracle suites `15/15` (`vmi1152480` `j-30097323753228504`: `bd_5310l_literal_parameterization_oracle` `2/2`, `bd_5310l_validated_statement_cache_oracle` `2/2`, `bd_yb70u_update_rowid_alloc_oracle` `4/4`, `failed_insert_rowid_reuse_oracle` `7/7`); `clippy --locked -p fsqlite-core --lib --test bd_5310l_literal_parameterization_oracle -- -D warnings` 0 warnings (`vmi1149989` `j-30097323753228515`); `rustfmt --edition 2024 --check` clean; `ubs --only=rust --diff` 0 critical issues.
+- Next-lever / retry condition: `txn_1000x10_rows` is now `1.61x` stock `3.54.1` pre-L4v3 (`24.5k` vs `15.3k` user_Ir/op) and stacks cleanly atop `506a45b6b` (Lever 4 v3); remaining gap is `BEGIN`+`COMMIT`/WAL group-commit, `execute_prepared_direct_simple_insert` cursor/page-IO setup, and CLI `scan_pending_input`. `autocommit_5k_inserts` is dominated by `resolve_autocommit_txn` + `ensure_autocommit_txn` (WAL/pager commit & begin boundary, `bd-ih8ak` Lever 5), not further ad-hoc INSERT wrapper tuning.
+
+## 2026-12-06 - WIN (LANDED; autocommit user_Ir -22.08% [3.92x stock 3.54.1] / tot_Ir -11.95% [2.94x stock, 93.3 -> 76.0 us/txn], txn10 user_Ir -19.59% [1.60x stock] / tot_Ir -15.10% [1.79x stock, 157.4 -> 120.5 us/txn], autocommit_5k_inserts user_Ir -21.59% / tot_Ir -10.26% [3.49x stock] / wall -17.38% [0.5058s -> 0.4179s], txn_1000x10_rows user_Ir -19.44% / tot_Ir -14.54% [1.82x stock] / wall -18.85% [0.1501s -> 0.1218s], controls -7.56% / +0.10% / -2.78%, multiproc_8x500 7-rep interleaved -5.75% [0.5795s -> 0.5462s, 7/7 ok], syscalls 16.1/txn preserving 2 statx(.db) + 2 statx(-wal) owner floor, 7/7 eq=True, max |A/A|=0.507%): sync published/cached cursor open + first-touch rightmost append + inline e-process/unbounded Cx::checkpoint + lazy PendingGroupCommitRecovery + FastAsyncRwLock + sync WAL/cert/pager/VDBE hot paths (bd-ih8ak, lever 4 v3)
+
+- Target: remaining `user_Ir` (`112.7k/txn` vs stock `3.54.1` `22.4k/txn`) on `autocommit`, `txn10`, `autocommit_5k_inserts`, `txn_1000x10_rows`, and `multiproc_8x500` after Lever 3 v5 (`bce37aa55`).
+- Pre-registered Lever 4 kill lines (locked on `bd-ih8ak` before coding; never weakened): `autocommit user_Ir <= -15.0%` & `tot_Ir <= -8.0%`; `txn10 user_Ir <= -10.0%` & `tot_Ir <= -7.0%`; `autocommit_5k_inserts user_Ir <= -14.0%` & `tot_Ir <= -7.5%`; `txn_1000x10_rows user_Ir <= -10.0%` & `tot_Ir <= -7.0%`; steady-state autocommit syscalls `<= 16.5` preserving owner probe floor (`>=2 statx(.db) + >=2 statx(-wal)`); all 3 controls `tot_Ir <= +1.0%`; 7-rep interleaved `multiproc_8x500` median wall `<= +2.0%` with 7/7 exact `4000` rows + `integrity_check=ok`; 7/7 `eq=True` vs live stock `3.54.1`; max `|A/A| <= 2.0%`.
+- **Rejected intermediate revisions (honestly rejected without gate weakening or re-run cherry-picking; `P0` = `bce37aa55` SHA256 `4e163753a00847973b28edf686ba0cce88421f45234fef382cbc484f462b8bb5`):**
+  - **L4 v1 (`b41fe13a39234534`, `scratch/bd_ih8ak_L4_confirm.json`)**: `autocommit u=-11.64% / t=-6.23%`, `txn10 u=-4.88% / t=-5.21%`, `autocommit_5k_inserts u=-11.10% / t=-3.42%`, `txn_1000x10_rows u=-4.91% / t=-4.71%`. Missed pre-reg write gates; rejected.
+  - **L4 v2 (`0b5c67f5a6167202`, `scratch/bd_ih8ak_L4v2_confirm.json`)**: crushed `txn10` (`-16.30% u / -12.68% t`), `txn_1000x10_rows` (`-16.18% u / -12.67% t`), controls (`-7.95% / +0.32% / -2.91%`), and `multiproc_8x500` (`-6.04%`), but narrowly missed `autocommit` (`-14.60% u` vs `-15.0%` / `-6.01% t` vs `-8.0%`) and `autocommit_5k_inserts` (`-13.86% u` vs `-14.0%` / `-7.46% t` vs `-7.5%`). Rejected.
+  - **Also abandoned during L4 v2**: inlining `Connection::execute_statement_after_background_status` (`with_fallback_statement_inline`) failed release `E0733` infinite async recursion because `lean_future` boxes only under `debug_assertions`; reverted cleanly. Do not re-attempt inlining `execute_statement_after_background_status`.
+  - Root cause of L4 v2 miss (exact Callgrind delta X-ray `scratch/cg_xray_L4v2_autocommit.txt` on ThinLTO `scratch/fsqlite_ih8ak_L4v2_sym`): (1) `try_open_storage_cursor_resident_sync` had 0% hit rate because `get_resident_page` only consults `write_set`/`txn_read_cache`, forcing `1.00x/txn` `Box::pin(finish_table_program_with_db_async)` (`11.1k Ir/txn` incl); (2) `Cx::checkpoint()` always fell into `checkpoint_slow()` (`14.13x/txn`) because every `Connection` attaches an `EProcessOracle` (`eprocess_oracle.get().is_none()` was always false); (3) `PendingGroupCommitRecovery` allocated an `Arc` + cloned 10 `Arc`s + locked 6 mutexes on every synchronous commit; (4) `group_commit_frame_payload_digest` initialized streaming `Xxh3Default` and ran `17x/txn` `xxh3_stateful_consume_stripes` for a single 4 KiB frame. All 4 fixed in L4 v3.
+- Touched (Lever 4 v3, landed):
+  - `crates/fsqlite-types/src/{cx,lib}.rs`: `Cx::set_owned_unbounded_native_cx`, fixed `create_child_with_runtime_affinity` `shared` bit propagation, `eprocess_fast_path_clear()` + `LevelFilter::current() < DEBUG` guard in `Cx::checkpoint()` (eliminating `14.13x/txn` `checkpoint_slow` calls on uncancelled connections while invalidating immediately on oracle generation bump or debug tracing), `BusyWaitBudget::is_unused_unique` (+ unit keeper `bd_ih8ak_eprocess_and_owned_unbounded_checkpoint_fast_path`).
+  - `crates/fsqlite-vfs/src/{shm,traits,unix,uring}.rs`: lockless-first `ShmRegion` header read, `VfsWriteCompletion::already_succeeded()` / `already_errored()` zero-alloc inline terminal states, sync positional write/read fast paths for regular/WAL/cert files.
+  - `crates/fsqlite-wal/src/{lib,group_commit,parallel_wal,wal,wal_index}.rs`: `single_frame_xxh3_128_digest` one-shot thread-local pre-seeded domain XXH3-128 (+ unit keeper `bd_ih8ak_single_frame_xxh3_128_digest_matches_builder`), single-pass certificate CRC + `Arc` identity retention, `WalFile::try_append_frames_tracked_sync`, planned WAL-index hash-slot hints (+ unit keepers). (On rebase onto `361ff79d1`, kept upstream's faster safe 128-bit SIMD Fibonacci `sqlite_wal_checksum`.)
+  - `crates/fsqlite-pager/src/{traits,pager}.rs`: `FastAsyncRwLock` replacing heavyweight async rwlock on hot pager/WAL/DB-file paths (+ unit keeper `bd_ih8ak_fast_async_rwlock_concurrent_reads_writer_exclusion_and_cancel_wakeup`), `TransactionHandle::try_get_published_or_cached_page_sync` (leaving `get_resident_page` untouched for transaction-local semantics; + unit keeper `bd_ih8ak_try_get_published_or_cached_page_sync_matches_get_page_and_preserves_snapshot`), lazy `PendingGroupCommitRecovery` + shared `finish_authorized_group_commit_logical_publish` on synchronous commits, single-frame `single_frame_xxh3_128_digest` in `group_commit_frame_payload_digest`, sync WAL cert/append fast paths.
+  - `crates/fsqlite-btree/src/cursor.rs` & `crates/fsqlite-vdbe/src/engine.rs`: `BtCursor::try_table_append_resident_first_touch_sync`, `VdbeEngine::try_open_storage_cursor_resident_sync`, wired `SharedTxnPageIo::read_resident_page_data_sync` & `read_resident_btree_page_data` to `try_get_published_or_cached_page_sync` so steady-state autocommit INSERT & SELECT run 100% synchronously inside `try_execute_with_borrowed_bindings_sync` without `Box::pin(finish_table_program_with_db_async)`.
+  - `crates/fsqlite-core/src/{connection.rs,connection/insert_batch.rs,connection/literal_params.rs,connection/txn_replay.rs,wal_adapter.rs}`, `crates/fsqlite-mvcc/src/rowid_alloc.rs`, `crates/fsqlite-cli/src/main.rs`: `capture_ambient_io_native_cx` owned unbounded attachment, `BusyWaitBudget` recycling, sync `PathRefreshingWalBackend` / `WalBackendAdapter` cert+append fast paths, CLI/replay/batch allocation trims.
+- Evidence (`release-perf` fat-LTO shipped CLIs: `P0` `bce37aa55` SHA256 `4e163753a0084797`, `L4v3` `hz4` `j-30097323753228447` SHA256 `089516b89c0ad2eb152fb3b56aa88236bc761c57b71b1369d069317a980e173d`; live stock SQLite `3.54.1` SHA256 `e82be4ba9f1c98b4` in same invocation; `scratch/bd_ih8ak_L4v3_confirm.json`; `7/7 eq=True`, max `|A/A|=0.507% <= 2.0%`):
+  - `strace` steady-state autocommit: **`16.1` syscalls/txn** (`fcntl(-shm) 5.0` [beats stock `6.0`], `fcntl(.db) 2.0`, `pread64(-wal-cert) 1.0`, `preadv2(-wal) 0.1`, `pwrite64(-wal) 1.0`, `pwrite64(-wal-cert) 1.0`, `statx(-shm) 2.0`, `statx(-wal) 2.0`, `statx(.db) 2.0` — owner probe floor preserved).
+  - `autocommit` (5-rep): `user_Ir 112,705 -> 87,818 (-22.08%, 3.92x stock)`, `kern_Ir 101,234 -> 100,576 (-0.65%)`, **`tot_Ir -11.95% (2.94x stock)`**, wall `93.3 -> 76.0 us/txn (-18.5%, stock 16.4 us)`, `A/A -0.269%`.
+  - `txn10` (5-rep): `user_Ir 314,944 -> 253,245 (-19.59%, 1.60x stock)`, `kern_Ir 112,365 -> 109,387 (-2.65%)`, **`tot_Ir -15.10% (1.79x stock)`**, wall `157.4 -> 120.5 us/txn (-23.4%, stock 33.4 us)`, `A/A -0.098%`.
+  - Controls (5-rep): `ctl_select_autocommit_1k -7.56%` (`user_Ir -11.85%`, `2.52x stock`, `A/A -0.099%`), `ctl_scan_agg_200k +0.10%` (`1.90x stock`, `A/A -0.010%`), `ctl_point_lookups_20k -2.78%` (`1.93x stock`, `A/A -0.048%`).
+  - Exact scorecard write rows (3-rep): `autocommit_5k_inserts` `user_Ir -21.59%` / **`tot_Ir -10.26% (3.49x stock)`** / wall `0.5058s -> 0.4179s (-17.38%, stock 0.0864s)` (`A/A +0.470%`); `txn_1000x10_rows` `user_Ir -19.44%` / **`tot_Ir -14.54% (1.82x stock)`** / wall `0.1501s -> 0.1218s (-18.85%, stock 0.0361s)` (`A/A -0.507%`).
+  - `multiproc_8x500` (7-rep interleaved, `7/7` exact `4000` rows + `integrity_check=ok`): stock `0.2680s`, `P0 0.5795s`, **`L4v3 0.5462s (2.04x stock = 0.491x throughput, -5.75%)`**.
+- Verification: Planted Mutant RED (`vmi1152480` `j-30097323753228478`, exit 101: disabling reader wake in `FastAsyncRwLockWriteFuture::drop` deterministically failed `bd_ih8ak_fast_async_rwlock_concurrent_reads_writer_exclusion_and_cancel_wakeup` in 0.00s), cleanly reverted (0 mutant hits) & post-revert Keeper GREEN (`vmi1152480` `j-30097323753228485`, 2/2); 9-crate `clippy --lib --bins --no-deps -- -D warnings` 0 warnings (`vmi1152480` `j-30097323753228438`); `rustfmt --edition 2024 --check` clean; `ubs --only=rust --diff` 0 new Critical; all 4 `concurrent_mode` defaults `true`; `fsqlite-types` 111/111 (`j-30097323753228444`), `fsqlite-vfs` 137/137 (1 ignored, `j-30097323753228449`), `fsqlite-wal` 260/260 (`j-30097323753228445`), `fsqlite-vdbe` 5/5 (`j-30097323753228446`), `fsqlite-pager` 71/71 (1 ignored, `j-30097323753228441`), `fsqlite-btree` 34/34 (`j-30097323753228450`), `fsqlite-core --lib` 20/20 (`j-30097323753228442`), `fsqlite-cli` 96/96 (`j-30097323753228458`), 15 `fsqlite-core` integration suites 15/15 (`hz4` `j-30097323753228451`, 95 passed, 0 failed, 1 ignored), and `fsqlite-e2e` (`hz4` `j-30097323753228463` + `j-30097323753228475`: `correctness_concurrent_writes` 5/5, `mvcc_concurrent_writers` 15/15, `wal_durability_oracle_e2e` 7/7, `multiprocess_autocommit_busy_timeout_e2e` 11/12 passed and FrankenSQLite arm committed 2400/2400 cleanly in the 12th where stock C SQLite's `stock-explicit-returning` arm reported `oracle invalid on this host`).
+- Next-lever / retry condition: `autocommit` steady-state `tot_Ir` is now `2.94x` stock `3.54.1` (`87.8k` `user_Ir` + `100.6k` `kern_Ir`), `txn_1000x10_rows` is `1.82x` stock, `multiproc_8x500` is `2.04x` stock (`0.491x` throughput), and `autocommit_5k_inserts` is `3.49x` stock (down from `3.89x`). Note `origin/main` `361ff79d1` (`bd-ocljy` SIMD Fibonacci WAL checksum) also lands underneath this commit. Lever 5 must re-profile post-rebase `autocommit_5k_inserts` (both steady-state per-txn and the 5x auto-checkpoint/close checkpoint validation cost) to cut the remaining `~0.49x` gap below `3.00x` stock while preserving the `2 statx(.db) + 2 statx(-wal)` owner floor.
+
 ## 2026-12-05 - KEPT (LANDED; bd-w4pr1.9 v3: per-writer `SessionRowIdCache` / `SharedSessionRowIdCache` 64-rowid range reservation + sync hot `AUTOINCREMENT` `OP_NewRowid` + inline `autoinc_alloc_hot` — Callgrind `Ir/row`: `insert_select_normal` `-2.18%` [12,409.3 -> 12,138.9], `insert_select_autoinc` `-4.96%` [13,539.0 -> 12,867.3], `indexed_txn_normal` `-0.67%` [40,200.4 -> 39,929.8], `indexed_txn_autoinc` `-0.37%` [67,165.9 -> 66,917.5]; hardware `perf stat user_Ir/row`: `-1.89%`, `-4.28%`, `-0.91%`, `-0.52%`; controls within `<= +0.1%` kill line: `autocommit_1row` cg `+0.022%` / perf `+0.010%` [`tot_Ir -0.47%`], `direct_txn_plain` cg `+0.028%` / perf `+0.062%` [`tot_Ir -0.43%`]; live bundled SQLite `3.54.1` in same invocation; v2 rejected on control kill line)
 
 - Target: P1 `bd-w4pr1.9` (unblocks `bd-w4pr1.27` GATE 3) — wiring the previously dead `LocalRowIdCache` range reservation (`DEFAULT_RANGE_SIZE = 64`) into the concurrent implicit-rowid allocation hot path (`INSERT ... SELECT`, multi-row `VALUES`, multi-statement `BEGIN CONCURRENT`, both `Normal` and `AUTOINCREMENT` indexed tables), while protecting 1-row autocommit and direct-insert controls (`<= +0.1%` kill line).

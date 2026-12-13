@@ -305,6 +305,109 @@ fn test_prepared_cache_hits_on_repeated_insert() {
     });
 }
 
+/// bd-cc0yk: Literal-parameterized direct-simple INSERT counts exactly one
+/// prepared-cache miss on first template preparation and exactly one hit per
+/// reuse across execute(), query(), autocommit, explicit transactions, and
+/// file-backed WAL MRU paths (no under-counting and no double-counting).
+#[test]
+fn test_bd_cc0yk_literal_direct_insert_counts_prepared_cache_exactly_once() {
+    asupersync::test_utils::run_test(|| async {
+        let _profile_guard = HotPathProfileTestGuard::new();
+
+        // 1. :memory: execute() autocommit + explicit transaction.
+        let mem = Connection::open(":memory:").await.unwrap();
+        mem.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)")
+            .await
+            .unwrap();
+        reset_hot_path_profile();
+
+        mem.execute("INSERT INTO t VALUES(1, 'a')").await.unwrap();
+        let (_, _, _, _, h1, m1) = cache_snapshot();
+        assert_eq!(
+            (h1, m1),
+            (0, 1),
+            "first literal INSERT must count exactly 1 miss and 0 hits"
+        );
+
+        // Identical literal INSERT hitting PK constraint still reuses the cached template once.
+        let _ = mem.execute("INSERT INTO t VALUES(1, 'a')").await;
+        let (_, _, _, _, h2, m2) = cache_snapshot();
+        assert_eq!(
+            (h2, m2),
+            (1, 1),
+            "second identical literal INSERT must count exactly +1 hit"
+        );
+
+        // Distinct literals matching the same parameterized template reuse once.
+        mem.execute("INSERT INTO t VALUES(2, 'b')").await.unwrap();
+        let (_, _, _, _, h3, m3) = cache_snapshot();
+        assert_eq!(
+            (h3, m3),
+            (2, 1),
+            "distinct-literal INSERT matching cached template must count exactly +1 hit"
+        );
+
+        // Explicit transaction path (prepared cache + MRU raw-SQL match).
+        mem.execute("BEGIN").await.unwrap();
+        reset_hot_path_profile();
+        mem.execute("INSERT INTO t VALUES(3, 'c')").await.unwrap();
+        mem.execute("INSERT INTO t VALUES(4, 'd')").await.unwrap();
+        mem.execute("INSERT INTO t VALUES(5, 'e')").await.unwrap();
+        let (_, _, _, _, th, tm) = cache_snapshot();
+        assert_eq!(
+            (th, tm),
+            (3, 0),
+            "three in-transaction literal INSERTs must count exactly 3 hits and 0 misses"
+        );
+        mem.execute("COMMIT").await.unwrap();
+
+        // 2. File-backed WAL query() autocommit + explicit transaction (sync + MRU lanes).
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        let wal_conn = Connection::open(path).await.unwrap();
+        wal_conn.execute("PRAGMA journal_mode = WAL").await.unwrap();
+        wal_conn
+            .execute("PRAGMA synchronous = NORMAL")
+            .await
+            .unwrap();
+        wal_conn
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)")
+            .await
+            .unwrap();
+        reset_hot_path_profile();
+
+        let _ = wal_conn.query("INSERT INTO t VALUES(1, 'w1')").await.unwrap();
+        let (_, _, _, _, wh1, wm1) = cache_snapshot();
+        assert_eq!(
+            (wh1, wm1),
+            (0, 1),
+            "first file-backed WAL query() literal INSERT must count exactly 1 miss"
+        );
+
+        let _ = wal_conn.query("INSERT INTO t VALUES(2, 'w2')").await.unwrap();
+        let _ = wal_conn.query("INSERT INTO t VALUES(3, 'w3')").await.unwrap();
+        let _ = wal_conn.query("INSERT INTO t VALUES(4, 'w4')").await.unwrap();
+        let (_, _, _, _, wh2, wm2) = cache_snapshot();
+        assert_eq!(
+            (wh2, wm2),
+            (3, 1),
+            "three repeated file-backed WAL query() literal INSERTs must count exactly +3 hits"
+        );
+
+        wal_conn.execute("BEGIN").await.unwrap();
+        reset_hot_path_profile();
+        let _ = wal_conn.query("INSERT INTO t VALUES(5, 'w5')").await.unwrap();
+        let _ = wal_conn.query("INSERT INTO t VALUES(6, 'w6')").await.unwrap();
+        let (_, _, _, _, wth, wtm) = cache_snapshot();
+        assert_eq!(
+            (wth, wtm),
+            (2, 0),
+            "two in-transaction file-backed WAL query() literal INSERTs must count exactly 2 hits"
+        );
+        wal_conn.execute("COMMIT").await.unwrap();
+    });
+}
+
 /// T6: File-backed database has same invalidation behavior.
 #[test]
 fn test_file_backed_cache_invalidation() {

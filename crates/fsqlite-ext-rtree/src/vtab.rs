@@ -14,7 +14,7 @@ use std::sync::Arc;
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::vtab::{
     ColumnContext, ConstraintOp, ErasedVtabInstance, IndexInfo, TransactionalVtabState,
-    VirtualTable, VirtualTableCursor, VtabModuleFactory,
+    VirtualTable, VirtualTableCursor, VtabModuleFactory, VtabModuleMetadata,
 };
 use fsqlite_types::{SqliteValue, TypeAffinity, cx::Cx};
 
@@ -921,6 +921,13 @@ impl VtabModuleFactory for RtreeFactory {
 
     fn connect(&self, cx: &Cx, args: &[&str]) -> Result<Box<dyn ErasedVtabInstance>> {
         self.create(cx, args)
+    }
+
+    /// Stock's `rtreeInit` (rtree and rtree_i32) flags the module
+    /// `SQLITE_VTAB_INNOCUOUS`, so views and triggers read it with
+    /// `PRAGMA trusted_schema` OFF (bd-4xgk8).
+    fn module_metadata(&self, _args: &[&str]) -> VtabModuleMetadata {
+        VtabModuleMetadata::innocuous()
     }
 
     fn column_info(&self, args: &[&str]) -> Vec<(String, char)> {

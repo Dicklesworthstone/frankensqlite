@@ -3711,6 +3711,10 @@ fn normalize_expression_index_columns(expr: &mut Expr, index_table: &str) -> boo
             expr, type_name, ..
         } => {
             type_name.name.make_ascii_lowercase();
+            // A CAST's type as written (bd-eqzqs), folded like its words.
+            if let Some(source) = &mut type_name.source {
+                source.make_ascii_lowercase();
+            }
             if let Some(arg) = &mut type_name.arg1 {
                 arg.make_ascii_lowercase();
             }
@@ -5963,11 +5967,13 @@ fn collect_table_refs(expr: &Expr, out: &mut HashSet<String>) {
                 }
             }
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_table_refs(message, out);
+            }
+        }
         // Constant leaves and parser placeholders contain no column refs.
-        Expr::Literal(..)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Placeholder(..)
-        | Expr::Raise { .. } => {}
+        Expr::Literal(..) | Expr::BoundOuterValue { .. } | Expr::Placeholder(..) => {}
     }
 }
 
@@ -10327,6 +10333,7 @@ mod tests {
                 },
                 table: tbl(None),
                 constraint: None,
+                omitted_using: Vec::new(),
             }],
         );
         assert!(single_table_source_name_and_alias(&with_join).is_err());
@@ -10352,6 +10359,7 @@ mod tests {
                 join_type: jt,
                 table: tbl("b"),
                 constraint,
+                omitted_using: Vec::new(),
             }],
         };
         let inner = || JoinType {
@@ -10602,6 +10610,7 @@ mod tests {
                     right: Box::new(Expr::Column(ColumnRef::qualified("b", "k"), Span::ZERO)),
                     span: Span::ZERO,
                 })),
+                omitted_using: Vec::new(),
             }],
         };
         let tables = [
@@ -10649,6 +10658,7 @@ mod tests {
                     time_travel: None,
                 },
                 constraint: None,
+                omitted_using: Vec::new(),
             }],
         };
 
@@ -11301,6 +11311,7 @@ mod tests {
                         time_travel: None,
                     },
                     constraint: None,
+                    omitted_using: Vec::new(),
                 }],
             }),
             where_clause: None,
@@ -12904,6 +12915,7 @@ mod tests {
                 name: "text".to_owned(),
                 arg1: None,
                 arg2: None,
+                source: None,
             },
             span: Span::ZERO,
         };
@@ -12913,6 +12925,7 @@ mod tests {
                 name: "TEXT".to_owned(),
                 arg1: None,
                 arg2: None,
+                source: None,
             },
             span: Span::ZERO,
         };
@@ -13384,6 +13397,7 @@ mod tests {
                     time_travel: None,
                 },
                 constraint: None,
+                omitted_using: Vec::new(),
             }],
         };
         let table_hints = collect_table_index_hints(&from);

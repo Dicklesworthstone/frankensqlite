@@ -8,6 +8,7 @@
 //! deterministic (the plain form follows rowid order). Each scenario compares
 //! against rusqlite; the ordered-aggregate cases are isolated so a divergence
 //! (e.g. the ORDER-BY-in-aggregate syntax being unsupported) is clean.
+//! bd-s4967 adds the per-row separator over joins and FROM subqueries.
 #![recursion_limit = "512"]
 
 use fsqlite::Connection;
@@ -170,5 +171,150 @@ fn string_agg_ordered() {
             "string_agg_ordered",
         )
         .await;
+    });
+}
+
+/// bd-s4967: in `group_concat(X, SEP)` and `string_agg(X, SEP)` each value
+/// is preceded by its own row's separator, and a NULL separator adds nothing,
+/// as in stock's groupConcatStep. The join and FROM-subquery evaluators used
+/// the first row's separator for every gap and read a NULL one as ','. Every
+/// `k` case below pins stock's answer, which differs from that first-row
+/// output. The `c` cases (literal and default separators, in-aggregate ORDER
+/// BY, no rows, a single table) already matched and must stay so. Runs in
+/// memory and file-backed against live rusqlite.
+#[test]
+fn group_concat_per_row_separator_bd_s4967() {
+    asupersync::test_utils::run_test(|| async {
+        let setup_sql = [
+            "CREATE TABLE a(k, x)",
+            "CREATE TABLE b(k, s)",
+            "CREATE TABLE c(k, s)",
+            "INSERT INTO a VALUES (1,'p'),(2,'q'),(3,'r'),(4,NULL)",
+            "INSERT INTO b VALUES (1,'-'),(2,'+'),(3,NULL),(4,'*')",
+            "INSERT INTO c VALUES (1,1),(2,2.5),(3,X'2D')",
+        ];
+        let cases: [(&str, &[&[&str]]); 19] = [
+            (
+                "SELECT group_concat(x, s) FROM (SELECT 'a' AS x, '-' AS s \
+                 UNION ALL SELECT 'b', '+' UNION ALL SELECT 'c', '*')",
+                &[&["'a+b*c'"]],
+            ),
+            (
+                "SELECT group_concat(x, NULL) FROM (SELECT 'a' AS x UNION ALL SELECT 'b')",
+                &[&["'ab'"]],
+            ),
+            (
+                "SELECT string_agg(x, NULL) FROM \
+                 (SELECT 'a' AS x UNION ALL SELECT 'b' UNION ALL SELECT 'c')",
+                &[&["'abc'"]],
+            ),
+            (
+                "SELECT k, group_concat(x, s) FROM (SELECT 1 AS k, 'a' AS x, '-' AS s \
+                 UNION ALL SELECT 1, 'b', '+' UNION ALL SELECT 2, 'c', '*' \
+                 UNION ALL SELECT 2, 'd', NULL) GROUP BY k ORDER BY k",
+                &[&["1", "'a+b'"], &["2", "'cd'"]],
+            ),
+            // A NULL X row is skipped together with its separator.
+            (
+                "SELECT group_concat(x, s) FROM (SELECT 'p' AS x, '-' AS s \
+                 UNION ALL SELECT NULL, '+' UNION ALL SELECT 'r', '*')",
+                &[&["'p*r'"]],
+            ),
+            (
+                "SELECT group_concat(a.x, b.s) FROM a JOIN b ON a.k = b.k",
+                &[&["'p+qr'"]],
+            ),
+            (
+                "SELECT group_concat(a.x, NULL) FROM a JOIN b ON a.k = b.k",
+                &[&["'pqr'"]],
+            ),
+            (
+                "SELECT group_concat(a.x, b.s) FILTER (WHERE a.k > 1) \
+                 FROM a JOIN b ON a.k = b.k",
+                &[&["'qr'"]],
+            ),
+            (
+                "SELECT group_concat(x, s) FROM a JOIN b USING (k)",
+                &[&["'p+qr'"]],
+            ),
+            (
+                "SELECT group_concat(a.x, b.s) FROM a LEFT JOIN b ON a.k = b.k + 1",
+                &[&["'p-q+r'"]],
+            ),
+            // INTEGER, REAL and BLOB separators read as text.
+            (
+                "SELECT group_concat(a.x, c.s) FROM a JOIN c ON a.k = c.k",
+                &[&["'p2.5q-r'"]],
+            ),
+            (
+                "SELECT b.s IS NULL, group_concat(a.x, b.s || '|') FROM a JOIN b \
+                 ON a.k = b.k GROUP BY b.s IS NULL ORDER BY 1",
+                &[&["0", "'p+|q'"], &["1", "'r'"]],
+            ),
+            (
+                "SELECT string_agg(a.x, b.s) FROM a JOIN b ON a.k = b.k",
+                &[&["'p+qr'"]],
+            ),
+            (
+                "SELECT group_concat(a.x, ' / ') FROM a JOIN b ON a.k = b.k",
+                &[&["'p / q / r'"]],
+            ),
+            (
+                "SELECT group_concat(a.x) FROM a JOIN b ON a.k = b.k",
+                &[&["'p,q,r'"]],
+            ),
+            (
+                "SELECT group_concat(a.x, b.s ORDER BY a.k DESC) FROM a JOIN b ON a.k = b.k",
+                &[&["'r+q-p'"]],
+            ),
+            (
+                "SELECT group_concat(a.x, b.s), count(*) FROM a JOIN b ON a.k = b.k \
+                 WHERE a.k > 5",
+                &[&["NULL", "0"]],
+            ),
+            ("SELECT group_concat(s, s) FROM b", &[&["'-++**'"]]),
+            (
+                "SELECT group_concat(x, s) FROM (SELECT 'a' AS x, '-' AS s \
+                 UNION ALL SELECT 'b', '+') WHERE 0",
+                &[&["NULL"]],
+            ),
+        ];
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            for s in setup_sql {
+                fconn
+                    .execute(s)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+                rconn
+                    .execute_batch(s)
+                    .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+            }
+            for (q, stock) in cases {
+                let pinned: Vec<Vec<String>> = stock
+                    .iter()
+                    .map(|row| row.iter().map(|v| (*v).to_owned()).collect())
+                    .collect();
+                let expected =
+                    sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock `{q}`: {e}"));
+                assert_eq!(expected, pinned, "stock answer: {q}");
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                assert_eq!(frank, expected, "bd-s4967 (file_backed={file_backed}): {q}");
+            }
+        }
     });
 }

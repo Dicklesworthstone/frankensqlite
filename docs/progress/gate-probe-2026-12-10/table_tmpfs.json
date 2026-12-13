@@ -1,0 +1,1479 @@
+{
+ "C": [
+  {
+   "config": "bulk_separate",
+   "n": 16,
+   "profile": "release-perf",
+   "f_wps": 4332201.9066020595,
+   "c_wps": 2332918.9000112414,
+   "ratio": 1.856988,
+   "ci": [
+    1.819715,
+    1.943076
+   ],
+   "aa": 1.03558,
+   "aa_ci": [
+    0.936096,
+    1.0813
+   ],
+   "bench_gate": "FSQLITE_FASTER",
+   "verdict": ">=stock",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 3.693272,
+   "c_wall_ms": 6.858361,
+   "f_ins_row": 6605.4923125,
+   "c_ins_row": 3918.5976875,
+   "f_cpu_s": 0.03892306,
+   "c_cpu_s": 0.0115599155,
+   "f_cpu_wall": 7.278122369612974,
+   "c_cpu_wall": 1.5366852725253486,
+   "f_threads": [
+    [
+     16
+    ],
+    [
+     2,
+     3
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     16
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    4.19,
+    4.19
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:55Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3454715,
+    "writer_threads": 128,
+    "expected_writer_threads": 128,
+    "pool_threads": 0,
+    "exit_missing": 6,
+    "threads_without_counts": 1,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": 1108670903,
+    "main_task_clock_s": 0.199463804
+   }
+  },
+  {
+   "config": "bulk_separate",
+   "n": 1,
+   "profile": "release-perf",
+   "f_wps": 1135254.183411666,
+   "c_wps": 2184417.241168401,
+   "ratio": 0.492245,
+   "ci": [
+    0.323073,
+    0.558595
+   ],
+   "aa": 0.978604,
+   "aa_ci": [
+    0.926421,
+    1.062993
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 0.88086,
+   "c_wall_ms": 0.457788,
+   "f_ins_row": 6250.808,
+   "c_ins_row": 3828.26,
+   "f_cpu_s": 0.001994197,
+   "c_cpu_s": 0.0006979029999999999,
+   "f_cpu_wall": 1.9976779538345568,
+   "c_cpu_wall": 1.4538434297141904,
+   "f_threads": [
+    [
+     1
+    ],
+    [
+     0
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    4.29,
+    4.29
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:30:08Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3394326,
+    "writer_threads": 8,
+    "expected_writer_threads": 8,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "bulk_separate",
+   "n": 2,
+   "profile": "release-perf",
+   "f_wps": 1471945.4555891976,
+   "c_wps": 2380890.0243088873,
+   "ratio": 0.632909,
+   "ci": [
+    0.533225,
+    0.690754
+   ],
+   "aa": 1.03984,
+   "aa_ci": [
+    0.888603,
+    4.803587
+   ],
+   "bench_gate": "INCONCLUSIVE",
+   "verdict": "LOSS",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 1.358746,
+   "c_wall_ms": 0.8400219999999999,
+   "f_ins_row": 6500.64275,
+   "c_ins_row": 3842.635,
+   "f_cpu_s": 0.004992785,
+   "c_cpu_s": 0.001491154,
+   "f_cpu_wall": 3.1810184475795853,
+   "c_cpu_wall": 1.6084719207173195,
+   "f_threads": [
+    [
+     2
+    ],
+    [
+     0,
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     2
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.51,
+    3.51
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:33:38Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3438458,
+    "writer_threads": 16,
+    "expected_writer_threads": 16,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "bulk_separate",
+   "n": 4,
+   "profile": "release-perf",
+   "f_wps": 2397518.0892739836,
+   "c_wps": 2490061.5418710075,
+   "ratio": 0.951247,
+   "ci": [
+    0.834001,
+    1.119493
+   ],
+   "aa": 1.044762,
+   "aa_ci": [
+    0.878332,
+    2.274808
+   ],
+   "bench_gate": "INCONCLUSIVE",
+   "verdict": "~parity",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 1.668392,
+   "c_wall_ms": 1.606386,
+   "f_ins_row": 6638.429375,
+   "c_ins_row": 3870.4085,
+   "f_cpu_s": 0.0095017595,
+   "c_cpu_s": 0.0027458114999999996,
+   "f_cpu_wall": 4.578136364172936,
+   "c_cpu_wall": 1.5671308549924905,
+   "f_threads": [
+    [
+     4
+    ],
+    [
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     4
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.35,
+    3.35
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:03Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3443588,
+    "writer_threads": 32,
+    "expected_writer_threads": 32,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "bulk_separate",
+   "n": 8,
+   "profile": "release-perf",
+   "f_wps": 3649242.1436378197,
+   "c_wps": 2603110.8476184467,
+   "ratio": 1.400981,
+   "ci": [
+    1.241947,
+    1.655709
+   ],
+   "aa": 0.986508,
+   "aa_ci": [
+    0.931862,
+    1.080115
+   ],
+   "bench_gate": "FSQLITE_FASTER",
+   "verdict": ">=stock",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 2.1922360000000003,
+   "c_wall_ms": 3.073246,
+   "f_ins_row": 6977.5095625,
+   "c_ins_row": 3923.438,
+   "f_cpu_s": 0.019613412,
+   "c_cpu_s": 0.0055493439999999995,
+   "f_cpu_wall": 6.188663337696618,
+   "c_cpu_wall": 1.6580326237807912,
+   "f_threads": [
+    [
+     8
+    ],
+    [
+     1,
+     3
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     8
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.5,
+    3.5
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:26Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3448237,
+    "writer_threads": 64,
+    "expected_writer_threads": 64,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "bulk_shared",
+   "n": 16,
+   "profile": "release-perf",
+   "f_wps": 320942.2286136084,
+   "c_wps": 1577573.6857554067,
+   "ratio": 0.195938,
+   "ci": [
+    0.192144,
+    0.238712
+   ],
+   "aa": 1.011275,
+   "aa_ci": [
+    0.884421,
+    1.017575
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 579,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 49.853209,
+   "c_wall_ms": 10.142157000000001,
+   "f_ins_row": 24653.5776875,
+   "c_ins_row": 5491.80990625,
+   "f_cpu_s": 0.0989788375,
+   "c_cpu_s": 0.0146027465,
+   "f_cpu_wall": 2.197273586118147,
+   "c_cpu_wall": 1.3828070997956057,
+   "f_threads": [
+    [
+     16
+    ],
+    [
+     0,
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     16
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    4.19,
+    4.19
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:51Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3453434,
+    "writer_threads": 128,
+    "expected_writer_threads": 128,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "bulk_shared",
+   "n": 1,
+   "profile": "release-perf",
+   "f_wps": 1069916.9316494267,
+   "c_wps": 2152384.519189584,
+   "ratio": 0.49494,
+   "ci": [
+    0.362948,
+    0.571629
+   ],
+   "aa": 1.053436,
+   "aa_ci": [
+    0.945094,
+    1.076817
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "UNDECIDED(A/A)",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 0.934652,
+   "c_wall_ms": 0.464601,
+   "f_ins_row": 6248.0025,
+   "c_ins_row": 3826.53,
+   "f_cpu_s": 0.002190885,
+   "c_cpu_s": 0.000714304,
+   "f_cpu_wall": 2.0544076201800117,
+   "c_cpu_wall": 1.5559958219469772,
+   "f_threads": [
+    [
+     1
+    ],
+    [
+     0
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    4.4,
+    4.4
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:30:04Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3393599,
+    "writer_threads": 8,
+    "expected_writer_threads": 8,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "bulk_shared",
+   "n": 2,
+   "profile": "release-perf",
+   "f_wps": 1008425.90262942,
+   "c_wps": 2047288.2643294823,
+   "ratio": 0.441706,
+   "ci": [
+    0.329616,
+    0.56894
+   ],
+   "aa": 0.955853,
+   "aa_ci": [
+    0.802798,
+    1.548507
+   ],
+   "bench_gate": "INCONCLUSIVE",
+   "verdict": "LOSS",
+   "f_retried": 5,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 1.983289,
+   "c_wall_ms": 0.9769019999999999,
+   "f_ins_row": 9043.3445,
+   "c_ins_row": 3933.2805,
+   "f_cpu_s": 0.005745305500000001,
+   "c_cpu_s": 0.0014828135,
+   "f_cpu_wall": 1.800147137362096,
+   "c_cpu_wall": 1.6832364660075148,
+   "f_threads": [
+    [
+     2
+    ],
+    [
+     0,
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     2
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.64,
+    3.64
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:33:34Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3437573,
+    "writer_threads": 16,
+    "expected_writer_threads": 16,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "bulk_shared",
+   "n": 4,
+   "profile": "release-perf",
+   "f_wps": 562590.3572856646,
+   "c_wps": 2178969.674189559,
+   "ratio": 0.256407,
+   "ci": [
+    0.182751,
+    0.395898
+   ],
+   "aa": 1.171432,
+   "aa_ci": [
+    0.961067,
+    1.247709
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "UNDECIDED(A/A)",
+   "f_retried": 31,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 7.1099689999999995,
+   "c_wall_ms": 1.83573,
+   "f_ins_row": 16592.622375,
+   "c_ins_row": 4478.31,
+   "f_cpu_s": 0.0146231285,
+   "c_cpu_s": 0.0030338695,
+   "f_cpu_wall": 1.6390327001131162,
+   "c_cpu_wall": 1.525654245426172,
+   "f_threads": [
+    [
+     4
+    ],
+    [
+     0,
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     4
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.33,
+    3.38
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:33:56Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3442557,
+    "writer_threads": 32,
+    "expected_writer_threads": 32,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "bulk_shared",
+   "n": 8,
+   "profile": "release-perf",
+   "f_wps": 369048.88490726147,
+   "c_wps": 1835340.5841522012,
+   "ratio": 0.213149,
+   "ci": [
+    0.189232,
+    0.231882
+   ],
+   "aa": 1.001208,
+   "aa_ci": [
+    0.87008,
+    1.1747
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 150,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 21.677345,
+   "c_wall_ms": 4.358864,
+   "f_ins_row": 18096.1570625,
+   "c_ins_row": 4709.226625,
+   "f_cpu_s": 0.034315714,
+   "c_cpu_s": 0.0063713895,
+   "f_cpu_wall": 1.7401023690330186,
+   "c_cpu_wall": 1.4929870686776592,
+   "f_threads": [
+    [
+     8
+    ],
+    [
+     0
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     8
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.54,
+    3.54
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:23Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3447363,
+    "writer_threads": 64,
+    "expected_writer_threads": 64,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "onerow_separate",
+   "n": 16,
+   "profile": "release-perf",
+   "f_wps": 27985.847451996597,
+   "c_wps": 65750.03447767433,
+   "ratio": 0.42709,
+   "ci": [
+    0.409052,
+    0.467362
+   ],
+   "aa": 0.701444,
+   "aa_ci": [
+    0.540628,
+    1.083965
+   ],
+   "bench_gate": "INCONCLUSIVE",
+   "verdict": "UNDECIDED(A/A)",
+   "f_retried": 153,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 571.7175450000001,
+   "c_wall_ms": 243.34588,
+   "f_ins_row": 265090.71634375,
+   "c_ins_row": 16608.4615,
+   "f_cpu_s": 4.120789165,
+   "c_cpu_s": 0.2049513355,
+   "f_cpu_wall": 6.685373038444896,
+   "c_cpu_wall": 0.8164111469458409,
+   "f_threads": [
+    [
+     16
+    ],
+    [
+     18,
+     25
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     16
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    4.66,
+    4.61
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:35:22Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3461204,
+    "writer_threads": 128,
+    "expected_writer_threads": 128,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 1,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": 875152975,
+    "main_task_clock_s": 0.445831905
+   }
+  },
+  {
+   "config": "onerow_separate",
+   "n": 1,
+   "profile": "release-perf",
+   "f_wps": 17530.49034359235,
+   "c_wps": 81741.1385657798,
+   "ratio": 0.214463,
+   "ci": [
+    0.202208,
+    0.217747
+   ],
+   "aa": 0.996886,
+   "aa_ci": [
+    0.913591,
+    1.066741
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 57.04347,
+   "c_wall_ms": 12.233742000000001,
+   "f_ins_row": 76498.745,
+   "c_ins_row": 16627.4215,
+   "f_cpu_s": 0.0609975475,
+   "c_cpu_s": 0.0126106355,
+   "f_cpu_wall": 1.0330047709804082,
+   "c_cpu_wall": 1.026039505249319,
+   "f_threads": [
+    [
+     1
+    ],
+    [
+     0
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.88,
+    3.88
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:32:56Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3430301,
+    "writer_threads": 8,
+    "expected_writer_threads": 8,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "onerow_separate",
+   "n": 2,
+   "profile": "release-perf",
+   "f_wps": 12765.609570367282,
+   "c_wps": 66003.71871551615,
+   "ratio": 0.198025,
+   "ci": [
+    0.179631,
+    0.212242
+   ],
+   "aa": 1.005476,
+   "aa_ci": [
+    0.9875,
+    1.055803
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 156.670936,
+   "c_wall_ms": 30.301323,
+   "f_ins_row": 173020.1375,
+   "c_ins_row": 16581.9745,
+   "f_cpu_s": 0.29659359750000003,
+   "c_cpu_s": 0.025038559000000002,
+   "f_cpu_wall": 1.8089779451948667,
+   "c_cpu_wall": 0.8482445941579179,
+   "f_threads": [
+    [
+     2
+    ],
+    [
+     1,
+     3
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     2
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.35,
+    3.35
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:33:47Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3440921,
+    "writer_threads": 16,
+    "expected_writer_threads": 16,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "onerow_separate",
+   "n": 4,
+   "profile": "release-perf",
+   "f_wps": 18797.704726941793,
+   "c_wps": 61883.086543326346,
+   "ratio": 0.29962,
+   "ci": [
+    0.290462,
+    0.321171
+   ],
+   "aa": 0.956614,
+   "aa_ci": [
+    0.838258,
+    1.059462
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 212.791937,
+   "c_wall_ms": 64.638017,
+   "f_ins_row": 197127.424625,
+   "c_ins_row": 16474.460375,
+   "f_cpu_s": 0.716960436,
+   "c_cpu_s": 0.050044331,
+   "f_cpu_wall": 3.0827594976187753,
+   "c_cpu_wall": 0.7979101187875172,
+   "f_threads": [
+    [
+     4
+    ],
+    [
+     3,
+     8
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     4
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.29,
+    3.59
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:16Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3446398,
+    "writer_threads": 32,
+    "expected_writer_threads": 32,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "onerow_separate",
+   "n": 8,
+   "profile": "release-perf",
+   "f_wps": 24247.936606679497,
+   "c_wps": 65050.26991349152,
+   "ratio": 0.37987,
+   "ci": [
+    0.331877,
+    0.423618
+   ],
+   "aa": 1.076523,
+   "aa_ci": [
+    0.822012,
+    1.213901
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "UNDECIDED(A/A)",
+   "f_retried": 9,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 329.92498,
+   "c_wall_ms": 122.981811,
+   "f_ins_row": 222479.7545,
+   "c_ins_row": 16546.761375,
+   "f_cpu_s": 1.741789979,
+   "c_cpu_s": 0.100585641,
+   "f_cpu_wall": 4.814009678462117,
+   "c_cpu_wall": 0.7734061397452985,
+   "f_threads": [
+    [
+     8
+    ],
+    [
+     13,
+     14
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     8
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.69,
+    4.04
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:42Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3451875,
+    "writer_threads": 64,
+    "expected_writer_threads": 64,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "onerow_shared",
+   "n": 16,
+   "profile": "release-perf",
+   "f_wps": 14787.306413144905,
+   "c_wps": 59319.731111370435,
+   "ratio": 0.237836,
+   "ci": [
+    0.221233,
+    0.331087
+   ],
+   "aa": 1.001884,
+   "aa_ci": [
+    0.759758,
+    1.873038
+   ],
+   "bench_gate": "INCONCLUSIVE",
+   "verdict": "LOSS",
+   "f_retried": 6569,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 1082.009093,
+   "c_wall_ms": 269.724756,
+   "f_ins_row": 275949.771125,
+   "c_ins_row": 18722.782,
+   "f_cpu_s": 4.543544251,
+   "c_cpu_s": 0.2154581955,
+   "f_cpu_wall": 3.810331041100004,
+   "c_cpu_wall": 0.6283600175389332,
+   "f_threads": [
+    [
+     16
+    ],
+    [
+     14,
+     24
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     16
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    4.16,
+    4.43
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:35:03Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3457936,
+    "writer_threads": 128,
+    "expected_writer_threads": 128,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 1,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": 987997611,
+    "main_task_clock_s": 0.318756625
+   }
+  },
+  {
+   "config": "onerow_shared",
+   "n": 1,
+   "profile": "release-perf",
+   "f_wps": 17776.323121505277,
+   "c_wps": 81205.18235232736,
+   "ratio": 0.21902,
+   "ci": [
+    0.216658,
+    0.227187
+   ],
+   "aa": 1.016299,
+   "aa_ci": [
+    0.936653,
+    1.061524
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 0,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 56.254603,
+   "c_wall_ms": 12.314485,
+   "f_ins_row": 76494.286,
+   "c_ins_row": 16626.493,
+   "f_cpu_s": 0.0603164555,
+   "c_cpu_s": 0.012518722999999999,
+   "f_cpu_wall": 1.0290902188439812,
+   "c_cpu_wall": 1.0169890236031323,
+   "f_threads": [
+    [
+     1
+    ],
+    [
+     0
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    4.18,
+    4.41
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:30:15Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3395505,
+    "writer_threads": 8,
+    "expected_writer_threads": 8,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "onerow_shared",
+   "n": 2,
+   "profile": "release-perf",
+   "f_wps": 15888.786628658148,
+   "c_wps": 64968.60814307439,
+   "ratio": 0.245459,
+   "ci": [
+    0.217163,
+    0.264456
+   ],
+   "aa": 1.03514,
+   "aa_ci": [
+    0.99952,
+    1.183234
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 81,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 125.87493599999999,
+   "c_wall_ms": 30.784098,
+   "f_ins_row": 81873.98075,
+   "c_ins_row": 17859.04975,
+   "f_cpu_s": 0.12552207799999998,
+   "c_cpu_s": 0.0254365665,
+   "f_cpu_wall": 1.0707155935671495,
+   "c_cpu_wall": 0.8369982395985394,
+   "f_threads": [
+    [
+     2
+    ],
+    [
+     0,
+     1
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     2
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.47,
+    3.47
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:33:42Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3439391,
+    "writer_threads": 16,
+    "expected_writer_threads": 16,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "onerow_shared",
+   "n": 4,
+   "profile": "release-perf",
+   "f_wps": 13277.812646604687,
+   "c_wps": 61726.58803491509,
+   "ratio": 0.212205,
+   "ci": [
+    0.18157,
+    0.238709
+   ],
+   "aa": 1.050361,
+   "aa_ci": [
+    0.897228,
+    1.401897
+   ],
+   "bench_gate": "INCONCLUSIVE",
+   "verdict": "UNDECIDED(A/A)",
+   "f_retried": 492,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 301.254439,
+   "c_wall_ms": 64.801897,
+   "f_ins_row": 194153.158875,
+   "c_ins_row": 17961.692375,
+   "f_cpu_s": 0.6676000495000001,
+   "c_cpu_s": 0.051380342999999995,
+   "f_cpu_wall": 2.047933105490976,
+   "c_cpu_wall": 0.7776557445585934,
+   "f_threads": [
+    [
+     4
+    ],
+    [
+     0,
+     4
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     4
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.32,
+    3.32
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:06Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3444756,
+    "writer_threads": 32,
+    "expected_writer_threads": 32,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  },
+  {
+   "config": "onerow_shared",
+   "n": 8,
+   "profile": "release-perf",
+   "f_wps": 14464.89530920821,
+   "c_wps": 68184.74140889944,
+   "ratio": 0.228147,
+   "ci": [
+    0.204817,
+    0.24823
+   ],
+   "aa": 1.046613,
+   "aa_ci": [
+    0.800894,
+    1.176438
+   ],
+   "bench_gate": "FSQLITE_SLOWER",
+   "verdict": "LOSS",
+   "f_retried": 2053,
+   "f_failed": 0,
+   "c_retried": 0,
+   "c_failed": 0,
+   "f_wall_ms": 553.063111,
+   "c_wall_ms": 117.32830299999999,
+   "f_ins_row": 225950.035625,
+   "c_ins_row": 18457.9941875,
+   "f_cpu_s": 1.669765817,
+   "c_cpu_s": 0.1040297965,
+   "f_cpu_wall": 2.8701758253570926,
+   "c_cpu_wall": 0.8457990890946323,
+   "f_threads": [
+    [
+     8
+    ],
+    [
+     7,
+     9
+    ],
+    [
+     0
+    ]
+   ],
+   "c_threads": [
+    [
+     8
+    ],
+    [
+     0
+    ]
+   ],
+   "load": [
+    3.5,
+    3.46
+   ],
+   "gate_ok": true,
+   "rc": 0,
+   "bin_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "self_sha256": "6d89f8df4fdeca61d2ee878f37c4952894d88370ce04e82abadf749b4145fd78",
+   "start_utc": "2026-12-10T22:34:30Z",
+   "settings_c": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"sqlite_wal_single_writer\" }",
+   "settings_f": "EffectiveSettings { page_size_bytes: 4096, journal_mode: \"wal\", synchronous: \"normal\", cache_size: -64000, busy_timeout_ms: 5000, wal_autocheckpoint_pages: 1000, concurrent_mode: \"fsqlite_mvcc_on\" }",
+   "attribution": {
+    "main_pid": 3449679,
+    "writer_threads": 64,
+    "expected_writer_threads": 64,
+    "pool_threads": 0,
+    "exit_missing": 0,
+    "threads_without_counts": 0,
+    "pool_ins_u": 0,
+    "pool_task_clock_s": 0.0,
+    "main_ins_u": null,
+    "main_task_clock_s": 0.0
+   }
+  }
+ ],
+ "D": []
+}

@@ -173,6 +173,59 @@ fn json_group_array_grouped() {
 }
 
 #[test]
+fn grouped_aggregates_keep_each_rows_extra_arguments() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("grouped.db");
+        for path in [file.to_str().unwrap(), ":memory:"] {
+            let f = Connection::open(path).await.unwrap();
+            let r = rusqlite::Connection::open_in_memory().unwrap();
+            for (table, layout) in [("t", ""), ("w", " WITHOUT ROWID")] {
+                for sql in [
+                    format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, g TEXT, k TEXT, v INTEGER){layout}"),
+                    format!("INSERT INTO {table} VALUES (1,'a','a',10),(2,'b','b',20),\
+                             (3,'a','c',30),(4,'a','d',NULL),(5,'b','e',50)"),
+                ] {
+                    f.execute(&sql).await.unwrap();
+                    r.execute(&sql, []).unwrap();
+                }
+
+                // bd-7xuxu: exercise the grouping sorter with interleaved groups,
+                // multiple independent arguments and a row skipped by FILTER.
+                for query in [
+                    "SELECT g, json_group_object(k,v), jsonb_group_object(k,v+1), \
+                     group_concat(k,v), string_agg(k,'/'||id) FROM src GROUP BY g ORDER BY g",
+                    "SELECT g, json_group_object(k,abs(CASE WHEN id=1 THEN -9223372036854775808 \
+                     ELSE v END)) FILTER (WHERE id>1) FROM src GROUP BY g ORDER BY g",
+                    "SELECT g, group_concat(id,k), group_concat(k,'|'), group_concat(k,NULL) \
+                     FROM src GROUP BY g ORDER BY g",
+                    "SELECT json_group_object(k,v) FROM src GROUP BY NULL",
+                    "SELECT json_group_object(k,v), group_concat(k,v) FROM src",
+                ] {
+                    let sql = query.replace("src", table);
+                    assert_eq!(fq(&f, &sql).await, rq(&r, &sql), "{path}: {sql}");
+                }
+            }
+
+            // The index orders the groups and supplies g and k, but not v.
+            // Each group also appears in increasing k order in the table.
+            for sql in ["CREATE INDEX t_gk ON t(g,k)", "CREATE INDEX t_gkv ON t(g,k,v)"] {
+                f.execute(sql).await.unwrap();
+                r.execute(sql, []).unwrap();
+            }
+            for index in ["t_gk", "t_gkv"] {
+                let sql = format!(
+                    "SELECT g, json_group_object(k,v), group_concat(k,v) \
+                     FROM t INDEXED BY {index} GROUP BY g ORDER BY g LIMIT 2"
+                );
+                assert_eq!(fq(&f, &sql).await, rq(&r, &sql), "{path}: {sql}");
+            }
+            f.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn json_group_array_empty_set() {
     asupersync::test_utils::run_test(|| async {
         // Aggregate over zero rows: stock returns a single NULL row. Whatever

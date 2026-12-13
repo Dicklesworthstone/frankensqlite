@@ -25,7 +25,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -44,8 +44,8 @@ use crate::namespace::{DatabaseNamespaceBinding, NamespaceOpenIntent, PendingNam
 use crate::shm::{
     SHM_READ_MARK_OFFSET, SHM_SEGMENT_SIZE, SQLITE_SHM_EXCLUSIVE, SQLITE_SHM_LOCK,
     SQLITE_SHM_SHARED, SQLITE_SHM_UNLOCK, ShmRegion, WAL_CKPT_LOCK, WAL_NREADER, WAL_NREADER_USIZE,
-    WAL_READ_MARK_NOT_USED, WAL_RECOVER_LOCK, WAL_TOTAL_LOCKS, WAL_WRITE_LOCK, wal_lock_byte,
-    wal_read_lock_slot,
+    WAL_READ_LOCK_BASE, WAL_READ_MARK_NOT_USED, WAL_RECOVER_LOCK, WAL_TOTAL_LOCKS, WAL_WRITE_LOCK,
+    wal_lock_byte, wal_read_lock_slot,
 };
 use crate::traits::{
     FileIdentity, ForeignWalParticipation, MAX_MMAP_SIZE, ReadOnlyMmapView, SyncKind, Vfs, VfsFile,
@@ -53,6 +53,8 @@ use crate::traits::{
     WalHeaderLockGuard, yield_once,
 };
 
+#[cold]
+#[inline(never)]
 fn checkpoint_or_abort(cx: &Cx) -> Result<()> {
     cx.checkpoint().map_err(|_| FrankenError::Abort)
 }
@@ -91,6 +93,7 @@ const fn sync_writes_data_only(data_only_requested: bool) -> bool {
 /// A deadline, budget or e-process decision that has not been published yet
 /// is still seen before the first wait: the lock loop takes a full checkpoint
 /// before every backoff sleep and at the top of every retry.
+#[inline]
 pub(crate) fn checkpoint_or_abort_if_cancel_published(cx: &Cx) -> Result<()> {
     if cx.published_cancel_requested() {
         checkpoint_or_abort(cx)
@@ -600,11 +603,25 @@ enum FileLockStyle {
 /// byte-range `F_SETLK`. The non-Linux backend can fall back to whole-file
 /// `flock(2)` on EINVAL/ENOTSUP (e.g. AFP/SMB mounts or pre-10.12 Darwin),
 /// forfeiting byte-range writer concurrency.
+#[inline]
 fn fcntl_setlk(file: &impl AsFd, flock: &libc::flock) -> nix::Result<FileLockStyle> {
     #[cfg(target_os = "linux")]
     {
-        nix::fcntl::fcntl(file.as_fd(), nix::fcntl::FcntlArg::F_OFD_SETLK(flock))
-            .map(|_| FileLockStyle::ByteRange)
+        // SAFETY: `F_OFD_SETLK` takes `const struct flock *`, and `flock` is
+        // a fully-initialized `libc::flock` that outlives the call (`bd-ih8ak`
+        // Lever 5 v16 C37).
+        let ret = unsafe {
+            libc::fcntl(
+                file.as_fd().as_raw_fd(),
+                libc::F_OFD_SETLK,
+                std::ptr::from_ref(flock),
+            )
+        };
+        if ret == -1 {
+            Err(nix::errno::Errno::last())
+        } else {
+            Ok(FileLockStyle::ByteRange)
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -635,10 +652,24 @@ fn fcntl_setlk(file: &impl AsFd, flock: &libc::flock) -> nix::Result<FileLockSty
 
 /// `F_GETLK`-family probe, mirroring [`fcntl_setlk`]'s platform split so a
 /// query observes the same OFD lock space it will later contend for.
+#[inline]
 fn fcntl_getlk(file: &impl AsFd, flock: &mut libc::flock) -> nix::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        nix::fcntl::fcntl(file.as_fd(), nix::fcntl::FcntlArg::F_OFD_GETLK(flock)).map(|_| ())
+        // SAFETY: `F_OFD_GETLK` fills `flock` in place; `flock` is a valid
+        // mutable `libc::flock` that outlives the call.
+        let ret = unsafe {
+            libc::fcntl(
+                file.as_fd().as_raw_fd(),
+                libc::F_OFD_GETLK,
+                std::ptr::from_mut(flock),
+            )
+        };
+        if ret == -1 {
+            Err(nix::errno::Errno::last())
+        } else {
+            Ok(())
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -838,8 +869,20 @@ fn posix_wal_header_lock_byte_range(
         let res = {
             #[cfg(target_os = "linux")]
             {
-                nix::fcntl::fcntl(file.as_fd(), nix::fcntl::FcntlArg::F_OFD_SETLK(&flock))
-                    .map(|_| ())
+                // SAFETY: `F_OFD_SETLK` accepts `const struct flock *` and
+                // `flock` is fully initialized and outlives the call.
+                let ret = unsafe {
+                    libc::fcntl(
+                        file.as_fd().as_raw_fd(),
+                        libc::F_OFD_SETLK,
+                        std::ptr::from_ref(&flock),
+                    )
+                };
+                if ret == -1 {
+                    Err(nix::errno::Errno::last())
+                } else {
+                    Ok(())
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1041,7 +1084,20 @@ impl InodeInfo {
             && !self.deferred_close_files.is_empty()
             && process_holds_classic_lock(&self.file) == Some(false)
         {
+            self.clear_deferred_close_files();
+        }
+    }
+
+    fn push_deferred_close_file(&mut self, file: Arc<File>) {
+        self.deferred_close_files.push(file);
+        DEFERRED_CLOSE_FILES_TOTAL.fetch_add(1, Ordering::Release);
+    }
+
+    fn clear_deferred_close_files(&mut self) {
+        let len = self.deferred_close_files.len();
+        if len > 0 {
             self.deferred_close_files.clear();
+            DEFERRED_CLOSE_FILES_TOTAL.fetch_sub(len, Ordering::Release);
         }
     }
 
@@ -1054,10 +1110,25 @@ impl InodeInfo {
         if process_holds_classic_lock(&self.file) == Some(false) {
             drop(file);
         } else {
-            self.deferred_close_files.push(file);
+            self.push_deferred_close_file(file);
         }
     }
 }
+
+impl Drop for InodeInfo {
+    fn drop(&mut self) {
+        let len = self.deferred_close_files.len();
+        if len > 0 {
+            DEFERRED_CLOSE_FILES_TOTAL.fetch_sub(len, Ordering::Release);
+        }
+    }
+}
+
+/// Process-wide count of descriptors currently parked in any
+/// `InodeInfo::deferred_close_files` (`bd-w4pr1.13.10`). When zero (every
+/// ordinary cold open), `InodeTable::reuse_retained_file` cannot possibly hit
+/// and skips its 5-syscall `O_PATH` + `faccessat2` + `statx`x2 + `close` probe.
+static DEFERRED_CLOSE_FILES_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 const INODE_TABLE_SHARDS: usize = 16;
 
@@ -1106,6 +1177,9 @@ impl InodeTable {
         use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl, open};
         use nix::sys::stat::Mode;
 
+        if DEFERRED_CLOSE_FILES_TOTAL.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let witness = File::from(open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()).ok()?);
         if !witness.metadata().ok()?.is_file() {
             return None;
@@ -1165,6 +1239,9 @@ impl InodeTable {
         use nix::fcntl::{AT_FDCWD, AtFlags, FcntlArg, OFlag, fcntl};
         use std::os::unix::fs::MetadataExt;
 
+        if DEFERRED_CLOSE_FILES_TOTAL.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         // Follows symlinks exactly as the ordinary open does.
         let path_key = || {
             let meta = std::fs::metadata(path).ok()?;
@@ -1253,7 +1330,7 @@ impl InodeTable {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(next_ref) = info.n_ref.checked_add(1) else {
                     if info.has_lock_claims() {
-                        info.deferred_close_files.push(opened);
+                        info.push_deferred_close_file(opened);
                     } else {
                         info.close_or_defer_redundant(opened);
                     }
@@ -1264,7 +1341,7 @@ impl InodeTable {
                 info.n_ref = next_ref;
                 let canonical = Arc::clone(&info.file);
                 if info.has_lock_claims() {
-                    info.deferred_close_files.push(opened);
+                    info.push_deferred_close_file(opened);
                 } else {
                     // Keep the inode mutex held while the redundant descriptor
                     // closes, so no thread can establish a record lock in the
@@ -1413,7 +1490,7 @@ impl InodeTable {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if current_guard.has_lock_claims() {
-                    current_guard.deferred_close_files.push(file);
+                    current_guard.push_deferred_close_file(file);
                 } else {
                     current_guard.close_or_defer_redundant(file);
                 }
@@ -1485,7 +1562,7 @@ fn global_inode_table() -> &'static InodeTable {
 /// canonical descriptor names, with no path race. Anywhere that is not
 /// available, or names another inode, the canonical descriptor is mapped as
 /// before.
-fn shm_mapping_description(file: &Arc<File>) -> Arc<File> {
+fn shm_mapping_description(file: &Arc<File>, known_canonical: Option<InodeKey>) -> Arc<File> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd as _;
@@ -1493,14 +1570,16 @@ fn shm_mapping_description(file: &Arc<File>) -> Arc<File> {
             .read(true)
             .write(true)
             .open(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let canonical = known_canonical.map_or_else(|| inode_key_from_file(file), Ok);
         if let Ok(reopened) = reopened
-            && let (Ok(mapped), Ok(canonical)) =
-                (inode_key_from_file(&reopened), inode_key_from_file(file))
+            && let (Ok(mapped), Ok(canonical)) = (inode_key_from_file(&reopened), canonical)
             && mapped == canonical
         {
             return Arc::new(reopened);
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = known_canonical;
     Arc::clone(file)
 }
 
@@ -1539,13 +1618,13 @@ struct ShmInfo {
 }
 
 impl ShmInfo {
-    fn new(file: Arc<File>) -> Self {
+    fn new_with_inode(file: Arc<File>, known_canonical: Option<InodeKey>) -> Self {
         // Slots 0..WAL_TOTAL_LOCKS are the 8 legacy WAL lock bytes (120-127).
         // Slot WAL_TOTAL_LOCKS is the DMS ("deadman switch") byte (128) used by
         // SQLite to coordinate first-opener truncation of `*-shm`.
         let slot_count =
             usize::try_from(WAL_TOTAL_LOCKS.saturating_add(1)).expect("WAL lock count fits usize");
-        let map_file = shm_mapping_description(&file);
+        let map_file = shm_mapping_description(&file, known_canonical);
         Self {
             file,
             map_file,
@@ -1727,11 +1806,12 @@ impl ShmTable {
                     FrankenError::Io(error)
                 }
             })?;
-            if let Some(create_mode) = create_mode {
-                apply_create_file_mode(&file, create_mode);
-            }
+            let created_inode = create_mode.and_then(|mode| apply_create_file_mode(&file, mode));
 
-            let info = Arc::new(Mutex::new(ShmInfo::new(Arc::new(file))));
+            let info = Arc::new(Mutex::new(ShmInfo::new_with_inode(
+                Arc::new(file),
+                created_inode,
+            )));
             map.insert(path, Arc::clone(&info));
             info
         };
@@ -1879,10 +1959,11 @@ fn sidecar_create_mode(path: &Path) -> Option<CreateFileMode> {
 /// requested bits, so a still-empty file gets the exact mode, and a root
 /// process hands the file to the owning database's user so that user can
 /// reopen it. Both are best effort, as in stock.
-fn apply_create_file_mode(file: &File, create_mode: CreateFileMode) {
+fn apply_create_file_mode(file: &File, create_mode: CreateFileMode) -> Option<InodeKey> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    if let Ok(metadata) = file.metadata()
+    let metadata = file.metadata().ok();
+    if let Some(ref metadata) = metadata
         && metadata.len() == 0
         && metadata.mode() & 0o777 != create_mode.mode
     {
@@ -1894,6 +1975,7 @@ fn apply_create_file_mode(file: &File, create_mode: CreateFileMode) {
     {
         let _ = std::os::unix::fs::fchown(file, Some(uid), Some(gid));
     }
+    metadata.map(|meta| FileIdentity::from_unix_parts(meta.dev(), meta.ino()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2358,21 +2440,23 @@ impl Vfs for UnixVfs {
                     FrankenError::Io(e)
                 }
             })?;
-            if let Some(create_mode) = create_mode {
-                apply_create_file_mode(&file, create_mode);
-            }
+            let created_inode_key =
+                create_mode.and_then(|mode| apply_create_file_mode(&file, mode));
 
             // Derive identity from the descriptor actually opened, never from
             // a path stat that could race a rename to a different inode.
-            let inode_key = match inode_key_from_file(&file) {
-                Ok(key) => key,
-                Err(error) => {
-                    // Closing an ordinary fd with unknown identity could erase
-                    // a live inode's POSIX locks. Fail closed in this exceptional
-                    // case rather than silently unlocking a database generation.
-                    std::mem::forget(file);
-                    return Err(error);
-                }
+            let inode_key = match created_inode_key {
+                Some(key) => key,
+                None => match inode_key_from_file(&file) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        // Closing an ordinary fd with unknown identity could erase
+                        // a live inode's POSIX locks. Fail closed in this exceptional
+                        // case rather than silently unlocking a database generation.
+                        std::mem::forget(file);
+                        return Err(error);
+                    }
+                },
             };
             global_inode_table().register_opened_file(inode_key, file)?
         };
@@ -2453,12 +2537,21 @@ impl Vfs for UnixVfs {
     }
 
     fn path_file_identity(&self, _cx: &Cx, path: &Path) -> Result<Option<FileIdentity>> {
-        use std::os::unix::fs::MetadataExt;
         // `stat` follows symlinks exactly as `open` does, and opens no
         // descriptor, so it cannot disturb this process's fcntl locks.
-        Ok(fs::metadata(path)
-            .ok()
-            .map(|meta| FileIdentity::from_unix_parts(meta.dev(), meta.ino())))
+        #[cfg(target_os = "linux")]
+        {
+            Ok(statx_path_identity_and_size(path, true)
+                .ok()
+                .map(|(identity, _, _)| identity))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(fs::metadata(path)
+                .ok()
+                .map(|meta| FileIdentity::from_unix_parts(meta.dev(), meta.ino())))
+        }
     }
 
     fn path_file_identity_and_size(
@@ -2466,13 +2559,22 @@ impl Vfs for UnixVfs {
         _cx: &Cx,
         path: &Path,
     ) -> Result<Option<(FileIdentity, Option<u64>)>> {
-        use std::os::unix::fs::MetadataExt;
-        Ok(fs::metadata(path).ok().map(|meta| {
-            (
-                FileIdentity::from_unix_parts(meta.dev(), meta.ino()),
-                Some(meta.len()),
-            )
-        }))
+        #[cfg(target_os = "linux")]
+        {
+            Ok(statx_path_identity_and_size(path, true)
+                .ok()
+                .map(|(identity, size, _)| (identity, Some(size))))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(fs::metadata(path).ok().map(|meta| {
+                (
+                    FileIdentity::from_unix_parts(meta.dev(), meta.ino()),
+                    Some(meta.len()),
+                )
+            }))
+        }
     }
 
     fn probe_foreign_wal_participation(
@@ -2980,7 +3082,16 @@ impl UnixFile {
             .as_ref()
             .ok_or_else(|| FrankenError::internal("unix file is closed"))?;
         let total = read_once_at(|chunk, off| file.read_at(chunk, off), buf, offset, "read")?;
-        buf[total..].fill(0);
+        if total < buf.len() {
+            let tail = &mut buf[total..];
+            if tail.len() <= 8 {
+                for byte in tail {
+                    *byte = 0;
+                }
+            } else {
+                tail.fill(0);
+            }
+        }
         if buf.len() <= INLINE_IO_MAX_BYTES {
             checkpoint_or_abort_if_cancel_published(cx)?;
         } else {
@@ -2998,7 +3109,11 @@ impl UnixFile {
             .as_ref()
             .ok_or_else(|| FrankenError::internal("unix file is closed"))?;
         write_full_at(|chunk, off| file.write_at(chunk, off), buf, offset, "write")?;
-        checkpoint_or_abort(cx)
+        if buf.len() <= INLINE_IO_MAX_BYTES {
+            checkpoint_or_abort_if_cancel_published(cx)
+        } else {
+            checkpoint_or_abort(cx)
+        }
     }
 
     /// Attempt to satisfy a read directly from the active read-only database
@@ -3331,6 +3446,14 @@ impl UnixFile {
     /// WAL WRITE lock or rewrites the live index to get it. Only a storage
     /// failure (ENOSPC, EDQUOT, EIO, EFBIG) is returned.
     fn ensure_wal_shm_backing(info: &mut ShmInfo, target_len: u64) -> Result<()> {
+        Self::ensure_wal_shm_backing_with_known_len(info, target_len, None)
+    }
+
+    fn ensure_wal_shm_backing_with_known_len(
+        info: &mut ShmInfo,
+        target_len: u64,
+        known_len: Option<u64>,
+    ) -> Result<()> {
         let target_len = if info.backing_check_required {
             target_len.max(info.cached_mapping_extent())
         } else {
@@ -3342,7 +3465,9 @@ impl UnixFile {
         // existing sparse fallback remains valid where preallocation is not
         // supported; only successful admission clears the retry obligation.
         info.backing_check_required = true;
-        crate::unix_shm::ensure_shm_backing_or_sparse(&info.file, target_len)?;
+        crate::unix_shm::ensure_shm_backing_or_sparse_with_known_len(
+            &info.file, target_len, known_len,
+        )?;
         info.backing_check_required = false;
         Ok(())
     }
@@ -3583,11 +3708,33 @@ impl UnixFile {
         self.lock(cx, main_level)?;
         checkpoint_or_abort(cx)?;
         if wal_mode {
-            for &slot in wal_slots {
-                if self.acquire_external_wal_slot(cx, slot)?
-                    && let Some(attempt) = self.external_maintenance_attempt.as_mut()
+            let contiguous_range =
+                wal_slots.len() > 1 && wal_slots.windows(2).all(|pair| pair[1] == pair[0] + 1);
+            let mut acquired_via_range = false;
+            if contiguous_range {
+                checkpoint_or_abort(cx)?;
+                let shm_info = self.ensure_shm_info(cx)?;
+                let mut info = shm_info
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let count = u32::try_from(wal_slots.len()).expect("WAL slot count fits u32");
+                if let Some(mask) =
+                    self.acquire_shm_exclusive_range(&mut info, wal_slots[0], count)?
                 {
-                    attempt.record_acquired_slot(slot);
+                    if let Some(attempt) = self.external_maintenance_attempt.as_mut() {
+                        attempt.newly_acquired_wal_slots |= mask;
+                    }
+                    acquired_via_range = true;
+                }
+            }
+            if !acquired_via_range {
+                for &slot in wal_slots {
+                    checkpoint_or_abort(cx)?;
+                    if self.acquire_external_wal_slot(cx, slot)?
+                        && let Some(attempt) = self.external_maintenance_attempt.as_mut()
+                    {
+                        attempt.record_acquired_slot(slot);
+                    }
                 }
             }
         }
@@ -4063,6 +4210,64 @@ impl UnixFile {
         Ok(true)
     }
 
+    /// Fast-path contiguous SHM exclusive lock acquisition (bd-w4pr1.13.10).
+    ///
+    /// When every slot in `start_slot..start_slot + count` is currently unowned
+    /// in-process (no exclusive owner, no foreign shared holders), acquires all
+    /// `count` contiguous SHM lock bytes in a single `fcntl(F_OFD_SETLK)`
+    /// syscall. Returns `Ok(Some(mask))` with the bitmask of newly acquired
+    /// slots on success, or `Ok(None)` if any slot is already owned/contended
+    /// in-process or blocked by a peer process — in which case the caller falls
+    /// back to per-slot acquisition so pre-owned claims and exact partial-prefix
+    /// semantics are preserved unchanged.
+    fn acquire_shm_exclusive_range(
+        &self,
+        info: &mut ShmInfo,
+        start_slot: u32,
+        count: u32,
+    ) -> Result<Option<u8>> {
+        if count <= 1 || start_slot.saturating_add(count) > WAL_TOTAL_LOCKS {
+            return Ok(None);
+        }
+        let Some(start_byte) = wal_lock_byte(start_slot) else {
+            return Ok(None);
+        };
+        for offset in 0..count {
+            let slot_idx = usize::try_from(start_slot + offset).expect("slot index must fit usize");
+            let slot_state = &info.slots[slot_idx];
+            if slot_state.exclusive_owner.is_some() {
+                return Ok(None);
+            }
+            let shared_from_others = slot_state
+                .shared_holders
+                .iter()
+                .any(|(owner, holder_count)| *owner != self.shm_owner_id && *holder_count > 0);
+            if shared_from_others {
+                return Ok(None);
+            }
+        }
+
+        if !posix_lock(&*info.file, libc::F_WRLCK, start_byte, u64::from(count))? {
+            return Ok(None);
+        }
+
+        let mut mask = 0_u8;
+        for offset in 0..count {
+            let slot = start_slot + offset;
+            let slot_idx = usize::try_from(slot).expect("slot index must fit usize");
+            info.slots[slot_idx].exclusive_owner = Some(self.shm_owner_id);
+            mask |= 1_u8 << slot;
+        }
+        lock_debug!(
+            start_slot,
+            count,
+            start_byte,
+            requested_mode = "exclusive-range",
+            "acquired contiguous shm exclusive lock range"
+        );
+        Ok(Some(mask))
+    }
+
     fn release_shm_shared_slot(&self, info: &mut ShmInfo, slot: u32) -> Result<()> {
         let Some(lock_byte) = wal_lock_byte(slot) else {
             error!(slot, "invalid SHM slot for shared unlock");
@@ -4165,6 +4370,53 @@ impl UnixFile {
             "released shm exclusive lock"
         );
         Ok(())
+    }
+
+    /// Fast-path contiguous SHM exclusive lock release (bd-w4pr1.13.10).
+    ///
+    /// When every slot in `start_slot..start_slot + count` is exclusively owned
+    /// by this handle with no `shared_holders` needing downgrade to `F_RDLCK`,
+    /// unlocks all `count` contiguous SHM lock bytes in a single
+    /// `fcntl(F_OFD_SETLK, F_UNLCK)` syscall before clearing in-memory owners.
+    /// Returns `Ok(true)` on release, `Ok(false)` if any slot needs per-slot
+    /// handling (shared downgrade or ownership mismatch), or `Err` if the OS
+    /// unlock itself failed (leaving in-memory state untouched for retry).
+    fn release_shm_exclusive_range(
+        &self,
+        info: &mut ShmInfo,
+        start_slot: u32,
+        count: u32,
+    ) -> Result<bool> {
+        if count <= 1 || start_slot.saturating_add(count) > WAL_TOTAL_LOCKS {
+            return Ok(false);
+        }
+        let Some(start_byte) = wal_lock_byte(start_slot) else {
+            return Ok(false);
+        };
+        for offset in 0..count {
+            let slot_idx = usize::try_from(start_slot + offset).expect("slot index must fit usize");
+            let slot_state = &info.slots[slot_idx];
+            if slot_state.exclusive_owner != Some(self.shm_owner_id)
+                || !slot_state.shared_holders.is_empty()
+            {
+                return Ok(false);
+            }
+        }
+
+        posix_unlock(&*info.file, start_byte, u64::from(count))?;
+
+        for offset in 0..count {
+            let slot_idx = usize::try_from(start_slot + offset).expect("slot index must fit usize");
+            info.slots[slot_idx].exclusive_owner = None;
+        }
+        lock_debug!(
+            start_slot,
+            count,
+            start_byte,
+            requested_mode = "unlock-exclusive-range",
+            "released contiguous shm exclusive lock range"
+        );
+        Ok(true)
     }
 
     fn validate_shm_request(offset: u32, n: u32) -> Result<()> {
@@ -4948,6 +5200,31 @@ impl VfsFile for UnixFile {
             return self.read_once_at_sync(cx, buf, offset);
         }
         <Self as VfsFile>::read(self, cx, buf, offset).await
+    }
+
+    fn try_read_once_regular_sync(
+        &self,
+        cx: &Cx,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> Option<Result<usize>> {
+        if buf.len() <= INLINE_IO_MAX_BYTES {
+            Some(self.read_once_at_sync(cx, buf, offset))
+        } else {
+            None
+        }
+    }
+
+    fn inline_sync_write_max_bytes(&self) -> usize {
+        INLINE_IO_MAX_BYTES
+    }
+
+    fn try_write_inline_sync(&self, cx: &Cx, buf: &[u8], offset: u64) -> Option<Result<()>> {
+        if buf.len() <= INLINE_IO_MAX_BYTES {
+            Some(self.write_at_sync(cx, buf, offset))
+        } else {
+            None
+        }
     }
 
     async fn write(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {
@@ -5814,6 +6091,16 @@ impl VfsFile for UnixFile {
     }
 
     fn lock_external_wal_recovery(&mut self, cx: &Cx) -> Result<()> {
+        const ALL_WAL_RECOVERY_SLOTS: [u32; 8] = [
+            WAL_WRITE_LOCK,
+            WAL_CKPT_LOCK,
+            WAL_RECOVER_LOCK,
+            WAL_READ_LOCK_BASE,
+            WAL_READ_LOCK_BASE + 1,
+            WAL_READ_LOCK_BASE + 2,
+            WAL_READ_LOCK_BASE + 3,
+            WAL_READ_LOCK_BASE + 4,
+        ];
         checkpoint_or_abort(cx)?;
         if self.takes_no_locks() {
             return Err(FrankenError::ReadOnly);
@@ -5831,15 +6118,20 @@ impl VfsFile for UnixFile {
         };
         // Arm the recovery kind before even the checkpoint prefix can fail.
         // The shared maintenance owner forbids nested append/snapshot owners.
-        self.acquire_external_maintenance_fence(cx, true, main_level, true)?;
-        for slot in WAL_RECOVER_LOCK..WAL_TOTAL_LOCKS {
-            checkpoint_or_abort(cx)?;
-            if self.acquire_external_wal_slot(cx, slot)?
-                && let Some(attempt) = self.external_maintenance_attempt.as_mut()
-            {
-                attempt.record_acquired_slot(slot);
-            }
-        }
+        // Pass all 8 contiguous WAL slots so the uncontended fast path locks
+        // bytes 120..128 in a single fcntl syscall, falling back to per-slot
+        // order (WRITE, CKPT, RECOVER, READ0..READ4) on contention/pre-owned.
+        debug_assert_eq!(
+            u32::try_from(ALL_WAL_RECOVERY_SLOTS.len()).ok(),
+            Some(WAL_TOTAL_LOCKS)
+        );
+        self.acquire_external_maintenance_fence_with_slots(
+            cx,
+            true,
+            main_level,
+            &ALL_WAL_RECOVERY_SLOTS,
+            true,
+        )?;
         Ok(())
     }
 
@@ -5854,7 +6146,43 @@ impl VfsFile for UnixFile {
         };
         let mut restore_errors = Vec::new();
 
-        if attempt.wal_mode {
+        let mut released_all_wal_via_range = false;
+        if attempt.wal_mode
+            && let Some(shm_info) = self.shm_info.as_ref()
+        {
+            const CKPT_MASK: u8 = (1_u8 << WAL_WRITE_LOCK) | (1_u8 << WAL_CKPT_LOCK);
+            let range = if attempt.newly_acquired_wal_slots == u8::MAX {
+                Some((WAL_WRITE_LOCK, WAL_TOTAL_LOCKS))
+            } else if attempt.newly_acquired_wal_slots == CKPT_MASK {
+                Some((WAL_WRITE_LOCK, 2))
+            } else {
+                None
+            };
+            if let Some((start_slot, count)) = range {
+                let mut info = shm_info
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match self.release_shm_exclusive_range(&mut info, start_slot, count) {
+                    Ok(true) => {
+                        if let Some(current) = self.external_maintenance_attempt.as_mut() {
+                            current.newly_acquired_wal_slots = 0;
+                        }
+                        released_all_wal_via_range = true;
+                    }
+                    Ok(false) => {
+                        // Fall through to the per-slot path (shared downgrade
+                        // or ownership mismatch needing partial-restore retention).
+                    }
+                    Err(error) => {
+                        return Err(FrankenError::internal(format!(
+                            "Unix {maintenance_kind} range restore failed; outer fences retained: {error}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if attempt.wal_mode && !released_all_wal_via_range {
             // Reverse the supplemental acquisition, recording each successful
             // unlock or downgrade immediately. A failed inner release keeps
             // the outer main/CKPT/WRITE fences intact for the next attempt.
@@ -5888,7 +6216,7 @@ impl VfsFile for UnixFile {
         // maintenance reaches this phase after its reader gates drain. Every
         // pending surface is attempted independently in this pass; successful
         // pieces are removed from the retained marker immediately.
-        if attempt.wal_mode {
+        if attempt.wal_mode && !released_all_wal_via_range {
             for slot in [WAL_CKPT_LOCK, WAL_WRITE_LOCK] {
                 let acquired = self
                     .external_maintenance_attempt
@@ -6007,6 +6335,26 @@ impl VfsFile for UnixFile {
             self.release_wal_lifetime_claim()?;
             return Ok(false);
         }
+        Ok(true)
+    }
+
+    fn promote_held_shared_to_wal_lifetime_claim(&mut self) -> Result<bool> {
+        if self.takes_no_locks() || self.lock_level < LockLevel::Shared {
+            return Ok(false);
+        }
+        if self.wal_lifetime_claim == WalLifetimeClaim::Held {
+            return Ok(true);
+        }
+        let inode_info = Arc::clone(self.inode_info_ref());
+        let mut info = inode_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_lifetime = info
+            .n_wal_lifetime
+            .checked_add(1)
+            .ok_or_else(|| FrankenError::internal("Unix inode WAL lifetime count overflow"))?;
+        info.n_wal_lifetime = next_lifetime;
+        self.wal_lifetime_claim = WalLifetimeClaim::Held;
         Ok(true)
     }
 
@@ -6246,6 +6594,9 @@ impl VfsFile for UnixFile {
             .ok_or_else(|| FrankenError::LockFailed {
                 detail: "shm_map file length overflow".to_string(),
             })?;
+        #[cfg(target_os = "linux")]
+        let current_len = statx_fd_len(&info.file).map_err(FrankenError::Io)?;
+        #[cfg(not(target_os = "linux"))]
         let current_len = info.file.metadata().map_err(FrankenError::Io)?.len();
         if target_len > current_len {
             info.backing_check_required = true;
@@ -6262,7 +6613,11 @@ impl VfsFile for UnixFile {
             && existing.len() >= map_size
         {
             if info.backing_check_required {
-                Self::ensure_wal_shm_backing(&mut info, target_len)?;
+                Self::ensure_wal_shm_backing_with_known_len(
+                    &mut info,
+                    target_len,
+                    Some(current_len),
+                )?;
             }
             drop(info);
             return Ok(existing);
@@ -6278,7 +6633,7 @@ impl VfsFile for UnixFile {
         // depend on the successful prefix; the next attempt repairs any holes.
         // Where preallocation is unavailable this is the sparse extension
         // that releases up to 0.4.10 performed here.
-        Self::ensure_wal_shm_backing(&mut info, target_len)?;
+        Self::ensure_wal_shm_backing_with_known_len(&mut info, target_len, Some(current_len))?;
 
         // Map the region via mmap(MAP_SHARED).
         let offset = u64::from(region) * u64::from(size);
@@ -7143,6 +7498,204 @@ impl Drop for UnixFile {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Pre-convert a filesystem path to a NUL-terminated `CString` for repeated
+/// Linux `statx` probes without per-call NUL scanning or stack copying
+/// (`bd-ih8ak` Lever 5 v14).
+#[cfg(target_os = "linux")]
+pub(crate) fn path_to_cstring(path: &Path) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+/// Probe `(FileIdentity, byte_len, is_regular_file)` directly via Linux
+/// `libc::statx`, avoiding `std::fs::metadata`'s per-call `CString` copy,
+/// 256-byte zero-init, and `FileAttr` materialization while emitting the exact
+/// same `statx` syscall (`bd-ih8ak` Lever 5 v14).
+#[cfg(target_os = "linux")]
+pub(crate) fn statx_cstr_identity_size_is_file(
+    c_path: &std::ffi::CStr,
+    follow_symlinks: bool,
+) -> std::io::Result<(FileIdentity, u64, bool)> {
+    let flags = if follow_symlinks {
+        libc::AT_STATX_SYNC_AS_STAT
+    } else {
+        libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT
+    };
+    let mask = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_SIZE;
+    let mut stx = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `stx` points to
+    // writable stack storage for `libc::statx`.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            flags,
+            mask,
+            stx.as_mut_ptr(),
+        )
+    };
+    if rc == 0 {
+        // SAFETY: `libc::statx` succeeded and initialized the requested fields.
+        let (dev_major, dev_minor, ino, size, mode) = unsafe {
+            let ptr = stx.as_ptr();
+            (
+                (*ptr).stx_dev_major,
+                (*ptr).stx_dev_minor,
+                (*ptr).stx_ino,
+                (*ptr).stx_size,
+                (*ptr).stx_mode,
+            )
+        };
+        let dev = libc::makedev(dev_major, dev_minor);
+        let is_file = (u32::from(mode) & libc::S_IFMT) == libc::S_IFREG;
+        return Ok((FileIdentity::from_unix_parts(dev, ino), size, is_file));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOSYS) {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let path = Path::new(std::ffi::OsStr::from_bytes(c_path.to_bytes()));
+        let meta = if follow_symlinks {
+            fs::metadata(path)?
+        } else {
+            fs::symlink_metadata(path)?
+        };
+        return Ok((
+            FileIdentity::from_unix_parts(meta.dev(), meta.ino()),
+            meta.len(),
+            meta.is_file(),
+        ));
+    }
+    Err(err)
+}
+
+/// Probe `(FileIdentity, byte_len, is_regular_file)` for a `&Path` via Linux
+/// `libc::statx` using uninitialized stack storage for paths under 384 bytes
+/// (`bd-ih8ak` Lever 5 v14).
+#[cfg(target_os = "linux")]
+pub(crate) fn statx_path_identity_and_size(
+    path: &Path,
+    follow_symlinks: bool,
+) -> std::io::Result<(FileIdentity, u64, bool)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let raw = path.as_os_str().as_bytes();
+    if raw.len() < 384 && !raw.contains(&0) {
+        let mut buf = std::mem::MaybeUninit::<[u8; 384]>::uninit();
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `raw.len() < 384`, so `raw.len() + 1` fits in `buf`. We
+        // write all `raw.len()` bytes followed by the terminating NUL byte,
+        // and verified above that `raw` contains no interior NUL.
+        let c_path = unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), ptr, raw.len());
+            *ptr.add(raw.len()) = 0;
+            std::ffi::CStr::from_ptr(ptr.cast::<libc::c_char>())
+        };
+        return statx_cstr_identity_size_is_file(c_path, follow_symlinks);
+    }
+    let c_path =
+        std::ffi::CString::new(raw).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    statx_cstr_identity_size_is_file(&c_path, follow_symlinks)
+}
+
+/// Probe the byte length of an open file descriptor directly via Linux
+/// `libc::statx(fd, "", AT_EMPTY_PATH, STATX_SIZE, ...)` (`bd-ih8ak` Lever 5
+/// v14).
+#[cfg(target_os = "linux")]
+fn statx_fd_len(file: &File) -> std::io::Result<u64> {
+    let mut stx = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: `file.as_raw_fd()` is a live descriptor, `c""` is a valid empty
+    // NUL-terminated C string with `AT_EMPTY_PATH`, and `stx` points to
+    // writable stack storage.
+    let rc = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_SYNC_AS_STAT,
+            libc::STATX_SIZE,
+            stx.as_mut_ptr(),
+        )
+    };
+    if rc == 0 {
+        // SAFETY: `libc::statx` succeeded and initialized `stx_size`.
+        return Ok(unsafe { (*stx.as_ptr()).stx_size });
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOSYS) {
+        return Ok(file.metadata()?.len());
+    }
+    Err(err)
+}
+
+#[cfg(test)]
+mod bd_ih8ak_l5v14_statx_tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bd_ih8ak_l5v14_statx_helpers_match_std_metadata_exactly() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("sample.db");
+        {
+            let mut f = File::create(&file_path).expect("create");
+            f.write_all(&[0x5A_u8; 4096]).expect("write");
+        }
+        let link_path = dir.path().join("sample.link");
+        std::os::unix::fs::symlink(&file_path, &link_path).expect("symlink");
+        let missing_path = dir.path().join("does_not_exist.db");
+
+        // Regular file: follow_symlinks = true and false must match std::fs.
+        let std_meta = fs::metadata(&file_path).expect("std meta");
+        let std_lmeta = fs::symlink_metadata(&file_path).expect("std lmeta");
+        let expected_id = FileIdentity::from_unix_parts(std_meta.dev(), std_meta.ino());
+        assert_eq!(
+            statx_path_identity_and_size(&file_path, true).expect("statx follow"),
+            (expected_id, std_meta.len(), true)
+        );
+        let cstr = path_to_cstring(&file_path).expect("cstring");
+        assert_eq!(
+            statx_cstr_identity_size_is_file(&cstr, false).expect("statx nofollow"),
+            (
+                FileIdentity::from_unix_parts(std_lmeta.dev(), std_lmeta.ino()),
+                std_lmeta.len(),
+                true
+            )
+        );
+
+        // Symlink: follow=true reports target regular file; follow=false reports symlink (is_file=false).
+        let (follow_id, follow_len, follow_is_file) =
+            statx_path_identity_and_size(&link_path, true).expect("statx link follow");
+        assert_eq!(
+            (follow_id, follow_len, follow_is_file),
+            (expected_id, 4096, true)
+        );
+        let link_lmeta = fs::symlink_metadata(&link_path).expect("link lmeta");
+        let (nofollow_id, nofollow_len, nofollow_is_file) =
+            statx_path_identity_and_size(&link_path, false).expect("statx link nofollow");
+        assert_eq!(
+            (nofollow_id, nofollow_len, nofollow_is_file),
+            (
+                FileIdentity::from_unix_parts(link_lmeta.dev(), link_lmeta.ino()),
+                link_lmeta.len(),
+                false
+            )
+        );
+
+        // Open fd length must match File::metadata().len().
+        let opened = File::open(&file_path).expect("open");
+        assert_eq!(
+            statx_fd_len(&opened).expect("statx fd len"),
+            opened.metadata().expect("fd meta").len()
+        );
+
+        // Missing file returns NotFound.
+        let err = statx_path_identity_and_size(&missing_path, true).expect_err("missing");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+}
 
 #[cfg(test)]
 mod tests {

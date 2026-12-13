@@ -340,6 +340,78 @@ pub(crate) fn validate_frame_end(
     Ok(())
 }
 
+/// Whether a parenthesized FROM list stands for one source: `(x)`, `((x))`, ...
+/// Stock reduces an inner first item without an alias to the inner list
+/// itself, so nesting adds nothing (parse.y `seltablist ::= stl_prefix LP
+/// seltablist RP as on_using`). Iterative: the nesting can be deep (bd-d88ts).
+pub(crate) fn paren_from_is_single_source(mut from: &FromClause) -> bool {
+    loop {
+        if !from.joins.is_empty() {
+            return false;
+        }
+        match &from.source {
+            TableOrSubquery::ParenJoin(inner) => from = inner,
+            _ => return true,
+        }
+    }
+}
+
+/// The source a parenthesized FROM list with one source stands for, renamed
+/// the way stock's one-source reduction renames it: it keeps its name,
+/// schema, subquery, table-function arguments and index hint, and takes
+/// `alias`, even `None`, in place of its own (bd-d88ts). The caller checks
+/// [`paren_from_is_single_source`]. Consumes the nesting iteratively.
+pub(crate) fn paren_from_single_source(from: FromClause, alias: Option<String>) -> TableOrSubquery {
+    debug_assert!(paren_from_is_single_source(&from));
+    let mut source = from.source;
+    loop {
+        source = match source {
+            TableOrSubquery::ParenJoin(inner) => {
+                let FromClause { source, .. } = *inner;
+                source
+            }
+            TableOrSubquery::Table {
+                name,
+                index_hint,
+                time_travel,
+                ..
+            } => {
+                return TableOrSubquery::Table {
+                    name,
+                    alias,
+                    index_hint,
+                    time_travel,
+                };
+            }
+            TableOrSubquery::Subquery { query, .. } => {
+                return TableOrSubquery::Subquery { query, alias };
+            }
+            TableOrSubquery::TableFunction {
+                schema, name, args, ..
+            } => {
+                return TableOrSubquery::TableFunction {
+                    schema,
+                    name,
+                    args,
+                    alias,
+                };
+            }
+        };
+    }
+}
+
+/// A FROM item after a JOIN or comma. Stock's one-source reduction runs there
+/// even without an outer alias, so a parenthesized single source loses its own
+/// alias: `u JOIN (t AS z)` names `t`, not `z` (bd-d88ts).
+pub(crate) fn later_from_item(table: TableOrSubquery) -> TableOrSubquery {
+    match table {
+        TableOrSubquery::ParenJoin(from) if paren_from_is_single_source(&from) => {
+            paren_from_single_source(*from, None)
+        }
+        table => table,
+    }
+}
+
 // Boxing the large variants would add heap traffic to the shallow parse path
 // that this inline stack is specifically intended to keep allocation-free.
 #[allow(clippy::large_enum_variant)]
@@ -373,6 +445,11 @@ enum ParseControl {
     CastDone {
         outer_min_bp: u8,
         start: Span,
+    },
+    RaiseDone {
+        outer_min_bp: u8,
+        start: Span,
+        action: RaiseAction,
     },
     GroupFirstDone {
         outer_min_bp: u8,
@@ -661,6 +738,7 @@ enum CachedFinish {
     Function { args: usize },
     Select { expressions: usize },
     Limit { expressions: usize },
+    Raise,
 }
 
 #[cfg(test)]
@@ -860,7 +938,14 @@ fn cached_facts_from_tasks(mut pending: Vec<CachedHeightTask<'_>>) -> CachedFact
                         root: CachedRoot::Other,
                     });
                 }
-                Expr::Column(..) | Expr::Raise { .. } | Expr::Placeholder(..) => {
+                Expr::Raise {
+                    message: Some(message),
+                    ..
+                } => {
+                    pending.push(CachedHeightTask::Finish(CachedFinish::Raise));
+                    pending.push(CachedHeightTask::Expr(message));
+                }
+                Expr::Column(..) | Expr::Raise { message: None, .. } | Expr::Placeholder(..) => {
                     values.push(CachedFacts::leaf(false, false));
                 }
             },
@@ -942,6 +1027,13 @@ fn cached_facts_from_tasks(mut pending: Vec<CachedHeightTask<'_>>) -> CachedFact
                 CachedFinish::Generic(children) => {
                     let mut facts = aggregate_cached_facts(&mut values, children);
                     facts.height = facts.height.saturating_add(1);
+                    facts.root = CachedRoot::Other;
+                    values.push(facts);
+                }
+                CachedFinish::Raise => {
+                    let mut facts = aggregate_cached_facts(&mut values, 1);
+                    facts.height = facts.height.saturating_add(1);
+                    facts.is_constant = false;
                     facts.root = CachedRoot::Other;
                     values.push(facts);
                 }
@@ -1342,6 +1434,28 @@ impl<'a> ParseMachine<'a> {
                     },
                     height,
                     is_constant,
+                    has_function,
+                )?;
+                self.push_expr_tail(parsed, outer_min_bp);
+                Ok(())
+            }
+            ParseControl::RaiseDone {
+                outer_min_bp,
+                start,
+                action,
+            } => {
+                let msg = self.pop_expr()?;
+                let end = self.parser.expect_kind(&TokenKind::RightParen)?;
+                let height = msg.height;
+                let has_function = msg.has_function;
+                let parsed = self.parser.checked_expr(
+                    Expr::Raise {
+                        action,
+                        message: Some(Box::new(msg.expr)),
+                        span: start.merge(end),
+                    },
+                    height,
+                    false,
                     has_function,
                 )?;
                 self.push_expr_tail(parsed, outer_min_bp);
@@ -2120,6 +2234,24 @@ impl<'a> ParseMachine<'a> {
                 PlaceholderType::DollarNamed(value),
                 token_span,
             )),
+            TokenKind::HashParam(value) => {
+                // SQLite's `expr ::= VARIABLE` reserves `#<digit>...` for
+                // internal register references in nested parses and rejects it
+                // in user SQL as `near "#5": syntax error` (bd-o8jl1).
+                if value.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    return Err(ParseError {
+                        kind: crate::parser::ParseErrorKind::UnexpectedToken,
+                        message: format!("unexpected token in expression: #{value}"),
+                        span: token_span,
+                        line,
+                        col,
+                    });
+                }
+                ParsedExpr::leaf(Expr::Placeholder(
+                    PlaceholderType::HashNamed(value),
+                    token_span,
+                ))
+            }
             TokenKind::Minus => {
                 if let TokenKind::OversizedInt(value) = self.parser.peek_kind()
                     && value == "9223372036854775808"
@@ -2217,13 +2349,24 @@ impl<'a> ParseMachine<'a> {
             }
             TokenKind::KwRaise => {
                 self.parser.expect_kind(&TokenKind::LeftParen)?;
-                let (action, message) = self.parser.parse_raise_args()?;
-                let end = self.parser.expect_kind(&TokenKind::RightParen)?;
-                ParsedExpr::leaf(Expr::Raise {
-                    action,
-                    message,
-                    span: token_span.merge(end),
-                })
+                let action = self.parser.parse_raise_action()?;
+                if matches!(action, RaiseAction::Ignore) {
+                    let end = self.parser.expect_kind(&TokenKind::RightParen)?;
+                    ParsedExpr::leaf(Expr::Raise {
+                        action,
+                        message: None,
+                        span: token_span.merge(end),
+                    })
+                } else {
+                    self.parser.expect_kind(&TokenKind::Comma)?;
+                    self.controls.push(ParseControl::RaiseDone {
+                        outer_min_bp: min_bp,
+                        start: token_span,
+                        action,
+                    });
+                    self.controls.push(ParseControl::ExprStart { min_bp: 0 });
+                    return Ok(());
+                }
             }
             TokenKind::LeftParen => {
                 if matches!(
@@ -2424,7 +2567,12 @@ impl<'a> ParseMachine<'a> {
                 build,
             });
         } else {
+            // Stock's `distinct ::= DISTINCT | ALL | .`: `f(ALL x)` is
+            // `f(x)`, for any function, and `count(ALL)` is `count()`.
             build.distinct = self.parser.eat_kind(&TokenKind::KwDistinct);
+            if !build.distinct {
+                self.parser.eat_kind(&TokenKind::KwAll);
+            }
             if self.parser.at_kind(&TokenKind::RightParen) {
                 if build.distinct {
                     return Err(self
@@ -3206,7 +3354,7 @@ impl<'a> ParseMachine<'a> {
                 })
             }
             ParseControl::FromTableDone { build, join_type } => {
-                let table = self.pop_table()?;
+                let table = later_from_item(self.pop_table()?);
                 if self.parser.eat_kind(&TokenKind::KwOn) {
                     self.controls.push(ParseControl::FromJoinConstraintDone {
                         build,
@@ -3251,10 +3399,17 @@ impl<'a> ParseMachine<'a> {
             ParseControl::TableParenJoinDone => {
                 let from = self.pop_from()?;
                 self.parser.expect_token(&TokenKind::RightParen)?;
-                self.values
-                    .push(MachineValue::Table(TableOrSubquery::ParenJoin(Box::new(
-                        from,
-                    ))));
+                // An alias after the paren goes to the list's single source,
+                // as in stock (bd-d88ts); a list of several sources takes
+                // none here (bd-rpue6).
+                let table = if paren_from_is_single_source(&from)
+                    && let Some(alias) = self.parser.try_table_alias()?
+                {
+                    paren_from_single_source(from, Some(alias))
+                } else {
+                    TableOrSubquery::ParenJoin(Box::new(from))
+                };
+                self.values.push(MachineValue::Table(table));
                 Ok(())
             }
             ParseControl::TableFunctionArgDone {
@@ -3289,6 +3444,18 @@ impl<'a> ParseMachine<'a> {
             } => {
                 let query = self.pop_select()?;
                 self.parser.expect_token(&TokenKind::RightParen)?;
+                // Stock's sqlite3WithAdd refuses a second CTE of the same
+                // name (ASCII case-insensitive) in one WITH clause, naming
+                // the later one; a nested WITH may still shadow (bd-porol).
+                if !self.parser.reads_stored_schema()
+                    && ctes
+                        .iter()
+                        .any(|earlier| earlier.name.eq_ignore_ascii_case(&name))
+                {
+                    return Err(self
+                        .parser
+                        .err_semantic(format!("duplicate WITH table name: {name}")));
+                }
                 ctes.push(Cte {
                     name,
                     columns,
@@ -3620,6 +3787,7 @@ impl<'a> ParseMachine<'a> {
             join_type,
             table,
             constraint,
+            omitted_using: Vec::new(),
         });
         self.continue_from(build)
     }
@@ -3719,11 +3887,12 @@ impl Parser {
         ParseMachine::for_expr(self).run_expr()
     }
 
-    /// Parse the operand of an unparenthesized column `DEFAULT`.
-    ///
-    /// Stock accepts only `DEFAULT [PLUS|MINUS] term` here, so in
-    /// `DEFAULT 0 NOT NULL` or `DEFAULT 'x' COLLATE NOCASE` the trailing words
-    /// are the next column constraints, not postfix operators on the default.
+    /// Parse the operand of an unparenthesized column `DEFAULT` the way older
+    /// fsqlite did, for a stored schema it wrote: any prefix expression
+    /// (`CAST(...)`, `NOT 1`, `-abs(1)`), stopping before binary operators so
+    /// that in `DEFAULT 0 NOT NULL` or `DEFAULT 'x' COLLATE NOCASE` the
+    /// trailing words stay the next column constraints. New statements take
+    /// stock's grammar (`Parser::parse_default_operand`, bd-zmt2x).
     pub(crate) fn parse_default_term(&mut self) -> Result<Expr, ParseError> {
         ParseMachine::for_expr_with_min_bp(self, bp::DEFAULT_TERM)
             .run_expr()
@@ -4148,6 +4317,24 @@ impl Parser {
                 PlaceholderType::DollarNamed(s),
                 token_span,
             ))),
+            TokenKind::HashParam(s) => {
+                // SQLite's `expr ::= VARIABLE` reserves `#<digit>...` for
+                // internal register references in nested parses and rejects it
+                // in user SQL as `near "#5": syntax error` (bd-o8jl1).
+                if s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    return Err(ParseError {
+                        kind: crate::parser::ParseErrorKind::UnexpectedToken,
+                        message: format!("unexpected token in expression: #{s}"),
+                        span: token_span,
+                        line,
+                        col,
+                    });
+                }
+                Ok(ParsedExpr::leaf(Expr::Placeholder(
+                    PlaceholderType::HashNamed(s),
+                    token_span,
+                )))
+            }
 
             // ── Unary prefix: - + ~ ─────────────────────────────────────
             TokenKind::Minus => {
@@ -4233,17 +4420,34 @@ impl Parser {
             // ── CASE [operand] WHEN ... THEN ... [ELSE ...] END ────────
             TokenKind::KwCase => self.parse_case_expr(token_span),
 
-            // ── RAISE(action, message) ──────────────────────────────────
+            // ── RAISE(action [, message]) ───────────────────────────────
             TokenKind::KwRaise => {
                 self.expect_kind(&TokenKind::LeftParen)?;
-                let (action, message) = self.parse_raise_args()?;
-                let end = self.expect_kind(&TokenKind::RightParen)?;
-                let span = token_span.merge(end);
-                Ok(ParsedExpr::leaf(Expr::Raise {
-                    action,
-                    message,
-                    span,
-                }))
+                let action = self.parse_raise_action()?;
+                if matches!(action, RaiseAction::Ignore) {
+                    let end = self.expect_kind(&TokenKind::RightParen)?;
+                    Ok(ParsedExpr::leaf(Expr::Raise {
+                        action,
+                        message: None,
+                        span: token_span.merge(end),
+                    }))
+                } else {
+                    self.expect_kind(&TokenKind::Comma)?;
+                    let msg = self.parse_expr_bp(0)?;
+                    let end = self.expect_kind(&TokenKind::RightParen)?;
+                    let height = msg.height;
+                    let has_function = msg.has_function;
+                    self.checked_expr(
+                        Expr::Raise {
+                            action,
+                            message: Some(Box::new(msg.expr)),
+                            span: token_span.merge(end),
+                        },
+                        height,
+                        false,
+                        has_function,
+                    )
+                }
             }
 
             // ── Parenthesized expr / subquery / row-value ───────────────
@@ -5026,7 +5230,11 @@ impl Parser {
                 (FunctionArgs::List(Vec::new()), false, 0)
             }
         } else {
+            // Stock's `distinct ::= DISTINCT | ALL | .` (see start_function).
             let distinct = self.eat_kind(&TokenKind::KwDistinct);
+            if !distinct {
+                self.eat_kind(&TokenKind::KwAll);
+            }
             let (args, height) = if matches!(self.peek_kind(), TokenKind::RightParen) {
                 if distinct {
                     return Err(self.err_here("DISTINCT requires at least one argument"));
@@ -5118,66 +5326,54 @@ impl Parser {
         )
     }
 
-    fn parse_raise_args(&mut self) -> Result<(RaiseAction, Option<String>), ParseError> {
+    fn parse_raise_action(&mut self) -> Result<RaiseAction, ParseError> {
         let action_tok = self.advance_token();
-        let action = match &action_tok.kind {
-            TokenKind::KwIgnore => RaiseAction::Ignore,
-            TokenKind::KwRollback => RaiseAction::Rollback,
-            TokenKind::KwAbort => RaiseAction::Abort,
-            TokenKind::KwFail => RaiseAction::Fail,
-            _ => {
-                return Err(ParseError::unexpected_at(
-                    "expected IGNORE, ROLLBACK, ABORT, or FAIL in RAISE",
-                    Some(&action_tok),
-                ));
-            }
-        };
-        if matches!(action, RaiseAction::Ignore) {
-            return Ok((action, None));
+        match &action_tok.kind {
+            TokenKind::KwIgnore => Ok(RaiseAction::Ignore),
+            TokenKind::KwRollback => Ok(RaiseAction::Rollback),
+            TokenKind::KwAbort => Ok(RaiseAction::Abort),
+            TokenKind::KwFail => Ok(RaiseAction::Fail),
+            _ => Err(ParseError::unexpected_at(
+                "expected IGNORE, ROLLBACK, ABORT, or FAIL in RAISE",
+                Some(&action_tok),
+            )),
         }
-        self.expect_kind(&TokenKind::Comma)?;
-        let msg_tok = self.advance_token();
-        let message = match &msg_tok.kind {
-            TokenKind::String(s) => s.clone(),
-            _ => {
-                return Err(ParseError::unexpected_at(
-                    "expected string message in RAISE",
-                    Some(&msg_tok),
-                ));
-            }
-        };
-        Ok((action, Some(message)))
     }
 
     /// Parse the type name of a `CAST(expr AS <type>)`, permitting an EMPTY
     /// type name (`CAST(x AS)`). SQLite accepts an empty CAST type: its
     /// affinity is the `sqlite3AffinityType` default, NUMERIC, so `CAST(x AS)`
     /// behaves exactly like `CAST(x AS NUMERIC)` (verified vs rusqlite 3.53.2).
-    /// Represented as an empty `TypeName`; the affinity mappers
-    /// (`type_name_to_affinity`, `apply_cast`) route an empty name to NUMERIC.
-    /// Only CAST admits this — `parse_type_name` (column defs, etc.) stays
-    /// strict. bd-errmsg-parity-batch4-deqcb (cast-incomplete).
+    /// Represented as an empty `TypeName`, whose
+    /// [`TypeName::cast_affinity`] is NUMERIC. bd-errmsg-parity-batch4-deqcb
+    /// (cast-incomplete).
     fn parse_cast_type_name(&mut self) -> Result<TypeName, ParseError> {
         if matches!(self.peek_kind(), TokenKind::RightParen) {
             return Ok(TypeName {
                 name: String::new(),
                 arg1: None,
                 arg2: None,
+                source: None,
             });
         }
         self.parse_type_name()
     }
 
+    /// A CAST's `typetoken`: names, quoted names or strings (SQLite's `ids`,
+    /// so `CAST(x AS 'int')` is an INTEGER cast), then optional size
+    /// arguments. Its source text is kept as the type's source, which the
+    /// CAST's affinity is read from (bd-eqzqs).
     fn parse_type_name(&mut self) -> Result<TypeName, ParseError> {
+        let start = self.peek_token().map_or(0, |token| token.span.start);
         let mut parts = Vec::new();
         loop {
             match self.peek_kind() {
-                TokenKind::Id(_) | TokenKind::QuotedId(_, _) => {
+                TokenKind::Id(_) | TokenKind::QuotedId(_, _) | TokenKind::String(_) => {
                     let tok = self.advance_token();
-                    if let TokenKind::Id(s) | TokenKind::QuotedId(s, _) = &tok.kind {
-                        parts.push(s.to_string());
-                    } else {
-                        unreachable!();
+                    match &tok.kind {
+                        TokenKind::Id(s) | TokenKind::QuotedId(s, _) => parts.push(s.to_string()),
+                        TokenKind::String(s) => parts.push(s.clone()),
+                        _ => unreachable!(),
                     }
                 }
                 k if is_nonreserved_kw(k) => {
@@ -5205,7 +5401,12 @@ impl Parser {
             (None, None)
         };
 
-        Ok(TypeName { name, arg1, arg2 })
+        Ok(TypeName {
+            name,
+            arg1,
+            arg2,
+            source: self.source_since(start),
+        })
     }
 
     fn parse_type_arg(&mut self) -> Result<String, ParseError> {
@@ -5645,6 +5846,13 @@ mod tests {
             "SELECT sum(x) OVER (ROWS 1 FOLLOWING) FROM t",
             "SELECT sum(x) OVER (ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t",
             "VALUES 1",
+            "SELECT z.a FROM (t) AS z",
+            "SELECT z.a FROM ((t AS y)) z",
+            "SELECT * FROM u JOIN (t AS z) ON 1",
+            "SELECT * FROM u, ((SELECT 1) AS r)",
+            "SELECT * FROM (json_each('[1]')) AS w",
+            "SELECT * FROM (t JOIN u) AS j",
+            "SELECT * FROM (t) AS z INDEXED BY i",
         ] {
             assert_select_machine_matches_recursive_oracle(sql);
         }
@@ -6200,6 +6408,56 @@ mod tests {
         }
     }
 
+    /// bd-tbnnt: `ALL` before a call's arguments is stock's default
+    /// quantifier (`distinct ::= DISTINCT | ALL | .`); the sqllogictest
+    /// corpus spells 131,167 of its records this way.
+    #[test]
+    fn test_all_before_call_arguments_is_the_default_quantifier() {
+        for (with_all, plain) in [
+            ("avg(ALL col3)", "avg(col3)"),
+            ("AVG ( ALL + col3 )", "AVG(+col3)"),
+            ("abs(ALL -1)", "abs(-1)"),
+            ("max(ALL 1, 2)", "max(1, 2)"),
+            ("count(ALL)", "count()"),
+            (
+                "group_concat(ALL x ORDER BY x DESC)",
+                "group_concat(x ORDER BY x DESC)",
+            ),
+            (
+                "sum(ALL x) FILTER (WHERE x > 1)",
+                "sum(x) FILTER (WHERE x > 1)",
+            ),
+            ("sum(ALL x) OVER ()", "sum(x) OVER ()"),
+        ] {
+            assert_eq!(
+                parse(with_all).to_string(),
+                parse(plain).to_string(),
+                "{with_all}"
+            );
+            assert!(
+                matches!(
+                    parse(with_all),
+                    Expr::FunctionCall {
+                        distinct: false,
+                        ..
+                    }
+                ),
+                "{with_all} is not DISTINCT"
+            );
+            assert_machine_matches_recursive_oracle(with_all);
+        }
+        // Stock rejects each of these.
+        for sql in [
+            "count(ALL *)",
+            "count(DISTINCT ALL x)",
+            "count(ALL DISTINCT x)",
+            "count(ALL ALL x)",
+        ] {
+            assert!(parse_expr(sql).is_err(), "`{sql}` must not parse");
+            assert_machine_matches_recursive_oracle(sql);
+        }
+    }
+
     #[test]
     fn test_function_cached_height_excludes_auxiliary_expression_roots() {
         for (sql, expected_height) in [
@@ -6441,6 +6699,52 @@ mod tests {
             }
             other => unreachable!("expected Cast with signed args, got {other:?}"),
         }
+    }
+
+    /// bd-eqzqs: a CAST keeps its type as written (SQLite's `typetoken`
+    /// span), strings are type words (`ids`), and the affinity is read from
+    /// that text: `"x"INT` is NUMERIC in SQLite 3.54.1 although its words
+    /// `x INT` contain INT.
+    #[test]
+    fn test_cast_type_keeps_its_source_text() {
+        use TypeAffinity::{Integer, Numeric, Real, Text};
+        let rows: &[(&str, &str, Option<&str>, TypeAffinity)] = &[
+            // (type as written, words, source, affinity)
+            ("\"x\"INT", "x INT", Some("\"x\"INT"), Numeric),
+            ("'int'", "int", Some("'int'"), Integer),
+            ("'x' int", "x int", Some("'x' int"), Numeric),
+            ("VARCHAR ( 5 )", "VARCHAR", Some("VARCHAR ( 5 )"), Text),
+            ("[INTEGER](5)", "INTEGER", Some("[INTEGER](5)"), Integer),
+            ("/*a*/ real /*b*/", "real", Some("real"), Real),
+            ("", "", None, Numeric),
+        ];
+        for (written, words, source, affinity) in rows {
+            let sql = format!("CAST(x AS {written})");
+            match parse(&sql) {
+                Expr::Cast { type_name, .. } => {
+                    assert_eq!(type_name.name, *words, "{sql}");
+                    assert_eq!(type_name.source.as_deref(), *source, "{sql}");
+                    assert_eq!(type_name.cast_affinity(), *affinity, "{sql}");
+                }
+                other => unreachable!("expected Cast for {sql}, got {other:?}"),
+            }
+        }
+        // Rendered SQL keeps the type as written, so parsing it again keeps
+        // the affinity; the words alone (`x INT`) would make it INTEGER.
+        let rendered = parse("CAST(x AS \"x\"INT)").to_string();
+        assert_eq!(rendered, "CAST(x AS \"x\"INT)");
+        match parse(&rendered) {
+            Expr::Cast { type_name, .. } => assert_eq!(type_name.cast_affinity(), Numeric),
+            other => unreachable!("expected Cast, got {other:?}"),
+        }
+        // The statement parser the connection uses keeps the source too.
+        let mut scratch = crate::parser::StatementParseScratch::default();
+        let sql = "SELECT CAST(1 AS \"x\"INT)";
+        let statements =
+            crate::parser::parse_statements_with_scratch(sql, &mut scratch).expect("parses");
+        let rendered = format!("{statements:?}");
+        let kept = "source: Some(\"\\\"x\\\"INT\")";
+        assert!(rendered.contains(kept), "{rendered}");
     }
 
     // ── CASE ────────────────────────────────────────────────────────────
@@ -7170,6 +7474,53 @@ mod tests {
             parse("x IS NOT (NULL)"),
             Expr::IsNull { not: true, .. }
         ));
+    }
+
+    #[test]
+    fn test_hash_named_placeholders_and_register_syntax_rejection_bd_o8jl1() {
+        for (input, expected_name) in [
+            ("#a", "a"),
+            ("#_1", "_1"),
+            ("#a5", "a5"),
+            ("#a::b", "a::b"),
+            ("#a(b)", "a(b)"),
+        ] {
+            let expr = parse(input);
+            assert!(
+                matches!(
+                    expr,
+                    Expr::Placeholder(PlaceholderType::HashNamed(ref name), _)
+                        if name == expected_name
+                ),
+                "expected HashNamed({expected_name:?}) for {input:?}, got {expr:?}"
+            );
+            assert_eq!(expr.to_string(), input);
+        }
+
+        // `#` followed by a digit is reserved for SQLite's internal nested-parse
+        // register syntax (`expr ::= VARIABLE`) and fails as an unexpected token
+        // (`near "#5": syntax error`) in user SQL.
+        for input in ["#5", "#0", "#1a"] {
+            let mut parser = Parser::from_sql(input);
+            let err = parser
+                .parse_expr()
+                .expect_err(&format!("{input:?} must fail as UnexpectedToken"));
+            assert_eq!(err.kind, crate::parser::ParseErrorKind::UnexpectedToken);
+        }
+
+        // Bare `#` and `#(a)` fail as tokenizer errors (`unrecognized token: "#"`).
+        for input in ["#", "#(a)"] {
+            let mut parser = Parser::from_sql(input);
+            let err = parser
+                .parse_expr()
+                .expect_err(&format!("{input:?} must fail as Tokenizer error"));
+            assert_eq!(err.kind, crate::parser::ParseErrorKind::Tokenizer);
+            assert!(
+                err.message.contains("unrecognized token: \"#\""),
+                "unexpected error for {input:?}: {}",
+                err.message
+            );
+        }
     }
 
     #[test]
@@ -8039,5 +8390,74 @@ mod tests {
             ),
             "double-arrow should parse as JsonAccess at the same precedence level as concat"
         );
+    }
+
+    #[test]
+    fn test_raise_dynamic_message_expressions_bd_rurdt() {
+        // String concat expression with qualified trigger column.
+        let concat_raise = parse("RAISE(ABORT, 'neg ' || new.v)");
+        match concat_raise {
+            Expr::Raise {
+                action: RaiseAction::Abort,
+                message: Some(msg),
+                ..
+            } => assert!(
+                matches!(
+                    *msg,
+                    Expr::BinaryOp {
+                        op: BinaryOp::Concat,
+                        ..
+                    }
+                ),
+                "expected concat message expr, got {msg:?}"
+            ),
+            other => unreachable!("expected Raise(Abort, concat), got {other:?}"),
+        }
+
+        // Function call expression.
+        let fn_raise = parse("RAISE(FAIL, printf('bad %d', new.v))");
+        assert!(matches!(
+            fn_raise,
+            Expr::Raise {
+                action: RaiseAction::Fail,
+                message: Some(msg),
+                ..
+            } if matches!(*msg, Expr::FunctionCall { ref name, .. } if name == "printf")
+        ));
+
+        // NULL literal and arithmetic expression.
+        let null_raise = parse("RAISE(ABORT, NULL)");
+        assert!(matches!(
+            null_raise,
+            Expr::Raise {
+                action: RaiseAction::Abort,
+                message: Some(msg),
+                ..
+            } if matches!(*msg, Expr::Literal(Literal::Null, _))
+        ));
+        let arith_raise = parse("RAISE(ROLLBACK, 3 + 4)");
+        assert!(matches!(
+            arith_raise,
+            Expr::Raise {
+                action: RaiseAction::Rollback,
+                message: Some(msg),
+                ..
+            } if matches!(*msg, Expr::BinaryOp { op: BinaryOp::Add, .. })
+        ));
+
+        // RAISE(IGNORE) has no message; extra arg or missing arg is rejected.
+        let ignore_raise = parse("RAISE(IGNORE)");
+        assert!(matches!(
+            ignore_raise,
+            Expr::Raise {
+                action: RaiseAction::Ignore,
+                message: None,
+                ..
+            }
+        ));
+        assert!(parse_expr("RAISE(IGNORE, 'x')").is_err());
+        assert!(parse_expr("RAISE(ABORT)").is_err());
+        assert!(parse_expr("RAISE(FAIL)").is_err());
+        assert!(parse_expr("RAISE(ROLLBACK)").is_err());
     }
 }

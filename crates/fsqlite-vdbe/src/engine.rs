@@ -20,7 +20,7 @@
 use hashbrown::{HashMap, HashSet};
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -29,7 +29,6 @@ use fsqlite_btree::swiss_index::SwissIndex;
 // own temporary in the interpreter's poll frame (bd-w4pr1.28).
 use fsqlite_types::lean_future;
 use fsqlite_types::{PageSize, TxnId};
-use std::rc::Rc;
 
 /// bd-perf (V1.6): Flat array replacing HashMap for cursor storage.
 /// Cursor IDs are small non-negative integers (0-15 typical). Direct array
@@ -312,7 +311,7 @@ struct SpareStorageCursorPool {
     #[allow(clippy::vec_box)]
     empty_boxes: Vec<Box<Option<StorageCursor>>>,
 }
-use fsqlite_types::sync_primitives::{Duration, Instant};
+use fsqlite_types::sync_primitives::{Duration, Instant, OwnerCell, SharedOwnerCell};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -379,7 +378,10 @@ use crate::{
         InsertValueSource, RowidLookupSelectTemplate, SimpleInsertTemplate, try_compile_program,
     },
     opcode_register_spans,
-    parallel_aggregate::{ParallelAggregatePlan, TableShape, run_parallel_aggregate},
+    parallel_aggregate::{
+        ParallelAggregatePlan, ParallelTopNPlan, TableShape, run_parallel_aggregate,
+        run_parallel_top_n,
+    },
 };
 
 const VDBE_EXECUTION_CHECKPOINT_INTERVAL: u64 = 4096;
@@ -897,6 +899,16 @@ impl TempTableSpillState {
         )?;
         Ok(values)
     }
+
+    fn account_removed_row(&mut self, row: &MemRow) {
+        if row.spilled.is_some() {
+            self.spilled_row_count = self.spilled_row_count.saturating_sub(1);
+        } else {
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_sub(estimate_mem_row_values_size(&row.values));
+        }
+    }
 }
 
 fn estimate_mem_row_values_size(values: &[SqliteValue]) -> usize {
@@ -1233,28 +1245,30 @@ impl MemTable {
             return Err(FrankenError::Abort);
         }
         let values = values.into();
-        let row_bytes = estimate_mem_row_values_size(&values);
-        if let Some(spill) = self.temp_spill.as_mut() {
-            if !spill.runtime.is_file_backed() {
-                if !spill.recorded_memory_only {
-                    spill.recorded_memory_only = true;
-                    spill.runtime.stats().record_memory_only_allocation();
-                }
-                let projected = spill.resident_bytes.saturating_add(row_bytes);
-                spill.runtime.check_memory_limit(projected)?;
-                spill.resident_bytes = projected;
-                self.insert(rowid, values);
-                return Ok(());
+        if let Some(spill) = self.temp_spill.as_mut()
+            && !spill.runtime.is_file_backed()
+        {
+            if !spill.recorded_memory_only {
+                spill.recorded_memory_only = true;
+                spill.runtime.stats().record_memory_only_allocation();
             }
+            let old_size = self
+                .rows
+                .binary_search_by_key(&rowid, |r| r.rowid)
+                .ok()
+                .map(|idx| &self.rows[idx])
+                .filter(|row| row.spilled.is_none())
+                .map_or(0, |row| estimate_mem_row_values_size(&row.values));
+            let projected = spill
+                .resident_bytes
+                .saturating_sub(old_size)
+                .saturating_add(estimate_mem_row_values_size(&values));
+            spill.runtime.check_memory_limit(projected)?;
         }
         self.insert(rowid, values);
-        let should_spill = if let Some(spill) = self.temp_spill.as_mut() {
-            spill.resident_bytes = spill.resident_bytes.saturating_add(row_bytes);
-            spill.resident_bytes >= spill.runtime.budget_bytes()
-        } else {
-            false
-        };
-        if should_spill {
+        if self.temp_spill.as_ref().is_some_and(|spill| {
+            spill.runtime.is_file_backed() && spill.resident_bytes >= spill.runtime.budget_bytes()
+        }) {
             self.spill_resident_rows_to_temp_file(cx)?;
         }
         Ok(())
@@ -1663,6 +1677,13 @@ impl MemTable {
             self.next_rowid = rowid.saturating_add(1);
         }
         let new_keys = self.unique_keys_for_values(&values);
+        // Undo reuses this insertion path. Charge the row here so rollback
+        // restores both the data and the cost of keeping it resident.
+        if let Some(spill) = &mut self.temp_spill {
+            spill.resident_bytes = spill
+                .resident_bytes
+                .saturating_add(estimate_mem_row_values_size(&values));
+        }
         if self.rows.last().is_none_or(|row| row.rowid < rowid) {
             self.rows_mut().push(MemRow {
                 rowid,
@@ -1676,8 +1697,8 @@ impl MemTable {
         match self.rows.binary_search_by_key(&rowid, |r| r.rowid) {
             Ok(idx) => {
                 let old = std::mem::replace(&mut self.rows_mut()[idx], MemRow { rowid, values, spilled: None });
-                if old.spilled.is_some() && let Some(spill) = self.temp_spill.as_mut() {
-                    spill.spilled_row_count = spill.spilled_row_count.saturating_sub(1);
+                if let Some(spill) = self.temp_spill.as_mut() {
+                    spill.account_removed_row(&old);
                 }
                 self.forget_unique_row(&old);
                 self.insert_unique_keys(rowid, &new_keys);
@@ -1712,9 +1733,7 @@ impl MemTable {
             let row = self.rows_mut().remove(idx);
             let now_empty = self.rows.is_empty();
             if let Some(spill) = self.temp_spill.as_mut() {
-                if row.spilled.is_some() {
-                    spill.spilled_row_count = spill.spilled_row_count.saturating_sub(1);
-                }
+                spill.account_removed_row(&row);
                 if now_empty {
                     spill.resident_bytes = 0;
                     spill.spilled_row_count = 0;
@@ -1795,7 +1814,7 @@ impl MemTable {
                 row.values.push(default_val.clone());
             }
         }
-        self.rebuild_unique_indexes();
+        self.finish_row_rewrite();
         Ok(())
     }
 
@@ -1816,7 +1835,7 @@ impl MemTable {
                 *cell = value;
             }
         }
-        self.rebuild_unique_indexes();
+        self.finish_row_rewrite();
         Ok(())
     }
 
@@ -1840,7 +1859,7 @@ impl MemTable {
                 }
             }
         }
-        self.rebuild_unique_indexes();
+        self.finish_row_rewrite();
         Ok(())
     }
 
@@ -2155,11 +2174,16 @@ impl MemTable {
         }
     }
 
-    fn rebuild_unique_indexes(&mut self) {
+    fn finish_row_rewrite(&mut self) {
+        debug_assert!(!self.has_spilled_rows(), "DDL hydrates before rebuilding UNIQUE indexes");
+        if let Some(spill) = self.temp_spill.as_mut() {
+            spill.resident_bytes = self.rows.iter().fold(0usize, |bytes, row| {
+                bytes.saturating_add(estimate_mem_row_values_size(&row.values))
+            });
+        }
         if self.unique_constraints.iter().all(|constraint| constraint.index.is_none()) {
             return;
         }
-        debug_assert!(!self.has_spilled_rows(), "DDL hydrates before rebuilding UNIQUE indexes");
         let rows_ref = Arc::clone(&self.rows);
         let encoding = self.unique_key_encoding();
         let constraints = Arc::make_mut(&mut self.unique_constraints);
@@ -4112,8 +4136,8 @@ impl SorterMergeTree {
 // ── Shared Transaction Page I/O ─────────────────────────────────────────
 //
 // Phase 5 (bd-2a3y): Adapter that lets multiple `BtCursor` instances
-// share a single pager transaction via `Rc<RefCell<…>>`.  The
-// `PageReader`/`PageWriter` impls delegate through the `RefCell` borrow
+// share a single pager transaction via an `Arc` of owner cells (bd-a85uz).
+// The `PageReader`/`PageWriter` impls delegate through the cell borrow
 // so that cursors can read/write pages on the real MVCC stack.
 
 // ── MVCC Concurrent Context (bd-kivg / 5E.2) ────────────────────────────
@@ -4155,6 +4179,11 @@ struct ConcurrentContext {
 /// `drain_transaction()` without adding bytes to `VdbeEngine` (bd-fpr5g lever 5 v3).
 struct SharedTxnState {
     concurrent: Option<ConcurrentContext>,
+    /// Retained `(lock_table, commit_index)` across `clear_drained_concurrent_context`
+    /// so autocommit teardown drops ONLY `handle: SharedConcurrentHandle` (allowing
+    /// `ConcurrentRegistry::recycle_handle` to observe `Arc::strong_count == 1`),
+    /// avoiding 4 atomic `Arc` refcount RMWs per autocommit (`bd-ih8ak` Lever 5 v15).
+    retained_concurrent_infra: Option<(Arc<InProcessPageLockTable>, Arc<CommitIndex>)>,
     last_drained_stamp: Option<(u32, u64)>,
 }
 
@@ -4194,16 +4223,30 @@ impl ConcurrentContext {
     }
 }
 
+/// The transaction and MVCC state a connection's cursors share. Owner cells,
+/// not `RefCell`s, so the `Arc` holding them is `Send` and the connection can
+/// move between threads (bd-a85uz). Every `txn` borrow is exclusive (the
+/// pager transaction is not `Sync`); `state` borrows nest, as they do on the
+/// write paths that pass the concurrent context down.
+struct SharedTxnInner {
+    txn: OwnerCell<TransactionKind>,
+    /// MVCC concurrent context + drain stamp (bd-kivg / bd-fpr5g lever 5 v3).
+    state: SharedOwnerCell<SharedTxnState>,
+}
+
 /// Shared wrapper around a boxed [`TransactionHandle`] so multiple
 /// storage cursors can share one transaction.
 ///
 /// Optionally includes a `ConcurrentContext` for MVCC page-level locking
 /// (bd-kivg / 5E.2).
+///
+/// Both cells live inside a single `Arc<SharedTxnInner>` allocation so
+/// constructing, cloning, and dropping `SharedTxnPageIo` does one heap
+/// allocation and one refcount update instead of two while keeping `txn` and
+/// `state` borrows independently checked (`bd-ih8ak` Lever 5 v5).
 #[derive(Clone)]
 pub struct SharedTxnPageIo {
-    txn: Rc<RefCell<TransactionKind>>,
-    /// MVCC concurrent context + drain stamp (bd-kivg / bd-fpr5g lever 5 v3).
-    state: Rc<RefCell<SharedTxnState>>,
+    inner: Arc<SharedTxnInner>,
     /// Database-owned conflict-topology split-policy domain (bd-1dp9.6.7.13.2 / bd-grdqk).
     conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
 }
@@ -4220,8 +4263,8 @@ enum ConcurrentWriteTier {
 
 #[cfg(test)]
 std::thread_local! {
-    static CONCURRENT_PAGE_LOCK_WINDOW_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
-        RefCell::new(None);
+    static CONCURRENT_PAGE_LOCK_WINDOW_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
 }
 
 #[cfg(test)]
@@ -4248,8 +4291,8 @@ fn fire_concurrent_page_lock_window_hook() {
 impl std::fmt::Debug for SharedTxnPageIo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedTxnPageIo")
-            .field("rc_count", &Rc::strong_count(&self.txn))
-            .field("concurrent", &self.state.borrow().concurrent.is_some())
+            .field("rc_count", &Arc::strong_count(&self.inner))
+            .field("concurrent", &self.inner.state.borrow().concurrent.is_some())
             .field(
                 "conflict_topology_domain",
                 &self.conflict_topology_domain.is_some(),
@@ -4265,11 +4308,14 @@ impl SharedTxnPageIo {
         conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
     ) -> Self {
         Self {
-            txn: Rc::new(RefCell::new(txn)),
-            state: Rc::new(RefCell::new(SharedTxnState {
-                concurrent,
-                last_drained_stamp: None,
-            })),
+            inner: Arc::new(SharedTxnInner {
+                txn: OwnerCell::new(txn),
+                state: SharedOwnerCell::new(SharedTxnState {
+                    concurrent,
+                    retained_concurrent_infra: None,
+                    last_drained_stamp: None,
+                }),
+            }),
             conflict_topology_domain,
         }
     }
@@ -4299,6 +4345,29 @@ impl SharedTxnPageIo {
         )
     }
 
+    /// Create with MVCC concurrent context and a caller-known `session_id`,
+    /// avoiding an extra handle lock (`bd-ih8ak` Lever 5 v3).
+    pub fn with_concurrent_session_id(
+        txn: impl Into<TransactionKind>,
+        session_id: u64,
+        handle: SharedConcurrentHandle,
+        lock_table: Arc<InProcessPageLockTable>,
+        commit_index: Arc<CommitIndex>,
+        busy_timeout_ms: u64,
+    ) -> Self {
+        Self::from_parts(
+            txn.into(),
+            Some(ConcurrentContext::new_with_session_id(
+                Some(session_id),
+                handle,
+                lock_table,
+                commit_index,
+                busy_timeout_ms,
+            )),
+            None,
+        )
+    }
+
     /// Attach the database-owned conflict-topology domain for B-tree leaf splits.
     #[must_use]
     pub fn with_conflict_topology_domain(
@@ -4310,19 +4379,19 @@ impl SharedTxnPageIo {
     }
 
     /// Unwrap back to the owned transaction handle.
-    /// Returns an error if other Rc clones still exist.
+    /// Returns an error if other Arc clones still exist.
     pub fn into_inner(self) -> Result<TransactionKind> {
-        match Rc::try_unwrap(self.txn) {
-            Ok(cell) => Ok(cell.into_inner()),
-            Err(rc) => Err(FrankenError::Internal(format!(
-                "SharedTxnPageIo: {} outstanding Rc references",
-                Rc::strong_count(&rc),
+        match Arc::try_unwrap(self.inner) {
+            Ok(inner) => Ok(inner.txn.into_inner()),
+            Err(shared) => Err(FrankenError::Internal(format!(
+                "SharedTxnPageIo: {} outstanding Arc references",
+                Arc::strong_count(&shared),
             ))),
         }
     }
 
-    /// bd-perf: Swap the inner transaction without breaking Rc references.
-    /// Retained StorageCursors hold clones of the same Rc, so replacing
+    /// bd-perf: Swap the inner transaction without breaking Arc references.
+    /// Retained StorageCursors hold clones of the same Arc, so replacing
     /// the inner value keeps them valid. Returns the old transaction.
     fn refill(
         &self,
@@ -4330,11 +4399,11 @@ impl SharedTxnPageIo {
         concurrent: Option<ConcurrentContext>,
     ) -> TransactionKind {
         {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.inner.state.borrow_mut();
             state.concurrent = concurrent;
             state.last_drained_stamp = None;
         }
-        self.txn.replace(txn)
+        self.inner.txn.replace(txn)
     }
 
     /// Serialized/autocommit refill (bd-fpr5g lever 5 v3): returns
@@ -4350,14 +4419,14 @@ impl SharedTxnPageIo {
     ) -> (TransactionKind, bool) {
         let txn_write_epoch = txn.write_epoch();
         let same_unmodified_txn = {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.inner.state.borrow_mut();
             let was_serialized = state.concurrent.is_none();
             state.concurrent = None;
             let drained_stamp = state.last_drained_stamp.take();
             was_serialized
                 && txn_write_epoch.is_some_and(|we| drained_stamp == Some((schema_cookie, we)))
         };
-        (self.txn.replace(txn), same_unmodified_txn)
+        (self.inner.txn.replace(txn), same_unmodified_txn)
     }
 
     /// Steady-state concurrent refill by reference (bd-fpr5g lever 5): when the
@@ -4367,7 +4436,7 @@ impl SharedTxnPageIo {
     /// where `same_unmodified_txn` is true iff the same session, schema cookie, and
     /// `TransactionHandle::write_epoch` matched the immediately preceding `drain_with_stamp`.
     #[allow(clippy::too_many_arguments)]
-    fn refill_concurrent_refs(
+    pub fn refill_concurrent_refs(
         &self,
         txn: TransactionKind,
         session_id: u64,
@@ -4379,44 +4448,61 @@ impl SharedTxnPageIo {
     ) -> (TransactionKind, bool) {
         let txn_write_epoch = txn.write_epoch();
         let same_unmodified_txn = {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.inner.state.borrow_mut();
             let drained_stamp = state.last_drained_stamp.take();
-            let reuse = state.concurrent.as_ref().is_some_and(|existing| {
-                existing.session_id == Some(session_id)
-                    && Arc::ptr_eq(&existing.handle, handle)
-                    && Arc::ptr_eq(&existing.lock_table, lock_table)
-                    && Arc::ptr_eq(&existing.commit_index, commit_index)
-            });
-            if reuse {
-                if let Some(existing) = state.concurrent.as_mut() {
-                    existing.busy_timeout_ms = busy_timeout_ms;
+            if let Some(existing) = state.concurrent.as_mut()
+                && Arc::ptr_eq(&existing.handle, handle)
+                && Arc::ptr_eq(&existing.lock_table, lock_table)
+                && Arc::ptr_eq(&existing.commit_index, commit_index)
+            {
+                existing.busy_timeout_ms = busy_timeout_ms;
+                if existing.session_id == Some(session_id) {
                     session_id > 0
                         && txn_write_epoch
                             .is_some_and(|we| drained_stamp == Some((schema_cookie, we)))
                 } else {
+                    let (txn_id, snapshot_high) = {
+                        let handle_guard = existing.handle.lock();
+                        (
+                            handle_guard.txn_token().id.get(),
+                            handle_guard.snapshot().high,
+                        )
+                    };
+                    existing.session_id = Some(session_id);
+                    existing.txn_id = txn_id;
+                    existing.snapshot_high = snapshot_high;
                     false
                 }
             } else {
+                let (retained_lock_table, retained_commit_index) =
+                    match state.retained_concurrent_infra.take() {
+                        Some((lt, ci))
+                            if Arc::ptr_eq(&lt, lock_table) && Arc::ptr_eq(&ci, commit_index) =>
+                        {
+                            (lt, ci)
+                        }
+                        _ => (Arc::clone(lock_table), Arc::clone(commit_index)),
+                    };
                 state.concurrent = Some(ConcurrentContext::new_with_session_id(
                     Some(session_id),
                     Arc::clone(handle),
-                    Arc::clone(lock_table),
-                    Arc::clone(commit_index),
+                    retained_lock_table,
+                    retained_commit_index,
                     busy_timeout_ms,
                 ));
                 false
             }
         };
-        (self.txn.replace(txn), same_unmodified_txn)
+        (self.inner.txn.replace(txn), same_unmodified_txn)
     }
 
     /// bd-perf: Extract the inner transaction without consuming self.
     /// Used by take_transaction when cursors are retained — we need to
-    /// return the txn to the connection while keeping the Rc alive for
+    /// return the txn to the connection while keeping the Arc alive for
     /// retained cursors (they'll get a fresh txn via refill next time).
-    fn drain_with_stamp(&self, schema_cookie: u32) -> TransactionKind {
-        let txn = self.txn.replace(TransactionKind::Drained);
-        let mut state = self.state.borrow_mut();
+    pub fn drain_with_stamp(&self, schema_cookie: u32) -> TransactionKind {
+        let txn = self.inner.txn.replace(TransactionKind::Drained);
+        let mut state = self.inner.state.borrow_mut();
         let can_stamp = match state.concurrent.as_ref() {
             Some(ctx) => ctx.session_id.is_some_and(|sid| sid > 0),
             None => true,
@@ -4432,17 +4518,20 @@ impl SharedTxnPageIo {
     /// Release any `SharedConcurrentHandle` retained on a drained `SharedTxnPageIo`
     /// at transaction teardown (`bd-ih8ak`) so `ConcurrentRegistry::recycle_handle`
     /// observes `Arc::strong_count == 1` and reuses the handle and its maps across
-    /// autocommit transactions.
-    fn clear_drained_concurrent_context(&self) {
-        if matches!(&*self.txn.borrow(), TransactionKind::Drained) {
-            let mut state = self.state.borrow_mut();
-            state.concurrent = None;
+    /// autocommit transactions, while keeping `(lock_table, commit_index)` cached
+    /// for zero-refcount reuse on the next transaction (`bd-ih8ak` Lever 5 v15).
+    pub fn clear_drained_concurrent_context(&self) {
+        if matches!(&*self.inner.txn.borrow(), TransactionKind::Drained) {
+            let mut state = self.inner.state.borrow_mut();
+            if let Some(ctx) = state.concurrent.take() {
+                state.retained_concurrent_infra = Some((ctx.lock_table, ctx.commit_index));
+            }
             state.last_drained_stamp = None;
         }
     }
 
     fn concurrent_context(&self) -> Option<ConcurrentContext> {
-        self.state.borrow().concurrent.clone()
+        self.inner.state.borrow().concurrent.clone()
     }
 
     /// The check a B-tree page read makes before it reads the pager
@@ -4450,14 +4539,15 @@ impl SharedTxnPageIo {
     /// Whether or not the page has a staged write, the read is then the pager
     /// transaction's (its write set answers first).
     fn refuse_page_freed_in_concurrent_transaction(&self, page_no: PageNumber) -> Result<()> {
-        let state = self.state.borrow();
+        let state = self.inner.state.borrow();
         let Some(ctx) = state.concurrent.as_ref() else {
             return Ok(());
         };
         let is_freed = {
             let handle = ctx.handle.lock();
             (concurrent_has_page_state(&handle) && concurrent_page_read_status(&handle, page_no).0)
-                || (handle.is_private_eof_page(page_no) && self.txn.borrow().is_page_freed(page_no))
+                || (handle.is_private_eof_page(page_no)
+                    && self.inner.txn.borrow().is_page_freed(page_no))
         };
         if is_freed {
             return Err(FrankenError::DatabaseCorrupt {
@@ -4476,7 +4566,8 @@ impl SharedTxnPageIo {
         _cx: &Cx,
         operation: &str,
     ) -> Result<()> {
-        let Some(ctx) = self.concurrent_context() else {
+        let state = self.inner.state.borrow();
+        let Some(ctx) = state.concurrent.as_ref() else {
             return Ok(());
         };
         // The live engine only synthesizes conflict-only tracking for page 1.
@@ -4489,7 +4580,7 @@ impl SharedTxnPageIo {
         if !page_one_is_synthetic {
             return Ok(());
         }
-        if self.txn.borrow().page_one_in_pending_commit_surface()? {
+        if self.inner.txn.borrow().page_one_in_pending_commit_surface()? {
             return Ok(());
         }
 
@@ -4615,6 +4706,7 @@ impl SharedTxnPageIo {
         drop(handle);
 
         if let Err(write_error) = self
+            .inner
             .txn
             .borrow_mut()
             .write_page_data(cx, page_no, page_data_base)
@@ -4650,7 +4742,7 @@ impl SharedTxnPageIo {
             concurrent_page_state(&handle, page_no)
         };
 
-        let started = Instant::now();
+        let mut started: Option<Instant> = None;
         let deadline = Duration::from_millis(ctx.busy_timeout_ms);
         loop {
             observe_execution_cancellation(cx)?;
@@ -4745,7 +4837,8 @@ impl SharedTxnPageIo {
                     break;
                 }
                 Err(MvccError::Busy) => {
-                    let remaining = deadline.saturating_sub(started.elapsed());
+                    let started_at = *started.get_or_insert_with(Instant::now);
+                    let remaining = deadline.saturating_sub(started_at.elapsed());
                     match wait_for_page_lock_holder_change(cx, ctx, page_no, remaining) {
                         Ok(true) => {
                             add_vdbe_counter(&FSQLITE_VDBE_MVCC_WRITE_BUSY_RETRIES_TOTAL, 1);
@@ -4830,6 +4923,7 @@ impl SharedTxnPageIo {
         }
 
         if let Err(write_error) = self
+            .inner
             .txn
             .borrow_mut()
             .write_page_data(cx, page_no, page_data_base)
@@ -4863,7 +4957,8 @@ impl SharedTxnPageIo {
         let page_one_tracking_required = if page_no == PageNumber::ONE {
             false
         } else {
-            self.txn
+            self.inner
+                .txn
                 .borrow()
                 .write_page_requires_page_one_conflict_tracking(page_no)?
         };
@@ -4903,7 +4998,7 @@ impl SharedTxnPageIo {
         if page_one_state.is_some() {
             track_concurrent_conflict_only_page(cx, ctx, PageNumber::ONE, "write_page")?;
         }
-        let started = Instant::now();
+        let mut started: Option<Instant> = None;
         let deadline = Duration::from_millis(ctx.busy_timeout_ms);
 
         loop {
@@ -4998,7 +5093,8 @@ impl SharedTxnPageIo {
                     break;
                 }
                 Err(MvccError::Busy) => {
-                    let remaining = deadline.saturating_sub(started.elapsed());
+                    let started_at = *started.get_or_insert_with(Instant::now);
+                    let remaining = deadline.saturating_sub(started_at.elapsed());
                     match wait_for_page_lock_holder_change(cx, ctx, page_no, remaining) {
                         Ok(true) => {
                             add_vdbe_counter(&FSQLITE_VDBE_MVCC_WRITE_BUSY_RETRIES_TOTAL, 1);
@@ -5079,6 +5175,7 @@ impl SharedTxnPageIo {
         }
 
         if let Err(write_error) = self
+            .inner
             .txn
             .borrow_mut()
             .write_page_data(cx, page_no, page_data_base)
@@ -5121,16 +5218,18 @@ impl SharedTxnPageIo {
     /// write-time commit-index check are taken here: the commit plan tracks,
     /// locks and checks every page the pager writes, and refuses the later of
     /// two growers that took the same number.
-    // bd-h9o9r: the RefCell borrow is held across the pager await, as in the
-    // other tiers.
-    #[allow(clippy::await_holding_refcell_ref)]
+    // bd-h9o9r: the transaction borrow is held across the pager await, as in
+    // the other tiers. It is an `OwnerCell` guard (bd-a85uz): a conflicting
+    // borrow panics, as a `RefCell`'s would, and never waits on the lock.
+    #[allow(clippy::await_holding_lock)]
     async fn write_page_private_eof(
         &self,
         cx: &Cx,
         page_no: PageNumber,
         page_data_base: PageData,
     ) -> Result<()> {
-        self.txn
+        self.inner
+            .txn
             .borrow_mut()
             .write_page_data(cx, page_no, page_data_base)
             .await?;
@@ -5146,12 +5245,44 @@ impl SharedTxnPageIo {
     /// records `page_no` in `freed_pages`, so COMMIT's conservative conflict
     /// surface tracks, locks, and checks it (and page 1 when in-range) before
     /// publishing.
-    // bd-h9o9r: the RefCell borrow is held across the pager await, matching
-    // `write_page_private_eof`.
-    #[allow(clippy::await_holding_refcell_ref)]
+    // bd-h9o9r: the transaction borrow is held across the pager await,
+    // matching `write_page_private_eof`.
+    #[allow(clippy::await_holding_lock)]
     async fn free_page_private_eof(&self, cx: &Cx, page_no: PageNumber) -> Result<()> {
-        self.txn.borrow_mut().free_page(cx, page_no).await?;
+        self.inner.txn.borrow_mut().free_page(cx, page_no).await?;
         self.clear_stale_synthetic_pending_commit_surface(cx, "free_page_private_eof")
+    }
+
+    fn read_resident_page_data_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+    ) -> Option<Result<PageData>> {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
+            let mut handle = ctx.handle.lock();
+            let (is_freed, _) = if concurrent_has_page_state(&handle) {
+                concurrent_page_read_status(&handle, page_no)
+            } else {
+                (false, false)
+            };
+            let is_freed = is_freed
+                || (handle.is_private_eof_page(page_no)
+                    && self.inner.txn.borrow().is_page_freed(page_no));
+            if is_freed {
+                return Some(Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "page {} was freed earlier in concurrent transaction {}",
+                        page_no.get(),
+                        ctx.txn_id
+                    ),
+                }));
+            }
+            handle.record_read(page_no);
+        }
+        self.inner
+            .txn
+            .borrow()
+            .try_get_published_or_cached_page_sync(cx, page_no)
     }
 
     // bd-h9o9r: a RefCell borrow (or sync mutex guard) is held across an
@@ -5167,6 +5298,7 @@ impl SharedTxnPageIo {
     ) -> Result<()> {
         let Some(ctx) = self.concurrent_context() else {
             return self
+                .inner
                 .txn
                 .borrow_mut()
                 .write_page_data(cx, page_no, page_data_base)
@@ -5665,7 +5797,7 @@ impl PageReader for SharedTxnPageIo {
                 };
                 let is_freed = is_freed
                     || (handle.is_private_eof_page(page_no)
-                        && self.txn.borrow().is_page_freed(page_no));
+                        && self.inner.txn.borrow().is_page_freed(page_no));
                 if is_freed {
                     return Err(FrankenError::DatabaseCorrupt {
                         detail: format!(
@@ -5681,7 +5813,7 @@ impl PageReader for SharedTxnPageIo {
             drop(handle);
 
             if has_staged_write {
-                let page = self.txn.borrow().get_page(cx, page_no).await?;
+                let page = self.inner.txn.borrow().get_page(cx, page_no).await?;
                 tracing::debug!(
                     txn_id,
                     commit_seq = snapshot_high,
@@ -5705,7 +5837,13 @@ impl PageReader for SharedTxnPageIo {
             );
         }
 
-        let page = self.txn.borrow().get_page(cx, page_no).await?.into_vec();
+        let page = self
+            .inner
+            .txn
+            .borrow()
+            .get_page(cx, page_no)
+            .await?
+            .into_vec();
         Ok(page)
     }
 
@@ -5727,7 +5865,7 @@ impl PageReader for SharedTxnPageIo {
                 };
                 let is_freed = is_freed
                     || (handle.is_private_eof_page(page_no)
-                        && self.txn.borrow().is_page_freed(page_no));
+                        && self.inner.txn.borrow().is_page_freed(page_no));
                 if is_freed {
                     return Err(FrankenError::DatabaseCorrupt {
                         detail: format!(
@@ -5742,20 +5880,20 @@ impl PageReader for SharedTxnPageIo {
             };
 
             if has_staged_write {
-                return self.txn.borrow().get_page(cx, page_no).await;
+                return self.inner.txn.borrow().get_page(cx, page_no).await;
             }
         }
-        self.txn.borrow().get_page(cx, page_no).await
+        self.inner.txn.borrow().get_page(cx, page_no).await
     }
 
-    // bd-h9o9r: a RefCell borrow is held across an await in this function's
-    // body. The engine executes strictly sequentially per connection, but the
-    // reachable-reentrancy audit and borrow-scope repair belong to the Phase-C
-    // reconstruction.
-    #[allow(clippy::await_holding_refcell_ref)]
+    // bd-h9o9r: an owner-cell borrow is held across an await in this
+    // function's body. The engine executes strictly sequentially per
+    // connection, but the reachable-reentrancy audit and borrow-scope repair
+    // belong to the Phase-C reconstruction.
+    #[allow(clippy::await_holding_lock)]
     async fn read_btree_page_data(&self, cx: &Cx, page_no: PageNumber) -> Result<PageData> {
         self.refuse_page_freed_in_concurrent_transaction(page_no)?;
-        self.txn.borrow().get_page(cx, page_no).await
+        self.inner.txn.borrow().get_page(cx, page_no).await
     }
 
     fn read_resident_btree_page_data(
@@ -5766,30 +5904,67 @@ impl PageReader for SharedTxnPageIo {
         if let Err(error) = self.refuse_page_freed_in_concurrent_transaction(page_no) {
             return Some(Err(error));
         }
-        self.txn.borrow().get_resident_page(cx, page_no)
+        self.inner
+            .txn
+            .borrow()
+            .try_get_published_or_cached_page_sync(cx, page_no)
+    }
+
+    fn try_visit_resident_btree_page_bytes(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> Option<Result<()>> {
+        if let Err(error) = self.refuse_page_freed_in_concurrent_transaction(page_no) {
+            return Some(Err(error));
+        }
+        self.inner
+            .txn
+            .borrow()
+            .try_visit_resident_page_bytes_sync(cx, page_no, visitor)
     }
 
     fn staged_page_image_token(&self, page_no: PageNumber) -> Option<u64> {
         if self.refuse_page_freed_in_concurrent_transaction(page_no).is_err() {
             return None;
         }
-        self.txn.borrow().staged_page_image_token(page_no)
+        self.inner.txn.borrow().staged_page_image_token(page_no)
     }
 
     // The resident answer just made the concurrent-context check; see the
     // bd-h9o9r note on `read_btree_page_data` for the borrow held here.
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn read_nonresident_btree_page_data(
         &self,
         cx: &Cx,
         page_no: PageNumber,
     ) -> Result<PageData> {
-        self.txn.borrow().get_nonresident_page(cx, page_no).await
+        self.inner
+            .txn
+            .borrow()
+            .get_nonresident_page(cx, page_no)
+            .await
     }
 
     fn record_read_witness(&self, _cx: &Cx, key: WitnessKey) {
-        if let Some(ctx) = self.concurrent_context() {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
             ctx.handle.lock().record_read_witness(key);
+        }
+    }
+
+    fn record_read_page_witnesses(
+        &self,
+        _cx: &Cx,
+        interior_pages: &[PageNumber],
+        leaf_page: PageNumber,
+    ) {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
+            let mut handle = ctx.handle.lock();
+            for &page in interior_pages {
+                handle.record_read_witness(WitnessKey::Page(page));
+            }
+            handle.record_read_witness(WitnessKey::Page(leaf_page));
         }
     }
 
@@ -5797,7 +5972,7 @@ impl PageReader for SharedTxnPageIo {
         // bd-ew10g: every cursor shares the pager's staged writes, even in
         // transactions without a concurrent context. Conflict membership is
         // not a dirty-page oracle (metadata writes can also be exempt).
-        self.txn.borrow().is_page_dirty(page_no)
+        self.inner.txn.borrow().is_page_dirty(page_no)
     }
 
     fn tracks_dirty_pages(&self) -> bool {
@@ -5805,7 +5980,290 @@ impl PageReader for SharedTxnPageIo {
     }
 
     fn write_epoch(&self) -> Option<u64> {
-        self.txn.borrow().write_epoch()
+        self.inner.txn.borrow().write_epoch()
+    }
+}
+
+impl SharedTxnPageIo {
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn try_stage_resident_page_and_mutate_sync_inner(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        check: Option<&mut dyn FnMut(&[u8]) -> bool>,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
+            return Ok(false);
+        }
+
+        let state = self.inner.state.borrow();
+        let Some(ctx) = state.concurrent.as_ref() else {
+            drop(state);
+            return match check {
+                Some(check_fn) => self
+                    .inner
+                    .txn
+                    .borrow_mut()
+                    .try_stage_resident_page_and_mutate_checked_sync(cx, page_no, check_fn, mutate),
+                None => self
+                    .inner
+                    .txn
+                    .borrow_mut()
+                    .try_stage_resident_page_and_mutate_sync(cx, page_no, mutate),
+            };
+        };
+
+        // Fuse tier classification, MVCC prepare/stage, and the synthetic
+        // page-1 check into a single `ctx.handle.lock()` acquisition
+        // (`bd-ih8ak` Lever 5 v15). `SimpleTransaction::try_stage_resident_*`
+        // never mutates `ctx.handle`, so `check_synthetic_page_one` captured
+        // under this lock remains valid through the pager call below.
+        enum PreparedSyncWrite {
+            Tier0AlreadyStaged {
+                check_synthetic_page_one: bool,
+            },
+            Tier0Mutated {
+                prior_state: ConcurrentPageState,
+                check_synthetic_page_one: bool,
+            },
+            Tier1Mutated {
+                prior_state: ConcurrentPageState,
+                check_synthetic_page_one: bool,
+            },
+        }
+
+        let prepared = {
+            let mut handle = ctx.handle.lock();
+            if handle.holds_page_lock(page_no) {
+                observe_execution_cancellation(cx)?;
+                add_vdbe_counter(&FSQLITE_VDBE_MVCC_TIER0_ALREADY_OWNED_WRITES_TOTAL, 1);
+                if handle.is_active() && handle.has_staged_write_marker_only(page_no) {
+                    let check_synthetic_page_one = page_no != PageNumber::ONE
+                        && handle.page_states_len() > 1
+                        && concurrent_page_is_synthetic_conflict_only(&handle, PageNumber::ONE);
+                    PreparedSyncWrite::Tier0AlreadyStaged {
+                        check_synthetic_page_one,
+                    }
+                } else {
+                    let prior_state = concurrent_page_state(&handle, page_no);
+                    if let Err(prepare_error) =
+                        concurrent_prepare_write_page(&mut handle, &ctx.lock_table, page_no)
+                    {
+                        return Err(FrankenError::Internal(format!(
+                            "MVCC fast-path prepare failed: {prepare_error}"
+                        )));
+                    }
+                    if let Err(stage_error) =
+                        concurrent_stage_prepared_write_marker(&mut handle, page_no)
+                    {
+                        if let Err(restore_error) = concurrent_restore_page_state(
+                            &mut handle,
+                            &ctx.lock_table,
+                            &prior_state,
+                        ) {
+                            return Err(FrankenError::Internal(format!(
+                                "MVCC fast-path staging failed: {stage_error}; MVCC fast-path restore failed: {restore_error}"
+                            )));
+                        }
+                        return Err(FrankenError::Internal(format!(
+                            "MVCC fast-path staging failed: {stage_error}"
+                        )));
+                    }
+                    let check_synthetic_page_one = page_no != PageNumber::ONE
+                        && handle.page_states_len() > 1
+                        && concurrent_page_is_synthetic_conflict_only(&handle, PageNumber::ONE);
+                    PreparedSyncWrite::Tier0Mutated {
+                        prior_state,
+                        check_synthetic_page_one,
+                    }
+                }
+            } else if handle.is_private_eof_page(page_no) || page_no == PageNumber::ONE {
+                return Ok(false);
+            } else {
+                observe_execution_cancellation(cx)?;
+                add_vdbe_counter(&FSQLITE_VDBE_MVCC_TIER1_FIRST_TOUCH_WRITES_TOTAL, 1);
+                let empty_before = handle.page_states_len() == 0;
+                let check_synthetic_page_one = !empty_before
+                    && concurrent_page_is_synthetic_conflict_only(&handle, PageNumber::ONE);
+                let prior_state = if empty_before {
+                    ConcurrentPageState::absent(page_no)
+                } else {
+                    concurrent_page_state(&handle, page_no)
+                };
+                if ctx
+                    .commit_index
+                    .latest(page_no)
+                    .is_some_and(|seq| seq > ctx.snapshot_high)
+                {
+                    add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
+                    let error = FrankenError::BusySnapshot {
+                        conflicting_pages: page_no.get().to_string(),
+                    };
+                    if let Err(restore_error) =
+                        concurrent_restore_page_state(&mut handle, &ctx.lock_table, &prior_state)
+                    {
+                        return Err(FrankenError::Internal(format!(
+                            "{error}; MVCC state restore failed: {restore_error}"
+                        )));
+                    }
+                    return Err(error);
+                }
+                fire_concurrent_page_lock_window_hook();
+                match concurrent_prepare_write_page(&mut handle, &ctx.lock_table, page_no) {
+                    Ok(()) => {
+                        debug_assert!(
+                            handle.holds_page_lock(page_no),
+                            "MVCC page-lock acquisition returned success without ownership"
+                        );
+                        if ctx
+                            .commit_index
+                            .latest(page_no)
+                            .is_some_and(|seq| seq > ctx.snapshot_high)
+                        {
+                            add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
+                            let error = FrankenError::BusySnapshot {
+                                conflicting_pages: page_no.get().to_string(),
+                            };
+                            if let Err(restore_error) = concurrent_restore_page_state(
+                                &mut handle,
+                                &ctx.lock_table,
+                                &prior_state,
+                            ) {
+                                return Err(FrankenError::Internal(format!(
+                                    "{error}; MVCC post-acquire state restore failed: {restore_error}"
+                                )));
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Err(MvccError::Busy) => {
+                        if let Err(restore_error) = concurrent_restore_page_state(
+                            &mut handle,
+                            &ctx.lock_table,
+                            &prior_state,
+                        ) {
+                            return Err(FrankenError::Internal(format!(
+                                "MVCC sync fast-path busy decline restore failed: {restore_error}"
+                            )));
+                        }
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        let error = FrankenError::Internal(format!("MVCC write_page failed: {e}"));
+                        if let Err(restore_error) = concurrent_restore_page_state(
+                            &mut handle,
+                            &ctx.lock_table,
+                            &prior_state,
+                        ) {
+                            return Err(FrankenError::Internal(format!(
+                                "{error}; MVCC state restore failed: {restore_error}"
+                            )));
+                        }
+                        return Err(error);
+                    }
+                }
+                if let Err(stage_error) =
+                    concurrent_stage_prepared_write_marker(&mut handle, page_no)
+                {
+                    if let Err(restore_error) =
+                        concurrent_restore_page_state(&mut handle, &ctx.lock_table, &prior_state)
+                    {
+                        return Err(FrankenError::Internal(format!(
+                            "MVCC write staging failed: {stage_error}; MVCC state restore failed: {restore_error}"
+                        )));
+                    }
+                    return Err(FrankenError::Internal(format!(
+                        "MVCC write staging failed: {stage_error}"
+                    )));
+                }
+                PreparedSyncWrite::Tier1Mutated {
+                    prior_state,
+                    check_synthetic_page_one,
+                }
+            }
+        };
+
+        // bd-1vq1j: bind before `match` so the `RefMut` drops before
+        // `clear_stale_synthetic_pending_commit_surface` borrows `self.inner.txn`.
+        let stage_result = match check {
+            Some(check_fn) => self
+                .inner
+                .txn
+                .borrow_mut()
+                .try_stage_resident_page_and_mutate_checked_sync(cx, page_no, check_fn, mutate),
+            None => self
+                .inner
+                .txn
+                .borrow_mut()
+                .try_stage_resident_page_and_mutate_sync(cx, page_no, mutate),
+        };
+
+        match (prepared, stage_result) {
+            (
+                PreparedSyncWrite::Tier0AlreadyStaged {
+                    check_synthetic_page_one,
+                }
+                | PreparedSyncWrite::Tier0Mutated {
+                    check_synthetic_page_one,
+                    ..
+                },
+                Ok(true),
+            ) => {
+                if check_synthetic_page_one {
+                    self.clear_stale_synthetic_pending_commit_surface(cx, "write_page_fast")?;
+                }
+                Ok(true)
+            }
+            (
+                PreparedSyncWrite::Tier1Mutated {
+                    check_synthetic_page_one,
+                    ..
+                },
+                Ok(true),
+            ) => {
+                if check_synthetic_page_one {
+                    self.clear_stale_synthetic_pending_commit_surface(cx, "write_page_tier1")?;
+                }
+                Ok(true)
+            }
+            (PreparedSyncWrite::Tier0AlreadyStaged { .. }, Ok(false)) => Ok(false),
+            (PreparedSyncWrite::Tier0AlreadyStaged { .. }, Err(write_error)) => Err(write_error),
+            (PreparedSyncWrite::Tier0Mutated { prior_state, .. }, Ok(false)) => {
+                Self::restore_concurrent_page_state(
+                    ctx,
+                    &prior_state,
+                    "pager try_stage_resident_page_and_mutate_sync declined; MVCC fast-path restore failed",
+                )?;
+                Ok(false)
+            }
+            (PreparedSyncWrite::Tier0Mutated { prior_state, .. }, Err(write_error)) => {
+                Self::restore_concurrent_page_state(
+                    ctx,
+                    &prior_state,
+                    &format!(
+                        "pager write_page failed: {write_error}; MVCC fast-path restore failed"
+                    ),
+                )?;
+                Err(write_error)
+            }
+            (PreparedSyncWrite::Tier1Mutated { prior_state, .. }, Ok(false)) => {
+                Self::restore_concurrent_page_state(
+                    ctx,
+                    &prior_state,
+                    "pager try_stage_resident_page_and_mutate_sync declined; MVCC state restore failed",
+                )?;
+                Ok(false)
+            }
+            (PreparedSyncWrite::Tier1Mutated { prior_state, .. }, Err(write_error)) => {
+                Self::restore_concurrent_page_state(
+                    ctx,
+                    &prior_state,
+                    &format!("pager write_page failed: {write_error}; MVCC state restore failed"),
+                )?;
+                Err(write_error)
+            }
+        }
     }
 }
 
@@ -5814,7 +6272,7 @@ impl PageWriter for SharedTxnPageIo {
     // `PRAGMA secure_delete` policy; without these two the VDBE's cursors
     // saw the trait's OFF default whatever the transaction was set to.
     fn secure_delete_mode(&self) -> SecureDeleteMode {
-        self.txn.borrow().secure_delete_mode()
+        self.inner.txn.borrow().secure_delete_mode()
     }
 
     fn conflict_topology_domain(&self) -> Option<&fsqlite_btree::ConflictTopologyDomain> {
@@ -5822,14 +6280,14 @@ impl PageWriter for SharedTxnPageIo {
     }
 
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
-        self.txn.borrow_mut().note_freed_page_zeroed(page_no);
+        self.inner.txn.borrow_mut().note_freed_page_zeroed(page_no);
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn write_page(&mut self, cx: &Cx, page_no: PageNumber, data: &[u8]) -> Result<()> {
-        let page_size = self.txn.borrow().page_size().as_usize();
+        let page_size = self.inner.txn.borrow().page_size().as_usize();
         let page_data = normalize_owned_page_data(page_size, data)?;
-        let ptrmap_sizes = self.txn.borrow().pointer_map_page_sizes();
+        let ptrmap_sizes = self.inner.txn.borrow().pointer_map_page_sizes();
         let sync_bytes = if let Some((usable_size, full_page_size)) = ptrmap_sizes
             && !fsqlite_types::is_ptrmap_page(page_no, usable_size, full_page_size)
         {
@@ -5841,7 +6299,7 @@ impl PageWriter for SharedTxnPageIo {
         if let Some((written, usable_size)) = sync_bytes {
             fsqlite_btree::freelist::ptrmap_sync_btree_page_children_on_txn(
                 cx,
-                &mut *self.txn.borrow_mut(),
+                &mut *self.inner.txn.borrow_mut(),
                 page_no,
                 written.as_bytes(),
                 usable_size,
@@ -5851,16 +6309,16 @@ impl PageWriter for SharedTxnPageIo {
         Ok(())
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn write_page_data(
         &mut self,
         cx: &Cx,
         page_no: PageNumber,
         data: PageData,
     ) -> Result<()> {
-        let page_size = self.txn.borrow().page_size().as_usize();
+        let page_size = self.inner.txn.borrow().page_size().as_usize();
         let page_data = normalize_page_data_to_size(page_size, data)?;
-        let ptrmap_sizes = self.txn.borrow().pointer_map_page_sizes();
+        let ptrmap_sizes = self.inner.txn.borrow().pointer_map_page_sizes();
         let sync_bytes = if let Some((usable_size, full_page_size)) = ptrmap_sizes
             && !fsqlite_types::is_ptrmap_page(page_no, usable_size, full_page_size)
         {
@@ -5872,7 +6330,7 @@ impl PageWriter for SharedTxnPageIo {
         if let Some((written, usable_size)) = sync_bytes {
             fsqlite_btree::freelist::ptrmap_sync_btree_page_children_on_txn(
                 cx,
-                &mut *self.txn.borrow_mut(),
+                &mut *self.inner.txn.borrow_mut(),
                 page_no,
                 written.as_bytes(),
                 usable_size,
@@ -5880,6 +6338,274 @@ impl PageWriter for SharedTxnPageIo {
             .await?;
         }
         Ok(())
+    }
+
+    fn try_write_page_data_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        data: PageData,
+    ) -> Result<Option<PageData>> {
+        let (page_size, has_ptrmap) = {
+            let txn = self.inner.txn.borrow();
+            (txn.page_size().as_usize(), txn.pointer_map_page_sizes().is_some())
+        };
+        if has_ptrmap || data.len() != page_size {
+            return Ok(Some(data));
+        }
+
+        let state = self.inner.state.borrow();
+        let Some(ctx) = state.concurrent.as_ref() else {
+            drop(state);
+            return self
+                .inner
+                .txn
+                .borrow_mut()
+                .try_write_page_data_sync(cx, page_no, data);
+        };
+
+        let tier = Self::classify_concurrent_write_tier(ctx, page_no);
+        match tier {
+            ConcurrentWriteTier::Tier0AlreadyOwned => {
+                observe_execution_cancellation(cx)?;
+                add_vdbe_counter(&FSQLITE_VDBE_MVCC_TIER0_ALREADY_OWNED_WRITES_TOTAL, 1);
+                let mut handle = ctx.handle.lock();
+                let prior_state = concurrent_page_state(&handle, page_no);
+                if let Err(prepare_error) =
+                    concurrent_prepare_write_page(&mut handle, &ctx.lock_table, page_no)
+                {
+                    return Err(FrankenError::Internal(format!(
+                        "MVCC fast-path prepare failed: {prepare_error}"
+                    )));
+                }
+                if let Err(stage_error) = concurrent_stage_prepared_write_marker(&mut handle, page_no)
+                {
+                    if let Err(restore_error) = concurrent_restore_page_state(
+                        &mut handle,
+                        &ctx.lock_table,
+                        &prior_state,
+                    ) {
+                        return Err(FrankenError::Internal(format!(
+                            "MVCC fast-path staging failed: {stage_error}; MVCC fast-path restore failed: {restore_error}"
+                        )));
+                    }
+                    return Err(FrankenError::Internal(format!(
+                        "MVCC fast-path staging failed: {stage_error}"
+                    )));
+                }
+                drop(handle);
+                // bd-1vq1j: bind before `match` so the `RefMut` drops before
+                // `clear_stale_synthetic_pending_commit_surface` borrows `self.inner.txn`.
+                let write_result = self
+                    .inner
+                    .txn
+                    .borrow_mut()
+                    .try_write_page_data_sync(cx, page_no, data);
+                match write_result {
+                    Ok(None) => {
+                        self.clear_stale_synthetic_pending_commit_surface(cx, "write_page_fast")?;
+                        Ok(None)
+                    }
+                    Ok(Some(returned_data)) => {
+                        Self::restore_concurrent_page_state(
+                            ctx,
+                            &prior_state,
+                            "pager try_write_page_data_sync declined; MVCC fast-path restore failed",
+                        )?;
+                        Ok(Some(returned_data))
+                    }
+                    Err(write_error) => {
+                        Self::restore_concurrent_page_state(
+                            ctx,
+                            &prior_state,
+                            &format!("pager write_page failed: {write_error}; MVCC fast-path restore failed"),
+                        )?;
+                        Err(write_error)
+                    }
+                }
+            }
+            ConcurrentWriteTier::Tier1FirstTouch => {
+                observe_execution_cancellation(cx)?;
+                add_vdbe_counter(&FSQLITE_VDBE_MVCC_TIER1_FIRST_TOUCH_WRITES_TOTAL, 1);
+                let (prior_page_state, write_result, conflicting_commit_seq) = {
+                    let mut handle = ctx.handle.lock();
+                    let prior_page_state = concurrent_page_state(&handle, page_no);
+                    let conflicting_commit_seq = (!handle.holds_page_lock(page_no))
+                        .then(|| ctx.commit_index.latest(page_no))
+                        .flatten()
+                        .filter(|seq| *seq > ctx.snapshot_high);
+                    let write_result = conflicting_commit_seq.is_none().then(|| {
+                        fire_concurrent_page_lock_window_hook();
+                        concurrent_prepare_write_page(&mut handle, &ctx.lock_table, page_no)
+                    });
+                    (prior_page_state, write_result, conflicting_commit_seq)
+                };
+                if conflicting_commit_seq.is_some() {
+                    add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
+                    let error = FrankenError::BusySnapshot {
+                        conflicting_pages: page_no.get().to_string(),
+                    };
+                    Self::restore_concurrent_page_state(
+                        ctx,
+                        &prior_page_state,
+                        &format!("{error}; MVCC state restore failed"),
+                    )?;
+                    return Err(error);
+                }
+                match write_result.ok_or_else(|| {
+                    FrankenError::Internal(
+                        "write result must exist when snapshot is valid".to_owned(),
+                    )
+                })? {
+                    Ok(()) => {
+                        match Self::post_acquire_fcw_conflict(ctx, page_no) {
+                            Ok(None) => {}
+                            Ok(Some(_)) => {
+                                add_vdbe_counter(
+                                    &FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL,
+                                    1,
+                                );
+                                let error = FrankenError::BusySnapshot {
+                                    conflicting_pages: page_no.get().to_string(),
+                                };
+                                Self::restore_concurrent_page_state(
+                                    ctx,
+                                    &prior_page_state,
+                                    &format!("{error}; MVCC post-acquire state restore failed"),
+                                )?;
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                Self::restore_concurrent_page_state(
+                                    ctx,
+                                    &prior_page_state,
+                                    &format!("{error}; MVCC post-acquire state restore failed"),
+                                )?;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Err(MvccError::Busy) => {
+                        // Contended page lock: restore cleanly and decline to
+                        // async `write_page_tier1_first_touch` for park/retry.
+                        Self::restore_concurrent_page_state(
+                            ctx,
+                            &prior_page_state,
+                            "MVCC sync fast-path busy decline restore failed",
+                        )?;
+                        return Ok(Some(data));
+                    }
+                    Err(e) => {
+                        let error = FrankenError::Internal(format!("MVCC write_page failed: {e}"));
+                        Self::restore_concurrent_page_state(
+                            ctx,
+                            &prior_page_state,
+                            &format!("{error}; MVCC state restore failed"),
+                        )?;
+                        return Err(error);
+                    }
+                }
+                {
+                    let mut handle = ctx.handle.lock();
+                    if let Err(stage_error) =
+                        concurrent_stage_prepared_write_marker(&mut handle, page_no)
+                    {
+                        // bd-1vq1j: restore directly using the already-held `handle`
+                        // guard instead of re-locking `ctx.handle`.
+                        if let Err(restore_error) = concurrent_restore_page_state(
+                            &mut handle,
+                            &ctx.lock_table,
+                            &prior_page_state,
+                        ) {
+                            return Err(FrankenError::Internal(format!(
+                                "MVCC write staging failed: {stage_error}; MVCC state restore failed: {restore_error}"
+                            )));
+                        }
+                        return Err(FrankenError::Internal(format!(
+                            "MVCC write staging failed: {stage_error}"
+                        )));
+                    }
+                }
+                // bd-1vq1j: bind before `match` so the `RefMut` drops before
+                // `clear_stale_synthetic_pending_commit_surface` borrows `self.inner.txn`.
+                let write_result = self
+                    .inner
+                    .txn
+                    .borrow_mut()
+                    .try_write_page_data_sync(cx, page_no, data);
+                match write_result {
+                    Ok(None) => {
+                        self.clear_stale_synthetic_pending_commit_surface(cx, "write_page_tier1")?;
+                        Ok(None)
+                    }
+                    Ok(Some(returned_data)) => {
+                        Self::restore_concurrent_page_state(
+                            ctx,
+                            &prior_page_state,
+                            "pager try_write_page_data_sync declined; MVCC state restore failed",
+                        )?;
+                        Ok(Some(returned_data))
+                    }
+                    Err(write_error) => {
+                        Self::restore_concurrent_page_state(
+                            ctx,
+                            &prior_page_state,
+                            &format!("pager write_page failed: {write_error}; MVCC state restore failed"),
+                        )?;
+                        Err(write_error)
+                    }
+                }
+            }
+            ConcurrentWriteTier::PrivateEof | ConcurrentWriteTier::Tier2CommitSurfaceRare => {
+                Ok(Some(data))
+            }
+        }
+    }
+
+    fn try_stage_resident_page_and_mutate_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        self.try_stage_resident_page_and_mutate_sync_inner(cx, page_no, None, mutate)
+    }
+
+    fn try_stage_resident_page_and_mutate_checked_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        check: &mut dyn FnMut(&[u8]) -> bool,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        self.try_stage_resident_page_and_mutate_sync_inner(cx, page_no, Some(check), mutate)
+    }
+
+    fn try_mutate_staged_page_bytes_sync(
+        &mut self,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> bool {
+        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
+            return false;
+        }
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
+            let has_staged_write = {
+                let handle = ctx.handle.lock();
+                let (is_freed, has_staged_write) = concurrent_page_read_status(&handle, page_no);
+                !is_freed
+                    && (has_staged_write
+                        || (handle.is_private_eof_page(page_no)
+                            && !self.inner.txn.borrow().is_page_freed(page_no)))
+            };
+            if !has_staged_write {
+                return false;
+            }
+        }
+        self.inner
+            .txn
+            .borrow_mut()
+            .try_mutate_staged_page_bytes_sync(page_no, mutate)
     }
 
     fn try_mutate_staged_page_data(
@@ -5887,10 +6613,10 @@ impl PageWriter for SharedTxnPageIo {
         page_no: PageNumber,
         f: &mut dyn FnMut(&mut PageData),
     ) -> bool {
-        if self.txn.borrow().pointer_map_page_sizes().is_some() {
+        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
             return false;
         }
-        if let Some(ctx) = self.concurrent_context() {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
             let has_staged_write = {
                 let handle = ctx.handle.lock();
                 let (is_freed, has_staged_write) = concurrent_page_read_status(&handle, page_no);
@@ -5900,13 +6626,14 @@ impl PageWriter for SharedTxnPageIo {
                 !is_freed
                     && (has_staged_write
                         || (handle.is_private_eof_page(page_no)
-                            && !self.txn.borrow().is_page_freed(page_no)))
+                            && !self.inner.txn.borrow().is_page_freed(page_no)))
             };
             if !has_staged_write {
                 return false;
             }
         }
-        self.txn
+        self.inner
+            .txn
             .borrow_mut()
             .try_mutate_staged_page_data(page_no, f)
     }
@@ -5918,11 +6645,11 @@ impl PageWriter for SharedTxnPageIo {
     #[allow(clippy::await_holding_refcell_ref, clippy::await_holding_lock)]
     async fn allocate_page(&mut self, cx: &Cx) -> Result<PageNumber> {
         let concurrent = self.concurrent_context();
-        let page_one_tracking_required = self
-            .concurrent_context()
+        let page_one_tracking_required = concurrent
             .as_ref()
             .map(|_| {
-                self.txn
+                self.inner
+                    .txn
                     .borrow()
                     .allocate_page_requires_page_one_conflict_tracking()
             })
@@ -5945,7 +6672,7 @@ impl PageWriter for SharedTxnPageIo {
         {
             track_concurrent_conflict_only_page(cx, ctx, PageNumber::ONE, "allocate_page")?;
         }
-        let allocate_result = self.txn.borrow_mut().allocate_page(cx).await;
+        let allocate_result = self.inner.txn.borrow_mut().allocate_page(cx).await;
         if let Err(allocate_error) = &allocate_result {
             if let (Some(ctx), Some(page_one_state)) =
                 (concurrent.as_ref(), page_one_state.as_ref())
@@ -5966,7 +6693,7 @@ impl PageWriter for SharedTxnPageIo {
         // bd-emim5 (b) step 1: a fresh end-of-file page is written without the
         // in-process page lock until COMMIT (see `write_page_private_eof`).
         if let Some(ctx) = concurrent.as_ref()
-            && self.txn.borrow().allocated_page_is_private_eof(page_no)
+            && self.inner.txn.borrow().allocated_page_is_private_eof(page_no)
         {
             ctx.handle.lock().mark_private_eof_page(page_no);
         }
@@ -5987,11 +6714,11 @@ impl PageWriter for SharedTxnPageIo {
         }) {
             return self.free_page_private_eof(cx, page_no).await;
         }
-        let page_one_tracking_required = self
-            .concurrent_context()
+        let page_one_tracking_required = concurrent
             .as_ref()
             .map(|_| {
-                self.txn
+                self.inner
+                    .txn
                     .borrow()
                     .free_page_requires_page_one_conflict_tracking(page_no)
             })
@@ -6162,7 +6889,7 @@ impl PageWriter for SharedTxnPageIo {
                 return Err(error);
             }
         }
-        let free_result = self.txn.borrow_mut().free_page(cx, page_no).await;
+        let free_result = self.inner.txn.borrow_mut().free_page(cx, page_no).await;
         if let Err(free_error) = free_result {
             if let (Some(ctx), Some(prior_page_state)) =
                 (concurrent.as_ref(), prior_page_state.as_ref())
@@ -6196,11 +6923,11 @@ impl PageWriter for SharedTxnPageIo {
     }
 
     fn record_write_witness(&mut self, cx: &Cx, key: WitnessKey) {
-        if let Some(ctx) = self.concurrent_context() {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
             ctx.handle.lock().record_write_witness(key);
             return;
         }
-        self.txn.borrow_mut().record_write_witness(cx, key);
+        self.inner.txn.borrow_mut().record_write_witness(cx, key);
     }
 
     /// Memory transactions can publish structural claims through their shared
@@ -6216,16 +6943,16 @@ impl PageWriter for SharedTxnPageIo {
         cx: &'a Cx,
         page_no: PageNumber,
     ) -> impl std::future::Future<Output = Result<bool>> + 'a {
-        let claimed = match self.concurrent_context() {
+        let claimed = match self.inner.state.borrow().concurrent.as_ref() {
             Some(ctx)
                 if matches!(
-                    &*self.txn.borrow(),
+                    &*self.inner.txn.borrow(),
                     TransactionKind::Memory(_)
                         | TransactionKind::Mock(_)
                         | TransactionKind::MemoryMock(_)
                 ) =>
             {
-                track_concurrent_conflict_only_page(cx, &ctx, page_no, "claim_write_conflict_page")
+                track_concurrent_conflict_only_page(cx, ctx, page_no, "claim_write_conflict_page")
                     .map(|()| true)
             }
             Some(_) | None => Ok(false),
@@ -6234,30 +6961,35 @@ impl PageWriter for SharedTxnPageIo {
     }
 
     fn pointer_map_page_sizes(&self) -> Option<(u32, u32)> {
-        self.txn.borrow().pointer_map_page_sizes()
+        self.inner.txn.borrow().pointer_map_page_sizes()
     }
 
     fn is_sole_transaction(&self) -> bool {
-        self.txn.borrow().is_sole_transaction()
+        self.inner.txn.borrow().is_sole_transaction()
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn read_ptrmap_entry(
         &self,
         cx: &Cx,
         child_page: PageNumber,
     ) -> Result<fsqlite_types::PtrMapEntry> {
-        self.txn.borrow().read_ptrmap_entry(cx, child_page).await
+        self.inner
+            .txn
+            .borrow()
+            .read_ptrmap_entry(cx, child_page)
+            .await
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn write_ptrmap_entry(
         &mut self,
         cx: &Cx,
         child_page: PageNumber,
         entry: fsqlite_types::PtrMapEntry,
     ) -> Result<()> {
-        self.txn
+        self.inner
+            .txn
             .borrow_mut()
             .write_ptrmap_entry(cx, child_page, entry)
             .await
@@ -6269,12 +7001,12 @@ impl PageWriter for SharedTxnPageIo {
         page_no: PageNumber,
         data: PageData,
     ) -> Result<()> {
-        let page_size = self.txn.borrow().page_size().as_usize();
+        let page_size = self.inner.txn.borrow().page_size().as_usize();
         let page_data = normalize_page_data_to_size(page_size, data)?;
         self.write_page_internal(cx, page_no, page_data).await?;
         // bd-emim5 (b) step 2: a commit relocator parses this page as an
         // overflow page, not a b-tree page.
-        self.txn.borrow_mut().note_raw_page_write(page_no);
+        self.inner.txn.borrow_mut().note_raw_page_write(page_no);
         Ok(())
     }
 }
@@ -6988,6 +7720,73 @@ impl SortedAutoindexCursor {
         !matches!(self.pos, SortedAutoindexPos::At(_))
     }
 
+    /// Decode the trailing integer rowid field from the current index record,
+    /// matching [`BtCursor::rowid`] on an index B-tree without allocating
+    /// (`bd-vvh90`).
+    fn rowid(&self) -> Result<i64> {
+        let record = self
+            .current_record()
+            .ok_or_else(|| FrankenError::internal("cursor at EOF"))?;
+        let Some((header_size_u64, mut hdr_pos)) = read_varint(record) else {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "malformed index key record while extracting rowid".to_owned(),
+            });
+        };
+        let Ok(header_size) = usize::try_from(header_size_u64) else {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "malformed index key record while extracting rowid".to_owned(),
+            });
+        };
+        if header_size < hdr_pos || header_size > record.len() {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "malformed index key record while extracting rowid".to_owned(),
+            });
+        }
+        let mut body_offset = header_size;
+        let mut last_col: Option<(u64, usize, usize)> = None;
+        while hdr_pos < header_size {
+            let Some((serial_type, used)) = read_varint(&record[hdr_pos..header_size]) else {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            };
+            hdr_pos += used;
+            let Some(len_u64) = fsqlite_types::serial_type::serial_type_len(serial_type) else {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            };
+            let Ok(len) = usize::try_from(len_u64) else {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            };
+            let Some(end) = body_offset.checked_add(len) else {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            };
+            if end > record.len() {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            }
+            last_col = Some((serial_type, body_offset, end));
+            body_offset = end;
+        }
+        let Some((serial_type, start, end)) = last_col else {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "index key record missing trailing integer rowid".to_owned(),
+            });
+        };
+        match fsqlite_types::record::decode_scalar_value(serial_type, &record[start..end]) {
+            Some(SqliteValue::Integer(rowid)) => Ok(rowid),
+            _ => Err(FrankenError::DatabaseCorrupt {
+                detail: "index key record missing trailing integer rowid".to_owned(),
+            }),
+        }
+    }
+
     #[inline]
     fn first(&mut self, cx: &Cx) -> Result<bool> {
         observe_execution_cancellation(cx)?;
@@ -7538,6 +8337,42 @@ impl CursorBackend {
         }
     }
 
+    /// [`Self::table_move_to`] without waiting, for a descent over pages the
+    /// transaction already holds. `None` means the cursor is untouched and
+    /// `table_move_to` must run.
+    #[inline]
+    fn try_table_move_to_resident(&mut self, cx: &Cx, rowid: i64) -> Result<Option<SeekResult>> {
+        match self {
+            Self::Mem(c) => c.try_table_move_to_resident(cx, rowid),
+            Self::Temp(c) => c.try_table_move_to_resident(cx, rowid),
+            Self::Txn(c) => c.try_table_move_to_resident(cx, rowid),
+            Self::TimeTravel(c) => c.try_table_move_to_resident(cx, rowid),
+            Self::SortedAutoindex(_) => Ok(None),
+        }
+    }
+
+    /// [`Self::index_move_to`] (`upper_bound` false) or
+    /// [`Self::index_move_to_upper_bound`] (true) without waiting, for a
+    /// descent over pages the transaction already holds (bd-mue5a). `Some`
+    /// carries whether the cursor stands on a row; `None` means the cursor is
+    /// untouched and the seek must run.
+    #[inline]
+    fn try_index_move_to_resident(
+        &mut self,
+        cx: &Cx,
+        key: &[u8],
+        upper_bound: bool,
+    ) -> Result<Option<bool>> {
+        let seek = match self {
+            Self::Mem(c) => c.try_index_move_to_resident(cx, key, upper_bound)?,
+            Self::Temp(c) => c.try_index_move_to_resident(cx, key, upper_bound)?,
+            Self::Txn(c) => c.try_index_move_to_resident(cx, key, upper_bound)?,
+            Self::TimeTravel(c) => c.try_index_move_to_resident(cx, key, upper_bound)?,
+            Self::SortedAutoindex(_) => None,
+        };
+        Ok(seek.map(|_| !self.eof()))
+    }
+
     /// bd-wwqen.1: Count all rows by walking leaf page headers without
     /// decoding cell payloads. Much cheaper than first()/while next().
     async fn count_all_rows(&mut self, cx: &Cx) -> Result<i64> {
@@ -7598,9 +8433,7 @@ impl CursorBackend {
             Self::Temp(c) => c.rowid(cx).await,
             Self::Txn(c) => c.rowid(cx).await,
             Self::TimeTravel(c) => c.rowid(cx).await,
-            Self::SortedAutoindex(_) => Err(FrankenError::internal(
-                "rowid() called on SortedAutoindex index cursor",
-            )),
+            Self::SortedAutoindex(s) => s.rowid(),
         }
     }
 
@@ -7630,6 +8463,33 @@ impl CursorBackend {
         }
     }
 
+    /// [`Self::index_insert`] without waiting, for a key the b-tree puts into
+    /// a resident leaf with room (bd-9oroq); `false` changes nothing the
+    /// awaited insert relies on. A time-travel cursor never writes.
+    #[inline]
+    fn try_index_insert_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<bool> {
+        match self {
+            Self::Mem(c) => c.try_index_insert_resident_sync(cx, key),
+            Self::Temp(c) => c.try_index_insert_resident_sync(cx, key),
+            Self::Txn(c) => c.try_index_insert_resident_sync(cx, key),
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(false),
+        }
+    }
+
+    /// The `IdxDelete` probe and delete of `key` without waiting, over
+    /// resident pages (bd-gr02y): `Some(true)` deleted, `Some(false)` not in
+    /// the index, `None` declined. A time-travel cursor never writes, and a
+    /// sorted autoindex is not a b-tree.
+    #[inline]
+    fn try_index_delete_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<Option<bool>> {
+        match self {
+            Self::Mem(c) => c.try_index_delete_resident_sync(cx, key),
+            Self::Temp(c) => c.try_index_delete_resident_sync(cx, key),
+            Self::Txn(c) => c.try_index_delete_resident_sync(cx, key),
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(None),
+        }
+    }
+
     /// [`Self::first`] without waiting for a single-leaf resident root.
     #[inline]
     fn try_first_resident(&mut self, cx: &Cx) -> Result<Option<bool>> {
@@ -7655,6 +8515,20 @@ impl CursorBackend {
             Self::Temp(c) => c.try_table_append_in_staged_rightmost_leaf(cx, rowid, payload),
             Self::Txn(c) => c.try_table_append_in_staged_rightmost_leaf(cx, rowid, payload),
             Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(false),
+        }
+    }
+
+    fn try_table_append_resident_first_touch_sync(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        match self {
+            Self::Txn(c) => c.try_table_append_resident_first_touch_sync(cx, rowid, payload),
+            Self::Mem(_) | Self::Temp(_) | Self::TimeTravel(_) | Self::SortedAutoindex(_) => {
+                Ok(false)
+            }
         }
     }
 
@@ -10051,7 +10925,6 @@ impl MemDatabase {
         let values = values.into();
         if let Some(table) = self.tables.get_mut(&root_page) {
             let prev_next_rowid = table.next_rowid;
-            let prev_resident_bytes = table.temp_spill.as_ref().map(|s| s.resident_bytes);
             let old_values = table
                 .rows
                 .binary_search_by_key(&rowid, |r| r.rowid)
@@ -10071,11 +10944,6 @@ impl MemDatabase {
                     }
                 }
                 table.next_rowid = prev_next_rowid;
-                if let (Some(spill), Some(prev_bytes)) =
-                    (table.temp_spill.as_mut(), prev_resident_bytes)
-                {
-                    spill.resident_bytes = prev_bytes;
-                }
                 return Err(err);
             }
             self.push_undo(MemDbUndoOp::UpsertRow {
@@ -10138,7 +11006,6 @@ impl MemDatabase {
         let mut values = values.into();
         if let Some(table) = self.tables.get_mut(&root_page) {
             let prev_next_rowid = table.next_rowid;
-            let prev_resident_bytes = table.temp_spill.as_ref().map(|s| s.resident_bytes);
             let rowid = table.next_rowid_hint();
             if let Some(column) = rowid_value_column
                 && let Some(value) = values.get_mut(column)
@@ -10164,11 +11031,6 @@ impl MemDatabase {
                     }
                 }
                 table.next_rowid = prev_next_rowid;
-                if let (Some(spill), Some(prev_bytes)) =
-                    (table.temp_spill.as_mut(), prev_resident_bytes)
-                {
-                    spill.resident_bytes = prev_bytes;
-                }
                 return Err(err);
             }
             self.push_undo(MemDbUndoOp::UpsertRow {
@@ -10197,8 +11059,8 @@ impl MemDatabase {
         let values = values.into_owned();
         let prev_next_rowid = table.next_rowid;
         let row = table.rows_mut().remove(index);
-        if row.spilled.is_some() && let Some(spill) = table.temp_spill.as_mut() {
-            spill.spilled_row_count = spill.spilled_row_count.saturating_sub(1);
+        if let Some(spill) = table.temp_spill.as_mut() {
+            spill.account_removed_row(&row);
         }
         table.remove_unique_entries(row.rowid, &values);
         self.push_undo(MemDbUndoOp::DeleteRow { root_page, rowid: row.rowid, values, prev_next_rowid });
@@ -11898,6 +12760,11 @@ impl DirtyRootPages {
         }
     }
 
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.last.is_none() && self.roots.is_empty()
+    }
+
     fn clear(&mut self) {
         self.roots.clear();
         self.last = None;
@@ -12088,7 +12955,7 @@ pub struct VdbeEngine {
     /// Shared allocator used for implicit rowid assignment in concurrent mode.
     concurrent_rowid_allocator: Option<Arc<ConcurrentRowIdAllocator>>,
     /// Per-connection session-scoped range cache backed by `LocalRowIdCache` (bd-w4pr1.9).
-    concurrent_rowid_cache: Option<Rc<SharedSessionRowIdCache>>,
+    concurrent_rowid_cache: Option<Arc<SharedSessionRowIdCache>>,
     /// Schema epoch namespace for concurrent rowid reservations.
     concurrent_rowid_schema_epoch: SchemaEpoch,
     /// Concurrent session id owning implicit rowid reservations (bd-gh-147), so
@@ -12139,20 +13006,12 @@ pub struct VdbeEngine {
     real_columns_by_root_page: Arc<HashMap<i32, Arc<[bool]>>>,
     /// Mapping from cursor_id to root_page for default value lookup.
     cursor_root_pages: HashMap<i32, i32>,
-    /// Virtual table instances keyed by cursor number (for transaction ops).
-    vtab_instances: SwissIndex<i32, Box<dyn VtabInstance>>,
-    /// Cursors with time-travel snapshots (SQL:2011 temporal queries).
-    /// Keyed by cursor ID; the integration layer uses this to resolve
-    /// historical page versions and enforce read-only semantics.
-    time_travel_cursors: HashMap<i32, TimeTravelMarker>,
-    /// MVCC version store for time-travel page resolution.
-    /// Set by the connection layer before execution when time-travel
-    /// queries may be present.
-    version_store: Option<Arc<VersionStore>>,
-    /// Commit log for time-travel timestamp resolution and commit validation.
-    time_travel_commit_log: Option<Arc<Mutex<CommitLog>>>,
-    /// GC horizon for time-travel snapshot validation.
-    time_travel_gc_horizon: Option<CommitSeq>,
+    /// Virtual table instances keyed by cursor number (boxed so non-vtab
+    /// statements keep [`VdbeEngine`] under `VDBE_ENGINE_INLINE_SIZE_BUDGET_BYTES`).
+    vtab_instances: Option<Box<SwissIndex<i32, Box<dyn VtabInstance>>>>,
+    /// SQL:2011 time-travel state (cursors, version store, commit log, GC
+    /// horizon), boxed so ordinary statements pay one pointer instead of 80 B.
+    time_travel: Option<Box<TimeTravelEngineState>>,
     /// Metadata mapping table cursor IDs to their associated index cursors
     /// and column indices. Used by `native_replace_row` to clean up secondary
     /// index entries during REPLACE conflict resolution.
@@ -12218,6 +13077,19 @@ pub enum TimeTravelMarker {
     /// Resolved from an ISO-8601 timestamp string.
     Timestamp(String),
 }
+
+/// Boxed SQL:2011 time-travel state held off the hot [`VdbeEngine`] footprint
+/// (`bd-vvh90`).
+#[derive(Default)]
+struct TimeTravelEngineState {
+    cursors: HashMap<i32, TimeTravelMarker>,
+    version_store: Option<Arc<VersionStore>>,
+    commit_log: Option<Arc<Mutex<CommitLog>>>,
+    gc_horizon: Option<CommitSeq>,
+}
+
+static EMPTY_TIME_TRAVEL_CURSORS: LazyLock<HashMap<i32, TimeTravelMarker>> =
+    LazyLock::new(HashMap::new);
 
 /// Type-erased virtual table instance for transaction and lifecycle ops.
 ///
@@ -12996,6 +13868,11 @@ impl ScalarSites {
         self.slots[pc] = Some(site);
     }
 
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     fn clear(&mut self) {
         self.slots.clear();
     }
@@ -13026,6 +13903,11 @@ impl AggregateSites {
             self.slots.resize_with(pc + 1, || None);
         }
         self.slots[pc] = Some(site);
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 
     fn clear(&mut self) {
@@ -13271,7 +14153,10 @@ fn trim_rtrim_collation_text(text: &[u8]) -> &[u8] {
 
 fn sqlite_substr_prefix_value(value: &SqliteValue, prefix_len: usize) -> SqliteValue {
     match value {
+        // Stock's substr reads a BLOB through sqlite3_value_blob, which has no
+        // pointer for a zero-length BLOB, so substr() of it is NULL.
         SqliteValue::Null => SqliteValue::Null,
+        SqliteValue::Blob(bytes) if bytes.is_empty() => SqliteValue::Null,
         SqliteValue::Blob(bytes) => {
             let end = prefix_len.min(bytes.len());
             SqliteValue::Blob(Arc::from(&bytes[..end]))
@@ -13287,14 +14172,15 @@ fn sqlite_substr_prefix_value(value: &SqliteValue, prefix_len: usize) -> SqliteV
 
 /// Whether `substr(value, 1, prefix_len)` is `value` itself: valid-UTF-8 TEXT
 /// with no embedded NUL and at most `prefix_len` bytes (so at most
-/// `prefix_len` characters), or a BLOB of at most `prefix_len` bytes. On these
-/// inputs [`sqlite_substr_prefix_value`] returns an equal value.
+/// `prefix_len` characters), or a non-empty BLOB of at most `prefix_len`
+/// bytes (an empty BLOB's substr is NULL). On these inputs
+/// [`sqlite_substr_prefix_value`] returns an equal value.
 fn sqlite_substr_prefix_is_identity(value: &SqliteValue, prefix_len: usize) -> bool {
     match value {
         SqliteValue::Text(text) => {
             text.is_valid_utf8() && text.len() <= prefix_len && !text.as_bytes_direct().contains(&0)
         }
-        SqliteValue::Blob(bytes) => bytes.len() <= prefix_len,
+        SqliteValue::Blob(bytes) => !bytes.is_empty() && bytes.len() <= prefix_len,
         SqliteValue::Null | SqliteValue::Integer(_) | SqliteValue::Float(_) => false,
     }
 }
@@ -13454,11 +14340,8 @@ impl VdbeEngine {
             record_slots_by_root_page: Arc::new(HashMap::new()),
             real_columns_by_root_page: Arc::new(HashMap::new()),
             cursor_root_pages: HashMap::new(),
-            vtab_instances: SwissIndex::new(),
-            time_travel_cursors: HashMap::new(),
-            version_store: None,
-            time_travel_commit_log: None,
-            time_travel_gc_horizon: None,
+            vtab_instances: None,
+            time_travel: None,
             table_index_meta: Arc::new(HashMap::new()),
             make_record_lookaside: MakeRecordStatementLookaside::default(),
             once_bits: smallvec::SmallVec::new(),
@@ -13850,6 +14733,23 @@ impl VdbeEngine {
     ) {
         #[allow(clippy::cast_possible_truncation)]
         let count = (register_count.max(0) as u32 + 1) as usize;
+        // `reset_for_next_transaction()` already ran a full
+        // `reset_for_reuse_impl(0, ..., false, false)` at the prior commit
+        // boundary; avoid repeating every map/cursor/cache clear on the very
+        // next statement's reuse reset (`bd-ih8ak` Lever 4).
+        if self.transaction_state_clear && !retain_cursors {
+            let existing_len = self.registers.len();
+            if existing_len > count {
+                self.registers.truncate(count);
+            } else if existing_len < count {
+                self.registers.resize(count, SqliteValue::Null);
+            }
+            self.execution_cx.sync_from(execution_cx);
+            self.page_size = page_size;
+            self.statement_state_clean = true;
+            self.transaction_state_clear = false;
+            return;
+        }
         // Reset existing register slots in place instead of `clear()` +
         // `resize()`, avoiding dropping/rewriting already-Null 24-byte slots
         // on repeated DML/query reuse (bd-fpr5g lever 5).
@@ -13865,13 +14765,17 @@ impl VdbeEngine {
         } else if existing_len < count {
             self.registers.resize(count, SqliteValue::Null);
         }
-        self.bindings.clear();
+        if !self.bindings.is_empty() {
+            self.bindings.clear();
+        }
         self.execution_cx.sync_from(execution_cx);
         self.page_size = page_size;
         self.text_encoding_authoritative = false;
         // Opcode tracing is engine configuration; reuse preserves the construction-time setting.
         self.collect_vdbe_metrics = false;
-        self.results.clear();
+        if !self.results.is_empty() {
+            self.results.clear();
+        }
         // bd-a3g0m: a parked read cursor is closed; never retain it.
         self.drop_parked_read_cursors();
         self.cleanup_ephemeral_tables();
@@ -13882,11 +14786,17 @@ impl VdbeEngine {
             // page and reuse it instead of creating a new one.
             // Clear only transient per-statement cursor state.
             self.clear_retained_storage_cursor_statement_state();
-            self.sorters.clear();
+            if !self.sorters.is_empty() {
+                self.sorters.clear();
+            }
             self.pending_next_after_delete.clear();
         } else {
-            self.cursors.clear();
-            self.sorters.clear();
+            if !self.cursors.is_empty() {
+                self.cursors.clear();
+            }
+            if !self.sorters.is_empty() {
+                self.sorters.clear();
+            }
             self.storage_cursors.clear();
             self.clear_spare_storage_cursors();
             self.pending_next_after_delete.clear();
@@ -13896,11 +14806,24 @@ impl VdbeEngine {
         self.retain_storage_cursors_on_close = retain_cursors;
         if !retain_cursors {
             self.db = None;
-            self.cursor_root_pages.clear();
-            self.vtab_instances.clear();
-            self.time_travel_cursors.clear();
-            self.time_travel_commit_log = None;
-            self.time_travel_gc_horizon = None;
+            if !self.cursor_root_pages.is_empty() {
+                self.cursor_root_pages.clear();
+            }
+            if let Some(vtab_instances) = self.vtab_instances.as_mut()
+                && !vtab_instances.is_empty()
+            {
+                vtab_instances.clear();
+            }
+            if let Some(tt) = self.time_travel.as_mut() {
+                if !tt.cursors.is_empty() {
+                    tt.cursors.clear();
+                }
+                tt.commit_log = None;
+                tt.gc_horizon = None;
+                if tt.version_store.is_none() {
+                    self.time_travel = None;
+                }
+            }
         }
         if !preserve_runtime_setup {
             self.func_registry = None;
@@ -13912,8 +14835,12 @@ impl VdbeEngine {
         // when preserving runtime setup, but that caused SUM/AVG/TOTAL
         // cross-contamination when the cached engine ran different programs.)
         self.flush_pending_func_calls();
-        self.scalar_function_cache.clear();
-        self.aggregate_function_cache.clear();
+        if !self.scalar_function_cache.is_empty() {
+            self.scalar_function_cache.clear();
+        }
+        if !self.aggregate_function_cache.is_empty() {
+            self.aggregate_function_cache.clear();
+        }
         // Keep the existing collation_registry Arc — don't allocate a new one.
         self.clear_statement_cold_state(retain_cursors);
         if !preserve_runtime_setup {
@@ -13921,7 +14848,9 @@ impl VdbeEngine {
         }
         self.last_compare_result = None;
         self.changes = 0;
-        self.replace_victims.clear();
+        if !self.replace_victims.is_empty() {
+            self.replace_victims.clear();
+        }
         self.insert_rollback_flags = 0;
         self.last_insert_rowid = 0;
         self.last_insert_rowid_valid = false;
@@ -13932,7 +14861,7 @@ impl VdbeEngine {
         self.last_insert_cursor_id = None;
         self.fk_counter = 0;
         self.constraint_failure_action = None;
-        if !preserve_runtime_setup {
+        if !preserve_runtime_setup && !self.autoincrement_seq_by_root_page.is_empty() {
             self.autoincrement_seq_by_root_page.clear();
             self.concurrent_rowid_allocator = None;
             self.concurrent_rowid_cache = None;
@@ -13948,7 +14877,12 @@ impl VdbeEngine {
             self.reject_mem_fallback = true;
             self.memdb_rows_loaded = false;
             self.storage_cursor_memdb_count_shortcuts_safe = false;
-            self.version_store = None;
+            if let Some(tt) = self.time_travel.as_mut() {
+                tt.version_store = None;
+                if tt.cursors.is_empty() && tt.commit_log.is_none() && tt.gc_horizon.is_none() {
+                    self.time_travel = None;
+                }
+            }
             self.collect_result_rows = true;
             self.max_collected_result_rows = None;
         }
@@ -13997,8 +14931,12 @@ impl VdbeEngine {
         self.pending_next_after_delete.clear();
         self.retain_storage_cursors_on_close = true;
         self.flush_pending_func_calls();
-        self.scalar_function_cache.clear();
-        self.aggregate_function_cache.clear();
+        if !self.scalar_function_cache.is_empty() {
+            self.scalar_function_cache.clear();
+        }
+        if !self.aggregate_function_cache.is_empty() {
+            self.aggregate_function_cache.clear();
+        }
         self.clear_statement_cold_state(true);
         self.last_compare_result = None;
         self.changes = 0;
@@ -14018,6 +14956,20 @@ impl VdbeEngine {
         self.make_record_lookaside.clear_buf_and_disarm();
         self.statement_state_clean = true;
         self.transaction_state_clear = false;
+    }
+
+    /// Variant of [`Self::reset_for_reuse_same_txn_sync`] for table-program
+    /// reuse across statements in the same explicit concurrent transaction,
+    /// syncing `execution_cx` and clearing `text_encoding_authoritative` while
+    /// preserving retained storage cursors and runtime setup (`bd-ih8ak`).
+    pub fn reset_for_reuse_same_txn_sync_with_cx(
+        &mut self,
+        register_count: i32,
+        execution_cx: &Cx,
+    ) {
+        self.execution_cx.sync_from(execution_cx);
+        self.text_encoding_authoritative = false;
+        self.reset_for_reuse_same_txn_sync(register_count);
     }
 
     /// Reset the engine for reuse, clearing per-statement state but keeping
@@ -14098,12 +15050,16 @@ impl VdbeEngine {
     /// nothing has reset for reuse since its last call is left as it is.
     pub fn reset_for_next_transaction(&mut self) {
         if self.transaction_state_clear {
+            self.execution_cx.clear_busy_wait_budget();
             return;
         }
+        self.execution_cx.clear_busy_wait_budget();
         let execution_cx = self.execution_cx.clone();
         self.reset_for_reuse_impl(0, &execution_cx, self.page_size, false, false);
         self.builtin_collations_overridden_cache = None;
-        self.dirty_root_pages.clear();
+        if !self.dirty_root_pages.is_empty() {
+            self.dirty_root_pages.clear();
+        }
         self.transaction_state_clear = true;
     }
 
@@ -14197,10 +15153,10 @@ impl VdbeEngine {
             return None;
         }
         let io = self.txn_page_io.as_ref()?;
-        if io.state.borrow().concurrent.is_some() {
+        if io.inner.state.borrow().concurrent.is_some() {
             return None;
         }
-        io.txn.borrow().snapshot_page_reader()
+        io.inner.txn.borrow().snapshot_page_reader()
     }
 
     /// bd-w4pr1.13.11: run `plan`, the program's parallel aggregate, for the
@@ -14235,28 +15191,9 @@ impl VdbeEngine {
         let Some(reader) = self.parallel_snapshot_reader() else {
             return Ok(None);
         };
-        let defaults = self
-            .column_defaults_by_root_page
-            .get(&plan.root_page)
-            .cloned()
-            .unwrap_or_default();
         let workers = self.parallel_workers;
-        let Some(sc) = self.storage_cursors.get(&cursor_id) else {
+        let Some((sc, btree, shape)) = self.parallel_scan_table(cursor_id, plan.root_page) else {
             return Ok(None);
-        };
-        if !sc.cursor.is_table_btree() {
-            return Ok(None);
-        }
-        let CursorBackend::Txn(btree) = &sc.cursor else {
-            return Ok(None);
-        };
-        let shape = TableShape {
-            ipk_col_idx: sc.ipk_col_idx,
-            table_column_count: sc.table_column_count,
-            first_not_null_non_ipk_col: sc.first_not_null_non_ipk_col,
-            record_slots: sc.record_slots.clone(),
-            real_columns: sc.real_columns.clone(),
-            defaults,
         };
         let cx = &sc.cx;
         match run_parallel_aggregate(
@@ -14274,6 +15211,146 @@ impl VdbeEngine {
             Err(FrankenError::IntegerOverflow) => Err(FrankenError::IntegerOverflow),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The storage cursor `cursor_id` with its table b-tree and how that
+    /// table (root page `root_page`) stores its rows, for a parallel walk;
+    /// `None` when the cursor is not a transaction's table b-tree.
+    fn parallel_scan_table(
+        &self,
+        cursor_id: i32,
+        root_page: i32,
+    ) -> Option<(&StorageCursor, &BtCursor<SharedTxnPageIo>, TableShape)> {
+        let sc = self.storage_cursors.get(&cursor_id)?;
+        if !sc.cursor.is_table_btree() {
+            return None;
+        }
+        let CursorBackend::Txn(btree) = &sc.cursor else {
+            return None;
+        };
+        let shape = TableShape {
+            ipk_col_idx: sc.ipk_col_idx,
+            table_column_count: sc.table_column_count,
+            first_not_null_non_ipk_col: sc.first_not_null_non_ipk_col,
+            record_slots: sc.record_slots.clone(),
+            real_columns: sc.real_columns.clone(),
+            defaults: self
+                .column_defaults_by_root_page
+                .get(&root_page)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        Some((sc, btree, shape))
+    }
+
+    /// bd-w4pr1.13.11.1: run `plan`, the program's parallel top-N, for the
+    /// table cursor `cursor_id` its `OpenRead` just opened, on the lent
+    /// transaction's committed snapshot, and insert the rows it keeps into
+    /// the plan's sorter with the program's own `MakeRecord` and
+    /// `SorterInsert`, in rowid order. `Ok(true)`: the sorter now holds what
+    /// the serial scan would have left in it; continue at the plan's
+    /// `scan_done_addr`. `Ok(false)` leaves the serial scan to run: the
+    /// program or its sorter does not have the plan's shape, the LIMIT is out
+    /// of the plan's range, the transaction offers no snapshot reader, user
+    /// code could change a comparison, the walk was stopped, or a page or
+    /// record failed to read (which the serial scan then reports itself).
+    fn try_parallel_top_n(
+        &mut self,
+        program: &VdbeProgram,
+        plan: &ParallelTopNPlan,
+        cursor_id: i32,
+    ) -> Result<bool> {
+        let ops = program.ops();
+        let at = |addr: usize, opcode: Opcode| ops.get(addr).filter(|op| op.opcode == opcode);
+        let Some(make_record) = at(plan.make_record_addr, Opcode::MakeRecord) else {
+            return Ok(false);
+        };
+        let Some(insert) = at(plan.make_record_addr + 1, Opcode::SorterInsert) else {
+            return Ok(false);
+        };
+        let fits = at(plan.open_addr + 1, Opcode::Rewind).is_some_and(|op| {
+            op.p1 == plan.cursor && usize::try_from(op.p2).is_ok_and(|to| to == plan.scan_done_addr)
+        }) && at(plan.scan_done_addr, Opcode::Close).is_some_and(|op| op.p1 == plan.cursor)
+            && make_record.p1 == plan.record_reg
+            && usize::try_from(make_record.p2).is_ok_and(|n| n == plan.record.len())
+            && matches!(make_record.p4, P4::None)
+            && insert.p1 == plan.sorter_cursor
+            && insert.p2 == make_record.p3
+            && at(plan.make_record_addr + 2, Opcode::Next).is_some_and(|op| op.p1 == plan.cursor);
+        if !fits
+            || self.text_encoding != TextEncoding::Utf8
+            || self
+                .func_registry
+                .as_ref()
+                .is_some_and(|registry| registry.has_application_functions())
+            || self.builtin_collations_overridden()
+        {
+            return Ok(false);
+        }
+        // The sorter the program just opened: empty, bounded, every key BINARY.
+        let Some(sorter) = self.sorters.get(&plan.sorter_cursor) else {
+            return Ok(false);
+        };
+        let Some(limit) = sorter.top_n_limit else {
+            return Ok(false);
+        };
+        let key_count = plan.key_count;
+        if !sorter.rows.is_empty()
+            || !sorter.spill_runs.is_empty()
+            || sorter.key_columns != key_count
+            || sorter.sort_key_orders.len() != key_count
+            || sorter.collations.iter().any(Option::is_some)
+            || sorter.text_encoding != TextEncoding::Utf8
+        {
+            return Ok(false);
+        }
+        let orders = sorter.sort_key_orders.clone();
+        let Some(reader) = self.parallel_snapshot_reader() else {
+            return Ok(false);
+        };
+        let workers = self.parallel_workers;
+        let kept = {
+            let Some((sc, btree, shape)) = self.parallel_scan_table(cursor_id, plan.root_page)
+            else {
+                return Ok(false);
+            };
+            let cx = &sc.cx;
+            // Key `k` as the sorter orders it (compare_sorter_rows with that
+            // key alone; no collation, so the registry is never consulted).
+            let key_order = |k: usize, lhs: &SqliteValue, rhs: &SqliteValue| {
+                compare_sorter_rows(
+                    std::slice::from_ref(lhs),
+                    std::slice::from_ref(rhs),
+                    1,
+                    &orders[k..=k],
+                    &[],
+                    &BUILTIN_COLLATION_REGISTRY,
+                    TextEncoding::Utf8,
+                )
+            };
+            match run_parallel_top_n(
+                plan,
+                &shape,
+                &reader,
+                btree.root_page(),
+                btree.usable_size(),
+                workers,
+                limit,
+                &key_order,
+                &|| cx.is_cancel_requested(),
+            ) {
+                Ok(Some(kept)) => kept,
+                Ok(None) | Err(_) => return Ok(false),
+            }
+        };
+        for values in kept {
+            for (reg, value) in (plan.record_reg..).zip(values) {
+                self.set_reg(reg, value);
+            }
+            self.execute_make_record_hot(make_record, false);
+            self.execute_sorter_insert(ops, insert)?;
+        }
+        Ok(true)
     }
 
     fn clear_storage_cursor_statement_state(sc: &mut StorageCursor) {
@@ -14811,13 +15888,28 @@ impl VdbeEngine {
         }
         note_rebind(storage_shortcuts_changed);
 
-        let version_store_changed = match (self.version_store.as_ref(), version_store) {
+        let current_vs = self
+            .time_travel
+            .as_ref()
+            .and_then(|tt| tt.version_store.as_ref());
+        let version_store_changed = match (current_vs, version_store) {
             (Some(current), Some(next)) => !Arc::ptr_eq(current, next),
             (None, None) => false,
             _ => true,
         };
         if version_store_changed {
-            self.version_store = version_store.cloned();
+            match version_store {
+                Some(next) => {
+                    self.time_travel
+                        .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+                        .version_store = Some(Arc::clone(next));
+                }
+                None => {
+                    if let Some(tt) = self.time_travel.as_mut() {
+                        tt.version_store = None;
+                    }
+                }
+            }
         }
         note_rebind(version_store_changed);
 
@@ -14868,7 +15960,10 @@ impl VdbeEngine {
         if schema_generation == 0
             || self.applied_metadata_schema_generation != schema_generation
             || !self.autoincrement_seq_by_root_page.is_empty()
-            || self.version_store.is_some()
+            || self
+                .time_travel
+                .as_ref()
+                .is_some_and(|tt| tt.version_store.is_some())
             || !Arc::ptr_eq(&self.collation_registry, collation_registry)
             || self
                 .func_registry
@@ -15039,13 +16134,28 @@ impl VdbeEngine {
         }
         note_rebind(storage_shortcuts_changed);
 
-        let version_store_changed = match (&self.version_store, &version_store) {
+        let current_vs = self
+            .time_travel
+            .as_ref()
+            .and_then(|tt| tt.version_store.as_ref());
+        let version_store_changed = match (current_vs, version_store.as_ref()) {
             (Some(current), Some(next)) => !Arc::ptr_eq(current, next),
             (None, None) => false,
             _ => true,
         };
         if version_store_changed {
-            self.version_store = version_store;
+            match version_store {
+                Some(next) => {
+                    self.time_travel
+                        .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+                        .version_store = Some(next);
+                }
+                None => {
+                    if let Some(tt) = self.time_travel.as_mut() {
+                        tt.version_store = None;
+                    }
+                }
+            }
         }
         note_rebind(version_store_changed);
 
@@ -15650,12 +16760,16 @@ impl VdbeEngine {
 
     /// Returns the time-travel marker for a cursor, if any.
     pub fn time_travel_marker(&self, cursor_id: i32) -> Option<&TimeTravelMarker> {
-        self.time_travel_cursors.get(&cursor_id)
+        self.time_travel
+            .as_ref()
+            .and_then(|tt| tt.cursors.get(&cursor_id))
     }
 
     /// Returns all time-travel cursor mappings.
     pub fn time_travel_cursors(&self) -> &HashMap<i32, TimeTravelMarker> {
-        &self.time_travel_cursors
+        self.time_travel
+            .as_ref()
+            .map_or(&*EMPTY_TIME_TRAVEL_CURSORS, |tt| &tt.cursors)
     }
 
     /// Set the MVCC version store for time-travel page resolution.
@@ -15664,17 +16778,23 @@ impl VdbeEngine {
     /// contain `SetSnapshot` opcodes so the engine can create
     /// `TimeTravelPageIo` cursors.
     pub fn set_version_store(&mut self, vs: Arc<VersionStore>) {
-        self.version_store = Some(vs);
+        self.time_travel
+            .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+            .version_store = Some(vs);
     }
 
     /// Set the commit log used for time-travel resolution and validation.
     pub fn set_time_travel_commit_log(&mut self, log: Arc<Mutex<CommitLog>>) {
-        self.time_travel_commit_log = Some(log);
+        self.time_travel
+            .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+            .commit_log = Some(log);
     }
 
     /// Set the GC horizon for time-travel snapshot validation.
     pub fn set_time_travel_gc_horizon(&mut self, horizon: CommitSeq) {
-        self.time_travel_gc_horizon = Some(horizon);
+        self.time_travel
+            .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+            .gc_horizon = Some(horizon);
     }
 
     /// Attach the root capability context for this execution.
@@ -16843,6 +17963,56 @@ impl VdbeEngine {
         self.storage_cursor_memdb_count_shortcuts_safe = false;
     }
 
+    /// `OP_Clear` on a pager-backed b-tree (bd-pjuj8): empty it in one pass
+    /// and return the entries removed, counted as stock counts them for
+    /// `changes()` (see [`BtCursor::clear_tree`]). Every freed page and the
+    /// rewritten root go through the transaction's page I/O, so concurrent
+    /// conflict tracking and statement rollback see them like any other write.
+    async fn clear_storage_btree(&mut self, root_page: i32) -> Result<usize> {
+        let root = u32::try_from(root_page)
+            .ok()
+            .and_then(PageNumber::new)
+            .ok_or_else(|| FrankenError::Internal(format!("Clear: invalid root page {root_page}")))?;
+        let page_io = self.txn_page_io.clone().ok_or_else(|| {
+            FrankenError::Internal("Clear: no pager transaction for a main-database b-tree".to_owned())
+        })?;
+        // A read cursor an earlier statement parked can stand on a page this
+        // frees; a write drops them, as OpenWrite does.
+        self.writable_storage_cursor_opened = true;
+        self.drop_parked_read_cursors();
+        let txn_cx = self.derive_execution_cx();
+        let page_layout =
+            btree_cursor_page_layout_for_reader_or_default(&page_io, &txn_cx, self.page_size)
+                .await?;
+        let root_data = page_io.read_page_data(&txn_cx, root).await?;
+        let root_header = BtreePageHeader::parse(root_data.as_bytes(), header_offset_for_page(root))?;
+        let mut cursor = BtCursor::new(
+            page_io,
+            root,
+            page_layout.usable_size,
+            root_header.page_type.is_table(),
+        );
+        configure_btree_cursor_page_size(&mut cursor, page_layout);
+        let removed = cursor.clear_tree(&txn_cx).await?;
+        drop(cursor);
+        // This engine's own cursors on the b-tree no longer stand on a row.
+        for (_, sc) in self.storage_cursors.iter_mut() {
+            if sc.root_page == root_page {
+                sc.cursor.clear_position();
+                sc.last_successful_insert_rowid = None;
+                invalidate_storage_cursor_row_cache_with_reason(
+                    sc,
+                    self.collect_vdbe_metrics,
+                    DecodeCacheInvalidationReason::WriteMutation,
+                );
+            }
+        }
+        self.clear_verified_rightmost_max_rowids_for_root(root_page, None);
+        Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
+        self.mark_storage_root_page_dirty(root_page);
+        Ok(removed)
+    }
+
     /// Mark the table identified by cursor_id as dirty for lazy MemDB sync
     /// when the caller does not already know the table root page.
     /// Also sets `storage_cursor_memdb_count_shortcuts_safe` to false so the
@@ -16909,6 +18079,7 @@ impl VdbeEngine {
         instance: Box<dyn fsqlite_func::vtab::ErasedVtabInstance>,
     ) {
         self.vtab_instances
+            .get_or_insert_with(|| Box::new(SwissIndex::new()))
             .insert(cursor_id, Box::new(ErasedVtabBridge(instance)));
     }
 
@@ -17192,7 +18363,7 @@ impl VdbeEngine {
     pub fn set_concurrent_rowid_allocator_and_cache_ref(
         &mut self,
         allocator: &Arc<ConcurrentRowIdAllocator>,
-        cache: &Rc<SharedSessionRowIdCache>,
+        cache: &Arc<SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         statement: u64,
@@ -17208,9 +18379,9 @@ impl VdbeEngine {
         if self
             .concurrent_rowid_cache
             .as_ref()
-            .is_none_or(|current| !Rc::ptr_eq(current, cache))
+            .is_none_or(|current| !Arc::ptr_eq(current, cache))
         {
-            self.concurrent_rowid_cache = Some(Rc::clone(cache));
+            self.concurrent_rowid_cache = Some(Arc::clone(cache));
         }
         self.concurrent_rowid_schema_epoch = schema_epoch;
         self.concurrent_rowid_session_id = session_id;
@@ -17728,7 +18899,7 @@ impl VdbeEngine {
     /// All storage cursors must be dropped first (cleared during execution
     /// cleanup).
     pub fn take_transaction(&mut self) -> Result<Option<TransactionKind>> {
-        // Drop all storage cursors first to release Rc references.
+        // Drop all storage cursors first to release Arc references.
         self.storage_cursors.clear();
         self.clear_spare_storage_cursors();
         Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
@@ -17739,8 +18910,8 @@ impl VdbeEngine {
         }
     }
 
-    /// bd-perf: Swap the inner transaction without dropping the Rc.
-    /// Retained StorageCursors hold Rc clones that remain valid.
+    /// bd-perf: Swap the inner transaction without dropping the Arc.
+    /// Retained StorageCursors hold Arc clones that remain valid.
     /// Returns the old transaction.
     pub fn refill_transaction(
         &mut self,
@@ -17752,8 +18923,8 @@ impl VdbeEngine {
             .map(|io| io.refill(txn.into(), None))
     }
 
-    /// bd-perf: Extract the transaction while keeping the Rc alive for
-    /// retained cursors. The Rc inner becomes TransactionKind::Drained
+    /// bd-perf: Extract the transaction while keeping the Arc alive for
+    /// retained cursors. The Arc inner becomes TransactionKind::Drained
     /// until the next refill_transaction call.
     pub fn drain_transaction(&mut self) -> Option<TransactionKind> {
         self.drop_parked_read_cursors();
@@ -18550,6 +19721,17 @@ impl VdbeEngine {
                 }
 
                 Opcode::Halt => {
+                    if op.p5 == crate::OPFLAG_HALT_RAISE {
+                        // A RAISE coded into a trigger program's statement:
+                        // the trigger runner takes its action. When P3 > 0,
+                        // the message expression was evaluated into register P3.
+                        if op.p3 > 0 {
+                            let val = self.get_reg(op.p3);
+                            let msg = crate::raise_message_from_value(val);
+                            return Err(crate::raise_halt_error_with_message(op.p2, msg));
+                        }
+                        return Err(crate::raise_halt_error(op.p2, &op.p4));
+                    }
                     if op.p1 != 0 {
                         // bd-nn29x: a constraint halt carries its resolved
                         // conflict algorithm in P2, as stock's OP_Halt does.
@@ -19225,6 +20407,20 @@ impl VdbeEngine {
                             self.set_reg(reg, value);
                         }
                         pc = plan.result_addr;
+                        continue;
+                    }
+                    // bd-w4pr1.13.11.1: the ORDER BY ... LIMIT scan this
+                    // OpenRead starts may run on several threads instead; on
+                    // success its sorter holds the rows the scan would have
+                    // left there and the program continues after the scan.
+                    if self.parallel_workers > 1
+                        && let Some(plan) = program.parallel_top_n()
+                        && plan.open_addr == pc
+                        && plan.cursor == cursor_id
+                        && plan.root_page == root_page
+                        && self.try_parallel_top_n(program, plan, cursor_id)?
+                    {
+                        pc = plan.scan_done_addr;
                         continue;
                     }
                     pc += 1;
@@ -22777,10 +23973,31 @@ impl VdbeEngine {
                 }
 
                 Opcode::Clear => {
-                    // Clear all rows from a table. p1 = root page.
-                    self.clear_verified_rightmost_max_rowids_for_root(op.p1, None);
+                    // Empty a table or index b-tree, as stock's OP_Clear: p1 =
+                    // root page, p2 = database (0 main, 1 TEMP). With p3 != 0
+                    // the entries removed count toward changes(), and with
+                    // p3 > 0 they are also added to register p3. DELETE's
+                    // truncate optimization emits it (bd-pjuj8).
+                    let root_page = op.p1;
+                    self.clear_verified_rightmost_max_rowids_for_root(root_page, None);
+                    let removed = if op.p2 == 0 && self.txn_page_io.is_some() {
+                        lean_future(|| self.clear_storage_btree(root_page)).await?
+                    } else {
+                        self.db
+                            .as_ref()
+                            .and_then(|db| db.get_table(root_page))
+                            .map_or(0, MemTable::row_count)
+                    };
                     if let Some(db) = self.db.as_mut() {
-                        db.clear_table(op.p1);
+                        db.clear_table(root_page);
+                    }
+                    if op.p3 != 0 {
+                        self.changes += removed;
+                        if op.p3 > 0 {
+                            let added = i64::try_from(removed).unwrap_or(i64::MAX);
+                            let total = self.get_reg(op.p3).to_integer().saturating_add(added);
+                            self.set_reg(op.p3, SqliteValue::Integer(total));
+                        }
                     }
                     pc += 1;
                 }
@@ -23476,7 +24693,11 @@ impl VdbeEngine {
                         .cold_state()
                         .is_some_and(|cold_state| cold_state.vtab_cursors.contains_key(&cursor_id))
                     {
-                        if let Some(vtab) = self.vtab_instances.get(&cursor_id) {
+                        if let Some(vtab) = self
+                            .vtab_instances
+                            .as_ref()
+                            .and_then(|instances| instances.get(&cursor_id))
+                        {
                             match vtab.open_cursor() {
                                 Ok(cursor) => {
                                     self.register_vtab_cursor(cursor_id, cursor);
@@ -23641,8 +24862,11 @@ impl VdbeEngine {
                         })
                         .collect();
                     observe_execution_cancellation(&cx)?;
-                    let vtab_update_result =
-                        if let Some(vtab) = self.vtab_instances.get_mut(&cursor_id) {
+                    let vtab_update_result = if let Some(vtab) = self
+                        .vtab_instances
+                        .as_mut()
+                        .and_then(|instances| instances.get_mut(&cursor_id))
+                    {
                             match vtab.vtab_update(&cx, &args) {
                                 Ok(Some(rowid)) => SqliteValue::Integer(rowid),
                                 Ok(None) => SqliteValue::Null,
@@ -23667,7 +24891,11 @@ impl VdbeEngine {
                     let cursor_id = op.p1;
                     let cx = self.derive_execution_cx();
                     observe_execution_cancellation(&cx)?;
-                    if let Some(vtab) = self.vtab_instances.get_mut(&cursor_id) {
+                    if let Some(vtab) = self
+                        .vtab_instances
+                        .as_mut()
+                        .and_then(|instances| instances.get_mut(&cursor_id))
+                    {
                         if let Err(e) = vtab.begin(&cx) {
                             break vtab_exec_outcome("VBegin", e)?;
                         }
@@ -23727,7 +24955,11 @@ impl VdbeEngine {
                     let cursor_id = op.p1;
                     let cx = self.derive_execution_cx();
                     observe_execution_cancellation(&cx)?;
-                    if let Some(vtab) = self.vtab_instances.get_mut(&cursor_id) {
+                    if let Some(vtab) = self
+                        .vtab_instances
+                        .as_mut()
+                        .and_then(|instances| instances.get_mut(&cursor_id))
+                    {
                         let new_name = match &op.p4 {
                             P4::Str(s) => s.as_str(),
                             _ => "",
@@ -25616,6 +26848,7 @@ impl VdbeEngine {
                 Opcode::Once
                 | Opcode::Found
                 | Opcode::IdxInsert
+                | Opcode::IdxDelete
                 | Opcode::SeekGE
                 | Opcode::SeekGT
                 | Opcode::SeekLE
@@ -25640,8 +26873,8 @@ impl VdbeEngine {
     }
 
     /// Unified out-of-line sync-lane dispatcher for `Once`, membership-only
-    /// `Found`, non-spilling staged/membership `IdxInsert`, and
-    /// [`CursorBackend::SortedAutoindex`] seeks (bd-w4pr1.13.15). Keeping a
+    /// `Found`, non-spilling staged/membership `IdxInsert`, and index seeks
+    /// (bd-w4pr1.13.15, bd-mue5a; see `execute_index_seek_hot`). Keeping a
     /// single call site in `run_hot_opcodes_sync` preserves register allocation
     /// (`ops.ptr`/`ops.len`/`at`) for unrelated scan and lookup loops.
     #[inline(never)]
@@ -25651,11 +26884,10 @@ impl VdbeEngine {
             Opcode::Found if (op.p5 & OPFLAG_PROBE_MEMBERSHIP_ONLY) != 0 => {
                 Ok(self.execute_found_membership_hot(op, at))
             }
-            Opcode::IdxInsert if op.p5 == 0 => {
-                Ok(self.execute_idx_insert_staged_or_membership_hot(op).then_some(at + 1))
-            }
+            Opcode::IdxInsert if op.p5 == 0 => Ok(self.execute_idx_insert_hot(op)?.then_some(at + 1)),
+            Opcode::IdxDelete => Ok(self.execute_idx_delete_hot(op)?.then_some(at + 1)),
             Opcode::SeekGE | Opcode::SeekGT | Opcode::SeekLE | Opcode::SeekLT => {
-                self.execute_sorted_autoindex_seek_hot(op, at)
+                self.execute_index_seek_hot(op, at)
             }
             _ => Ok(None),
         }
@@ -25706,49 +26938,153 @@ impl VdbeEngine {
         Some(if exists { op.p2 as usize } else { at + 1 })
     }
 
+    /// A plain `IdxInsert` (P5 = 0) without waiting. A staged build or a
+    /// membership set takes the key as before. A B-tree index takes it when
+    /// the b-tree puts it into a resident leaf with room (bd-9oroq); the
+    /// statement then does what the interpreter's arm does after a plain
+    /// insert. `false` leaves the opcode to the interpreter, nothing changed.
     #[inline]
     #[allow(clippy::cast_sign_loss)]
-    fn execute_idx_insert_staged_or_membership_hot(&mut self, op: &VdbeOp) -> bool {
+    fn execute_idx_insert_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        // A row an earlier IGNORE conflict dropped skips its index inserts in
+        // the interpreter.
+        if self.conflict_skip_idx() {
+            return Ok(false);
+        }
         let cursor_id = op.p1;
         let key_reg = op.p2;
         let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
-            return false;
+            return Ok(false);
         };
-        if sc.staged_build.is_none() && sc.membership_set.is_none() {
-            return false;
-        }
-        let key_bytes = if self.make_record_lookaside.sideband_is_armed_for(key_reg) {
+        let sideband_active = self.make_record_lookaside.sideband_is_armed_for(key_reg);
+        let key_bytes = if sideband_active {
             self.make_record_lookaside.buf_bytes()
         } else {
             if key_reg < 0 {
-                return false;
+                return Ok(false);
             }
             match self.registers.get(key_reg as usize) {
                 Some(SqliteValue::Blob(bytes)) => bytes.as_ref(),
-                _ => return false,
+                _ => return Ok(false),
             }
         };
         if let Some(staged) = sc.staged_build.as_deref_mut() {
-            staged.try_push(key_bytes)
-        } else if let Some(set) = sc.membership_set.as_deref_mut() {
-            matches!(set.try_insert_record(key_bytes), Some(true))
-        } else {
-            false
+            return Ok(staged.try_push(key_bytes));
+        }
+        if let Some(set) = sc.membership_set.as_deref_mut() {
+            return Ok(matches!(set.try_insert_record(key_bytes), Some(true)));
+        }
+        if !sc.writable || !sc.cursor.try_index_insert_resident_sync(&sc.cx, key_bytes)? {
+            return Ok(false);
+        }
+        // The interpreter's arm takes the rightmost-append tracking on every
+        // plain insert and sets it again only after an insert past the
+        // index's last key, which the b-tree leaves to it.
+        sc.last_rightmost_unique_index_prefix = None;
+        sc.last_rightmost_unique_index_position = None;
+        invalidate_storage_cursor_row_cache_with_reason(
+            sc,
+            self.collect_vdbe_metrics,
+            DecodeCacheInvalidationReason::WriteMutation,
+        );
+        let key = key_bytes.to_vec();
+        self.push_pending_idx_entry(cursor_id, key);
+        if sideband_active {
+            self.make_record_lookaside.clear_buf_and_disarm();
+        }
+        if self.storage_cursor_memdb_count_shortcuts_safe {
+            self.mark_storage_table_dirty(cursor_id);
+        }
+        Ok(true)
+    }
+
+    /// `IdxDelete` of the key in P3 registers from P2, on a B-tree index whose
+    /// pages the transaction holds resident, without leaving this lane
+    /// (bd-gr02y). It does what the interpreter's arm does for a plain
+    /// delete: probe for the exact key, delete it when found (clearing the
+    /// cursor's rightmost unique tracking and row cache and marking the memdb
+    /// mirror stale), and nothing more when not.
+    ///
+    /// `false` leaves the opcode to that arm: any P5 flag (a REPLACE victim or
+    /// an UPDATE's old entry, whose stored entry the arm captures first, or a
+    /// counted WITHOUT ROWID row delete, which codegen emits at the cursor's
+    /// position anyway), a WITHOUT ROWID old-entry capture, a delete at the
+    /// cursor's position (P3 = 0), an index with a non-BINARY collation (the
+    /// arm probes those with the collation registry), a read-only cursor, or
+    /// a delete the b-tree declines.
+    #[inline(never)]
+    fn execute_idx_delete_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        let cursor_id = op.p1;
+        let key_start_reg = op.p2;
+        let key_count = op.p3;
+        if key_count <= 0
+            || op.p5 != 0
+            || (self.stage_write_on_replace_victims() && !self.replace_victims.is_empty())
+        {
+            return Ok(false);
+        }
+        let Some(sc) = self.storage_cursors.get(&cursor_id) else {
+            return Ok(false);
+        };
+        if !sc.writable
+            || sc.cursor.index_collations().iter().any(|collation| {
+                collation
+                    .as_deref()
+                    .is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
+            })
+        {
+            return Ok(false);
+        }
+        // Encoded in the database text encoding, as the arm encodes its probe.
+        let mut key = Vec::new();
+        fsqlite_types::record::serialize_record_iter_into_with_encoding(
+            (0..key_count).map(|i| self.get_reg(key_start_reg + i)),
+            self.text_encoding,
+            &mut key,
+        );
+        let collect_vdbe_metrics = self.collect_vdbe_metrics;
+        let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(false);
+        };
+        match sc.cursor.try_index_delete_resident_sync(&sc.cx, &key)? {
+            None => Ok(false),
+            Some(false) => Ok(true),
+            Some(true) => {
+                sc.last_rightmost_unique_index_prefix = None;
+                sc.last_rightmost_unique_index_position = None;
+                invalidate_storage_cursor_row_cache_with_reason(
+                    sc,
+                    collect_vdbe_metrics,
+                    DecodeCacheInvalidationReason::WriteMutation,
+                );
+                if self.storage_cursor_memdb_count_shortcuts_safe {
+                    self.mark_storage_table_dirty(cursor_id);
+                }
+                Ok(true)
+            }
         }
     }
 
+    /// `SeekGE`/`SeekGT`/`SeekLE`/`SeekLT` on a [`CursorBackend::SortedAutoindex`]
+    /// cursor, and `SeekGE`/`SeekGT` on a B-tree index cursor whose descent the
+    /// transaction's resident pages answer (bd-mue5a), with the general
+    /// interpreter's semantics: a NULL key jumps to P2, the seek drops the
+    /// cursor's pending step-after-delete, and the jump is taken when no row
+    /// is at or after the key. `None` leaves everything to that interpreter:
+    /// a table cursor, `SeekLE`/`SeekLT` on a B-tree (they step back after the
+    /// seek), a key that is not a record, or a descent the B-tree declines.
     #[inline]
     #[allow(clippy::cast_sign_loss)]
-    fn execute_sorted_autoindex_seek_hot(
-        &mut self,
-        op: &VdbeOp,
-        at: usize,
-    ) -> Result<Option<usize>> {
+    fn execute_index_seek_hot(&mut self, op: &VdbeOp, at: usize) -> Result<Option<usize>> {
         let cursor_id = op.p1;
         let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(None);
         };
-        if !cursor.cursor.is_sorted_autoindex() {
+        let sorted_autoindex = cursor.cursor.is_sorted_autoindex();
+        if !sorted_autoindex
+            && (cursor.cursor.is_table_btree()
+                || !matches!(op.opcode, Opcode::SeekGE | Opcode::SeekGT))
+        {
             return Ok(None);
         }
         let key_bytes = if self.make_record_lookaside.sideband_is_armed_for(op.p3) {
@@ -25768,12 +27104,23 @@ impl VdbeEngine {
                 Some(_) => return Ok(None),
             }
         };
+        let found = if sorted_autoindex {
+            cursor
+                .cursor
+                .try_sorted_autoindex_seek(&cursor.cx, key_bytes, op.opcode)?
+        } else {
+            match cursor.cursor.try_index_move_to_resident(
+                &cursor.cx,
+                key_bytes,
+                op.opcode == Opcode::SeekGT,
+            )? {
+                Some(found) => found,
+                None => return Ok(None),
+            }
+        };
         if !self.pending_next_after_delete.is_empty() {
             self.pending_next_after_delete.remove(cursor_id);
         }
-        let found = cursor
-            .cursor
-            .try_sorted_autoindex_seek(&cursor.cx, key_bytes, op.opcode)?;
         Ok(Some(if found { at + 1 } else { op.p2 as usize }))
     }
 
@@ -25909,6 +27256,19 @@ impl VdbeEngine {
         let Some(cursor) = self.storage_cursors.get_mut(&op.p1) else {
             return Ok(false);
         };
+        if let CursorBackend::SortedAutoindex(sorted) = &cursor.cursor {
+            if sorted.eof() {
+                return Ok(false);
+            }
+            let rowid = sorted.rowid()?;
+            #[allow(clippy::cast_sign_loss)]
+            if op.p2 >= 0 && (op.p2 as usize) < self.registers.len() {
+                self.set_reg_int(op.p2, rowid);
+            } else {
+                self.set_reg_fast(op.p2, SqliteValue::Integer(rowid));
+            }
+            return Ok(true);
+        }
         let Some(stamp) = cursor.cursor.position_stamp() else {
             return Ok(false);
         };
@@ -26087,7 +27447,7 @@ impl VdbeEngine {
                 })
             });
             if !has_matching_spare {
-                return false;
+                return self.try_open_storage_cursor_resident_sync(cursor_id, root_page, writable);
             }
             self.swap_spare_storage_cursor_into_slot(cursor_id, root_page, has_txn);
         }
@@ -26120,6 +27480,156 @@ impl VdbeEngine {
             existing.append_hint_scope = append_hint_scope;
             existing.rowid_claimed = false;
         }
+        if writable {
+            self.writable_storage_cursor_opened = true;
+        }
+        self.pending_next_after_delete.remove(cursor_id);
+        if !self.cursors.is_empty() {
+            self.cursors.remove(&cursor_id);
+        }
+        true
+    }
+
+    /// Synchronous resident-page fast path for opening a fresh pager-backed
+    /// `StorageCursor` inside `run_hot_opcodes_sync` when both `root_page` and
+    /// page 1 are already resident in the page cache (`bd-ih8ak` Lever 4 v2).
+    ///
+    /// Declines cleanly (`false`) on any cache miss, unparseable/synthetic/zero
+    /// page, non-empty target slot (which may need spare swapping), or debug
+    /// tracing so async `open_storage_cursor` handles every cold/edge path.
+    #[allow(clippy::cast_sign_loss)]
+    fn try_open_storage_cursor_resident_sync(
+        &mut self,
+        cursor_id: i32,
+        root_page: i32,
+        writable: bool,
+    ) -> bool {
+        if self.storage_cursors.get(&cursor_id).is_some()
+            || tracing::enabled!(target: "fsqlite.fallback_decision", tracing::Level::DEBUG)
+            || tracing::enabled!(target: "fsqlite.vdbe", tracing::Level::DEBUG)
+        {
+            return false;
+        }
+        let Some(root_pgno) = u32::try_from(root_page).ok().and_then(PageNumber::new) else {
+            return false;
+        };
+        let Some(page_io) = self.txn_page_io.as_ref() else {
+            return false;
+        };
+        let txn_cx = self.derive_execution_cx();
+        let Some(Ok(root_data)) = page_io.read_resident_page_data_sync(&txn_cx, root_pgno) else {
+            return false;
+        };
+        let hdr_offset = header_offset_for_page(root_pgno);
+        let Ok(parsed_header) = BtreePageHeader::parse(root_data.as_bytes(), hdr_offset) else {
+            return false;
+        };
+        let page_one_data = if root_pgno == PageNumber::ONE {
+            root_data
+        } else {
+            let Some(Ok(p1)) = page_io.read_resident_page_data_sync(&txn_cx, PageNumber::ONE)
+            else {
+                return false;
+            };
+            p1
+        };
+        let Some(header_prefix) = page_one_data
+            .as_bytes()
+            .get(..DATABASE_HEADER_SIZE)
+            .and_then(|s| <[u8; DATABASE_HEADER_SIZE]>::try_from(s).ok())
+        else {
+            return false;
+        };
+        let Ok(db_header) = DatabaseHeader::from_bytes(&header_prefix) else {
+            return false;
+        };
+        let usable_size = db_header.page_size.usable(db_header.reserved_per_page);
+        if usable_size <= 4 {
+            return false;
+        }
+        let page_layout = BtreeCursorPageLayout {
+            usable_size,
+            page_size: db_header.page_size.get(),
+            text_encoding: db_header.text_encoding,
+        };
+        let page_io_clone = page_io.clone();
+        if !self.text_encoding_authoritative {
+            self.text_encoding = page_layout.text_encoding;
+        }
+        let is_table_btree = parsed_header.page_type.is_table();
+        let mut cursor = BtCursor::new_with_index_desc(
+            page_io_clone,
+            root_pgno,
+            page_layout.usable_size,
+            is_table_btree,
+            if is_table_btree {
+                Vec::new()
+            } else {
+                self.index_desc_flags_for_root(root_page)
+            },
+        );
+        if !is_table_btree {
+            cursor.set_index_collation_context(
+                self.index_collations_for_root(root_page),
+                Arc::clone(&self.collation_registry),
+                self.text_encoding,
+            );
+        }
+        configure_btree_cursor_page_size(&mut cursor, page_layout);
+        cursor.set_retain_read_witnesses(false);
+        let (rowid_mode, autoincrement_high_water) = self.storage_cursor_runtime_meta(root_page);
+        let append_hint_scope = (
+            self.concurrent_rowid_session_id,
+            self.concurrent_rowid_schema_epoch,
+        );
+        let ipk_col_idx = self.rowid_alias_col_by_root_page.get(&root_page).copied();
+        let table_column_count = self
+            .table_column_count_by_root_page
+            .get(&root_page)
+            .copied();
+        let first_not_null_non_ipk_col = self
+            .first_not_null_non_ipk_col_by_root_page
+            .get(&root_page)
+            .copied();
+        let record_slots = self.record_slots_for_root(root_page);
+        let real_columns = self.real_columns_for_root(root_page);
+        self.storage_cursors.set(
+            cursor_id,
+            StorageCursor {
+                cursor: CursorBackend::Txn(cursor),
+                cx: txn_cx,
+                text_encoding: self.text_encoding,
+                writable,
+                root_page,
+                rowid_mode,
+                autoincrement_high_water,
+                last_alloc_rowid: 0,
+                last_alloc_landed: false,
+                last_successful_insert_rowid: None,
+                verified_rightmost_max_rowid: None,
+                append_hint_scope,
+                rowid_claimed: false,
+                last_rightmost_unique_index_prefix: None,
+                last_rightmost_unique_index_position: None,
+                payload_buf: Vec::new(),
+                target_vals_buf: Vec::new(),
+                cur_vals_buf: Vec::new(),
+                row_decode: RowDecodeScratch::default(),
+                page_row: PageRowView::default(),
+                last_position_stamp: None,
+                membership_memo: None,
+                membership_set: None,
+                staged_build: None,
+                cached_rowid: None,
+                payload_includes_rowid_alias: None,
+                ipk_col_idx,
+                table_column_count,
+                first_not_null_non_ipk_col,
+                record_slots,
+                real_columns,
+            },
+        );
+        self.cursor_root_pages.insert(cursor_id, root_page);
         if writable {
             self.writable_storage_cursor_opened = true;
         }
@@ -26264,8 +27774,14 @@ impl VdbeEngine {
         let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(None);
         };
-        let Some(seek_result) = sc.cursor.try_table_seek_within_leaf(&sc.cx, rowid_val)? else {
-            return Ok(None);
+        // The seek cache's leaf, else a descent over resident pages; a page the
+        // transaction does not hold leaves the seek to the async interpreter.
+        let seek_result = match sc.cursor.try_table_seek_within_leaf(&sc.cx, rowid_val)? {
+            Some(landed) => landed,
+            None => match sc.cursor.try_table_move_to_resident(&sc.cx, rowid_val)? {
+                Some(landed) => landed,
+                None => return Ok(None),
+            },
         };
         self.pending_next_after_delete.remove(cursor_id);
         Ok(Some(seek_result.is_found()))
@@ -26416,6 +27932,8 @@ impl VdbeEngine {
         }
 
         self.clear_verified_rightmost_max_rowids_for_root(root_page, Some(cursor_id));
+        // The fused NewRowid's register, which the peephole fixes at P2-1.
+        self.set_reg_int(first_reg - 1, rowid);
         self.changes += 1;
         self.last_insert_rowid = rowid;
         self.last_insert_rowid_valid = true;
@@ -26491,7 +28009,10 @@ impl VdbeEngine {
         let is_implicit_alloc =
             !overwrite_in_place && rowid == sc.last_alloc_rowid && !sc.last_alloc_landed;
 
+        let is_first_touch_append = !overwrite_in_place
+            && sc.last_successful_insert_rowid.is_none();
         if !overwrite_in_place
+            && !is_first_touch_append
             && sc
                 .last_successful_insert_rowid
                 .is_none_or(|last| rowid <= last)
@@ -26554,16 +28075,22 @@ impl VdbeEngine {
             return Ok(true);
         }
 
-        // Plain rightmost append in staged leaf image.
-        if !sc
-            .cursor
-            .try_table_append_in_staged_rightmost_leaf(&sc.cx, rowid, blob)?
-        {
+        // Plain rightmost append: either in-place on an already-staged leaf,
+        // or first-touch on a freshly opened resident cursor (bd-ih8ak Lever 4 v2).
+        let appended = if is_first_touch_append {
+            sc.cursor
+                .try_table_append_resident_first_touch_sync(&sc.cx, rowid, blob)?
+        } else {
+            sc.cursor
+                .try_table_append_in_staged_rightmost_leaf(&sc.cx, rowid, blob)?
+        };
+        if !appended {
             return Ok(false);
         }
         FSQLITE_VDBE_INSERT_APPEND_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
         sc.last_successful_insert_rowid = Some(rowid);
-        sc.verified_rightmost_max_rowid = if is_implicit_alloc
+        sc.verified_rightmost_max_rowid = if is_first_touch_append
+            || is_implicit_alloc
             || sc
                 .verified_rightmost_max_rowid
                 .is_some_and(|prev| rowid > prev)
@@ -26779,7 +28306,8 @@ impl VdbeEngine {
             }
             // bd-perf (V2.1): Fused NewRowid + MakeRecord + Insert for
             // sequential append. Combines 3 opcodes into 1 dispatch.
-            // P1=cursor, P2=first_reg, P3=num_cols, P5=insert_flags.
+            // P1=cursor, P2=first_reg, P3=num_cols, P5=insert_flags; the new
+            // rowid goes to register P2-1, where the fused NewRowid put it.
             Opcode::FusedAppendInsert => {
                 let cursor_id = op.p1;
                 let first_reg = op.p2;
@@ -26858,7 +28386,9 @@ impl VdbeEngine {
                             Some(cursor_id),
                         );
 
-                        // 4. Bookkeeping (same as Insert opcode)
+                        // 4. Bookkeeping (same as NewRowid and Insert). The
+                        // peephole fused NewRowid's register at P2-1.
+                        self.set_reg_int(first_reg - 1, rowid);
                         self.changes += 1;
                         self.last_insert_rowid = rowid;
                         self.last_insert_rowid_valid = true;
@@ -26945,6 +28475,7 @@ impl VdbeEngine {
                     })?;
                     db.upsert_row_checked(&op_cx, root_page, rowid, values)?;
 
+                    self.set_reg_int(first_reg - 1, rowid);
                     self.changes += 1;
                     self.last_insert_rowid = rowid;
                     self.last_insert_rowid_valid = true;
@@ -27113,16 +28644,15 @@ impl VdbeEngine {
 
         let prefix_len = if (op.p5 & COLUMN_SUBSTR_PREFIX_LEN_FROM_REGISTER) != 0 {
             // GH#400: the length is a bound parameter held in register P4. Coerce
-            // it like C SQLite's `substr` length argument (`sqlite3_value_int`):
-            // a NULL length yields NULL, and — because the start position is
-            // fixed at 1 — a length <= 0 yields the empty prefix.
+            // it like C SQLite's `substr` length argument (`sqlite3_value_int64`,
+            // no 32-bit truncation): a NULL length yields NULL, and — because the
+            // start position is fixed at 1 — a length <= 0 yields the empty prefix.
             let len_value = self.get_reg(*p4);
             if len_value.is_null() {
                 self.set_reg_fast(op.p3, SqliteValue::Null);
                 return Ok(());
             }
-            let len = len_value.to_integer() as i32;
-            if len <= 0 { 0 } else { len as usize }
+            usize::try_from(len_value.to_integer()).unwrap_or(0)
         } else {
             let Ok(prefix_len) = usize::try_from(*p4) else {
                 self.set_reg_fast(op.p3, SqliteValue::Null);
@@ -27929,19 +29459,22 @@ impl VdbeEngine {
                 ));
             }
         };
-        self.time_travel_cursors.insert(cursor_id, target.clone());
+        let tt = self
+            .time_travel
+            .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()));
+        tt.cursors.insert(cursor_id, target.clone());
 
-        let version_store = self.version_store.as_ref().ok_or_else(|| {
+        let version_store = tt.version_store.clone().ok_or_else(|| {
             FrankenError::Internal(
                 "SetSnapshot: VersionStore not available for time-travel".to_owned(),
             )
         })?;
-        let commit_log = self.time_travel_commit_log.as_ref().ok_or_else(|| {
+        let commit_log = tt.commit_log.clone().ok_or_else(|| {
             FrankenError::Internal(
                 "SetSnapshot: CommitLog not available for time-travel".to_owned(),
             )
         })?;
-        let gc_horizon = self.time_travel_gc_horizon.ok_or_else(|| {
+        let gc_horizon = tt.gc_horizon.ok_or_else(|| {
             FrankenError::Internal(
                 "SetSnapshot: GC horizon not available for time-travel".to_owned(),
             )
@@ -27994,7 +29527,7 @@ impl VdbeEngine {
         let commit_seq = tt_snapshot.target_commit_seq().get();
         let tt_page_io = TimeTravelPageIo {
             inner: inner_page_io,
-            version_store: Arc::clone(version_store),
+            version_store,
             snapshot: tt_snapshot,
         };
         let is_table_btree = old_sc.cursor.is_table_btree();
@@ -28693,6 +30226,9 @@ impl VdbeEngine {
                 };
                 Some(sqlite_substr_prefix_text(Cow::Borrowed(valid), prefix_len))
             }
+            // substr() of a zero-length BLOB is NULL in stock (see
+            // `sqlite_substr_prefix_value`).
+            SerialTypeClass::Blob if col_len == 0 => Some(SqliteValue::Null),
             SerialTypeClass::Blob => {
                 // `substr` on a blob is byte-oriented, so only the first
                 // `prefix_len` bytes are needed.
@@ -33266,7 +34802,8 @@ mod tests {
                             || text.as_bytes_direct().contains(&0)
                             || text.len() > prefix_len
                     }
-                    SqliteValue::Blob(bytes) => bytes.len() > prefix_len,
+                    // An empty BLOB's substr is NULL, not the BLOB itself.
+                    SqliteValue::Blob(bytes) => bytes.is_empty() || bytes.len() > prefix_len,
                     _ => true,
                 };
                 assert_eq!(
@@ -36928,7 +38465,7 @@ mod tests {
 
         {
             let page_io = engine.txn_page_io.as_ref().unwrap();
-            let mut txn = page_io.txn.borrow_mut();
+            let mut txn = page_io.inner.txn.borrow_mut();
             txn.rollback_to_savepoint(&cx, "before_write").unwrap();
             assert!(txn.write_set_page_numbers().is_empty());
             txn.release_savepoint(&cx, "before_write").unwrap();
@@ -38850,6 +40387,137 @@ mod tests {
         assert_eq!(rows[2], vec![SqliteValue::Integer(30)]);
     }
 
+    // bd-6potf: a RAISE coded into a trigger program's statement halts with
+    // its action's typed error, which the trigger runner resolves; no row is
+    // produced past it.
+    #[test]
+    fn test_vdbe_raise_halt_returns_the_actions_error() {
+        use fsqlite_ast::RaiseAction;
+        let cases = [
+            (
+                RaiseAction::Abort,
+                Some("abort msg"),
+                FrankenError::TriggerRaise("abort msg".to_owned()),
+            ),
+            (
+                RaiseAction::Fail,
+                Some("fail msg"),
+                FrankenError::RaiseFail("fail msg".to_owned()),
+            ),
+            (
+                RaiseAction::Rollback,
+                Some("rollback msg"),
+                FrankenError::RaiseRollback("rollback msg".to_owned()),
+            ),
+            (RaiseAction::Ignore, None, FrankenError::RaiseIgnore),
+        ];
+        for (action, message, expected) in cases {
+            let mut b = ProgramBuilder::new();
+            b.set_trigger_program(true);
+            let reg = b.alloc_reg();
+            b.emit_raise(action, message, reg);
+            b.emit_op(Opcode::ResultRow, reg, 1, 0, P4::None, 0);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            let prog = b.finish().expect("a trigger program may code a RAISE");
+            assert!(prog.contains_raise());
+            let mut engine = VdbeEngine::new(prog.register_count());
+            let error = run_async(engine.execute(&prog)).expect_err("the RAISE halts the program");
+            assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+            assert!(engine.take_results().is_empty());
+        }
+    }
+
+    // bd-6potf: stock refuses a RAISE it codes outside a trigger program, as
+    // the statement compiles.
+    #[test]
+    fn test_raise_outside_trigger_program_refuses_the_compile() {
+        let mut b = ProgramBuilder::new();
+        let reg = b.alloc_reg();
+        b.emit_raise(fsqlite_ast::RaiseAction::Abort, Some("x"), reg);
+        b.emit_op(Opcode::ResultRow, reg, 1, 0, P4::None, 0);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let error = b
+            .finish()
+            .expect_err("a RAISE outside a trigger program is refused");
+        assert_eq!(error.to_string(), crate::RAISE_OUTSIDE_TRIGGER_PROGRAM);
+
+        // Marking the builder a trigger program after the RAISE was coded
+        // does not take the refusal back.
+        let mut b = ProgramBuilder::new();
+        let reg = b.alloc_reg();
+        b.emit_raise(fsqlite_ast::RaiseAction::Ignore, None, reg);
+        b.set_trigger_program(true);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let error = b
+            .finish()
+            .expect_err("the RAISE coded outside a trigger program stays refused");
+        assert_eq!(error.to_string(), crate::RAISE_OUTSIDE_TRIGGER_PROGRAM);
+    }
+
+    #[test]
+    fn test_raise_from_reg_converts_dynamic_message_values() {
+        use fsqlite_ast::RaiseAction;
+
+        let cases = [
+            (
+                RaiseAction::Abort,
+                SqliteValue::Text("neg -5".into()),
+                FrankenError::TriggerRaise("neg -5".to_owned()),
+            ),
+            (
+                RaiseAction::Fail,
+                SqliteValue::Integer(7),
+                FrankenError::RaiseFail("7".to_owned()),
+            ),
+            (
+                RaiseAction::Abort,
+                SqliteValue::Null,
+                FrankenError::TriggerRaise(String::new()),
+            ),
+            (
+                RaiseAction::Rollback,
+                SqliteValue::Blob(vec![b'a', 0, b'b'].into()),
+                FrankenError::RaiseRollback("a".to_owned()),
+            ),
+        ];
+        for (action, value, expected) in cases {
+            let mut b = ProgramBuilder::new();
+            b.set_trigger_program(true);
+            let msg_reg = b.alloc_reg();
+            match value {
+                SqliteValue::Null => {
+                    b.emit_op(Opcode::Null, 0, msg_reg, 0, P4::None, 0);
+                }
+                SqliteValue::Integer(i) => {
+                    let i_val = i32::try_from(i).expect("test int fits in i32");
+                    b.emit_op(Opcode::Integer, i_val, msg_reg, 0, P4::None, 0);
+                }
+                SqliteValue::Text(text) => {
+                    b.emit_op(
+                        Opcode::String8,
+                        0,
+                        msg_reg,
+                        0,
+                        P4::Str(text.to_string()),
+                        0,
+                    );
+                }
+                SqliteValue::Blob(bytes) => {
+                    let len = i32::try_from(bytes.len()).expect("test blob len fits in i32");
+                    b.emit_op(Opcode::Blob, len, msg_reg, 0, P4::Blob(bytes.to_vec()), 0);
+                }
+                SqliteValue::Float(_) => unreachable!(),
+            }
+            let reg = b.alloc_reg();
+            b.emit_raise_from_reg(action, msg_reg, reg);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            let prog = b.finish().expect("trigger program allows dynamic RAISE");
+            let mut engine = VdbeEngine::new(prog.register_count());
+            let error = run_async(engine.execute(&prog)).expect_err("RAISE halts program");
+            assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+        }
+    }
+
     // ── test_vdbe_halt_with_error ───────────────────────────────────────
     #[test]
     fn test_vdbe_halt_with_error() {
@@ -38863,6 +40531,8 @@ mod tests {
             0,
         );
         let prog = b.finish().unwrap();
+        // bd-6potf: a failing Halt without the raise flag is not a RAISE.
+        assert!(!prog.contains_raise());
         let mut engine = VdbeEngine::new(prog.register_count());
         let outcome = run_async(engine.execute(&prog)).unwrap();
         assert_eq!(
@@ -44233,6 +45903,82 @@ mod tests {
             vec![vec![SqliteValue::Null, SqliteValue::Integer(7)]],
             "FusedAppendInsert must preserve MakeRecord precomputed-header placeholders",
         );
+    }
+
+    /// Two appends, each followed by RETURNING's re-read of the new row:
+    /// `SeekRowid` by NewRowid's register, then the columns and the rowid.
+    fn build_returning_shaped_appends(b: &mut ProgramBuilder, root: i32) {
+        let end = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+        b.emit_op(Opcode::OpenWrite, 0, root, 0, P4::Int(2), 0);
+        for value in [10, 20] {
+            let skip = b.emit_label();
+            b.emit_op(Opcode::Integer, value, 2, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, value + 1, 3, 0, P4::None, 0);
+            b.emit_op(Opcode::NewRowid, 0, 1, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, 2, 2, 4, P4::None, 0);
+            // OE_ABORT, the only conflict mode the peephole fuses.
+            b.emit_op(Opcode::Insert, 0, 4, 1, P4::None, 2);
+            b.emit_jump_to_label(Opcode::SeekRowid, 0, 1, skip, P4::None, 0);
+            b.emit_op(Opcode::Column, 0, 0, 5, P4::None, 0);
+            b.emit_op(Opcode::Column, 0, 1, 6, P4::None, 0);
+            b.emit_op(Opcode::Rowid, 0, 7, 0, P4::None, 0);
+            b.emit_op(Opcode::ResultRow, 5, 3, 0, P4::None, 0);
+            b.resolve_label(skip);
+        }
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+    }
+
+    #[test]
+    fn test_fused_append_insert_stores_rowid_for_returning_seek_bd_vpa87() {
+        // bd-vpa87: FusedAppendInsert left NewRowid's register unwritten, so
+        // the SeekRowid found NULL there, skipped, and RETURNING returned no
+        // row. Storage cursors take the pager-backed arm; without them the
+        // cursor is a MemDatabase cursor and takes the TEMP arm.
+        for storage_cursors in [true, false] {
+            let mut db = MemDatabase::new();
+            let root = db.create_table(2);
+            let mut b = ProgramBuilder::new();
+            build_returning_shaped_appends(&mut b, root);
+            let prog = b.finish().expect("program should build");
+            assert_eq!(
+                prog.ops()
+                    .iter()
+                    .filter(|op| op.opcode == Opcode::FusedAppendInsert)
+                    .count(),
+                2,
+                "both appends must fuse, or this test does not reach the fused arms: {:?}",
+                prog.ops()
+            );
+            let mut engine = VdbeEngine::new(prog.register_count());
+            engine.enable_storage_cursors(storage_cursors);
+            engine.set_database(db);
+            engine.set_reject_mem_fallback(false);
+            let outcome = run_async(engine.execute(&prog)).expect("execution should succeed");
+            assert_eq!(outcome, ExecOutcome::Done);
+            let rows: Vec<_> = engine
+                .take_results()
+                .into_iter()
+                .map(|v| v.into_vec())
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![
+                        SqliteValue::Integer(10),
+                        SqliteValue::Integer(11),
+                        SqliteValue::Integer(1),
+                    ],
+                    vec![
+                        SqliteValue::Integer(20),
+                        SqliteValue::Integer(21),
+                        SqliteValue::Integer(2),
+                    ],
+                ],
+                "storage_cursors={storage_cursors}"
+            );
+        }
     }
 
     #[test]
@@ -55490,7 +57236,7 @@ mod tests {
         drop(writer);
         drop(guard);
         assert!(
-            !page_io.txn.borrow().has_pending_writes(),
+            !page_io.inner.txn.borrow().has_pending_writes(),
             "post-acquire FCW rejection must not reach the pager write set"
         );
     }
@@ -55885,6 +57631,140 @@ mod tests {
         assert!(
             writer.held_locks().contains(&page_no),
             "in-place mutation must preserve the page lock"
+        );
+    }
+
+    #[test]
+    fn test_shared_txn_page_io_try_write_page_sync_clears_synthetic_page_one_without_double_borrow()
+    {
+        // bd-1vq1j: both Tier1FirstTouch and Tier0AlreadyOwned arms of
+        // SharedTxnPageIo::try_write_page_sync must release the `self.txn`
+        // RefMut before calling `clear_stale_synthetic_pending_commit_surface`,
+        // which calls `self.txn.borrow()` whenever page 1 has synthetic
+        // conflict-only tracking.
+        use std::path::PathBuf;
+
+        use fsqlite_pager::{MvccPager as _, SimplePager, TransactionMode};
+        use fsqlite_types::Snapshot;
+        use fsqlite_vfs::MemoryVfs;
+
+        let _guard = VDBE_OBSERVABILITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vfs = MemoryVfs::new();
+        let path = PathBuf::from("/shared_txn_page_io_try_write_page_sync_bd_1vq1j.db");
+        let cx = Cx::new();
+        let pager = run_async(SimplePager::open_with_cx(&cx, vfs, &path, PageSize::MIN)).unwrap();
+        let page_no = {
+            // Allocate and commit page 2 so writing page 2 does not grow the
+            // database and `page_one_in_pending_commit_surface()` returns false.
+            let mut setup = run_async(pager.begin(&cx, TransactionMode::Immediate)).unwrap();
+            let allocated = run_async(setup.allocate_page(&cx)).unwrap();
+            run_async(setup.write_page(&cx, allocated, &vec![0x02; PageSize::MIN.as_usize()]))
+                .unwrap();
+            run_async(setup.commit(&cx)).unwrap();
+            allocated
+        };
+        let txn = run_async(pager.begin(&cx, TransactionMode::Concurrent)).unwrap();
+
+        let registry = Arc::new(Mutex::new(ConcurrentRegistry::new()));
+        let lock_table = Arc::new(InProcessPageLockTable::new());
+        let commit_index = Arc::new(CommitIndex::new());
+        let snapshot = Snapshot::new(CommitSeq::new(7), SchemaEpoch::new(1));
+
+        let (_session_id, handle) = {
+            let mut guard = registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session_id = guard
+                .begin_concurrent(snapshot)
+                .expect("session should register");
+            let handle = guard
+                .handle(session_id)
+                .expect("session handle must be present");
+            (session_id, handle)
+        };
+
+        let mut page_io = SharedTxnPageIo::with_concurrent(
+            txn,
+            Arc::clone(&handle),
+            Arc::clone(&lock_table),
+            Arc::clone(&commit_index),
+            0,
+        );
+
+        // Arm synthetic conflict-only tracking on page 1 and run Tier1FirstTouch.
+        {
+            let mut h = handle.lock();
+            concurrent_track_write_conflict_page(&mut h, &lock_table, PageNumber::ONE)
+                .expect("synthetic page 1 conflict tracking should arm");
+            assert!(concurrent_page_is_synthetic_conflict_only(
+                &h,
+                PageNumber::ONE
+            ));
+        }
+        let tier1_bytes = vec![0x22; PageSize::MIN.as_usize()];
+        let tier1_res = page_io
+            .try_write_page_data_sync(&cx, page_no, PageData::from_vec(tier1_bytes.clone()))
+            .expect("Tier1FirstTouch try_write_page_data_sync must not double-borrow RefCell");
+        assert!(
+            tier1_res.is_none(),
+            "Tier1FirstTouch sync write should complete synchronously"
+        );
+        let page_one_needed_after_tier1 = page_io
+            .inner
+            .txn
+            .borrow()
+            .page_one_in_pending_commit_surface()
+            .unwrap();
+        assert_eq!(
+            concurrent_page_is_synthetic_conflict_only(&handle.lock(), PageNumber::ONE),
+            page_one_needed_after_tier1,
+            "Tier1FirstTouch synthetic page 1 tracking must match pending commit surface"
+        );
+        assert_eq!(
+            run_async(page_io.read_page_data(&cx, page_no))
+                .unwrap()
+                .as_bytes(),
+            tier1_bytes.as_slice()
+        );
+
+        // Re-arm synthetic conflict-only tracking on page 1 (if cleared) and run Tier0AlreadyOwned.
+        {
+            let mut h = handle.lock();
+            if !concurrent_page_is_synthetic_conflict_only(&h, PageNumber::ONE) {
+                concurrent_track_write_conflict_page(&mut h, &lock_table, PageNumber::ONE)
+                    .expect("synthetic page 1 conflict tracking should re-arm");
+            }
+            assert!(concurrent_page_is_synthetic_conflict_only(
+                &h,
+                PageNumber::ONE
+            ));
+        }
+        let tier0_bytes = vec![0x33; PageSize::MIN.as_usize()];
+        let tier0_res = page_io
+            .try_write_page_data_sync(&cx, page_no, PageData::from_vec(tier0_bytes.clone()))
+            .expect("Tier0AlreadyOwned try_write_page_data_sync must not double-borrow RefCell");
+        assert!(
+            tier0_res.is_none(),
+            "Tier0AlreadyOwned sync write should complete synchronously"
+        );
+        let page_one_needed_after_tier0 = page_io
+            .inner
+            .txn
+            .borrow()
+            .page_one_in_pending_commit_surface()
+            .unwrap();
+        assert_eq!(
+            concurrent_page_is_synthetic_conflict_only(&handle.lock(), PageNumber::ONE),
+            page_one_needed_after_tier0,
+            "Tier0AlreadyOwned synthetic page 1 tracking must match pending commit surface"
+        );
+        assert_eq!(
+            run_async(page_io.read_page_data(&cx, page_no))
+                .unwrap()
+                .as_bytes(),
+            tier0_bytes.as_slice()
         );
     }
 
@@ -57661,6 +59541,131 @@ mod tests {
             std::mem::size_of::<VdbeEngine>() <= VDBE_ENGINE_INLINE_SIZE_BUDGET_BYTES,
             "VdbeEngine inline size regressed to {} bytes",
             std::mem::size_of::<VdbeEngine>()
+        );
+    }
+
+    #[test]
+    fn test_sorted_autoindex_idx_rowid_sync_and_fallback() {
+        // bd-vvh90: an OpenAutoindex + IdxBulkLoad cursor backed by
+        // SortedAutoindex must serve Opcode::IdxRowid (trailing integer rowid
+        // in the index record) on both the synchronous hot lane and the
+        // fallback CursorBackend::rowid path (when metrics disable the hot
+        // lane), and return NULL at EOF.
+        let mut b = ProgramBuilder::new();
+        let end = b.emit_label();
+        let done = b.emit_label();
+        let loop_body = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+
+        let r_k = b.alloc_reg();
+        let r_rid = b.alloc_reg();
+        let r_rec = b.alloc_reg();
+        let r_out_k = b.alloc_reg();
+        let r_out_rid = b.alloc_reg();
+
+        b.emit_op(
+            Opcode::OpenAutoindex,
+            0,
+            2,
+            0,
+            P4::None,
+            OPFLAG_STAGED_BUILD,
+        );
+        for (k, rid) in [(20_i32, 200_i32), (10_i32, 100_i32), (30_i32, 300_i32)] {
+            b.emit_op(Opcode::Integer, k, r_k, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, rid, r_rid, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, r_k, 2, r_rec, P4::None, 0);
+            b.emit_op(Opcode::IdxInsert, 0, r_rec, r_k, P4::None, 0);
+        }
+        b.emit_op(Opcode::IdxBulkLoad, 0, 0, 0, P4::None, 0);
+
+        b.emit_jump_to_label(Opcode::Rewind, 0, 0, done, P4::None, 0);
+        b.resolve_label(loop_body);
+        b.emit_op(Opcode::Column, 0, 0, r_out_k, P4::None, 0);
+        b.emit_op(Opcode::IdxRowid, 0, r_out_rid, 0, P4::None, 0);
+        b.emit_op(Opcode::ResultRow, r_out_k, 2, 0, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Next, 0, 0, loop_body, P4::None, 0);
+        b.resolve_label(done);
+        // At EOF, IdxRowid must yield NULL rather than erroring.
+        b.emit_op(Opcode::IdxRowid, 0, r_out_rid, 0, P4::None, 0);
+        b.emit_op(Opcode::ResultRow, r_out_rid, 1, 0, P4::None, 0);
+        b.emit_op(Opcode::Close, 0, 0, 0, P4::None, 0);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+        let program = b.finish().expect("program should build");
+
+        let expected = vec![
+            vec![SqliteValue::Integer(10), SqliteValue::Integer(100)],
+            vec![SqliteValue::Integer(20), SqliteValue::Integer(200)],
+            vec![SqliteValue::Integer(30), SqliteValue::Integer(300)],
+            vec![SqliteValue::Null],
+        ];
+
+        for metrics_enabled in [false, true] {
+            let mut engine = VdbeEngine::new(program.register_count());
+            engine.collect_vdbe_metrics = metrics_enabled;
+            engine.enable_storage_read_cursors(true);
+            engine.set_database(MemDatabase::new());
+            engine.set_reject_mem_fallback(false);
+            let outcome = run_async(engine.execute(&program))
+                .expect("SortedAutoindex IdxRowid execution should succeed");
+            assert_eq!(outcome, ExecOutcome::Done);
+            let rows: Vec<Vec<SqliteValue>> = engine
+                .take_results()
+                .into_iter()
+                .map(std::convert::Into::into)
+                .collect();
+            assert_eq!(
+                rows, expected,
+                "SortedAutoindex IdxRowid mismatch (metrics_enabled={metrics_enabled})"
+            );
+        }
+
+        // Negative: a SortedAutoindex record whose trailing field is non-integer
+        // must fail closed with DatabaseCorrupt, matching BtCursor::rowid.
+        let mut bad = ProgramBuilder::new();
+        let bad_end = bad.emit_label();
+        let bad_done = bad.emit_label();
+        bad.emit_jump_to_label(Opcode::Init, 0, 0, bad_end, P4::None, 0);
+        let r_txt = bad.alloc_reg();
+        let r_bad_rec = bad.alloc_reg();
+        let r_bad_out = bad.alloc_reg();
+        bad.emit_op(
+            Opcode::OpenAutoindex,
+            0,
+            1,
+            0,
+            P4::None,
+            OPFLAG_STAGED_BUILD,
+        );
+        bad.emit_op(
+            Opcode::String8,
+            0,
+            r_txt,
+            0,
+            P4::Str("not_a_rowid".to_owned()),
+            0,
+        );
+        bad.emit_op(Opcode::MakeRecord, r_txt, 1, r_bad_rec, P4::None, 0);
+        bad.emit_op(Opcode::IdxInsert, 0, r_bad_rec, r_txt, P4::None, 0);
+        bad.emit_op(Opcode::IdxBulkLoad, 0, 0, 0, P4::None, 0);
+        bad.emit_jump_to_label(Opcode::Rewind, 0, 0, bad_done, P4::None, 0);
+        bad.emit_op(Opcode::IdxRowid, 0, r_bad_out, 0, P4::None, 0);
+        bad.resolve_label(bad_done);
+        bad.emit_op(Opcode::Close, 0, 0, 0, P4::None, 0);
+        bad.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        bad.resolve_label(bad_end);
+        let bad_program = bad.finish().expect("negative program should build");
+
+        let mut engine = VdbeEngine::new(bad_program.register_count());
+        engine.enable_storage_read_cursors(true);
+        engine.set_database(MemDatabase::new());
+        engine.set_reject_mem_fallback(false);
+        let err = run_async(engine.execute(&bad_program))
+            .expect_err("non-integer trailing index column must fail IdxRowid");
+        assert!(
+            matches!(err, FrankenError::DatabaseCorrupt { .. }),
+            "expected DatabaseCorrupt, got {err:?}"
         );
     }
 

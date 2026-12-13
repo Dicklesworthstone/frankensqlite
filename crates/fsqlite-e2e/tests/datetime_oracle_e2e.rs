@@ -199,6 +199,9 @@ fn datetime_strftime_specifiers() {
                 "SELECT strftime('%Y-%m-%dT%H:%M:%S', '2023-06-15 13:45:30')",
                 "SELECT strftime('%f', '2023-06-15 13:45:30.250')",
                 "SELECT strftime('%%', '2023-06-15')", // literal percent
+                // A '%' that ends the format is NULL (bd-2ewv4); '%%' is not.
+                "SELECT strftime('%', '2023-06-15'), strftime('a%', '2023-06-15')",
+                "SELECT strftime('%Y%', '2023-06-15'), strftime('%Y%%', '2023-06-15')",
             ],
             "datetime_strftime_specifiers",
         )

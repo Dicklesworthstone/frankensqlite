@@ -605,3 +605,223 @@ fn builtin_binary_override_keeps_nonunique_index_order_and_seeks() {
         }
     });
 }
+
+/// bd-q0yyo: `ext-misc` registers SQLite's `decimal` collation sequence on
+/// every connection (`COLLATE decimal` / `COLLATE DECIMAL`). Covers ORDER BY,
+/// scalar comparisons, edge text inputs, index equality/range lookups,
+/// UNIQUE constraint enforcement, VACUUM + reopen persistence, and confirming
+/// that a user-registered `"decimal"` collation still overrides the default.
+#[cfg(feature = "ext-misc")]
+#[test]
+fn decimal_collation_ordering_indexes_and_user_override_bd_q0yyo() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("decimal_collation.db");
+            let conn = Connection::open(if file_backed {
+                path.to_str().unwrap()
+            } else {
+                ":memory:"
+            })
+            .await
+            .unwrap();
+
+            // Listed in PRAGMA collation_list and pragma_collation_list.
+            let list_rows = fq(
+                &conn,
+                "SELECT name FROM pragma_collation_list WHERE name = 'DECIMAL'",
+            )
+            .await;
+            assert_eq!(
+                list_rows,
+                vec![vec!["'DECIMAL'".to_owned()]],
+                "file={file_backed}: DECIMAL missing from pragma_collation_list"
+            );
+
+            // Stock SQLite 3.54.1 (ext/misc/decimal.c) ORDER BY & scalar rows.
+            assert_eq!(
+                fq(
+                    &conn,
+                    "WITH v(x) AS (VALUES ('10'),('9.5'),('-1'),('1.0'),('1')) \
+                     SELECT group_concat(x, ',') FROM (SELECT x FROM v ORDER BY x COLLATE decimal, x)"
+                )
+                .await,
+                vec![vec!["'-1,1,1.0,9.5,10'".to_owned()]],
+                "file={file_backed}: ORDER BY COLLATE decimal"
+            );
+            assert_eq!(
+                fq(
+                    &conn,
+                    "SELECT '1.0' = '1' COLLATE decimal, \
+                            '1.50' = '1.5' COLLATE DECIMAL, \
+                            '2' < '10' COLLATE decimal, \
+                            'abc' = '0' COLLATE decimal, \
+                            '-0' = '0' COLLATE decimal, \
+                            '.5' = '0.5' COLLATE decimal, \
+                            '-.5' = '-0.5' COLLATE decimal, \
+                            '  +01.500 ' = '1.5' COLLATE decimal, \
+                            '1,234.56' = '1234.56' COLLATE decimal, \
+                            '1.5e2' = '150' COLLATE decimal, \
+                            '-0.0001' < 'abc' COLLATE decimal, \
+                            'abc' < '0.0001' COLLATE decimal"
+                )
+                .await,
+                vec![vec![
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                    "1".to_owned(),
+                ]],
+                "file={file_backed}: scalar COLLATE decimal comparisons"
+            );
+
+            // Index with COLLATE decimal used for equality & range lookups.
+            conn.execute_batch(
+                "CREATE TABLE nums(id INTEGER PRIMARY KEY, x TEXT COLLATE decimal); \
+                 CREATE INDEX idx_nums_x ON nums(x); \
+                 INSERT INTO nums VALUES (1,'10'),(2,'9.5'),(3,'-1'),(4,'1.0'),(5,'1'),(6,'abc'),(7,'0.0'); \
+                 CREATE TABLE uniq_nums(x TEXT COLLATE decimal UNIQUE); \
+                 INSERT INTO uniq_nums VALUES ('1');",
+            )
+            .await
+            .unwrap();
+
+            // Verify query plan uses idx_nums_x for indexed lookup.
+            let plan = fq(&conn, "EXPLAIN QUERY PLAN SELECT x FROM nums WHERE x = '1.0'").await;
+            let plan_text = format!("{plan:?}");
+            assert!(
+                plan_text.contains("idx_nums_x"),
+                "file={file_backed}: expected idx_nums_x in plan: {plan_text}"
+            );
+
+            // Equality lookup finds both '1.0' and '1'; zero lookup finds 'abc' and '0.0'.
+            assert_eq!(
+                fq(
+                    &conn,
+                    "SELECT x FROM nums INDEXED BY idx_nums_x WHERE x = '1.0' ORDER BY id"
+                )
+                .await,
+                vec![vec!["'1.0'".to_owned()], vec!["'1'".to_owned()]],
+                "file={file_backed}: indexed equality lookup on COLLATE decimal"
+            );
+            assert_eq!(
+                fq(
+                    &conn,
+                    "SELECT x FROM nums INDEXED BY idx_nums_x WHERE x = '0' ORDER BY id"
+                )
+                .await,
+                vec![vec!["'abc'".to_owned()], vec!["'0.0'".to_owned()]],
+                "file={file_backed}: indexed zero equivalence lookup"
+            );
+            // Range lookup uses decimal order ('9.5' < '10', not binary '10' < '9.5').
+            assert_eq!(
+                fq(
+                    &conn,
+                    "SELECT x FROM nums INDEXED BY idx_nums_x WHERE x > '2' ORDER BY x, id"
+                )
+                .await,
+                vec![vec!["'9.5'".to_owned()], vec!["'10'".to_owned()]],
+                "file={file_backed}: indexed range lookup on COLLATE decimal"
+            );
+            // UNIQUE constraint under COLLATE decimal treats '1.0' as duplicate of '1'.
+            assert!(
+                conn.execute("INSERT INTO uniq_nums VALUES ('1.0')")
+                    .await
+                    .is_err(),
+                "file={file_backed}: UNIQUE COLLATE decimal must reject '1.0' after '1'"
+            );
+            assert_eq!(
+                fq(&conn, "PRAGMA integrity_check").await,
+                vec![vec!["'ok'".to_owned()]],
+                "file={file_backed}: integrity_check before VACUUM"
+            );
+
+            // VACUUM and reopen (for file-backed) preserve decimal index ordering & integrity.
+            conn.execute("VACUUM").await.unwrap();
+            assert_eq!(
+                fq(&conn, "PRAGMA integrity_check").await,
+                vec![vec!["'ok'".to_owned()]],
+                "file={file_backed}: integrity_check after VACUUM"
+            );
+            assert_eq!(
+                fq(
+                    &conn,
+                    "SELECT x FROM nums INDEXED BY idx_nums_x WHERE x > '2' ORDER BY x, id"
+                )
+                .await,
+                vec![vec!["'9.5'".to_owned()], vec!["'10'".to_owned()]],
+                "file={file_backed}: indexed range lookup after VACUUM"
+            );
+            conn.close().await.unwrap();
+
+            if file_backed {
+                let reopened = Connection::open(path.to_str().unwrap()).await.unwrap();
+                assert_eq!(
+                    fq(&reopened, "PRAGMA integrity_check").await,
+                    vec![vec!["'ok'".to_owned()]],
+                    "reopened file: integrity_check"
+                );
+                assert_eq!(
+                    fq(
+                        &reopened,
+                        "SELECT x FROM nums INDEXED BY idx_nums_x WHERE x = '1.0' ORDER BY id"
+                    )
+                    .await,
+                    vec![vec!["'1.0'".to_owned()], vec!["'1'".to_owned()]],
+                    "reopened file: indexed equality lookup"
+                );
+                reopened.close().await.unwrap();
+            }
+
+            // A user-registered collation named `decimal` must override the built-in
+            // ext-misc DecimalCollation across expressions, ORDER BY, and indexes,
+            // matching rusqlite with the exact same application comparator.
+            let override_path = dir.path().join("decimal_override.db");
+            let f_ovr = Connection::open(if file_backed {
+                override_path.to_str().unwrap()
+            } else {
+                ":memory:"
+            })
+            .await
+            .unwrap();
+            let r_ovr = rusqlite::Connection::open_in_memory().unwrap();
+            f_ovr.register_collation_function(RebuildCollation { name: "decimal" });
+            register_rebuild_collation(&r_ovr, "decimal");
+
+            let setup = "CREATE TABLE ovr(id INTEGER PRIMARY KEY, x TEXT COLLATE decimal); \
+                         CREATE INDEX idx_ovr_x ON ovr(x); \
+                         INSERT INTO ovr VALUES (1,'10'),(2,'9.5'),(3,'-1'),(4,'1.0'),(5,'1');";
+            f_ovr.execute_batch(setup).await.unwrap();
+            r_ovr.execute_batch(setup).unwrap();
+
+            for sql in [
+                "SELECT '1.0' = '1' COLLATE decimal, '2' < '10' COLLATE decimal",
+                "SELECT x FROM ovr ORDER BY x COLLATE decimal, id",
+                "SELECT x FROM ovr INDEXED BY idx_ovr_x WHERE x = '1.0' ORDER BY id",
+                "SELECT x FROM ovr INDEXED BY idx_ovr_x WHERE x > '2' ORDER BY x, id",
+                "PRAGMA integrity_check",
+            ] {
+                assert_eq!(
+                    fq(&f_ovr, sql).await,
+                    rq(&r_ovr, sql),
+                    "file={file_backed}: user override of decimal collation failed for {sql}"
+                );
+            }
+            // Sanity check that the override actually diverged from numeric decimal order.
+            assert_eq!(
+                fq(&f_ovr, "SELECT '1.0' = '1' COLLATE decimal").await,
+                vec![vec!["0".to_owned()]],
+                "file={file_backed}: reverse-byte override must make '1.0' != '1'"
+            );
+            f_ovr.close().await.unwrap();
+        }
+    });
+}

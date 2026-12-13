@@ -6,8 +6,9 @@
 //! reference seeing only the prior iteration, LIMIT terminating an otherwise
 //! infinite recursion, and accumulation patterns (series, fibonacci, tree
 //! traversal with depth/path). Also covers non-recursive niceties: chained
-//! CTEs, a CTE referenced multiple times, a CTE used in a JOIN, and a CTE name
-//! that shadows a real table. All data is fixed and deterministic.
+//! CTEs, a CTE referenced multiple times, a CTE used in a JOIN, a CTE name
+//! that shadows a real table, and two CTEs of one name (bd-porol). All data is
+//! fixed and deterministic.
 #![recursion_limit = "512"]
 
 use fsqlite::Connection;
@@ -278,5 +279,175 @@ fn cte_shadows_table_name() {
             "cte_shadows_table_name",
         )
         .await;
+    });
+}
+
+/// bd-porol: two CTEs of one name in a WITH clause (dequoted, ASCII
+/// case-insensitive) are refused at parse time with stock's message, which
+/// names the later one, in every statement kind; a nested WITH may shadow.
+/// `true` marks a statement whose rows are compared.
+const BD_POROL_STEPS: &[(&str, bool)] = &[
+    ("CREATE TABLE t(x)", false),
+    ("INSERT INTO t VALUES (1)", false),
+    (
+        "WITH w AS (SELECT 1 AS a), W AS (SELECT 2 AS a) SELECT * FROM w",
+        true,
+    ),
+    (
+        "WITH \"w\" AS (SELECT 1 AS a), [W] AS (SELECT 2 AS a) SELECT * FROM w",
+        true,
+    ),
+    (
+        "WITH \"Wx\" AS (SELECT 1 AS a), wx AS (SELECT 2 AS a) SELECT * FROM wx",
+        true,
+    ),
+    (
+        "WITH w AS (SELECT 1 AS a) SELECT * FROM (WITH w AS (SELECT 2 AS a) SELECT * FROM w)",
+        true,
+    ),
+    (
+        "WITH w AS (SELECT 1 AS a), v AS (WITH w AS (SELECT 3 AS a) SELECT * FROM w) \
+         SELECT * FROM v",
+        true,
+    ),
+    (
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3), \
+         r(n) AS (SELECT 9) SELECT * FROM r",
+        true,
+    ),
+    (
+        "WITH w AS (SELECT 1 AS a), w AS (SELECT 2 AS a) INSERT INTO t SELECT a FROM w",
+        false,
+    ),
+    (
+        "WITH w AS (SELECT 1 AS a), w AS (SELECT 2 AS a) \
+         UPDATE t SET x = 5 WHERE x IN (SELECT a FROM w)",
+        false,
+    ),
+    (
+        "WITH w AS (SELECT 1 AS a), w AS (SELECT 2 AS a) \
+         DELETE FROM t WHERE x IN (SELECT a FROM w)",
+        false,
+    ),
+    ("SELECT x FROM t ORDER BY x", true),
+    (
+        "CREATE VIEW v1 AS WITH w AS (SELECT 1 AS a), w AS (SELECT 2 AS a) SELECT * FROM w",
+        false,
+    ),
+    ("SELECT count(*) FROM sqlite_master WHERE name = 'v1'", true),
+    (
+        "WITH w AS (SELECT 1 AS a), w AS (SELECT 2 AS a), w AS (SELECT 3 AS a) SELECT * FROM w",
+        true,
+    ),
+    // The parse error wins over resolution errors.
+    (
+        "WITH w AS (SELECT 1 AS a), w AS (SELECT * FROM nosuch) SELECT * FROM w",
+        true,
+    ),
+    (
+        "WITH w AS (SELECT 1 AS a), w AS (SELECT 2 AS a) SELECT 1 FROM nosuch",
+        true,
+    ),
+    (
+        "SELECT (WITH w AS (SELECT 1 AS a), w AS (SELECT 2 AS a) SELECT a FROM w)",
+        true,
+    ),
+    (
+        "WITH w AS (SELECT 1 AS a), w AS (SELECT 2 AS a) SELECT 'q' UNION ALL SELECT a FROM w",
+        true,
+    ),
+    // Controls: distinct names, including one that differs by a space.
+    (
+        "WITH w AS (SELECT 1 AS a), w2 AS (SELECT 2 AS a) SELECT * FROM w, w2",
+        true,
+    ),
+    (
+        "WITH ww AS (SELECT 1 AS a), \"ww \" AS (SELECT 2 AS a) SELECT * FROM \"ww \"",
+        true,
+    ),
+];
+
+async fn bd_porol_frank(conn: &Connection, sql: &str, rows: bool) -> String {
+    if rows {
+        match frank_rows(conn, sql).await {
+            Ok(rows) => format!("{rows:?}"),
+            Err(e) => format!("ERR {e}"),
+        }
+    } else {
+        match conn.execute(sql).await {
+            Ok(_) => "OK".to_owned(),
+            Err(e) => format!("ERR {e}"),
+        }
+    }
+}
+
+fn bd_porol_stock(conn: &rusqlite::Connection, sql: &str, rows: bool) -> String {
+    if rows {
+        match sqlite_rows(conn, sql) {
+            Ok(rows) => format!("{rows:?}"),
+            Err(e) => format!("ERR {e}"),
+        }
+    } else {
+        match conn.execute_batch(sql) {
+            Ok(()) => "OK".to_owned(),
+            Err(e) => format!("ERR {e}"),
+        }
+    }
+}
+
+#[test]
+fn duplicate_cte_name_refused_like_stock_bd_porol() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("porol.db");
+        for file_backed in [false, true] {
+            let frank = if file_backed {
+                Connection::open(path.to_str().expect("utf-8 path")).await
+            } else {
+                Connection::open(":memory:").await
+            }
+            .expect("open frank");
+            let stock = rusqlite::Connection::open_in_memory().expect("open stock");
+            let mut mismatches = Vec::new();
+            for &(sql, rows) in BD_POROL_STEPS {
+                let expected = bd_porol_stock(&stock, sql, rows);
+                let actual = bd_porol_frank(&frank, sql, rows).await;
+                // An error matches when frank's message carries stock's.
+                let agrees = match (expected.strip_prefix("ERR "), actual.strip_prefix("ERR ")) {
+                    (Some(stock_msg), Some(frank_msg)) => frank_msg.contains(stock_msg),
+                    (None, None) => expected == actual,
+                    _ => false,
+                };
+                if !agrees {
+                    mismatches.push(format!("{sql}\n  frank: {actual}\n  stock: {expected}"));
+                }
+            }
+            // Pinned stock answers, so the scenario cannot pass vacuously.
+            for (sql, pinned) in [
+                (
+                    "WITH w AS (SELECT 1 AS a), W AS (SELECT 2 AS a) SELECT * FROM w",
+                    "ERR duplicate WITH table name: W",
+                ),
+                (
+                    "WITH w AS (SELECT 1 AS a) SELECT * FROM (WITH w AS (SELECT 2 AS a) SELECT * FROM w)",
+                    "[[\"2\"]]",
+                ),
+                ("SELECT x FROM t ORDER BY x", "[[\"1\"]]"),
+            ] {
+                let expected = bd_porol_stock(&stock, sql, true);
+                if expected != pinned {
+                    mismatches.push(format!(
+                        "stock changed: {sql}\n  stock:  {expected}\n  pinned: {pinned}"
+                    ));
+                }
+            }
+            frank.close().await.expect("frank close");
+            assert!(
+                mismatches.is_empty(),
+                "file_backed={file_backed}: {} mismatch(es)\n{}",
+                mismatches.len(),
+                mismatches.join("\n")
+            );
+        }
     });
 }

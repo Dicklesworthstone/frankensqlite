@@ -23,8 +23,8 @@ for the full evidence and the retry predicate.
 
 ## Background
 
-FrankenSQLite's `Connection` type is `!Send + !Sync` — its internal state
-includes `RefCell` and `Rc` fields that cannot cross thread boundaries.
+FrankenSQLite's `Connection` type is `Send` but not `Sync` — its internal
+state includes `RefCell` fields, so one thread uses it at a time.
 For a benchmark to run true concurrent writers, it must construct
 *one Connection per OS thread*, each bound to the same file-backed
 database, and coordinate them at the MVCC/WAL layer below the Connection

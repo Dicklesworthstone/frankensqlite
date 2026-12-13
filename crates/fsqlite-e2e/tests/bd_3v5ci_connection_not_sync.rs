@@ -1,62 +1,86 @@
-//! bd-3v5ci: Audit that Connection is !Send + !Sync.
+//! bd-3v5ci, revised by bd-a85uz: `Connection` is `Send` and not `Sync`.
 //!
-//! Connection uses Rc<RefCell<...>>, Cell, and RefCell fields throughout.
-//! This is safe because Connection is inherently !Send + !Sync (Rc prevents
-//! Send, and RefCell prevents Sync). This test statically asserts that
-//! property so any future change that accidentally makes Connection Send
-//! or Sync will be caught at compile time.
-//!
-//! AUDIT FINDING:
-//!
-//! Connection contains these !Send/!Sync types:
-//!   - db: Rc<RefCell<MemDatabase>>         → !Send (Rc), !Sync (RefCell)
-//!   - active_txn: RefCell<Option<...>>      → !Sync (RefCell)
-//!   - cached_read_snapshot: RefCell<...>     → !Sync (RefCell)
-//!   - cached_write_txn: RefCell<...>         → !Sync (RefCell)
-//!   - cached_*_cookie: Cell<u32>             → !Sync (Cell)
-//!   - concurrent_mode_default: RefCell<bool> → !Sync (RefCell)
-//!
-//! Because Rc makes Connection !Send, it CANNOT be shared across threads.
-//! Because RefCell makes Connection !Sync, it CANNOT be referenced (&Connection)
-//! from multiple threads.
-//!
-//! VERDICT: RefCell<bool> for concurrent_mode_default is safe.
-//! The multi-threaded test pattern (bd-zywqc.15, mt-mvcc-bench) correctly
-//! opens a SEPARATE Connection per thread, never sharing one across threads.
-//!
-//! No code changes required.
+//! The connection keeps `Cell` and `RefCell` state, so two threads must never
+//! use it at once: it is not `Sync`, and `&Connection` cannot cross threads.
+//! Since bd-a85uz its shared parts are `Arc`s and owner cells
+//! (`fsqlite_types::sync_primitives::{OwnerCell, SharedOwnerCell}`), so the
+//! connection itself can move to another thread between operations, as
+//! rusqlite's can. The two checks below hold both properties at compile time.
 #![recursion_limit = "512"]
 
 const _BEAD_ID: &str = "bd-3v5ci";
 
 #[test]
-fn connection_is_not_send() {
+fn connection_is_send() {
     fn require_send<T: Send>() {}
-    // If this test ever compiles when uncommented, Connection became Send
-    // and the RefCell safety audit needs revisiting.
-    //
-    // require_send::<fsqlite::Connection>();
-    //
-    // Verified: the above line produces:
-    //   error[E0277]: `Rc<RefCell<MemDatabase>>` cannot be sent between threads safely
-    //
-    // Therefore Connection : !Send. QED.
-    let _ = require_send::<String>; // proves the helper compiles
+    require_send::<fsqlite::Connection>();
 }
 
+/// If `Connection` were `Sync`, both impls of `AmbiguousIfSync` would apply
+/// and the `_` below could not be inferred, so this would not compile.
 #[test]
 fn connection_is_not_sync() {
-    fn require_sync<T: Sync>() {}
-    // If this test ever compiles when uncommented, Connection became Sync
-    // and the RefCell safety audit needs revisiting.
-    //
-    // require_sync::<fsqlite::Connection>();
-    //
-    // Verified: the above line produces:
-    //   error[E0277]: `RefCell<...>` cannot be shared between threads safely
-    //
-    // Therefore Connection : !Sync. QED.
-    let _ = require_sync::<String>; // proves the helper compiles
+    trait AmbiguousIfSync<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    struct IsSync;
+    impl<T: ?Sized + Sync> AmbiguousIfSync<IsSync> for T {}
+
+    <fsqlite::Connection as AmbiguousIfSync<_>>::some_item();
+}
+
+/// A connection opened and written on one thread, inside a transaction, keeps
+/// working on a second thread with its own runtime: the transaction, the
+/// statement cache and the change counters move with it.
+#[test]
+fn connection_moves_to_another_thread_between_operations() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let path = tmp.path().to_string_lossy().into_owned();
+
+    let conn = std::thread::spawn(move || {
+        let mut conn = None;
+        asupersync::test_utils::run_test(|| async {
+            let opened = fsqlite::Connection::open(path).await.unwrap();
+            opened
+                .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                .await
+                .unwrap();
+            opened.execute("BEGIN").await.unwrap();
+            opened
+                .execute("INSERT INTO t(v) VALUES ('a'), ('b')")
+                .await
+                .unwrap();
+            conn = Some(opened);
+        });
+        conn.unwrap()
+    })
+    .join()
+    .unwrap();
+
+    let (rows, rowid) = std::thread::spawn(move || {
+        let mut out = None;
+        asupersync::test_utils::run_test(|| async {
+            assert_eq!(conn.last_insert_rowid(), 2);
+            conn.execute("INSERT INTO t(v) VALUES ('c')").await.unwrap();
+            conn.execute("COMMIT").await.unwrap();
+            let row = conn
+                .prepare("SELECT count(*) FROM t")
+                .await
+                .unwrap()
+                .query_row()
+                .await
+                .unwrap();
+            out = Some((row.get(0).cloned(), conn.last_insert_rowid()));
+            drop(conn);
+        });
+        out.unwrap()
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(rows, Some(fsqlite::SqliteValue::Integer(3)));
+    assert_eq!(rowid, 3);
 }
 
 #[test]

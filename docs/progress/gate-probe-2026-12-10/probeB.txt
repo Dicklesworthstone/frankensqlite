@@ -1,0 +1,7 @@
+elf_sha256 e86333e0e3d1686298312206b4f30c7c9d02c53168ac55148c1b15440f8cbbf4
+workload             fsqlite ns     async ns     stock ns       F/C   Async/C       A/A
+point_rowid                2477         2175         3337      0.75      0.65      0.98
+point_index               16164        15398         2911      5.55      5.28      1.00
+insert_txn                 1248          905          288      4.33      3.14      0.98
+insert_autocommit         51053            -        31973      1.70         -      0.98
+adhoc_update             145444            -        33037      3.80         -      0.98

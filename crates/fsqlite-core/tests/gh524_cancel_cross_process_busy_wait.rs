@@ -39,18 +39,18 @@ use fsqlite_core::connection::ConnectionEnv;
 use fsqlite_error::FrankenError;
 #[cfg(feature = "native")]
 use fsqlite_pager::{ConnectionPagerOpenMode, SimplePager};
-#[cfg(feature = "native")]
-use fsqlite_types::{LockLevel, PageSize};
 use fsqlite_types::cx::CancelReason;
 #[cfg(feature = "native")]
-use fsqlite_types::cx::{Cx, LocalCancelRelay};
+use fsqlite_types::cx::{BusyWaitBudget, Cx, LocalCancelRelay};
 #[cfg(feature = "native")]
 use fsqlite_types::flags::VfsOpenFlags;
 use fsqlite_types::value::SqliteValue;
 #[cfg(feature = "native")]
+use fsqlite_types::{LockLevel, PageSize};
+#[cfg(feature = "native")]
 use fsqlite_vfs::shm::{
-    SHM_SEGMENT_SIZE, SQLITE_SHM_EXCLUSIVE, SQLITE_SHM_LOCK, SQLITE_SHM_SHARED,
-    SQLITE_SHM_UNLOCK, WAL_NREADER, WAL_READ_LOCK_BASE, WAL_WRITE_LOCK,
+    SHM_SEGMENT_SIZE, SQLITE_SHM_EXCLUSIVE, SQLITE_SHM_LOCK, SQLITE_SHM_SHARED, SQLITE_SHM_UNLOCK,
+    WAL_NREADER, WAL_READ_LOCK_BASE, WAL_WRITE_LOCK,
 };
 #[cfg(feature = "native")]
 use fsqlite_vfs::unix::UnixVfs;
@@ -59,6 +59,8 @@ use fsqlite_vfs::{Vfs, VfsFile};
 
 const PEER_ENV: &str = "FSQLITE_GH524_PEER_DB";
 const PEER_TEST: &str = "gh524_peer_holds_the_writer";
+#[cfg(feature = "native")]
+const STOCK_PEER_TEST: &str = "gh524_stock_peer_holds_the_writer";
 #[cfg(feature = "native")]
 const EXCLUSIVE_PEER_TEST: &str = "gh524_peer_holds_an_exclusive_main_file_lock";
 #[cfg(feature = "native")]
@@ -82,7 +84,9 @@ fn gh524_peer_holds_the_writer() {
         conn.execute("PRAGMA fsqlite.concurrent_mode = OFF;")
             .await
             .expect("peer serialized mode");
-        conn.execute("BEGIN IMMEDIATE;").await.expect("peer BEGIN IMMEDIATE");
+        conn.execute("BEGIN IMMEDIATE;")
+            .await
+            .expect("peer BEGIN IMMEDIATE");
         conn.execute("INSERT INTO t VALUES (100);")
             .await
             .expect("peer insert");
@@ -93,6 +97,28 @@ fn gh524_peer_holds_the_writer() {
         conn.execute("ROLLBACK;").await.expect("peer rollback");
         conn.close().await.expect("peer close");
     });
+}
+
+/// The stock reference and native waiter contend on the same physical WAL
+/// writer lock. A native staged writer alone need not hold that stock lock.
+#[cfg(feature = "native")]
+#[test]
+fn gh524_stock_peer_holds_the_writer() {
+    let Some(db) = std::env::var_os(PEER_ENV) else {
+        return;
+    };
+    let stock = rusqlite::Connection::open(db).expect("stock peer open");
+    stock
+        .execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; INSERT INTO t VALUES(100)")
+        .expect("stock peer holds the physical WAL writer");
+    println!("{READY}");
+    std::io::stdout().flush().expect("flush stock readiness");
+    let mut sink = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut sink);
+    stock
+        .execute_batch("ROLLBACK")
+        .expect("stock peer rollback");
+    stock.close().expect("stock peer close");
 }
 
 /// Block every bootstrap mode, including read-only schema loading, at the
@@ -147,14 +173,18 @@ fn gh524_peer_holds_all_wal_reader_slots() {
             VfsOpenFlags::MAIN_DB | VfsOpenFlags::READWRITE,
         )
         .expect("peer opens existing main file");
-    file.lock(&cx, LockLevel::Shared).expect("peer main-file SHARED");
+    file.lock(&cx, LockLevel::Shared)
+        .expect("peer main-file SHARED");
     let region = file
         .shm_map(&cx, 0, SHM_SEGMENT_SIZE, false)
         .expect("map the existing WAL publication");
     let header = fsqlite_wal::wal_index::read_shared_wal_index_header(&region)
         .expect("validate WAL publication")
         .expect("stock peer must have published a valid WAL index");
-    assert!(header.mx_frame > 0, "fixture must retain committed WAL frames");
+    assert!(
+        header.mx_frame > 0,
+        "fixture must retain committed WAL frames"
+    );
     file.shm_lock(
         &cx,
         WAL_READ_LOCK_BASE,
@@ -176,7 +206,9 @@ fn gh524_peer_holds_all_wal_reader_slots() {
     drop(region);
     file.unlock(&cx, LockLevel::None).expect("peer unlock");
     file.close(&cx).expect("peer close");
-    stock.close().expect("stock peer closes only after releasing the slots");
+    stock
+        .close()
+        .expect("stock peer closes only after releasing the slots");
 }
 
 /// A peer process holding the database's writer until [`Peer::release`].
@@ -265,8 +297,12 @@ fn seeded_database(dir: &tempfile::TempDir) -> String {
     asupersync::test_utils::run_test(|| async {
         let conn = Connection::open(&db).await.expect("open seed connection");
         conn.query("PRAGMA journal_mode = WAL;").await.expect("WAL");
-        conn.execute("CREATE TABLE t(x INTEGER);").await.expect("create");
-        conn.execute("INSERT INTO t VALUES (1);").await.expect("seed row");
+        conn.execute("CREATE TABLE t(x INTEGER);")
+            .await
+            .expect("create");
+        conn.execute("INSERT INTO t VALUES (1);")
+            .await
+            .expect("seed row");
         conn.close().await.expect("close seed connection");
     });
     db
@@ -290,7 +326,9 @@ fn run_cancelled(db: &str, setup: &[&str], sql: &str) -> (Result<usize, FrankenE
             .await
             .expect("busy_timeout");
         for statement in setup {
-            conn.execute(statement).await.expect("waiter setup statement");
+            conn.execute(statement)
+                .await
+                .expect("waiter setup statement");
         }
         let (operation, relay) = conn.root_cx().create_child_with_local_cancel_relay();
         let _binding = conn.bind_operation_cx(&operation);
@@ -353,7 +391,11 @@ fn cancelled_autocommit_insert_stops_waiting_for_another_process_writer() {
             .query("SELECT count(*) FROM t WHERE x = 2;")
             .await
             .expect("count");
-        assert_eq!(count_rows(&rows), 0, "the cancelled INSERT must not have landed");
+        assert_eq!(
+            count_rows(&rows),
+            0,
+            "the cancelled INSERT must not have landed"
+        );
     });
 }
 
@@ -392,7 +434,9 @@ fn cancelled_commit_stops_waiting_for_another_process_writer() {
         );
         drop(binding);
         if conn.in_transaction() {
-            conn.execute("ROLLBACK;").await.expect("rollback after the refused commit");
+            conn.execute("ROLLBACK;")
+                .await
+                .expect("rollback after the refused commit");
         }
         outcome = Some((commit, elapsed));
         held = Some(peer);
@@ -421,8 +465,231 @@ fn cancelled_commit_stops_waiting_for_another_process_writer() {
             .query("SELECT count(*) FROM t WHERE x = 4;")
             .await
             .expect("count");
-        assert_eq!(count_rows(&rows), 0, "the refused COMMIT must not have landed");
+        assert_eq!(
+            count_rows(&rows),
+            0,
+            "the refused COMMIT must not have landed"
+        );
     });
+}
+
+/// An exhausted caller budget still permits one nonblocking commit probe,
+/// but must never start another admission episode behind a real writer.
+#[cfg(feature = "native")]
+#[test]
+fn exhausted_commit_busy_budget_does_not_replan_behind_another_process_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = seeded_database(&dir);
+    let mut observed = None;
+    let mut held = None;
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(&db).await.expect("open waiter");
+        conn.execute("PRAGMA busy_timeout = 300;")
+            .await
+            .expect("busy timeout");
+        conn.execute("BEGIN;")
+            .await
+            .expect("concurrent waiter BEGIN");
+        conn.execute("INSERT INTO t VALUES (4);")
+            .await
+            .expect("waiter write");
+        let peer = Peer::hold_writer(&db);
+        conn.set_commit_capture_enabled(true);
+        conn.reset_commit_execution_evidence();
+        let operation = conn
+            .root_cx()
+            .clone()
+            .with_busy_wait_budget(BusyWaitBudget::new(Duration::ZERO));
+        let binding = conn.bind_operation_cx(&operation);
+        let commit = conn.execute("COMMIT;").await;
+        drop(binding);
+        let evidence = conn.commit_execution_snapshot();
+        let transaction_open = conn.in_transaction();
+        if transaction_open {
+            conn.execute("ROLLBACK;")
+                .await
+                .expect("rollback refused write");
+        }
+        observed = Some((commit, evidence, transaction_open));
+        held = Some(peer);
+    });
+    held.expect("peer started").release();
+
+    let (refusal, evidence, transaction_open) = observed.expect("waiter ran");
+    assert!(matches!(
+        refusal,
+        Err(FrankenError::Busy | FrankenError::BusyRecovery)
+    ));
+    assert!(
+        transaction_open,
+        "a refused COMMIT must retain its transaction"
+    );
+    assert_eq!(
+        evidence.dropped_events, 0,
+        "commit evidence must be complete"
+    );
+    assert_eq!(
+        evidence
+            .events
+            .iter()
+            .filter(|event| event.phase == "validation_allowed")
+            .count(),
+        1,
+        "an exhausted budget permits one probe, never another validation episode: {evidence:?}"
+    );
+    assert_eq!(
+        evidence
+            .events
+            .iter()
+            .filter(|event| event.phase == "published")
+            .count(),
+        0,
+        "a refused write cannot publish"
+    );
+
+    assert_uncontended_zero_budget_commit(&db);
+    let stock = rusqlite::Connection::open(&db).expect("independent stock reopen");
+    let rows: (i64, i64) = stock
+        .query_row(
+            "SELECT (SELECT count(*) FROM t WHERE x=4), (SELECT count(*) FROM t WHERE x=5)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("independent durable row visibility");
+    assert_eq!(rows, (0, 1));
+}
+
+#[cfg(feature = "native")]
+fn assert_uncontended_zero_budget_commit(db: &str) {
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(db).await.expect("reopen after refusal");
+        let rows = conn
+            .query("SELECT count(*) FROM t WHERE x = 4;")
+            .await
+            .expect("read back");
+        assert_eq!(
+            count_rows(&rows),
+            0,
+            "the refused row must not survive rollback"
+        );
+        conn.execute("BEGIN;")
+            .await
+            .expect("uncontended concurrent BEGIN");
+        conn.execute("INSERT INTO t VALUES (5);")
+            .await
+            .expect("uncontended write");
+        conn.set_commit_capture_enabled(true);
+        conn.reset_commit_execution_evidence();
+        let operation = conn
+            .root_cx()
+            .clone()
+            .with_busy_wait_budget(BusyWaitBudget::new(Duration::ZERO));
+        let binding = conn.bind_operation_cx(&operation);
+        let commit = conn.execute("COMMIT;").await;
+        drop(binding);
+        commit.expect("an exhausted wait budget must allow an uncontended commit");
+        let committed = conn.commit_execution_snapshot();
+        assert_eq!(committed.dropped_events, 0);
+        assert_eq!(
+            committed
+                .events
+                .iter()
+                .filter(|event| event.phase == "published")
+                .count(),
+            1
+        );
+        conn.close().await.expect("close successful writer");
+    });
+}
+
+/// The default statement budget must cover both pager admission and outer
+/// retries. Stock SQLite runs live against the same held-writer fixture.
+#[cfg(feature = "native")]
+#[test]
+fn refused_writes_spend_one_busy_timeout_with_a_live_stock_reference() {
+    for timeout_ms in [300, 1_000] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = seeded_database(&dir);
+        let stock_elapsed = stock_refused_write_elapsed(&db, timeout_ms);
+        for explicit in [false, true] {
+            let elapsed = native_refused_write_elapsed(&db, timeout_ms, explicit);
+            assert!(
+                elapsed >= Duration::from_millis(timeout_ms),
+                "refusal must honor the configured wait: {timeout_ms}ms explicit={explicit} elapsed={elapsed:?}"
+            );
+            assert!(
+                elapsed <= stock_elapsed + Duration::from_millis(100),
+                "pager and connection must share one budget: {timeout_ms}ms explicit={explicit} native={elapsed:?} stock={stock_elapsed:?}"
+            );
+            eprintln!(
+                "busy timeout {timeout_ms}ms explicit={explicit}: native={elapsed:?} stock={stock_elapsed:?}"
+            );
+        }
+        let stock = rusqlite::Connection::open(&db).expect("stock durable oracle");
+        let extra: i64 = stock
+            .query_row("SELECT count(*) FROM t WHERE x != 1", [], |row| row.get(0))
+            .expect("refused writes stay absent");
+        assert_eq!(extra, 0);
+    }
+}
+
+#[cfg(feature = "native")]
+fn stock_refused_write_elapsed(db: &str, timeout_ms: u64) -> Duration {
+    let stock = rusqlite::Connection::open(db).expect("stock waiter");
+    stock
+        .busy_timeout(Duration::from_millis(timeout_ms))
+        .expect("stock busy timeout");
+    let peer = Peer::hold(db, STOCK_PEER_TEST);
+    let started = Instant::now();
+    let refusal = stock.execute("INSERT INTO t VALUES (9)", []);
+    let elapsed = started.elapsed();
+    peer.release();
+    assert!(
+        matches!(refusal, Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::DatabaseBusy),
+        "stock must reach real writer contention: {refusal:?}"
+    );
+    elapsed
+}
+
+#[cfg(feature = "native")]
+fn native_refused_write_elapsed(db: &str, timeout_ms: u64, explicit: bool) -> Duration {
+    let mut observed = None;
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(db).await.expect("native waiter");
+        conn.execute(&format!("PRAGMA busy_timeout = {timeout_ms}"))
+            .await
+            .expect("native busy timeout");
+        if explicit {
+            conn.execute("BEGIN").await.expect("concurrent BEGIN");
+            conn.execute("INSERT INTO t VALUES (4)")
+                .await
+                .expect("stage concurrent write before peer");
+        }
+        let peer = Peer::hold(db, STOCK_PEER_TEST);
+        let started = Instant::now();
+        let refusal = conn
+            .execute(if explicit {
+                "COMMIT"
+            } else {
+                "INSERT INTO t VALUES (6)"
+            })
+            .await;
+        let elapsed = started.elapsed();
+        let transaction_open = conn.in_transaction();
+        peer.release();
+        if transaction_open {
+            conn.execute("ROLLBACK").await.expect("rollback refusal");
+        }
+        conn.close().await.expect("close refused waiter");
+        assert!(matches!(
+            refusal,
+            Err(FrankenError::Busy | FrankenError::BusyRecovery)
+        ));
+        assert_eq!(transaction_open, explicit);
+        observed = Some(elapsed);
+    });
+    observed.expect("native waiter completed")
 }
 
 /// Negative control: cancellation support must not cut a normal wait short.
@@ -456,7 +723,9 @@ fn uncancelled_begin_immediate_still_waits_and_acquires_when_the_peer_releases()
             elapsed >= release_after.saturating_sub(Duration::from_millis(100)),
             "BEGIN IMMEDIATE was admitted after {elapsed:?}, before the peer released"
         );
-        conn.execute("INSERT INTO t VALUES (3);").await.expect("insert");
+        conn.execute("INSERT INTO t VALUES (3);")
+            .await
+            .expect("insert");
         conn.execute("COMMIT;").await.expect("commit");
         let rows = conn.query("SELECT count(*) FROM t;").await.expect("count");
         assert_eq!(count_rows(&rows), 2, "seed row plus the waiter's row");
@@ -562,7 +831,10 @@ async fn cancel_after_first_poll<F: Future>(
     .await;
     let finished = Instant::now();
     let (requested, delivered) = canceller.join().expect("canceller thread");
-    assert!(delivered, "cancellation must reach the live operation context");
+    assert!(
+        delivered,
+        "cancellation must reach the live operation context"
+    );
     let latency = finished
         .checked_duration_since(requested)
         .expect("the operation finished before cancellation: the peer did not block it");
@@ -608,8 +880,15 @@ fn cancelled_bootstrap_stops_waiting_for_another_process_lock() {
                 .open(&db, ConnectionEnv::default())
                 .await
                 .expect("a fresh bootstrap must recover after cancellation");
-            let rows = conn.query("SELECT count(*) FROM t").await.expect("read seed");
-            assert_eq!(count_rows(&rows), 1, "{mode:?} must preserve committed data");
+            let rows = conn
+                .query("SELECT count(*) FROM t")
+                .await
+                .expect("read seed");
+            assert_eq!(
+                count_rows(&rows),
+                1,
+                "{mode:?} must preserve committed data"
+            );
             conn.close().await.expect("close recovered connection");
         }
     });
@@ -653,7 +932,9 @@ fn uncancelled_bootstrap_acquires_after_the_peer_releases() {
             finished.checked_duration_since(released).is_some(),
             "bootstrap completed before the conflicting lock was released"
         );
-        conn.execute("INSERT INTO t VALUES (2)").await.expect("write after open");
+        conn.execute("INSERT INTO t VALUES (2)")
+            .await
+            .expect("write after open");
         let rows = conn.query("SELECT count(*) FROM t").await.expect("count");
         assert_eq!(count_rows(&rows), 2);
         conn.close().await.expect("close");
@@ -680,14 +961,19 @@ fn precancelled_bootstrap_does_not_create_database_or_sidecars() {
                 "{mode:?} must reject a precancelled bootstrap: {result:?}"
             );
             assert!(
-                std::fs::read_dir(dir.path()).expect("read directory").next().is_none(),
+                std::fs::read_dir(dir.path())
+                    .expect("read directory")
+                    .next()
+                    .is_none(),
                 "{mode:?} created a database or companion before cancellation admission"
             );
         }
         let conn = Connection::open_with_env(missing, env)
             .await
             .expect("the runtime remains usable after refused opens");
-        conn.execute("CREATE TABLE t(x INTEGER)").await.expect("create");
+        conn.execute("CREATE TABLE t(x INTEGER)")
+            .await
+            .expect("create");
         conn.close().await.expect("close");
     });
 }
@@ -713,8 +999,13 @@ fn completed_bootstrap_cancellation_does_not_poison_connection_or_attach() {
                 conn.root_cx().checkpoint().is_ok(),
                 "the returned connection must own an independent lifetime"
             );
-            conn.execute("INSERT INTO t VALUES (2)").await.expect("write after late cancel");
-            let rows = conn.query("SELECT count(*) FROM t").await.expect("read after late cancel");
+            conn.execute("INSERT INTO t VALUES (2)")
+                .await
+                .expect("write after late cancel");
+            let rows = conn
+                .query("SELECT count(*) FROM t")
+                .await
+                .expect("read after late cancel");
             assert_eq!(count_rows(&rows), 2);
             conn.execute(&format!(
                 "ATTACH DATABASE '{}' AS aux",
@@ -722,12 +1013,21 @@ fn completed_bootstrap_cancellation_does_not_poison_connection_or_attach() {
             ))
             .await
             .expect("ATTACH must not inherit the expired opening scope");
-            conn.execute("CREATE TABLE aux.child(x INTEGER)").await.expect("attached DDL");
-            conn.execute("INSERT INTO aux.child VALUES (7)").await.expect("attached insert");
-            let rows = conn.query("SELECT count(*) FROM aux.child").await.expect("attached read");
+            conn.execute("CREATE TABLE aux.child(x INTEGER)")
+                .await
+                .expect("attached DDL");
+            conn.execute("INSERT INTO aux.child VALUES (7)")
+                .await
+                .expect("attached insert");
+            let rows = conn
+                .query("SELECT count(*) FROM aux.child")
+                .await
+                .expect("attached read");
             assert_eq!(count_rows(&rows), 1);
             conn.execute("DETACH DATABASE aux").await.expect("detach");
-            conn.close().await.expect("late bootstrap cancellation must not poison close");
+            conn.close()
+                .await
+                .expect("late bootstrap cancellation must not poison close");
         });
     }
 }
@@ -742,7 +1042,10 @@ fn cancelled_attach_bootstrap_leaves_the_main_connection_usable() {
     let peer = Peer::hold_exclusive(&auxiliary_db);
     asupersync::test_utils::run_test(|| async {
         let conn = Connection::open(&main_db).await.expect("open main");
-        let sql = format!("ATTACH DATABASE '{}' AS aux", auxiliary_db.replace('\'', "''"));
+        let sql = format!(
+            "ATTACH DATABASE '{}' AS aux",
+            auxiliary_db.replace('\'', "''")
+        );
         let (operation, relay) = conn.root_cx().create_child_with_local_cancel_relay();
         let binding = conn.bind_operation_cx(&operation);
         let (result, latency) = cancel_after_first_poll(relay, conn.execute(&sql)).await;
@@ -756,21 +1059,36 @@ fn cancelled_attach_bootstrap_leaves_the_main_connection_usable() {
             "ATTACH ignored cancellation for {latency:?}"
         );
         assert!(conn.root_cx().checkpoint().is_ok());
-        let databases = conn.query("PRAGMA database_list").await.expect("database list");
+        let databases = conn
+            .query("PRAGMA database_list")
+            .await
+            .expect("database list");
         assert!(
             !databases.iter().any(|row| {
                 matches!(row.values().get(1), Some(SqliteValue::Text(name)) if name.as_str() == "aux")
             }),
             "a cancelled ATTACH must not publish its schema"
         );
-        conn.execute("INSERT INTO t VALUES (2)").await.expect("main write after cancelled ATTACH");
-        let rows = conn.query("SELECT count(*) FROM t").await.expect("main count");
+        conn.execute("INSERT INTO t VALUES (2)")
+            .await
+            .expect("main write after cancelled ATTACH");
+        let rows = conn
+            .query("SELECT count(*) FROM t")
+            .await
+            .expect("main count");
         assert_eq!(count_rows(&rows), 2);
         peer.release();
-        conn.execute(&sql).await.expect("ATTACH can retry after the peer releases");
-        let rows = conn.query("SELECT count(*) FROM aux.t").await.expect("attached count");
+        conn.execute(&sql)
+            .await
+            .expect("ATTACH can retry after the peer releases");
+        let rows = conn
+            .query("SELECT count(*) FROM aux.t")
+            .await
+            .expect("attached count");
         assert_eq!(count_rows(&rows), 1);
-        conn.execute("INSERT INTO aux.t VALUES (3)").await.expect("attached write");
+        conn.execute("INSERT INTO aux.t VALUES (3)")
+            .await
+            .expect("attached write");
         conn.close().await.expect("close after recovered ATTACH");
     });
 }
@@ -788,7 +1106,8 @@ fn assert_only_wal_readers_are_locked(db: &str) {
             VfsOpenFlags::MAIN_DB | VfsOpenFlags::READWRITE,
         )
         .expect("open fixture probe");
-    file.lock(&cx, LockLevel::Shared).expect("main-file admission is free");
+    file.lock(&cx, LockLevel::Shared)
+        .expect("main-file admission is free");
     file.shm_lock(
         &cx,
         WAL_WRITE_LOCK,
@@ -825,9 +1144,15 @@ fn cancelled_bootstrap_after_pager_open_stops_waiting_for_wal_readers() {
     let db = seeded_database(&dir);
     asupersync::test_utils::run_test(|| async {
         let conn = Connection::open(&db).await.expect("open WAL fixture");
-        conn.execute("PRAGMA wal_autocheckpoint = 0").await.expect("retain WAL");
-        conn.execute("INSERT INTO t VALUES (2)").await.expect("WAL row");
-        conn.close_without_checkpoint().await.expect("preserve committed WAL");
+        conn.execute("PRAGMA wal_autocheckpoint = 0")
+            .await
+            .expect("retain WAL");
+        conn.execute("INSERT INTO t VALUES (2)")
+            .await
+            .expect("WAL row");
+        conn.close_without_checkpoint()
+            .await
+            .expect("preserve committed WAL");
     });
     let peer = Peer::hold_wal_readers(&db);
     assert_only_wal_readers_are_locked(&db);
@@ -844,7 +1169,9 @@ fn cancelled_bootstrap_after_pager_open_stops_waiting_for_wal_readers() {
         )
         .await
         .expect("pager construction must succeed while reader slots are held");
-        pager.finish_namespace_bootstrap().expect("finish the probe's namespace lease");
+        pager
+            .finish_namespace_bootstrap()
+            .expect("finish the probe's namespace lease");
         drop(pager);
 
         let operation = env.bootstrap_cx();
@@ -862,17 +1189,27 @@ fn cancelled_bootstrap_after_pager_open_stops_waiting_for_wal_readers() {
             matches!(result, Err(FrankenError::Abort)),
             "the connection must retain bootstrap cancellation after its pager opens: {result:?}"
         );
-        assert!(latency < Duration::from_secs(1), "post-pager wait lasted {latency:?}");
+        assert!(
+            latency < Duration::from_secs(1),
+            "post-pager wait lasted {latency:?}"
+        );
         assert!(operation.checkpoint().is_err());
         assert!(env.bootstrap_cx().checkpoint().is_ok());
     });
     assert_only_wal_readers_are_locked(&db);
     peer.release();
     asupersync::test_utils::run_test(|| async {
-        let conn = Connection::open(&db).await.expect("recover after the reader peer releases");
-        let rows = conn.query("SELECT count(*) FROM t").await.expect("read committed rows");
+        let conn = Connection::open(&db)
+            .await
+            .expect("recover after the reader peer releases");
+        let rows = conn
+            .query("SELECT count(*) FROM t")
+            .await
+            .expect("read committed rows");
         assert_eq!(count_rows(&rows), 2);
-        conn.execute("INSERT INTO t VALUES (3)").await.expect("write after aborted bootstrap");
+        conn.execute("INSERT INTO t VALUES (3)")
+            .await
+            .expect("write after aborted bootstrap");
         conn.close().await.expect("close recovered connection");
     });
     let stock = rusqlite::Connection::open(&db).expect("stock integrity oracle");
@@ -880,6 +1217,8 @@ fn cancelled_bootstrap_after_pager_open_stops_waiting_for_wal_readers() {
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .expect("integrity check");
     assert_eq!(integrity, "ok");
-    let count: i64 = stock.query_row("SELECT count(*) FROM t", [], |row| row.get(0)).expect("stock count");
+    let count: i64 = stock
+        .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+        .expect("stock count");
     assert_eq!(count, 3);
 }

@@ -749,14 +749,17 @@ pub struct InProcessPageLockTable {
     /// Lock-free fast path: lazily allocated atomic chunks for pages 1..=65536.
     /// Slot value 0 = unlocked; non-zero = TxnId.get() of the holder.
     fast_locks: Box<[OnceLock<Box<[AtomicU64]>>; FAST_LOCK_CHUNKS]>,
-    /// Sharded fallback for pages > 65536. When the `mvcc-flat-combining`
+    /// Sharded fallback for pages > 65536. Lazily allocated on first page
+    /// beyond `FAST_LOCK_ARRAY_SIZE` so short-lived opens do not pay a
+    /// 64-shard heap allocation up front. When the `mvcc-flat-combining`
     /// feature is enabled, the active fallback path routes through
     /// [`Self::fc_shards`] instead; this field remains as the storage backing
     /// for rolling-rebuild draining-table rotation (a rare maintenance
     /// operation) and for the feature-off baseline.
-    shards: Box<[LockShard; LOCK_TABLE_SHARDS]>,
+    shards: OnceLock<Box<[LockShard; LOCK_TABLE_SHARDS]>>,
     /// Flat-combining shards used for the sharded-fallback hot path when the
-    /// `mvcc-flat-combining` feature is enabled. Each shard serialises
+    /// `mvcc-flat-combining` feature is enabled. Lazily allocated on first
+    /// page beyond `FAST_LOCK_ARRAY_SIZE`. Each shard serialises
     /// `try_acquire` / `release` / `holder` requests through a
     /// publication-list + combiner design, eliminating the
     /// `parking_lot::Mutex<HashMap>` contention under 8+ concurrent writers
@@ -766,7 +769,7 @@ pub struct InProcessPageLockTable {
     /// they spin on their own cache-line slot); preserves INV-2 (only the
     /// combiner mutates the backing map).
     #[cfg(feature = "mvcc-flat-combining")]
-    fc_shards: Box<[FcLockShard; LOCK_TABLE_SHARDS]>,
+    fc_shards: OnceLock<Box<[FcLockShard; LOCK_TABLE_SHARDS]>>,
     /// During rolling rebuild: the old shards being drained. Protected by
     /// `Mutex` for synchronization. `None` when no rebuild is in progress.
     draining: Mutex<Option<DrainingState>>,
@@ -781,9 +784,11 @@ pub struct InProcessPageLockTable {
     change_gate: Mutex<()>,
     change_cv: Condvar,
     /// Per-page waiter queues for targeted notification (D4, bd-3wop3.4).
-    /// Eliminates thundering herd: releasing page P only wakes threads waiting
-    /// for page P, not all waiters. Sharded the same way as `shards`.
-    waiter_shards: Box<[WaiterShard; LOCK_TABLE_SHARDS]>,
+    /// Lazily allocated on first waiter registration so uncontended opens pay
+    /// zero heap allocation. Eliminates thundering herd: releasing page P only
+    /// wakes threads waiting for page P, not all waiters. Sharded the same way
+    /// as `shards`.
+    waiter_shards: OnceLock<Box<[WaiterShard; LOCK_TABLE_SHARDS]>>,
     /// Total live waiter entries across all `waiter_shards`. Read by the
     /// fast-path skip in `notify_all_waiters` / `notify_waiters_for_page`
     /// to avoid per-shard mutex acquires when no thread is
@@ -904,6 +909,19 @@ impl InProcessPageLockTable {
             .map(|chunk| &chunk[chunk_offset])
     }
 
+    /// Allocate fallback lock shards for pages > `FAST_LOCK_ARRAY_SIZE`.
+    fn alloc_shards() -> Box<[LockShard; LOCK_TABLE_SHARDS]> {
+        Box::new(std::array::from_fn(|_| {
+            CacheAligned::new(Mutex::new(HashMap::with_hasher(
+                PageNumberBuildHasher::default(),
+            )))
+        }))
+    }
+
+    fn shards_or_init(&self) -> &[LockShard; LOCK_TABLE_SHARDS] {
+        self.shards.get_or_init(Self::alloc_shards)
+    }
+
     /// Allocate sharded waiter queues (D4, bd-3wop3.4).
     fn alloc_waiter_shards() -> Box<[WaiterShard; LOCK_TABLE_SHARDS]> {
         Box::new(std::array::from_fn(|_| {
@@ -911,6 +929,10 @@ impl InProcessPageLockTable {
                 PageNumberBuildHasher::default(),
             )))
         }))
+    }
+
+    fn waiter_shards_or_init(&self) -> &[WaiterShard; LOCK_TABLE_SHARDS] {
+        self.waiter_shards.get_or_init(Self::alloc_waiter_shards)
     }
 
     /// Allocate the flat-combining sharded fallback, one `FcPageLockShard`
@@ -925,24 +947,25 @@ impl InProcessPageLockTable {
         }))
     }
 
+    #[cfg(feature = "mvcc-flat-combining")]
+    fn fc_shards_or_init(&self) -> &[FcLockShard; LOCK_TABLE_SHARDS] {
+        self.fc_shards.get_or_init(Self::alloc_fc_shards)
+    }
+
     /// Create a new empty lock table with no observer.
     #[must_use]
     pub fn new() -> Self {
         Self {
             fast_locks: Self::alloc_fast_locks(),
-            shards: Box::new(std::array::from_fn(|_| {
-                CacheAligned::new(Mutex::new(HashMap::with_hasher(
-                    PageNumberBuildHasher::default(),
-                )))
-            })),
+            shards: OnceLock::new(),
             #[cfg(feature = "mvcc-flat-combining")]
-            fc_shards: Self::alloc_fc_shards(),
+            fc_shards: OnceLock::new(),
             draining: Mutex::new(None),
             has_draining: std::sync::atomic::AtomicBool::new(false),
             change_epoch: AtomicU64::new(0),
             change_gate: Mutex::new(()),
             change_cv: Condvar::new(),
-            waiter_shards: Self::alloc_waiter_shards(),
+            waiter_shards: OnceLock::new(),
             waiter_count: AtomicUsize::new(0),
             observer: None,
             wait_edges: Mutex::new(HashMap::new()),
@@ -956,19 +979,15 @@ impl InProcessPageLockTable {
     ) -> Self {
         Self {
             fast_locks: Self::alloc_fast_locks(),
-            shards: Box::new(std::array::from_fn(|_| {
-                CacheAligned::new(Mutex::new(HashMap::with_hasher(
-                    PageNumberBuildHasher::default(),
-                )))
-            })),
+            shards: OnceLock::new(),
             #[cfg(feature = "mvcc-flat-combining")]
-            fc_shards: Self::alloc_fc_shards(),
+            fc_shards: OnceLock::new(),
             draining: Mutex::new(None),
             has_draining: std::sync::atomic::AtomicBool::new(false),
             change_epoch: AtomicU64::new(0),
             change_gate: Mutex::new(()),
             change_cv: Condvar::new(),
-            waiter_shards: Self::alloc_waiter_shards(),
+            waiter_shards: OnceLock::new(),
             waiter_count: AtomicUsize::new(0),
             observer: Some(observer),
             wait_edges: Mutex::new(HashMap::new()),
@@ -1085,7 +1104,7 @@ impl InProcessPageLockTable {
         #[cfg(feature = "mvcc-flat-combining")]
         {
             let shard_idx = Self::shard_index_static(page);
-            match self.fc_shards[shard_idx].try_acquire(page, txn) {
+            match self.fc_shards_or_init()[shard_idx].try_acquire(page, txn) {
                 Ok(()) => Ok(()),
                 Err(holder) => {
                     if observe {
@@ -1102,7 +1121,7 @@ impl InProcessPageLockTable {
         }
         #[cfg(not(feature = "mvcc-flat-combining"))]
         {
-            let shard = &self.shards[Self::shard_index_static(page)];
+            let shard = &self.shards_or_init()[Self::shard_index_static(page)];
             let mut map = shard.lock();
             if let Some(&holder) = map.get(&page) {
                 if holder == txn {
@@ -1157,22 +1176,26 @@ impl InProcessPageLockTable {
             let shard_idx = Self::shard_index_static(page);
             #[cfg(feature = "mvcc-flat-combining")]
             {
-                if self.fc_shards[shard_idx].release(page, txn) {
+                if let Some(fc_shards) = self.fc_shards.get()
+                    && fc_shards[shard_idx].release(page, txn)
+                {
                     self.notify_waiters_for_page(page);
                     return true;
                 }
             }
             #[cfg(not(feature = "mvcc-flat-combining"))]
             {
-                let shard = &self.shards[shard_idx];
-                let mut map = shard.lock();
-                if map.get(&page) == Some(&txn) {
-                    map.remove(&page);
+                if let Some(shards) = self.shards.get() {
+                    let shard = &shards[shard_idx];
+                    let mut map = shard.lock();
+                    if map.get(&page) == Some(&txn) {
+                        map.remove(&page);
+                        drop(map);
+                        self.notify_waiters_for_page(page);
+                        return true;
+                    }
                     drop(map);
-                    self.notify_waiters_for_page(page);
-                    return true;
                 }
-                drop(map);
             }
         }
 
@@ -1216,19 +1239,23 @@ impl InProcessPageLockTable {
         // Scan sharded tables for pages > 65536.
         #[cfg(feature = "mvcc-flat-combining")]
         {
-            for shard in self.fc_shards.iter() {
-                if shard.release_all(txn) > 0 {
-                    released_any = true;
+            if let Some(fc_shards) = self.fc_shards.get() {
+                for shard in fc_shards.iter() {
+                    if shard.release_all(txn) > 0 {
+                        released_any = true;
+                    }
                 }
             }
         }
         #[cfg(not(feature = "mvcc-flat-combining"))]
         {
-            for shard in self.shards.iter() {
-                let mut map = shard.lock();
-                let before = map.len();
-                map.retain(|_, &mut v| txn_ids_differ(v, txn));
-                released_any |= map.len() != before;
+            if let Some(shards) = self.shards.get() {
+                for shard in shards.iter() {
+                    let mut map = shard.lock();
+                    let before = map.len();
+                    map.retain(|_, &mut v| txn_ids_differ(v, txn));
+                    released_any |= map.len() != before;
+                }
             }
         }
         // Also release from draining table (only if rebuild in progress).
@@ -1276,20 +1303,24 @@ impl InProcessPageLockTable {
             let shard_idx = Self::shard_index_static(page);
             #[cfg(feature = "mvcc-flat-combining")]
             {
-                if self.fc_shards[shard_idx].release(page, txn) {
+                if let Some(fc_shards) = self.fc_shards.get()
+                    && fc_shards[shard_idx].release(page, txn)
+                {
                     released_any = true;
                     continue;
                 }
             }
             #[cfg(not(feature = "mvcc-flat-combining"))]
             {
-                let mut map = self.shards[shard_idx].lock();
-                if map.get(&page) == Some(&txn) {
-                    map.remove(&page);
-                    released_any = true;
-                    continue;
+                if let Some(shards) = self.shards.get() {
+                    let mut map = shards[shard_idx].lock();
+                    if map.get(&page) == Some(&txn) {
+                        map.remove(&page);
+                        released_any = true;
+                        continue;
+                    }
+                    drop(map);
                 }
-                drop(map);
             }
             if has_drain {
                 let guard = draining_guard.get_or_insert_with(|| self.draining.lock());
@@ -1334,18 +1365,22 @@ impl InProcessPageLockTable {
         let shard_idx = Self::shard_index_static(page);
         #[cfg(feature = "mvcc-flat-combining")]
         {
-            if let Some(h) = self.fc_shards[shard_idx].holder(page) {
+            if let Some(fc_shards) = self.fc_shards.get()
+                && let Some(h) = fc_shards[shard_idx].holder(page)
+            {
                 return Some(h);
             }
         }
         #[cfg(not(feature = "mvcc-flat-combining"))]
         {
-            let shard = &self.shards[shard_idx];
-            let map = shard.lock();
-            if let Some(&holder) = map.get(&page) {
-                return Some(holder);
+            if let Some(shards) = self.shards.get() {
+                let shard = &shards[shard_idx];
+                let map = shard.lock();
+                if let Some(&holder) = map.get(&page) {
+                    return Some(holder);
+                }
+                drop(map);
             }
-            drop(map);
         }
 
         // Check draining table (only if rebuild in progress).
@@ -1565,9 +1600,15 @@ impl InProcessPageLockTable {
             .filter(|slot| slot.load(Ordering::Relaxed) != 0)
             .count();
         #[cfg(feature = "mvcc-flat-combining")]
-        let shard_count: usize = self.fc_shards.iter().map(|s| s.len()).sum();
+        let shard_count: usize = self
+            .fc_shards
+            .get()
+            .map_or(0, |shards| shards.iter().map(|s| s.len()).sum());
         #[cfg(not(feature = "mvcc-flat-combining"))]
-        let shard_count: usize = self.shards.iter().map(|s| s.lock().len()).sum();
+        let shard_count: usize = self
+            .shards
+            .get()
+            .map_or(0, |shards| shards.iter().map(|s| s.lock().len()).sum());
         fast_count + shard_count
     }
 
@@ -1592,11 +1633,17 @@ impl InProcessPageLockTable {
     pub fn shard_distribution(&self) -> Vec<usize> {
         #[cfg(feature = "mvcc-flat-combining")]
         {
-            self.fc_shards.iter().map(|s| s.len()).collect()
+            self.fc_shards.get().map_or_else(
+                || vec![0; LOCK_TABLE_SHARDS],
+                |shards| shards.iter().map(|s| s.len()).collect(),
+            )
         }
         #[cfg(not(feature = "mvcc-flat-combining"))]
         {
-            self.shards.iter().map(|s| s.lock().len()).collect()
+            self.shards.get().map_or_else(
+                || vec![0; LOCK_TABLE_SHARDS],
+                |shards| shards.iter().map(|s| s.lock().len()).collect(),
+            )
         }
     }
 
@@ -1636,9 +1683,10 @@ impl InProcessPageLockTable {
         // go to an empty active table. This preserves the rebuild API
         // contract (rotate → drain → finalize).
         #[cfg(feature = "mvcc-flat-combining")]
-        let initial_count: usize = {
+        let initial_count: usize = if let Some(fc_shards) = self.fc_shards.get() {
+            let active_shards = self.shards_or_init();
             let mut count = 0usize;
-            for (i, fc) in self.fc_shards.iter().enumerate() {
+            for (i, fc) in fc_shards.iter().enumerate() {
                 let mut snapshot: HashMap<PageNumber, TxnId, PageNumberBuildHasher> =
                     HashMap::with_hasher(PageNumberBuildHasher::default());
                 fc.for_each(|page, txn| {
@@ -1647,12 +1695,17 @@ impl InProcessPageLockTable {
                 // Clear the FC shard so new acquisitions go to a fresh map.
                 let _ = fc.retain(|_, _| false);
                 count += snapshot.len();
-                *self.shards[i].lock() = snapshot;
+                *active_shards[i].lock() = snapshot;
             }
             count
+        } else {
+            0
         };
         #[cfg(not(feature = "mvcc-flat-combining"))]
-        let initial_count: usize = self.shards.iter().map(|s| s.lock().len()).sum();
+        let initial_count: usize = self
+            .shards
+            .get()
+            .map_or(0, |shards| shards.iter().map(|s| s.lock().len()).sum());
 
         let epoch = 1; // First rebuild epoch; would be tracked externally in production.
 
@@ -1662,15 +1715,11 @@ impl InProcessPageLockTable {
             "lock table rebuild initiated: rotating active table to draining"
         );
 
-        // Create new empty shards for the active table.
-        let new_shards = Box::new(std::array::from_fn(|_| {
-            CacheAligned::new(Mutex::new(HashMap::with_hasher(
-                PageNumberBuildHasher::default(),
-            )))
-        }));
-
-        // Move current shards to draining, install new shards.
-        let old_shards = std::mem::replace(&mut self.shards, new_shards);
+        // Move current shards to draining and leave the active fallback slot
+        // unallocated until another page > FAST_LOCK_ARRAY_SIZE is locked.
+        let old_shards = std::mem::take(&mut self.shards)
+            .into_inner()
+            .unwrap_or_else(Self::alloc_shards);
 
         let mut draining_guard = self.draining.lock();
         *draining_guard = Some(DrainingState {
@@ -1950,7 +1999,7 @@ impl InProcessPageLockTable {
     /// Register the current thread as waiting for `page`.
     fn register_waiter(&self, page: PageNumber, current_thread: &Thread, current_id: ThreadId) {
         let shard_idx = Self::shard_index_static(page);
-        let mut map = self.waiter_shards[shard_idx].lock();
+        let mut map = self.waiter_shards_or_init()[shard_idx].lock();
         map.entry(page).or_default().push(WaiterEntry {
             id: current_id,
             thread: current_thread.clone(),
@@ -1983,8 +2032,11 @@ impl InProcessPageLockTable {
         if self.waiter_count.load(Ordering::Relaxed) == 0 {
             return;
         }
+        let Some(waiter_shards) = self.waiter_shards.get() else {
+            return;
+        };
         let shard_idx = Self::shard_index_static(page);
-        let mut map = self.waiter_shards[shard_idx].lock();
+        let mut map = waiter_shards[shard_idx].lock();
         if let Some(queue) = map.get_mut(&page) {
             let before = queue.len();
             queue.retain(|waiter| waiter.id != current_id);
@@ -2013,9 +2065,11 @@ impl InProcessPageLockTable {
         // bump still runs so threads on `wait_for_release_progress` make
         // progress.
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiter_count.load(Ordering::Relaxed) > 0 {
+        if self.waiter_count.load(Ordering::Relaxed) > 0
+            && let Some(waiter_shards) = self.waiter_shards.get()
+        {
             let shard_idx = Self::shard_index_static(page);
-            let mut map = self.waiter_shards[shard_idx].lock();
+            let mut map = waiter_shards[shard_idx].lock();
             if let Some(queue) = map.remove(&page) {
                 let drained = queue.len();
                 // Unpark all threads waiting for this specific page.
@@ -2052,10 +2106,12 @@ impl InProcessPageLockTable {
         // the fallback-shard mutex iteration entirely — this is the common case
         // on commit/release_all when no thread is parked on a page lock.
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiter_count.load(Ordering::Relaxed) > 0 {
+        if self.waiter_count.load(Ordering::Relaxed) > 0
+            && let Some(waiter_shards) = self.waiter_shards.get()
+        {
             // Wake all per-page waiters.
             let mut total_drained: usize = 0;
-            for shard in self.waiter_shards.iter() {
+            for shard in waiter_shards.iter() {
                 let mut map = shard.lock();
                 for (_, queue) in map.drain() {
                     total_drained += queue.len();
@@ -2086,7 +2142,7 @@ impl std::fmt::Debug for InProcessPageLockTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let draining_count = self.draining_lock_count();
         let mut dbg = f.debug_struct("InProcessPageLockTable");
-        dbg.field("shard_count", &self.shards.len());
+        dbg.field("shard_count", &LOCK_TABLE_SHARDS);
         dbg.field("lock_count", &self.lock_count());
         dbg.field("draining", &draining_count);
         dbg.field("observer_enabled", &self.observer.is_some());
@@ -2729,7 +2785,9 @@ pub struct CommitIndex {
     /// Value 0 means no committed version exists.
     fast_array: Box<[OnceLock<Box<[AtomicU64]>>; FAST_COMMIT_CHUNKS]>,
     /// Fallback sharded LeftRight path for large page numbers and iteration.
-    shards: Box<[CommitShard; LOCK_TABLE_SHARDS]>,
+    /// Lazily allocated on first page beyond `FAST_COMMIT_ARRAY_SIZE` so
+    /// short-lived opens do not pay a 64-shard LeftRight allocation up front.
+    shards: OnceLock<Box<[CommitShard; LOCK_TABLE_SHARDS]>>,
 }
 
 impl CommitIndex {
@@ -2738,10 +2796,18 @@ impl CommitIndex {
         Self {
             latest_global: AtomicU64::new(0),
             fast_array: Self::alloc_fast_array(),
-            shards: Box::new(std::array::from_fn(|_| {
-                CacheAligned::new(LeftRightCommitIndexShard::new())
-            })),
+            shards: OnceLock::new(),
         }
+    }
+
+    fn alloc_shards() -> Box<[CommitShard; LOCK_TABLE_SHARDS]> {
+        Box::new(std::array::from_fn(|_| {
+            CacheAligned::new(LeftRightCommitIndexShard::new())
+        }))
+    }
+
+    fn shards_or_init(&self) -> &[CommitShard; LOCK_TABLE_SHARDS] {
+        self.shards.get_or_init(Self::alloc_shards)
     }
 
     fn alloc_fast_array() -> Box<[OnceLock<Box<[AtomicU64]>>; FAST_COMMIT_CHUNKS]> {
@@ -2806,7 +2872,7 @@ impl CommitIndex {
             return;
         }
         // Fallback: large page numbers use the sharded path.
-        let shard = &self.shards[self.shard_index(page)];
+        let shard = &self.shards_or_init()[self.shard_index(page)];
         shard.update(page, seq);
     }
 
@@ -2851,7 +2917,7 @@ impl CommitIndex {
                     slot.fetch_max(raw, Ordering::Relaxed);
                 }
             } else {
-                let shard = &self.shards[self.shard_index(page)];
+                let shard = &self.shards_or_init()[self.shard_index(page)];
                 shard.update(page, seq);
             }
         }
@@ -2873,7 +2939,7 @@ impl CommitIndex {
                 Some(CommitSeq::new(val))
             };
         }
-        let shard = &self.shards[self.shard_index(page)];
+        let shard = &self.shards.get()?[self.shard_index(page)];
         shard.latest(page)
     }
 
@@ -2903,7 +2969,10 @@ impl Default for CommitIndex {
 
 impl std::fmt::Debug for CommitIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let sharded_pages: usize = self.shards.iter().map(|s| s.len()).sum();
+        let sharded_pages: usize = self
+            .shards
+            .get()
+            .map_or(0, |shards| shards.iter().map(|s| s.len()).sum());
         let fast_populated = self
             .fast_array
             .iter()
@@ -4716,10 +4785,15 @@ mod tests {
     #[test]
     fn test_lock_table_shards_cache_aligned() {
         let table = InProcessPageLockTable::new();
+        assert!(
+            table.shards.get().is_none() && table.waiter_shards.get().is_none(),
+            "fallback lock and waiter shards should stay lazily unallocated on open"
+        );
+        let shards = table.shards_or_init();
         // Each shard is CacheAligned, so adjacent shards are on different cache lines.
         for i in 0..LOCK_TABLE_SHARDS.saturating_sub(1) {
-            let a = &raw const table.shards[i] as usize;
-            let b = &raw const table.shards[i + 1] as usize;
+            let a = &raw const shards[i] as usize;
+            let b = &raw const shards[i + 1] as usize;
             let gap = b - a;
             assert!(
                 gap >= crate::cache_aligned::CACHE_LINE_BYTES,
@@ -4737,9 +4811,14 @@ mod tests {
     #[test]
     fn test_commit_index_shards_cache_aligned() {
         let index = CommitIndex::new();
+        assert!(
+            index.shards.get().is_none(),
+            "fallback commit-index shards should stay lazily unallocated on open"
+        );
+        let shards = index.shards_or_init();
         for i in 0..LOCK_TABLE_SHARDS.saturating_sub(1) {
-            let a = &raw const index.shards[i] as usize;
-            let b = &raw const index.shards[i + 1] as usize;
+            let a = &raw const shards[i] as usize;
+            let b = &raw const shards[i + 1] as usize;
             let gap = b - a;
             assert!(
                 gap >= crate::cache_aligned::CACHE_LINE_BYTES,
@@ -4752,6 +4831,41 @@ mod tests {
                 "commit index shard {i} must be cache-line aligned"
             );
         }
+    }
+
+    #[test]
+    fn test_bd_w4pr1_13_10_mvcc_tables_defer_fallback_shard_allocation() {
+        let table = InProcessPageLockTable::new();
+        let index = CommitIndex::new();
+        let txn = TxnId::new(7).unwrap();
+        let small_page = PageNumber::new(1).unwrap();
+        let large_page = PageNumber::new(u32::try_from(FAST_LOCK_ARRAY_SIZE + 5).unwrap()).unwrap();
+
+        // Reads, fast-path locks, and releases must not force fallback shard allocation.
+        assert_eq!(table.holder(large_page), None);
+        assert_eq!(table.lock_count(), 0);
+        assert_eq!(table.shard_distribution().len(), LOCK_TABLE_SHARDS);
+        assert!(!table.release(large_page, txn));
+        table.try_acquire(small_page, txn).unwrap();
+        assert!(table.release(small_page, txn));
+        table.release_all(txn);
+        assert!(table.shards.get().is_none());
+        assert!(table.waiter_shards.get().is_none());
+
+        assert_eq!(index.latest(large_page), None);
+        index.update(small_page, CommitSeq::new(3));
+        assert_eq!(index.latest(small_page), Some(CommitSeq::new(3)));
+        assert!(index.shards.get().is_none());
+
+        // Touching a page beyond FAST_LOCK_ARRAY_SIZE lazily initializes fallback shards.
+        table.try_acquire(large_page, txn).unwrap();
+        assert_eq!(table.holder(large_page), Some(txn));
+        assert!(table.release(large_page, txn));
+        assert!(table.waiter_shards.get().is_none());
+
+        index.update(large_page, CommitSeq::new(9));
+        assert_eq!(index.latest(large_page), Some(CommitSeq::new(9)));
+        assert!(index.shards.get().is_some());
     }
 
     // -- CommitIndex --

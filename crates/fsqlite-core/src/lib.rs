@@ -48,6 +48,7 @@ pub mod lrc;
 #[cfg(feature = "native")]
 pub mod migration;
 pub mod native_index;
+pub mod native_stack;
 pub mod permeation_map;
 pub mod por;
 pub mod quiescence;

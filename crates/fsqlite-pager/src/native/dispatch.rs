@@ -32,6 +32,7 @@ type NativeFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
 trait ErasedNativeTransaction: Send {
     fn secure_delete_mode(&self) -> SecureDeleteMode;
     fn set_secure_delete_mode(&mut self, mode: SecureDeleteMode);
+    fn set_max_page_count(&mut self, max_page_count: u32);
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber);
     fn get_page<'a>(&'a self, cx: &'a Cx, page: PageNumber) -> NativeFuture<'a, PageData>;
     fn write_page<'a>(&'a mut self, cx: &'a Cx, page: PageNumber, data: &'a [u8]) -> NativeFuture<'a, ()>;
@@ -86,6 +87,9 @@ where
     }
     fn set_secure_delete_mode(&mut self, mode: SecureDeleteMode) {
         TransactionHandle::set_secure_delete_mode(self, mode);
+    }
+    fn set_max_page_count(&mut self, max_page_count: u32) {
+        TransactionHandle::set_max_page_count(self, max_page_count);
     }
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
         TransactionHandle::note_freed_page_zeroed(self, page_no);
@@ -264,6 +268,9 @@ impl TransactionHandle for NativeTransactionDispatch {
     fn secure_delete_mode(&self) -> SecureDeleteMode { self.inner.secure_delete_mode() }
     fn set_secure_delete_mode(&mut self, mode: SecureDeleteMode) {
         self.inner.set_secure_delete_mode(mode);
+    }
+    fn set_max_page_count(&mut self, max_page_count: u32) {
+        self.inner.set_max_page_count(max_page_count);
     }
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
         self.inner.note_freed_page_zeroed(page_no);

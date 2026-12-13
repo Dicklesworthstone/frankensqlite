@@ -439,8 +439,8 @@ fn expr_has_direct_window_call(expr: &Expr) -> bool {
             expr_has_direct_window_call(expr) || expr_has_direct_window_call(path)
         }
         Expr::RowValue(values, _) => values.iter().any(expr_has_direct_window_call),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_direct_window_call),
         Expr::BoundOuterValue { .. }
-        | Expr::Raise { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
         | Expr::Placeholder(_, _)

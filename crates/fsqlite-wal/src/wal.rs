@@ -502,6 +502,13 @@ pub struct WalFile<F: VfsFile> {
     /// `&mut self`, so reuse stays serialized per handle without reintroducing
     /// any cross-writer coordination.
     frame_scratch: Vec<u8>,
+    /// Reusable chunk buffer for checkpoint validation and read-back whose
+    /// initialized length stays warm across checkpoints so repeated
+    /// auto-checkpoints do not re-zero 64–256 KiB (`bd-ih8ak` Lever 5).
+    checkpoint_chunk_scratch: Vec<u8>,
+    /// Reusable database read-back page buffer for checkpoint verification
+    /// (`bd-ih8ak` Lever 5), capped at 64 KiB.
+    checkpoint_readback_scratch: Vec<u8>,
     /// Headers of frames `0..frame_headers.len()` of the current generation,
     /// exactly as this handle wrote them or checked them against the
     /// checksum chain (bd-w4pr1.8). Always a prefix of `frame_count`: it is
@@ -585,6 +592,10 @@ struct StaleTail {
     salts: WalSalts,
     /// Frames the file held when the scan stopped: the stale frames end here.
     end_frames: usize,
+    /// Exact physical file size in bytes observed when the stale tail was noted
+    /// (`bd-ih8ak` Lever 5). Any external growth or truncation changes this size
+    /// and forces full async validation.
+    file_size: u64,
 }
 
 impl<F: VfsFile> WalFile<F> {
@@ -768,7 +779,7 @@ impl<F: VfsFile> WalFile<F> {
                     last_commit_count,
                     "salt_mismatch_stop",
                 );
-                self.note_stale_tail(available_frames);
+                self.note_stale_tail(available_frames, file_size);
                 break; // End of valid chain for this generation.
             }
 
@@ -851,10 +862,17 @@ impl<F: VfsFile> WalFile<F> {
     fn record_written_frame_headers(
         &mut self,
         start_frame_index: usize,
-        headers: Vec<RecordedFrameHeader>,
+        headers: smallvec::SmallVec<[RecordedFrameHeader; 8]>,
     ) {
         if self.frame_headers.len() == start_frame_index {
-            self.extend_recorded_frame_headers(headers);
+            let room = self
+                .frame_header_cap
+                .saturating_sub(self.frame_headers.len());
+            if headers.len() <= room {
+                self.frame_headers.extend(headers);
+            } else {
+                self.frame_headers.extend(headers.into_iter().take(room));
+            }
         }
     }
 
@@ -871,10 +889,13 @@ impl<F: VfsFile> WalFile<F> {
     /// The frame headers in a prepared batch about to be written at the
     /// frame count, exactly as they will be on disk; empty when the
     /// remembered prefix does not reach the frame count.
-    fn prepared_batch_headers(&self, prepared_frame_bytes: &[u8]) -> Vec<RecordedFrameHeader> {
+    fn prepared_batch_headers(
+        &self,
+        prepared_frame_bytes: &[u8],
+    ) -> smallvec::SmallVec<[RecordedFrameHeader; 8]> {
         let frames = prepared_frame_bytes.chunks_exact(self.frame_size());
         let count = frames.len().min(self.remaining_frame_header_slots());
-        let mut headers = Vec::with_capacity(count);
+        let mut headers = smallvec::SmallVec::<[RecordedFrameHeader; 8]>::with_capacity(count);
         for frame in frames.take(count) {
             let Ok(header) = WalFrameHeader::from_bytes(&frame[..WAL_FRAME_HEADER_SIZE]) else {
                 break;
@@ -1020,6 +1041,46 @@ impl<F: VfsFile> WalFile<F> {
     /// callers must refuse reads until a later validated rebinding succeeds.
     /// This never creates, truncates, or writes the WAL file.
     pub async fn rebuild_state_from_file(&mut self, cx: &Cx) -> Result<()> {
+        self.rebuild_state_from_file_with_options(cx, true, None)
+            .await
+    }
+
+    /// Rebuild internal state while the caller already holds the exclusive WAL
+    /// write/recovery lock (`bd-w4pr1.13.10`).
+    ///
+    /// Attempt 1 skips the advisory WAL header lock (`lock_first_attempt = false`).
+    /// When the handle is already headerless and `observed_file_size == Some(0)`
+    /// was proved under that same lock on the same inode, records the fresh
+    /// empty headerless observation directly without re-reading the 0-byte file.
+    pub async fn rebuild_state_from_file_under_write_lock(
+        &mut self,
+        cx: &Cx,
+        observed_file_size: Option<u64>,
+    ) -> Result<()> {
+        self.rebuild_state_from_file_with_options(cx, false, observed_file_size)
+            .await
+    }
+
+    /// Record a freshly observed empty (0-byte) headerless WAL state without
+    /// re-probing disk, for callers that just proved the same inode has size 0
+    /// under the active reader/recovery boundary (`bd-w4pr1.13.10`).
+    pub fn note_observed_empty_headerless(&mut self) {
+        self.last_fsynced_frame_count = 0;
+        self.frame_headers.clear();
+        self.stale_tail = None;
+        self.last_scan_stop = None;
+        self.frame_count = 0;
+        self.last_commit = None;
+        self.headerless_observation = Some(next_headerless_observation());
+        log_replay_decision("rebuild", 0, 0, "headerless_observed_zero_no_frames");
+    }
+
+    async fn rebuild_state_from_file_with_options(
+        &mut self,
+        cx: &Cx,
+        lock_first_attempt: bool,
+        observed_file_size: Option<u64>,
+    ) -> Result<()> {
         // Generation changes, shrink, and explicit native index recovery must
         // fully revalidate this descriptor. Its prior sync watermark cannot
         // authorize frames in the rebuilt view, so clear it
@@ -1030,9 +1091,23 @@ impl<F: VfsFile> WalFile<F> {
         self.stale_tail = None;
         self.last_scan_stop = None;
 
+        if self.headerless_observation.is_some() && observed_file_size == Some(0) {
+            self.frame_count = 0;
+            self.last_commit = None;
+            self.headerless_observation = Some(next_headerless_observation());
+            log_replay_decision("rebuild", 0, 0, "headerless_observed_zero_no_frames");
+            return Ok(());
+        }
+
         // A torn read of an in-progress header rewrite is retried (bd-mlz2t).
-        let Some((header, header_checksum)) =
-            read_wal_header_torn_tolerant(&self.file, cx, "rebuild", self.frame_count).await?
+        let Some((header, header_checksum)) = read_wal_header_torn_tolerant_with_lock_policy(
+            &self.file,
+            cx,
+            "rebuild",
+            self.frame_count,
+            lock_first_attempt,
+        )
+        .await?
         else {
             // Shorter than a header: no frames, as stock SQLite reads it
             // (bd-yxqs9). The previous view's frames are gone with it.
@@ -1095,7 +1170,7 @@ impl<F: VfsFile> WalFile<F> {
             }
             if frame_header.salts != self.header.salts {
                 log_replay_decision("rebuild", frame_no, last_commit_count, "salt_mismatch_stop");
-                self.note_stale_tail(max_frames);
+                self.note_stale_tail(max_frames, file_size);
                 scan_stop = Some(WalScanStopKind::SaltMismatch {
                     frame_no: frame_no_u32,
                 });
@@ -1171,12 +1246,53 @@ impl<F: VfsFile> WalFile<F> {
     }
 
     /// Record that a scan of the current generation stopped on another
-    /// generation's frame, with `end_frames` frames in the file.
-    fn note_stale_tail(&mut self, end_frames: usize) {
+    /// generation's frame, with `end_frames` frames and `file_size` bytes on disk.
+    fn note_stale_tail(&mut self, end_frames: usize, file_size: u64) {
         self.stale_tail = Some(StaleTail {
             salts: self.header.salts,
             end_frames,
+            file_size,
         });
+    }
+
+    /// Synchronously verify that a known non-truncating restart stale tail
+    /// still begins with another generation's frame at `self.frame_count`
+    /// (`bd-ih8ak` Lever 5).
+    ///
+    /// Returns:
+    /// - `Some(true)` only when this handle already recorded a stale tail for
+    ///   the current generation's salts with `frame_count < end_frames`, the
+    ///   observed physical `file_size` matches exactly, and a synchronous
+    ///   24-byte header read at `frame_offset(frame_count)` confirms its salts
+    ///   differ from `self.header.salts` (proving no peer wrote an unpublished
+    ///   frame of the current generation in place past `frame_count`).
+    /// - `Some(false)` when the 24-byte probe found matching salts or a short
+    ///   read, requiring the full async refresh/unpublished-tail path.
+    /// - `None` when no matching stale tail is recorded, `observed_file_size`
+    ///   diverged, or synchronous regular reads are unsupported by the VFS.
+    #[must_use]
+    pub fn probe_stale_tail_frame_salt_mismatch_sync(
+        &self,
+        cx: &Cx,
+        observed_file_size: u64,
+    ) -> Option<bool> {
+        let tail = self.stale_tail?;
+        if tail.salts != self.header.salts
+            || self.frame_count >= tail.end_frames
+            || observed_file_size != tail.file_size
+        {
+            return None;
+        }
+        let mut first_header = [0_u8; WAL_FRAME_HEADER_SIZE];
+        let read = self
+            .file
+            .try_read_once_regular_sync(cx, &mut first_header, self.frame_offset(self.frame_count))?
+            .ok()?;
+        if read != WAL_FRAME_HEADER_SIZE {
+            return Some(false);
+        }
+        let header = WalFrameHeader::from_bytes(&first_header).ok()?;
+        Some(header.salts != self.header.salts)
     }
 
     /// Byte offset of frame `index` (0-based) within the WAL file.
@@ -1271,6 +1387,8 @@ impl<F: VfsFile> WalFile<F> {
             frame_count: 0,
             last_commit: None,
             frame_scratch: Vec::new(),
+            checkpoint_chunk_scratch: Vec::new(),
+            checkpoint_readback_scratch: Vec::new(),
             frame_headers: Vec::new(),
             frame_header_cap: DEFAULT_RECORDED_FRAME_HEADER_CAP,
             last_fsynced_frame_count: 0,
@@ -1308,24 +1426,32 @@ impl<F: VfsFile> WalFile<F> {
         self.running_checksum
     }
 
-    /// Borrow the reusable per-handle frame scratch buffer for chunked
-    /// checkpoint validation and read-back (`bd-w4pr1.13.20`, `bd-ebcr6`).
+    /// Borrow the reusable per-handle checkpoint chunk and database read-back
+    /// scratch buffers (`bd-w4pr1.13.20`, `bd-ebcr6`, `bd-ih8ak` Lever 5).
     ///
-    /// Callers must pair this with [`Self::restore_frame_scratch`] so the
-    /// already-faulted buffer stays warm across subsequent appends and
-    /// checkpoints without adding page faults or peak RSS.
-    pub(crate) fn take_frame_scratch(&mut self) -> Vec<u8> {
-        let mut scratch = std::mem::take(&mut self.frame_scratch);
-        scratch.clear();
-        scratch
+    /// Preserves the initialized buffer lengths across checkpoints so repeated
+    /// auto-checkpoints do not re-zero 64–256 KiB on every cycle; callers always
+    /// overwrite every byte up to the validated `read` length before inspecting.
+    pub(crate) fn take_checkpoint_scratches(&mut self) -> (Vec<u8>, Vec<u8>) {
+        (
+            std::mem::take(&mut self.checkpoint_chunk_scratch),
+            std::mem::take(&mut self.checkpoint_readback_scratch),
+        )
     }
 
-    /// Return a previously taken scratch buffer to this handle, keeping its
-    /// capacity bounded by [`WAL_APPEND_BUFFER_BYTES`].
-    pub(crate) fn restore_frame_scratch(&mut self, mut scratch: Vec<u8>) {
-        scratch.clear();
-        if scratch.capacity() <= WAL_APPEND_BUFFER_BYTES {
-            self.frame_scratch = scratch;
+    /// Return previously taken checkpoint scratch buffers to this handle,
+    /// keeping their capacities bounded by [`WAL_APPEND_BUFFER_BYTES`] and
+    /// `64 KiB` respectively.
+    pub(crate) fn restore_checkpoint_scratches(
+        &mut self,
+        chunk_scratch: Vec<u8>,
+        readback_scratch: Vec<u8>,
+    ) {
+        if chunk_scratch.capacity() <= WAL_APPEND_BUFFER_BYTES {
+            self.checkpoint_chunk_scratch = chunk_scratch;
+        }
+        if readback_scratch.capacity() <= 64 * 1024 {
+            self.checkpoint_readback_scratch = readback_scratch;
         }
     }
 
@@ -1416,6 +1542,8 @@ impl<F: VfsFile> WalFile<F> {
             frame_count: 0,
             last_commit: None,
             frame_scratch: Vec::new(),
+            checkpoint_chunk_scratch: Vec::new(),
+            checkpoint_readback_scratch: Vec::new(),
             frame_headers: Vec::new(),
             frame_header_cap: DEFAULT_RECORDED_FRAME_HEADER_CAP,
             last_fsynced_frame_count: 0,
@@ -1713,6 +1841,7 @@ impl<F: VfsFile> WalFile<F> {
                 stale_tail = Some(StaleTail {
                     salts: header.salts,
                     end_frames: max_frames,
+                    file_size,
                 });
                 last_scan_stop = Some(WalScanStopKind::SaltMismatch {
                     frame_no: frame_no_u32,
@@ -1806,6 +1935,8 @@ impl<F: VfsFile> WalFile<F> {
             frame_count: last_commit_frames,
             last_commit,
             frame_scratch: Vec::new(),
+            checkpoint_chunk_scratch: Vec::new(),
+            checkpoint_readback_scratch: Vec::new(),
             frame_headers: validated_headers,
             frame_header_cap: DEFAULT_RECORDED_FRAME_HEADER_CAP,
             last_fsynced_frame_count: last_commit_frames,
@@ -2357,7 +2488,7 @@ impl<F: VfsFile> WalFile<F> {
         frame_count: usize,
         final_running_checksum: SqliteWalChecksum,
         last_commit: Option<(usize, WalFrameHeader)>,
-        written_headers: Vec<RecordedFrameHeader>,
+        written_headers: smallvec::SmallVec<[RecordedFrameHeader; 8]>,
     ) -> Result<()> {
         self.advance_state_after_write(frame_count, final_running_checksum)?;
         if let Some(last_commit) = last_commit {
@@ -2375,23 +2506,25 @@ impl<F: VfsFile> WalFile<F> {
         )?;
 
         let bytes_per_frame = u64::try_from(self.frame_size()).unwrap_or(u64::MAX);
-        let bytes_written = u64::try_from(frame_count)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(bytes_per_frame);
-        let span = tracing::span!(
-            tracing::Level::DEBUG,
-            "wal_batch_write",
-            start_frame_index = start_frame_index,
-            frames_written = frame_count,
-            bytes_written = bytes_written,
-        );
-        let _guard = span.enter();
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let bytes_written = u64::try_from(frame_count)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(bytes_per_frame);
+            let span = tracing::span!(
+                tracing::Level::DEBUG,
+                "wal_batch_write",
+                start_frame_index = start_frame_index,
+                frames_written = frame_count,
+                bytes_written = bytes_written,
+            );
+            let _guard = span.enter();
 
-        debug!(
-            end_frame_count = self.frame_count,
-            frames_written = frame_count,
-            "WAL frames appended in batch"
-        );
+            debug!(
+                end_frame_count = self.frame_count,
+                frames_written = frame_count,
+                "WAL frames appended in batch"
+            );
+        }
 
         for _ in 0..frame_count {
             crate::metrics::GLOBAL_WAL_METRICS.record_frame_write(bytes_per_frame);
@@ -2618,6 +2751,175 @@ impl<F: VfsFile> WalFile<F> {
     ) -> Result<()> {
         self.append_frame_iter_tracked(cx, frames.len(), frames.iter().copied(), completion)
             .await
+    }
+
+    /// Whether [`Self::try_append_frames_tracked_sync`] can execute a batch of
+    /// `frame_count` frames inline without falling back to the async path.
+    #[must_use]
+    pub fn can_try_append_frames_sync(&self, frame_count: usize) -> bool {
+        if frame_count == 0 {
+            return true;
+        }
+        let max_inline = self
+            .file
+            .inline_sync_write_max_bytes()
+            .min(WAL_APPEND_BUFFER_BYTES);
+        if max_inline == 0 {
+            return false;
+        }
+        frame_count
+            .checked_mul(self.frame_size())
+            .is_some_and(|total| total <= max_inline)
+    }
+
+    /// Synchronous inline fast path for [`Self::append_frames_tracked`]
+    /// (`bd-ih8ak` Lever 4).
+    ///
+    /// Returns `Some(Ok(VfsWriteCompletion::already_succeeded()))` when the
+    /// batch fits in a single inline VFS write (`VfsFile::try_write_inline_sync`)
+    /// and completes synchronously without heap-allocating a `VfsWriteCompletion`
+    /// or async future state machine. Returns `None` when the caller must fall
+    /// back to the async `append_frames_tracked` path (e.g., oversized batches
+    /// or backends without inline sync writes).
+    pub fn try_append_frames_tracked_sync(
+        &mut self,
+        cx: &Cx,
+        frames: &[WalAppendFrameRef<'_>],
+    ) -> Option<Result<VfsWriteCompletion>> {
+        let frame_count = frames.len();
+        if frame_count == 0 {
+            return Some(Ok(VfsWriteCompletion::already_succeeded()));
+        }
+
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Err(err) =
+            crate::fault_hooks::maybe_inject_append_busy(self.frame_count, frame_count)
+        {
+            return Some(Err(err));
+        }
+
+        let frame_size = self.frame_size();
+        let Some(total_bytes) = frame_count.checked_mul(frame_size) else {
+            return Some(Err(FrankenError::DatabaseFull));
+        };
+        if total_bytes > WAL_APPEND_BUFFER_BYTES {
+            return None;
+        }
+        if let Err(err) = self.refuse_append_while_headerless() {
+            return Some(Err(err));
+        }
+        let Some(new_count) = self.frame_count.checked_add(frame_count) else {
+            return Some(Err(FrankenError::DatabaseFull));
+        };
+        if new_count > usize::try_from(u32::MAX).unwrap_or(usize::MAX) {
+            return Some(Err(FrankenError::DatabaseFull));
+        }
+
+        let page_size = self.page_size;
+        let salts = self.header.salts;
+        let big_endian_checksum = self.big_endian_checksum;
+        #[cfg(any(test, feature = "fault-injection"))]
+        let frame_count_before = self.frame_count;
+
+        let mut frame_scratch = std::mem::take(&mut self.frame_scratch);
+        frame_scratch.clear();
+        if frame_scratch.capacity() < total_bytes {
+            let capacity = total_bytes
+                .max(frame_scratch.capacity().saturating_mul(2))
+                .min(WAL_APPEND_BUFFER_BYTES);
+            frame_scratch.reserve_exact(capacity);
+        }
+
+        let mut running_checksum = self.running_checksum;
+        let start_frame_index = self.frame_count;
+        let mut last_commit: Option<(usize, WalFrameHeader)> = None;
+        let header_slots = frame_count.min(self.remaining_frame_header_slots());
+        let mut written_headers =
+            smallvec::SmallVec::<[RecordedFrameHeader; 8]>::with_capacity(header_slots);
+        for (idx, &frame) in frames.iter().enumerate() {
+            if let Err(err) = validate_append_page_number(frame.page_number) {
+                self.frame_scratch = frame_scratch;
+                return Some(Err(err));
+            }
+            if frame.page_data.len() != page_size {
+                self.frame_scratch = frame_scratch;
+                return Some(Err(FrankenError::WalCorrupt {
+                    detail: format!(
+                        "page data size mismatch in batch frame {idx}: expected {page_size}, got {}",
+                        frame.page_data.len()
+                    ),
+                }));
+            }
+            let next_checksum = crate::checksum::compute_wal_frame_checksum_parts(
+                frame.page_number,
+                frame.db_size_if_commit,
+                frame.page_data,
+                running_checksum,
+                big_endian_checksum,
+            );
+            running_checksum = next_checksum;
+            let mut raw_header = [0_u8; WAL_FRAME_HEADER_SIZE];
+            raw_header[..4].copy_from_slice(&frame.page_number.to_be_bytes());
+            raw_header[4..8].copy_from_slice(&frame.db_size_if_commit.to_be_bytes());
+            raw_header[8..12].copy_from_slice(&salts.salt1.to_be_bytes());
+            raw_header[12..16].copy_from_slice(&salts.salt2.to_be_bytes());
+            raw_header[16..20].copy_from_slice(&next_checksum.s1.to_be_bytes());
+            raw_header[20..24].copy_from_slice(&next_checksum.s2.to_be_bytes());
+            frame_scratch.extend_from_slice(&raw_header);
+            frame_scratch.extend_from_slice(frame.page_data);
+            let header = WalFrameHeader {
+                page_number: frame.page_number,
+                db_size: frame.db_size_if_commit,
+                salts,
+                checksum: running_checksum,
+            };
+            if idx < header_slots {
+                written_headers.push(RecordedFrameHeader::from(&header));
+            }
+            if frame.db_size_if_commit != 0 {
+                let Some(frame_index) = start_frame_index.checked_add(idx) else {
+                    self.frame_scratch = frame_scratch;
+                    return Some(Err(FrankenError::DatabaseFull));
+                };
+                last_commit = Some((frame_index, header));
+            }
+        }
+
+        let offset = self.frame_offset(start_frame_index);
+
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Err(err) = crate::fault_hooks::maybe_inject_crash_at(
+            crate::fault_hooks::CrashBoundary::BeforeWalFrameAppend,
+            &format!("start_frame={start_frame_index} frame_count={frame_count}"),
+        ) {
+            self.frame_scratch = frame_scratch;
+            return Some(Err(err));
+        }
+
+        let Some(write_res) = self.file.try_write_inline_sync(cx, &frame_scratch, offset) else {
+            self.frame_scratch = frame_scratch;
+            return None;
+        };
+        self.frame_scratch = frame_scratch;
+        if let Err(err) = write_res {
+            return Some(Err(err));
+        }
+        if let Err(err) = self.finish_frame_append(
+            start_frame_index,
+            frame_count,
+            running_checksum,
+            last_commit,
+            written_headers,
+        ) {
+            return Some(Err(err));
+        }
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Err(err) =
+            crate::fault_hooks::maybe_inject_after_append(frame_count_before, frame_count)
+        {
+            return Some(Err(err));
+        }
+        Some(Ok(VfsWriteCompletion::already_succeeded()))
     }
 
     /// Append a known-size iterator of frame references.
@@ -2873,7 +3175,7 @@ impl<F: VfsFile> WalFile<F> {
             let mut last_commit = None;
             let mut frames_written = 0usize;
             let header_room = self.remaining_frame_header_slots();
-            let mut written_headers = Vec::new();
+            let mut written_headers = smallvec::SmallVec::<[RecordedFrameHeader; 8]>::new();
 
             #[cfg(any(test, feature = "fault-injection"))]
             crate::fault_hooks::maybe_inject_crash_at(
@@ -3492,11 +3794,43 @@ impl<F: VfsFile> WalFile<F> {
                 .observe(started.elapsed().as_secs_f64());
         }
 
+        let pre_reset_end_frames = self.frame_count.max(
+            self.stale_tail
+                .filter(|tail| tail.salts == self.header.salts)
+                .map_or(0, |tail| tail.end_frames),
+        );
+        let pre_reset_file_size = self
+            .stale_tail
+            .filter(|tail| tail.salts == self.header.salts)
+            .map_or(0, |tail| tail.file_size)
+            .max(
+                u64::try_from(WAL_HEADER_SIZE)
+                    .expect("WAL header size fits u64")
+                    .saturating_add(
+                        u64::try_from(pre_reset_end_frames)
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(u64::try_from(self.frame_size()).unwrap_or(u64::MAX)),
+                    ),
+            );
+
         self.running_checksum = read_wal_header_checksum(&header_bytes)?;
         self.header = WalHeader::from_bytes(&header_bytes)?;
         self.frame_count = 0;
         self.last_commit = None;
         self.last_fsynced_frame_count = 0;
+        // A non-truncating reset leaves the prior generation's frames on disk
+        // past frame 0; record the stale tail immediately so post-reset sync
+        // preflight and refresh do not fall back to a full WAL header/batch
+        // scan (`bd-ih8ak` Lever 5).
+        self.stale_tail = if truncate_file || pre_reset_end_frames == 0 {
+            None
+        } else {
+            Some(StaleTail {
+                salts: self.header.salts,
+                end_frames: pre_reset_end_frames,
+                file_size: pre_reset_file_size,
+            })
+        };
         // The synced header starts a new generation; no frame a failed sync
         // covered can be read through it.
         self.unsynced_after_failed_sync = None;
@@ -7444,19 +7778,19 @@ mod tests {
             (0..3)
                 .map(|i| FrameSubmission {
                     page_number: page_nums[i],
-                    page_data: pages[i].clone(),
+                    page_data: pages[i].clone().into(),
                     db_size_if_commit: commit_sizes[i],
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         );
         let batch2 = TransactionFrameBatch::new(
             (3..6)
                 .map(|i| FrameSubmission {
                     page_number: page_nums[i],
-                    page_data: pages[i].clone(),
+                    page_data: pages[i].clone().into(),
                     db_size_if_commit: commit_sizes[i],
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         );
 
         write_consolidated_frames(&cx, &mut wal_g, &[batch1, batch2]).expect("group write");
@@ -9569,5 +9903,104 @@ mod tests {
         assert_eq!(wal4.frame_count(), 3);
         assert_eq!(wal4.last_commit_frame_header(), Some((2, terminal_3)));
         wal4.close(&cx).expect("close wal4");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bd_ih8ak_probe_stale_tail_sync_accepts_non_truncating_reset_and_rejects_peer_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = dir.path().join("stale_tail_probe.db-wal");
+        let cx = test_cx();
+        let vfs = fsqlite_vfs::UnixVfs::new();
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+        let (file, _) = vfs.open(&cx, Some(&wal_path), flags).expect("open wal");
+        let initial_salts = test_salts();
+        let mut wal = WalFile::create(&cx, file, PAGE_SIZE, 0, initial_salts).expect("create wal");
+
+        // Write 3 committed frames in generation 0.
+        for i in 1..=3_u32 {
+            wal.append_frame(&cx, i, &sample_page(u8::try_from(i).unwrap()), i)
+                .expect("append gen0");
+        }
+        let gen0_file_size = wal.file().file_size(&cx).expect("gen0 size");
+        assert!(gen0_file_size > u64::try_from(WAL_HEADER_SIZE).unwrap());
+
+        // Non-truncating reset advances salts and leaves a stale tail of 3 frames on disk.
+        let gen1_salts = WalSalts {
+            salt1: initial_salts.salt1.wrapping_add(1),
+            salt2: initial_salts.salt2.wrapping_add(0x1111_2222),
+        };
+        wal.reset(&cx, 1, gen1_salts, false)
+            .expect("non-truncating reset");
+        assert_eq!(wal.frame_count(), 0);
+
+        // With matching observed file size, frame 0 still carries gen0 salts -> Some(true).
+        assert_eq!(
+            wal.probe_stale_tail_frame_salt_mismatch_sync(&cx, gen0_file_size),
+            Some(true),
+            "post-reset stale tail with matching size must pass sync salt-mismatch probe"
+        );
+
+        // Append 1 frame in gen1 (overwriting frame 0; frames 1..3 remain stale gen0 tail).
+        wal.append_frame(&cx, 1, &sample_page(0xAA), 1)
+            .expect("append gen1 f0");
+        assert_eq!(wal.frame_count(), 1);
+        assert_eq!(
+            wal.probe_stale_tail_frame_salt_mismatch_sync(&cx, gen0_file_size),
+            Some(true),
+            "frame 1 is still stale gen0 tail so sync probe must return Some(true)"
+        );
+
+        // If a peer grew the file beyond the recorded stale tail size, probe must decline (None).
+        assert_eq!(
+            wal.probe_stale_tail_frame_salt_mismatch_sync(
+                &cx,
+                gen0_file_size + u64::try_from(wal.frame_size()).unwrap()
+            ),
+            None,
+            "file growth beyond known stale-tail size must decline to full refresh"
+        );
+
+        // Simulate a peer process overwriting frame 1 in place with current-generation salts
+        // (same file size, no growth!). The sync probe MUST detect matching salts and return
+        // Some(false) so the caller falls back to full refresh instead of overwriting the peer.
+        let frame1_offset = wal.frame_offset(1);
+        let (peer_file, _) = vfs
+            .open(
+                &cx,
+                Some(&wal_path),
+                VfsOpenFlags::READWRITE | VfsOpenFlags::WAL,
+            )
+            .expect("open peer wal");
+        let mut raw_hdr = [0_u8; WAL_FRAME_HEADER_SIZE];
+        let read_n = peer_file
+            .read(&cx, &mut raw_hdr, frame1_offset)
+            .expect("read raw stale frame 1 hdr");
+        assert_eq!(read_n, WAL_FRAME_HEADER_SIZE);
+        let mut peer_hdr = WalFrameHeader::from_bytes(&raw_hdr).expect("parse raw frame 1 hdr");
+        peer_hdr.salts = gen1_salts;
+        let peer_hdr_bytes = peer_hdr.to_bytes();
+        peer_file
+            .write(&cx, &peer_hdr_bytes, frame1_offset)
+            .expect("peer overwrite frame 1 hdr with gen1 salts");
+        assert_eq!(
+            wal.probe_stale_tail_frame_salt_mismatch_sync(&cx, gen0_file_size),
+            Some(false),
+            "peer in-place overwrite with current-generation salts MUST fail salt-mismatch probe"
+        );
+
+        // Truncating reset clears stale_tail metadata completely, so any size > expected declines.
+        let gen2_salts = WalSalts {
+            salt1: gen1_salts.salt1.wrapping_add(1),
+            salt2: gen1_salts.salt2.wrapping_add(0x3333_4444),
+        };
+        wal.reset(&cx, 2, gen2_salts, true)
+            .expect("truncating reset");
+        assert_eq!(
+            wal.probe_stale_tail_frame_salt_mismatch_sync(&cx, gen0_file_size),
+            None,
+            "after truncating reset, stale_tail is cleared and larger observed size must decline"
+        );
+        wal.close(&cx).expect("close wal");
     }
 }

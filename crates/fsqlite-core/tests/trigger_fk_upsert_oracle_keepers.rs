@@ -1456,6 +1456,126 @@ fn test_attached_insert_with_cte_returning_star() {
     });
 }
 
+/// bd-npx27: `INSERT INTO aux.t SELECT ... RETURNING ...` into an ATTACHed
+/// table returned no rows, although the rows were inserted. The attached
+/// delegation replays the materialized source rows, and it dropped the
+/// replay's RETURNING output. (The CTE form above takes another route and
+/// already returned its rows.)
+#[test]
+fn test_attached_insert_select_returning_matches_stock_bd_npx27() {
+    asupersync::test_utils::run_test(|| async {
+        let frank = Connection::open(":memory:").await.unwrap();
+        let oracle = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in [
+            "ATTACH DATABASE ':memory:' AS aux",
+            "CREATE TABLE aux.t(a, b)",
+            "CREATE TABLE aux.k(id INTEGER PRIMARY KEY, v)",
+            "CREATE TABLE src(x)",
+            "INSERT INTO src VALUES (1), (2)",
+            "CREATE TABLE m(x)",
+        ] {
+            frank.execute(sql).await.unwrap();
+            oracle.execute_batch(sql).unwrap();
+        }
+
+        // (statement, ?1, number of rows stock returns)
+        let cases: [(&str, Option<i64>, usize); 6] = [
+            (
+                "INSERT INTO aux.t SELECT x, x * 2 FROM src RETURNING a, b, rowid, a + b",
+                None,
+                2,
+            ),
+            (
+                "INSERT INTO aux.k(v) SELECT x FROM src RETURNING id, v",
+                None,
+                2,
+            ),
+            (
+                "INSERT INTO aux.t SELECT x, ?1 FROM src WHERE x = ?1 RETURNING a, b, ?1 * 10",
+                Some(2),
+                1,
+            ),
+            // Control: a main-schema target never took the attached route.
+            ("INSERT INTO m SELECT x + 10 FROM src RETURNING x", None, 2),
+            // Without RETURNING, or with an empty source, no rows come back.
+            ("INSERT INTO aux.t SELECT x, x FROM src", None, 0),
+            (
+                "INSERT INTO aux.k(v) SELECT x FROM src WHERE x > 5 RETURNING id",
+                None,
+                0,
+            ),
+        ];
+        for (sql, param, stock_row_count) in cases {
+            let frank_params: Vec<SqliteValue> =
+                param.map(SqliteValue::Integer).into_iter().collect();
+            let mut frank_rows: Vec<Vec<String>> = frank
+                .query_with_params(sql, &frank_params)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+                .iter()
+                .map(|row| row.values().iter().map(render_frank).collect())
+                .collect();
+            let mut stmt = oracle.prepare(sql).unwrap();
+            let column_count = stmt.column_count();
+            let mut oracle_rows: Vec<Vec<String>> = stmt
+                .query_map(rusqlite::params_from_iter(param), |row| {
+                    Ok((0..column_count)
+                        .map(|i| render_rusqlite(row.get_ref_unwrap(i)))
+                        .collect())
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            drop(stmt);
+            assert_eq!(oracle_rows.len(), stock_row_count, "stock rows for {sql}");
+            frank_rows.sort();
+            oracle_rows.sort();
+            assert_eq!(frank_rows, oracle_rows, "RETURNING rows of {sql}");
+
+            let changes = "SELECT changes()";
+            let frank_changes: Vec<Vec<SqliteValue>> = frank
+                .query(changes)
+                .await
+                .unwrap()
+                .iter()
+                .map(row_values)
+                .collect();
+            let oracle_changes: i64 = oracle.query_row(changes, [], |row| row.get(0)).unwrap();
+            assert_eq!(
+                frank_changes,
+                vec![vec![SqliteValue::Integer(oracle_changes)]],
+                "changes() after {sql}"
+            );
+        }
+
+        for read in [
+            "SELECT rowid, a, b FROM aux.t ORDER BY rowid",
+            "SELECT id, v FROM aux.k ORDER BY id",
+            "SELECT rowid, x FROM m ORDER BY rowid",
+        ] {
+            let frank_rows: Vec<Vec<String>> = frank
+                .query(read)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.values().iter().map(render_frank).collect())
+                .collect();
+            let mut stmt = oracle.prepare(read).unwrap();
+            let column_count = stmt.column_count();
+            let oracle_rows: Vec<Vec<String>> = stmt
+                .query_map([], |row| {
+                    Ok((0..column_count)
+                        .map(|i| render_rusqlite(row.get_ref_unwrap(i)))
+                        .collect())
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(frank_rows, oracle_rows, "final state: {read}");
+        }
+    });
+}
+
 #[test]
 fn test_attached_update_returning_star() {
     asupersync::test_utils::run_test(|| async {

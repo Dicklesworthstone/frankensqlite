@@ -1,0 +1,40 @@
+=== RUN 1 bin=/data/build/cargo/dd/a13516c43300da/debug/build/fsqlite-core/79a983dddd612582/out/fsqlite_core-79a983dddd612582
+
+running 1 test
+test connection::tests::test_filebacked_concurrent_commit_uses_pager_sequence_after_clock_floor_race ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4305 filtered out; finished in 0.05s
+
+=== RC 1 0
+=== RUN 2 bin=/data/build/cargo/dd/a13516c43300da/debug/build/fsqlite-core/79a983dddd612582/out/fsqlite_core-79a983dddd612582
+
+running 1 test
+test connection::tests::test_filebacked_concurrent_commit_uses_pager_sequence_after_clock_floor_race ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4305 filtered out; finished in 0.09s
+
+=== RC 2 0
+=== RUN 3 bin=/data/build/cargo/dd/a13516c43300da/debug/build/fsqlite-core/79a983dddd612582/out/fsqlite_core-79a983dddd612582
+
+running 1 test
+test connection::tests::test_filebacked_concurrent_commit_uses_pager_sequence_after_clock_floor_race ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4305 filtered out; finished in 0.05s
+
+=== RC 3 0
+=== RUN 4 bin=/data/build/cargo/dd/a13516c43300da/debug/build/fsqlite-core/79a983dddd612582/out/fsqlite_core-79a983dddd612582
+
+running 1 test
+test connection::tests::test_filebacked_concurrent_commit_uses_pager_sequence_after_clock_floor_race ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4305 filtered out; finished in 0.05s
+
+=== RC 4 0
+=== RUN 5 bin=/data/build/cargo/dd/a13516c43300da/debug/build/fsqlite-core/79a983dddd612582/out/fsqlite_core-79a983dddd612582
+
+running 1 test
+test connection::tests::test_filebacked_concurrent_commit_uses_pager_sequence_after_clock_floor_race ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4305 filtered out; finished in 0.05s
+
+=== RC 5 0

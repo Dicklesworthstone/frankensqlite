@@ -116,50 +116,58 @@ impl ShellOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
+    /// `.mode list` and `.mode tabs`: each value followed by the column
+    /// separator, or by the row separator after the last one (shell.c
+    /// `MODE_List`; stock's `tabs` is list mode with a tab separator).
     List,
     Column,
+    /// `.mode csv`: list layout with RFC 4180 field quoting.
     Csv,
-    Tabs,
     Line,
     /// `.mode quote`: SQL-literal rendering (text `'..'`, blob `X'..'`, NULL
     /// bare, numbers bare) with a comma separator — matches sqlite3's quote
     /// mode, the format oracle-comparison tooling reads back.
     Quote,
+    /// `.mode insert ?TABLE?`: one `INSERT INTO` statement per row (shell.c
+    /// `MODE_Insert`).
+    Insert,
+    /// `.mode json`: each statement's rows as one JSON array of objects
+    /// (shell.c `MODE_Json`).
+    Json,
 }
 
-impl OutputMode {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw.to_ascii_lowercase().as_str() {
-            "list" => Some(Self::List),
-            "column" | "columns" => Some(Self::Column),
-            "csv" => Some(Self::Csv),
-            "tabs" | "tab" => Some(Self::Tabs),
-            "line" => Some(Self::Line),
-            "quote" => Some(Self::Quote),
-            _ => None,
-        }
-    }
+/// The modes `.mode` accepts, for its error messages.
+const OUTPUT_MODE_NAMES: &str = "list, column, csv, tabs, line, quote, insert, json";
 
-    const fn separator(self) -> &'static str {
-        match self {
-            // sqlite3's default list mode joins columns with a bare `|`
-            // (`SEP_Column`), which its oracle-diff tooling reads back.
-            Self::List => "|",
-            Self::Column => "  ",
-            Self::Csv | Self::Quote => ",",
-            Self::Tabs => "\t",
-            Self::Line => "",
-        }
-    }
+/// The stock shell keeps the `.separator` and `.nullvalue` strings in 20-byte
+/// buffers (`colSeparator[20]`, `rowSeparator[20]` and `nullValue[20]` in
+/// shell.c's `ShellState`) filled with `"%.*s"`, so only their first 19 bytes
+/// take effect.
+const SHELL_STRING_SETTING_MAX_BYTES: usize = 19;
+
+/// `value` cut to the bytes a stock shell string setting keeps.
+fn shell_string_setting(value: &[u8]) -> Vec<u8> {
+    value[..value.len().min(SHELL_STRING_SETTING_MAX_BYTES)].to_vec()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OutputOptions {
     mode: OutputMode,
     headers: bool,
     headers_explicit: bool,
     /// `.timer on`: print stock sqlite3's `Run Time:` line after each statement.
     timer: bool,
+    /// Written between the values of a row in list, csv and quote modes
+    /// (`.separator COL`).
+    column_separator: Vec<u8>,
+    /// Written after each row in list, csv and quote modes, and after each
+    /// line of line mode (`.separator COL ROW`).
+    row_separator: Vec<u8>,
+    /// What list, column, line and csv modes print for NULL (`.nullvalue`).
+    null_value: Vec<u8>,
+    /// The table `.mode insert` names, already quoted as stock's
+    /// `set_table_name` quotes it.
+    insert_table: Vec<u8>,
 }
 
 impl Default for OutputOptions {
@@ -169,8 +177,257 @@ impl Default for OutputOptions {
             headers: false,
             headers_explicit: false,
             timer: false,
+            // sqlite3's default list mode joins columns with a bare `|`
+            // (`SEP_Column`), which its oracle-diff tooling reads back.
+            column_separator: b"|".to_vec(),
+            row_separator: b"\n".to_vec(),
+            null_value: Vec::new(),
+            insert_table: quote_shell_identifier(b"table"),
         }
     }
+}
+
+impl OutputOptions {
+    /// Stock `.mode NAME ?TABLE?` (shell.c `do_meta_command`, `mode`): select
+    /// the mode and reset the separators it owns. `list` restores `|` and a
+    /// newline, `csv` sets `,` and CRLF, `quote` sets `,` and a newline, `tabs`
+    /// is list mode with a tab between columns (the row separator stays),
+    /// `line` and `column` reset only the row separator, and `insert` names
+    /// `table`, or `table` itself when none is given. Returns `false`, changing
+    /// nothing, for a mode this shell does not have.
+    fn set_mode(&mut self, name: &str, table: Option<&[u8]>) -> bool {
+        match name.to_ascii_lowercase().as_str() {
+            "line" | "lines" => {
+                self.mode = OutputMode::Line;
+                self.row_separator = b"\n".to_vec();
+            }
+            "column" | "columns" => {
+                self.mode = OutputMode::Column;
+                if !self.headers_explicit {
+                    self.headers = true;
+                }
+                self.row_separator = b"\n".to_vec();
+            }
+            "list" => {
+                self.mode = OutputMode::List;
+                self.column_separator = b"|".to_vec();
+                self.row_separator = b"\n".to_vec();
+            }
+            "csv" => {
+                // bd-dx29q: csv records end with CRLF (RFC 4180 / sqlite3).
+                self.mode = OutputMode::Csv;
+                self.column_separator = b",".to_vec();
+                self.row_separator = b"\r\n".to_vec();
+            }
+            "tabs" | "tab" => {
+                self.mode = OutputMode::List;
+                self.column_separator = b"\t".to_vec();
+            }
+            "quote" => {
+                self.mode = OutputMode::Quote;
+                self.column_separator = b",".to_vec();
+                self.row_separator = b"\n".to_vec();
+            }
+            "insert" => {
+                self.mode = OutputMode::Insert;
+                self.insert_table = quote_shell_identifier(table.unwrap_or(b"table"));
+            }
+            "json" => self.mode = OutputMode::Json,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// SQLite's keywords as `sqlite3_keyword_check` knows them: the
+/// tool/mkkeywordhash.c table without the optional `WITHIN`, sorted.
+const SQLITE_KEYWORDS: [&str; 147] = [
+    "ABORT",
+    "ACTION",
+    "ADD",
+    "AFTER",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "ANALYZE",
+    "AND",
+    "AS",
+    "ASC",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "BEFORE",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASCADE",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONFLICT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "DATABASE",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DESC",
+    "DETACH",
+    "DISTINCT",
+    "DO",
+    "DROP",
+    "EACH",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXCLUDE",
+    "EXCLUSIVE",
+    "EXISTS",
+    "EXPLAIN",
+    "FAIL",
+    "FILTER",
+    "FIRST",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GENERATED",
+    "GLOB",
+    "GROUP",
+    "GROUPS",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INDEXED",
+    "INITIALLY",
+    "INNER",
+    "INSERT",
+    "INSTEAD",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "KEY",
+    "LAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MATCH",
+    "MATERIALIZED",
+    "NATURAL",
+    "NO",
+    "NOT",
+    "NOTHING",
+    "NOTNULL",
+    "NULL",
+    "NULLS",
+    "OF",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OTHERS",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PLAN",
+    "PRAGMA",
+    "PRECEDING",
+    "PRIMARY",
+    "QUERY",
+    "RAISE",
+    "RANGE",
+    "RECURSIVE",
+    "REFERENCES",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "RIGHT",
+    "ROLLBACK",
+    "ROW",
+    "ROWS",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "THEN",
+    "TIES",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "UNBOUNDED",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USING",
+    "VACUUM",
+    "VALUES",
+    "VIEW",
+    "VIRTUAL",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+];
+
+/// Whether `name` is an SQLite keyword, case-insensitively.
+fn is_sqlite_keyword(name: &[u8]) -> bool {
+    SQLITE_KEYWORDS
+        .binary_search_by(|keyword| keyword.bytes().cmp(name.iter().map(u8::to_ascii_uppercase)))
+        .is_ok()
+}
+
+/// The stock shell's `quoteChar` and `set_table_name`: a name that starts with
+/// an ASCII letter or `_`, continues with ASCII letters, digits and `_`, and is
+/// not an SQLite keyword stays bare; any other is double-quoted with each `"`
+/// doubled.
+fn quote_shell_identifier(name: &[u8]) -> Vec<u8> {
+    let bare = name
+        .first()
+        .is_some_and(|&byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && name
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && !is_sqlite_keyword(name);
+    if bare {
+        return name.to_vec();
+    }
+    let mut quoted = Vec::with_capacity(name.len() + 2);
+    quoted.push(b'"');
+    for &byte in name {
+        quoted.push(byte);
+        if byte == b'"' {
+            quoted.push(b'"');
+        }
+    }
+    quoted.push(b'"');
+    quoted
+}
+
+fn quote_shell_identifier_str(name: &str) -> String {
+    String::from_utf8(quote_shell_identifier(name.as_bytes()))
+        .expect("quoting a valid UTF-8 identifier produces valid UTF-8")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,7 +533,63 @@ impl<E: Write, W: Write> Write for ErrorsAfterOutput<'_, E, W> {
     }
 }
 
+/// Stack of the thread the shell runs on (see [`run_on_shell_thread`]).
+///
+/// Since v0.6.0, fsqlite-core polls each top-level SELECT on the running stack
+/// while at least 1 MiB of it is left, and otherwise on a freshly mapped 8 MiB
+/// segment. It reads what is left from the thread's reported stack bounds. A
+/// spawned thread reports the size it was created with. A main thread may not:
+/// the static musl release build's `pthread_getattr_np` reports only the part
+/// of the main stack mapped so far (a few hundred KiB, though the stack can
+/// grow to `RLIMIT_STACK`), and a Windows main thread has whatever the linker
+/// reserved (1 MiB by default with MSVC). There, every SELECT moved to a new
+/// segment: on the Linux release binary an 8 MiB `mmap`, an `mprotect` and a
+/// `munmap` per statement, which doubled the system time of point SELECTs
+/// against v0.5.1 (GH#507). fsqlite-core now measures a Linux main thread
+/// against `RLIMIT_STACK` itself (`fsqlite_core::native_stack`), but that
+/// does not help a Windows main thread, or a musl one when the limit is
+/// unlimited. 8 MiB is what a glibc main thread reports under the usual
+/// `RLIMIT_STACK`, so the shell sees the same stack on every platform. Pages
+/// are committed only as they are touched.
+const SHELL_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() {
+    let exit_code = run_on_shell_thread(shell_process);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+/// Run `shell` on a thread with [`SHELL_THREAD_STACK_BYTES`] of stack and
+/// return what it returns. If the calling thread already has at least half of
+/// [`SHELL_THREAD_STACK_BYTES`] available (e.g. a Linux main thread under a
+/// standard 8 MiB `RLIMIT_STACK`, `bd-w4pr1.13.10`), run directly on the
+/// calling thread to avoid spawning a thread and allocating a second glibc
+/// malloc arena on every CLI invocation. If a fallback thread cannot be
+/// started, `shell` runs on the calling thread instead.
+fn run_on_shell_thread<R: Send + 'static>(shell: fn() -> R) -> R {
+    if fsqlite_core::native_stack::remaining()
+        .is_some_and(|remaining| remaining >= SHELL_THREAD_STACK_BYTES / 2)
+    {
+        return shell();
+    }
+    match std::thread::Builder::new()
+        .name("shell".to_owned())
+        .stack_size(SHELL_THREAD_STACK_BYTES)
+        .spawn(shell)
+    {
+        Ok(thread) => match thread.join() {
+            Ok(result) => result,
+            // The shell thread has already reported its panic; carry it on.
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        Err(_) => shell(),
+    }
+}
+
+/// The whole shell process: read options from the environment, run the
+/// session, and return its exit code.
+fn shell_process() -> i32 {
     let stdin = io::stdin();
     let interactive_input = stdin.is_terminal();
     let stdout = io::stdout();
@@ -302,7 +615,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let exit_code = if interactive_output {
+    if interactive_output {
         // A terminal keeps line buffering: each row shows as it is printed.
         let mut input = stdin.lock();
         let mut stdout = stdout;
@@ -334,7 +647,7 @@ fn main() {
             &mut errors,
             shell_options,
         ));
-        // `process::exit` below runs no destructors, so nothing else would
+        // `process::exit` in `main` runs no destructors, so nothing else would
         // write the last block out.
         if pending.borrow_mut().flush().is_err() {
             let _ = writeln!(stderr, "error: failed writing query results");
@@ -342,9 +655,6 @@ fn main() {
         } else {
             exit_code
         }
-    };
-    if exit_code != 0 {
-        std::process::exit(exit_code);
     }
 }
 
@@ -386,8 +696,10 @@ const fn enable_ansi_escape_processing() -> bool {
 
 fn shell_runtime_builder() -> asupersync::runtime::RuntimeBuilder {
     // Native WAL repair and file I/O share this caller-owned pool. Keep it
-    // bounded, and retain it until the shell has awaited connection shutdown.
-    asupersync::runtime::RuntimeBuilder::current_thread().blocking_threads(1, 2)
+    // bounded and on-demand (min 0, max 2) so one-shot read invocations avoid
+    // eagerly spawning an unused blocking worker thread (bd-w4pr1.13.10), while
+    // retaining `blocking_handle().is_some()` for WAL-FEC and awaiting shutdown.
+    asupersync::runtime::RuntimeBuilder::current_thread().blocking_threads(0, 2)
 }
 
 #[cfg(test)]
@@ -459,9 +771,8 @@ where
     // io_uring driver spawner that outlives the connection. The default
     // process-global env deliberately has no runtime handle, so plain
     // Connection::open keeps the Unix fallback; this is the opt-in surface.
-    let mut cli_runtime_env = fsqlite::ConnectionEnv::new(std::sync::Arc::new(
-        fsqlite::RuntimeContext::new(fsqlite::RuntimeConfig::default()),
-    ));
+    let mut cli_runtime_env =
+        fsqlite::ConnectionEnv::new(std::sync::Arc::new(fsqlite::RuntimeContext::default()));
     // bd-bjm5d: the shell drives its connection from block_on on this
     // current-thread runtime, so every open and operation is serialized on
     // one dedicated thread. Page-sized reads and writes may therefore run
@@ -966,6 +1277,83 @@ where
             }
         }
 
+        if pending_sql.is_empty() {
+            // Zero-copy single-line fast path (`bd-ih8ak` Lever 5 v12): borrow
+            // complete `\n`-terminated UTF-8 SQL lines straight from `BufRead`
+            // without clearing, copying into, or re-validating `line_buffer`.
+            // Multi-chunk lines, final EOF lines without `\n`, invalid UTF-8,
+            // and dot commands fall back cleanly to `read_line` below.
+            let consumed = match input.fill_buf() {
+                Ok([]) => {
+                    return Some(ShellOutcome {
+                        flow: ShellFlow::Continue,
+                        had_error,
+                    });
+                }
+                Ok(buf) => {
+                    if let Some(nl_pos) = buf.iter().position(|&byte| byte == b'\n') {
+                        let raw_line = &buf[..nl_pos];
+                        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                        if let Ok(line) = std::str::from_utf8(raw_line) {
+                            let trimmed = trim_fast(line);
+                            let consume_len = nl_pos + 1;
+                            if trimmed.is_empty() {
+                                Some(consume_len)
+                            } else if trimmed.as_bytes()[0] == b'.' {
+                                None
+                            } else {
+                                let scan_input = if trimmed.len() == line.len() {
+                                    trimmed
+                                } else {
+                                    line
+                                };
+                                let pending = scan_pending_input(scan_input);
+                                if pending.complete {
+                                    let ran = if pending.lone_plain_statement
+                                        && !output_uses_column_names(output_options, false)
+                                    {
+                                        execute_lone_statement(
+                                            connection,
+                                            trimmed,
+                                            trimmed,
+                                            output_options,
+                                            out,
+                                            err,
+                                        )
+                                        .await
+                                    } else {
+                                        execute_sql(connection, trimmed, output_options, out, err)
+                                            .await
+                                    };
+                                    had_error |= !ran;
+                                } else {
+                                    pending_sql.push_str(line);
+                                }
+                                Some(consume_len)
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    pending_sql.clear();
+                    let _ = writeln!(out);
+                    continue;
+                }
+                Err(error) => {
+                    let _ = writeln!(err, "error: {error}");
+                    return None;
+                }
+            };
+            if let Some(consume_len) = consumed {
+                input.consume(consume_len);
+                continue;
+            }
+        }
+
         line_buffer.clear();
         let bytes_read = match input.read_line(&mut line_buffer) {
             Ok(bytes_read) => bytes_read,
@@ -984,7 +1372,7 @@ where
         if bytes_read == 0 {
             if !pending_sql.trim().is_empty() {
                 had_error |=
-                    !execute_sql(connection, pending_sql.trim(), *output_options, out, err).await;
+                    !execute_sql(connection, pending_sql.trim(), output_options, out, err).await;
             }
             return Some(ShellOutcome {
                 flow: ShellFlow::Continue,
@@ -992,71 +1380,87 @@ where
             });
         }
 
-        let line = line_buffer.trim_end_matches(['\n', '\r']);
-        let trimmed = line.trim();
+        let line = trim_trailing_line_endings(&line_buffer);
+        let trimmed = trim_fast(line);
+        let pending_was_empty = pending_sql.is_empty();
 
-        if pending_sql.trim().is_empty() {
-            if matches!(trimmed, ".exit" | ".quit") {
-                return Some(ShellOutcome {
-                    flow: ShellFlow::Exit,
-                    had_error,
-                });
-            }
-
-            if trimmed == ".help" {
-                if write_repl_help(out).is_err() {
-                    return None;
-                }
-                continue;
-            }
-
-            // Every dot command starts with '.'; for any other line
-            // `try_execute_dot_command` answers NotHandled, so a statement
-            // line does not build and poll its future (bd-w4pr1.13.35).
-            if trimmed.starts_with('.') {
-                match try_execute_dot_command(
-                    trimmed,
-                    connection,
-                    current_db_path,
-                    output_options,
-                    out,
-                    err,
-                    shell_options,
-                    &mut had_error,
-                )
-                .await
-                {
-                    DotCommandResult::NotHandled => {}
-                    DotCommandResult::Continue => continue,
-                    DotCommandResult::Exit => {
+        if pending_was_empty || trim_fast(&pending_sql).is_empty() {
+            if let Some(&first_byte) = trimmed.as_bytes().first() {
+                if first_byte == b'.' {
+                    if matches!(trimmed, ".exit" | ".quit") {
                         return Some(ShellOutcome {
                             flow: ShellFlow::Exit,
                             had_error,
                         });
                     }
-                }
-            }
 
-            if trimmed.is_empty() {
+                    if trimmed == ".help" {
+                        if write_repl_help(out).is_err() {
+                            return None;
+                        }
+                        continue;
+                    }
+
+                    match try_execute_dot_command(
+                        trimmed,
+                        connection,
+                        current_db_path,
+                        output_options,
+                        out,
+                        err,
+                        shell_options,
+                        &mut had_error,
+                    )
+                    .await
+                    {
+                        DotCommandResult::NotHandled => {}
+                        DotCommandResult::Continue => continue,
+                        DotCommandResult::Exit => {
+                            return Some(ShellOutcome {
+                                flow: ShellFlow::Exit,
+                                had_error,
+                            });
+                        }
+                    }
+                }
+            } else {
                 continue;
             }
         }
 
-        if !pending_sql.is_empty() {
-            pending_sql.push('\n');
+        if pending_was_empty {
+            let pending = scan_pending_input(line);
+            if pending.complete {
+                // Single-line statement fast path (bd-ih8ak): avoid copying
+                // `line` into `pending_sql`, re-trimming, and clearing.
+                let ran = if pending.lone_plain_statement
+                    && !output_uses_column_names(output_options, false)
+                {
+                    execute_lone_statement(connection, trimmed, trimmed, output_options, out, err)
+                        .await
+                } else {
+                    execute_sql(connection, trimmed, output_options, out, err).await
+                };
+                had_error |= !ran;
+            } else {
+                pending_sql.push_str(line);
+            }
+            continue;
         }
+
+        pending_sql.push('\n');
         pending_sql.push_str(line);
 
         let pending = scan_pending_input(&pending_sql);
         if pending.complete {
-            let sql = pending_sql.trim();
+            let sql = trim_fast(&pending_sql);
             // The scan has already found what `execute_sql` would look for.
             let ran = if pending.lone_plain_statement
-                && !output_uses_column_names(*output_options, false)
+                && !output_uses_column_names(output_options, false)
             {
-                execute_lone_statement(connection, sql, sql, *output_options, out, err).await
+                execute_lone_statement(connection, sql, sql, output_options, out, err).await
             } else {
-                execute_sql(connection, sql, *output_options, out, err).await
+                execute_sql(connection, sql, output_options, out, err).await
             };
             had_error |= !ran;
             pending_sql.clear();
@@ -1117,7 +1521,7 @@ fn prompt_db_label(current_db_path: &str) -> String {
 async fn execute_sql<W, E>(
     connection: &Connection,
     sql: &str,
-    output_options: OutputOptions,
+    output_options: &OutputOptions,
     out: &mut W,
     err: &mut E,
 ) -> bool
@@ -1136,7 +1540,8 @@ where
     // it parses certain to be the text this parser would have checked first.
     if !output_uses_column_names(output_options, false)
         && !sql.contains('"')
-        && let Some(statement_sql) = lone_plain_statement(sql)
+        && let Some(statement_sql) =
+            lone_txn_control_statement(sql).or_else(|| lone_plain_statement(sql))
     {
         return execute_lone_statement(connection, sql, statement_sql, output_options, out, err)
             .await;
@@ -1168,7 +1573,14 @@ where
         // validation, a compile and a snapshot refresh, which is more than a
         // point query costs to run. Ask only when the statement can return
         // rows and this output configuration can show or measure a name.
-        let column_names = if statement_may_return_rows(&statement)
+        let column_names = if (statement_may_return_rows(&statement)
+            || (connection.count_changes_enabled()
+                && matches!(
+                    statement,
+                    fsqlite_ast::Statement::Insert(_)
+                        | fsqlite_ast::Statement::Update(_)
+                        | fsqlite_ast::Statement::Delete(_)
+                )))
             && output_uses_column_names(output_options, is_query_plan)
         {
             infer_result_column_names(connection, statement_sql).await
@@ -1207,7 +1619,7 @@ async fn execute_lone_statement<W, E>(
     connection: &Connection,
     sql: &str,
     statement_sql: &str,
-    output_options: OutputOptions,
+    output_options: &OutputOptions,
     out: &mut W,
     err: &mut E,
 ) -> bool
@@ -1247,7 +1659,7 @@ async fn run_statement<W, E>(
     statement_sql: &str,
     is_query_plan: bool,
     column_names: Option<&[String]>,
-    output_options: OutputOptions,
+    output_options: &OutputOptions,
     out: &mut W,
     err: &mut E,
 ) -> Result<bool, FrankenError>
@@ -1423,7 +1835,7 @@ fn process_cpu_seconds() -> Option<(f64, f64)> {
 fn write_rows<W>(
     rows: &[Row],
     column_names: Option<&[String]>,
-    output_options: OutputOptions,
+    output_options: &OutputOptions,
     out: &mut W,
 ) -> io::Result<()>
 where
@@ -1441,38 +1853,19 @@ where
     let resolved_column_names = resolved_column_names(column_names, column_count);
 
     match output_options.mode {
-        OutputMode::List => write_delimited_rows(
-            rows,
-            &resolved_column_names,
-            output_options,
-            OutputMode::List.separator(),
-            out,
-        ),
-        OutputMode::Csv => write_delimited_rows(
-            rows,
-            &resolved_column_names,
-            output_options,
-            OutputMode::Csv.separator(),
-            out,
-        ),
-        OutputMode::Tabs => write_delimited_rows(
-            rows,
-            &resolved_column_names,
-            output_options,
-            OutputMode::Tabs.separator(),
-            out,
-        ),
-        OutputMode::Column => {
-            write_column_rows(rows, &resolved_column_names, output_options.headers, out)
+        OutputMode::List | OutputMode::Csv | OutputMode::Quote => {
+            write_delimited_rows(rows, &resolved_column_names, output_options, out)
         }
-        OutputMode::Line => write_line_rows(rows, &resolved_column_names, out),
-        OutputMode::Quote => write_delimited_rows(
+        OutputMode::Column => write_column_rows(
             rows,
             &resolved_column_names,
-            output_options,
-            OutputMode::Quote.separator(),
+            output_options.headers,
+            &output_options.null_value,
             out,
         ),
+        OutputMode::Line => write_line_rows(rows, &resolved_column_names, output_options, out),
+        OutputMode::Insert => write_insert_rows(rows, &resolved_column_names, output_options, out),
+        OutputMode::Json => write_json_rows(rows, &resolved_column_names, out),
     }
 }
 
@@ -1550,7 +1943,7 @@ fn format_row(row: &Row) -> String {
         .iter()
         .map(render_display_value)
         .collect::<Vec<_>>()
-        .join(OutputMode::List.separator().as_bytes());
+        .join(&b"|"[..]);
     String::from_utf8(bytes).expect("format_row fixtures contain UTF-8")
 }
 
@@ -1564,43 +1957,39 @@ fn resolved_column_names(column_names: Option<&[String]>, column_count: usize) -
     resolved
 }
 
+/// List, csv and quote modes (shell.c `MODE_List`, `MODE_Csv`, `MODE_Quote`):
+/// the values of a row joined by the column separator, each row ended by the
+/// row separator, both as `.mode` and `.separator` set them.
 fn write_delimited_rows<W>(
     rows: &[Row],
     column_names: &[String],
-    output_options: OutputOptions,
-    separator: &str,
+    output_options: &OutputOptions,
     out: &mut W,
 ) -> io::Result<()>
 where
     W: Write,
 {
-    // bd-dx29q: `.mode csv` terminates every record with CRLF (RFC 4180 /
-    // sqlite3), so scripts diffing against sqlite3 CSV output parse correctly.
-    // `list` and `tabs` keep the bare LF terminator sqlite3 uses for them.
-    let line_ending = if output_options.mode == OutputMode::Csv {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let column_separator = output_options.column_separator.as_slice();
+    let row_separator = output_options.row_separator.as_slice();
 
     if output_options.headers && !column_names.is_empty() {
         for (index, name) in column_names.iter().enumerate() {
             if index > 0 {
-                out.write_all(separator.as_bytes())?;
+                out.write_all(column_separator)?;
             }
-            out.write_all(&render_output_header(name, output_options.mode))?;
+            out.write_all(&render_output_header(name, output_options))?;
         }
-        out.write_all(line_ending.as_bytes())?;
+        out.write_all(row_separator)?;
     }
 
     for row in rows {
         for (index, value) in row.values().iter().enumerate() {
             if index > 0 {
-                out.write_all(separator.as_bytes())?;
+                out.write_all(column_separator)?;
             }
-            out.write_all(&render_output_value(value, output_options.mode))?;
+            out.write_all(&render_output_value(value, output_options))?;
         }
-        out.write_all(line_ending.as_bytes())?;
+        out.write_all(row_separator)?;
     }
     Ok(())
 }
@@ -1609,6 +1998,7 @@ fn write_column_rows<W>(
     rows: &[Row],
     column_names: &[String],
     show_headers: bool,
+    null_value: &[u8],
     out: &mut W,
 ) -> io::Result<()>
 where
@@ -1639,7 +2029,7 @@ where
                 .iter()
                 .zip(&mut widths)
                 .map(|(value, width)| {
-                    let cell = ColumnCell::new(render_display_value(value));
+                    let cell = ColumnCell::new(render_display_or_null(value, null_value));
                     *width = (*width).max(display_character_count(&cell.first));
                     for line in &cell.continuations {
                         *width = (*width).max(display_character_count(line));
@@ -1659,7 +2049,7 @@ where
             .iter()
             .map(|width| "-".repeat(*width))
             .collect::<Vec<_>>()
-            .join(OutputMode::Column.separator());
+            .join(COLUMN_MODE_SEPARATOR);
         writeln!(out, "{underline}")?;
     }
 
@@ -1675,35 +2065,115 @@ where
     Ok(())
 }
 
+/// What `.mode column` writes between cells (shell.c `colSep = "  "`); column
+/// mode ignores `.separator`.
+const COLUMN_MODE_SEPARATOR: &str = "  ";
+
 /// sqlite3 `.mode line` right-aligns column names in a field at least this
 /// wide (shell.c `MODE_Line`: `int w = 5;`).
 const LINE_MODE_MIN_NAME_WIDTH: usize = 5;
 
-fn write_line_rows<W>(rows: &[Row], column_names: &[String], out: &mut W) -> io::Result<()>
+/// `.mode line` (shell.c `MODE_Line`): one `name = value` line per column,
+/// each line and each gap between rows written as the row separator.
+fn write_line_rows<W>(
+    rows: &[Row],
+    column_names: &[String],
+    output_options: &OutputOptions,
+    out: &mut W,
+) -> io::Result<()>
 where
     W: Write,
 {
     // sqlite3 pads every name to the longest one (minimum 5) so the `=` signs
-    // line up: `   id = 1` / `name = x`.
+    // line up: `   id = 1` / `name = x`. It measures and pads in bytes
+    // (`strlen30` and `%*s`), so a two-byte `é` takes two columns of the field.
     let name_width = column_names
         .iter()
-        .map(|name| name.chars().count())
+        .map(String::len)
         .max()
         .unwrap_or(0)
         .max(LINE_MODE_MIN_NAME_WIDTH);
+    let row_separator = output_options.row_separator.as_slice();
     for (row_index, row) in rows.iter().enumerate() {
+        if row_index > 0 {
+            out.write_all(row_separator)?;
+        }
         for (column_index, value) in row.values().iter().enumerate() {
             let name = column_names
                 .get(column_index)
-                .map(String::as_str)
-                .unwrap_or("column");
-            write!(out, "{name:>name_width$} = ")?;
-            out.write_all(&render_display_value(value))?;
-            writeln!(out)?;
+                .map_or("column", String::as_str);
+            let padding = name_width.saturating_sub(name.len());
+            write!(out, "{:padding$}{name} = ", "")?;
+            out.write_all(&render_display_or_null(value, &output_options.null_value))?;
+            out.write_all(row_separator)?;
         }
-        if row_index + 1 < rows.len() {
-            writeln!(out)?;
+    }
+    Ok(())
+}
+
+/// `.mode insert` (shell.c `MODE_Insert`): one `INSERT INTO table VALUES(..);`
+/// per row, naming the columns after the table when headers are on.
+fn write_insert_rows<W>(
+    rows: &[Row],
+    column_names: &[String],
+    output_options: &OutputOptions,
+    out: &mut W,
+) -> io::Result<()>
+where
+    W: Write,
+{
+    let mut prefix = b"INSERT INTO ".to_vec();
+    prefix.extend_from_slice(&output_options.insert_table);
+    if output_options.headers {
+        prefix.push(b'(');
+        for (index, name) in column_names.iter().enumerate() {
+            if index > 0 {
+                prefix.push(b',');
+            }
+            prefix.extend_from_slice(&quote_shell_identifier(name.as_bytes()));
         }
+        prefix.push(b')');
+    }
+    prefix.extend_from_slice(b" VALUES(");
+    for row in rows {
+        out.write_all(&prefix)?;
+        for (index, value) in row.values().iter().enumerate() {
+            if index > 0 {
+                out.write_all(b",")?;
+            }
+            out.write_all(&render_insert_value(value))?;
+        }
+        out.write_all(b");\n")?;
+    }
+    Ok(())
+}
+
+/// `.mode json` (shell.c `MODE_Json`): the statement's rows as one JSON array
+/// of objects keyed by column name, one row per line: `[{"a":1},` then
+/// `{"a":2}]`. A statement without rows prints nothing.
+fn write_json_rows<W>(rows: &[Row], column_names: &[String], out: &mut W) -> io::Result<()>
+where
+    W: Write,
+{
+    for (row_index, row) in rows.iter().enumerate() {
+        out.write_all(if row_index == 0 {
+            &b"[{"[..]
+        } else {
+            &b",\n{"[..]
+        })?;
+        for (column_index, value) in row.values().iter().enumerate() {
+            if column_index > 0 {
+                out.write_all(b",")?;
+            }
+            let name = column_names.get(column_index).map_or("", String::as_str);
+            out.write_all(&render_json_string(name.as_bytes()))?;
+            out.write_all(b":")?;
+            out.write_all(&render_json_value(value))?;
+        }
+        out.write_all(b"}")?;
+    }
+    if !rows.is_empty() {
+        out.write_all(b"]\n")?;
     }
     Ok(())
 }
@@ -1802,7 +2272,7 @@ fn write_column_line<'a, W: Write>(
 ) -> io::Result<()> {
     for (index, (value, width)) in values.into_iter().zip(widths).enumerate() {
         if index > 0 {
-            out.write_all(OutputMode::Column.separator().as_bytes())?;
+            out.write_all(COLUMN_MODE_SEPARATOR.as_bytes())?;
         }
         out.write_all(value)?;
         let padding = width.saturating_sub(display_character_count(value));
@@ -1811,27 +2281,43 @@ fn write_column_line<'a, W: Write>(
     writeln!(out)
 }
 
-fn render_output_header(name: &str, mode: OutputMode) -> Cow<'_, [u8]> {
-    match mode {
-        OutputMode::Csv => Cow::Owned(render_csv_field(name.as_bytes())),
+/// A header name in list, csv or quote mode.
+fn render_output_header<'a>(name: &'a str, output_options: &OutputOptions) -> Cow<'a, [u8]> {
+    match output_options.mode {
+        OutputMode::Csv => Cow::Owned(render_csv_field(
+            name.as_bytes(),
+            &output_options.column_separator,
+        )),
         // sqlite3 `.mode quote` SQL-quotes header names too: `'x','y'`.
-        OutputMode::Quote => Cow::Owned(format!("'{}'", name.replace('\'', "''")).into_bytes()),
-        OutputMode::Tabs | OutputMode::List | OutputMode::Column | OutputMode::Line => {
-            Cow::Borrowed(name.as_bytes())
-        }
+        OutputMode::Quote => Cow::Owned(render_sql_text_literal(name.as_bytes())),
+        OutputMode::List
+        | OutputMode::Column
+        | OutputMode::Line
+        | OutputMode::Insert
+        | OutputMode::Json => Cow::Borrowed(name.as_bytes()),
     }
 }
 
-fn render_output_value(value: &SqliteValue, mode: OutputMode) -> Cow<'_, [u8]> {
-    match mode {
-        OutputMode::List | OutputMode::Column | OutputMode::Line | OutputMode::Tabs => {
-            render_display_value(value)
-        }
+/// A value in list, csv or quote mode.
+fn render_output_value<'a>(
+    value: &'a SqliteValue,
+    output_options: &'a OutputOptions,
+) -> Cow<'a, [u8]> {
+    match output_options.mode {
         // sqlite3 `.mode quote` lowercases blob hex (`X'0aff'`) unlike the other
         // SQL-literal display modes; oracle-diff tooling reads it byte-exact.
-        OutputMode::Quote => Cow::Owned(render_quote_value(value).into_bytes()),
-        OutputMode::Csv if matches!(value, SqliteValue::Null) => Cow::Borrowed(b""),
-        OutputMode::Csv => Cow::Owned(render_csv_field(&render_display_value(value))),
+        OutputMode::Quote => Cow::Owned(render_quote_value(value)),
+        // Stock csv writes `.nullvalue` bare, never quoted.
+        OutputMode::Csv if !matches!(value, SqliteValue::Null) => Cow::Owned(render_csv_field(
+            &render_display_value(value),
+            &output_options.column_separator,
+        )),
+        OutputMode::List
+        | OutputMode::Csv
+        | OutputMode::Column
+        | OutputMode::Line
+        | OutputMode::Insert
+        | OutputMode::Json => render_display_or_null(value, &output_options.null_value),
     }
 }
 
@@ -1842,7 +2328,10 @@ fn render_output_value(value: &SqliteValue, mode: OutputMode) -> Cow<'_, [u8]> {
 fn render_display_value(value: &SqliteValue) -> Cow<'_, [u8]> {
     let bytes = match value {
         SqliteValue::Null => return Cow::Borrowed(b""),
-        SqliteValue::Text(text) => text.as_bytes(),
+        // The stored bytes, not the lossy `&str` view, so TEXT that is not
+        // valid UTF-8 prints as the stock shell prints it rather than as
+        // U+FFFD replacement characters.
+        SqliteValue::Text(text) => text.as_bytes_direct(),
         SqliteValue::Blob(bytes) => bytes.as_ref(),
         _ => return Cow::Owned(value.to_string().into_bytes()),
     };
@@ -1853,6 +2342,15 @@ fn render_display_value(value: &SqliteValue) -> Cow<'_, [u8]> {
         .position(|&byte| byte == 0)
         .unwrap_or(bytes.len());
     Cow::Borrowed(&bytes[..len])
+}
+
+/// [`render_display_value`] with `.nullvalue`'s text standing in for NULL.
+fn render_display_or_null<'a>(value: &'a SqliteValue, null_value: &'a [u8]) -> Cow<'a, [u8]> {
+    if matches!(value, SqliteValue::Null) {
+        Cow::Borrowed(null_value)
+    } else {
+        render_display_value(value)
+    }
 }
 
 /// `sqlite3 .mode quote` renders REAL columns with `sqlite3_snprintf("%!.20g")`
@@ -1866,29 +2364,222 @@ const QUOTE_MODE_REAL_PRECISION: usize = 20;
 /// bare, blob hex is lowercase (`X'0aff'`), and reals carry sqlite3's `%!.20g`
 /// expansion (`0.1` -> `0.1000000000000000056`, `1e300` ->
 /// `1.000000000000000052e+300`) instead of the 17-digit REAL-to-TEXT form, so
-/// oracle byte-diff tooling compares cleanly (bd-7p5z3).
-fn render_quote_value(value: &SqliteValue) -> String {
+/// oracle byte-diff tooling compares cleanly (bd-7p5z3). Text stops at its
+/// first NUL, as the stock shell's C strings do.
+fn render_quote_value(value: &SqliteValue) -> Vec<u8> {
     match value {
-        SqliteValue::Null => String::from("NULL"),
-        SqliteValue::Text(text) => format!("'{}'", text.replace('\'', "''")),
-        SqliteValue::Blob(bytes) => {
-            let mut rendered = String::from("X'");
-            for byte in bytes.iter() {
-                let _ = write!(rendered, "{byte:02x}");
-            }
-            rendered.push('\'');
-            rendered
+        SqliteValue::Null => b"NULL".to_vec(),
+        SqliteValue::Text(_) => render_sql_text_literal(&render_display_value(value)),
+        SqliteValue::Blob(bytes) => render_hex_blob_literal(bytes),
+        SqliteValue::Float(real) => {
+            format_sqlite_float_g(*real, QUOTE_MODE_REAL_PRECISION).into_bytes()
         }
-        SqliteValue::Float(real) => format_sqlite_float_g(*real, QUOTE_MODE_REAL_PRECISION),
-        SqliteValue::Integer(_) => value.to_string(),
+        SqliteValue::Integer(_) => value.to_string().into_bytes(),
     }
 }
 
-fn render_csv_field(value: &[u8]) -> Vec<u8> {
+/// `.mode insert` value rendering (shell.c `MODE_Insert`): NULL and integers
+/// bare, text through [`render_escaped_sql_text_literal`], blobs as `X'..'`,
+/// infinities as `9.0e+999` / `-9.0e+999` (which read back as infinities), a
+/// REAL with an integral value inside the 64-bit range as `%lld.0`, and any
+/// other REAL as `%!.20g`.
+fn render_insert_value(value: &SqliteValue) -> Vec<u8> {
+    match value {
+        SqliteValue::Null => b"NULL".to_vec(),
+        SqliteValue::Text(_) => render_escaped_sql_text_literal(&render_display_value(value)),
+        SqliteValue::Blob(bytes) => render_hex_blob_literal(bytes),
+        SqliteValue::Float(real) if real.is_infinite() => {
+            shell_infinity_literal(*real).as_bytes().to_vec()
+        }
+        // Stock tests `r==(double)(sqlite3_int64)r`. The cast is only defined
+        // inside the 64-bit range: outside it x86 yields INT64_MIN, which never
+        // equals the value, so those REALs take the `%!.20g` branch, as here.
+        SqliteValue::Float(real)
+            if real.fract() == 0.0 && (-I64_LIMIT_AS_F64..I64_LIMIT_AS_F64).contains(real) =>
+        {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "the value is integral and inside the i64 range"
+            )]
+            let integer = *real as i64;
+            format!("{integer}.0").into_bytes()
+        }
+        SqliteValue::Float(real) => {
+            format_sqlite_float_g(*real, QUOTE_MODE_REAL_PRECISION).into_bytes()
+        }
+        SqliteValue::Integer(_) => value.to_string().into_bytes(),
+    }
+}
+
+/// 2^63, the first REAL past the top of the 64-bit integer range.
+const I64_LIMIT_AS_F64: f64 = 9_223_372_036_854_775_808.0;
+
+/// How the stock shell's insert and json modes write an infinite REAL.
+const fn shell_infinity_literal(real: f64) -> &'static str {
+    if real.is_sign_positive() {
+        "9.0e+999"
+    } else {
+        "-9.0e+999"
+    }
+}
+
+/// `.mode json` value rendering (shell.c `MODE_Json`): NULL as `null`,
+/// numbers bare (REALs as `%!.20g`, infinities as `9.0e+999` / `-9.0e+999`),
+/// and text and blob bytes as JSON strings.
+fn render_json_value(value: &SqliteValue) -> Vec<u8> {
+    match value {
+        SqliteValue::Null => b"null".to_vec(),
+        SqliteValue::Text(_) => render_json_string(&render_display_value(value)),
+        SqliteValue::Blob(bytes) => render_json_string(bytes),
+        SqliteValue::Float(real) if real.is_infinite() => {
+            shell_infinity_literal(*real).as_bytes().to_vec()
+        }
+        SqliteValue::Float(real) => {
+            format_sqlite_float_g(*real, QUOTE_MODE_REAL_PRECISION).into_bytes()
+        }
+        SqliteValue::Integer(_) => value.to_string().into_bytes(),
+    }
+}
+
+/// The stock shell's `output_json_string`: the bytes in double quotes with `"`
+/// and `\` backslash-escaped, `\b \f \n \r \t` by name, every other byte below
+/// 0x20 as `\u00XX`, and all other bytes copied. The 3.46 shell's code means
+/// exactly this but prints the other controls through `oputf("u%04x", c)`,
+/// dropping the backslash, and holds the byte in a signed `char`, so a byte
+/// from 0x80 outside valid UTF-8 comes out as `uffffffXX`. Both are invalid
+/// JSON, and SQLite 3.54 writes `\u00XX` and copies those text bytes, as here.
+fn render_json_string(text: &[u8]) -> Vec<u8> {
+    let mut rendered = Vec::with_capacity(text.len() + 2);
+    rendered.push(b'"');
+    for &byte in text {
+        match byte {
+            b'"' => rendered.extend_from_slice(b"\\\""),
+            b'\\' => rendered.extend_from_slice(b"\\\\"),
+            0x08 => rendered.extend_from_slice(b"\\b"),
+            0x0c => rendered.extend_from_slice(b"\\f"),
+            b'\n' => rendered.extend_from_slice(b"\\n"),
+            b'\r' => rendered.extend_from_slice(b"\\r"),
+            b'\t' => rendered.extend_from_slice(b"\\t"),
+            0x00..=0x1f => {
+                let _ = write!(rendered, "\\u{byte:04x}");
+            }
+            _ => rendered.push(byte),
+        }
+    }
+    rendered.push(b'"');
+    rendered
+}
+
+/// The stock shell's `output_quoted_string`: the text in single quotes with
+/// each `'` doubled; line breaks stay literal.
+fn render_sql_text_literal(text: &[u8]) -> Vec<u8> {
+    let mut quoted = Vec::with_capacity(text.len() + 2);
+    quoted.push(b'\'');
+    for &byte in text {
+        quoted.push(byte);
+        if byte == b'\'' {
+            quoted.push(b'\'');
+        }
+    }
+    quoted.push(b'\'');
+    quoted
+}
+
+/// The stock shell's `output_quoted_escaped_string`, how `.mode insert` writes
+/// TEXT so each statement stays on one line: text without a line feed or
+/// carriage return is a plain [`render_sql_text_literal`]. Otherwise each line
+/// feed becomes a marker the text does not contain (`\n`, else `\012`, else
+/// `(\n0)`, `(\n1)`, ...) and the literal is wrapped in
+/// `replace(..,'marker',char(10))`; carriage returns likewise, with `\r`,
+/// `\015` and `char(13)`, inside the line-feed `replace`.
+fn render_escaped_sql_text_literal(text: &[u8]) -> Vec<u8> {
+    let line_feed_marker = text
+        .contains(&b'\n')
+        .then(|| unused_marker(text, b"\\n", b"\\012"));
+    let carriage_return_marker = text
+        .contains(&b'\r')
+        .then(|| unused_marker(text, b"\\r", b"\\015"));
+    if line_feed_marker.is_none() && carriage_return_marker.is_none() {
+        return render_sql_text_literal(text);
+    }
+    let mut rendered = Vec::with_capacity(text.len() + 48);
+    for marker in [&line_feed_marker, &carriage_return_marker] {
+        if marker.is_some() {
+            rendered.extend_from_slice(b"replace(");
+        }
+    }
+    rendered.push(b'\'');
+    for &byte in text {
+        match (byte, &line_feed_marker, &carriage_return_marker) {
+            (b'\'', _, _) => rendered.extend_from_slice(b"''"),
+            (b'\n', Some(marker), _) | (b'\r', _, Some(marker)) => {
+                rendered.extend_from_slice(marker);
+            }
+            _ => rendered.push(byte),
+        }
+    }
+    rendered.push(b'\'');
+    for (marker, code) in [(&carriage_return_marker, 13), (&line_feed_marker, 10)] {
+        if let Some(marker) = marker {
+            rendered.extend_from_slice(b",'");
+            rendered.extend_from_slice(marker);
+            let _ = write!(rendered, "',char({code}))");
+        }
+    }
+    rendered
+}
+
+/// The stock shell's `unused_string`: the first of `first`, `second`,
+/// `(first0)`, `(first1)`, ... that does not occur in `text`.
+fn unused_marker(text: &[u8], first: &[u8], second: &[u8]) -> Vec<u8> {
+    for candidate in [first, second] {
+        if !contains_bytes(text, candidate) {
+            return candidate.to_vec();
+        }
+    }
+    let mut counter = 0_u64;
+    loop {
+        let mut candidate = b"(".to_vec();
+        candidate.extend_from_slice(first);
+        let _ = write!(candidate, "{counter})");
+        if !contains_bytes(text, &candidate) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+/// Whether `needle` occurs in `haystack`; an empty needle always does, as with
+/// C `strstr`.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// A blob as the stock shell's `output_hex_blob` writes it: `X'` and lowercase
+/// hex digits.
+fn render_hex_blob_literal(bytes: &[u8]) -> Vec<u8> {
+    let mut rendered = Vec::with_capacity(bytes.len() * 2 + 3);
+    rendered.extend_from_slice(b"X'");
+    for byte in bytes {
+        let _ = write!(rendered, "{byte:02x}");
+    }
+    rendered.push(b'\'');
+    rendered
+}
+
+/// The stock shell's `output_csv` for one field: double-quoted, with each `"`
+/// doubled, when it is empty, holds a byte its `needCsvQuote` table marks
+/// (controls, space, `"`, `'`, DEL and every byte from 0x80), or contains the
+/// column separator; otherwise bare.
+fn render_csv_field(value: &[u8], column_separator: &[u8]) -> Vec<u8> {
     if value.is_empty()
         || value
             .iter()
-            .any(|&byte| byte <= b' ' || byte >= 0x7f || matches!(byte, b',' | b'"' | b'\''))
+            .any(|&byte| byte <= b' ' || byte >= 0x7f || matches!(byte, b'"' | b'\''))
+        || contains_bytes(value, column_separator)
     {
         let mut quoted = Vec::new();
         quoted.push(b'"');
@@ -1919,16 +2610,17 @@ fn statement_may_return_rows(statement: &fsqlite_ast::Statement) -> bool {
 
 /// Whether [`write_rows`] can show or measure a column name under these options.
 ///
-/// The delimited modes print names only as a header row. Column mode sizes
-/// every column to its name even with headers off, and line mode prints a name
-/// on every line, so both always need them. A query-plan tree has no columns.
-const fn output_uses_column_names(output_options: OutputOptions, is_query_plan: bool) -> bool {
+/// The delimited and insert modes print names only as a header row or column
+/// list. Column mode sizes every column to its name even with headers off, line
+/// mode prints a name on every line and json keys every value by its name, so
+/// those always need them. A query-plan tree has no columns.
+const fn output_uses_column_names(output_options: &OutputOptions, is_query_plan: bool) -> bool {
     if is_query_plan {
         return false;
     }
     match output_options.mode {
-        OutputMode::Column | OutputMode::Line => true,
-        OutputMode::List | OutputMode::Csv | OutputMode::Tabs | OutputMode::Quote => {
+        OutputMode::Column | OutputMode::Line | OutputMode::Json => true,
+        OutputMode::List | OutputMode::Csv | OutputMode::Quote | OutputMode::Insert => {
             output_options.headers
         }
     }
@@ -2472,9 +3164,25 @@ where
         return DotCommandResult::Continue;
     }
 
-    if let Some(arg) = dot_command_arg(trimmed, ".tables") {
-        let filter = parse_optional_quoted_arg(arg);
-        if let Err(error) = write_tables(connection, filter.as_deref(), out).await {
+    let catalog_listing = dot_command_arg(trimmed, ".tables")
+        .map(|arg| (CatalogListing::Tables, arg))
+        .or_else(|| {
+            dot_command_arg(trimmed, ".indexes")
+                .or_else(|| dot_command_arg(trimmed, ".indices"))
+                .map(|arg| (CatalogListing::Indexes, arg))
+        });
+    if let Some((listing, arg)) = catalog_listing {
+        let args = split_dot_command_args(arg);
+        // Stock reads only the first argument. `.indexes` alone rejects more,
+        // "an historical accident" its source keeps; `.tables` ignores them.
+        if listing == CatalogListing::Indexes && args.len() > 1 {
+            let _ = writeln!(err, "Usage: .indexes ?LIKE-PATTERN?");
+            *had_error = true;
+            return DotCommandResult::Continue;
+        }
+        let pattern = args.first().map(|pattern| String::from_utf8_lossy(pattern));
+        if let Err(error) = write_catalog_names(connection, listing, pattern.as_deref(), out).await
+        {
             let _ = writeln!(err, "error: {error}");
             *had_error = true;
         }
@@ -2482,25 +3190,57 @@ where
     }
 
     if let Some(arg) = dot_command_arg(trimmed, ".mode") {
-        let Some(value) = parse_optional_quoted_arg(arg) else {
-            let _ = writeln!(
-                err,
-                "error: .mode requires one of: list, column, csv, tabs, line, quote"
-            );
+        let args = split_dot_command_args(arg);
+        let Some(name) = args.first() else {
+            let _ = writeln!(err, "error: .mode requires one of: {OUTPUT_MODE_NAMES}");
             *had_error = true;
             return DotCommandResult::Continue;
         };
-        let Some(mode) = OutputMode::parse(&value) else {
+        // Stock takes a mode and, for `insert`, a table name; a third word is
+        // rejected before anything changes.
+        if let Some(extra) = args.get(2) {
             let _ = writeln!(
                 err,
-                "error: unknown output mode `{value}`; expected one of: list, column, csv, tabs, line, quote"
+                "extra argument: \"{}\"",
+                String::from_utf8_lossy(extra)
             );
             *had_error = true;
             return DotCommandResult::Continue;
-        };
-        output_options.mode = mode;
-        if mode == OutputMode::Column && !output_options.headers_explicit {
-            output_options.headers = true;
+        }
+        let name = String::from_utf8_lossy(name);
+        if !output_options.set_mode(&name, args.get(1).map(Vec::as_slice)) {
+            let _ = writeln!(
+                err,
+                "error: unknown output mode `{name}`; expected one of: {OUTPUT_MODE_NAMES}"
+            );
+            *had_error = true;
+        }
+        return DotCommandResult::Continue;
+    }
+
+    if let Some(arg) = dot_command_arg(trimmed, ".separator") {
+        // Stock `.separator COL ?ROW?`. A wrong argument count prints the
+        // usage line, yet stock still applies the first two arguments.
+        let args = split_dot_command_args(arg);
+        if args.is_empty() || args.len() > 2 {
+            let _ = writeln!(err, "Usage: .separator COL ?ROW?");
+            *had_error = true;
+        }
+        if let Some(column_separator) = args.first() {
+            output_options.column_separator = shell_string_setting(column_separator);
+        }
+        if let Some(row_separator) = args.get(1) {
+            output_options.row_separator = shell_string_setting(row_separator);
+        }
+        return DotCommandResult::Continue;
+    }
+
+    if let Some(arg) = dot_command_arg(trimmed, ".nullvalue") {
+        if let [null_value] = split_dot_command_args(arg).as_slice() {
+            output_options.null_value = shell_string_setting(null_value);
+        } else {
+            let _ = writeln!(err, "Usage: .nullvalue STRING");
+            *had_error = true;
         }
         return DotCommandResult::Continue;
     }
@@ -2711,47 +3451,253 @@ fn parse_on_off(raw: &str) -> Option<bool> {
     }
 }
 
-async fn write_tables<W>(
+/// What `.tables` and `.indexes` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogListing {
+    /// `.tables ?PATTERN?`: tables and views whose name matches.
+    Tables,
+    /// `.indexes ?PATTERN?` (or `.indices`): indexes on tables whose name
+    /// matches.
+    Indexes,
+}
+
+/// The width `.tables` and `.indexes` fit their name columns into (shell.c:
+/// `nPrintCol = 80/(maxlen+2)`).
+const CATALOG_LISTING_WIDTH: usize = 80;
+
+/// `.tables` and `.indexes` (shell.c, the `tables` dot command): the matching
+/// names in every attached schema, sorted, with names outside `main` prefixed
+/// by their schema (`temp.t`). Only the reserved `sqlite_` prefix is hidden, as
+/// stock does since 3.52; the 3.46 shell's `LIKE 'sqlite_%'` also hid legal
+/// user names such as `sqlite3_notes`.
+async fn write_catalog_names<W>(
     connection: &Connection,
-    filter: Option<&str>,
+    listing: CatalogListing,
+    pattern: Option<&str>,
     out: &mut W,
 ) -> Result<(), String>
 where
     W: Write,
 {
-    let sql = "\
-        SELECT name \
-        FROM sqlite_schema \
-        WHERE type IN ('table', 'view') \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-        ORDER BY name";
-    let filtered_sql = "\
-        SELECT name \
-        FROM sqlite_schema \
-        WHERE type IN ('table', 'view') \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-          AND name LIKE ?1 \
-        ORDER BY name";
-
-    let rows = match filter {
-        Some(filter) => {
-            connection
-                .query_with_params(filtered_sql, &[SqliteValue::from(filter.to_owned())])
-                .await
+    let filter = match listing {
+        CatalogListing::Tables => {
+            " WHERE type IN ('table','view') AND name NOT LIKE 'sqlite__%' ESCAPE '_' \
+             AND name LIKE ?1"
         }
-        None => connection.query(sql).await,
+        CatalogListing::Indexes => " WHERE type='index' AND tbl_name LIKE ?1",
+    };
+    let databases = connection
+        .query("PRAGMA database_list")
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut sql = String::new();
+    for database in databases
+        .iter()
+        .filter_map(|row| row.get(1))
+        .filter_map(SqliteValue::as_text)
+    {
+        if !sql.is_empty() {
+            sql.push_str(" UNION ALL ");
+        }
+        if database.eq_ignore_ascii_case("main") {
+            sql.push_str("SELECT name FROM ");
+        } else {
+            let _ = write!(
+                sql,
+                "SELECT '{}'||'.'||name FROM ",
+                database.replace('\'', "''")
+            );
+        }
+        let _ = write!(sql, "{}.sqlite_schema{filter}", quote_identifier(database));
     }
-    .map_err(|error| error.to_string())?;
-
-    let table_names = rows
+    if sql.is_empty() {
+        return Ok(());
+    }
+    sql.push_str(" ORDER BY 1");
+    let rows = connection
+        .query_with_params(
+            &sql,
+            &[SqliteValue::from(pattern.unwrap_or("%").to_owned())],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let names = rows
         .iter()
         .filter_map(|row| row.get(0))
-        .filter_map(SqliteValue::as_text)
+        .map(render_display_value)
         .collect::<Vec<_>>();
-    if !table_names.is_empty() {
-        writeln!(out, "{}", table_names.join(" ")).map_err(|error| error.to_string())?;
+    write_catalog_name_columns(&names, out).map_err(|error| error.to_string())
+}
+
+/// Stock's `.tables` layout: column-major, every column as wide as the longest
+/// name (in bytes) and two spaces apart, as many columns as fit in
+/// [`CATALOG_LISTING_WIDTH`] and at least one.
+fn write_catalog_name_columns<W>(names: &[Cow<'_, [u8]>], out: &mut W) -> io::Result<()>
+where
+    W: Write,
+{
+    let Some(width) = names.iter().map(|name| name.len()).max() else {
+        return Ok(());
+    };
+    let columns = (CATALOG_LISTING_WIDTH / (width + 2)).max(1);
+    let rows = names.len().div_ceil(columns);
+    for row in 0..rows {
+        for (index, name) in names.iter().enumerate().skip(row).step_by(rows) {
+            if index >= rows {
+                out.write_all(b"  ")?;
+            }
+            out.write_all(name)?;
+            let padding = width - name.len();
+            write!(out, "{:padding$}", "")?;
+        }
+        out.write_all(b"\n")?;
     }
     Ok(())
+}
+
+/// Mirror SQLite 3.46.1 `shell.c`'s rule that rewrites `CREATE TABLE "` into
+/// `CREATE TABLE IF NOT EXISTS "` in both `.dump` and `.schema` output.
+fn format_shell_create_table_ddl(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    if bytes.len() > 13 && bytes[..13].eq_ignore_ascii_case(b"CREATE TABLE ") && bytes[13] == b'"' {
+        return Cow::Owned(format!("CREATE TABLE IF NOT EXISTS {}", &sql[13..]));
+    }
+    Cow::Borrowed(sql)
+}
+
+/// Insert `<db>.` before the object name in DDL stored inside a non-`main`
+/// schema (`temp` or an `ATTACH`ed database), matching SQLite 3.46.1's
+/// `.schema` output.
+fn qualify_schema_ddl(db: &str, raw_sql: &str) -> String {
+    if db.eq_ignore_ascii_case("main") {
+        return raw_sql.to_owned();
+    }
+    let tokens = Lexer::tokenize(raw_sql);
+    let mut idx = 0;
+    if !matches!(tokens.get(idx).map(|t| &t.kind), Some(TokenKind::KwCreate)) {
+        return raw_sql.to_owned();
+    }
+    idx += 1;
+    let mut temp_kw_span: Option<(usize, usize)> = None;
+    while let Some(tok) = tokens.get(idx) {
+        match tok.kind {
+            TokenKind::KwTemp | TokenKind::KwTemporary => {
+                temp_kw_span = Some((tok.span.start as usize, tok.span.end as usize));
+                idx += 1;
+            }
+            TokenKind::KwUnique | TokenKind::KwVirtual => {
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    if !matches!(
+        tokens.get(idx).map(|t| &t.kind),
+        Some(TokenKind::KwTable | TokenKind::KwIndex | TokenKind::KwTrigger | TokenKind::KwView)
+    ) {
+        return raw_sql.to_owned();
+    }
+    idx += 1;
+    if matches!(tokens.get(idx).map(|t| &t.kind), Some(TokenKind::KwIf))
+        && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokenKind::KwNot))
+        && matches!(
+            tokens.get(idx + 2).map(|t| &t.kind),
+            Some(TokenKind::KwExists)
+        )
+    {
+        idx += 3;
+    }
+    let Some(name_tok) = tokens.get(idx) else {
+        return raw_sql.to_owned();
+    };
+    if matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokenKind::Dot)) {
+        return raw_sql.to_owned();
+    }
+    let name_start = name_tok.span.start as usize;
+    let db_prefix = format!("{}.", quote_shell_identifier_str(db));
+    let mut out = String::with_capacity(raw_sql.len() + db_prefix.len());
+    if let Some((temp_start, temp_end)) = temp_kw_span
+        && db.eq_ignore_ascii_case("temp")
+        && temp_end < name_start
+    {
+        let mut after_temp = temp_end;
+        while raw_sql
+            .as_bytes()
+            .get(after_temp)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            after_temp += 1;
+        }
+        out.push_str(&raw_sql[..temp_start]);
+        out.push_str(&raw_sql[after_temp..name_start]);
+    } else {
+        out.push_str(&raw_sql[..name_start]);
+    }
+    out.push_str(&db_prefix);
+    out.push_str(&raw_sql[name_start..]);
+    out
+}
+
+fn unquote_shell_arg(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return trimmed[1..trimmed.len() - 1].replace("\"\"", "\"");
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_owned()
+}
+
+fn parse_schema_filter(filter: &str) -> (Option<String>, String) {
+    let bytes = filter.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(q) = quote {
+            if byte == q {
+                if bytes.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'.' {
+            return (
+                Some(unquote_shell_arg(&filter[..i])),
+                unquote_shell_arg(&filter[i + 1..]),
+            );
+        }
+        i += 1;
+    }
+    (None, unquote_shell_arg(filter))
+}
+
+fn sqlite_like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut dp = vec![false; p.len() + 1];
+    dp[0] = true;
+    for j in 1..=p.len() {
+        if p[j - 1] == '%' {
+            dp[j] = dp[j - 1];
+        }
+    }
+    for &tc in &t {
+        let mut next = vec![false; p.len() + 1];
+        for j in 1..=p.len() {
+            next[j] = match p[j - 1] {
+                '%' => next[j - 1] || dp[j],
+                '_' => dp[j - 1],
+                pc => dp[j - 1] && tc == pc,
+            };
+        }
+        dp = next;
+    }
+    dp[p.len()]
 }
 
 async fn write_schema<W>(
@@ -2763,49 +3709,102 @@ async fn write_schema<W>(
 where
     W: Write,
 {
-    let sql = "\
-        SELECT sql \
-        FROM sqlite_schema \
-        WHERE sql IS NOT NULL \
-          AND type IN ('table', 'index', 'trigger', 'view') \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-        ORDER BY CASE type \
-            WHEN 'table' THEN 0 \
-            WHEN 'index' THEN 1 \
-            WHEN 'trigger' THEN 2 \
-            WHEN 'view' THEN 3 \
-            ELSE 4 \
-        END, name";
-    let filtered_sql = "\
-        SELECT sql \
-        FROM sqlite_schema \
-        WHERE sql IS NOT NULL \
-          AND type IN ('table', 'index', 'trigger', 'view') \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-          AND (name LIKE ?1 OR tbl_name LIKE ?1) \
-        ORDER BY CASE type \
-            WHEN 'table' THEN 0 \
-            WHEN 'index' THEN 1 \
-            WHEN 'trigger' THEN 2 \
-            WHEN 'view' THEN 3 \
-            ELSE 4 \
-        END, name";
+    let parsed_filter = filter.map(parse_schema_filter);
+    let databases = connection
+        .query("PRAGMA database_list")
+        .await
+        .map_err(|error| error.to_string())?;
+    let db_names: Vec<String> = databases
+        .iter()
+        .filter_map(|row| row.get(1))
+        .filter_map(SqliteValue::as_text)
+        .map(str::to_owned)
+        .collect();
 
-    let rows = match filter {
-        Some(filter) => {
-            connection
-                .query_with_params(filtered_sql, &[SqliteValue::from(filter.to_owned())])
-                .await
-        }
-        None => connection.query(sql).await,
-    }
-    .map_err(|error| error.to_string())?;
-
-    for row in rows {
-        let Some(SqliteValue::Text(statement)) = row.get(0) else {
+    for db in db_names {
+        if let Some((Some(db_pat), _)) = parsed_filter.as_ref()
+            && !sqlite_like_match(&db, db_pat)
+        {
             continue;
-        };
-        write_sql_statement(out, statement, colorize_sql).map_err(|error| error.to_string())?;
+        }
+        let quoted_db = quote_identifier(&db);
+        let rows = if let Some((_, obj_pat)) = parsed_filter.as_ref() {
+            let query = format!(
+                "SELECT type, name, sql \
+                 FROM {quoted_db}.sqlite_schema \
+                 WHERE sql IS NOT NULL \
+                   AND type IN ('table', 'index', 'trigger', 'view') \
+                   AND lower(name) NOT GLOB 'sqlite_*' \
+                   AND (name LIKE ?1 OR tbl_name LIKE ?1)"
+            );
+            connection
+                .query_with_params(&query, &[SqliteValue::from(obj_pat.clone())])
+                .await
+        } else {
+            let query = format!(
+                "SELECT type, name, sql \
+                 FROM {quoted_db}.sqlite_schema \
+                 WHERE sql IS NOT NULL \
+                   AND type IN ('table', 'index', 'trigger', 'view') \
+                   AND lower(name) NOT GLOB 'sqlite_*'"
+            );
+            connection.query(&query).await
+        }
+        .map_err(|error| error.to_string())?;
+
+        for row in rows {
+            let (
+                Some(SqliteValue::Text(obj_type)),
+                Some(SqliteValue::Text(obj_name)),
+                Some(SqliteValue::Text(raw_sql)),
+            ) = (row.get(0), row.get(1), row.get(2))
+            else {
+                continue;
+            };
+            let qualified = qualify_schema_ddl(&db, raw_sql);
+            let ddl = if obj_type.eq_ignore_ascii_case("table") {
+                format_shell_create_table_ddl(&qualified)
+            } else {
+                Cow::Borrowed(qualified.as_str())
+            };
+            if obj_type.eq_ignore_ascii_case("view") {
+                let pragma_sql = format!(
+                    "PRAGMA {quoted_db}.table_info({})",
+                    quote_identifier(obj_name)
+                );
+                let view_cols: Vec<String> = connection
+                    .query(&pragma_sql)
+                    .await
+                    .ok()
+                    .map(|info_rows| {
+                        info_rows
+                            .iter()
+                            .filter_map(|info_row| info_row.get(1))
+                            .filter_map(SqliteValue::as_text)
+                            .map(quote_shell_identifier_str)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !view_cols.is_empty() {
+                    let display_view = if db.eq_ignore_ascii_case("main") {
+                        quote_shell_identifier_str(obj_name)
+                    } else {
+                        format!(
+                            "{}.{}",
+                            quote_shell_identifier_str(&db),
+                            quote_shell_identifier_str(obj_name)
+                        )
+                    };
+                    let body = ddl.trim().trim_end_matches(';').trim_end();
+                    let statement =
+                        format!("{body}\n/* {display_view}({}) */;", view_cols.join(","));
+                    write_sql_statement(out, &statement, colorize_sql)
+                        .map_err(|error| error.to_string())?;
+                    continue;
+                }
+            }
+            write_sql_statement(out, &ddl, colorize_sql).map_err(|error| error.to_string())?;
+        }
     }
 
     Ok(())
@@ -2914,33 +3913,20 @@ async fn write_dump_contents<W: Write>(
         FROM main.sqlite_schema \
         WHERE type = 'table' \
           AND sql IS NOT NULL \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-        ORDER BY name";
+          AND lower(name) NOT GLOB 'sqlite_*'";
     let object_sql = "\
         SELECT sql \
         FROM main.sqlite_schema \
         WHERE sql IS NOT NULL \
           AND type IN ('index', 'trigger', 'view') \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-        ORDER BY CASE type \
-            WHEN 'index' THEN 0 \
-            WHEN 'trigger' THEN 1 \
-            WHEN 'view' THEN 2 \
-            ELSE 3 \
-        END, name";
+          AND lower(name) NOT GLOB 'sqlite_*'";
     let filtered_object_sql = "\
         SELECT sql \
         FROM main.sqlite_schema \
         WHERE sql IS NOT NULL \
           AND type IN ('index', 'trigger', 'view') \
           AND lower(name) NOT GLOB 'sqlite_*' \
-          AND (name LIKE ?1 OR tbl_name LIKE ?1) \
-        ORDER BY CASE type \
-            WHEN 'index' THEN 0 \
-            WHEN 'trigger' THEN 1 \
-            WHEN 'view' THEN 2 \
-            ELSE 3 \
-        END, name";
+          AND (name LIKE ?1 OR tbl_name LIKE ?1)";
 
     let pattern = filter.map_or(SqliteValue::Null, |name| SqliteValue::from(name.to_owned()));
     let catalog = connection
@@ -2949,37 +3935,35 @@ async fn write_dump_contents<W: Write>(
         .map_err(|error| error.to_string())?;
     let tables = dump_tables(&catalog);
 
-    // Match sqlite3's .dump preamble: tables are emitted in name order, not
-    // FK-dependency order, so the reload must run with FK enforcement off.
+    // Match sqlite3's .dump preamble: FK enforcement is disabled during reload.
     write_sql_statement(out, "PRAGMA foreign_keys=OFF;", colorize_sql)
         .map_err(|error| error.to_string())?;
     write_sql_statement(out, "BEGIN TRANSACTION;", colorize_sql)
         .map_err(|error| error.to_string())?;
 
     for table in tables.iter().filter(|table| !table.virtual_table) {
-        write_sql_statement(out, table.ddl, colorize_sql).map_err(|error| error.to_string())?;
-    }
-
-    for table in tables.iter().filter(|table| !table.virtual_table) {
-        let quoted_table = quote_identifier(table.name);
+        let ddl = format_shell_create_table_ddl(table.ddl);
+        write_sql_statement(out, &ddl, colorize_sql).map_err(|error| error.to_string())?;
+        let query_table = quote_identifier(table.name);
+        let dump_table = quote_shell_identifier_str(table.name);
         let writable_columns = dump_generated_table_columns(table.ddl);
         let projection = writable_columns.as_deref().unwrap_or("*");
         let insert_columns = writable_columns
             .as_ref()
             .map_or_else(String::new, |columns| format!(" ({columns})"));
         let rows = connection
-            .query(&format!("SELECT {projection} FROM main.{quoted_table};"))
+            .query(&format!("SELECT {projection} FROM main.{query_table};"))
             .await
             .map_err(|error| error.to_string())?;
         for row in rows {
             writeln!(
                 out,
-                "INSERT INTO {quoted_table}{insert_columns} VALUES({});",
+                "INSERT INTO {dump_table}{insert_columns} VALUES({});",
                 row.values()
                     .iter()
                     .map(sql_literal)
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(",")
             )
             .map_err(|error| error.to_string())?;
         }
@@ -3101,7 +4085,7 @@ where
         write_sql_statement(out, "DELETE FROM sqlite_sequence;", colorize_sql)
             .map_err(|error| error.to_string())?;
     }
-    let quoted_table = quote_identifier("sqlite_sequence");
+    let dump_table = quote_shell_identifier_str("sqlite_sequence");
     for row in rows {
         if scoped_reset {
             let Some(sequence_name) = row.get(0) else {
@@ -3116,12 +4100,12 @@ where
         }
         writeln!(
             out,
-            "INSERT INTO {quoted_table} VALUES({});",
+            "INSERT INTO {dump_table} VALUES({});",
             row.values()
                 .iter()
                 .map(sql_literal)
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(",")
         )
         .map_err(|error| error.to_string())?;
     }
@@ -3157,17 +4141,20 @@ fn sql_literal(value: &SqliteValue) -> String {
         SqliteValue::Text(text) if !text.is_valid_utf8() => {
             format!("CAST({} AS TEXT)", blob_sql_literal(text.as_bytes_direct()))
         }
-        // A NUL terminates SQL input, and line-oriented shells can normalize CRLF.
-        SqliteValue::Text(text) if text.contains(['\0', '\r']) => dump_control_text(text),
+        // A NUL terminates SQL input in C shells; preserve NUL losslessly.
+        SqliteValue::Text(text) if text.contains('\0') => dump_control_text(text),
+        SqliteValue::Text(text) if text.contains(['\n', '\r']) => {
+            String::from_utf8(render_escaped_sql_text_literal(text.as_bytes()))
+                .expect("escaped valid UTF-8 SQL literal stays valid UTF-8")
+        }
         SqliteValue::Text(text) => format!("'{}'", text.replace('\'', "''")),
         SqliteValue::Blob(bytes) => blob_sql_literal(bytes),
         // Non-finite REALs have no SQL literal form; sqlite3's .dump emits
         // 9.0e+999 / -9.0e+999 (which parse back as infinities) and NULL
-        // for NaN. `Display` would render `Inf`, a syntax error on reload.
+        // for NaN. Finite REALs match shell.c's INSERT renderer (`1.0`, `2.5`).
         SqliteValue::Float(f) if f.is_nan() => "NULL".to_owned(),
-        SqliteValue::Float(f) if f.is_infinite() => {
-            if *f < 0.0 { "-9.0e+999" } else { "9.0e+999" }.to_owned()
-        }
+        SqliteValue::Float(_) => String::from_utf8(render_insert_value(value))
+            .expect("rendered SQL float literal is valid ASCII"),
         _ => value.to_string(),
     }
 }
@@ -3193,7 +4180,7 @@ fn dump_control_text(text: &str) -> String {
 fn blob_sql_literal(bytes: &[u8]) -> String {
     let mut rendered = String::from("X'");
     for byte in bytes {
-        let _ = write!(rendered, "{byte:02X}");
+        let _ = write!(rendered, "{byte:02x}");
     }
     rendered.push('\'');
     rendered
@@ -3234,68 +4221,228 @@ fn scan_pending_input(buffer: &str) -> PendingInput {
         .unwrap_or_else(|| scan_pending_input_by_states(buffer))
 }
 
-/// The four verbs a lone plain statement starts with.
-const LONE_STATEMENT_VERBS: [&[u8]; 4] = [b"select", b"insert", b"update", b"delete"];
+/// Strip trailing `\n` / `\r` bytes without Unicode pattern scanning.
+#[inline]
+fn trim_trailing_line_endings(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &s[..end]
+}
 
-/// [`scan_pending_input`]'s answer for the line the shell reads most: one
-/// INSERT, UPDATE, DELETE or SELECT whose only semicolon outside a string is
-/// its last significant byte, made of plain text and single-quoted strings,
-/// with no `"`, backtick or `[` anywhere and no `--` or `/*` even inside a
-/// string. That input is complete and lone, as
-/// [`scan_pending_input_by_states`] finds; `None` leaves every other input,
-/// complete or not, to that scan (bd-w4pr1.13.35).
-///
-/// With a verb first and nothing significant after the one semicolon, no
-/// trigger head can arise, and without the refused bytes there is no comment
-/// or quoted name to follow. Toggling on every `'` keeps the state scan's
-/// inside/outside answer, since the two halves of a doubled quote have
-/// nothing between them.
-fn lone_plain_statement_scan(bytes: &[u8]) -> Option<PendingInput> {
-    let start = bytes.iter().position(|byte| !byte.is_ascii_whitespace())?;
-    let word_end = bytes[start..]
-        .iter()
-        .position(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
-        .map_or(bytes.len(), |length| start + length);
-    let verb = &bytes[start..word_end];
-    if !LONE_STATEMENT_VERBS
-        .iter()
-        .any(|candidate| verb.eq_ignore_ascii_case(candidate))
-    {
+/// Fast ASCII-first equivalent of [`str::trim`]: strips ASCII whitespace via
+/// [`str::trim_ascii`] and falls back to full Unicode [`str::trim`] only when
+/// the leading or trailing remaining byte is non-ASCII.
+#[inline]
+fn trim_fast(s: &str) -> &str {
+    let ascii_trimmed = s.trim_ascii();
+    let bytes = ascii_trimmed.as_bytes();
+    if bytes.first().is_some_and(|&b| b >= 0x80) || bytes.last().is_some_and(|&b| b >= 0x80) {
+        ascii_trimmed.trim()
+    } else {
+        ascii_trimmed
+    }
+}
+
+/// Plain single-statement transaction-control forms (`BEGIN`, `COMMIT`,
+/// `END`, `ROLLBACK`) that return no rows, cannot be `EXPLAIN QUERY PLAN`,
+/// and cannot contain an embedded semicolon, so [`execute_sql`] can dispatch
+/// them without building a shell-side AST (bd-ih8ak).
+fn lone_txn_control_statement(sql: &str) -> Option<&str> {
+    let trimmed = sql.trim_ascii();
+    let body = trimmed
+        .strip_suffix(';')
+        .unwrap_or(trimmed)
+        .trim_ascii_end();
+    if body.len() > 24 {
         return None;
     }
+    const FORMS: [&str; 12] = [
+        "BEGIN",
+        "BEGIN TRANSACTION",
+        "BEGIN DEFERRED",
+        "BEGIN IMMEDIATE",
+        "BEGIN EXCLUSIVE",
+        "BEGIN CONCURRENT",
+        "COMMIT",
+        "COMMIT TRANSACTION",
+        "END",
+        "END TRANSACTION",
+        "ROLLBACK",
+        "ROLLBACK TRANSACTION",
+    ];
+    FORMS
+        .iter()
+        .any(|form| body.eq_ignore_ascii_case(form))
+        .then(|| sql.trim_start())
+}
+
+const LONE_SCAN_OUTSIDE_LUT: [u8; 256] = {
+    let mut lut = [0_u8; 256];
+    lut[b'\'' as usize] = 1;
+    lut[b';' as usize] = 2;
+    lut[b'"' as usize] = 3;
+    lut[b'`' as usize] = 3;
+    lut[b'[' as usize] = 3;
+    lut[b'-' as usize] = 4;
+    lut[b'/' as usize] = 5;
+    lut
+};
+
+const LONE_SCAN_STRING_LUT: [u8; 256] = {
+    let mut lut = [0_u8; 256];
+    lut[b'\'' as usize] = 1;
+    lut[b'"' as usize] = 3;
+    lut[b'`' as usize] = 3;
+    lut[b'[' as usize] = 3;
+    lut[b'-' as usize] = 4;
+    lut[b'/' as usize] = 5;
+    lut
+};
+
+/// [`scan_pending_input`]'s answer for the line the shell reads most: one
+/// INSERT, UPDATE, DELETE or SELECT (or plain BEGIN/COMMIT/END/ROLLBACK)
+/// whose only semicolon outside a string is its last significant byte, made
+/// of plain text and single-quoted strings, with no `"`, backtick or `[`
+/// anywhere and no `--` or `/*` even inside a string. That input is complete
+/// (and lone for the four DML/SELECT verbs), exactly as
+/// [`scan_pending_input_by_states`] finds; `None` leaves every other input,
+/// complete or not, to that scan (bd-w4pr1.13.35, bd-ih8ak).
+fn lone_plain_statement_scan(bytes: &[u8]) -> Option<PendingInput> {
+    let mut start = 0_usize;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    if start == bytes.len() {
+        return None;
+    }
+    let mut word_end = start;
+    while word_end < bytes.len()
+        && (bytes[word_end].is_ascii_alphanumeric() || bytes[word_end] == b'_')
+    {
+        word_end += 1;
+        // Longest accepted verb is `rollback` (8 bytes).
+        if word_end - start > 8 {
+            return None;
+        }
+    }
+    let verb = &bytes[start..word_end];
+    let is_dml_or_select = match verb.len() {
+        3 => {
+            if !verb.eq_ignore_ascii_case(b"end") {
+                return None;
+            }
+            false
+        }
+        5 => {
+            if !verb.eq_ignore_ascii_case(b"begin") {
+                return None;
+            }
+            false
+        }
+        6 => match verb[0] | 0x20 {
+            b'i' if verb.eq_ignore_ascii_case(b"insert") => true,
+            b's' if verb.eq_ignore_ascii_case(b"select") => true,
+            b'u' if verb.eq_ignore_ascii_case(b"update") => true,
+            b'd' if verb.eq_ignore_ascii_case(b"delete") => true,
+            b'c' if verb.eq_ignore_ascii_case(b"commit") => false,
+            _ => return None,
+        },
+        8 => {
+            if !verb.eq_ignore_ascii_case(b"rollback") {
+                return None;
+            }
+            false
+        }
+        _ => return None,
+    };
     let rest = &bytes[word_end..];
     // The lexer's word runs on through a non-ASCII byte.
     if rest.first().is_some_and(|byte| !byte.is_ascii()) {
         return None;
     }
-    let mut in_string = false;
-    let mut semicolons = 0_u32;
-    let mut ends_with_semicolon = false;
-    let mut previous = 0_u8;
-    for &byte in rest {
-        match byte {
-            b'\'' => {
-                if !in_string {
-                    ends_with_semicolon = false;
-                }
-                in_string = !in_string;
+    let len = rest.len();
+    let mut i = 0_usize;
+    while i < len {
+        let mut tag = 0_u8;
+        while i < len {
+            tag = LONE_SCAN_OUTSIDE_LUT[usize::from(rest[i])];
+            if tag != 0 {
+                break;
             }
-            b'"' | b'`' | b'[' => return None,
-            b'-' if previous == b'-' => return None,
-            b'*' if previous == b'/' => return None,
-            b';' if !in_string => {
-                semicolons += 1;
-                ends_with_semicolon = true;
-            }
-            _ if in_string || byte.is_ascii_whitespace() => {}
-            _ => ends_with_semicolon = false,
+            i += 1;
         }
-        previous = byte;
+        if tag == 0 {
+            return None;
+        }
+        match tag {
+            1 => {
+                // Single-quoted string literal: scan until its closing quote,
+                // refusing `"`, backtick, `[`, `--`, and `/*` inside strings
+                // exactly as the state scan does for `plain`.
+                i += 1;
+                loop {
+                    let mut str_tag = 0_u8;
+                    while i < len {
+                        str_tag = LONE_SCAN_STRING_LUT[usize::from(rest[i])];
+                        if str_tag != 0 {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if str_tag == 0 {
+                        return None;
+                    }
+                    match str_tag {
+                        1 => {
+                            i += 1;
+                            break;
+                        }
+                        4 => {
+                            if rest.get(i + 1) == Some(&b'-') {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                        5 => {
+                            if rest.get(i + 1) == Some(&b'*') {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            2 => {
+                // First semicolon outside a string: complete and single-statement
+                // iff only ASCII whitespace follows it.
+                return rest[i + 1..]
+                    .iter()
+                    .all(u8::is_ascii_whitespace)
+                    .then_some(PendingInput {
+                        complete: true,
+                        lone_plain_statement: is_dml_or_select,
+                    });
+            }
+            4 => {
+                if rest.get(i + 1) == Some(&b'-') {
+                    return None;
+                }
+                i += 1;
+            }
+            5 => {
+                if rest.get(i + 1) == Some(&b'*') {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => return None,
+        }
     }
-    (!in_string && semicolons == 1 && ends_with_semicolon).then_some(PendingInput {
-        complete: true,
-        lone_plain_statement: true,
-    })
+    None
 }
 
 /// The state machine behind [`scan_pending_input`]: completeness as
@@ -3537,9 +4684,13 @@ where
          .help         Show this help\n\
          .open FILE    Re-open the shell against another database\n\
          .tables ?PAT  List tables and views, optionally filtered by LIKE pattern\n\
+         .indexes ?PAT List indexes, optionally of tables matching a LIKE pattern\n\
          .schema ?PAT  Show schema SQL, optionally filtered by pattern\n\
          .dump ?PAT    Emit SQL text for schema + table contents\n\
-         .mode MODE    Set output mode: list, column, csv, tabs, line\n\
+         .mode MODE    Set output mode: list, column, csv, tabs, line, quote, json,\n\
+         \x20             or insert ?TABLE?\n\
+         .separator COL ?ROW? Set the column and row separators\n\
+         .nullvalue STR Print STR in place of NULL\n\
          .headers on|off Toggle column headers for row output (`.header` alias also works)\n\
          .timer on|off Print `Run Time: real ... user ... sys ...` after each statement\n\
          .quit         Exit the shell\n\
@@ -3567,13 +4718,13 @@ mod tests {
 
     use super::{
         ANSI_BOLD_BLUE, ANSI_DIM, ANSI_GREEN, ANSI_MAGENTA, ANSI_RESET, BlockBufferedOutput,
-        Connection, ErrorsAfterOutput, InputThatFlushes, OutputMode, OutputOptions, Parser,
-        ShellOptions, StatementScanState, ansi_colors_enabled, bytes_alone_delimit_statements,
-        format_row, highlight_sql, is_block_comment_end, is_block_comment_start,
-        is_line_comment_start, lone_plain_statement, lone_plain_statement_by_bytes,
-        lone_plain_statement_by_tokens, lone_plain_statement_scan, output_uses_column_names,
-        parse_args, render_display_value, render_prompt, run, run_with_shell_options,
-        scan_pending_input, scan_pending_input_by_states, statement_complete, write_delimited_rows,
+        Connection, ErrorsAfterOutput, InputThatFlushes, OutputOptions, Parser, ShellOptions,
+        StatementScanState, ansi_colors_enabled, bytes_alone_delimit_statements, format_row,
+        highlight_sql, is_block_comment_end, is_block_comment_start, is_line_comment_start,
+        lone_plain_statement, lone_plain_statement_by_bytes, lone_plain_statement_by_tokens,
+        lone_plain_statement_scan, output_uses_column_names, parse_args, render_display_value,
+        render_prompt, run, run_with_shell_options, scan_pending_input,
+        scan_pending_input_by_states, statement_complete, write_delimited_rows,
         write_query_plan_tree, write_rows,
     };
 
@@ -4454,6 +5605,65 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
         });
     }
 
+    /// GH#507: the shell runs on its own stack, whatever stack its caller has.
+    ///
+    /// fsqlite-core moves a SELECT to a freshly mapped 8 MiB segment when its
+    /// stack probe reports less than 1 MiB left. A main thread can be that
+    /// short: a Windows one has 1 MiB, and a static musl one used to report
+    /// only a few hundred KiB, so on the Linux release binary every statement
+    /// paid an mmap, an mprotect and a munmap. A caller thread created with
+    /// 256 KiB stands in for such a main thread.
+    ///
+    /// The check runs in a child process with `RUST_MIN_STACK` at 512 KiB.
+    /// This workspace's cargo config gives every test thread 8 MiB, so in the
+    /// test process itself a shell thread spawned without its explicit size
+    /// would get the full 8 MiB anyway and pass. A release binary has no such
+    /// variable, and there a thread without an explicit size gets 2 MiB.
+    #[test]
+    fn test_shell_thread_has_its_own_stack_whatever_the_caller_has() {
+        const CHILD_ENV: &str = "FSQLITE_CLI_SHELL_STACK_CHILD";
+        const CHILD_DONE: &str = "shell thread stack check passed";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let test_name = concat!(
+                module_path!(),
+                "::test_shell_thread_has_its_own_stack_whatever_the_caller_has"
+            )
+            .split_once("::")
+            .expect("module path starts with the crate name")
+            .1;
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("this test binary's path"),
+            )
+            .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env("RUST_MIN_STACK", (512 * 1024).to_string())
+            .output()
+            .expect("run the check in a child process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains(CHILD_DONE),
+                "the child check failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+        let remaining = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| super::run_on_shell_thread(stacker::remaining_stack))
+            .expect("spawn a caller thread with a short stack")
+            .join()
+            .expect("caller thread");
+        let remaining = remaining.expect("the shell thread's stack bounds are known");
+        assert!(
+            remaining >= super::SHELL_THREAD_STACK_BYTES / 2,
+            "the shell ran with {remaining} bytes of stack left, under half of the \
+             {} it is meant to have, so fsqlite-core would switch stacks on every SELECT",
+            super::SHELL_THREAD_STACK_BYTES
+        );
+        println!("{CHILD_DONE}");
+    }
+
     #[test]
     fn test_shell_runtime_generates_wal_fec_before_exit() {
         let runtime = super::shell_runtime_builder()
@@ -5156,6 +6366,324 @@ SELECT 1 AS one, 'two,three' AS two;\n\
         }
     }
 
+    /// Every output mode, each by one name `.mode` accepts.
+    const ALL_OUTPUT_MODE_NAMES: [&str; 8] = [
+        "list", "tabs", "csv", "column", "line", "quote", "insert", "json",
+    ];
+
+    /// The default options switched to `mode` as `.mode <mode>` switches them.
+    fn options_for_mode(mode: &str) -> OutputOptions {
+        let mut options = OutputOptions::default();
+        assert!(options.set_mode(mode, None), "`{mode}` names a mode");
+        options
+    }
+
+    /// Runs `script` through the fsqlite shell in batch mode on a fresh
+    /// in-memory database: (exit code, stdout, stderr).
+    async fn run_batch_script(script: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        let mut input = Cursor::new(script);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = run_with_shell_options(
+            vec![OsString::from("fsqlite")],
+            &mut input,
+            &mut out,
+            &mut err,
+            ShellOptions::batch(),
+        )
+        .await;
+        (exit, out, err)
+    }
+
+    /// bd-6fxop: `.separator` sets the separators list, csv and line modes
+    /// write, `.nullvalue` stands in for NULL everywhere but quote mode, each
+    /// `.mode` resets the separators it owns, and both settings keep 19 bytes.
+    /// Byte-exact against stock 3.46.1.
+    #[test]
+    fn test_separator_and_nullvalue_match_stock_bd_6fxop() {
+        asupersync::test_utils::run_test(|| async {
+            assert_display_script_matches_stock(
+                concat!(
+                    "CREATE TABLE t(a, b); INSERT INTO t VALUES(1, NULL), ('x,y', 'a;b');\n",
+                    ".separator ;\nSELECT * FROM t;\n",
+                    ".separator ; ##\nSELECT * FROM t;\n",
+                    // csv keeps CRLF and quotes the field holding the separator.
+                    ".mode csv\n.separator ;\nSELECT * FROM t;\n",
+                    // Every field contains the empty separator, so all are quoted.
+                    ".separator \"\"\nSELECT * FROM t;\n",
+                    // `.mode list` resets both separators.
+                    ".separator ;\n.mode csv\n.mode list\nSELECT * FROM t;\n",
+                    ".separator \"\\t\" \"|\\n\"\nSELECT * FROM t;\n",
+                    ".separator 12345678901234567890ABC\nSELECT * FROM t;\n",
+                    ".nullvalue NIL\n.mode csv\nSELECT * FROM t;\n",
+                    ".mode quote\nSELECT * FROM t;\n",
+                    ".mode tabs\nSELECT * FROM t;\n",
+                    ".mode line\nSELECT * FROM t;\n",
+                    ".separator : X\nSELECT * FROM t;\n",
+                    ".mode column\nSELECT * FROM t;\n",
+                    ".mode list\n.nullvalue 12345678901234567890ABC\nSELECT NULL;\n",
+                ),
+                b"1;\n\
+                  x,y;a;b\n\
+                  1;##x,y;a;b##1;\r\n\
+                  x,y;\"a;b\"\r\n\
+                  \"1\"\r\n\
+                  \"x,y\"\"a;b\"\r\n\
+                  1|\n\
+                  x,y|a;b\n\
+                  1\t|\n\
+                  x,y\ta;b|\n\
+                  11234567890123456789|\n\
+                  x,y1234567890123456789a;b|\n\
+                  1,NIL\r\n\
+                  \"x,y\",a;b\r\n\
+                  1,NULL\n\
+                  'x,y','a;b'\n\
+                  1\tNIL\n\
+                  x,y\ta;b\n\
+                  \x20   a = 1\n\
+                  \x20   b = NIL\n\
+                  \n\
+                  \x20   a = x,y\n\
+                  \x20   b = a;b\n\
+                  \x20   a = 1X    b = NILXX    a = x,yX    b = a;bXa    b  \n\
+                  ---  ---\n\
+                  1    NIL\n\
+                  x,y  a;b\n\
+                  NULL\n\
+                  1234567890123456789\n",
+            )
+            .await;
+        });
+    }
+
+    /// bd-6fxop: wrong argument counts print stock's usage lines and fail the
+    /// batch, yet `.separator` still applies the words it got, as stock does;
+    /// `.mode` with a word past the table name changes nothing.
+    #[test]
+    fn test_output_setting_usage_errors_match_stock_bd_6fxop() {
+        asupersync::test_utils::run_test(|| async {
+            let script = concat!(
+                ".separator\nSELECT 1, 2;\n",
+                ".separator ; X extra\nSELECT 1, 2;\n",
+                ".nullvalue\n.nullvalue a b\nSELECT NULL;\n",
+                ".indexes a b\n",
+                ".mode insert t extra\nSELECT 3;\n",
+                ".mode list\nSELECT 4;\n",
+            );
+            let expected_out: &[u8] = b"1|2\n1;2XX3X4\n";
+            let expected_err: &[u8] = b"Usage: .separator COL ?ROW?\n\
+                Usage: .separator COL ?ROW?\n\
+                Usage: .nullvalue STRING\n\
+                Usage: .nullvalue STRING\n\
+                Usage: .indexes ?LIKE-PATTERN?\n\
+                extra argument: \"extra\"\n";
+            let (exit, out, err) = run_batch_script(script.as_bytes()).await;
+            assert_eq!(exit, 1, "a dot-command usage error fails the batch");
+            assert_eq!(
+                out,
+                expected_out,
+                "stdout: {}",
+                String::from_utf8_lossy(&out)
+            );
+            assert_eq!(
+                err,
+                expected_err,
+                "stderr: {}",
+                String::from_utf8_lossy(&err)
+            );
+            if let Some((_, _, version)) = system_sqlite3_version() {
+                let stock = system_sqlite3_output(script.as_bytes());
+                assert_eq!(stock.status.code(), Some(1));
+                assert_eq!(stock.stdout, expected_out);
+                assert_eq!(stock.stderr, expected_err);
+                eprintln!("event=usage_errors_stock_verified sqlite={version}");
+            }
+        });
+    }
+
+    /// bd-6fxop: `.tables` and `.indexes` list the names in every attached
+    /// schema (`temp.`-prefixed outside `main`), sorted, column-major in
+    /// stock's 80-column layout with byte widths, and at least one column
+    /// however long the names. `.indexes` matches table names; `.tables`
+    /// matches its own names and ignores extra words.
+    #[test]
+    fn test_tables_and_indexes_layout_match_stock_bd_6fxop() {
+        asupersync::test_utils::run_test(|| async {
+            assert_display_script_matches_stock(
+                concat!(
+                    "CREATE TABLE alpha(a UNIQUE); CREATE TABLE b(x); CREATE VIEW vw AS SELECT 1;\n",
+                    "CREATE INDEX ia ON alpha(a); CREATE INDEX ib ON b(x);\n",
+                    "CREATE TABLE t_with_a_rather_long_name_here(z);\n",
+                    "CREATE INDEX i2 ON t_with_a_rather_long_name_here(z);\n",
+                    ".tables\n.tables a%\n.tables a% ignored\n",
+                    ".indexes\n.indexes b\n.indices alpha\n.indexes nomatch\n",
+                    "CREATE TEMP TABLE tt(a); CREATE INDEX temp.ti ON tt(a);\n",
+                    ".tables\n.indexes\n",
+                ),
+                b"alpha                           t_with_a_rather_long_name_here\n\
+                  b                               vw                            \n\
+                  alpha\n\
+                  alpha\n\
+                  i2                        ib                      \n\
+                  ia                        sqlite_autoindex_alpha_1\n\
+                  ib\n\
+                  ia                        sqlite_autoindex_alpha_1\n\
+                  alpha                           temp.tt                       \n\
+                  b                               vw                            \n\
+                  t_with_a_rather_long_name_here\n\
+                  i2                        ib                        temp.ti                 \n\
+                  ia                        sqlite_autoindex_alpha_1\n",
+            )
+            .await;
+            let wide = "w".repeat(79);
+            assert_display_script_matches_stock(
+                &format!(
+                    "CREATE TABLE {wide}1(a); CREATE TABLE {wide}2(a); CREATE TABLE v(a);\n.tables\n"
+                ),
+                format!("v{}\n{wide}1\n{wide}2\n", " ".repeat(79)).as_bytes(),
+            )
+            .await;
+        });
+    }
+
+    /// bd-6fxop: `.mode insert ?TABLE?` and `.mode json`, and the byte rules
+    /// every display mode shares (line-mode names padded in bytes, text cut at
+    /// its first NUL, invalid UTF-8 copied). Byte-exact against stock 3.46.1:
+    /// `replace()` markers that avoid the text, keyword and non-ASCII
+    /// identifier quoting, integral REALs as `N.0`, infinities as `9.0e+999`,
+    /// and json's framing, restarted by each statement.
+    #[test]
+    fn test_insert_and_json_modes_match_stock_bd_6fxop() {
+        asupersync::test_utils::run_test(|| async {
+            assert_display_script_matches_stock(
+                concat!(
+                    ".mode insert\n",
+                    "SELECT 1, 'it''s', NULL, x'0aff', 3.0, 4611686018427387904.0, -0.0, 0.5, \
+                     1e999, -1e999;\n",
+                    "SELECT 'a'||char(10)||'b', 'c'||char(13)||char(10)||'d', 'lit\\n'||char(10), \
+                     'x'||char(0)||'y', 'r\\r\\015'||char(13);\n",
+                    ".mode insert t2\n.headers on\n",
+                    "SELECT 1 AS \"_ok\", 2 AS \"9no\", 3 AS \"order\", 4 AS \"é\", 5 AS strict, \
+                     6 AS current, 7 AS \"a\"\"b\";\n",
+                    ".mode insert \"my tbl\"\nSELECT 1 AS a;\n",
+                    ".headers off\n.mode insert select\nSELECT 2;\n",
+                    ".mode json\n",
+                    "SELECT 1 AS a, 'x' AS b, NULL AS c, 3.0 AS d, 1e999 AS e, -1e999 AS f, \
+                     x'41' AS g, 'q\"\\' AS h, 'é' AS i;\n",
+                    "SELECT 1 AS a WHERE 0;\n",
+                    "SELECT 2 AS \"we\"\"ird\" UNION ALL SELECT 3;\n",
+                    ".mode line\nSELECT 2 AS \"é\", NULL AS b;\n",
+                    ".mode quote\nSELECT 'x'||char(0)||'y', 3.0;\n",
+                    ".mode list\nSELECT cast(x'c3' AS text), 'é';\n",
+                ),
+                b"INSERT INTO \"table\" VALUES(1,'it''s',NULL,X'0aff',3.0,4611686018427387904.0,\
+                  0.0,0.5,9.0e+999,-9.0e+999);\n\
+                  INSERT INTO \"table\" VALUES(replace('a\\nb','\\n',char(10)),\
+                  replace(replace('c\\r\\nd','\\r',char(13)),'\\n',char(10)),\
+                  replace('lit\\n\\012','\\012',char(10)),'x',\
+                  replace('r\\r\\015(\\r0)','(\\r0)',char(13)));\n\
+                  INSERT INTO t2(_ok,\"9no\",\"order\",\"\xc3\xa9\",strict,\"current\",\"a\"\"b\") \
+                  VALUES(1,2,3,4,5,6,7);\n\
+                  INSERT INTO \"my tbl\"(a) VALUES(1);\n\
+                  INSERT INTO \"select\" VALUES(2);\n\
+                  [{\"a\":1,\"b\":\"x\",\"c\":null,\"d\":3.0,\"e\":9.0e+999,\"f\":-9.0e+999,\
+                  \"g\":\"A\",\"h\":\"q\\\"\\\\\",\"i\":\"\xc3\xa9\"}]\n\
+                  [{\"we\\\"ird\":2},\n\
+                  {\"we\\\"ird\":3}]\n\
+                  \x20  \xc3\xa9 = 2\n\
+                  \x20   b = \n\
+                  'x',3.0\n\
+                  \xc3|\xc3\xa9\n",
+            )
+            .await;
+        });
+    }
+
+    /// bd-6fxop: json mode writes control bytes as `\u00XX` and copies other
+    /// bytes, as SQLite's shell did before 3.44 and does again in 3.54. The
+    /// 3.46 shell writes `u001f` (no backslash) and a lone 0xff byte as
+    /// `uffffffff`, neither valid JSON, so this case is not compared with it.
+    #[test]
+    fn test_json_mode_escapes_controls_as_valid_json_bd_6fxop() {
+        asupersync::test_utils::run_test(|| async {
+            let (exit, out, err) = run_batch_script(
+                b".mode json\n\
+                  SELECT char(31)||char(1)||char(8)||char(12)||char(9) AS x, \
+                  cast(x'ff41' AS text) AS y, x'0a00' AS z;\n",
+            )
+            .await;
+            assert_eq!(exit, 0, "stderr: {}", String::from_utf8_lossy(&err));
+            assert!(err.is_empty(), "unexpected stderr: {err:?}");
+            assert_eq!(
+                out,
+                b"[{\"x\":\"\\u001f\\u0001\\b\\f\\t\",\"y\":\"\xffA\",\"z\":\"\\n\\u0000\"}]\n",
+                "stdout: {}",
+                String::from_utf8_lossy(&out)
+            );
+        });
+    }
+
+    /// bd-6fxop: insert mode prints a REAL with an integral value inside the
+    /// 64-bit range as `N.0` and every other REAL through `%!.20g`. A
+    /// saturating cast without the range check would print 1e19 and 2^63 as
+    /// `9223372036854775807.0`.
+    #[test]
+    fn test_insert_mode_real_rendering_bd_6fxop() {
+        for (real, expected) in [
+            (3.0, "3.0"),
+            (-0.0, "0.0"),
+            (4_611_686_018_427_387_904.0, "4611686018427387904.0"),
+            (-9_223_372_036_854_775_808.0, "-9223372036854775808.0"),
+            (9_223_372_036_854_775_808.0, "9223372036854775810.0"),
+            (1e19, "10000000000000000000.0"),
+            (0.5, "0.5"),
+            (f64::INFINITY, "9.0e+999"),
+            (f64::NEG_INFINITY, "-9.0e+999"),
+        ] {
+            assert_eq!(
+                super::render_insert_value(&fsqlite::SqliteValue::Float(real)),
+                expected.as_bytes(),
+                "{real:e}"
+            );
+        }
+    }
+
+    /// bd-6fxop: the keyword table is sorted for its binary search and spans
+    /// stock's keywords case-insensitively; identifiers are quoted as stock's
+    /// `quoteChar` and `set_table_name` quote them.
+    #[test]
+    fn test_shell_identifier_quoting_bd_6fxop() {
+        assert!(
+            super::SQLITE_KEYWORDS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1]),
+            "the keyword table must be sorted and duplicate-free"
+        );
+        for keyword in ["ABORT", "current", "Select", "WITHOUT"] {
+            assert!(super::is_sqlite_keyword(keyword.as_bytes()), "{keyword}");
+        }
+        for word in ["within", "strict", "zeroblob", "t2", "", "selects"] {
+            assert!(!super::is_sqlite_keyword(word.as_bytes()), "{word}");
+        }
+        for (name, quoted) in [
+            ("t2", "t2"),
+            ("_ok", "_ok"),
+            ("table", "\"table\""),
+            ("9no", "\"9no\""),
+            ("my tbl", "\"my tbl\""),
+            ("a\"b", "\"a\"\"b\""),
+            ("", "\"\""),
+            ("é", "\"é\""),
+        ] {
+            assert_eq!(
+                super::quote_shell_identifier(name.as_bytes()),
+                quoted.as_bytes(),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn test_returning_headers_and_column_tab_stops() {
         asupersync::test_utils::run_test(|| async {
@@ -5342,7 +6870,7 @@ SELECT 1 AS one, 'two,three' AS two;\n\
                 b"a\n-\n1\nb\n2\nc\n-\n3\n4\ne\n-\n5\n",
             )
             .await;
-            for mode in ["list", "column", "line", "csv", "tabs", "quote"] {
+            for mode in ALL_OUTPUT_MODE_NAMES {
                 assert_display_script_matches_stock(
                     &format!(".headers on\n.mode {mode}\nSELECT 1 AS a WHERE 0;\n"),
                     b"",
@@ -5384,26 +6912,12 @@ SELECT 1 AS one, 'two,three' AS two;\n\
         asupersync::test_utils::run_test(|| async {
             let conn = fsqlite::Connection::open(":memory:").await.expect("open");
             let rows = conn.query("SELECT x'ff', NULL, ''; ").await.expect("rows");
-            for mode in [
-                OutputMode::List,
-                OutputMode::Tabs,
-                OutputMode::Csv,
-                OutputMode::Column,
-                OutputMode::Line,
-                OutputMode::Quote,
-            ] {
+            for mode in ALL_OUTPUT_MODE_NAMES {
                 let mut full_buffer = &mut [][..];
-                let error = super::write_rows(
-                    &rows,
-                    None,
-                    OutputOptions {
-                        mode,
-                        ..OutputOptions::default()
-                    },
-                    &mut full_buffer,
-                )
-                .expect_err("a full output buffer must report write failure");
-                assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+                let error =
+                    super::write_rows(&rows, None, &options_for_mode(mode), &mut full_buffer)
+                        .expect_err("a full output buffer must report write failure");
+                assert_eq!(error.kind(), io::ErrorKind::WriteZero, "mode {mode}");
             }
             conn.close().await.expect("close");
         });
@@ -5714,8 +7228,8 @@ SELECT x'0aff' AS b;\n\
     }
 
     /// Pipes `script` through the system `sqlite3` shell on a fresh in-memory
-    /// database and returns its stdout.
-    fn system_sqlite3_stdout(script: &[u8]) -> Vec<u8> {
+    /// database and returns its exit status, stdout and stderr.
+    fn system_sqlite3_output(script: &[u8]) -> std::process::Output {
         let mut child = std::process::Command::new("sqlite3")
             .arg(":memory:")
             .stdin(std::process::Stdio::piped())
@@ -5728,7 +7242,13 @@ SELECT x'0aff' AS b;\n\
             let mut stdin = child.stdin.take().expect("sqlite3 stdin");
             stdin.write_all(script).expect("write script to sqlite3");
         }
-        let stock = child.wait_with_output().expect("sqlite3 output");
+        child.wait_with_output().expect("sqlite3 output")
+    }
+
+    /// [`system_sqlite3_output`]'s stdout, for a script the stock shell runs
+    /// without error.
+    fn system_sqlite3_stdout(script: &[u8]) -> Vec<u8> {
+        let stock = system_sqlite3_output(script);
         assert!(
             stock.status.success(),
             "sqlite3 failed: {}",
@@ -6011,7 +7531,7 @@ INSERT INTO notes VALUES(1, 'O''Malley', x'0102', NULL);\n\
                 "expected table DDL in dump, got: {stdout}",
             );
             assert!(
-                stdout.contains("INSERT INTO \"notes\" VALUES(1, 'O''Malley', X'0102', NULL);"),
+                stdout.contains("INSERT INTO notes VALUES(1,'O''Malley',X'0102',NULL);"),
                 "expected escaped INSERT in dump, got: {stdout}",
             );
             assert!(
@@ -6505,9 +8025,14 @@ INSERT INTO notes VALUES(1, 'O''Malley', x'0102', NULL);\n\
 
             for filter in [None, Some("sqlite%")] {
                 let mut output = Vec::new();
-                super::write_tables(&conn, filter, &mut output)
-                    .await
-                    .unwrap();
+                super::write_catalog_names(
+                    &conn,
+                    super::CatalogListing::Tables,
+                    filter,
+                    &mut output,
+                )
+                .await
+                .unwrap();
                 let tables: Vec<_> = std::str::from_utf8(&output)
                     .unwrap()
                     .split_whitespace()
@@ -6559,7 +8084,7 @@ INSERT INTO notes VALUES(1, 'O''Malley', x'0102', NULL);\n\
         impl io::Write for DumpOutput {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 self.sql.extend_from_slice(buf);
-                if self.sql.ends_with(b"INSERT INTO \"a_head\" VALUES(0);\n")
+                if self.sql.ends_with(b"INSERT INTO a_head VALUES(0);\n")
                     && let Some(writer) = self.writer.take()
                 {
                     writer
@@ -6852,7 +8377,7 @@ DELETE FROM ai WHERE id = 2;\n\
                 "expected dump to reset sqlite_sequence before restoring AUTOINCREMENT state: {dump}",
             );
             assert!(
-                dump.contains("INSERT INTO \"sqlite_sequence\" VALUES('ai', 2);"),
+                dump.contains("INSERT INTO sqlite_sequence VALUES('ai',2);"),
                 "expected dump to preserve AUTOINCREMENT high-water mark: {dump}",
             );
 
@@ -7016,34 +8541,26 @@ SELECT id FROM keep WHERE name = 'k3';\n"
                 "c".to_owned(),
                 "d".to_owned(),
             ];
-            let render = |options: OutputOptions, column_names: Option<&[String]>| {
+            let render = |options: &OutputOptions, column_names: Option<&[String]>| {
                 let mut out = Vec::new();
                 write_rows(&rows, column_names, options, &mut out).expect("write rows");
                 out
             };
-            for mode in [
-                OutputMode::List,
-                OutputMode::Column,
-                OutputMode::Csv,
-                OutputMode::Tabs,
-                OutputMode::Line,
-                OutputMode::Quote,
-            ] {
+            for mode in ALL_OUTPUT_MODE_NAMES {
                 for headers in [false, true] {
                     let options = OutputOptions {
-                        mode,
                         headers,
-                        ..OutputOptions::default()
+                        ..options_for_mode(mode)
                     };
-                    let with_names = render(options, Some(&names));
-                    let without_names = render(options, None);
+                    let with_names = render(&options, Some(&names));
+                    let without_names = render(&options, None);
                     assert_eq!(
-                        output_uses_column_names(options, false),
+                        output_uses_column_names(&options, false),
                         with_names != without_names,
-                        "mode {mode:?}, headers {headers}: names change the output iff they are used"
+                        "mode {mode}, headers {headers}: names change the output iff they are used"
                     );
                     assert!(
-                        !output_uses_column_names(options, true),
+                        !output_uses_column_names(&options, true),
                         "a query-plan tree never prints column names"
                     );
                 }
@@ -7322,7 +8839,7 @@ SELECT id FROM keep WHERE name = 'k3';\n"
                 let ok = super::execute_sql(
                     &connection,
                     script,
-                    OutputOptions::default(),
+                    &OutputOptions::default(),
                     &mut out,
                     &mut err,
                 )
@@ -7370,18 +8887,8 @@ SELECT id FROM keep WHERE name = 'k3';\n"
             // bd-dx29q: `.mode csv` must terminate every record with CRLF
             // (RFC 4180 / sqlite3), quoting the comma-bearing field.
             let mut csv_out = Vec::new();
-            write_delimited_rows(
-                &rows,
-                &column_names,
-                OutputOptions {
-                    mode: OutputMode::Csv,
-                    headers: false,
-                    ..OutputOptions::default()
-                },
-                OutputMode::Csv.separator(),
-                &mut csv_out,
-            )
-            .expect("write csv rows");
+            write_delimited_rows(&rows, &column_names, &options_for_mode("csv"), &mut csv_out)
+                .expect("write csv rows");
             assert_eq!(
                 String::from_utf8(csv_out).expect("utf-8"),
                 "1,x\r\n2,\"has,comma\"\r\n",
@@ -7393,12 +8900,7 @@ SELECT id FROM keep WHERE name = 'k3';\n"
             write_delimited_rows(
                 &rows,
                 &column_names,
-                OutputOptions {
-                    mode: OutputMode::List,
-                    headers: false,
-                    ..OutputOptions::default()
-                },
-                OutputMode::List.separator(),
+                &options_for_mode("list"),
                 &mut list_out,
             )
             .expect("write list rows");
@@ -7605,6 +9107,123 @@ SELECT id FROM keep WHERE name = 'k3';\n"
                 stderr.contains("proof verification failed"),
                 "expected failure summary in stderr, got: {stderr}",
             );
+        });
+    }
+
+    #[test]
+    fn bd_ekfrv_dump_bytes_match_sqlite3_346_shell() {
+        // Exact byte-for-byte oracle captured from /usr/bin/sqlite3 3.46.1:
+        // plain table unquoted, spaced/keyword/embedded-quote/leading-digit
+        // tables kept quoted, zero space after VALUES commas, and all 5
+        // storage classes (NULL, INTEGER, REAL, TEXT, BLOB).
+        asupersync::test_utils::run_test(|| async {
+            let script = concat!(
+                "CREATE TABLE t(a, b, c, d, e);\n",
+                "INSERT INTO t VALUES(1, 'x', 2.5, X'DEADBEEF', NULL);\n",
+                "INSERT INTO t VALUES(0, 'it''s', 1.0, X'', 'line1'||char(10)||'line2');\n",
+                "CREATE TABLE \"my t\"(x);\n",
+                "INSERT INTO \"my t\" VALUES(10);\n",
+                "CREATE TABLE \"select\"(x);\n",
+                "INSERT INTO \"select\" VALUES(20);\n",
+                "CREATE TABLE \"a\"\"b\"(x);\n",
+                "INSERT INTO \"a\"\"b\" VALUES(30);\n",
+                "CREATE TABLE \"1num\"(x);\n",
+                "INSERT INTO \"1num\" VALUES(40);\n",
+                "CREATE VIEW v AS SELECT a FROM t;\n",
+                ".dump\n",
+            );
+            let mut input = Cursor::new(script.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit_code = run_with_shell_options(
+                vec![OsString::from("fsqlite")],
+                &mut input,
+                &mut out,
+                &mut err,
+                ShellOptions::batch(),
+            )
+            .await;
+
+            assert_eq!(exit_code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+            assert!(err.is_empty(), "unexpected stderr: {:?}", err);
+            let expected = concat!(
+                "PRAGMA foreign_keys=OFF;\n",
+                "BEGIN TRANSACTION;\n",
+                "CREATE TABLE t(a, b, c, d, e);\n",
+                "INSERT INTO t VALUES(1,'x',2.5,X'deadbeef',NULL);\n",
+                "INSERT INTO t VALUES(0,'it''s',1.0,X'',replace('line1\\nline2','\\n',char(10)));\n",
+                "CREATE TABLE IF NOT EXISTS \"my t\"(x);\n",
+                "INSERT INTO \"my t\" VALUES(10);\n",
+                "CREATE TABLE IF NOT EXISTS \"select\"(x);\n",
+                "INSERT INTO \"select\" VALUES(20);\n",
+                "CREATE TABLE IF NOT EXISTS \"a\"\"b\"(x);\n",
+                "INSERT INTO \"a\"\"b\" VALUES(30);\n",
+                "CREATE TABLE IF NOT EXISTS \"1num\"(x);\n",
+                "INSERT INTO \"1num\" VALUES(40);\n",
+                "CREATE VIEW v AS SELECT a FROM t;\n",
+                "COMMIT;\n",
+            );
+            let stdout = String::from_utf8(out).expect("stdout must be utf-8");
+            assert_eq!(stdout, expected);
+        });
+    }
+
+    #[test]
+    fn bd_ekfrv_schema_view_comments_and_attached_match_sqlite3_346_shell() {
+        // Exact byte-for-byte oracle captured from /usr/bin/sqlite3 3.46.1:
+        // plain views, views with unaliased & aliased expressions, quoted view
+        // names, broken views (omitting comment), attached database tables &
+        // views (both unfiltered and filtered), and negative check that tables
+        // get no /* ... */ comment.
+        asupersync::test_utils::run_test(|| async {
+            let script = concat!(
+                "CREATE TABLE t(a, b);\n",
+                "CREATE TABLE \"my t\"(x);\n",
+                "CREATE VIEW v_plain AS SELECT a, b FROM t;\n",
+                "CREATE VIEW v_expr AS SELECT a, a+1, b AS \"my col\" FROM t;\n",
+                "CREATE VIEW \"my v\" AS SELECT a FROM t;\n",
+                "CREATE VIEW v_broken AS SELECT * FROM missing_tbl;\n",
+                "ATTACH ':memory:' AS aux;\n",
+                "CREATE TABLE aux.at(p);\n",
+                "CREATE VIEW aux.av AS SELECT p, p + 1, p + 1 AS \"p plus 1\" FROM at;\n",
+                ".schema\n",
+                ".schema v_plain\n",
+                ".schema aux.av\n",
+            );
+            let mut input = Cursor::new(script.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit_code = run_with_shell_options(
+                vec![OsString::from("fsqlite")],
+                &mut input,
+                &mut out,
+                &mut err,
+                ShellOptions::batch(),
+            )
+            .await;
+
+            assert_eq!(exit_code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+            assert!(err.is_empty(), "unexpected stderr: {:?}", err);
+            let expected = concat!(
+                "CREATE TABLE t(a, b);\n",
+                "CREATE TABLE IF NOT EXISTS \"my t\"(x);\n",
+                "CREATE VIEW v_plain AS SELECT a, b FROM t\n",
+                "/* v_plain(a,b) */;\n",
+                "CREATE VIEW v_expr AS SELECT a, a+1, b AS \"my col\" FROM t\n",
+                "/* v_expr(a,\"a+1\",\"my col\") */;\n",
+                "CREATE VIEW \"my v\" AS SELECT a FROM t\n",
+                "/* \"my v\"(a) */;\n",
+                "CREATE VIEW v_broken AS SELECT * FROM missing_tbl;\n",
+                "CREATE TABLE aux.at(p);\n",
+                "CREATE VIEW aux.av AS SELECT p, p + 1, p + 1 AS \"p plus 1\" FROM at\n",
+                "/* aux.av(p,\"p + 1\",\"p plus 1\") */;\n",
+                "CREATE VIEW v_plain AS SELECT a, b FROM t\n",
+                "/* v_plain(a,b) */;\n",
+                "CREATE VIEW aux.av AS SELECT p, p + 1, p + 1 AS \"p plus 1\" FROM at\n",
+                "/* aux.av(p,\"p + 1\",\"p plus 1\") */;\n",
+            );
+            let stdout = String::from_utf8(out).expect("stdout must be utf-8");
+            assert_eq!(stdout, expected);
         });
     }
 }

@@ -423,17 +423,26 @@ impl ScalarFunction for LogFunc {
             // log(X) = log10(X)
             return Log10Func.invoke(args);
         }
-        // log(B, X) = ln(X) / ln(B)
-        let Some(b) = to_f64(&args[0]) else {
+        // log(B, X) = ln(X) / ln(B), as func.c's logFunc computes it. B must
+        // have a numeric type and ln(B) must be positive, so a base at or
+        // below 1 gives NULL. X is read with sqlite3_value_double: any type,
+        // TEXT and BLOB by their numeric prefix (stock's second type check
+        // re-tests B, not X).
+        let Some(base) = to_f64(&args[0]) else {
             return Ok(SqliteValue::Null);
         };
-        let Some(x) = to_f64(&args[1]) else {
-            return Ok(SqliteValue::Null);
-        };
-        if b <= 0.0 || b == 1.0 || x <= 0.0 {
+        if base <= 0.0 {
             return Ok(SqliteValue::Null);
         }
-        Ok(wrap(x.ln() / b.ln()))
+        let ln_base = base.ln();
+        if ln_base <= 0.0 {
+            return Ok(SqliteValue::Null);
+        }
+        let x = args[1].to_float();
+        if x <= 0.0 {
+            return Ok(SqliteValue::Null);
+        }
+        Ok(wrap(x.ln() / ln_base))
     }
 
     fn num_args(&self) -> i32 {
@@ -1065,6 +1074,53 @@ mod tests {
     }
 
     #[test]
+    fn test_log_two_arg_matches_stock_logfunc_bd_sh10z() {
+        // Expected values from rusqlite's bundled SQLite 3.54.1; sqlite3
+        // 3.46.1 agrees.
+        let text = |s: &str| SqliteValue::Text(s.into());
+        let blob = |b: &[u8]| SqliteValue::Blob(b.to_vec().into());
+        // X is read with sqlite3_value_double, so a numeric prefix counts.
+        for (x, expected) in [
+            (text("8abc"), 3.0),
+            (text(" 16x"), 4.0),
+            (text("1e3z"), 9.965_784_284_662_087),
+            (blob(b"8"), 3.0),
+            (blob(b"100"), 6.643_856_189_774_725),
+            (int(8), 3.0),
+        ] {
+            let r = LogFunc.invoke(&[int(2), x.clone()]).unwrap();
+            assert!(
+                matches!(r, SqliteValue::Float(v) if (v - expected).abs() < EPS),
+                "log(2, {x:?}) = {r:?}, stock {expected}"
+            );
+        }
+        // NULL: a base at or below 1, a base without a numeric type, and an
+        // X at or below 0 (an X with no numeric prefix reads as 0).
+        for args in [
+            [float(0.5), int(8)],
+            [float(0.25), float(0.5)],
+            [float(0.999_999), int(5)],
+            [int(1), int(8)],
+            [int(0), int(8)],
+            [int(-2), int(8)],
+            [text("8abc"), int(8)],
+            [blob(b"2"), int(8)],
+            [int(2), int(0)],
+            [int(2), text("-8")],
+            [int(2), text("")],
+            [int(2), text("x")],
+        ] {
+            assert_eq!(
+                LogFunc.invoke(&args).unwrap(),
+                SqliteValue::Null,
+                "log({:?}, {:?})",
+                args[0],
+                args[1]
+            );
+        }
+    }
+
+    #[test]
     fn test_log10_alias() {
         let r = Log10Func.invoke(&[float(1000.0)]).unwrap();
         assert_float_eq(&r, 3.0);
@@ -1364,7 +1420,15 @@ mod tests {
                 }
                 let mut args = [float(2.0), float(2.0)];
                 args[position] = SqliteValue::Text("1\u{00a0}".into());
-                assert_null(&function.invoke(&args).unwrap());
+                let result = function.invoke(&args).unwrap();
+                if name == "log" && position == 1 {
+                    // logFunc reads X with sqlite3_value_double, which takes the
+                    // numeric prefix: stock log(2, '1'||char(160)) is 0.0
+                    // (bd-sh10z). B must still have a numeric type.
+                    assert_eq!(result, float(0.0), "log(2, '1'||char(160))");
+                } else {
+                    assert_null(&result);
+                }
             }
         }
     }

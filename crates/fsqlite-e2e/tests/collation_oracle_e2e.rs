@@ -294,3 +294,363 @@ fn collation_min_max_respects_column_collation() {
         .await;
     });
 }
+
+/// bd-gmrcg: `b IN (SELECT a ...)` follows sqlite3BinaryCompareCollSeq. A
+/// plain column on the left keeps its default BINARY collation, which decides
+/// before the subquery column's NOCASE is consulted (as for `b = a`). Covered,
+/// in memory and file-backed: the uncorrelated, table-name, indexed and
+/// count(*) index forms (bytecode); the correlated WHERE forms, including
+/// CAST and LIMIT, and correlated DELETE and UPDATE (the interpreted IN); and
+/// a correlated IN in the result list. Each query pins the number of rows
+/// stock returns, so a comparison cannot pass vacuously. An explicit COLLATE
+/// on the probe value must still win over the plain left column. The controls
+/// already agreed before the fix: an explicit COLLATE, a literal or an
+/// expression on the left, a NOCASE column on the left, and an uncorrelated
+/// IN in the result list.
+#[test]
+fn collation_in_subquery_left_column_binary_wins_bd_gmrcg() {
+    asupersync::test_utils::run_test(|| async {
+        let setup_sql = [
+            "CREATE TABLE s (a TEXT COLLATE NOCASE, k INTEGER)",
+            "INSERT INTO s VALUES ('abc', 1), ('xyz', 2)",
+            "CREATE TABLE s1 (a TEXT COLLATE NOCASE)",
+            "INSERT INTO s1 VALUES ('abc')",
+            "CREATE TABLE u (b TEXT, k INTEGER)",
+            "INSERT INTO u VALUES ('ABC', 1), ('abc', 1), ('XYZ', 2), ('Q', 3)",
+            "CREATE TABLE ui (b TEXT)",
+            "CREATE INDEX ui_b ON ui(b)",
+            "INSERT INTO ui VALUES ('ABC'), ('abc')",
+            "CREATE TABLE d (b TEXT, k INTEGER)",
+            "INSERT INTO d SELECT b, k FROM u",
+        ];
+        // (query, number of rows stock returns)
+        let cases = [
+            ("SELECT b FROM u WHERE b IN (SELECT a FROM s) ORDER BY b", 1),
+            (
+                "SELECT b FROM u WHERE b NOT IN (SELECT a FROM s) ORDER BY b",
+                3,
+            ),
+            (
+                "SELECT b FROM u WHERE b IN (SELECT a FROM s WHERE s.k = u.k) ORDER BY b",
+                1,
+            ),
+            (
+                "SELECT b FROM u WHERE b NOT IN (SELECT a FROM s WHERE s.k = u.k) ORDER BY b",
+                3,
+            ),
+            // A CAST keeps the column's collation; LIMIT and the result list
+            // reach the correlated probe by other routes.
+            (
+                "SELECT b FROM u WHERE CAST(b AS TEXT) IN \
+                 (SELECT a FROM s WHERE s.k = u.k) ORDER BY b",
+                1,
+            ),
+            (
+                "SELECT b FROM u WHERE b IN \
+                 (SELECT a FROM s WHERE s.k = u.k LIMIT 5) ORDER BY b",
+                1,
+            ),
+            (
+                "SELECT b, b IN (SELECT a FROM s WHERE s.k = u.k) FROM u ORDER BY b",
+                4,
+            ),
+            ("SELECT b FROM u WHERE b IN s1 ORDER BY b", 1),
+            (
+                "SELECT b FROM ui WHERE b IN (SELECT a FROM s) ORDER BY b",
+                1,
+            ),
+            // The count(*) index lane probes the same membership set.
+            ("SELECT count(*) FROM ui WHERE b IN (SELECT a FROM s)", 1),
+            ("SELECT count(*) FROM ui WHERE b IN s1", 1),
+            // An explicit COLLATE on the probe value still beats the plain left
+            // column (no index on u.b, so stock's plan does not interfere).
+            (
+                "SELECT b FROM u WHERE b IN (SELECT a COLLATE NOCASE FROM s) ORDER BY b",
+                3,
+            ),
+            // Controls.
+            ("SELECT b, b IN (SELECT a FROM s) FROM u ORDER BY b", 4),
+            (
+                "SELECT b FROM u WHERE b COLLATE NOCASE IN (SELECT a FROM s) ORDER BY b",
+                3,
+            ),
+            (
+                "SELECT b FROM u WHERE b COLLATE NOCASE IN \
+                 (SELECT a FROM s WHERE s.k = u.k) ORDER BY b",
+                3,
+            ),
+            (
+                "SELECT b FROM u WHERE 'ABC' IN (SELECT a FROM s) ORDER BY b",
+                4,
+            ),
+            (
+                "SELECT b FROM u WHERE (b || '') IN (SELECT a FROM s) ORDER BY b",
+                3,
+            ),
+            ("SELECT a FROM s WHERE a IN (SELECT b FROM u) ORDER BY a", 2),
+        ];
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            for s in setup_sql {
+                fconn
+                    .execute(s)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+                rconn
+                    .execute_batch(s)
+                    .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+            }
+            let mut mismatches = Vec::new();
+            for (q, stock_rows) in cases {
+                let expected =
+                    sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock `{q}`: {e}"));
+                assert_eq!(expected.len(), stock_rows, "stock row count: {q}");
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                if frank != expected {
+                    mismatches.push(format!("{q}\n  frank {frank:?}\n  stock {expected:?}"));
+                }
+            }
+            // A correlated IN in DELETE or UPDATE resolves its rows through
+            // the interpreted IN: stock deletes only 'abc' and moves only its k.
+            for dml in [
+                "DELETE FROM d WHERE b IN (SELECT a FROM s WHERE s.k = d.k)",
+                "UPDATE u SET k = k + 10 WHERE b IN (SELECT a FROM s WHERE s.k = u.k)",
+            ] {
+                fconn
+                    .execute(dml)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{dml}`: {e}"));
+                rconn
+                    .execute_batch(dml)
+                    .unwrap_or_else(|e| panic!("rusqlite `{dml}`: {e}"));
+            }
+            for (q, stock_rows) in [
+                ("SELECT b, k FROM d ORDER BY b", 3),
+                ("SELECT b, k FROM u ORDER BY b", 4),
+            ] {
+                let expected =
+                    sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock `{q}`: {e}"));
+                assert_eq!(expected.len(), stock_rows, "stock row count: {q}");
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                if frank != expected {
+                    mismatches.push(format!("{q}\n  frank {frank:?}\n  stock {expected:?}"));
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "bd-gmrcg (file_backed={file_backed}):\n{}",
+                mismatches.join("\n")
+            );
+        }
+    });
+}
+
+/// bd-5m2jf: interpreted correlated `IN` must resolve an alias-qualified left
+/// column's declared collation (both declared NOCASE beating plain RHS and
+/// plain TEXT defining BINARY beating a NOCASE RHS), across SELECT WHERE,
+/// CAST, LIMIT, result-list, CTE/derived-subquery, JOIN, GROUP BY, vector IN,
+/// NOT IN, and correlated UPDATE/DELETE with aliases, in memory and file-backed.
+#[test]
+fn collation_in_subquery_alias_left_column_bd_5m2jf() {
+    asupersync::test_utils::run_test(|| async {
+        let setup_sql = [
+            "CREATE TABLE un (b TEXT COLLATE NOCASE, k INTEGER)",
+            "INSERT INTO un VALUES ('ABC', 1), ('abc', 1), ('XYZ', 1)",
+            "CREATE TABLE pl (b TEXT, k INTEGER)",
+            "INSERT INTO pl VALUES ('ABC', 1), ('abc', 1), ('XYZ', 1)",
+            "CREATE TABLE sb (a TEXT, k INTEGER)",
+            "INSERT INTO sb VALUES ('abc', 1)",
+            "CREATE TABLE sb_nc (a TEXT COLLATE NOCASE, k INTEGER)",
+            "INSERT INTO sb_nc VALUES ('abc', 1)",
+            "CREATE TABLE dun (b TEXT COLLATE NOCASE, k INTEGER)",
+            "INSERT INTO dun SELECT b, k FROM un",
+            "CREATE TABLE dpl (b TEXT, k INTEGER)",
+            "INSERT INTO dpl SELECT b, k FROM pl",
+        ];
+        let cases = [
+            // Primary repros from bd-5m2jf: alias-qualified NOCASE & plain BINARY.
+            (
+                "SELECT x.b FROM un AS x WHERE x.b IN (SELECT a FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                2,
+            ),
+            (
+                "SELECT x.b FROM pl AS x WHERE x.b IN (SELECT a FROM sb_nc WHERE sb_nc.k = x.k) ORDER BY x.b",
+                1,
+            ),
+            // Controls: unqualified and table-qualified forms.
+            (
+                "SELECT b FROM un WHERE b IN (SELECT a FROM sb WHERE sb.k = un.k) ORDER BY b",
+                2,
+            ),
+            (
+                "SELECT un.b FROM un WHERE un.b IN (SELECT a FROM sb WHERE sb.k = un.k) ORDER BY un.b",
+                2,
+            ),
+            // Explicit COLLATE on RHS / LHS overrides declared column collations.
+            (
+                "SELECT x.b FROM pl AS x WHERE x.b IN (SELECT a COLLATE NOCASE FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                2,
+            ),
+            (
+                "SELECT x.b FROM un AS x WHERE x.b COLLATE BINARY IN (SELECT a FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                1,
+            ),
+            // Literal on LHS delegates to RHS declared collation.
+            (
+                "SELECT x.b FROM pl AS x WHERE 'ABC' IN (SELECT a FROM sb_nc WHERE sb_nc.k = x.k) ORDER BY x.b",
+                3,
+            ),
+            // CAST, LIMIT, and result-list correlated IN with alias.
+            (
+                "SELECT x.b FROM un AS x WHERE CAST(x.b AS TEXT) IN (SELECT a FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                2,
+            ),
+            (
+                "SELECT x.b FROM pl AS x WHERE CAST(x.b AS TEXT) IN (SELECT a FROM sb_nc WHERE sb_nc.k = x.k) ORDER BY x.b",
+                1,
+            ),
+            (
+                "SELECT x.b FROM un AS x WHERE x.b IN (SELECT a FROM sb WHERE sb.k = x.k LIMIT 5) ORDER BY x.b",
+                2,
+            ),
+            (
+                "SELECT x.b, x.b IN (SELECT a FROM sb WHERE sb.k = x.k) FROM un AS x ORDER BY x.b",
+                3,
+            ),
+            (
+                "SELECT x.b, x.b IN (SELECT a FROM sb_nc WHERE sb_nc.k = x.k) FROM pl AS x ORDER BY x.b",
+                3,
+            ),
+            // Derived subquery / CTE / JOIN / GROUP BY / vector IN / NOT IN.
+            (
+                "SELECT x.b FROM (SELECT b, k FROM un) AS x WHERE x.b IN (SELECT a FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                2,
+            ),
+            (
+                "SELECT x.b FROM (SELECT b, k FROM pl) AS x WHERE x.b IN (SELECT a FROM sb_nc WHERE sb_nc.k = x.k) ORDER BY x.b",
+                1,
+            ),
+            (
+                "WITH c AS (SELECT b, k FROM un) \
+                 SELECT x.b FROM c AS x WHERE x.b IN (SELECT a FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                2,
+            ),
+            (
+                "SELECT x.b FROM un AS x JOIN sb AS y ON x.k = y.k \
+                 WHERE x.b IN (SELECT a FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                2,
+            ),
+            (
+                "SELECT x.b, count(*) FROM un AS x \
+                 WHERE x.b IN (SELECT a FROM sb WHERE sb.k = x.k) GROUP BY x.b ORDER BY x.b",
+                1,
+            ),
+            (
+                "SELECT x.b FROM un AS x WHERE (x.b, x.k) IN (SELECT a, k FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                2,
+            ),
+            (
+                "SELECT x.b FROM pl AS x WHERE (x.b, x.k) IN (SELECT a, k FROM sb_nc WHERE sb_nc.k = x.k) ORDER BY x.b",
+                1,
+            ),
+            (
+                "SELECT x.b FROM un AS x WHERE x.b NOT IN (SELECT a FROM sb WHERE sb.k = x.k) ORDER BY x.b",
+                1,
+            ),
+            (
+                "SELECT x.b FROM pl AS x WHERE x.b NOT IN (SELECT a FROM sb_nc WHERE sb_nc.k = x.k) ORDER BY x.b",
+                2,
+            ),
+        ];
+
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            for s in setup_sql {
+                fconn
+                    .execute(s)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+                rconn
+                    .execute_batch(s)
+                    .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+            }
+            let mut mismatches = Vec::new();
+            for (q, stock_rows) in cases {
+                let expected =
+                    sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock `{q}`: {e}"));
+                assert_eq!(expected.len(), stock_rows, "stock row count: {q}");
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                if frank != expected {
+                    mismatches.push(format!("{q}\n  frank {frank:?}\n  stock {expected:?}"));
+                }
+            }
+
+            // Aliased DELETE and UPDATE with correlated IN.
+            for dml in [
+                "DELETE FROM dun AS x WHERE x.b IN (SELECT a FROM sb WHERE sb.k = x.k)",
+                "DELETE FROM dpl AS x WHERE x.b IN (SELECT a FROM sb_nc WHERE sb_nc.k = x.k)",
+                "UPDATE un AS x SET k = k + 10 WHERE x.b IN (SELECT a FROM sb WHERE sb.k = x.k)",
+                "UPDATE pl AS x SET k = k + 10 WHERE x.b IN (SELECT a FROM sb_nc WHERE sb_nc.k = x.k)",
+            ] {
+                fconn
+                    .execute(dml)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{dml}`: {e}"));
+                rconn
+                    .execute_batch(dml)
+                    .unwrap_or_else(|e| panic!("rusqlite `{dml}`: {e}"));
+            }
+            for (q, stock_rows) in [
+                ("SELECT b, k FROM dun ORDER BY b", 1),
+                ("SELECT b, k FROM dpl ORDER BY b", 2),
+                ("SELECT b, k FROM un ORDER BY b", 3),
+                ("SELECT b, k FROM pl ORDER BY b", 3),
+            ] {
+                let expected =
+                    sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock `{q}`: {e}"));
+                assert_eq!(expected.len(), stock_rows, "stock row count: {q}");
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                if frank != expected {
+                    mismatches.push(format!("{q}\n  frank {frank:?}\n  stock {expected:?}"));
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "bd-5m2jf (file_backed={file_backed}):\n{}",
+                mismatches.join("\n")
+            );
+        }
+    });
+}

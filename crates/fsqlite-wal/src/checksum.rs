@@ -1824,6 +1824,29 @@ pub fn read_wal_frame_checksum(frame_header: &[u8]) -> Result<SqliteWalChecksum>
     })
 }
 
+/// Compute checksum for one WAL frame directly from its header fields and page
+/// payload without reading back through a materialized frame slice (`bd-ih8ak`
+/// Lever 5 v13).
+#[inline]
+#[must_use]
+pub fn compute_wal_frame_checksum_parts(
+    page_number: u32,
+    db_size_if_commit: u32,
+    page_data: &[u8],
+    previous: SqliteWalChecksum,
+    big_endian_checksum_words: bool,
+) -> SqliteWalChecksum {
+    let (x0, x1) = if big_endian_checksum_words {
+        (page_number, db_size_if_commit)
+    } else {
+        (page_number.swap_bytes(), db_size_if_commit.swap_bytes())
+    };
+    let h1 = previous.s1.wrapping_add(x0).wrapping_add(previous.s2);
+    let h2 = previous.s2.wrapping_add(x1).wrapping_add(h1);
+    let (s1, s2) = accumulate_wal_checksum_seeded(page_data, h1, h2, big_endian_checksum_words);
+    SqliteWalChecksum { s1, s2 }
+}
+
 /// Compute checksum for one WAL frame given prior rolling checksum.
 pub fn compute_wal_frame_checksum(
     frame: &[u8],

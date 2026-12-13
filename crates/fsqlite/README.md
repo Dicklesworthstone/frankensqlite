@@ -70,8 +70,9 @@ for the release boundary, existing owners, and validation gates.
 
 Connection and prepared-statement operations are asynchronous. This complete
 program creates the application's runtime, awaits each operation, and closes
-the connection before the runtime exits. `Connection` is `!Send` and `!Sync`;
-keep it on its owning thread.
+the connection before the runtime exits. `Connection` is `Send` but not `Sync`:
+it can move to another thread between operations, and the futures that borrow
+it are not `Send`.
 
 ```rust
 #![recursion_limit = "512"]

@@ -2564,7 +2564,7 @@ mod tests {
             commit_seq_hi: CommitSeq::new(commits),
             durable_segment_epoch: 7,
             lane_count: 1,
-            lane_record_counts: vec![end_frame - start_frame + 1],
+            lane_record_counts: smallvec::smallvec![end_frame - start_frame + 1],
             db_size_pages: db_size,
             page_set_size: u32::try_from(pages.len()).unwrap(),
             wal_frame_payload_digest: digest.finalize(),

@@ -291,3 +291,363 @@ fn optimize_debug_only_bit_and_plain_analyze_control() {
         assert!(frank_stat1_exists(&conn).await, "plain ANALYZE still works");
     });
 }
+
+async fn frank_debug_optimize(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut rows: Vec<String> = frank_rows(conn, sql)
+        .await
+        .iter()
+        .map(|row| cell_text(&row.values()[0]).expect("debug row is text"))
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn rusqlite_debug_optimize(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let mut rows: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    rows.sort();
+    rows
+}
+
+async fn open_pair(file_backed: bool) -> (Option<tempfile::TempDir>, Connection, rusqlite::Connection) {
+    if file_backed {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let f_path = dir.path().join("frank.db").to_string_lossy().into_owned();
+        let r_path = dir.path().join("stock.db");
+        let f = Connection::open(&f_path).await.unwrap();
+        let r = rusqlite::Connection::open(&r_path).unwrap();
+        (Some(dir), f, r)
+    } else {
+        (
+            None,
+            Connection::open(":memory:").await.unwrap(),
+            rusqlite::Connection::open_in_memory().unwrap(),
+        )
+    }
+}
+
+async fn exec_both(f: &Connection, r: &rusqlite::Connection, sql: &str) {
+    f.execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("frank error on `{sql}`: {e:?}"));
+    r.execute_batch(sql)
+        .unwrap_or_else(|e| panic!("stock error on `{sql}`: {e:?}"));
+}
+
+/// bd-yqkh0: `PRAGMA optimize` under the default mask (`0xfffe`) and debug mask
+/// `0x0003` skips index-less tables, `INTEGER PRIMARY KEY`-only tables, empty
+/// indexed tables, and TEMP tables, while selecting indexed, UNIQUE-autoindex,
+/// `WITHOUT ROWID`, and partial-index tables; `0x10000` widens selection to
+/// index-less tables, and execution updates ONLY the selected tables in
+/// `sqlite_stat1`. Verified live against bundled rusqlite in both `:memory:`
+/// and file-backed modes.
+#[test]
+fn bd_yqkh0_optimize_skips_indexless_under_default_and_matches_rusqlite() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let mode = if file_backed { "file" } else { "memory" };
+            let (_dir, f, r) = open_pair(file_backed).await;
+            let setup = "\
+                CREATE TABLE noidx(a INT); INSERT INTO noidx VALUES (1),(2),(3);\
+                CREATE TABLE ipk(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO ipk VALUES (1,'a'),(2,'b'),(3,'c');\
+                CREATE TABLE emptynoidx(a INT);\
+                CREATE TABLE withidx(a INT); CREATE INDEX withidx_a ON withidx(a); INSERT INTO withidx VALUES (1),(2),(3);\
+                CREATE TABLE emptyidx(a INT); CREATE INDEX emptyidx_a ON emptyidx(a);\
+                CREATE TABLE uniq(a INT UNIQUE, b INT); INSERT INTO uniq VALUES (1,10),(2,20),(3,30);\
+                CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; INSERT INTO wr VALUES ('a',1),('b',2),('c',3);\
+                CREATE TABLE wr_empty(k TEXT PRIMARY KEY) WITHOUT ROWID;\
+                CREATE TABLE ptab(a INT, b INT); CREATE INDEX ptab_a ON ptab(a) WHERE b > 0; INSERT INTO ptab VALUES (1,1),(2,1),(3,0),(4,0);\
+                CREATE TEMP TABLE tmptab(a INT); INSERT INTO tmptab VALUES (1),(2),(3);";
+            exec_both(&f, &r, setup).await;
+
+            // Default-style debug mask (0x0003): NO 0x10000 bit.
+            let f_0003 = frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await;
+            let r_0003 = rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)");
+            assert_eq!(f_0003, r_0003, "{mode}: optimize(0x0003) mismatch");
+            assert!(
+                !f_0003.iter().any(|s| s.contains("\"noidx\"")),
+                "{mode}: index-less table must NOT be listed under 0x0003: {f_0003:?}"
+            );
+            assert!(
+                !f_0003.iter().any(|s| s.contains("\"ipk\"")),
+                "{mode}: IPK-only table must NOT be listed under 0x0003: {f_0003:?}"
+            );
+            assert!(
+                !f_0003.iter().any(|s| s.contains("\"emptyidx\"")),
+                "{mode}: empty indexed table must NOT be listed under 0x0003: {f_0003:?}"
+            );
+            assert!(
+                !f_0003.iter().any(|s| s.contains("\"tmptab\"")),
+                "{mode}: TEMP table must NOT be listed under 0x0003: {f_0003:?}"
+            );
+            assert!(
+                f_0003.iter().any(|s| s.contains("\"withidx\"")),
+                "{mode}: non-empty indexed table must be listed under 0x0003"
+            );
+            assert!(
+                f_0003.iter().any(|s| s.contains("\"wr\"")),
+                "{mode}: non-empty WITHOUT ROWID table must be listed under 0x0003"
+            );
+
+            // Widened debug mask (0x10003): includes index-less tables, still skips empty indexed & TEMP.
+            let f_10003 = frank_debug_optimize(&f, "PRAGMA optimize(0x10003)").await;
+            let r_10003 = rusqlite_debug_optimize(&r, "PRAGMA optimize(0x10003)");
+            assert_eq!(f_10003, r_10003, "{mode}: optimize(0x10003) mismatch");
+            assert!(
+                f_10003.iter().any(|s| s.contains("\"noidx\"")),
+                "{mode}: index-less table must be listed under 0x10003"
+            );
+            assert!(
+                !f_10003.iter().any(|s| s.contains("\"emptyidx\"")),
+                "{mode}: empty indexed table must NOT be listed under 0x10003"
+            );
+
+            // PRAGMA temp.optimize(0x10003) is always empty in stock.
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA temp.optimize(0x10003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA temp.optimize(0x10003)"),
+                "{mode}: temp.optimize(0x10003)"
+            );
+
+            // Default `PRAGMA optimize` analyzes ONLY the selected tables (no `noidx` or `ipk`).
+            frank_rows(&f, "PRAGMA optimize").await;
+            r.execute_batch("PRAGMA optimize").unwrap();
+            let f_stat1 = frank_stat1(&f).await;
+            let r_stat1 = rusqlite_stat1(&r);
+            assert_eq!(
+                f_stat1, r_stat1,
+                "{mode}: sqlite_stat1 after default PRAGMA optimize"
+            );
+            assert!(
+                !f_stat1.iter().any(|(tbl, _, _)| tbl == "noidx" || tbl == "ipk"),
+                "{mode}: default PRAGMA optimize must not write index-less tables to sqlite_stat1: {f_stat1:?}"
+            );
+
+            // Immediately after default optimize: 0x0003 is empty; 0x10003 lists only unanalyzed index-less tables.
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                "{mode}: 0x0003 after default optimize"
+            );
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x10003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x10003)"),
+                "{mode}: 0x10003 after default optimize"
+            );
+
+            // `PRAGMA optimize(0x10002)` now analyzes the index-less tables too.
+            frank_rows(&f, "PRAGMA optimize(0x10002)").await;
+            r.execute_batch("PRAGMA optimize(0x10002)").unwrap();
+            assert_eq!(
+                frank_stat1(&f).await,
+                rusqlite_stat1(&r),
+                "{mode}: sqlite_stat1 after PRAGMA optimize(0x10002)"
+            );
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x10003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x10003)"),
+                "{mode}: 0x10003 after 0x10002"
+            );
+        }
+    });
+}
+
+/// bd-yqkh0: `PRAGMA optimize` compares current row counts against `sqlite_stat1`
+/// via SQLite's 10× `LogEst` threshold and per-connection `TF_MaybeReanalyze`
+/// tracking across growth, shrinkage, unique-vs-non-unique queries, and newly
+/// added indexes.
+#[test]
+fn bd_yqkh0_optimize_stat1_growth_and_reanalyze_lifecycle_matches_rusqlite() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let mode = if file_backed { "file" } else { "memory" };
+            let (_dir, f, r) = open_pair(file_backed).await;
+            let setup = "\
+                CREATE TABLE noidx(a INT);\
+                WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10) INSERT INTO noidx SELECT x FROM c;\
+                CREATE TABLE withidx(a INT, b INT);\
+                CREATE INDEX withidx_a ON withidx(a);\
+                INSERT INTO withidx VALUES (1,10),(2,20),(3,30);\
+                CREATE TABLE uq(a INT UNIQUE, b INT);\
+                INSERT INTO uq VALUES (1,10),(2,20),(3,30);\
+                CREATE TABLE uq2(a INT, b INT, c INT, UNIQUE(a, b));\
+                INSERT INTO uq2 VALUES (1,1,10),(2,2,20),(3,3,30);";
+            exec_both(&f, &r, setup).await;
+
+            // Analyze all tables once via 0x10002 so every table has a stat1 baseline.
+            frank_rows(&f, "PRAGMA optimize(0x10002)").await;
+            r.execute_batch("PRAGMA optimize(0x10002)").unwrap();
+            assert_eq!(frank_stat1(&f).await, rusqlite_stat1(&r), "{mode}: baseline stat1");
+
+            // Modest growth (<10x): 3->6 on withidx, 10->50 on noidx.
+            exec_both(
+                &f,
+                &r,
+                "INSERT INTO withidx VALUES (4,40),(5,50),(6,60);\
+                 WITH RECURSIVE c(x) AS (SELECT 11 UNION ALL SELECT x + 1 FROM c WHERE x < 50) INSERT INTO noidx SELECT x FROM c;",
+            )
+            .await;
+            // Query withidx via its non-unique index (sets TF_MaybeReanalyze).
+            let _ = frank_rows(&f, "SELECT b FROM withidx WHERE a = 1").await;
+            let _: i64 = r
+                .query_row("SELECT b FROM withidx WHERE a = 1", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                "{mode}: <10x growth must not reanalyze under 0x0003"
+            );
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x10003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x10003)"),
+                "{mode}: <10x growth must not reanalyze under 0x10003"
+            );
+
+            // >10x growth across all four tables.
+            exec_both(
+                &f,
+                &r,
+                "WITH RECURSIVE c(x) AS (SELECT 7 UNION ALL SELECT x + 1 FROM c WHERE x < 66) INSERT INTO withidx SELECT x, x * 10 FROM c;\
+                 WITH RECURSIVE c(x) AS (SELECT 4 UNION ALL SELECT x + 1 FROM c WHERE x < 66) INSERT INTO uq SELECT x, x * 10 FROM c;\
+                 WITH RECURSIVE c(x) AS (SELECT 4 UNION ALL SELECT x + 1 FROM c WHERE x < 66) INSERT INTO uq2 SELECT x, x, x * 10 FROM c;\
+                 WITH RECURSIVE c(x) AS (SELECT 51 UNION ALL SELECT x + 1 FROM c WHERE x < 120) INSERT INTO noidx SELECT x FROM c;",
+            )
+            .await;
+
+            // Only `withidx` was queried via a non-unique index so far.
+            let f_after_growth = frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await;
+            let r_after_growth = rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)");
+            assert_eq!(
+                f_after_growth, r_after_growth,
+                "{mode}: >10x growth under 0x0003 (only queried non-unique table)"
+            );
+            assert_eq!(
+                f_after_growth,
+                vec!["ANALYZE \"main\".\"withidx\"".to_owned()],
+                "{mode}: stock control for >10x growth under 0x0003"
+            );
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x10003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x10003)"),
+                "{mode}: >10x growth under 0x10003 lists all 4 tables"
+            );
+
+            // Full-key lookups on unique indexes do NOT set TF_MaybeReanalyze.
+            let _ = frank_rows(&f, "SELECT b FROM uq WHERE a = 5").await;
+            let _: i64 = r
+                .query_row("SELECT b FROM uq WHERE a = 5", [], |row| row.get(0))
+                .unwrap();
+            let _ = frank_rows(&f, "SELECT c FROM uq2 WHERE a = 5 AND b = 5").await;
+            let _: i64 = r
+                .query_row("SELECT c FROM uq2 WHERE a = 5 AND b = 5", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                "{mode}: unique full-key queries must not mark TF_MaybeReanalyze"
+            );
+
+            // Prefix lookup on composite unique index DOES set TF_MaybeReanalyze.
+            let _ = frank_rows(&f, "SELECT c FROM uq2 WHERE a = 5").await;
+            let _: i64 = r
+                .query_row("SELECT c FROM uq2 WHERE a = 5", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                "{mode}: composite unique prefix marks uq2"
+            );
+
+            // Adding a new unanalyzed index on `uq` marks it immediately under 0x0003.
+            exec_both(&f, &r, "CREATE INDEX uq_b ON uq(b);").await;
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                "{mode}: new unanalyzed index triggers 0x0003"
+            );
+
+            // Default `PRAGMA optimize` refreshes uq/uq2/withidx while leaving `noidx` untouched at 10.
+            frank_rows(&f, "PRAGMA optimize").await;
+            r.execute_batch("PRAGMA optimize").unwrap();
+            assert_eq!(
+                frank_stat1(&f).await,
+                rusqlite_stat1(&r),
+                "{mode}: stat1 after selective default re-optimize"
+            );
+
+            // Emptying a 66-row analyzed table (>10x shrink) triggers re-analyze and drops its stat1 row.
+            exec_both(&f, &r, "DELETE FROM withidx;").await;
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                "{mode}: emptying 66-row analyzed table triggers 0x0003"
+            );
+            frank_rows(&f, "PRAGMA optimize").await;
+            r.execute_batch("PRAGMA optimize").unwrap();
+            assert_eq!(
+                frank_stat1(&f).await,
+                rusqlite_stat1(&r),
+                "{mode}: stat1 after re-optimizing emptied table"
+            );
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                "{mode}: 0x0003 empty after re-optimizing emptied table"
+            );
+        }
+    });
+}
+
+/// bd-yqkh0: A database containing ONLY index-less tables must neither list
+/// them under `0x0003` nor create `sqlite_stat1` under default `PRAGMA optimize`,
+/// while `PRAGMA optimize(0x10002)` materializes `sqlite_stat1` matching stock.
+#[test]
+fn bd_yqkh0_optimize_only_indexless_does_not_create_stat1_under_default() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let mode = if file_backed { "file" } else { "memory" };
+            let (_dir, f, r) = open_pair(file_backed).await;
+            exec_both(
+                &f,
+                &r,
+                "CREATE TABLE only_noidx(a INT); INSERT INTO only_noidx VALUES (1),(2),(3);",
+            )
+            .await;
+
+            assert_eq!(
+                frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await,
+                rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                "{mode}: only_noidx under 0x0003"
+            );
+            frank_rows(&f, "PRAGMA optimize").await;
+            r.execute_batch("PRAGMA optimize").unwrap();
+            assert_eq!(
+                frank_stat1_exists(&f).await,
+                rusqlite_stat1_exists(&r),
+                "{mode}: default optimize must not create sqlite_stat1 for index-less-only DB"
+            );
+            assert!(
+                !frank_stat1_exists(&f).await,
+                "{mode}: sqlite_stat1 must stay absent"
+            );
+
+            frank_rows(&f, "PRAGMA optimize(0x10002)").await;
+            r.execute_batch("PRAGMA optimize(0x10002)").unwrap();
+            assert!(
+                frank_stat1_exists(&f).await && rusqlite_stat1_exists(&r),
+                "{mode}: 0x10002 creates sqlite_stat1"
+            );
+            assert_eq!(
+                frank_stat1(&f).await,
+                rusqlite_stat1(&r),
+                "{mode}: stat1 after 0x10002"
+            );
+        }
+    });
+}

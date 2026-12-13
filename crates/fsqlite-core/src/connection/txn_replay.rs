@@ -118,7 +118,11 @@ pub(super) enum TxnReplayMode {
 #[derive(Default)]
 pub(super) struct TxnReplayState {
     mode: Cell<TxnReplayMode>,
-    log: RefCell<Option<TxnReplayLog>>,
+    /// Reusable transaction replay buffer; `log.active` tracks whether it holds
+    /// an active recording so steady-state `BEGIN ... COMMIT` transactions reuse
+    /// `entries`, `rowid_reads`, and `sql_arena` heap capacity without per-call
+    /// `Arc<str>` allocations (bd-ih8ak).
+    log: RefCell<TxnReplayLog>,
     /// Depth of public SQL calls in progress; only the outermost one records.
     call_depth: Cell<u32>,
     /// A refused transaction is being replayed: nothing records or poisons.
@@ -138,7 +142,7 @@ pub(super) struct TxnReplayState {
     evidence_original: RefCell<Option<Vec<CommitEvidence>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ChangeCounters {
     last_changes: usize,
     total_changes: usize,
@@ -146,13 +150,51 @@ struct ChangeCounters {
     trigger_step_changes: usize,
 }
 
+#[derive(Default)]
 struct TxnReplayLog {
+    active: bool,
     begin_counters: ChangeCounters,
     schema_generation: u64,
+    sql_arena: String,
     entries: Vec<ReplayEntry>,
     /// `(entry index, value)`: `last_insert_rowid()` was read through the API
     /// after `index` calls had completed.
     rowid_reads: Vec<(usize, i64)>,
+}
+
+const REPLAY_SQL_ARENA_RETAIN_CAP: usize = 64 * 1024;
+const REPLAY_ENTRIES_RETAIN_CAP: usize = 256;
+
+impl TxnReplayLog {
+    fn reset_inactive(&mut self) {
+        self.active = false;
+        self.entries.clear();
+        self.sql_arena.clear();
+        self.rowid_reads.clear();
+        if self.sql_arena.capacity() > REPLAY_SQL_ARENA_RETAIN_CAP {
+            self.sql_arena.shrink_to(REPLAY_SQL_ARENA_RETAIN_CAP);
+        }
+        if self.entries.capacity() > REPLAY_ENTRIES_RETAIN_CAP {
+            self.entries.shrink_to(REPLAY_ENTRIES_RETAIN_CAP);
+        }
+        if self.rowid_reads.capacity() > REPLAY_ENTRIES_RETAIN_CAP {
+            self.rowid_reads.shrink_to(REPLAY_ENTRIES_RETAIN_CAP);
+        }
+    }
+
+    fn start_recording(&mut self, begin_counters: ChangeCounters, schema_generation: u64) {
+        self.entries.clear();
+        self.sql_arena.clear();
+        self.rowid_reads.clear();
+        self.begin_counters = begin_counters;
+        self.schema_generation = schema_generation;
+        self.active = true;
+    }
+
+    #[inline]
+    fn entry_sql(&self, call: &ReplayCall) -> &str {
+        &self.sql_arena[call.sql_start..call.sql_end]
+    }
 }
 
 /// The public method a recorded call went through.
@@ -195,7 +237,14 @@ impl ReplayCallKind {
 
 struct ReplayCall {
     kind: ReplayCallKind,
-    sql: Rc<str>,
+    sql_start: usize,
+    sql_end: usize,
+    params: Vec<SqliteValue>,
+}
+
+struct CommitReplayCall {
+    kind: ReplayCallKind,
+    sql: Arc<str>,
     params: Vec<SqliteValue>,
 }
 
@@ -291,6 +340,12 @@ impl ReplayOutput for () {
 }
 
 fn rows_outcome(rows: &[Row]) -> Option<ReplayOutcome> {
+    if rows.is_empty() {
+        return Some(ReplayOutcome::Rows {
+            count: 0,
+            digest: 0,
+        });
+    }
     (rows.len() <= REPLAY_MAX_ROWS_PER_CALL).then(|| ReplayOutcome::Rows {
         count: rows.len(),
         digest: digest_rows(rows),
@@ -355,11 +410,12 @@ fn digest_rows(rows: &[Row]) -> u128 {
 /// whitespace and one trailing semicolon allowed, case ignored. Anything else
 /// (comments, extra spaces, a second statement) does not count.
 fn sql_is_lone(sql: &str, forms: &[&str]) -> bool {
-    let body = sql.trim_matches(|c: char| c.is_ascii_whitespace());
-    let body = body
-        .strip_suffix(';')
-        .unwrap_or(body)
-        .trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let body = sql.trim_ascii();
+    let body = body.strip_suffix(';').unwrap_or(body).trim_ascii_end();
+    // Longest recognized form is `"COMMIT TRANSACTION"` (18 bytes).
+    if body.len() > 18 {
+        return false;
+    }
     forms.iter().any(|form| body.eq_ignore_ascii_case(form))
 }
 
@@ -464,14 +520,14 @@ impl Connection {
 
     fn txn_replay_reset(&self) {
         self.txn_replay.mode.set(TxnReplayMode::Idle);
-        self.txn_replay.log.borrow_mut().take();
+        self.txn_replay.log.borrow_mut().reset_inactive();
     }
 
     /// Stop recording this transaction: it will be refused, not replayed.
     pub(super) fn txn_replay_poison(&self) {
         if self.txn_replay.mode.get() == TxnReplayMode::Recording {
             self.txn_replay.mode.set(TxnReplayMode::Poisoned);
-            self.txn_replay.log.borrow_mut().take();
+            self.txn_replay.log.borrow_mut().reset_inactive();
         }
     }
 
@@ -527,16 +583,14 @@ impl Connection {
         } else if self.func_registry.borrow().has_application_functions() {
             TxnReplayMode::Poisoned
         } else {
-            *self.txn_replay.log.borrow_mut() = Some(TxnReplayLog {
-                begin_counters: self.change_counters(),
-                schema_generation: self.schema_generation.get(),
-                entries: Vec::new(),
-                rowid_reads: Vec::new(),
-            });
+            self.txn_replay
+                .log
+                .borrow_mut()
+                .start_recording(self.change_counters(), self.schema_generation.get());
             TxnReplayMode::Recording
         };
         if mode != TxnReplayMode::Recording {
-            self.txn_replay.log.borrow_mut().take();
+            self.txn_replay.log.borrow_mut().reset_inactive();
         }
         self.txn_replay.mode.set(mode);
     }
@@ -548,8 +602,15 @@ impl Connection {
             .set(self.txn_replay.refused_commit_endings.get().wrapping_add(1));
     }
 
+    /// Whether a replayable lone COMMIT is currently buffering commit evidence.
+    #[inline]
+    pub(super) fn is_collecting_commit_evidence(&self) -> bool {
+        self.txn_replay.collecting_evidence.get()
+    }
+
     /// bd-7dxmt: record one piece of commit evidence, or collect it while a
     /// lone COMMIT that may be replayed is running (see [`CommitEvidence`]).
+    #[inline]
     pub(super) fn commit_evidence(&self, item: CommitEvidence) {
         if self.txn_replay.collecting_evidence.get() {
             self.txn_replay.evidence.borrow_mut().push(item);
@@ -558,6 +619,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     fn apply_commit_evidence(&self, item: CommitEvidence) {
         match item {
             CommitEvidence::BusySnapshotConflict => {
@@ -664,13 +726,12 @@ impl Connection {
         }
         let full = {
             let mut log = self.txn_replay.log.borrow_mut();
-            match log.as_mut() {
-                Some(log) if log.rowid_reads.len() < REPLAY_MAX_ROWID_READS => {
-                    let at = log.entries.len();
-                    log.rowid_reads.push((at, value));
-                    false
-                }
-                _ => true,
+            if log.active && log.rowid_reads.len() < REPLAY_MAX_ROWID_READS {
+                let at = log.entries.len();
+                log.rowid_reads.push((at, value));
+                false
+            } else {
+                true
             }
         };
         if full {
@@ -811,9 +872,9 @@ impl Connection {
                 && let Some(log) = self.txn_replay_take_replayable_log()
                 && let Err(refusal) = result
             {
-                let commit_call = ReplayCall {
+                let commit_call = CommitReplayCall {
                     kind,
-                    sql: Rc::from(sql),
+                    sql: Arc::from(sql),
                     params: params.to_vec(),
                 };
                 let started = scope.started.unwrap_or_else(Instant::now);
@@ -863,22 +924,25 @@ impl Connection {
         let recorded = match T::outcome(&result) {
             Some(outcome) => {
                 let mut log = self.txn_replay.log.borrow_mut();
-                match log.as_mut() {
-                    Some(log)
-                        if log.entries.len() < REPLAY_MAX_ENTRIES
-                            && log.schema_generation == self.schema_generation.get() =>
-                    {
-                        log.entries.push(ReplayEntry {
-                            call: ReplayCall {
-                                kind,
-                                sql: Rc::from(sql),
-                                params: params.to_vec(),
-                            },
-                            outcome,
-                        });
-                        true
-                    }
-                    _ => false,
+                if log.active
+                    && log.entries.len() < REPLAY_MAX_ENTRIES
+                    && log.schema_generation == self.schema_generation.get()
+                {
+                    let sql_start = log.sql_arena.len();
+                    log.sql_arena.push_str(sql);
+                    let sql_end = log.sql_arena.len();
+                    log.entries.push(ReplayEntry {
+                        call: ReplayCall {
+                            kind,
+                            sql_start,
+                            sql_end,
+                            params: params.to_vec(),
+                        },
+                        outcome,
+                    });
+                    true
+                } else {
+                    false
                 }
             }
             None => false,
@@ -896,7 +960,12 @@ impl Connection {
             return None;
         }
         self.txn_replay.mode.set(TxnReplayMode::Idle);
-        let log = self.txn_replay.log.borrow_mut().take()?;
+        let mut slot = self.txn_replay.log.borrow_mut();
+        if !slot.active {
+            return None;
+        }
+        let log = std::mem::take(&mut *slot);
+        drop(slot);
         if self.func_registry.borrow().has_application_functions() {
             return None;
         }
@@ -907,12 +976,12 @@ impl Connection {
     /// through.
     fn run_replay_call<'a>(
         &'a self,
-        call: &'a ReplayCall,
+        kind: ReplayCallKind,
+        sql: &'a str,
+        params: &'a [SqliteValue],
     ) -> Pin<Box<dyn Future<Output = Result<ReplayValue>> + 'a>> {
         Box::pin(async move {
-            let sql = call.sql.as_ref();
-            let params = call.params.as_slice();
-            match call.kind {
+            match kind {
                 ReplayCallKind::Query => self.query(sql).await.map(ReplayValue::Rows),
                 ReplayCallKind::QueryWithParams => self
                     .query_with_params(sql, params)
@@ -1007,7 +1076,7 @@ impl Connection {
         &self,
         cx: &Cx,
         log: &TxnReplayLog,
-        commit_call: &ReplayCall,
+        commit_call: &CommitReplayCall,
     ) -> ReplayAttempt {
         self.restore_change_counters(log.begin_counters);
         if let Err(error) =
@@ -1030,7 +1099,13 @@ impl Connection {
                 self.replay_rollback(cx).await;
                 return ReplayAttempt::Diverged;
             }
-            let result = self.run_replay_call(&entry.call).await;
+            let result = self
+                .run_replay_call(
+                    entry.call.kind,
+                    log.entry_sql(&entry.call),
+                    entry.call.params.as_slice(),
+                )
+                .await;
             if value_outcome(&result).as_ref() != Some(&entry.outcome) {
                 let transient = matches!(&result, Err(error) if error.is_transient());
                 self.replay_rollback(cx).await;
@@ -1048,7 +1123,14 @@ impl Connection {
             self.replay_rollback(cx).await;
             return ReplayAttempt::Diverged;
         }
-        match self.run_replay_call(commit_call).await {
+        match self
+            .run_replay_call(
+                commit_call.kind,
+                commit_call.sql.as_ref(),
+                commit_call.params.as_slice(),
+            )
+            .await
+        {
             Ok(value) => ReplayAttempt::Committed(value),
             Err(error) if self.in_transaction.get() => {
                 self.replay_rollback(cx).await;
@@ -1075,7 +1157,7 @@ impl Connection {
     async fn replay_refused_transaction(
         &self,
         log: TxnReplayLog,
-        commit_call: ReplayCall,
+        commit_call: CommitReplayCall,
         mut refusal: FrankenError,
         started: Instant,
     ) -> Result<ReplayValue> {

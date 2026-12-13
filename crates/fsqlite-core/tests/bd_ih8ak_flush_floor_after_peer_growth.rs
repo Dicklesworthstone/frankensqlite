@@ -24,12 +24,17 @@
 //! while the connections are live: an in-process stock connection cannot see
 //! their locks and would checkpoint the WAL away under them.
 
+use std::process::Command;
+
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
 
 const SEED_ROWS: i64 = 2_000;
 const PEER_ROWS_PER_ROUND: i64 = 400;
 const ROUNDS: i64 = 4;
+const GROWER_DB_ENV: &str = "FSQLITE_BD_IH8AK_GROWER_DB";
+const GROWER_FIRST_ID_ENV: &str = "FSQLITE_BD_IH8AK_GROWER_FIRST_ID";
+const CROSS_PROCESS_TEST: &str = "process_floor_is_not_reused_after_another_process_grows_the_file";
 
 async fn open(path: &str) -> Connection {
     let conn = Connection::open(path).await.expect("open");
@@ -176,6 +181,133 @@ fn stale_writer_with_a_remembered_floor_commits_after_peer_growth() {
                 SEED_ROWS + ROUNDS * PEER_ROWS_PER_ROUND,
                 3 + ROUNDS,
                 2 * ROUNDS
+            ),
+            "after both connections close"
+        );
+    });
+}
+
+/// bd-w4pr1.7: a flusher takes the floor of the last flush any connection of
+/// its process published, not only its own, while that flush's WAL-index
+/// header is still the published one. Another process's commit is the
+/// publication that floor knows nothing about. Here B's flush is the last one
+/// in this process, A begins, and a separate process grows the file and
+/// commits; A then commits a write to an existing page. Only the header check
+/// sends A back to the files for the other process's size: a process floor
+/// taken without it would certify B's smaller size, which the append gate
+/// refuses (or, past it, would cut the other process's rows off).
+#[test]
+fn process_floor_is_not_reused_after_another_process_grows_the_file() {
+    if let Some(path) = std::env::var_os(GROWER_DB_ENV) {
+        let path = path.to_str().expect("utf-8 path").to_owned();
+        let first_id: i64 = std::env::var(GROWER_FIRST_ID_ENV)
+            .expect("grower first id")
+            .parse()
+            .expect("numeric first id");
+        asupersync::test_utils::run_test(|| async {
+            let grower = open(&path).await;
+            grower.execute("BEGIN").await.expect("grower begin");
+            for id in first_id..first_id + PEER_ROWS_PER_ROUND {
+                grower
+                    .execute(&format!(
+                        "INSERT INTO t(id, v, pad) VALUES ({id}, -1, '{}')",
+                        "z".repeat(200)
+                    ))
+                    .await
+                    .expect("grower row");
+            }
+            grower.execute("COMMIT").await.expect("grower commit");
+            drop(grower);
+        });
+        return;
+    }
+
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("process_floor.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        a.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)")
+            .await
+            .expect("ddl");
+        a.execute("BEGIN").await.expect("seed begin");
+        for id in 1..=SEED_ROWS {
+            a.execute(&format!(
+                "INSERT INTO t(id, v, pad) VALUES ({id}, 0, '{}')",
+                "x".repeat(200)
+            ))
+            .await
+            .expect("seed row");
+        }
+        a.execute("COMMIT").await.expect("seed commit");
+
+        let b = open(&path).await;
+        let mut next_id = SEED_ROWS + 1;
+        for round in 1..=ROUNDS {
+            // B's flush is the last one this process publishes before A's.
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 2")
+                .await
+                .expect("b autocommit update");
+
+            a.execute("BEGIN CONCURRENT").await.expect("a begin");
+            a.execute("UPDATE t SET v = v + 1 WHERE id = 1")
+                .await
+                .expect("a writes an existing page");
+
+            let grower = Command::new(std::env::current_exe().expect("current_exe"))
+                .args([CROSS_PROCESS_TEST, "--exact", "--nocapture", "--test-threads=1"])
+                .env(GROWER_DB_ENV, &path)
+                .env(GROWER_FIRST_ID_ENV, next_id.to_string())
+                .output()
+                .expect("run the growing process");
+            assert!(
+                grower.status.success(),
+                "round {round}: growing process failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&grower.stdout),
+                String::from_utf8_lossy(&grower.stderr)
+            );
+            next_id += PEER_ROWS_PER_ROUND;
+
+            a.execute("COMMIT").await.expect(
+                "a disjoint existing-page writer must commit after another process's growth",
+            );
+
+            let expected_rows = SEED_ROWS + round * PEER_ROWS_PER_ROUND;
+            for (name, conn) in [("A", &a), ("B", &b)] {
+                assert_eq!(
+                    scalar(conn, "SELECT count(*) FROM t").await,
+                    expected_rows,
+                    "round {round}: {name} sees every row of the other process"
+                );
+                assert_eq!(
+                    scalar(conn, "SELECT v FROM t WHERE id = 1").await,
+                    round,
+                    "round {round}: {name} reads A's commit once"
+                );
+                assert_eq!(
+                    scalar(conn, "SELECT v FROM t WHERE id = 2").await,
+                    round,
+                    "round {round}: {name} reads B's commit once"
+                );
+            }
+            assert_eq!(
+                text(&a, "PRAGMA integrity_check").await,
+                "ok",
+                "round {round}: integrity_check"
+            );
+        }
+
+        drop(b);
+        drop(a);
+        assert_eq!(
+            stock_view(&path),
+            (
+                "ok".to_owned(),
+                SEED_ROWS + ROUNDS * PEER_ROWS_PER_ROUND,
+                ROUNDS,
+                ROUNDS
             ),
             "after both connections close"
         );

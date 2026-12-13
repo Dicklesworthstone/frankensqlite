@@ -42,8 +42,11 @@ pub use cracking::{
 };
 pub use cursor::{
     BtCursor, CursorPositionStamp, IndexRecordOrder, IndexRecordSortKey, IndexSortKeySpec,
-    LeadingSortCollation, MemPageStore, PageReader, PageWriter, TableAppendHint, TableLeafGapHint,
-    TeardownTask, TransactionPageIo,
+    LeadingSortCollation, MemPageStore, PageReader, PageWriter, RightmostLeafAppendOutcome,
+    TableAppendHint, TableLeafGapHint, TeardownTask, TransactionPageIo,
+    try_append_cached_table_leaf_hint_sync, try_append_known_last_rowid_table_leaf_hint_sync,
+    try_append_prevalidated_table_leaf_sync, try_append_resident_rightmost_leaf_sync,
+    try_append_resident_rightmost_leaf_with_path_sync,
 };
 pub use instrumentation::{
     BtreeCopyProfileSnapshot, BtreeLeafReuseSnapshot, BtreeMetricsSnapshot, BtreeOpType,

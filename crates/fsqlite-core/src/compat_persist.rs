@@ -54,7 +54,8 @@ use crate::connection::{
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 use crate::connection::{
     JoinEvalCollationContext, JoinEvalCollationContextGuard, eval_join_expr, is_sqlite_truthy,
-    qualified_unique_constraint_label, unshadowed_hidden_rowid_alias,
+    qualified_unique_constraint_label, table_row_declared_blob_columns,
+    unshadowed_hidden_rowid_alias,
 };
 use fsqlite_types::{
     DATABASE_HEADER_SIZE, DatabaseHeader, PageNumber, PageSize,
@@ -1877,9 +1878,13 @@ where
                             column_collations.push(None);
                             column_affinities.push(fsqlite_types::TypeAffinity::Integer);
                         }
+                        // bd-69fkp: a typeless column is declared BLOB here, so it
+                        // compares with a TEXT column unconverted, as VDBE writers do.
                         Some(JoinEvalCollationContextGuard::push(
                             JoinEvalCollationContext {
-                                declared_json_keys: HashSet::new(),
+                                declared_json_keys: table_row_declared_blob_columns(
+                                    &column_affinities,
+                                ),
                                 column_collations,
                                 column_affinities,
                                 using_column_projections: HashMap::new(),
@@ -2685,6 +2690,50 @@ fn quote_identifier(identifier: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// A column's declared type as a rebuilt `CREATE TABLE` writes it: as is
+/// when a column definition reads it back as the same declared type,
+/// otherwise as one double-quoted name, which always reads back as its text
+/// (bd-v41ro). The declared type is dequoted (`"x""y"` declares `x"y`), so
+/// written as is it may not even parse.
+pub(crate) fn declared_type_sql(declared: &str) -> std::borrow::Cow<'_, str> {
+    let probe = format!("CREATE TABLE t(c {declared})");
+    let (statements, errors) = Parser::from_sql(&probe).parse_all();
+    let reads_back = errors.is_empty()
+        && matches!(
+            statements.as_slice(),
+            [Statement::CreateTable(create)] if matches!(
+                &create.body,
+                CreateTableBody::Columns { columns, constraints }
+                    if constraints.is_empty()
+                        && matches!(
+                            columns.as_slice(),
+                            [column] if column.constraints.is_empty()
+                                && column
+                                    .type_name
+                                    .as_ref()
+                                    .and_then(fsqlite_ast::TypeName::declared_type)
+                                    .as_deref()
+                                    == Some(declared)
+                        )
+            )
+        );
+    if reads_back {
+        std::borrow::Cow::Borrowed(declared)
+    } else {
+        std::borrow::Cow::Owned(quote_identifier(declared))
+    }
+}
+
+/// The affinity character `sqlite3AddColumn` gives a column with this
+/// declared type: `sqlite3AffinityType` of the declared text (so `""` is
+/// NUMERIC and `"x"INT`, declaring `x`, is not INTEGER), or BLOB when the
+/// column has none (bd-v41ro).
+pub(crate) fn declared_type_affinity(declared: Option<&str>) -> char {
+    declared.map_or('A', |declared| {
+        char::from(fsqlite_types::TypeAffinity::from_type_name(declared) as u8)
+    })
+}
+
 fn append_fk_reference_clause(sql: &mut String, fk: &FkDef) {
     use std::fmt::Write as _;
 
@@ -2749,7 +2798,7 @@ where
         }
         sql.push_str(&quote_identifier(&col.name));
         if let Some(type_kw) = col.type_name.as_deref() {
-            let _ = write!(sql, " {type_kw}");
+            let _ = write!(sql, " {}", declared_type_sql(type_kw));
         }
         if col.is_ipk {
             sql.push_str(" PRIMARY KEY");
@@ -3400,7 +3449,6 @@ pub fn parse_columns_from_create_sql(sql: &str) -> Vec<ColumnInfo> {
             let (name, remainder) = parse_column_name_and_remainder(&col_def)?;
             let tokens: Vec<&str> = remainder.split_whitespace().collect();
             let type_decl = extract_type_declaration(&tokens);
-            let affinity = type_to_affinity(&type_decl);
             let keyword_tokens = unquoted_sql_keyword_tokens(remainder);
             let has_primary_key =
                 unquoted_tokens_contain_phrase(&keyword_tokens, &["PRIMARY", "KEY"]);
@@ -3419,6 +3467,7 @@ pub fn parse_columns_from_create_sql(sql: &str) -> Vec<ColumnInfo> {
             } else {
                 Some(type_decl)
             };
+            let affinity = declared_type_affinity(type_name.as_deref());
             let strict_type = if is_strict {
                 type_name
                     .as_deref()
@@ -3620,11 +3669,7 @@ pub(crate) fn autoincrement_from_create_table_statement(create: &CreateTableStat
         return false;
     };
     columns.iter().any(|col| {
-        let is_integer = col
-            .type_name
-            .as_ref()
-            .is_some_and(|tn| tn.name.eq_ignore_ascii_case("INTEGER"));
-        is_integer
+        column_def_is_exact_integer(col)
             && col.constraints.iter().any(|constraint| {
                 matches!(
                     &constraint.kind,
@@ -3868,10 +3913,11 @@ pub(crate) fn format_default_value(dv: &DefaultValue) -> String {
 /// grouping parentheses, so a slice that does not reparse to the same
 /// expression falls back to the AST rendering. The stored text is also
 /// re-parsed to evaluate INSERT defaults, so it must read back as the same
-/// value: an unparenthesized identifier spelling of a string default
-/// (`DEFAULT "dq"`, `DEFAULT dq`, `DEFAULT [dq]`) is kept as written, as stock
-/// reports it, because every DEFAULT evaluator reads a lone identifier as that
-/// string (stock's `DEFAULT id` production).
+/// value: an unparenthesized identifier or keyword spelling of a string
+/// default (`DEFAULT "dq"`, `DEFAULT dq`, `DEFAULT [dq]`, `DEFAULT Key`) is
+/// kept as written, as stock reports it, because every DEFAULT evaluator reads
+/// such a lone operand as that string through
+/// `fsqlite_parser::default_id_spelling` (stock's `DEFAULT id` production).
 pub(crate) fn default_value_source_text(dv: &DefaultValue, sql: &str) -> String {
     let (DefaultValue::Expr(expr) | DefaultValue::ParenExpr(expr)) = dv;
     let span = expr.span();
@@ -3887,26 +3933,14 @@ pub(crate) fn default_value_source_text(dv: &DefaultValue, sql: &str) -> String 
     format_default_value(dv)
 }
 
-/// Whether `text` is a single identifier token (bare, `"..."`, `[...]` or
-/// `` `...` ``) naming exactly the string literal `expr`.
+/// Whether `text` is one `DEFAULT id` operand (an identifier, bare, `"..."`,
+/// `[...]` or `` `...` ``, or a keyword stock reads as an ID, such as `abort`
+/// or `Key`) spelling exactly the string literal `expr` (bd-zmt2x).
 fn is_identifier_spelling_of(text: &str, expr: &Expr) -> bool {
     let Expr::Literal(Literal::String(value), _) = expr else {
         return false;
     };
-    let tokens = fsqlite_parser::Lexer::tokenize(text);
-    match tokens.as_slice() {
-        [token, rest @ ..] => {
-            rest.iter()
-                .all(|token| matches!(token.kind, fsqlite_parser::TokenKind::Eof))
-                && matches!(
-                    &token.kind,
-                    fsqlite_parser::TokenKind::Id(name)
-                        | fsqlite_parser::TokenKind::QuotedId(name, _)
-                        if **name == **value
-                )
-        }
-        [] => false,
-    }
+    fsqlite_parser::default_id_spelling(text).is_some_and(|spelling| spelling == **value)
 }
 
 fn indexed_column_name(indexed_column: &fsqlite_ast::IndexedColumn) -> Option<&str> {
@@ -4245,11 +4279,13 @@ pub(crate) fn columns_from_create_table_statement(
             .iter()
             .enumerate()
             .map(|(index, col)| {
-                let affinity = col
+                // The declared type as SQLite records it, and the affinity
+                // it gives the column (bd-v41ro).
+                let type_name = col
                     .type_name
                     .as_ref()
-                    .map_or('A', |type_name| type_to_affinity(&type_name.name));
-                let type_name = col.type_name.as_ref().map(std::string::ToString::to_string);
+                    .and_then(fsqlite_ast::TypeName::declared_type);
+                let affinity = declared_type_affinity(type_name.as_deref());
                 let is_ipk = rowid_col_idx.is_some_and(|rowid_index| rowid_index == index);
                 let notnull = column_has_not_null_constraint(create, col, is_ipk);
                 let has_primary_key = col.constraints.iter().any(|constraint| {
@@ -4269,8 +4305,9 @@ pub(crate) fn columns_from_create_table_statement(
                         _ => None,
                     });
                 let strict_type = if create.strict {
-                    type_name
-                        .as_deref()
+                    col.type_name
+                        .as_ref()
+                        .and_then(fsqlite_ast::TypeName::standard_type)
                         .and_then(StrictColumnType::from_type_name)
                 } else {
                     None
@@ -4938,24 +4975,6 @@ fn extract_default_value(remainder: &str) -> Option<String> {
         None
     } else {
         Some(token.to_owned())
-    }
-}
-
-/// Map a SQL type keyword to an affinity character.
-fn type_to_affinity(type_str: &str) -> char {
-    // SQLite affinity rules (section 3.1 of datatype3.html):
-    // Priority: INT > TEXT/CHAR/CLOB > BLOB/empty > REAL/FLOA/DOUB > NUMERIC
-    let upper = type_str.to_uppercase();
-    if upper.contains("INT") {
-        'D' // INTEGER affinity
-    } else if upper.contains("TEXT") || upper.contains("CHAR") || upper.contains("CLOB") {
-        'B' // TEXT affinity
-    } else if upper.contains("BLOB") || upper.is_empty() {
-        'A' // BLOB (none) affinity
-    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
-        'E' // REAL affinity
-    } else {
-        'C' // NUMERIC affinity
     }
 }
 
@@ -6104,6 +6123,58 @@ PRAGMA integrity_check;
         assert!(sql.contains("\"name\" VARCHAR(255)"), "{sql}");
     }
 
+    /// bd-v41ro: a rebuilt CREATE TABLE writes each declared type so that it
+    /// reads back as that declared type.
+    #[test]
+    fn test_declared_type_sql_reads_back() {
+        let bare = [
+            "INTEGER",
+            "VARCHAR ( 3 )",
+            "DECIMAL(10,2)",
+            "My Type",
+            "INT/*c*/EGER",
+            "NUMERIC(+1, -2)",
+        ];
+        let quoted = [
+            ("x\"y", "\"x\"\"y\""),
+            ("it's", "\"it's\""),
+            ("x y](1,2", "\"x y](1,2\""),
+            ("PRIMARY", "\"PRIMARY\""),
+            (" INT", "\" INT\""),
+            ("", "\"\""),
+            ("ABCDEFGHIJ ALWAYS", "\"ABCDEFGHIJ ALWAYS\""),
+            ("INT GENERATED/*c*/", "\"INT GENERATED/*c*/\""),
+        ];
+        for declared in bare {
+            assert!(
+                matches!(declared_type_sql(declared), std::borrow::Cow::Borrowed(text) if text == declared),
+                "{declared:?} should be written as is"
+            );
+        }
+        for (declared, written) in quoted {
+            assert_eq!(declared_type_sql(declared), written, "{declared:?}");
+        }
+        for declared in bare
+            .into_iter()
+            .chain(quoted.iter().map(|(declared, _)| *declared))
+        {
+            let sql = format!("CREATE TABLE t(c {})", declared_type_sql(declared));
+            let (statements, errors) = Parser::from_sql(&sql).parse_all();
+            assert!(errors.is_empty(), "{sql}: {errors:?}");
+            let Some(Statement::CreateTable(create)) = statements.first() else {
+                panic!("{sql}: not a CREATE TABLE");
+            };
+            let CreateTableBody::Columns { columns, .. } = &create.body else {
+                panic!("{sql}: no column list");
+            };
+            let read_back = columns[0]
+                .type_name
+                .as_ref()
+                .and_then(fsqlite_ast::TypeName::declared_type);
+            assert_eq!(read_back.as_deref(), Some(declared), "{sql}");
+        }
+    }
+
     #[test]
     fn test_build_create_table_sql_preserves_typeless_columns() {
         let table = TableSchema {
@@ -6610,15 +6681,23 @@ PRAGMA integrity_check;
     }
 
     #[test]
-    fn test_type_to_affinity_mapping() {
-        assert_eq!(type_to_affinity("INTEGER"), 'D');
-        assert_eq!(type_to_affinity("INT"), 'D');
-        assert_eq!(type_to_affinity("REAL"), 'E');
-        assert_eq!(type_to_affinity("FLOAT"), 'E');
-        assert_eq!(type_to_affinity("TEXT"), 'B');
-        assert_eq!(type_to_affinity("VARCHAR"), 'B');
-        assert_eq!(type_to_affinity("BLOB"), 'A');
-        assert_eq!(type_to_affinity("NUMERIC"), 'C');
+    fn test_declared_type_affinity_mapping() {
+        assert_eq!(declared_type_affinity(Some("INTEGER")), 'D');
+        assert_eq!(declared_type_affinity(Some("INT")), 'D');
+        assert_eq!(declared_type_affinity(Some("REAL")), 'E');
+        assert_eq!(declared_type_affinity(Some("FLOAT")), 'E');
+        assert_eq!(declared_type_affinity(Some("TEXT")), 'B');
+        assert_eq!(declared_type_affinity(Some("VARCHAR")), 'B');
+        assert_eq!(declared_type_affinity(Some("BLOB")), 'A');
+        assert_eq!(declared_type_affinity(Some("NUMERIC")), 'C');
+        // bd-v41ro, as SQLite 3.54.1 stores '12' and CTAS-types each column:
+        // no declared type is BLOB, an empty one NUMERIC; the declared text
+        // decides, folded ASCII only, so `"x"INT` (declaring `x`) and
+        // `ınteger` are NUMERIC, not INTEGER.
+        assert_eq!(declared_type_affinity(None), 'A');
+        assert_eq!(declared_type_affinity(Some("")), 'C');
+        assert_eq!(declared_type_affinity(Some("x")), 'C');
+        assert_eq!(declared_type_affinity(Some("\u{131}nteger")), 'C');
     }
 
     #[test]

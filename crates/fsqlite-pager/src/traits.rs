@@ -380,6 +380,13 @@ pub trait WalBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Synchronous fast path for [`Self::prepare_certificate_append`]
+    /// (`bd-ih8ak` Lever 4: avoids boxing a `WalFuture` when the cached sidecar
+    /// tail probe runs inline). Returns `None` to fall back to the async path.
+    fn try_prepare_certificate_append_sync(&mut self, _cx: &Cx) -> Option<Result<()>> {
+        None
+    }
+
     /// The shared WAL-index header this backend last read as its append
     /// baseline, or last published, inside the append gate it currently holds
     /// (see [`Self::note_append_gate_held`]). No other writer can change the
@@ -388,6 +395,20 @@ pub trait WalBackend: Send + Sync {
     /// backend without a native WAL index.
     fn native_header_under_append_gate(&self) -> Option<fsqlite_wal::wal_index::WalIndexHdr> {
         None
+    }
+
+    /// Like [`Self::native_header_under_append_gate`], returning both the
+    /// header and its serialized 48-byte `-shm` image when already cached by
+    /// the backend so callers avoid a redundant `to_bytes()` checksum pass
+    /// (`bd-ih8ak` Lever 5 v12).
+    fn native_header_and_bytes_under_append_gate(
+        &self,
+    ) -> Option<(
+        fsqlite_wal::wal_index::WalIndexHdr,
+        [u8; fsqlite_wal::wal_index::WAL_INDEX_HDR_BYTES],
+    )> {
+        self.native_header_under_append_gate()
+            .map(|header| (header, header.to_bytes()))
     }
 
     /// Refresh the conflict horizon inside the already acquired append window.
@@ -402,6 +423,14 @@ pub trait WalBackend: Send + Sync {
             }
             self.refresh_published_snapshot(cx).await.map(|_| ())
         })
+    }
+
+    /// Synchronous fast path for [`Self::preflight_native_append`]
+    /// (`bd-ih8ak` Lever 4: avoids boxing a `WalFuture` when the append-gate
+    /// baseline and WAL path probe succeed without async I/O). Returns `None`
+    /// to fall back to the async path.
+    fn try_preflight_native_append_sync(&mut self, _cx: &Cx) -> Option<Result<()>> {
+        None
     }
 
     /// Report whether the native shared WAL-index header is invalid under the append gate.
@@ -443,6 +472,18 @@ pub trait WalBackend: Send + Sync {
         Box::pin(async { Err(FrankenError::Unsupported) })
     }
 
+    /// Synchronous fast path for [`Self::begin_native_read`] (`bd-ih8ak`
+    /// Lever 4: avoids boxing a `WalFuture` when the native read proof and
+    /// published snapshot already match). Returns `Err(binding)` to hand the
+    /// binding back for the async fallback with zero clones.
+    fn try_begin_native_read_sync(
+        &mut self,
+        _cx: &Cx,
+        binding: WalNativeReadBinding,
+    ) -> std::result::Result<Result<WalNativeReadOutcome>, WalNativeReadBinding> {
+        Err(binding)
+    }
+
     /// The identity of the file at the pager's `<database path>-wal` as the
     /// pager stated it during the begin now in progress, for the next
     /// [`Self::begin_native_read`] to use instead of stating the path again
@@ -452,6 +493,17 @@ pub trait WalBackend: Send + Sync {
     /// one. A backend adopts it only when its own `-wal` path is that path;
     /// backends that do not check the path ignore it.
     fn note_begin_wal_path_identity(&mut self, _identity: Option<fsqlite_vfs::FileIdentity>) {}
+
+    /// Same as [`Self::note_begin_wal_path_identity`], additionally carrying
+    /// the `-wal` file size observed by the same `stat` syscall so a headerless
+    /// 0-byte WAL handle does not need to re-lock and re-read 32 bytes from an
+    /// empty file (`bd-w4pr1.13.10`).
+    fn note_begin_wal_path_identity_and_size(
+        &mut self,
+        identity: Option<(fsqlite_vfs::FileIdentity, Option<u64>)>,
+    ) {
+        self.note_begin_wal_path_identity(identity.map(|(id, _)| id));
+    }
 
     /// The commit the pager just published through this backend covered WAL
     /// frames `wal_frame_start..=wal_frame_end`, its certificate reached the
@@ -738,6 +790,28 @@ pub trait WalBackend: Send + Sync {
         })
     }
 
+    /// Whether [`Self::try_append_frames_tracked_sync`] can append `frames`
+    /// inline under the currently held append gate without falling back to the
+    /// async path. Callers must check this before persisting a sync commit
+    /// certificate so oversized batches (for example batches exceeding
+    /// `WAL_APPEND_BUFFER_BYTES` or crossing past WAL-index region 0) fall back
+    /// cleanly to the async commit path instead of stranding a certificate.
+    fn can_try_append_frames_tracked_sync(&self, _frames: &[WalFrameRef<'_>]) -> bool {
+        false
+    }
+
+    /// Synchronous fast path for [`Self::append_frames_tracked`] (`bd-ih8ak`
+    /// Lever 4: avoids boxing a `WalFuture` and heap-allocating a
+    /// `VfsWriteCompletion` when the batch fits in a single inline sync write).
+    /// Returns `None` to fall back to the async path.
+    fn try_append_frames_tracked_sync(
+        &mut self,
+        _cx: &Cx,
+        _frames: &[WalFrameRef<'_>],
+    ) -> Option<(Result<()>, VfsWriteCompletion)> {
+        None
+    }
+
     /// Prepare a batch of frames for a later append.
     ///
     /// Implementations may use this to move pure serialization and copy work
@@ -860,6 +934,21 @@ pub trait WalBackend: Send + Sync {
             }
             result
         })
+    }
+
+    /// Synchronous fast path for
+    /// [`Self::persist_parallel_wal_commit_certificate_tracked`] (`bd-ih8ak`
+    /// Lever 4: avoids boxing a `WalFuture`, allocating a `Vec` for the record
+    /// bytes, and heap-allocating a `VfsWriteCompletion` when the prepared
+    /// sidecar write executes inline). Returns `None` to fall back to async.
+    fn try_persist_parallel_wal_commit_certificate_tracked_sync(
+        &mut self,
+        _cx: &Cx,
+        _certificate: &ParallelWalCommitCertificate,
+        _wal_frame_start: u64,
+        _wal_frame_end: u64,
+    ) -> Option<(Result<()>, VfsWriteCompletion)> {
+        None
     }
 
     /// Reconcile one exact in-doubt certificate and WAL interval while the
@@ -1479,6 +1568,10 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     /// Like SQLite's PRAGMA, this setting is not undone by a savepoint rollback.
     fn set_secure_delete_mode(&mut self, _mode: SecureDeleteMode) {}
 
+    /// Apply the connection-local `PRAGMA max_page_count` ceiling to this
+    /// transaction handle without mutating shared pager state (bd-ssgi3).
+    fn set_max_page_count(&mut self, _max_page_count: u32) {}
+
     /// Remember that a freed page's contents were already cleared by its
     /// B-tree owner. FAST preserves that clearing if the page becomes a
     /// freelist trunk, without writing it when it remains a freelist leaf.
@@ -1506,6 +1599,44 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     /// The default answers `None` for every page.
     fn get_resident_page(&self, _cx: &Cx, _page_no: PageNumber) -> Option<Result<PageData>> {
         None
+    }
+
+    /// Synchronous read through the transaction's own resident state first,
+    /// then any already-published or in-memory cached snapshot page without
+    /// awaiting or performing storage I/O (`bd-ih8ak` Lever 4 v3).
+    ///
+    /// Unlike [`Self::get_resident_page`], which intentionally consults only
+    /// this transaction's own state, this helper may also answer from the
+    /// pager's lock-free published page plane, shared page cache, or pinned
+    /// in-memory WAL frame cache when snapshot invariants hold, populating
+    /// the transaction's local read cache just like [`Self::get_page`].
+    /// `None` means the caller must fall back to [`Self::get_nonresident_page`]
+    /// or [`Self::get_page`] (resident checks already passed).
+    fn try_get_published_or_cached_page_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+    ) -> Option<Result<PageData>> {
+        self.get_resident_page(cx, page_no)
+    }
+
+    /// Synchronously borrow the bytes of an already-resident page (staged
+    /// write-set, transaction read cache, published page plane, or shared
+    /// cache) without allocating a published `Arc<[u8]>` clone for a
+    /// pool-backed staged buffer (`bd-ih8ak` Lever 5).
+    fn try_visit_resident_page_bytes_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> Option<Result<()>> {
+        match self.try_get_published_or_cached_page_sync(cx, page_no)? {
+            Ok(page) => {
+                visitor(page.as_bytes());
+                Some(Ok(()))
+            }
+            Err(err) => Some(Err(err)),
+        }
     }
 
     /// [`Self::get_page`] for a caller that [`Self::get_resident_page`] has
@@ -1558,6 +1689,63 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         data: PageData,
     ) -> impl Future<Output = Result<()>> + 'a {
         async move { self.write_page(cx, page_no, data.as_bytes()).await }
+    }
+
+    /// Synchronous fast path for [`Self::write_page_data`] when the transaction
+    /// can upgrade/stage without awaiting (`bd-ih8ak` Lever 4 v2).
+    ///
+    /// Returns `Ok(None)` when the write was staged synchronously, or
+    /// `Ok(Some(data))` to decline cleanly without mutating transaction state
+    /// so the caller can fall back to async [`Self::write_page_data`].
+    fn try_write_page_data_sync(
+        &mut self,
+        _cx: &Cx,
+        _page_no: PageNumber,
+        data: PageData,
+    ) -> Result<Option<PageData>> {
+        Ok(Some(data))
+    }
+
+    /// Stage an already-resident page directly into a pool-backed write-set
+    /// buffer (or mutate an existing staged page in place) and invoke `mutate`
+    /// on its mutable bytes synchronously (`bd-ih8ak` Lever 5).
+    ///
+    /// Eliminates `PageData::as_bytes_mut` copy-on-write heap allocation and
+    /// post-commit `StagedPage::into_cache_buf` re-copying. Returns `Ok(true)`
+    /// on success or `Ok(false)` with no state mutation when declined.
+    fn try_stage_resident_page_and_mutate_sync(
+        &mut self,
+        _cx: &Cx,
+        _page_no: PageNumber,
+        _mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Like [`Self::try_stage_resident_page_and_mutate_sync`], but validates
+    /// the resident source bytes via `check` BEFORE staging or copying
+    /// (`bd-ih8ak` Lever 5 v11). Returns `Ok(false)` with zero mutation when
+    /// `check` declines.
+    fn try_stage_resident_page_and_mutate_checked_sync(
+        &mut self,
+        _cx: &Cx,
+        _page_no: PageNumber,
+        _check: &mut dyn FnMut(&[u8]) -> bool,
+        _mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Mutate an already-staged page's raw bytes in place without requiring an
+    /// `Owned(PageData)` backing (`bd-ih8ak` Lever 5).
+    ///
+    /// Returns `true` only if the page was staged and `mutate` returned `true`.
+    fn try_mutate_staged_page_bytes_sync(
+        &mut self,
+        _page_no: PageNumber,
+        _mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> bool {
+        false
     }
 
     /// Temporarily take ownership of an unpublished staged page image.
@@ -1630,6 +1818,17 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     /// WAL append, and version publish. Returns `SQLITE_BUSY_SNAPSHOT`
     /// (via `FrankenError::Busy`) on serialization failure.
     fn commit<'a>(&'a mut self, cx: &'a Cx) -> impl Future<Output = Result<()>> + 'a;
+
+    /// Attempt a synchronous uncontended commit on the sole-writer steady-state
+    /// WAL fast path (`bd-ih8ak` Lever 5 v7).
+    ///
+    /// Returns `None` with zero durable or transaction state mutation whenever
+    /// contention, database growth, freelist metadata changes, peer commits,
+    /// recovery, or fault injection require the full asynchronous
+    /// [`Self::commit`] path.
+    fn try_commit_sync(&mut self, _cx: &Cx) -> Option<Result<()>> {
+        None
+    }
 
     /// Return the pager-owned physical commit state for this exact handle.
     ///
@@ -1759,6 +1958,17 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         self.write_set_page_numbers()
     }
 
+    /// Populate `out` with the exact same sorted, deduplicated conflict surface
+    /// as [`Self::pending_conflict_pages_conservative`] without heap allocation
+    /// for small write sets (`bd-ih8ak` Lever 5 v2).
+    fn fill_pending_conflict_pages_conservative(
+        &self,
+        out: &mut smallvec::SmallVec<[PageNumber; 8]>,
+    ) {
+        out.clear();
+        out.extend(self.pending_conflict_pages_conservative());
+    }
+
     /// Sorted page numbers in the current write set, without locking.
     /// Default returns empty; pager-backed implementations override.
     fn write_set_page_numbers(&self) -> Vec<PageNumber> {
@@ -1869,6 +2079,11 @@ pub trait TransactionHandle: sealed::Sealed + Send {
 
     /// Whether `page_no` is currently in this transaction's freed-page set
     /// (automatically restored across savepoint rollbacks).
+    #[inline]
+    fn has_freed_pages(&self) -> bool {
+        true
+    }
+
     fn is_page_freed(&self, _page_no: PageNumber) -> bool {
         false
     }
@@ -2553,7 +2768,7 @@ pub enum TransactionKind {
     /// In-memory mock transaction used by cross-crate tests.
     MemoryMock(Box<MemoryMockTransaction>),
     /// bd-perf: Sentinel used by SharedTxnPageIo::drain() when the real
-    /// transaction is extracted while retaining cursor Rc references.
+    /// transaction is extracted while retaining cursor Arc references.
     /// Any page read/write through this variant panics — it should only
     /// exist transiently between drain and the next refill.
     Drained,
@@ -2591,6 +2806,23 @@ impl TransactionKind {
     #[must_use]
     pub const fn is_native(&self) -> bool {
         matches!(self, Self::Native(_))
+    }
+
+    /// Release all per-transaction resources from a cleanly finished pager
+    /// transaction and report whether its boxed shell is safe to park for
+    /// reuse on a subsequent `begin` (`bd-ih8ak`).
+    #[must_use]
+    pub fn prepare_for_recycle(&mut self) -> bool {
+        match self {
+            Self::Memory(txn) => txn.prepare_for_recycle(),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(txn) => txn.prepare_for_recycle(),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(txn) => txn.prepare_for_recycle(),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(txn) => txn.prepare_for_recycle(),
+            Self::Native(_) | Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => false,
+        }
     }
 
     /// The pager's live free-page set for this transaction (see
@@ -2779,6 +3011,10 @@ impl TransactionHandle for TransactionKind {
         dispatch_transaction_kind!(self, txn => txn.set_secure_delete_mode(mode));
     }
 
+    fn set_max_page_count(&mut self, max_page_count: u32) {
+        dispatch_transaction_kind!(self, txn => txn.set_max_page_count(max_page_count));
+    }
+
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
         dispatch_transaction_kind!(self, txn => txn.note_freed_page_zeroed(page_no));
     }
@@ -2800,6 +3036,26 @@ impl TransactionHandle for TransactionKind {
 
     fn get_resident_page(&self, cx: &Cx, page_no: PageNumber) -> Option<Result<PageData>> {
         dispatch_transaction_kind!(self, txn => txn.get_resident_page(cx, page_no))
+    }
+
+    fn try_get_published_or_cached_page_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+    ) -> Option<Result<PageData>> {
+        dispatch_transaction_kind!(self, txn => txn.try_get_published_or_cached_page_sync(cx, page_no))
+    }
+
+    fn try_visit_resident_page_bytes_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> Option<Result<()>> {
+        dispatch_transaction_kind!(
+            self,
+            txn => txn.try_visit_resident_page_bytes_sync(cx, page_no, visitor)
+        )
     }
 
     fn get_nonresident_page<'a>(
@@ -2840,6 +3096,51 @@ impl TransactionHandle for TransactionKind {
         }
     }
 
+    fn try_write_page_data_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        data: PageData,
+    ) -> Result<Option<PageData>> {
+        dispatch_transaction_kind!(self, txn => txn.try_write_page_data_sync(cx, page_no, data))
+    }
+
+    fn try_stage_resident_page_and_mutate_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        dispatch_transaction_kind!(
+            self,
+            txn => txn.try_stage_resident_page_and_mutate_sync(cx, page_no, mutate)
+        )
+    }
+
+    fn try_stage_resident_page_and_mutate_checked_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        check: &mut dyn FnMut(&[u8]) -> bool,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        dispatch_transaction_kind!(
+            self,
+            txn => txn.try_stage_resident_page_and_mutate_checked_sync(cx, page_no, check, mutate)
+        )
+    }
+
+    fn try_mutate_staged_page_bytes_sync(
+        &mut self,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> bool {
+        dispatch_transaction_kind!(
+            self,
+            txn => txn.try_mutate_staged_page_bytes_sync(page_no, mutate)
+        )
+    }
+
     fn try_mutate_staged_page_data(
         &mut self,
         page_no: PageNumber,
@@ -2873,6 +3174,10 @@ impl TransactionHandle for TransactionKind {
 
     fn commit<'a>(&'a mut self, cx: &'a Cx) -> impl Future<Output = Result<()>> + 'a {
         async move { dispatch_transaction_kind!(self, txn => txn.commit(cx).await) }
+    }
+
+    fn try_commit_sync(&mut self, cx: &Cx) -> Option<Result<()>> {
+        dispatch_transaction_kind!(self, txn => txn.try_commit_sync(cx))
     }
 
     fn pager_commit_state(&self) -> PagerCommitState {
@@ -2920,6 +3225,13 @@ impl TransactionHandle for TransactionKind {
 
     fn pending_conflict_pages_conservative(&self) -> Vec<PageNumber> {
         dispatch_transaction_kind!(self, txn => txn.pending_conflict_pages_conservative())
+    }
+
+    fn fill_pending_conflict_pages_conservative(
+        &self,
+        out: &mut smallvec::SmallVec<[PageNumber; 8]>,
+    ) {
+        dispatch_transaction_kind!(self, txn => txn.fill_pending_conflict_pages_conservative(out));
     }
 
     fn write_set_page_numbers(&self) -> Vec<PageNumber> {
@@ -2988,6 +3300,11 @@ impl TransactionHandle for TransactionKind {
 
     fn allocated_page_is_private_eof(&self, page_no: PageNumber) -> bool {
         dispatch_transaction_kind!(self, txn => txn.allocated_page_is_private_eof(page_no))
+    }
+
+    #[inline]
+    fn has_freed_pages(&self) -> bool {
+        dispatch_transaction_kind!(self, txn => txn.has_freed_pages())
     }
 
     fn is_page_freed(&self, page_no: PageNumber) -> bool {

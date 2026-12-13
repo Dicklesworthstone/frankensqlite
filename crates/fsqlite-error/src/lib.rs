@@ -89,7 +89,7 @@ pub enum FrankenError {
     IncompatiblePeerEngine { path: PathBuf },
 
     /// Database is full (max page count reached).
-    #[error("database is full")]
+    #[error("database or disk is full")]
     DatabaseFull,
 
     /// Database schema has changed since the statement was prepared.
@@ -286,8 +286,8 @@ pub enum FrankenError {
     OutOfRange { what: String, value: String },
 
     // === Limit Errors ===
-    /// String or BLOB exceeds the size limit.
-    #[error("string or BLOB exceeds size limit")]
+    /// String or BLOB exceeds the size limit (`sqlite3ErrStr(SQLITE_TOOBIG)`).
+    #[error("string or blob too big")]
     TooBig,
 
     /// Too many columns.
@@ -411,6 +411,21 @@ pub enum FrankenError {
     /// SQLite's `OP_Halt P2=OE_Abort/OE_Rollback P3=SQLITE_CONSTRAINT_TRIGGER`.
     #[error("{0}")]
     TriggerRaise(String),
+
+    /// `RAISE(ROLLBACK, msg)` reached inside a statement of a trigger program
+    /// (stock's `OP_Halt P2=OE_Rollback`). The trigger runner ends the
+    /// enclosing transaction and reports it as [`FrankenError::TriggerRaise`].
+    #[error("{0}")]
+    RaiseRollback(String),
+
+    /// `RAISE(IGNORE)` reached inside a statement of a trigger program (stock's
+    /// `OP_Halt P2=OE_Ignore`): the rows that statement already changed are
+    /// kept, the rest of the trigger program is abandoned and a BEFORE
+    /// trigger's row change is skipped. The trigger runner consumes it; only a
+    /// program coded inside a trigger raises it, so outside one it can only
+    /// mean the RAISE stock refuses there.
+    #[error("RAISE() may only be used within a trigger-program")]
+    RaiseIgnore,
 
     /// A background runtime worker failed and poisoned the shared database state.
     #[error("background worker failed: {0}")]
@@ -608,6 +623,7 @@ impl FrankenError {
             | Self::FunctionError(_)
             | Self::BackgroundWorkerFailed(_)
             | Self::ConcurrentUnavailable
+            | Self::RaiseIgnore
             // Stock raises "integer overflow" (abs, sum, window sum) through
             // sqlite3_result_error: SQLITE_ERROR, not SQLITE_RANGE, which it
             // keeps for a bind index out of range (bd-w4pr1.33).
@@ -621,6 +637,7 @@ impl FrankenError {
             | Self::DatatypeViolation { .. }
             | Self::RtreeConstraint { .. }
             | Self::TriggerRaise(_)
+            | Self::RaiseRollback(_)
             | Self::RaiseFail(_) => ErrorCode::Constraint,
             Self::WriteConflict { .. }
             | Self::SerializationFailure { .. }
@@ -771,10 +788,11 @@ impl FrankenError {
     /// - `BusySnapshot` → 517 (SQLITE_BUSY_SNAPSHOT = 5 | (2 << 8))
     pub const fn extended_error_code(&self) -> i32 {
         match self {
-            Self::Busy => 5,                                               // SQLITE_BUSY
-            Self::BusyRecovery => 5 | (1 << 8), // SQLITE_BUSY_RECOVERY = 261
+            Self::Busy => 5,                           // SQLITE_BUSY
+            Self::BusyRecovery => 5 | (1 << 8),        // SQLITE_BUSY_RECOVERY = 261
             Self::BusySnapshot { .. } => 5 | (2 << 8), // SQLITE_BUSY_SNAPSHOT = 517
-            Self::TriggerRaise(_) | Self::RaiseFail(_) => 0x13 | (7 << 8), // SQLITE_CONSTRAINT_TRIGGER = 1811
+            // SQLITE_CONSTRAINT_TRIGGER = 1811
+            Self::TriggerRaise(_) | Self::RaiseRollback(_) | Self::RaiseFail(_) => 0x13 | (7 << 8),
             Self::DatatypeViolation { .. } => 3091, // SQLITE_CONSTRAINT_DATATYPE
             // Applications match these (rusqlite's `extended_code`), e.g.
             // SQLITE_CONSTRAINT_UNIQUE to detect a duplicate insert.
@@ -1115,7 +1133,10 @@ mod tests {
 
     #[test]
     fn display_database_full() {
-        assert_eq!(FrankenError::DatabaseFull.to_string(), "database is full");
+        assert_eq!(
+            FrankenError::DatabaseFull.to_string(),
+            "database or disk is full"
+        );
     }
 
     #[test]
@@ -1273,10 +1294,7 @@ mod tests {
 
     #[test]
     fn display_limit_errors() {
-        assert_eq!(
-            FrankenError::TooBig.to_string(),
-            "string or BLOB exceeds size limit"
-        );
+        assert_eq!(FrankenError::TooBig.to_string(), "string or blob too big");
 
         let err = FrankenError::TooManyColumns {
             count: 2001,

@@ -39,8 +39,8 @@ use fsqlite_types::{
 // instead of PureFunc. Arity is part of the key: a custom max/1 must not turn
 // scalar max(x,y) into an aggregate, while a custom max/2 must replace that
 // scalar-shaped built-in call. A thread-local avoids threading the keys through
-// dozens of internal codegen helpers. Connection is !Send/!Sync so all codegen
-// runs on a single thread.
+// dozens of internal codegen helpers. The keys are installed and restored
+// around each synchronous codegen call, so they never outlive it on a thread.
 
 thread_local! {
     static CUSTOM_AGG_KEYS: RefCell<Vec<(String, FunctionArity)>> = const { RefCell::new(Vec::new()) };
@@ -1207,12 +1207,14 @@ pub fn bind_explicit_index(
     let mut simple_columns = Vec::with_capacity(stmt.columns.len());
     let mut key_sort_directions = Vec::with_capacity(stmt.columns.len());
     let mut key_collations = Vec::with_capacity(stmt.columns.len());
+    let mut codes_raise = false;
 
     for (term_index, indexed) in stmt.columns.iter().enumerate() {
         let context = format!("key term {}", term_index + 1);
         let mut resolved_indexed = indexed.clone();
         resolve_table_true_false_columns(&mut resolved_indexed.expr, table);
         validate_explicit_index_term(&resolved_indexed, table, &context)?;
+        codes_raise |= resolved_indexed.expr.codes_raise();
 
         let simple_column = explicit_index_simple_column_name(&resolved_indexed.expr);
         if let Some(column_name) = simple_column {
@@ -1252,6 +1254,16 @@ pub fn bind_explicit_index(
         let mut resolved_predicate = predicate.clone();
         resolve_table_true_false_columns(&mut resolved_predicate, table);
         validate_partial_index_predicate(&resolved_predicate, table)?;
+        codes_raise |= resolved_predicate.codes_raise();
+    }
+    // bd-6potf: stock resolves every term first and refuses a RAISE only when
+    // it codes the index (sqlite3RefillIndex), so a RAISE that the AND / OR
+    // simplification drops is accepted: `f(0 AND RAISE(...))`, or
+    // `WHERE NOT (1 OR RAISE(...))`.
+    if codes_raise {
+        return Err(CodegenError::SqlError(
+            crate::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
+        ));
     }
 
     let all_terms_are_simple = simple_columns.len() == stmt.columns.len();
@@ -1410,19 +1422,27 @@ fn expr_contains_row_value(expr: &Expr) -> bool {
             matches!(args, FunctionArgs::List(items) if items.iter().any(expr_contains_row_value))
                 || filter.as_deref().is_some_and(expr_contains_row_value)
         }
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_contains_row_value),
         Expr::Subquery(..)
         | Expr::Exists { .. }
         | Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(..)
-        | Expr::Raise { .. }
         | Expr::Placeholder(..) => false,
     }
 }
 
 fn validate_explicit_index_expr_shape(expr: &Expr, context: &str) -> Result<(), CodegenError> {
     match expr {
+        // A RAISE is refused once every term has this shape, and only where it
+        // is coded (`bind_explicit_index`).
         Expr::Literal(..) | Expr::Column(..) => Ok(()),
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                validate_explicit_index_expr_shape(message, context)?;
+            }
+            Ok(())
+        }
         Expr::BoundOuterValue { .. } => Err(malformed_explicit_index_expr(
             context,
             "bound outer-query values are internal and are not allowed",
@@ -1534,10 +1554,6 @@ fn validate_explicit_index_expr_shape(expr: &Expr, context: &str) -> Result<(), 
         Expr::Exists { .. } | Expr::Subquery(..) => Err(malformed_explicit_index_expr(
             context,
             "subqueries are not allowed",
-        )),
-        Expr::Raise { .. } => Err(malformed_explicit_index_expr(
-            context,
-            "RAISE expressions are not allowed",
         )),
         Expr::RowValue(..) => Err(malformed_explicit_index_expr(
             context,
@@ -1957,6 +1973,28 @@ fn upsert_expr_affinity(
     }
 }
 
+/// Whether an UPSERT operand carries an affinity of its own: an `excluded.*`
+/// column does not (see [`upsert_expr_affinity`]); anything else follows
+/// [`expr_has_declared_affinity`] against the existing row.
+fn upsert_expr_has_declared_affinity(
+    expr: &Expr,
+    existing_ctx: &ScanCtx<'_>,
+    table: &TableSchema,
+) -> bool {
+    match strip_collate_wrappers(expr) {
+        Expr::Column(col_ref, _)
+            if is_upsert_excluded_pseudo_table(col_ref, table, existing_ctx.table_alias) =>
+        {
+            false
+        }
+        _ => expr_has_declared_affinity(expr, Some(existing_ctx)),
+    }
+}
+
+/// Comparison `p5` affinity inside DO UPDATE SET/WHERE. Two declared
+/// non-numeric operands, such as a TEXT column against a typeless or BLOB
+/// column, compare without conversion, as in [`comparison_affinity_p5`]
+/// (bd-ach07: `a = d` with `a` = '1' and `d` = 1 is false).
 fn upsert_comparison_affinity(
     left: &Expr,
     right: &Expr,
@@ -1964,9 +2002,11 @@ fn upsert_comparison_affinity(
     excluded_ctx: &ScanCtx<'_>,
     table: &TableSchema,
 ) -> u16 {
-    combine_comparison_affinity(
+    combine_declared_comparison_affinity(
         upsert_expr_affinity(left, existing_ctx, excluded_ctx, table),
+        upsert_expr_has_declared_affinity(left, existing_ctx, table),
         upsert_expr_affinity(right, existing_ctx, excluded_ctx, table),
+        upsert_expr_has_declared_affinity(right, existing_ctx, table),
     )
 }
 
@@ -2027,6 +2067,24 @@ fn emit_upsert_expr(
             left, op, right, ..
         } => {
             use fsqlite_ast::BinaryOp;
+
+            let Ok(emitted) =
+                try_emit_subquery_boolean_value(b, left, *op, right, reg, |b, expr, reg| {
+                    emit_upsert_expr(
+                        b,
+                        expr,
+                        reg,
+                        existing_ctx,
+                        excluded_ctx,
+                        _table,
+                        existing_hidden_rowid_reg,
+                        excluded_hidden_rowid_reg,
+                    );
+                    Ok::<(), std::convert::Infallible>(())
+                });
+            if emitted {
+                return;
+            }
 
             // Pre-emit both operands with dual-context resolution.
             let left_reg = b.alloc_reg();
@@ -2215,7 +2273,7 @@ fn emit_upsert_expr(
                 existing_hidden_rowid_reg,
                 excluded_hidden_rowid_reg,
             );
-            let affinity = type_name_to_affinity(type_name);
+            let affinity = type_name.cast_affinity() as u8;
             b.emit_op(Opcode::Cast, reg, i32::from(affinity), 0, P4::None, 0);
         }
 
@@ -2266,6 +2324,22 @@ fn emit_upsert_expr(
                     b.emit_op(Opcode::PureFunc, 0, 0, reg, P4::FuncName(canon), 0);
                 }
                 fsqlite_ast::FunctionArgs::List(arg_list) => {
+                    let Ok(lazy) = try_emit_lazy_coalesce(b, name, arg_list, reg, |b, arg, arg_reg| {
+                        emit_upsert_expr(
+                            b,
+                            arg,
+                            arg_reg,
+                            existing_ctx,
+                            excluded_ctx,
+                            _table,
+                            existing_hidden_rowid_reg,
+                            excluded_hidden_rowid_reg,
+                        );
+                        Ok::<(), std::convert::Infallible>(())
+                    });
+                    if lazy {
+                        return;
+                    }
                     let Ok(nargs) = u16::try_from(arg_list.len()) else {
                         b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
                         return;
@@ -2757,6 +2831,30 @@ fn emit_upsert_expr(
             };
             b.emit_op(Opcode::PureFunc, 0, arg_base, reg, function_p4, 2);
         }
+        Expr::Raise {
+            action, message, ..
+        } => match message.as_deref() {
+            None => b.emit_raise(*action, None, reg),
+            Some(Expr::Literal(Literal::String(s), _)) => b.emit_raise(*action, Some(s), reg),
+            Some(msg_expr) => {
+                if b.is_trigger_program() {
+                    let msg_reg = b.alloc_reg();
+                    emit_upsert_expr(
+                        b,
+                        msg_expr,
+                        msg_reg,
+                        existing_ctx,
+                        excluded_ctx,
+                        _table,
+                        existing_hidden_rowid_reg,
+                        excluded_hidden_rowid_reg,
+                    );
+                    b.emit_raise_from_reg(*action, msg_reg, reg);
+                } else {
+                    b.emit_raise(*action, None, reg);
+                }
+            }
+        },
 
         // ── Fallback: subqueries, EXISTS, aggregates, etc. ─────────────
         _ => {
@@ -2828,6 +2926,11 @@ pub struct CodegenContext {
     /// join drives from the table its WHERE pins only when these say that
     /// side has far fewer rows; `None` keeps the written order.
     pub stat1_row_estimates: Option<Arc<Stat1RowEstimates>>,
+    /// bd-pjuj8: the connection proved that a DELETE on the target table runs
+    /// no trigger and no foreign-key work, so a DELETE with no WHERE,
+    /// RETURNING, ORDER BY or LIMIT may empty the b-trees with `Clear`, as
+    /// stock's truncate optimization does, instead of deleting row by row.
+    pub delete_truncate: bool,
 }
 
 /// Row estimates in `sqlite_stat1`'s shape, keyed by lowercased table and
@@ -2981,11 +3084,11 @@ fn emit_set_snapshot(b: &mut ProgramBuilder, cursor: i32, tt: Option<&TimeTravel
 fn count_anon_placeholders(expr: &Expr) -> u32 {
     match expr {
         Expr::Placeholder(fsqlite_ast::PlaceholderType::Anonymous, _) => 1,
+        Expr::Raise { message, .. } => message.as_deref().map_or(0, count_anon_placeholders),
         Expr::Placeholder(_, _)
         | Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => 0,
+        | Expr::Column(_, _) => 0,
         Expr::Subquery(subquery, _) | Expr::Exists { subquery, .. } => {
             count_anon_placeholders_in_select(subquery)
         }
@@ -3201,11 +3304,13 @@ fn count_anon_placeholders_in_frame_bound(bound: &fsqlite_ast::FrameBound) -> u3
 /// reorder the expression.
 fn expr_contains_non_numbered_placeholder(expr: &Expr) -> bool {
     match expr {
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_contains_non_numbered_placeholder),
         Expr::Placeholder(fsqlite_ast::PlaceholderType::Numbered(_), _)
         | Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => false,
+        | Expr::Column(_, _) => false,
         Expr::Placeholder(_, _) => true,
         Expr::Subquery(select, _)
         | Expr::Exists {
@@ -3296,10 +3401,8 @@ fn expr_contains_non_numbered_placeholder(expr: &Expr) -> bool {
 fn expr_contains_placeholder(expr: &Expr) -> bool {
     match expr {
         Expr::Placeholder(_, _) | Expr::Subquery(_, _) | Expr::Exists { .. } => true,
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_contains_placeholder),
+        Expr::Literal(_, _) | Expr::BoundOuterValue { .. } | Expr::Column(_, _) => false,
         Expr::BinaryOp { left, right, .. } => {
             expr_contains_placeholder(left) || expr_contains_placeholder(right)
         }
@@ -10062,7 +10165,8 @@ fn is_placeholder_bound(expr: &Expr) -> bool {
             fsqlite_ast::PlaceholderType::Numbered(_)
                 | fsqlite_ast::PlaceholderType::ColonNamed(_)
                 | fsqlite_ast::PlaceholderType::AtNamed(_)
-                | fsqlite_ast::PlaceholderType::DollarNamed(_),
+                | fsqlite_ast::PlaceholderType::DollarNamed(_)
+                | fsqlite_ast::PlaceholderType::HashNamed(_),
             _
         )
     ) || is_constant_seek_key_expr(expr)
@@ -10181,7 +10285,8 @@ fn rowid_range_bound_is_seek_safe(expr: &Expr) -> bool {
             fsqlite_ast::PlaceholderType::Numbered(_)
             | fsqlite_ast::PlaceholderType::ColonNamed(_)
             | fsqlite_ast::PlaceholderType::AtNamed(_)
-            | fsqlite_ast::PlaceholderType::DollarNamed(_),
+            | fsqlite_ast::PlaceholderType::DollarNamed(_)
+            | fsqlite_ast::PlaceholderType::HashNamed(_),
             _,
         ) => true,
         Expr::UnaryOp {
@@ -11999,7 +12104,8 @@ fn ordered_scan_key_bounds<'e>(
                     fsqlite_ast::PlaceholderType::Numbered(_)
                         | fsqlite_ast::PlaceholderType::ColonNamed(_)
                         | fsqlite_ast::PlaceholderType::AtNamed(_)
-                        | fsqlite_ast::PlaceholderType::DollarNamed(_),
+                        | fsqlite_ast::PlaceholderType::DollarNamed(_)
+                        | fsqlite_ast::PlaceholderType::HashNamed(_),
                     _
                 )
         ) || is_numeric_literal_bound(expr)
@@ -13319,6 +13425,7 @@ fn codegen_select_ordered_scan(
     };
 
     // Open table for reading unless a covering IN probe answers pass 1 alone.
+    let open_addr = b.current_addr();
     if covering_in_probe.is_none() {
         b.emit_op(
             Opcode::OpenRead,
@@ -13349,6 +13456,8 @@ fn codegen_select_ordered_scan(
         secondaries: &[],
     };
 
+    // Where pass 1 builds a row's sorter record (bd-w4pr1.13.11.1).
+    let pass1_make_record_addr = std::cell::Cell::new(None);
     let emit_pass1_row = |b: &mut ProgramBuilder,
                           skip_label: crate::Label,
                           covering_row: Option<CoveringOrderedRow<'_>>|
@@ -13461,6 +13570,7 @@ fn codegen_select_ordered_scan(
 
         // MakeRecord from all sorter columns, then SorterInsert.
         let record_reg = b.alloc_reg();
+        pass1_make_record_addr.set(Some(b.current_addr()));
         b.emit_op(
             Opcode::MakeRecord,
             sorter_base,
@@ -13482,6 +13592,7 @@ fn codegen_select_ordered_scan(
 
     // === Pass 1: Scan or probe rows into sorter ===
     let scan_done = b.emit_label();
+    let full_table_scan = matches!(input, OrderedScanInput::FullTable);
     match input {
         OrderedScanInput::IndexInProbe(target) => {
             let idx_schema = target.index;
@@ -13596,8 +13707,44 @@ fn codegen_select_ordered_scan(
     // this read cursor open so pass 2 can seek and re-evaluate the selected
     // expressions for each retained representative.
     b.resolve_label(scan_done);
+    let scan_done_addr = b.current_addr();
     if !keep_source_cursor_open && covering_in_probe.is_none() {
         b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
+    }
+
+    // bd-w4pr1.13.11.1: a bounded full scan whose keys and outputs are all
+    // plain columns may fill its sorter on several threads.
+    if full_table_scan
+        && top_n_bound_reg.is_some()
+        && distinct_cursor.is_none()
+        && distinct_projection_mode == OrderedDistinctProjectionMode::StoredOutput
+        && !keep_source_cursor_open
+        && covering_in_probe.is_none()
+        && let Some(make_record_addr) = pass1_make_record_addr.get()
+        && let Some(plan) = parallel_top_n_plan(
+            &ScanCtx {
+                cursor,
+                table,
+                table_alias,
+                schema: Some(schema),
+                register_base: None,
+                secondaries: &[],
+            },
+            columns,
+            where_clause,
+            &sort_keys,
+            &order_output_slots,
+            &sort_collations,
+            ParallelTopNSites {
+                open_addr,
+                scan_done_addr,
+                sorter_cursor,
+                make_record_addr,
+                record_reg: sorter_base,
+            },
+        )
+    {
+        b.set_parallel_top_n(plan);
     }
 
     // === Pass 2: Iterate the already-deduplicated sorted rows ===
@@ -15041,22 +15188,45 @@ fn codegen_join_aggregate_select(
         }) {
             return Err(unsupported());
         }
-        let Some(plan) =
+        if let Some(plan) =
             resolve_multi_join_lookup_plan(left_table, left_alias, &join_tables, where_clause)
-        else {
-            return Err(unsupported());
-        };
-        return codegen_multi_join_lookup_select(
-            b,
-            stmt,
-            columns,
-            left_table,
-            left_alias,
-            &join_tables,
-            &plan,
-            ctx,
-            aggregates,
-        );
+        {
+            return codegen_multi_join_lookup_select(
+                b,
+                stmt,
+                columns,
+                left_table,
+                left_alias,
+                &join_tables,
+                &plan,
+                ctx,
+                aggregates,
+            );
+        }
+        // bd-9nh8k: a comma join (no CROSS JOIN, which the loop above takes
+        // as INNER) may have a lookup chain in another order.
+        if from
+            .joins
+            .iter()
+            .all(|join| join.join_type.kind == JoinKind::Inner && join.constraint.is_none())
+            && let Some((driver, driver_alias, reordered)) =
+                reordered_comma_join(left_table, left_alias, &join_tables, where_clause)
+            && let Some(plan) =
+                resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause)
+        {
+            return codegen_multi_join_lookup_select(
+                b,
+                stmt,
+                columns,
+                driver,
+                driver_alias,
+                &reordered,
+                &plan,
+                ctx,
+                aggregates,
+            );
+        }
+        return Err(unsupported());
     }
 
     let [join] = from.joins.as_slice() else {
@@ -16460,6 +16630,56 @@ fn single_join_lookup_select<'a>(
 #[must_use]
 pub fn join_select_uses_lookup(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
     single_join_lookup_select(stmt, schema).is_some()
+}
+
+/// bd-9nh8k: whether `codegen_join_select` runs a comma join as lookups in
+/// another order than written.
+///
+/// That is a join of three or more tables (`FROM a, b, c WHERE ...`) whose
+/// written order has no all-lookup plan. Run in the written order, it is a
+/// nested loop over the cross product of its first tables when they share no
+/// equality.
+#[must_use]
+pub fn join_select_reorders_for_lookups(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
+    let SelectCore::Select {
+        from: Some(from),
+        where_clause,
+        ..
+    } = &stmt.body.select
+    else {
+        return false;
+    };
+    let TableOrSubquery::Table {
+        name: left_name,
+        alias: left_alias,
+        ..
+    } = &from.source
+    else {
+        return false;
+    };
+    let Ok(left_table) = find_table(schema, &left_name.name) else {
+        return false;
+    };
+    let mut join_tables: Vec<JoinTableEntry<'_>> = Vec::with_capacity(from.joins.len());
+    for join in &from.joins {
+        let TableOrSubquery::Table { name, alias, .. } = &join.table else {
+            return false;
+        };
+        let Ok(table) = find_table(schema, &name.name) else {
+            return false;
+        };
+        if join.join_type.natural || join.constraint.is_some() {
+            return false;
+        }
+        join_tables.push((table, alias.clone(), join.join_type.kind, None));
+    }
+    let where_clause = where_clause.as_deref();
+    reordered_comma_join(left_table, left_alias.as_deref(), &join_tables, where_clause).is_some_and(
+        |(driver, driver_alias, reordered)| {
+            resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause)
+                .is_some()
+        },
+    )
 }
 
 /// bd-8c68u: whether `codegen_join_select` seeks the outer table of `stmt`.
@@ -18276,6 +18496,240 @@ fn resolve_multi_join_lookup_plan<'a>(
     Some(MultiJoinLookupPlan { steps, where_terms })
 }
 
+/// One FROM entry of a join as the join codegen takes it: table, alias, join
+/// kind, and `ON` clause.
+type JoinTableEntry<'a> = (
+    &'a TableSchema,
+    Option<String>,
+    fsqlite_ast::JoinKind,
+    Option<&'a Expr>,
+);
+
+/// bd-9nh8k: an order of a comma join's tables (`FROM a, b, c WHERE ...`:
+/// every join INNER with no constraint) in which each table after the first
+/// is reached by a rowid or indexed equality lookup from the tables before
+/// it. Stock reorders such joins freely (only a CROSS JOIN keeps its place);
+/// run in the written order, a join whose first tables share no equality is a
+/// nested loop over their cross product. Returns the written positions
+/// (0 = `left_table`, i + 1 = `join_tables[i]`) in the new order; the first
+/// is the table the loop scans.
+///
+/// Drivers are tried with a table that a WHERE term pins by `rowid = <integer>`
+/// first, then in written order. From a driver, the table with the best
+/// lookup (rowid, unique index, ...) against those already placed comes next,
+/// ties going to the written order. Placing a table only adds lookups for the
+/// rest, so this finds a complete order from a driver whenever one exists.
+///
+/// `None` also when a `SELECT *` could not be rewritten to columns in written
+/// order ([`join_star_columns_in_written_order`]): two tables share a
+/// qualifier, or a table has generated columns; and for a WITHOUT ROWID table,
+/// which the lookup plan does not take either.
+fn connected_comma_join_order<'a>(
+    left_table: &'a TableSchema,
+    left_alias: Option<&'a str>,
+    join_tables: &'a [JoinTableEntry<'a>],
+    where_clause: Option<&'a Expr>,
+) -> Option<Vec<usize>> {
+    use fsqlite_ast::{BinaryOp, JoinKind};
+
+    let where_clause = where_clause?;
+    // Anonymous `?` are numbered in the order they are emitted, and the
+    // lookups emit their WHERE terms in the new order.
+    if join_tables.len() < 2
+        || join_tables
+            .iter()
+            .any(|(_, _, kind, on)| *kind != JoinKind::Inner || on.is_some())
+        || count_anon_placeholders(where_clause) > 0
+    {
+        return None;
+    }
+    let written: Vec<(&'a TableSchema, Option<&'a str>)> =
+        std::iter::once((left_table, left_alias))
+            .chain(
+                join_tables
+                    .iter()
+                    .map(|(table, alias, _, _)| (*table, alias.as_deref())),
+            )
+            .collect();
+    if written.iter().any(|(table, _)| {
+        table.without_rowid || table.columns.iter().any(|col| col.generated_expr.is_some())
+    }) {
+        return None;
+    }
+    let qualifiers: Vec<&str> = written
+        .iter()
+        .map(|(table, alias)| alias.unwrap_or(table.name.as_str()))
+        .collect();
+    if qualifiers.iter().enumerate().any(|(i, q)| {
+        qualifiers[..i]
+            .iter()
+            .any(|earlier| earlier.eq_ignore_ascii_case(q))
+    }) {
+        return None;
+    }
+
+    let mut conjuncts = Vec::new();
+    collect_conjunctive_terms(where_clause, &mut conjuncts);
+    let eq_terms: Vec<(&'a Expr, &'a Expr)> = conjuncts
+        .into_iter()
+        .filter_map(|term| match term {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOp::Eq,
+                right,
+                ..
+            } => Some((left.as_ref(), right.as_ref())),
+            _ => None,
+        })
+        .collect();
+    // The tables each equality reads: it can place a table only once every
+    // other table it reads is placed.
+    let term_tables: Vec<Vec<usize>> = eq_terms
+        .iter()
+        .map(|(left, right)| {
+            (0..written.len())
+                .filter(|&pos| {
+                    let (table, alias) = written[pos];
+                    expr_references_scan(left, table, alias)
+                        || expr_references_scan(right, table, alias)
+                })
+                .collect()
+        })
+        .collect();
+    let pins_rowid = |pos: usize| {
+        let (table, alias) = written[pos];
+        eq_terms.iter().any(|(left, right)| {
+            [(left, right), (right, left)].iter().any(|(column, value)| {
+                is_rowid_expr(column, Some(table), alias)
+                    && matches!(value, Expr::Literal(Literal::Integer(_), _))
+            })
+        })
+    };
+    let order_from = |driver: usize| -> Option<Vec<usize>> {
+        let mut order = vec![driver];
+        let mut placed = vec![false; written.len()];
+        placed[driver] = true;
+        let mut used = vec![false; eq_terms.len()];
+        while order.len() < written.len() {
+            let bound: Vec<(&'a TableSchema, Option<&'a str>)> =
+                order.iter().map(|&pos| written[pos]).collect();
+            let mut best: Option<(MultiJoinCandidateRank, usize, usize)> = None;
+            for pos in (0..written.len()).filter(|&pos| !placed[pos]) {
+                let (table, alias) = written[pos];
+                for (term, &(left, right)) in eq_terms.iter().enumerate() {
+                    if used[term]
+                        || !term_tables[term].contains(&pos)
+                        || term_tables[term]
+                            .iter()
+                            .any(|&other| other != pos && !placed[other])
+                    {
+                        continue;
+                    }
+                    if let Some(candidate) =
+                        resolve_multi_join_eq_candidate(left, right, &bound, table, alias)
+                        && best.is_none_or(|(rank, ..)| candidate.rank > rank)
+                    {
+                        best = Some((candidate.rank, pos, term));
+                    }
+                }
+            }
+            let (_, pos, term) = best?;
+            used[term] = true;
+            placed[pos] = true;
+            order.push(pos);
+        }
+        Some(order)
+    };
+    let mut drivers: Vec<usize> = (0..written.len()).collect();
+    drivers.sort_by_key(|&pos| !pins_rowid(pos));
+    drivers.into_iter().find_map(order_from)
+}
+
+/// bd-9nh8k: the comma join `left_table, join_tables` in the order
+/// [`connected_comma_join_order`] finds, as the driver and the joins after it,
+/// for a join whose written order has no all-lookup plan. The caller resolves
+/// the lookup plan over the returned entries.
+fn reordered_comma_join<'a>(
+    left_table: &'a TableSchema,
+    left_alias: Option<&'a str>,
+    join_tables: &'a [JoinTableEntry<'a>],
+    where_clause: Option<&'a Expr>,
+) -> Option<(&'a TableSchema, Option<&'a str>, Vec<JoinTableEntry<'a>>)> {
+    if resolve_multi_join_lookup_plan(left_table, left_alias, join_tables, where_clause).is_some()
+    {
+        return None;
+    }
+    let order = connected_comma_join_order(left_table, left_alias, join_tables, where_clause)?;
+    let entry = |pos: usize| -> (&'a TableSchema, Option<&'a str>) {
+        if pos == 0 {
+            (left_table, left_alias)
+        } else {
+            let (table, alias, _, _) = &join_tables[pos - 1];
+            (*table, alias.as_deref())
+        }
+    };
+    let (driver, driver_alias) = entry(order[0]);
+    let joins = order[1..]
+        .iter()
+        .map(|&pos| {
+            let (table, alias) = entry(pos);
+            (
+                table,
+                alias.map(str::to_owned),
+                fsqlite_ast::JoinKind::Inner,
+                None,
+            )
+        })
+        .collect();
+    Some((driver, driver_alias, joins))
+}
+
+/// bd-9nh8k: `columns` with every `*` and `table.*` spelled out as qualified
+/// columns of `written` (the FROM tables in written order), so a join run in
+/// another order still returns its columns in the written order. Each table
+/// is qualified by its alias or name; [`connected_comma_join_order`] admits
+/// only joins where those are distinct and no table has generated columns, so
+/// each column reads exactly what the `*` expansion reads (`Column`, or
+/// `Rowid` for an INTEGER PRIMARY KEY).
+fn join_star_columns_in_written_order(
+    columns: &[ResultColumn],
+    written: &[(&TableSchema, Option<&str>)],
+) -> Result<Vec<ResultColumn>, CodegenError> {
+    let spelled = |table: &TableSchema, alias: Option<&str>| {
+        let qualifier = alias.unwrap_or(table.name.as_str());
+        table
+            .columns
+            .iter()
+            .map(|column| ResultColumn::Expr {
+                expr: Expr::Column(
+                    fsqlite_ast::ColumnRef::qualified(qualifier, column.name.as_str()),
+                    Span::ZERO,
+                ),
+                alias: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out = Vec::with_capacity(columns.len());
+    for column in columns {
+        match column {
+            ResultColumn::Star => {
+                for &(table, alias) in written {
+                    out.extend(spelled(table, alias));
+                }
+            }
+            ResultColumn::TableStar(name) => {
+                let &(table, alias) = written
+                    .iter()
+                    .find(|(table, alias)| join_qualifier_matches(Some(&name.name), table, *alias))
+                    .ok_or_else(|| CodegenError::TableNotFound(name.to_string()))?;
+                out.extend(spelled(table, alias));
+            }
+            ResultColumn::Expr { .. } => out.push(column.clone()),
+        }
+    }
+    Ok(out)
+}
+
 /// Highest table index in `all_tables` referenced by `expr` (conservatively
 /// returns `all_tables.len() - 1` for ambiguous/unknown columns or subqueries).
 fn expr_max_join_table_index(expr: &Expr, all_tables: &[(&TableSchema, Option<&str>)]) -> usize {
@@ -19505,6 +19959,31 @@ fn codegen_join_select(
             &[],
         );
     }
+    // bd-9nh8k: a comma join whose written order has no such plan may have
+    // one in another order, as stock would run it; its columns stay in the
+    // written order.
+    if !from.joins.iter().any(|join| join.join_type.natural)
+        && let Some((driver, driver_alias, reordered)) =
+            reordered_comma_join(left_table, left_alias, &join_tables, where_clause)
+        && let Some(plan) =
+            resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause)
+    {
+        let written: Vec<(&TableSchema, Option<&str>)> = std::iter::once((left_table, left_alias))
+            .chain(join_tables.iter().map(|(t, a, _, _)| (*t, a.as_deref())))
+            .collect();
+        let columns = join_star_columns_in_written_order(columns, &written)?;
+        return codegen_multi_join_lookup_select(
+            b,
+            stmt,
+            &columns,
+            driver,
+            driver_alias,
+            &reordered,
+            &plan,
+            ctx,
+            &[],
+        );
+    }
 
     let supports_left_join = join_tables.len() == 1;
     for (_, _, kind, _) in &join_tables {
@@ -20042,6 +20521,11 @@ fn emit_join_expr(
             let unsupported =
                 || CodegenError::Unsupported(format!("{name}() call in JOIN codegen"));
             let arg_list = join_scalar_call_args(name, args).ok_or_else(unsupported)?;
+            if try_emit_lazy_coalesce(b, name, arg_list, target, |b, arg, arg_reg| {
+                emit_join_expr(b, arg, arg_reg, tables, _ctx, outer_row)
+            })? {
+                return Ok(());
+            }
             let nargs = u16::try_from(arg_list.len()).map_err(|_| unsupported())?;
             let arg_base = b.alloc_regs(i32::from(nargs));
             for (arg_reg, arg) in (arg_base..).zip(arg_list) {
@@ -27620,10 +28104,10 @@ fn expr_calls_function<const INCLUDE_PATTERN_OPERATORS: bool>(expr: &Expr) -> bo
                 || else_expr.as_deref().is_some_and(contains)
         }
         Expr::RowValue(items, _) => items.iter().any(contains),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(contains),
         Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
     }
 }
@@ -28862,6 +29346,118 @@ fn parallel_scan_predicate(
         }
         _ => None,
     }
+}
+
+/// Where a bounded ordered scan's pieces stand in its program
+/// (bd-w4pr1.13.11.1): the table's `OpenRead`, the `Close` the scan ends at,
+/// the sorter, and the `MakeRecord` that builds each row's sorter record
+/// from the registers at `record_reg`.
+struct ParallelTopNSites {
+    open_addr: usize,
+    scan_done_addr: usize,
+    sorter_cursor: i32,
+    make_record_addr: usize,
+    record_reg: i32,
+}
+
+/// bd-w4pr1.13.11.1: the parallel plan of a bounded `ORDER BY` full scan of
+/// `scan.table`, whose sorter record holds the sort keys and then the result
+/// columns: every key and result column a column (or the rowid) of this rowid
+/// table without generated columns, read as `emit_column_reads_selected` and
+/// `emit_resolved_column` read it, every key BINARY, and the WHERE one that
+/// [`parallel_scan_predicate`] takes. `None` for anything else.
+fn parallel_top_n_plan(
+    scan: &ScanCtx<'_>,
+    columns: &[ResultColumn],
+    where_clause: Option<&Expr>,
+    sort_keys: &[SortKeySource],
+    order_output_slots: &[Option<usize>],
+    sort_collations: &[String],
+    sites: ParallelTopNSites,
+) -> Option<crate::parallel_aggregate::ParallelTopNPlan> {
+    use crate::parallel_aggregate::ScanColumn;
+
+    let table = scan.table;
+    if table.without_rowid
+        || table.columns.iter().any(|col| col.generated_expr.is_some())
+        || sort_collations.iter().any(|collation| !collation.is_empty())
+        || sort_keys.len() != order_output_slots.len()
+    {
+        return None;
+    }
+    // The column each result slot reads; the storage cursor decides at run
+    // time whether a declared column is the rowid alias.
+    let mut outputs: Vec<ScanColumn> = Vec::new();
+    for column in columns {
+        match column {
+            ResultColumn::Star => {
+                outputs.extend((0..table.columns.len()).map(ScanColumn::Declared));
+            }
+            ResultColumn::TableStar(qualifier)
+                if matches_table_or_alias(&qualifier.name, table, scan.table_alias) =>
+            {
+                outputs.extend((0..table.columns.len()).map(ScanColumn::Declared));
+            }
+            ResultColumn::Expr {
+                expr: Expr::Column(col_ref, _),
+                ..
+            } => {
+                if col_ref
+                    .table
+                    .as_ref()
+                    .is_some_and(|qualifier| !matches_table_or_alias(qualifier, table, scan.table_alias))
+                {
+                    return None;
+                }
+                if let Some(idx) = table.column_index(&col_ref.column) {
+                    outputs.push(ScanColumn::Declared(idx));
+                } else if table.resolves_to_hidden_rowid(&col_ref.column) {
+                    outputs.push(ScanColumn::Rowid);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut record = Vec::with_capacity(sort_keys.len() + outputs.len());
+    for (key, output_slot) in sort_keys.iter().zip(order_output_slots) {
+        record.push(match (output_slot, key) {
+            (Some(output_slot), _) => *outputs.get(*output_slot)?,
+            (None, SortKeySource::Column(idx)) => ScanColumn::Declared(*idx),
+            (None, SortKeySource::Rowid) => ScanColumn::Rowid,
+            (None, SortKeySource::Expression(_)) => return None,
+        });
+    }
+    record.extend(outputs.iter().copied());
+    let mut plan_columns: Vec<ScanColumn> = Vec::new();
+    let mut slot = |column: ScanColumn| -> usize {
+        plan_columns
+            .iter()
+            .position(|c| *c == column)
+            .unwrap_or_else(|| {
+                plan_columns.push(column);
+                plan_columns.len() - 1
+            })
+    };
+    let record: Vec<usize> = record.into_iter().map(&mut slot).collect();
+    let filter = match where_clause {
+        None => None,
+        Some(expr) => Some(parallel_scan_predicate(expr, scan, &mut slot)?),
+    };
+    Some(crate::parallel_aggregate::ParallelTopNPlan {
+        cursor: scan.cursor,
+        root_page: table.root_page,
+        open_addr: sites.open_addr,
+        scan_done_addr: sites.scan_done_addr,
+        sorter_cursor: sites.sorter_cursor,
+        make_record_addr: sites.make_record_addr,
+        record_reg: sites.record_reg,
+        record,
+        key_count: sort_keys.len(),
+        columns: plan_columns,
+        filter,
+    })
 }
 
 // Takes the same cursor / table / schema / label bundle as every other
@@ -33339,88 +33935,89 @@ fn codegen_select_group_by_aggregate(
         && minmax_aggregates
             .all(|agg| !agg.distinct && builtin_aggregate_semantics_available(&agg.name, 1));
 
-    // Collect unique table-column indices needed for aggregate arguments.
+    // bd-7xuxu: every argument that reads the row must travel with it. Share
+    // plain columns across all argument positions, so covers_grouping also
+    // checks the value of json_group_object and the separator of group_concat.
+    let extra_column = |expr: &Expr| match resolve_column_ref(expr, table, table_alias) {
+        Some(SortKeySource::Column(ci)) if table.columns[ci].generated_expr.is_none() => Some(ci),
+        _ => None,
+    };
     let mut agg_arg_table_cols: Vec<usize> = Vec::new();
     for agg in &agg_columns {
-        if let Some(ci) = agg.arg_col_index
-            && !agg_arg_table_cols.contains(&ci)
+        for ci in agg
+            .arg_col_index
+            .into_iter()
+            .chain(agg.extra_args.iter().filter_map(extra_column))
         {
-            agg_arg_table_cols.push(ci);
+            if !agg_arg_table_cols.contains(&ci) {
+                agg_arg_table_cols.push(ci);
+            }
         }
     }
 
-    // Count expression-arg aggregates (each gets its own sorter slot).
-    let num_expr_args = agg_columns.iter().filter(|a| a.arg_expr.is_some()).count();
-
-    // Rowid-argument aggregates (e.g. SUM(rowid)) need one shared sorter slot.
+    // Row layout: keys, shared columns, optional rowid, expressions, FILTER
+    // booleans, bare columns. Streamed groups use the identical register layout.
+    let column_slot = |ci| {
+        agg_arg_table_cols
+            .iter()
+            .position(|&x| x == ci)
+            .map(|pos| num_group_keys + pos)
+            .expect("every aggregate column has a shared slot")
+    };
     let needs_rowid = agg_columns.iter().any(|a| a.arg_is_rowid);
-    let num_rowid_slots: usize = usize::from(needs_rowid);
-
-    // Count aggregates with FILTER clauses (each gets a boolean sorter slot).
-    let num_filter_cols = agg_columns.iter().filter(|a| a.filter.is_some()).count();
-
-    // Count non-grouped columns (from SELECT * expansion) and assign sorter slots.
-    let num_nongrouped = output_cols
-        .iter()
-        .filter(|c| matches!(c, GroupByOutputCol::NonGroupedColumn { .. }))
-        .count();
-    let nongrouped_start = num_group_keys
-        + agg_arg_table_cols.len()
-        + num_expr_args
-        + num_rowid_slots
-        + num_filter_cols;
-    let mut next_nongrouped_slot = nongrouped_start;
-    for col in &mut output_cols {
-        if let GroupByOutputCol::NonGroupedColumn { sorter_col, .. } = col {
-            *sorter_col = next_nongrouped_slot;
-            next_nongrouped_slot += 1;
-        }
-    }
-
-    // Sorter layout: [group_keys..., col_args..., expr_args..., rowid_slot?, filter_bools..., nongrouped_cols...]
-    let total_sorter_cols = num_group_keys
-        + agg_arg_table_cols.len()
-        + num_expr_args
-        + num_rowid_slots
-        + num_filter_cols
-        + num_nongrouped;
-
-    // Map each aggregate's arg to its sorter column index.
-    let mut agg_sorter_col: Vec<Option<usize>> = Vec::with_capacity(agg_columns.len());
-    let mut next_expr_slot = num_group_keys + agg_arg_table_cols.len();
-    let rowid_slot = num_group_keys + agg_arg_table_cols.len() + num_expr_args;
-    for agg in &agg_columns {
-        let sorter_col = if agg.arg_expr.is_some() {
-            let slot = next_expr_slot;
-            next_expr_slot += 1;
+    let rowid_slot = num_group_keys + agg_arg_table_cols.len();
+    let expr_start = rowid_slot + usize::from(needs_rowid);
+    let mut arg_exprs = Vec::new();
+    let mut agg_sorter_col = Vec::with_capacity(num_aggs);
+    let mut extra_slots = Vec::new();
+    for (i, agg) in agg_columns.iter().enumerate() {
+        let first = if let Some(expr) = agg.arg_expr.as_deref() {
+            let slot = expr_start + arg_exprs.len();
+            arg_exprs.push((i, expr));
             Some(slot)
         } else if agg.arg_is_rowid {
             Some(rowid_slot)
-        } else if let Some(ci) = agg.arg_col_index {
-            let Some(pos) = agg_arg_table_cols.iter().position(|&x| x == ci) else {
-                return Err(CodegenError::Unsupported(
-                    "internal: aggregate argument column missing from sorter layout".to_owned(),
-                ));
-            };
-            Some(num_group_keys + pos)
         } else {
-            None
+            agg.arg_col_index.map(column_slot)
         };
-        agg_sorter_col.push(sorter_col);
-    }
-
-    // Map each FILTER-bearing aggregate to its boolean sorter column.
-    let mut filter_sorter_col: Vec<Option<usize>> = Vec::with_capacity(agg_columns.len());
-    let mut next_filter_slot =
-        num_group_keys + agg_arg_table_cols.len() + num_expr_args + num_rowid_slots;
-    for agg in &agg_columns {
-        if agg.filter.is_some() {
-            filter_sorter_col.push(Some(next_filter_slot));
-            next_filter_slot += 1;
-        } else {
-            filter_sorter_col.push(None);
+        agg_sorter_col.push(first);
+        for expr in &agg.extra_args {
+            // Only row-independent values can be loaded directly at AggStep.
+            let slot = if matches!(
+                expr,
+                Expr::Literal(..) | Expr::Placeholder(..) | Expr::BoundOuterValue { .. }
+            ) {
+                None
+            } else if let Some(ci) = extra_column(expr) {
+                Some(column_slot(ci))
+            } else {
+                let slot = expr_start + arg_exprs.len();
+                arg_exprs.push((i, expr));
+                Some(slot)
+            };
+            extra_slots.push(slot);
         }
     }
+
+    let mut next_slot = expr_start + arg_exprs.len();
+    let mut filter_sorter_col = Vec::with_capacity(num_aggs);
+    for agg in &agg_columns {
+        filter_sorter_col.push(agg.filter.as_ref().map(|_| {
+            let slot = next_slot;
+            next_slot += 1;
+            slot
+        }));
+    }
+
+    let nongrouped_start = next_slot;
+    for col in &mut output_cols {
+        if let GroupByOutputCol::NonGroupedColumn { sorter_col, .. } = col {
+            *sorter_col = next_slot;
+            next_slot += 1;
+        }
+    }
+    let num_nongrouped = next_slot - nongrouped_start;
+    let total_sorter_cols = next_slot;
 
     // Sorter cursor.
     let sorter_cursor = cursor + 1;
@@ -33465,13 +34062,13 @@ fn codegen_select_group_by_aggregate(
     // residual. TEXT and INTEGER columns only: their index values read back
     // as the table's do.
     let index_fed_aggregates = num_nongrouped == 0
+        && arg_exprs.is_empty()
         && agg_columns.iter().all(|agg| {
             let count_star = agg.name.eq_ignore_ascii_case("count")
                 && agg.num_args == 0
                 && agg.arg_col_index.is_none();
             (count_star || agg.arg_col_index.is_some())
                 && !agg.arg_is_rowid
-                && agg.arg_expr.is_none()
                 && agg.filter.is_none()
                 && agg.wrapper_expr.is_none()
                 && agg.multi_agg_indices.is_empty()
@@ -33989,24 +34586,44 @@ fn codegen_select_group_by_aggregate(
             }
             reg += 1;
         }
-        // Expression-arg aggregates: evaluate each expression into its sorter slot.
-        for agg in &agg_columns {
-            if let Some(ref expr) = agg.arg_expr {
-                emit_expr(b, expr, reg, Some(&scan_ctx));
-                reg += 1;
-            }
-        }
         // Rowid slot: store rowid if any aggregate references it (e.g. SUM(rowid)).
         if needs_rowid {
             b.emit_op(Opcode::Rowid, cursor, reg, 0, P4::None, 0);
             reg += 1;
         }
-        // FILTER clause booleans: evaluate each filter and store 0/1 in sorter.
+        // Evaluate each FILTER once, before any argument expression it guards.
+        // Filtering only at AggStep would still run a rejected row's functions.
+        let mut expr_reg = reg;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        {
+            reg += arg_exprs.len() as i32;
+        }
         for agg in &agg_columns {
             if let Some(ref filter_expr) = agg.filter {
                 emit_expr(b, filter_expr, reg, Some(&scan_ctx));
                 reg += 1;
             }
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        for &(i, expr) in &arg_exprs {
+            let skip = filter_sorter_col[i].map(|slot| {
+                let skip = b.emit_label();
+                b.emit_op(Opcode::Null, 0, expr_reg, 0, P4::None, 0);
+                b.emit_jump_to_label(
+                    Opcode::IfNot,
+                    sorter_base + slot as i32,
+                    1,
+                    skip,
+                    P4::None,
+                    0,
+                );
+                skip
+            });
+            emit_expr(b, expr, expr_reg, Some(&scan_ctx));
+            if let Some(skip) = skip {
+                b.resolve_label(skip);
+            }
+            expr_reg += 1;
         }
 
         // Non-grouped columns (from SELECT * expansion): store in sorter.
@@ -34583,6 +35200,7 @@ fn codegen_select_group_by_aggregate(
     }
 
     // AggStep for each aggregate.
+    let mut extra_slots = extra_slots.into_iter();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     for (i, agg) in agg_columns.iter().enumerate() {
         let accum_reg = accum_base + i as i32;
@@ -34626,12 +35244,13 @@ fn codegen_select_group_by_aggregate(
                 ));
             };
             read_slot(b, sorter_col, arg_base);
-            // Extra arguments (e.g. separator for group_concat):
-            // re-evaluate inline since they are typically constant expressions.
             for (j, extra_expr) in agg.extra_args.iter().enumerate() {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let extra_reg = arg_base + 1 + j as i32;
-                emit_expr(b, extra_expr, extra_reg, None);
+                if let Some(slot) = extra_slots.next().expect("one slot per extra argument") {
+                    read_slot(b, slot, extra_reg);
+                } else {
+                    emit_expr(b, extra_expr, extra_reg, None);
+                }
             }
             let step_p5 = u16::try_from(agg.num_args).unwrap_or_default();
             // bd-36aed: SQLite's OP_CollSeq before a min()/max() step names
@@ -34909,9 +35528,11 @@ pub fn codegen_insert(
             where_clause,
         } = &clause.action
         {
+            // Stock's sqlite3Update order: each SET item's value, then its
+            // target (bd-lmy1i).
             for assign in assignments {
-                validate_assignment_target(table, &assign.target)?;
                 validate_upsert_expr_columns(&assign.value, table, target_alias)?;
+                validate_assignment_target(table, &assign.target)?;
             }
             if let Some(where_expr) = where_clause {
                 validate_upsert_expr_columns(where_expr, table, target_alias)?;
@@ -39516,12 +40137,21 @@ pub fn codegen_delete(
     b: &mut ProgramBuilder,
     stmt: &DeleteStatement,
     schema: &[TableSchema],
-    _ctx: &CodegenContext,
+    ctx: &CodegenContext,
 ) -> Result<(), CodegenError> {
     let table_name = table_name_from_qualified(&stmt.table);
     let table = find_table(schema, table_name)?;
+    if ctx.delete_truncate
+        && stmt.where_clause.is_none()
+        && stmt.returning.is_empty()
+        && stmt.order_by.is_empty()
+        && stmt.limit.is_none()
+    {
+        codegen_delete_truncate(b, table);
+        return Ok(());
+    }
     if table.without_rowid {
-        return codegen_delete_without_rowid(b, stmt, table, schema, _ctx);
+        return codegen_delete_without_rowid(b, stmt, table, schema, ctx);
     }
     let table_cursor = 0_i32;
 
@@ -39579,16 +40209,25 @@ pub fn codegen_delete(
     // Two-pass DELETE (matches C SQLite behavior):
     //   Pass 1: Scan table, evaluate WHERE, collect matching rowids into a RowSet.
     //   Pass 2: Iterate collected rowids, seek, and delete.
-    // This prevents WHERE subqueries from seeing partially-deleted state.
+    // This prevents WHERE subqueries from seeing partially-deleted state. A
+    // single rowid target and a scan nothing can observe delete in one pass
+    // (`rowid_deletes_in_one_pass`, `scan_deletes_in_one_pass`).
     let rowset_reg = b.alloc_reg();
     let rowid_reg = b.alloc_reg();
-
-    // Initialize rowset register to NULL.
-    b.emit_op(Opcode::Null, 0, rowset_reg, 0, P4::None, 0);
-
-    // --- Pass 1: collect matching rowids ---
     let collect_done_label = b.emit_label();
     let rowid_target = extract_rowid_target_expr(stmt.where_clause.as_ref(), Some(table), None);
+    // `WHERE rowid = <constant>` names at most one row, so it is deleted where
+    // its seek lands, as stock does (ONEPASS_SINGLE): there is no second pass to
+    // protect, since the constant is evaluated once before the seek. RETURNING
+    // stays on the two passes, as for a scan.
+    let rowid_deletes_in_one_pass = rowid_target.is_some() && stmt.returning.is_empty();
+
+    if !rowid_deletes_in_one_pass {
+        // Initialize rowset register to NULL.
+        b.emit_op(Opcode::Null, 0, rowset_reg, 0, P4::None, 0);
+    }
+
+    // --- Pass 1: collect matching rowids ---
     // bd-delete-rowid-in / bd-delete-rowid-in-residual: `DELETE ... WHERE <rowid> IN (<int literals>)
     // [AND <residual>]` collects the listed rows with one `SeekRowid` each instead of full-scanning; when a
     // residual is present it is re-applied per seeked row before adding to the RowSet. After `rowid = const`.
@@ -39711,7 +40350,21 @@ pub fn codegen_delete(
             P4::None,
             0,
         );
-        b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
+        if rowid_deletes_in_one_pass {
+            // Index maintenance, then the row, where the seek landed.
+            emit_index_deletes(b, table, table_cursor);
+            // P5 bit 0 = OPFLAG_NCHANGE: count this deletion in changes().
+            b.emit_op(
+                Opcode::Delete,
+                table_cursor,
+                0,
+                0,
+                P4::Table(table.name.clone()),
+                1,
+            );
+        } else {
+            b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
+        }
     } else if let Some((values, has_residual)) = rowid_in_list {
         // One `SeekRowid` per listed value; a miss skips to the next value. When there is a residual, the
         // full WHERE is re-applied per seeked row (the placeholder base is reset each iteration so a `?` in
@@ -39926,7 +40579,7 @@ pub fn codegen_delete(
 
     b.resolve_label(collect_done_label);
 
-    if !scan_deletes_in_one_pass {
+    if !scan_deletes_in_one_pass && !rowid_deletes_in_one_pass {
         emit_delete_collected_rowids(b, stmt, table, schema, table_cursor, rowset_reg, rowid_reg)?;
     }
 
@@ -39946,6 +40599,37 @@ pub fn codegen_delete(
     b.resolve_label(end_label);
 
     Ok(())
+}
+
+/// DELETE's truncate optimization (bd-pjuj8), as stock emits it: one `Clear`
+/// per b-tree. The table's (for WITHOUT ROWID, its primary-key b-tree's)
+/// counts toward `changes()` (P3 = -1); the indexes' do not.
+fn codegen_delete_truncate(b: &mut ProgramBuilder, table: &TableSchema) {
+    let end_label = b.emit_label();
+    b.emit_jump_to_label(Opcode::Init, 0, 0, end_label, P4::None, 0);
+    b.emit_op(Opcode::Transaction, 0, 1, 0, P4::None, 0);
+    b.emit_op(
+        Opcode::Clear,
+        table.root_page,
+        0,
+        -1,
+        P4::Table(table.name.clone()),
+        0,
+    );
+    for index in &table.indexes {
+        if index.root_page != table.root_page {
+            b.emit_op(
+                Opcode::Clear,
+                index.root_page,
+                0,
+                0,
+                P4::Table(index.name.clone()),
+                0,
+            );
+        }
+    }
+    b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+    b.resolve_label(end_label);
 }
 
 /// Pass 2 of a two-pass DELETE: read each rowid pass 1 collected in
@@ -41613,9 +42297,11 @@ fn codegen_insert_without_rowid(
             where_clause,
         } = &clause.action
         {
+            // Stock's sqlite3Update order: each SET item's value, then its
+            // target (bd-lmy1i).
             for assign in assignments {
-                validate_assignment_target(table, &assign.target)?;
                 validate_upsert_expr_columns(&assign.value, table, target_alias)?;
+                validate_assignment_target(table, &assign.target)?;
             }
             if let Some(where_expr) = where_clause {
                 validate_upsert_expr_columns(where_expr, table, target_alias)?;
@@ -42995,10 +43681,11 @@ fn parse_table_expr(expr_sql: &str, table: &TableSchema) -> Option<Expr> {
 
 /// A column DEFAULT's text as the value expression INSERT evaluates. The text
 /// is the DEFAULT as written: an unparenthesized lone identifier (`fallback`,
-/// `"fallback"`, `[fallback]`) can only come from stock's `DEFAULT id`
-/// production, which makes it the string 'fallback' (read as an expression it
-/// would be a column reference); a parenthesized one (`DEFAULT ("x")`) stays an
-/// expression. `Ok(None)` when the text does not parse.
+/// `"fallback"`, `[fallback]`) or ID keyword (`abort`, `Key`, `cast`) can only
+/// come from stock's `DEFAULT id` production, which makes it the string it
+/// spells (read as an expression it would be a column reference, a syntax
+/// error, or lose its case); a parenthesized one (`DEFAULT ("x")`) stays an
+/// expression (bd-zmt2x). `Ok(None)` when the text does not parse.
 ///
 /// # Errors
 ///
@@ -43012,6 +43699,13 @@ fn parse_column_default_value_expr(
     let trimmed = default_sql.trim();
     if trimmed.is_empty() {
         return Ok(None);
+    }
+    if let Some(spelling) = fsqlite_parser::default_id_spelling(trimmed) {
+        let end = u32::try_from(trimmed.len()).unwrap_or(u32::MAX);
+        return Ok(Some(Expr::Literal(
+            Literal::String(spelling),
+            Span::new(0, end),
+        )));
     }
     let Ok(mut expr) = parse_sql_expr(trimmed) else {
         return Ok(None);
@@ -44524,6 +45218,10 @@ fn normalize_having_local_expr(
             expr, type_name, ..
         } => {
             type_name.name.make_ascii_lowercase();
+            // A CAST's type as written (bd-eqzqs), folded like its words.
+            if let Some(source) = &mut type_name.source {
+                source.make_ascii_lowercase();
+            }
             if let Some(arg) = &mut type_name.arg1 {
                 arg.make_ascii_lowercase();
             }
@@ -45616,6 +46314,10 @@ fn where_term_is_loop_invariant(term: &Expr) -> bool {
     constant_seek_key_operand(term)
 }
 
+/// The integer `0` that stock's parser makes of an AND for which
+/// [`Expr::and_folds_to_zero`] holds (sqlite3ExprAnd).
+static FOLDED_AND: Expr = Expr::Literal(Literal::Integer(0), Span::ZERO);
+
 /// Evaluate the loop-invariant AND-terms of a scan's WHERE once, before the
 /// scan starts, as stock does (sqlite3WhereBegin codes every constant term
 /// with `sqlite3ExprIfFalse` ahead of the loops). A term that is false or
@@ -45631,16 +46333,20 @@ fn emit_loop_invariant_where_terms<'e>(
     where_clause: Option<&'e Expr>,
     no_rows_label: crate::Label,
 ) -> Option<std::borrow::Cow<'e, Expr>> {
-    fn and_terms<'e>(expr: &'e Expr, terms: &mut Vec<&'e Expr>) {
-        if let Expr::BinaryOp {
+    // `fold`: the WHERE has a RAISE, so an AND stock's parser folds to 0
+    // (sqlite3ExprAnd) must not reach the coder as its separate terms.
+    fn and_terms<'e>(expr: &'e Expr, fold: bool, terms: &mut Vec<&'e Expr>) {
+        if fold && expr.and_folds_to_zero() {
+            terms.push(&FOLDED_AND);
+        } else if let Expr::BinaryOp {
             left,
             op: fsqlite_ast::BinaryOp::And,
             right,
             ..
         } = expr
         {
-            and_terms(left, terms);
-            and_terms(right, terms);
+            and_terms(left, fold, terms);
+            and_terms(right, fold, terms);
         } else {
             terms.push(expr);
         }
@@ -45648,7 +46354,7 @@ fn emit_loop_invariant_where_terms<'e>(
 
     let where_expr = where_clause?;
     let mut terms = Vec::new();
-    and_terms(where_expr, &mut terms);
+    and_terms(where_expr, where_expr.contains_raise(), &mut terms);
     if !terms.iter().any(|term| where_term_is_loop_invariant(term)) {
         return Some(std::borrow::Cow::Borrowed(where_expr));
     }
@@ -45956,6 +46662,30 @@ fn emit_where_filter_with_ctx(
     scan: &ScanCtx<'_>,
     skip_label: crate::Label,
 ) {
+    // Stock's parser folds an AND with an integer 0 operand and no function
+    // call to 0 (sqlite3ExprAnd) before the WHERE is split into its AND terms,
+    // and codes each term with sqlite3ExprIfFalse, which codes only what
+    // sqlite3ExprSimplifiedAndOr keeps of an OR. Only a RAISE in a dropped
+    // operand makes either observable: `WHERE 0 AND RAISE(...)` and
+    // `WHERE 1 OR RAISE(...)` are accepted outside a trigger, while
+    // `WHERE FALSE AND RAISE(...)` codes the RAISE as its own term.
+    if where_expr.contains_raise() {
+        if where_expr.and_folds_to_zero() {
+            emit_where_filter_with_ctx(b, &FOLDED_AND, scan, skip_label);
+            return;
+        }
+        if let Expr::BinaryOp {
+            op: fsqlite_ast::BinaryOp::Or,
+            ..
+        } = where_expr
+        {
+            let kept = where_expr.simplified_and_or();
+            if !std::ptr::eq(kept, where_expr) {
+                emit_where_filter_with_ctx(b, kept, scan, skip_label);
+                return;
+            }
+        }
+    }
     match where_expr {
         Expr::BinaryOp {
             left,
@@ -46961,22 +47691,32 @@ fn validate_upsert_expr_columns(
     })
 }
 
+/// An upsert DO UPDATE `SET` target: a column or rowid alias of `table`, and
+/// not a generated column, which stock reports by its declared name
+/// (bd-lmy1i).
 fn validate_assignment_target(
     table: &TableSchema,
     target: &AssignmentTarget,
 ) -> Result<(), CodegenError> {
-    match target {
-        AssignmentTarget::Column(name) => {
-            resolve_update_target(table, name)?;
-        }
+    let names: &[String] = match target {
+        AssignmentTarget::Column(name) => std::slice::from_ref(name),
         AssignmentTarget::ColumnList(columns) => {
             if columns.is_empty() {
                 return Err(CodegenError::Unsupported(
                     "multi-column SET requires at least one target column".to_owned(),
                 ));
             }
-            for name in columns {
-                resolve_update_target(table, name)?;
+            columns
+        }
+    };
+    for name in names {
+        if let UpdateTarget::Column(idx) = resolve_update_target(table, name)? {
+            let column = &table.columns[idx];
+            if column.generated_expr.is_some() || column.generated_stored.is_some() {
+                return Err(CodegenError::SqlError(format!(
+                    "cannot UPDATE generated column \"{}\"",
+                    column.name
+                )));
             }
         }
     }
@@ -47073,12 +47813,17 @@ where
             }
             Ok(())
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                validate_expr_columns_with(message, validate_column)?;
+            }
+            Ok(())
+        }
         Expr::Exists { .. }
         | Expr::Subquery(_, _)
         | Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => Ok(()),
+        | Expr::Placeholder(_, _) => Ok(()),
     }
 }
 
@@ -47346,6 +48091,10 @@ fn normalize_table_local_expression(
             expr, type_name, ..
         } => {
             type_name.name.make_ascii_lowercase();
+            // A CAST's type as written (bd-eqzqs), folded like its words.
+            if let Some(source) = &mut type_name.source {
+                source.make_ascii_lowercase();
+            }
             if let Some(arg) = &mut type_name.arg1 {
                 arg.make_ascii_lowercase();
             }
@@ -48767,7 +49516,8 @@ fn is_rowid_range_constant(expr: &Expr) -> bool {
                 fsqlite_ast::PlaceholderType::Numbered(_)
                     | fsqlite_ast::PlaceholderType::ColonNamed(_)
                     | fsqlite_ast::PlaceholderType::AtNamed(_)
-                    | fsqlite_ast::PlaceholderType::DollarNamed(_),
+                    | fsqlite_ast::PlaceholderType::DollarNamed(_)
+                    | fsqlite_ast::PlaceholderType::HashNamed(_),
                 _
             )
         )
@@ -48867,12 +49617,14 @@ fn expr_contains_bound_outer_value(expr: &Expr) -> bool {
         Expr::RowValue(values, _) => values.iter().any(expr_contains_bound_outer_value),
         // Nested SELECT scopes are rejected separately by the rowid-probe
         // admission gate.  They are opaque here by design.
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_contains_bound_outer_value),
         Expr::Exists { .. }
         | Expr::Subquery(..)
         | Expr::Literal(..)
         | Expr::Column(..)
-        | Expr::Placeholder(..)
-        | Expr::Raise { .. } => false,
+        | Expr::Placeholder(..) => false,
     }
 }
 
@@ -51526,11 +52278,39 @@ fn in_probe_comparison_collation(
     probe_source: &InProbeSource<'_>,
     probe_scan: &ScanCtx<'_>,
 ) -> Option<String> {
-    extract_collation(operand)
-        .map(str::to_owned)
-        .or_else(|| in_probe_value_explicit_collation(probe_source))
-        .or_else(|| effective_collation_ctx(operand, Some(operand_ctx)).map(str::to_owned))
-        .or_else(|| in_probe_value_effective_collation(probe_source, probe_scan))
+    in_comparison_collation(
+        operand,
+        operand_ctx,
+        in_probe_value_explicit_collation(probe_source),
+        || in_probe_value_effective_collation(probe_source, probe_scan),
+    )
+}
+
+/// sqlite3BinaryCompareCollSeq for an IN probe: an explicit COLLATE on the
+/// operand, then one on the probe value (`probe_explicit`), then the
+/// operand's own collation, and only when the operand has none, the probe
+/// value's (`probe_implicit`). A column always has a collation, its declared
+/// one or BINARY (sqlite3ExprCollSeq falls back to db->pDfltColl). So a plain
+/// column on the left decides with BINARY before a NOCASE probe column is
+/// consulted, as `b = a` does (bd-gmrcg). BINARY is returned as `None`, the
+/// comparison's default.
+fn in_comparison_collation(
+    operand: &Expr,
+    operand_ctx: &ScanCtx<'_>,
+    probe_explicit: Option<String>,
+    probe_implicit: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(explicit) = extract_collation(operand) {
+        return Some(explicit.to_owned());
+    }
+    if probe_explicit.is_some() {
+        return probe_explicit;
+    }
+    match declared_collation_ctx(operand, Some(operand_ctx)) {
+        Some(declared) if declared.eq_ignore_ascii_case("BINARY") => None,
+        Some(declared) => Some(declared.to_owned()),
+        None => probe_implicit(),
+    }
 }
 
 fn probe_source_value_is_unique(probe_source: &InProbeSource<'_>) -> bool {
@@ -52912,11 +53692,11 @@ fn emit_in_probe_expr(
         )
     };
     let comparison_collation = if is_correlated {
-        extract_collation(operand)
-            .map(str::to_owned)
-            .or_else(|| in_probe_value_explicit_collation(&probe_source))
-            .or_else(|| effective_collation_ctx(operand, Some(scan_ctx)).map(str::to_owned))
-            .or_else(|| match probe_source.value {
+        in_comparison_collation(
+            operand,
+            scan_ctx,
+            in_probe_value_explicit_collation(&probe_source),
+            || match probe_source.value {
                 InProbeValue::Rowid => None,
                 InProbeValue::FirstColumn => probe_source
                     .table
@@ -52926,7 +53706,8 @@ fn emit_in_probe_expr(
                 InProbeValue::Expr(expr) => {
                     fallback_effective_collation(expr, &probe_scan, Some(scan_ctx))
                 }
-            })
+            },
+        )
     } else {
         in_probe_comparison_collation(operand, scan_ctx, &probe_source, &probe_scan)
     }
@@ -53180,6 +53961,19 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
         Expr::BinaryOp {
             left, op, right, ..
         } => {
+            // Stock codes only what sqlite3ExprSimplifiedAndOr keeps of an AND /
+            // OR, then `OP_And r, r, r` for its truth value. Only a RAISE in a
+            // dropped operand makes that observable (`0 AND RAISE(...)` is 0).
+            if matches!(op, fsqlite_ast::BinaryOp::And | fsqlite_ast::BinaryOp::Or)
+                && expr.contains_raise()
+            {
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    emit_expr(b, kept, reg, ctx);
+                    b.emit_op(Opcode::And, reg, reg, reg, P4::None, 0);
+                    return;
+                }
+            }
             emit_binary_op(b, left, *op, right, reg, ctx);
         }
         Expr::UnaryOp {
@@ -53209,7 +54003,7 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
             ..
         } => {
             emit_expr(b, inner, reg, ctx);
-            let affinity = type_name_to_affinity(type_name);
+            let affinity = type_name.cast_affinity() as u8;
             b.emit_op(Opcode::Cast, reg, i32::from(affinity), 0, P4::None, 0);
         }
         Expr::Case {
@@ -53487,6 +54281,13 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                     {
                         return;
                     }
+                    let Ok(lazy) = try_emit_lazy_coalesce(b, name, arg_list, reg, |b, arg, arg_reg| {
+                        emit_expr(b, arg, arg_reg, ctx);
+                        Ok::<(), std::convert::Infallible>(())
+                    });
+                    if lazy {
+                        return;
+                    }
                     let Ok(nargs) = u16::try_from(arg_list.len()) else {
                         b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
                         return;
@@ -53661,11 +54462,64 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
             };
             b.emit_op(Opcode::PureFunc, 0, arg_base, reg, function_p4, 2);
         }
+        Expr::Raise {
+            action, message, ..
+        } => match message.as_deref() {
+            None => b.emit_raise(*action, None, reg),
+            Some(Expr::Literal(Literal::String(s), _)) => b.emit_raise(*action, Some(s), reg),
+            Some(msg_expr) => {
+                if b.is_trigger_program() {
+                    let msg_reg = b.alloc_reg();
+                    emit_expr(b, msg_expr, msg_reg, ctx);
+                    b.emit_raise_from_reg(*action, msg_reg, reg);
+                } else {
+                    b.emit_raise(*action, None, reg);
+                }
+            }
+        },
         _ => {
             // Column refs without scan context and other unhandled expressions: Null.
             b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
         }
     }
+}
+
+/// Code a builtin `coalesce` or `ifnull` call as stock does
+/// (`INLINEFUNC_coalesce`): each argument is evaluated only when the call
+/// reaches it, so an argument past the first non-NULL one neither raises its
+/// error or RAISE nor costs its evaluation (bd-6potf, bd-iypxw). `emit_arg`
+/// codes one argument into a register, as the calling emitter codes
+/// expressions; its error ends the call. `Ok(false)`, leaving the call to the
+/// ordinary path, for any other function, an argument count stock refuses,
+/// or a function the application registered over the built-in. (`iif` / `if`
+/// never reach codegen as calls: the parser rewrites them to CASE.)
+fn try_emit_lazy_coalesce<E>(
+    b: &mut ProgramBuilder,
+    name: &str,
+    args: &[Expr],
+    reg: i32,
+    mut emit_arg: impl FnMut(&mut ProgramBuilder, &Expr, i32) -> Result<(), E>,
+) -> Result<bool, E> {
+    let builtin_arity = (name.eq_ignore_ascii_case("coalesce") && args.len() >= 2)
+        || (name.eq_ignore_ascii_case("ifnull") && args.len() == 2);
+    if !builtin_arity {
+        return Ok(false);
+    }
+    let num_args = i32::try_from(args.len()).unwrap_or(i32::MAX);
+    if !use_builtin_scalar_implementation_for_codegen(name, num_args) {
+        return Ok(false);
+    }
+    let Some((last, leading)) = args.split_last() else {
+        return Ok(false);
+    };
+    let done = b.emit_label();
+    for arg in leading {
+        emit_arg(b, arg, reg)?;
+        b.emit_jump_to_label(Opcode::NotNull, reg, 0, done, P4::None, 0);
+    }
+    emit_arg(b, last, reg)?;
+    b.resolve_label(done);
+    Ok(true)
 }
 
 fn current_time_literal_text(literal: &Literal) -> Option<String> {
@@ -54057,10 +54911,10 @@ fn probe_expr_references_outer_scan(
             .any(|item| probe_expr_references_outer_scan(item, probe_source, scan_ctx)),
         // As above, nested SELECT scoping is deliberately unsupported here.
         Expr::Exists { .. } | Expr::Subquery(_, _) => true,
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(|msg| probe_expr_references_outer_scan(msg, probe_source, scan_ctx)),
+        Expr::Literal(_, _) | Expr::BoundOuterValue { .. } | Expr::Placeholder(_, _) => false,
     }
 }
 
@@ -55009,6 +55863,45 @@ pub fn correlated_exists_subquery_has_seek_probe(
         || extract_exists_index_probe(where_expr, table, alias.as_deref(), &outer_ctx).is_some()
 }
 
+/// The WHERE terms a multi-column index seek leaves unanswered (bd-6dt1u).
+///
+/// `Some` when the compiled EXISTS emitter answers the correlated `subquery`
+/// with that seek: equalities pin two or more of the index's leading key
+/// terms. The terms returned are every other AND term of the WHERE, bounds
+/// included. SELECT routing keeps such a subquery on the compiled path when
+/// what is left does not reference the outer row.
+#[must_use]
+pub fn correlated_exists_subquery_composite_probe_residuals<'a>(
+    subquery: &'a SelectStatement,
+    outer_table: &TableSchema,
+    outer_alias: Option<&str>,
+    schema: &'a [TableSchema],
+) -> Option<Vec<&'a Expr>> {
+    let SelectCore::Select {
+        from: Some(from),
+        where_clause: Some(where_expr),
+        ..
+    } = &subquery.body.select
+    else {
+        return None;
+    };
+    let TableOrSubquery::Table { name, alias, .. } = &from.source else {
+        return None;
+    };
+    let table = find_table(schema, &name.name).ok()?;
+    let outer_ctx = ScanCtx {
+        cursor: 0,
+        table: outer_table,
+        table_alias: outer_alias,
+        schema: Some(schema),
+        register_base: None,
+        secondaries: &[],
+    };
+    extract_composite_index_probe(where_expr, table, alias.as_deref(), &outer_ctx)
+        .filter(|probe| probe.keys.len() >= 2)
+        .map(|probe| probe.residual_terms)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_once_materialized_exists_subquery(
     b: &mut ProgramBuilder,
@@ -55105,6 +55998,7 @@ fn emit_subquery_limit_gate(
                         name: "NUMERIC".to_owned(),
                         arg1: None,
                         arg2: None,
+                        source: None,
                     },
                     span: fsqlite_ast::Span::ZERO,
                 }),
@@ -55305,6 +56199,101 @@ fn emit_exists_subquery(
         b.emit_op(Opcode::Integer, found_val, reg, 0, P4::None, 0);
         b.resolve_label(done_label);
         b.emit_op(Opcode::Close, sub_cursor, 0, 0, P4::None, 0);
+        b.resolve_label(early_exit_label);
+        return;
+    }
+
+    // bd-6dt1u: equalities that pin two or more leading key terms of a
+    // multi-column index (a composite foreign key's parent: `p.c = ch.z AND
+    // p.d = ch.w` over UNIQUE(c, d)) seek that index, as the scalar-subquery
+    // walk does (bd-rl7ak). A probe record shorter than the index key compares
+    // as its prefix, so SeekGE lands on the first entry that starts with the
+    // values; the walk stops at the first entry whose leading keys differ.
+    // It is preferred to a single-column probe, which would leave the other
+    // correlated equalities to be checked row by row.
+    if let Some(where_expr) = where_clause
+        && let Some(probe) = extract_composite_index_probe(where_expr, table, sub_alias, outer_ctx)
+            .filter(|probe| probe.keys.len() >= 2)
+    {
+        let reads_table = !probe.residual_terms.is_empty();
+        if reads_table {
+            open_table(b);
+        }
+        let idx_cursor = sub_cursor + 1;
+        let close_label = b.emit_label();
+        let next_label = b.emit_label();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let prefix = probe.keys.len() as i32;
+        let key_regs = b.alloc_regs(prefix);
+        for ((expr, affinity), offset) in probe.keys.iter().copied().zip(0_i32..) {
+            // A NULL value equals nothing.
+            emit_expr_with_fallback(b, expr, key_regs + offset, &sub_ctx, Some(outer_ctx));
+            b.emit_jump_to_label(Opcode::IsNull, key_regs + offset, 0, done_label, P4::None, 0);
+            if let Some(affinity) = affinity {
+                emit_single_column_affinity(b, key_regs + offset, affinity);
+            }
+        }
+        let probe_record = b.alloc_reg();
+        b.emit_op(Opcode::MakeRecord, key_regs, prefix, probe_record, P4::None, 0);
+        b.emit_op(
+            Opcode::OpenRead,
+            idx_cursor,
+            probe.index.root_page,
+            0,
+            P4::Index(probe.index.name.clone()),
+            0,
+        );
+        b.emit_jump_to_label(
+            Opcode::SeekGE,
+            idx_cursor,
+            probe_record,
+            close_label,
+            P4::None,
+            0,
+        );
+        let loop_top = b.current_addr();
+        let key_reg = b.alloc_reg();
+        for (term, column) in (0_i32..).enumerate().take(probe.keys.len()) {
+            b.emit_op(Opcode::Column, idx_cursor, column, key_reg, P4::None, 0);
+            b.emit_jump_to_label(
+                Opcode::Ne,
+                key_regs + column,
+                key_reg,
+                close_label,
+                index_term_comparison_p4(probe.index, term),
+                0x10,
+            );
+        }
+        if reads_table {
+            let rowid_reg = b.alloc_temp();
+            b.emit_op(Opcode::IdxRowid, idx_cursor, rowid_reg, 0, P4::None, 0);
+            b.emit_jump_to_label(
+                Opcode::SeekRowid,
+                sub_cursor,
+                rowid_reg,
+                next_label,
+                P4::None,
+                0,
+            );
+            b.free_temp(rowid_reg);
+            for residual_term in probe.residual_terms {
+                let residual_reg = b.alloc_temp();
+                emit_expr_with_fallback(b, residual_term, residual_reg, &sub_ctx, Some(outer_ctx));
+                b.emit_jump_to_label(Opcode::IfNot, residual_reg, 1, next_label, P4::None, 0);
+                b.free_temp(residual_reg);
+            }
+        }
+        b.emit_op(Opcode::Integer, i32::from(!not), reg, 0, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, close_label, P4::None, 0);
+        b.resolve_label(next_label);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        b.emit_op(Opcode::Next, idx_cursor, loop_top as i32, 0, P4::None, 0);
+        b.resolve_label(close_label);
+        b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+        b.resolve_label(done_label);
+        if reads_table {
+            b.emit_op(Opcode::Close, sub_cursor, 0, 0, P4::None, 0);
+        }
         b.resolve_label(early_exit_label);
         return;
     }
@@ -56401,6 +57390,14 @@ fn emit_expr_with_fallback(
             left, op, right, ..
         } => {
             // Recursively resolve column refs in children, then apply the op.
+            let Ok(emitted) =
+                try_emit_subquery_boolean_value(b, left, *op, right, reg, |b, expr, reg| {
+                    emit_expr_with_fallback(b, expr, reg, inner_ctx, outer_ctx);
+                    Ok::<(), std::convert::Infallible>(())
+                });
+            if emitted {
+                return;
+            }
             let r_left = b.alloc_temp();
             let r_right = b.alloc_temp();
             emit_expr_with_fallback(b, left, r_left, inner_ctx, outer_ctx);
@@ -56650,6 +57647,13 @@ fn emit_expr_with_fallback(
                     {
                         return;
                     }
+                    let Ok(lazy) = try_emit_lazy_coalesce(b, name, arg_list, reg, |b, arg, arg_reg| {
+                        emit_expr_with_fallback(b, arg, arg_reg, inner_ctx, outer_ctx);
+                        Ok::<(), std::convert::Infallible>(())
+                    });
+                    if lazy {
+                        return;
+                    }
                     let Ok(nargs) = u16::try_from(arg_list.len()) else {
                         b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
                         return;
@@ -56691,17 +57695,16 @@ fn emit_expr_with_fallback(
             if let Some(op_expr) = operand {
                 let r_op = b.alloc_temp();
                 emit_expr_with_fallback(b, op_expr, r_op, inner_ctx, outer_ctx);
-                let op_aff = fallback_expr_affinity(op_expr, inner_ctx, outer_ctx);
                 for (when_expr, then_expr) in whens {
                     let r_when = b.alloc_temp();
                     emit_expr_with_fallback(b, when_expr, r_when, inner_ctx, outer_ctx);
                     let next = b.emit_label();
                     // Simple CASE desugars to `operand = when`; apply comparison
-                    // affinity like a plain `=` would (bd-w4r25).
-                    let cmp_aff = combine_comparison_affinity(
-                        op_aff,
-                        fallback_expr_affinity(when_expr, inner_ctx, outer_ctx),
-                    );
+                    // affinity like a plain `=` would (bd-w4r25), including the
+                    // declared-operand rule: a TEXT column against a typeless
+                    // column converts nothing (bd-ach07).
+                    let cmp_aff =
+                        fallback_comparison_affinity_p5(op_expr, when_expr, inner_ctx, outer_ctx);
                     let comparison_collation =
                         fallback_comparison_collation(op_expr, when_expr, inner_ctx, outer_ctx)
                             .map_or(P4::None, P4::Collation);
@@ -56821,7 +57824,7 @@ fn emit_expr_with_fallback(
             // is '1'), which an affinity does not, so emit the same Cast as
             // `emit_expr`.
             emit_expr_with_fallback(b, inner, reg, inner_ctx, outer_ctx);
-            let affinity = type_name_to_affinity(type_name);
+            let affinity = type_name.cast_affinity() as u8;
             b.emit_op(Opcode::Cast, reg, i32::from(affinity), 0, P4::None, 0);
         }
         // ── IS [NOT] NULL ──────────────────────────────────────────────
@@ -56844,6 +57847,21 @@ fn emit_expr_with_fallback(
         Expr::Collate { expr: inner, .. } => {
             emit_expr_with_fallback(b, inner, reg, inner_ctx, outer_ctx);
         }
+        Expr::Raise {
+            action, message, ..
+        } => match message.as_deref() {
+            None => b.emit_raise(*action, None, reg),
+            Some(Expr::Literal(Literal::String(s), _)) => b.emit_raise(*action, Some(s), reg),
+            Some(msg_expr) => {
+                if b.is_trigger_program() {
+                    let msg_reg = b.alloc_reg();
+                    emit_expr_with_fallback(b, msg_expr, msg_reg, inner_ctx, outer_ctx);
+                    b.emit_raise_from_reg(*action, msg_reg, reg);
+                } else {
+                    b.emit_raise(*action, None, reg);
+                }
+            }
+        },
         // ── Remaining types: delegate to inner context ─────────────────
         _ => {
             emit_expr(b, expr, reg, Some(inner_ctx));
@@ -56926,6 +57944,67 @@ fn binary_op_to_opcode(op: fsqlite_ast::BinaryOp) -> Opcode {
     }
 }
 
+/// Emit a value-context AND/OR whose second evaluated operand is a subquery.
+///
+/// SQLite evaluates ordinary scalar operands eagerly. A subquery operand can
+/// be skipped when its peer determines the result; when only the left operand
+/// has a subquery, the right runs first (`exprEvalRhsFirst`). Keep emission in
+/// textual order even in that case, so bind-parameter assignment is unchanged.
+fn try_emit_subquery_boolean_value<E>(
+    b: &mut ProgramBuilder,
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    reg: i32,
+    mut emit_operand: impl FnMut(&mut ProgramBuilder, &Expr, i32) -> Result<(), E>,
+) -> Result<bool, E> {
+    let (opcode, decisive_jump, decisive_value) = match op {
+        BinaryOp::And => (Opcode::And, Opcode::IfNot, 0),
+        BinaryOp::Or => (Opcode::Or, Opcode::If, 1),
+        _ => return Ok(false),
+    };
+    let right_has_subquery = right.contains_subquery();
+    if !right_has_subquery && !left.contains_subquery() {
+        return Ok(false);
+    }
+
+    let second_reg = b.alloc_temp();
+    let decided = b.emit_label();
+    let done = b.emit_label();
+    if right_has_subquery {
+        // Both subquery operands also retain left-to-right evaluation.
+        emit_operand(b, left, reg)?;
+        // P3=0 means NULL does not jump: its result still depends on the
+        // subquery (NULL AND 0 = 0, NULL OR 1 = 1).
+        b.emit_jump_to_label(decisive_jump, reg, 0, decided, P4::None, 0);
+        emit_operand(b, right, second_reg)?;
+    } else {
+        // Compile the left operand first, but enter the right block first at
+        // runtime. This keeps even anonymous placeholders in source order,
+        // without counting or renumbering placeholders inside the subquery.
+        let left_block = b.emit_label();
+        let right_block = b.emit_label();
+        let combine = b.emit_label();
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, right_block, P4::None, 0);
+        b.resolve_label(left_block);
+        emit_operand(b, left, second_reg)?;
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, combine, P4::None, 0);
+        b.resolve_label(right_block);
+        emit_operand(b, right, reg)?;
+        b.emit_jump_to_label(decisive_jump, reg, 0, decided, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, left_block, P4::None, 0);
+        b.resolve_label(combine);
+    }
+    // AND/OR are commutative, so the same register order handles both paths.
+    b.emit_op(opcode, second_reg, reg, reg, P4::None, 0);
+    b.emit_jump_to_label(Opcode::Goto, 0, 0, done, P4::None, 0);
+    b.resolve_label(decided);
+    b.emit_op(Opcode::Integer, decisive_value, reg, 0, P4::None, 0);
+    b.resolve_label(done);
+    b.free_temp(second_reg);
+    Ok(true)
+}
+
 /// Emit bytecode for a binary operation expression.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_binary_op(
@@ -56936,6 +58015,14 @@ fn emit_binary_op(
     reg: i32,
     ctx: Option<&ScanCtx<'_>>,
 ) {
+    let Ok(emitted) = try_emit_subquery_boolean_value(b, left, op, right, reg, |b, expr, reg| {
+        emit_expr(b, expr, reg, ctx);
+        Ok::<(), std::convert::Infallible>(())
+    });
+    if emitted {
+        return;
+    }
+
     // For comparison operators, emit a conditional jump pattern that
     // produces 1 (true) or 0 (false) as an integer result.
     if matches!(
@@ -57193,7 +58280,7 @@ fn join_expr_affinity(expr: &Expr, tables: &[(&TableSchema, Option<&str>)]) -> u
                 })
             })
             .unwrap_or(b'A'),
-        Expr::Cast { type_name, .. } => type_name_to_affinity(type_name),
+        Expr::Cast { type_name, .. } => type_name.cast_affinity() as u8,
         Expr::Subquery(select, _) => {
             scalar_subquery_affinity_in_join(select, tables).unwrap_or(b'A')
         }
@@ -58083,7 +59170,7 @@ fn scoped_expr_affinity(
     match strip_collate_wrappers(expr) {
         Expr::BoundOuterValue { affinity, .. } => Some(bound_outer_affinity_code(*affinity)),
         Expr::Column(column, _) => scoped_column_affinity(column, scopes),
-        Expr::Cast { type_name, .. } => Some(type_name_to_affinity(type_name)),
+        Expr::Cast { type_name, .. } => Some(type_name.cast_affinity() as u8),
         Expr::Subquery(select, _) => scalar_subquery_result_affinity(select, scopes, catalog),
         // Literals and every other computed expression have NONE affinity.
         _ => Some(b'A'),
@@ -58094,7 +59181,7 @@ fn intrinsic_expr_affinity(expr: &Expr) -> Option<u8> {
     match strip_collate_wrappers(expr) {
         Expr::BoundOuterValue { affinity, .. } => Some(bound_outer_affinity_code(*affinity)),
         Expr::Column(..) | Expr::Subquery(..) => None,
-        Expr::Cast { type_name, .. } => Some(type_name_to_affinity(type_name)),
+        Expr::Cast { type_name, .. } => Some(type_name.cast_affinity() as u8),
         // Every other expression shape is computed and therefore has NONE
         // affinity even when it contains column references.
         _ => Some(b'A'),
@@ -58287,7 +59374,7 @@ fn expr_affinity(expr: &Expr, ctx: Option<&ScanCtx<'_>>) -> u8 {
         }
         // Literals have NO column affinity for comparison purposes.
         // Per C SQLite: only TK_COLUMN and TK_CAST produce comparison affinity.
-        Expr::Cast { type_name, .. } => type_name_to_affinity(type_name),
+        Expr::Cast { type_name, .. } => type_name.cast_affinity() as u8,
         Expr::Subquery(select, _) => scalar_subquery_affinity_in_scan(select, ctx).unwrap_or(b'A'),
         _ => b'A', // BLOB/NONE affinity for literals and computed expressions
     }
@@ -58368,27 +59455,6 @@ fn fallback_comparison_affinity_p5(
         fallback_expr_affinity(right, inner, outer),
         fallback_expr_has_declared_affinity(right, inner, outer),
     )
-}
-
-/// Convert a SQL type name to an affinity character code.
-fn type_name_to_affinity(type_name: &fsqlite_ast::TypeName) -> u8 {
-    // Encoding: A..E maps to BLOB, TEXT, NUMERIC, INTEGER, REAL:
-    // 'A' = BLOB, 'B' = TEXT, 'C' = NUMERIC, 'D' = INTEGER, 'E' = REAL.
-    let name = type_name.name.to_uppercase();
-    if name.contains("INT") {
-        b'D' // INTEGER affinity
-    } else if name.contains("CHAR") || name.contains("TEXT") || name.contains("CLOB") {
-        b'B' // TEXT affinity
-    } else if name.contains("BLOB") {
-        b'A' // BLOB affinity
-    } else if name.contains("REAL") || name.contains("FLOA") || name.contains("DOUB") {
-        b'E' // REAL affinity
-    } else {
-        // NUMERIC affinity — also the SQLite default for an EMPTY CAST type
-        // name (`CAST(x AS)`), which is `sqlite3AffinityType`'s fallback:
-        // it behaves like `CAST(x AS NUMERIC)`. bd-errmsg-parity-batch4-deqcb.
-        b'C'
-    }
 }
 
 /// Convert days since 1970-01-01 (Unix epoch) to (year, month, day).
@@ -59741,6 +60807,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -59824,6 +60891,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -60797,11 +61865,19 @@ mod tests {
             .filter(|op| op.opcode == Opcode::Variable)
             .map(|op| op.p1)
             .collect();
+        // bd-4hs1g / bd-vvh90: an exact equality seek (`k = 2` on INTEGER ASC
+        // index `idx_t_k`) omits the unreachable full-scan fallback, matching
+        // stock SQLite's zero-fallback bytecode, so the residual parameter
+        // emits once at slot 1 after LIMIT (?2) and OFFSET (?3).
+        assert!(
+            !ops.iter().any(|op| op.opcode == Opcode::Rewind),
+            "exact equality seek must omit the unreachable full-scan fallback"
+        );
         assert_eq!(
             variables,
-            vec![2, 3, 1, 1],
-            "LIMIT and OFFSET emit first, but must retain their second/third textual slots; \
-             the residual is emitted once per mutually-exclusive seek/fallback path at slot 1"
+            vec![2, 3, 1],
+            "LIMIT and OFFSET emit first, retaining their second/third textual slots; \
+             the residual emits once on the exact seek path at slot 1"
         );
 
         let limit_variable = ops
@@ -64150,24 +65226,27 @@ mod tests {
         codegen_delete(&mut b, &stmt, &schema, &ctx).unwrap();
         let prog = b.finish().unwrap();
 
-        // Rowid equality should use a direct probe in pass 1, then delete via
-        // the collected rowset in pass 2.
+        // Rowid equality deletes the row where the direct probe lands, in one
+        // pass: no rowset, no second seek.
         assert!(has_opcodes(
             &prog,
             &[
                 Opcode::Init,
                 Opcode::Transaction,
                 Opcode::OpenWrite,
-                Opcode::Variable,   // target rowid
-                Opcode::SeekRowid,  // direct probe
-                Opcode::RowSetAdd,  // into rowset
-                Opcode::RowSetRead, // pass 2: iterate collected rowids
-                Opcode::SeekRowid,  // seek to rowid
-                Opcode::Delete,     // delete row
+                Opcode::Variable,  // target rowid
+                Opcode::SeekRowid, // direct probe
+                Opcode::Delete,    // delete row
                 Opcode::Close,
                 Opcode::Halt,
             ]
         ));
+        assert!(
+            !has_opcodes(&prog, &[Opcode::RowSetAdd])
+                && !has_opcodes(&prog, &[Opcode::SeekRowid, Opcode::SeekRowid]),
+            "{:?}",
+            opcode_sequence(&prog)
+        );
     }
 
     fn gh541_raw_text_key_dml_program(sql: &str) -> crate::VdbeProgram {
@@ -64890,10 +65969,10 @@ mod tests {
         codegen_select(&mut b, &stmt, &schema, &ctx).unwrap();
         let prog = b.finish().unwrap();
         let ops = prog.ops();
-        let seek_ge_idx = ops
-            .iter()
-            .position(|op| op.opcode == Opcode::SeekGE)
-            .expect("covering equality fast path should probe the chosen index");
+        assert!(
+            ops.iter().any(|op| op.opcode == Opcode::SeekGE),
+            "covering equality fast path should probe the chosen index"
+        );
 
         assert!(
             ops.iter().any(|op| {
@@ -64907,16 +65986,41 @@ mod tests {
             "covering planner directive should avoid table lookups in equality scans"
         );
         assert!(
-            !ops[..seek_ge_idx].iter().any(|op| {
+            !ops.iter().any(|op| {
                 op.opcode == Opcode::OpenRead && matches!(&op.p4, P4::Table(name) if name == "t")
             }),
-            "covering equality fast path should defer opening the table cursor until fallback"
+            "exact covering equality seek matches stock SQLite by omitting any table OpenRead \
+             (no unreachable full-scan fallback; bd-4hs1g / bd-j7m37 / bd-vvh90)"
         );
         assert!(
-            ops[seek_ge_idx + 1..].iter().any(|op| {
+            !ops.iter().any(|op| op.opcode == Opcode::Rewind),
+            "exact covering equality seek should omit the unreachable full-scan fallback"
+        );
+
+        // When exact_seek is false (e.g. leading DESC key), the covering path
+        // must still defer opening table `t` until after SeekGE in its lazy
+        // full-scan fallback.
+        let mut desc_schema = test_schema_with_index();
+        desc_schema[0].indexes[0].key_sort_directions = vec![SortDirection::Desc];
+        let mut b_desc = ProgramBuilder::new();
+        codegen_select(&mut b_desc, &stmt, &desc_schema, &ctx).unwrap();
+        let desc_prog = b_desc.finish().unwrap();
+        let desc_ops = desc_prog.ops();
+        let desc_seek_ge_idx = desc_ops
+            .iter()
+            .position(|op| op.opcode == Opcode::SeekGE)
+            .expect("non-exact covering equality fast path should still probe the chosen index");
+        assert!(
+            !desc_ops[..desc_seek_ge_idx].iter().any(|op| {
                 op.opcode == Opcode::OpenRead && matches!(&op.p4, P4::Table(name) if name == "t")
             }),
-            "covering equality fast path should retain a lazy table-open fallback"
+            "non-exact covering equality fast path should defer opening the table cursor until fallback"
+        );
+        assert!(
+            desc_ops[desc_seek_ge_idx + 1..].iter().any(|op| {
+                op.opcode == Opcode::OpenRead && matches!(&op.p4, P4::Table(name) if name == "t")
+            }),
+            "non-exact covering equality fast path should retain a lazy table-open fallback"
         );
     }
 
@@ -65592,15 +66696,22 @@ mod tests {
                 op.opcode == Opcode::Ne && op.p1 == make_record.p1 && op.p3 == boundary_column.p3
             })
             .expect("single-column duplicate-run boundary should compare against the probe value");
-        let if_addr = prog
-            .ops()
-            .iter()
-            .position(|op| op.opcode == Opcode::If)
-            .expect("normal duplicate-run exit should branch through a match gate");
-        assert_eq!(
-            usize::try_from(boundary_ne.p2).unwrap(),
-            if_addr,
-            "duplicate-run boundary must not jump directly into the full-scan fallback"
+        // bd-4hs1g / bd-vvh90: for an exact ASC equality seek (`idx_t_b` with
+        // index-capped Affinity before SeekGE), the unreachable full-scan
+        // fallback and its match-gate `If` are omitted so `boundary_ne` jumps
+        // straight to cursor teardown (`Close` of index cursor 1).
+        assert!(
+            !prog.ops().iter().any(|op| op.opcode == Opcode::Rewind),
+            "exact equality seek must omit the unreachable full-scan fallback"
+        );
+        let boundary_target = usize::try_from(boundary_ne.p2).unwrap();
+        assert!(
+            matches!(
+                prog.ops().get(boundary_target),
+                Some(op) if op.opcode == Opcode::Close && op.p1 == 1
+            ),
+            "exact duplicate-run boundary should jump directly to index teardown, got {:?}",
+            prog.ops().get(boundary_target)
         );
         assert_eq!(
             boundary_ne.p5 & 0x10,
@@ -65610,6 +66721,47 @@ mod tests {
         assert!(
             !prog.ops().iter().any(|op| op.opcode == Opcode::IdxGT),
             "single-column equality should not need the generic record-prefix boundary"
+        );
+
+        // When exact_seek is false (leading DESC key selected by planner),
+        // the full-scan fallback remains reachable and the duplicate-run
+        // boundary must still branch through the match-gate `If` rather than
+        // jumping into the fallback.
+        let mut desc_schema = test_schema_with_index();
+        desc_schema[0].indexes[0].key_sort_directions = vec![SortDirection::Desc];
+        let desc_ctx = CodegenContext {
+            planner_select_directive: Some(SelectPlannerDirective {
+                plan_id: "plan-desc-non-exact".to_owned(),
+                plan_generation: 1,
+                planner_surface: "single_table_access_path_v1".to_owned(),
+                table_name: "t".to_owned(),
+                index_name: Some("idx_t_b".to_owned()),
+                index_key_label: Some("b".to_owned()),
+                index_key_is_expression: false,
+                index_equality_target: None,
+                index_range_target: None,
+                covering: false,
+                access_kind: PlannerSelectAccessKind::IndexEquality,
+            }),
+            ..CodegenContext::default()
+        };
+        let mut b_desc = ProgramBuilder::new();
+        codegen_select(&mut b_desc, &stmt, &desc_schema, &desc_ctx).unwrap();
+        let desc_prog = b_desc.finish().unwrap();
+        let desc_boundary = desc_prog
+            .ops()
+            .iter()
+            .find(|op| op.opcode == Opcode::IdxGT)
+            .expect("DESC duplicate-run boundary should use IdxGT");
+        let desc_if_addr = desc_prog
+            .ops()
+            .iter()
+            .position(|op| op.opcode == Opcode::If)
+            .expect("non-exact duplicate-run exit should branch through a match gate");
+        assert_eq!(
+            usize::try_from(desc_boundary.p2).unwrap(),
+            desc_if_addr,
+            "non-exact duplicate-run boundary must not jump directly into the full-scan fallback"
         );
     }
 
@@ -67789,8 +68941,23 @@ mod tests {
             .expect("complex IN should materialize its selected membership set");
         assert_eq!(
             membership_open.p4,
+            P4::None,
+            "the plain left column `a` keeps its BINARY before the RHS output's NOCASE (bd-gmrcg)"
+        );
+        // An expression on the left has no collation of its own, so the RHS
+        // output collation governs the membership probe.
+        let expr_ops = in_subquery_program_ops(
+            "SELECT (a || '') IN (SELECT v AS k FROM s ORDER BY k LIMIT 1) FROM t",
+            &schema,
+        );
+        let expr_membership_open = expr_ops
+            .iter()
+            .find(|op| op.opcode == Opcode::OpenAutoindex)
+            .expect("complex IN should materialize its selected membership set");
+        assert_eq!(
+            expr_membership_open.p4,
             P4::Collation("NOCASE".to_owned()),
-            "the RHS output collation must govern the final membership probe"
+            "the RHS output collation must govern a collation-free left operand"
         );
     }
 
@@ -68077,6 +69244,7 @@ mod tests {
                         name: "TEXT".to_owned(),
                         arg1: None,
                         arg2: None,
+                        source: None,
                     },
                     span: Span::ZERO,
                 };
@@ -68504,6 +69672,151 @@ mod tests {
             .into_iter()
             .map(|row| row.into_vec())
             .collect())
+    }
+
+    #[test]
+    fn subquery_boolean_values_skip_only_decided_subqueries() {
+        // A reached abs(i64::MIN) raises, so a returned value proves that the
+        // generated program did not execute the skipped branch. Compile here
+        // directly, without the connection's subquery-rewrite layer.
+        for (sql, expected) in [
+            ("SELECT a = 1 OR (SELECT abs(?1)) FROM t", Some(1)),
+            ("SELECT (SELECT abs(?1)) OR a = 1 FROM t", Some(1)),
+            ("SELECT a = 2 AND (SELECT abs(?1)) FROM t", Some(0)),
+            ("SELECT (SELECT abs(?1)) AND a = 2 FROM t", Some(0)),
+            ("SELECT (SELECT 1) OR (SELECT abs(?1)) FROM t", Some(1)),
+            ("SELECT (SELECT 0) AND (SELECT abs(?1)) FROM t", Some(0)),
+            (
+                "SELECT a = 1 OR EXISTS (SELECT 1 FROM t AS s WHERE abs(?1)) FROM t",
+                Some(1),
+            ),
+            (
+                "SELECT a = 1 OR a IN (SELECT abs(?1) FROM t AS s) FROM t",
+                Some(1),
+            ),
+            ("SELECT NULL OR (SELECT 0) FROM t", None),
+            ("SELECT NULL OR (SELECT 1) FROM t", Some(1)),
+            ("SELECT NULL AND (SELECT 0) FROM t", Some(0)),
+            ("SELECT NULL AND (SELECT 1) FROM t", None),
+            ("SELECT (SELECT 0) OR NULL FROM t", None),
+            ("SELECT (SELECT 1) OR NULL FROM t", Some(1)),
+            ("SELECT (SELECT 0) AND NULL FROM t", Some(0)),
+            ("SELECT (SELECT 1) AND NULL FROM t", None),
+            // Inner-table projection uses emit_expr_with_fallback: t.a must
+            // still resolve to the outer row rather than the inner s row.
+            (
+                "SELECT (SELECT t.a = 1 OR (SELECT abs(?1)) FROM t AS s) FROM t",
+                Some(1),
+            ),
+            (
+                "SELECT (SELECT (SELECT abs(?1)) OR t.a = 1 FROM t AS s) FROM t",
+                Some(1),
+            ),
+        ] {
+            let mut registry = FunctionRegistry::new();
+            register_builtins(&mut registry);
+            let rows =
+                aggregate_wrapper_query(sql, &[SqliteValue::Integer(i64::MIN)], &[1], registry)
+                    .expect(sql);
+            assert_eq!(
+                rows,
+                vec![vec![expected.map_or(SqliteValue::Null, SqliteValue::Integer)]],
+                "{sql}",
+            );
+        }
+    }
+
+    #[test]
+    fn subquery_boolean_values_preserve_reached_and_scalar_errors() {
+        for sql in [
+            "SELECT a = 2 OR (SELECT abs(?1)) FROM t",
+            "SELECT (SELECT abs(?1)) OR a = 2 FROM t",
+            "SELECT a = 1 AND (SELECT abs(?1)) FROM t",
+            "SELECT (SELECT abs(?1)) AND a = 1 FROM t",
+            "SELECT NULL OR (SELECT abs(?1)) FROM t",
+            "SELECT (SELECT abs(?1)) AND NULL FROM t",
+            // Both operands contain subqueries, so the left executes first.
+            "SELECT (SELECT abs(?1)) OR (SELECT 1) FROM t",
+            "SELECT (SELECT abs(?1)) AND (SELECT 0) FROM t",
+            "SELECT a = 2 OR EXISTS (SELECT 1 FROM t AS s WHERE abs(?1)) FROM t",
+            "SELECT a = 2 OR a IN (SELECT abs(?1) FROM t AS s) FROM t",
+            // No subquery: value-context AND/OR still evaluates both sides.
+            "SELECT a = 1 OR abs(?1) FROM t",
+            "SELECT a = 2 AND abs(?1) FROM t",
+            // A subquery eliminated by sqlite3ExprAnd must not turn the
+            // remaining scalar expression into a skippable subquery branch.
+            "SELECT a = 1 OR ((0 AND (SELECT 1)) OR abs(?1)) FROM t",
+            "SELECT a = 1 OR (((SELECT 1) AND 0) OR abs(?1)) FROM t",
+            "SELECT ((0 AND (SELECT 1)) OR abs(?1)) OR a = 1 FROM t",
+        ] {
+            let mut registry = FunctionRegistry::new();
+            register_builtins(&mut registry);
+            let error =
+                aggregate_wrapper_query(sql, &[SqliteValue::Integer(i64::MIN)], &[1], registry)
+                    .expect_err(sql);
+            assert!(error.to_string().contains("integer overflow"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn subquery_boolean_values_choose_branches_for_each_correlated_row() {
+        for (sql, values) in [
+            (
+                "SELECT a = 1 OR (SELECT abs(CASE WHEN a = 1 THEN ?1 ELSE a END)) FROM t",
+                [1, 0, 1],
+            ),
+            (
+                "SELECT (SELECT abs(CASE WHEN a = 1 THEN ?1 ELSE a END)) OR a = 1 FROM t",
+                [1, 0, 1],
+            ),
+            (
+                "SELECT a = 2 AND (SELECT abs(CASE WHEN a = 2 THEN 7 ELSE ?1 END)) FROM t",
+                [0, 0, 1],
+            ),
+            (
+                "SELECT (SELECT abs(CASE WHEN a = 2 THEN 7 ELSE ?1 END)) AND a = 2 FROM t",
+                [0, 0, 1],
+            ),
+        ] {
+            let mut registry = FunctionRegistry::new();
+            register_builtins(&mut registry);
+            let rows = aggregate_wrapper_query(
+                sql,
+                &[SqliteValue::Integer(i64::MIN)],
+                &[1, 0, 2],
+                registry,
+            )
+            .expect(sql);
+            assert_eq!(
+                rows,
+                values.map(|value| vec![SqliteValue::Integer(value)]),
+                "{sql}",
+            );
+        }
+    }
+
+    #[test]
+    fn subquery_boolean_rhs_first_keeps_anonymous_binding_order() {
+        // The RHS runs first, but its anonymous parameter is still the second
+        // one in SQL text. Swapping the parameter slots would return 0, not 1.
+        let sql = "SELECT ((SELECT ?) > 4) OR ?, ? FROM t";
+        let mut registry = FunctionRegistry::new();
+        register_builtins(&mut registry);
+        let rows = aggregate_wrapper_query(
+            sql,
+            &[
+                SqliteValue::Integer(0),
+                SqliteValue::Integer(2),
+                SqliteValue::Integer(7),
+            ],
+            &[1],
+            registry,
+        )
+        .expect(sql);
+        assert_eq!(
+            rows,
+            vec![vec![SqliteValue::Integer(1), SqliteValue::Integer(7)]],
+        );
     }
 
     #[test]
@@ -72611,6 +73924,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -72696,6 +74010,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -72781,6 +74096,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -72975,6 +74291,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -72988,6 +74305,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -73001,6 +74319,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_w)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -73408,6 +74727,7 @@ mod tests {
                                         time_travel: None,
                                     },
                                     constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                    omitted_using: Vec::new(),
                                 },
                                 fsqlite_ast::JoinClause {
                                     join_type: fsqlite_ast::JoinType {
@@ -73421,6 +74741,7 @@ mod tests {
                                         time_travel: None,
                                     },
                                     constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                    omitted_using: Vec::new(),
                                 },
                             ],
                         }),
@@ -73721,6 +75042,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_w)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -73734,6 +75056,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_a)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -73747,6 +75070,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -73925,6 +75249,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -73938,6 +75263,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -74199,6 +75525,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -74212,6 +75539,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -74583,6 +75911,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -74666,6 +75995,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -74737,6 +76067,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -74750,6 +76081,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -74955,6 +76287,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -74968,6 +76301,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -77242,6 +78576,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -77477,6 +78812,7 @@ mod tests {
                                 right: Box::new(Expr::Literal(Literal::Integer(1), Span::ZERO)),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -77673,6 +79009,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -78678,44 +80015,84 @@ mod tests {
 
     #[test]
     fn test_codegen_delete_where_bare_rowid_eq() {
-        // DELETE FROM t WHERE rowid = ?1
-        // Ensures unqualified rowid in Eq fast-path emits Rowid opcode.
-        let stmt = DeleteStatement {
-            with: None,
-            table: QualifiedTableRef {
-                name: QualifiedName::bare("t"),
-                alias: None,
-                index_hint: None,
-                time_travel: None,
-            },
-            where_clause: Some(Expr::BinaryOp {
-                left: Box::new(Expr::Column(ColumnRef::bare("rowid"), Span::ZERO)),
-                op: AstBinaryOp::Eq,
-                right: Box::new(placeholder(1)),
-                span: Span::ZERO,
-            }),
-            returning: vec![],
-            order_by: vec![],
-            limit: None,
+        // DELETE FROM t WHERE rowid = ?1 names at most one row: it is deleted
+        // where the direct probe lands, in one pass, as stock compiles it
+        // (Variable, MustBeInt, SeekRowid, Delete). With RETURNING it keeps
+        // the two passes.
+        let delete = |returning: Vec<ResultColumn>| {
+            let stmt = DeleteStatement {
+                with: None,
+                table: QualifiedTableRef {
+                    name: QualifiedName::bare("t"),
+                    alias: None,
+                    index_hint: None,
+                    time_travel: None,
+                },
+                where_clause: Some(Expr::BinaryOp {
+                    left: Box::new(Expr::Column(ColumnRef::bare("rowid"), Span::ZERO)),
+                    op: AstBinaryOp::Eq,
+                    right: Box::new(placeholder(1)),
+                    span: Span::ZERO,
+                }),
+                returning,
+                order_by: vec![],
+                limit: None,
+            };
+            let schema = test_schema();
+            let ctx = CodegenContext::default();
+            let mut b = ProgramBuilder::new();
+            codegen_delete(&mut b, &stmt, &schema, &ctx).unwrap();
+            opcode_sequence(&b.finish().unwrap())
         };
-        let schema = test_schema();
-        let ctx = CodegenContext::default();
-        let mut b = ProgramBuilder::new();
-        codegen_delete(&mut b, &stmt, &schema, &ctx).unwrap();
-        let prog = b.finish().unwrap();
 
-        // Bare rowid in DELETE WHERE Eq should use the direct rowid probe path.
-        assert!(has_opcodes(
-            &prog,
-            &[
+        let one_pass = delete(vec![]);
+        let seek = one_pass
+            .iter()
+            .position(|op| *op == Opcode::SeekRowid)
+            .expect("direct rowid probe");
+        assert_eq!(
+            one_pass[seek - 2..=seek + 1],
+            [
                 Opcode::Variable,
-                Opcode::SeekRowid, // direct probe
-                Opcode::RowSetAdd,
-                Opcode::RowSetRead, // pass 2: delete collected rows
+                Opcode::MustBeInt,
                 Opcode::SeekRowid,
-                Opcode::Delete,
-            ]
-        ));
+                Opcode::Delete
+            ],
+            "{one_pass:?}"
+        );
+        assert_eq!(
+            one_pass
+                .iter()
+                .filter(|op| **op == Opcode::SeekRowid)
+                .count(),
+            1,
+            "{one_pass:?}"
+        );
+        assert!(
+            !one_pass
+                .iter()
+                .any(|op| matches!(op, Opcode::Null | Opcode::RowSetAdd | Opcode::RowSetRead)),
+            "a one-pass rowid delete collects no rowids: {one_pass:?}"
+        );
+
+        let returning = delete(vec![ResultColumn::Expr {
+            expr: Expr::Column(ColumnRef::bare("a"), Span::ZERO),
+            alias: None,
+        }]);
+        let expected = [
+            Opcode::Variable,
+            Opcode::SeekRowid,
+            Opcode::RowSetAdd,
+            Opcode::RowSetRead,
+            Opcode::SeekRowid,
+            Opcode::ResultRow,
+            Opcode::Delete,
+        ];
+        let mut rest = returning.iter();
+        assert!(
+            expected.iter().all(|want| rest.any(|op| op == want)),
+            "RETURNING keeps the two passes: {returning:?}"
+        );
     }
 
     #[test]

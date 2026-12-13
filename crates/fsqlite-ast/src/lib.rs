@@ -182,6 +182,175 @@ pub struct TypeName {
     pub arg1: Option<String>,
     /// Optional second size parameter (e.g. `10` in `DECIMAL(10,2)`).
     pub arg2: Option<String>,
+    /// The type as written: SQLite's `typetoken` source span (parse.y), from
+    /// the first type-name token to the end of the last one, or of the `)`
+    /// closing the size arguments, comments and whitespace included. In a
+    /// column definition without size arguments a following `GENERATED
+    /// ALWAYS` is part of it, as SQLite's grammar reads those keywords as more
+    /// type-name words (bd-v41ro); a CAST's type is read from it too
+    /// ([`Self::cast_type`], bd-eqzqs). `None` when the parser had no source
+    /// text (token streams built by the caller) or the CAST type is empty.
+    pub source: Option<String>,
+}
+
+/// The type names `sqlite3AddColumn` records as a standard column type
+/// (`sqlite3StdType`), reported in this spelling whatever case was written.
+const STANDARD_TYPE_NAMES: [&str; 6] = ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"];
+
+impl TypeName {
+    /// The declared type SQLite records for a column of this type
+    /// (`sqlite3AddColumn`), which `PRAGMA table_info`, a view's column types
+    /// and `sqlite3_column_decltype` report, and whose `sqlite3AffinityType`
+    /// is the column's affinity.
+    ///
+    /// From [`Self::source`]: a trailing `ALWAYS`, then `GENERATED`, is cut
+    /// from text of 16 or more bytes; a [standard type](Self::standard_type)
+    /// comes back in its canonical upper case; any other text, with one pair
+    /// of outer quotes stripped as for the standard-name match, is dequoted
+    /// as `sqlite3Dequote` does, so when it starts with a quote only the
+    /// quoted part is kept. `None` when the cut leaves nothing: the column
+    /// has no declared type. Without a source the structured form stands in.
+    #[must_use]
+    pub fn declared_type(&self) -> Option<String> {
+        let Some(source) = self.source.as_deref() else {
+            return Some(self.to_string());
+        };
+        let text = cut_generated_always(source.as_bytes())?;
+        if let Some(standard) = standard_type_of(text) {
+            return Some(standard.to_owned());
+        }
+        let text = if text.len() >= 3 {
+            dequote_type_token(text)
+        } else {
+            text
+        };
+        Some(String::from_utf8_lossy(&dequote_type_text(text)).into_owned())
+    }
+
+    /// The standard column type this type is, as `sqlite3AddColumn` matches
+    /// it to set `Column.eCType`: after the `GENERATED ALWAYS` cut, text of 3
+    /// or more bytes that, with one pair of outer quotes stripped
+    /// (`sqlite3DequoteToken`), is ANY, BLOB, INT, INTEGER, REAL or TEXT in
+    /// any case. Only these are a STRICT column's types, and only INTEGER
+    /// makes a PRIMARY KEY column the rowid. `"INTEGER"(5)` declares the type
+    /// `INTEGER` yet is not the standard type. Without a source: the name,
+    /// when there are no size arguments.
+    #[must_use]
+    pub fn standard_type(&self) -> Option<&'static str> {
+        match self.source.as_deref() {
+            Some(source) => standard_type_of(cut_generated_always(source.as_bytes())?),
+            None if self.arg1.is_none() => STANDARD_TYPE_NAMES
+                .into_iter()
+                .find(|name| self.name.eq_ignore_ascii_case(name)),
+            None => None,
+        }
+    }
+
+    /// The text a CAST to this type reads its affinity from, SQLite's
+    /// `TK_CAST` token (`sqlite3ExprAlloc` with dequote): [`Self::source`] as
+    /// written, or, when it starts with a quote, dequoted as `sqlite3Dequote`
+    /// does, which keeps only the quoted part (`"x"INT` is `x`). Without a
+    /// source, the type-name words. A column's type is read differently:
+    /// [`Self::declared_type`]. bd-eqzqs.
+    #[must_use]
+    pub fn cast_type(&self) -> std::borrow::Cow<'_, str> {
+        let Some(source) = self.source.as_deref() else {
+            return std::borrow::Cow::Borrowed(&self.name);
+        };
+        match dequote_type_text(source.as_bytes()) {
+            std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(source),
+            std::borrow::Cow::Owned(bytes) => {
+                std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
+    }
+
+    /// The affinity `CAST(x AS <this type>)` converts to: SQLite's
+    /// `sqlite3AffinityType` of [`Self::cast_type`], which folds case in
+    /// ASCII only and makes an empty type NUMERIC. Every CAST path takes its
+    /// affinity from here. bd-eqzqs.
+    #[must_use]
+    pub fn cast_affinity(&self) -> TypeAffinity {
+        TypeAffinity::from_type_name(&self.cast_type())
+    }
+}
+
+/// `sqlite3AddColumn`'s cut: from typetoken text of 16 or more bytes, a
+/// trailing `ALWAYS`, then a `GENERATED` before it, with the spaces before
+/// each. `None` when nothing is left.
+fn cut_generated_always(mut text: &[u8]) -> Option<&[u8]> {
+    if text.len() >= 16 && ends_with_ignore_ascii_case(text, b"always") {
+        text = trim_trailing_sql_space(&text[..text.len() - 6]);
+        if text.len() >= 9 && ends_with_ignore_ascii_case(text, b"generated") {
+            text = trim_trailing_sql_space(&text[..text.len() - 9]);
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// The standard type name typetoken text matches, once cut.
+fn standard_type_of(text: &[u8]) -> Option<&'static str> {
+    if text.len() < 3 {
+        return None;
+    }
+    let text = dequote_type_token(text);
+    STANDARD_TYPE_NAMES
+        .into_iter()
+        .find(|name| text.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+const fn is_sql_quote(byte: u8) -> bool {
+    matches!(byte, b'"' | b'\'' | b'`' | b'[')
+}
+
+fn ends_with_ignore_ascii_case(text: &[u8], suffix: &[u8]) -> bool {
+    text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// `sqlite3Isspace`: space and `\t` through `\r`.
+const fn trim_trailing_sql_space(mut text: &[u8]) -> &[u8] {
+    while let [rest @ .., b' ' | b'\t'..=b'\r'] = text {
+        text = rest;
+    }
+    text
+}
+
+/// `sqlite3DequoteToken`: drop the first and last byte when the first is a
+/// quote and no quote lies between them (the last need not close it).
+fn dequote_type_token(text: &[u8]) -> &[u8] {
+    match text {
+        [first, inner @ .., _]
+            if is_sql_quote(*first) && !inner.iter().any(|&b| is_sql_quote(b)) =>
+        {
+            inner
+        }
+        _ => text,
+    }
+}
+
+/// `sqlite3Dequote`: text starting with a quote keeps only the quoted part,
+/// a doubled closing quote standing for one; other text is unchanged.
+fn dequote_type_text(text: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let Some((&open, rest)) = text.split_first() else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    if !is_sql_quote(open) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let close = if open == b'[' { b']' } else { open };
+    let mut out = Vec::with_capacity(rest.len());
+    let mut index = 0;
+    while let Some(&byte) = rest.get(index) {
+        if byte == close {
+            if rest.get(index + 1) != Some(&close) {
+                break;
+            }
+            index += 1;
+        }
+        out.push(byte);
+        index += 1;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -475,12 +644,14 @@ pub fn resolve_table_true_false_columns_in_expr(
             }
             changed
         }
+        Expr::Raise { message, .. } => message
+            .as_deref_mut()
+            .is_some_and(|msg| resolve_table_true_false_columns_in_expr(msg, has_true, has_false)),
         Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(..)
         | Expr::Exists { .. }
         | Expr::Subquery(..)
-        | Expr::Raise { .. }
         | Expr::Placeholder(..) => false,
     }
 }
@@ -757,7 +928,7 @@ pub enum Expr {
     /// `RAISE(action, message)` — used inside trigger bodies.
     Raise {
         action: RaiseAction,
-        message: Option<String>,
+        message: Option<Box<Self>>,
         span: Span,
     },
 
@@ -1198,6 +1369,223 @@ pub struct SqlFunctionCallRef<'a> {
 }
 
 impl Expr {
+    /// Whether `test` holds for one of this expression's direct operands,
+    /// leaving its subqueries out.
+    fn any_operand(&self, test: fn(&Self) -> bool) -> bool {
+        match self {
+            Self::BinaryOp { left, right, .. } => test(left) || test(right),
+            Self::UnaryOp { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::Collate { expr, .. }
+            | Self::IsNull { expr, .. } => test(expr),
+            Self::Between {
+                expr, low, high, ..
+            } => test(expr) || test(low) || test(high),
+            Self::In { expr, set, .. } => {
+                test(expr) || matches!(set, InSet::List(values) if values.iter().any(test))
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => test(expr) || test(pattern) || escape.as_deref().is_some_and(test),
+            Self::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                operand.as_deref().is_some_and(test)
+                    || whens.iter().any(|(when, then)| test(when) || test(then))
+                    || else_expr.as_deref().is_some_and(test)
+            }
+            Self::FunctionCall {
+                args,
+                order_by,
+                filter,
+                ..
+            } => {
+                matches!(args, FunctionArgs::List(exprs) if exprs.iter().any(test))
+                    || order_by.iter().any(|term| test(&term.expr))
+                    || filter.as_deref().is_some_and(test)
+            }
+            Self::JsonAccess { expr, path, .. } => test(expr) || test(path),
+            Self::RowValue(values, _) => values.iter().any(test),
+            Self::Raise { message, .. } => message.as_deref().is_some_and(test),
+            Self::Exists { .. }
+            | Self::Subquery(..)
+            | Self::BoundOuterValue { .. }
+            | Self::Literal(..)
+            | Self::Column(..)
+            | Self::Placeholder(..) => false,
+        }
+    }
+
+    /// Whether this expression contains a `RAISE(...)` outside its subqueries.
+    #[must_use]
+    pub fn contains_raise(&self) -> bool {
+        matches!(self, Self::Raise { .. }) || self.any_operand(Self::contains_raise)
+    }
+
+    /// Whether this expression contains a scalar, EXISTS, or IN subquery.
+    ///
+    /// A bare `IN table` names an implicit subquery. Subqueries eliminated by
+    /// constant-false AND expressions or empty IN lists do not contribute.
+    /// Unlike a correlation check, this includes uncorrelated subqueries:
+    /// boolean value evaluation can skip either kind when its other operand
+    /// determines the result (SQLite's `EP_Subquery` / `exprEvalRhsFirst`).
+    #[must_use]
+    pub fn contains_subquery(&self) -> bool {
+        if self.and_folds_to_zero() {
+            return false;
+        }
+
+        match self {
+            Self::Subquery(..) | Self::Exists { .. } => true,
+            Self::In { set, .. } => match set {
+                InSet::Subquery(_) | InSet::Table(_) => true,
+                InSet::List(values) => {
+                    !values.is_empty() && self.any_operand(Self::contains_subquery)
+                }
+            },
+            Self::FunctionCall { over, .. } => {
+                self.any_operand(Self::contains_subquery)
+                    || over.as_ref().is_some_and(|window| {
+                        let bound_contains_subquery = |bound: &FrameBound| match bound {
+                            FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                                expr.contains_subquery()
+                            }
+                            _ => false,
+                        };
+                        window.partition_by.iter().any(Self::contains_subquery)
+                            || window
+                                .order_by
+                                .iter()
+                                .any(|term| term.expr.contains_subquery())
+                            || window.frame.as_ref().is_some_and(|frame| {
+                                bound_contains_subquery(&frame.start)
+                                    || frame.end.as_ref().is_some_and(bound_contains_subquery)
+                            })
+                    })
+            }
+            _ => self.any_operand(Self::contains_subquery),
+        }
+    }
+
+    /// Whether coding this expression as a value codes a `RAISE(...)`: one
+    /// outside its subqueries that no `AND` / `OR` simplification drops
+    /// ([`Self::simplified_and_or`]). Stock refuses such an expression outside
+    /// a trigger program.
+    #[must_use]
+    pub fn codes_raise(&self) -> bool {
+        fn coded(expr: &Expr) -> bool {
+            match expr {
+                Expr::Raise { .. } => true,
+                Expr::BinaryOp {
+                    op: BinaryOp::And | BinaryOp::Or,
+                    ..
+                } => {
+                    let kept = expr.simplified_and_or();
+                    if std::ptr::eq(kept, expr) {
+                        expr.any_operand(coded)
+                    } else {
+                        coded(kept)
+                    }
+                }
+                _ => expr.any_operand(coded),
+            }
+        }
+        self.contains_raise() && coded(self)
+    }
+
+    /// The part of an `AND` / `OR` tree that SQLite codes, after it drops the
+    /// operands a `TRUE` / `FALSE` literal makes irrelevant
+    /// (`sqlite3ExprSimplifiedAndOr`): `x AND 0` is `0`, `x AND 1` is `x`,
+    /// `1 OR x` is `1`, `0 OR x` is `x`, children first. Any other expression,
+    /// or an `AND` / `OR` with nothing to drop, is returned as it is.
+    #[must_use]
+    pub fn simplified_and_or(&self) -> &Self {
+        let Self::BinaryOp {
+            left, op, right, ..
+        } = self
+        else {
+            return self;
+        };
+        if !matches!(op, BinaryOp::And | BinaryOp::Or) {
+            return self;
+        }
+        let is_and = matches!(op, BinaryOp::And);
+        let left = left.simplified_and_or();
+        let right = right.simplified_and_or();
+        if left.is_true_literal() || right.is_false_literal() {
+            if is_and { right } else { left }
+        } else if right.is_true_literal() || left.is_false_literal() {
+            if is_and { left } else { right }
+        } else {
+            self
+        }
+    }
+
+    /// `TRUE`, or an integer literal SQLite marks always-true: nonzero and
+    /// within 32 bits (`EP_IsTrue`).
+    fn is_true_literal(&self) -> bool {
+        match self {
+            Self::Literal(Literal::True, _) => true,
+            Self::Literal(Literal::Integer(value), _) => {
+                *value != 0 && i32::try_from(*value).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    /// `FALSE`, or the integer literal `0` (`EP_IsFalse`).
+    const fn is_false_literal(&self) -> bool {
+        matches!(self, Self::Literal(Literal::False | Literal::Integer(0), _))
+    }
+
+    /// Whether SQLite's parser replaces this `AND` with the integer `0`
+    /// (`sqlite3ExprAnd`): one operand is the integer literal `0` (or an `AND`
+    /// that folded already, children first) and neither operand calls a
+    /// function. This happens before a WHERE clause is split into its AND
+    /// terms, so unlike [`Self::simplified_and_or`] it decides whether a
+    /// WHERE term is coded at all. `FALSE` does not fold here: the parser has
+    /// not made it a literal yet.
+    #[must_use]
+    pub fn and_folds_to_zero(&self) -> bool {
+        let Self::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let zero = |operand: &Self| {
+            matches!(operand, Self::Literal(Literal::Integer(0), _)) || operand.and_folds_to_zero()
+        };
+        (zero(left) || zero(right)) && !left.calls_function() && !right.calls_function()
+    }
+
+    /// Whether this expression calls a function outside its subqueries, as
+    /// SQLite's `EP_HasFunc` marks it: a function call, `LIKE` / `GLOB` /
+    /// `REGEXP` / `MATCH`, `->` / `->>`, or `CURRENT_TIME` / `CURRENT_DATE` /
+    /// `CURRENT_TIMESTAMP`, each of which SQLite's parser builds as a function.
+    #[must_use]
+    pub fn calls_function(&self) -> bool {
+        matches!(
+            self,
+            Self::FunctionCall { .. }
+                | Self::Like { .. }
+                | Self::JsonAccess { .. }
+                | Self::Literal(
+                    Literal::CurrentTime | Literal::CurrentDate | Literal::CurrentTimestamp,
+                    _,
+                )
+        ) || self.any_operand(Self::calls_function)
+    }
+
     /// View this expression as a semantic SQL function call, when applicable.
     ///
     /// JSON access operators are exposed as two-argument calls named `->` or
@@ -1252,6 +1640,8 @@ pub enum PlaceholderType {
     AtNamed(String),
     /// `$name` — dollar-prefixed named parameter.
     DollarNamed(String),
+    /// `#name` — hash-prefixed named parameter.
+    HashNamed(String),
 }
 
 /// RAISE action for trigger bodies.
@@ -1765,6 +2155,10 @@ pub struct JoinClause {
     pub table: TableOrSubquery,
     /// Join constraint (ON or USING).
     pub constraint: Option<JoinConstraint>,
+    /// `USING` column names consumed as hidden table-valued-function arguments
+    /// (`xBestIndex` `omit = 1`). Name resolution still observes them in
+    /// `constraint`, while join executors skip their equality checks.
+    pub omitted_using: Vec<String>,
 }
 
 /// Join type modifiers.
@@ -3017,6 +3411,7 @@ mod tests {
                     name: "INTEGER".to_owned(),
                     arg1: None,
                     arg2: None,
+                    source: None,
                 },
                 span,
             },
@@ -3078,7 +3473,10 @@ mod tests {
             },
             Expr::Raise {
                 action: RaiseAction::Abort,
-                message: Some("error".to_owned()),
+                message: Some(Box::new(Expr::Literal(
+                    Literal::String("error".to_owned()),
+                    span,
+                ))),
                 span,
             },
             // Ensure we still cover at least one boxed expression path for spans.
@@ -3924,6 +4322,7 @@ mod tests {
         let _ = PlaceholderType::ColonNamed("param".to_owned());
         let _ = PlaceholderType::AtNamed("param".to_owned());
         let _ = PlaceholderType::DollarNamed("param".to_owned());
+        let _ = PlaceholderType::HashNamed("param".to_owned());
         assert_ne!(PlaceholderType::Anonymous, PlaceholderType::Numbered(1));
         // Named variants with different prefixes differ.
         assert_ne!(
@@ -4135,6 +4534,7 @@ mod tests {
                 name: "INTEGER".to_owned(),
                 arg1: None,
                 arg2: None,
+                source: None,
             }),
             constraints: vec![],
         });
@@ -4190,19 +4590,223 @@ mod tests {
             name: "INTEGER".to_owned(),
             arg1: None,
             arg2: None,
+            source: None,
         };
         let varchar = TypeName {
             name: "VARCHAR".to_owned(),
             arg1: Some("255".to_owned()),
             arg2: None,
+            source: None,
         };
         let decimal = TypeName {
             name: "DECIMAL".to_owned(),
             arg1: Some("10".to_owned()),
             arg2: Some("2".to_owned()),
+            source: None,
         };
         assert_ne!(simple, varchar);
         assert_ne!(varchar, decimal);
+    }
+
+    fn declared(source: &str) -> Option<String> {
+        TypeName {
+            name: String::new(),
+            arg1: None,
+            arg2: None,
+            source: Some(source.to_owned()),
+        }
+        .declared_type()
+    }
+
+    /// bd-v41ro: each row is what SQLite 3.54.1 reports in `PRAGMA
+    /// table_xinfo` for a column declared with that `typetoken` span.
+    #[test]
+    fn test_declared_type_matches_sqlite_add_column() {
+        let rows: &[(&str, Option<&str>)] = &[
+            // Kept as written, inner spacing and comments included.
+            ("DECIMAL(10,2)", Some("DECIMAL(10,2)")),
+            ("VARCHAR ( 3 )", Some("VARCHAR ( 3 )")),
+            ("NUMERIC(+1, -2)", Some("NUMERIC(+1, -2)")),
+            ("DOUBLE   PRECISION", Some("DOUBLE   PRECISION")),
+            ("INT/*c*/EGER", Some("INT/*c*/EGER")),
+            ("INTEGER(5)", Some("INTEGER(5)")),
+            ("xINTEGER", Some("xINTEGER")),
+            // A standard name in any case or quoting is its canonical spelling.
+            ("integer", Some("INTEGER")),
+            ("'text'", Some("TEXT")),
+            ("[Real]", Some("REAL")),
+            ("\"TEXT\"", Some("TEXT")),
+            ("blob", Some("BLOB")),
+            ("Any", Some("ANY")),
+            ("int", Some("INT")),
+            // Quoted text keeps the quoted part, doubled quotes read as one.
+            ("\"My Type\"(5)", Some("My Type")),
+            ("'it''s'(3)", Some("it's")),
+            ("\"a\"b", Some("a")),
+            ("\"x\"\"y\"", Some("x\"y")),
+            ("`a``b`", Some("a`b")),
+            ("[x y](1,2)", Some("x y](1,2")),
+            ("[INTEGER](5)", Some("INTEGER](5")),
+            ("' INT'", Some(" INT")),
+            ("\"a\"", Some("a")),
+            ("\"\"", Some("")),
+            // A standard name once dequoted, though not the standard type.
+            ("\"INTEGER\"(5)", Some("INTEGER")),
+            ("'TEXT'x", Some("TEXT")),
+            // A trailing ALWAYS, then GENERATED, is cut from 16 or more bytes.
+            ("VERYLONGTYPEALWAYS", Some("VERYLONGTYPE")),
+            ("ABCDEFGHIJALWAYS", Some("ABCDEFGHIJ")),
+            ("ABCDEFGHIJ ALWAYS", Some("ABCDEFGHIJ")),
+            ("XYGENERATEDALWAYS", Some("XY")),
+            ("X GENERATEDALWAYS", Some("X")),
+            ("X  GENERATED\tALWAYS", Some("X")),
+            ("INT GENERATED/*c*/ALWAYS", Some("INT GENERATED/*c*/")),
+            ("INTEGER GENERATED ALWAYS", Some("INTEGER")),
+            ("GENERATED ALWAYS", None),
+            // Too short for the cut, or not ending in ALWAYS.
+            ("ABCDEFGHIALWAYS", Some("ABCDEFGHIALWAYS")),
+            ("INT always", Some("INT always")),
+            ("XGENERATED", Some("XGENERATED")),
+            ("X GENERATED", Some("X GENERATED")),
+            ("GENERATED", Some("GENERATED")),
+            ("GENERATED (5)", Some("GENERATED (5)")),
+            ("X GENERATED ALWAYS (5)", Some("X GENERATED ALWAYS (5)")),
+            // Not ASCII: kept byte for byte.
+            ("\u{131}nteger", Some("\u{131}nteger")),
+        ];
+        let mismatches: Vec<String> = rows
+            .iter()
+            .filter_map(|(source, want)| {
+                let got = declared(source);
+                (got.as_deref() != *want).then(|| format!("{source:?}: got {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn test_declared_type_without_source_uses_structured_form() {
+        let varchar = TypeName {
+            name: "VARCHAR".to_owned(),
+            arg1: Some("255".to_owned()),
+            arg2: None,
+            source: None,
+        };
+        assert_eq!(varchar.declared_type().as_deref(), Some("VARCHAR(255)"));
+        // The source wins over the structured form when present.
+        let spaced = TypeName {
+            source: Some("VARCHAR ( 255 )".to_owned()),
+            ..varchar
+        };
+        assert_eq!(spaced.declared_type().as_deref(), Some("VARCHAR ( 255 )"));
+    }
+
+    /// bd-v41ro: the standard type is what SQLite 3.54.1 accepts in a STRICT
+    /// table and, for INTEGER, makes a PRIMARY KEY the rowid. The rows whose
+    /// declared type reads as a standard name but is `None` here are the ones
+    /// a match on the declared text gets wrong.
+    #[test]
+    fn test_standard_type_is_sqlite_add_column_match() {
+        let rows: &[(&str, Option<&str>)] = &[
+            ("INTEGER", Some("INTEGER")),
+            ("integer", Some("INTEGER")),
+            ("\"INTEGER\"", Some("INTEGER")),
+            ("[integer]", Some("INTEGER")),
+            ("'int'", Some("INT")),
+            ("`Text`", Some("TEXT")),
+            ("any", Some("ANY")),
+            ("INTEGER GENERATED ALWAYS", Some("INTEGER")),
+            ("INT  GENERATED\tALWAYS", Some("INT")),
+            ("INTEGER(5)", None),
+            ("\"INTEGER\"(5)", None),
+            ("'TEXT'x", None),
+            ("INT/*c*/EGER", None),
+            ("INTEGER GENERATED", None),
+            ("INT GENERATED ALWAYS (5)", None),
+            ("\"\"", None),
+            ("GENERATED ALWAYS", None),
+            ("\u{131}nt", None),
+        ];
+        let mismatches: Vec<String> = rows
+            .iter()
+            .filter_map(|(source, want)| {
+                let got = TypeName {
+                    name: String::new(),
+                    arg1: None,
+                    arg2: None,
+                    source: Some((*source).to_owned()),
+                }
+                .standard_type();
+                (got != *want).then(|| format!("{source:?}: got {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        // Without a source: the name, only when there are no size arguments.
+        let bare = TypeName {
+            name: "integer".to_owned(),
+            arg1: None,
+            arg2: None,
+            source: None,
+        };
+        assert_eq!(bare.standard_type(), Some("INTEGER"));
+        let sized = TypeName {
+            arg1: Some("5".to_owned()),
+            ..bare
+        };
+        assert_eq!(sized.standard_type(), None);
+    }
+
+    /// bd-eqzqs: a CAST's affinity is `sqlite3AffinityType` of its token as
+    /// SQLite 3.54.1 reads it (`CAST('12.5' AS <type>)` answers in the
+    /// comments): dequoted only when it starts with a quote, ASCII case
+    /// folding, empty NUMERIC. The parsed words (`x INT`, `INTEGER`) would
+    /// get the first four rows wrong.
+    #[test]
+    fn test_cast_affinity_reads_the_cast_token() {
+        use TypeAffinity::{Blob, Integer, Numeric, Real, Text};
+        let rows: &[(&str, &str, &str, TypeAffinity)] = &[
+            // (source, words, cast type, affinity)
+            ("\"x\"INT", "x INT", "x", Numeric), // 12.5
+            ("'x' INT", "x INT", "x", Numeric),
+            ("\u{131}nteger", "\u{131}nteger", "\u{131}nteger", Numeric), // 12.5
+            ("\u{131}nt", "\u{131}nt", "\u{131}nt", Numeric),
+            ("[INTEGER](5)", "INTEGER", "INTEGER", Integer), // 12
+            ("'int'", "int", "int", Integer),                // 12
+            ("x \"INT\"", "x INT", "x \"INT\"", Integer),
+            ("\"TE\"\"XT\"", "TE\"XT", "TE\"XT", Numeric),
+            ("VARCHAR ( 5 )", "VARCHAR", "VARCHAR ( 5 )", Text),
+            ("FLOAT", "FLOAT", "FLOAT", Real),
+            ("blob", "blob", "blob", Blob),
+        ];
+        let mismatches: Vec<String> = rows
+            .iter()
+            .filter_map(|(source, words, cast_type, affinity)| {
+                let type_name = TypeName {
+                    name: (*words).to_owned(),
+                    arg1: None,
+                    arg2: None,
+                    source: Some((*source).to_owned()),
+                };
+                let got_type = type_name.cast_type().into_owned();
+                let got = (got_type, type_name.cast_affinity());
+                (got != ((*cast_type).to_owned(), *affinity))
+                    .then(|| format!("{source:?}: got {got:?}, want {cast_type:?} {affinity:?}"))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        // Without a source the words stand in; an empty CAST type is NUMERIC.
+        let empty = TypeName {
+            name: String::new(),
+            arg1: None,
+            arg2: None,
+            source: None,
+        };
+        assert_eq!(empty.cast_affinity(), Numeric);
+        let words = TypeName {
+            name: "x INT".to_owned(),
+            ..empty
+        };
+        assert_eq!(words.cast_affinity(), Integer);
     }
 
     #[test]
@@ -4314,5 +4918,478 @@ mod tests {
             Span::ZERO,
         );
         assert_ne!(integer, numeric);
+    }
+
+    fn raise_abort() -> Expr {
+        Expr::Raise {
+            action: RaiseAction::Abort,
+            message: Some(Box::new(Expr::Literal(
+                Literal::String("boom".to_owned()),
+                Span::ZERO,
+            ))),
+            span: Span::ZERO,
+        }
+    }
+
+    fn int(value: i64) -> Expr {
+        Expr::Literal(Literal::Integer(value), Span::ZERO)
+    }
+
+    fn col(name: &str) -> Expr {
+        Expr::Column(ColumnRef::bare(name), Span::ZERO)
+    }
+
+    fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
+        Expr::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            span: Span::ZERO,
+        }
+    }
+
+    #[test]
+    fn contains_raise_finds_a_raise_in_any_operand_but_not_in_a_subquery() {
+        assert!(raise_abort().contains_raise());
+        assert!(binary(col("a"), BinaryOp::And, raise_abort()).contains_raise());
+        let in_case = Expr::Case {
+            operand: None,
+            whens: vec![(col("a"), raise_abort())],
+            else_expr: None,
+            span: Span::ZERO,
+        };
+        assert!(in_case.contains_raise());
+        let in_call = Expr::FunctionCall {
+            name: "coalesce".to_owned(),
+            args: FunctionArgs::List(vec![col("a"), raise_abort()]),
+            distinct: false,
+            order_by: vec![],
+            filter: None,
+            over: None,
+            span: Span::ZERO,
+        };
+        assert!(in_call.contains_raise());
+
+        assert!(!binary(col("a"), BinaryOp::Add, int(1)).contains_raise());
+        let subquery = Expr::Subquery(
+            Box::new(SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: SelectCore::Values(vec![vec![raise_abort()]].into()),
+                    compounds: vec![],
+                },
+                order_by: vec![],
+                limit: None,
+            }),
+            Span::ZERO,
+        );
+        assert!(!subquery.contains_raise());
+    }
+
+    #[test]
+    fn contains_subquery_covers_boolean_operands_and_implicit_in_relations() {
+        let select = SelectStatement {
+            with: None,
+            body: SelectBody {
+                select: SelectCore::Values(vec![vec![int(1)]].into()),
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        };
+        let scalar = Expr::Subquery(Box::new(select.clone()), Span::ZERO);
+        let exists = Expr::Exists {
+            subquery: Box::new(select.clone()),
+            not: false,
+            span: Span::ZERO,
+        };
+        for expr in [scalar.clone(), exists] {
+            assert!(expr.contains_subquery());
+            assert!(binary(col("a"), BinaryOp::Or, expr.clone()).contains_subquery());
+            assert!(binary(int(0), BinaryOp::Or, expr.clone()).contains_subquery());
+            assert!(binary(int(1), BinaryOp::And, expr.clone()).contains_subquery());
+            assert!(
+                binary(
+                    Expr::Literal(Literal::Null, Span::ZERO),
+                    BinaryOp::And,
+                    expr.clone(),
+                )
+                .contains_subquery()
+            );
+            for eliminated in [
+                binary(int(0), BinaryOp::And, expr.clone()),
+                binary(expr, BinaryOp::And, int(0)),
+            ] {
+                assert!(!eliminated.contains_subquery());
+                assert!(!binary(eliminated, BinaryOp::Or, col("a")).contains_subquery());
+            }
+        }
+        for set in [
+            InSet::Subquery(Box::new(select)),
+            InSet::Table(QualifiedName::bare("t")),
+            InSet::List(vec![scalar.clone()]),
+        ] {
+            assert!(
+                Expr::In {
+                    expr: Box::new(col("a")),
+                    set,
+                    not: false,
+                    span: Span::ZERO,
+                }
+                .contains_subquery()
+            );
+        }
+        let nested = Expr::Case {
+            operand: Some(Box::new(col("a"))),
+            whens: vec![(int(1), scalar.clone())],
+            else_expr: Some(Box::new(int(0))),
+            span: Span::ZERO,
+        };
+        assert!(nested.contains_subquery());
+        assert!(!binary(col("a"), BinaryOp::Or, int(1)).contains_subquery());
+        assert!(
+            !Expr::In {
+                expr: Box::new(scalar),
+                set: InSet::List(vec![]),
+                not: true,
+                span: Span::ZERO,
+            }
+            .contains_subquery()
+        );
+    }
+
+    #[test]
+    fn contains_subquery_covers_function_and_window_expressions() {
+        let subquery = Expr::Subquery(
+            Box::new(SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: SelectCore::Values(vec![vec![int(1)]].into()),
+                    compounds: vec![],
+                },
+                order_by: vec![],
+                limit: None,
+            }),
+            Span::ZERO,
+        );
+        let ordering = |expr| OrderingTerm {
+            expr,
+            direction: None,
+            nulls: None,
+        };
+        for location in 0..7 {
+            let expr = Expr::FunctionCall {
+                name: "sum".to_owned(),
+                args: FunctionArgs::List(vec![if location == 0 {
+                    subquery.clone()
+                } else {
+                    col("a")
+                }]),
+                distinct: false,
+                order_by: (location == 1)
+                    .then(|| ordering(subquery.clone()))
+                    .into_iter()
+                    .collect(),
+                filter: (location == 2).then(|| Box::new(subquery.clone())),
+                over: Some(WindowSpec {
+                    window_ref: None,
+                    partition_by: (location == 3)
+                        .then(|| subquery.clone())
+                        .into_iter()
+                        .collect(),
+                    order_by: (location == 4)
+                        .then(|| ordering(subquery.clone()))
+                        .into_iter()
+                        .collect(),
+                    frame: Some(FrameSpec {
+                        frame_type: FrameType::Rows,
+                        start: if location == 5 {
+                            FrameBound::Preceding(Box::new(subquery.clone()))
+                        } else {
+                            FrameBound::UnboundedPreceding
+                        },
+                        end: (location == 6)
+                            .then(|| FrameBound::Following(Box::new(subquery.clone()))),
+                        exclude: None,
+                    }),
+                }),
+                span: Span::ZERO,
+            };
+            assert!(expr.contains_subquery(), "function location {location}");
+        }
+    }
+
+    #[test]
+    fn simplified_and_or_drops_only_what_a_true_or_false_literal_decides() {
+        // Pinned against SQLite 3.54.1: outside a trigger each of these is
+        // accepted only because the RAISE operand is never coded.
+        let and_zero = binary(raise_abort(), BinaryOp::And, int(0));
+        assert_eq!(and_zero.simplified_and_or(), &int(0));
+        let zero_and = binary(int(0), BinaryOp::And, raise_abort());
+        assert_eq!(zero_and.simplified_and_or(), &int(0));
+        let true_or = binary(
+            Expr::Literal(Literal::True, Span::ZERO),
+            BinaryOp::Or,
+            raise_abort(),
+        );
+        assert_eq!(
+            true_or.simplified_and_or(),
+            &Expr::Literal(Literal::True, Span::ZERO)
+        );
+        let or_seven = binary(raise_abort(), BinaryOp::Or, int(7));
+        assert_eq!(or_seven.simplified_and_or(), &int(7));
+        // The other operand is kept: `x AND 1` is x, `0 OR x` is x.
+        assert_eq!(
+            binary(col("a"), BinaryOp::And, int(1)).simplified_and_or(),
+            &col("a")
+        );
+        assert_eq!(
+            binary(int(0), BinaryOp::Or, col("a")).simplified_and_or(),
+            &col("a")
+        );
+        // Children first: (0 OR 1) simplifies to 1, which decides the OR.
+        let nested = binary(
+            binary(int(0), BinaryOp::Or, int(1)),
+            BinaryOp::Or,
+            raise_abort(),
+        );
+        assert_eq!(nested.simplified_and_or(), &int(1));
+        // (1 OR 0) simplifies to 1, which keeps the RAISE of the AND.
+        let keeps_raise = binary(
+            binary(int(1), BinaryOp::Or, int(0)),
+            BinaryOp::And,
+            raise_abort(),
+        );
+        assert_eq!(keeps_raise.simplified_and_or(), &raise_abort());
+
+        // Nothing to drop: the expression itself. SQLite marks neither `-1`
+        // (a negation) nor 5000000000 (wider than 32 bits) always-true, nor a
+        // REAL or TEXT operand, and it simplifies only AND / OR.
+        let unchanged = [
+            binary(col("a"), BinaryOp::And, raise_abort()),
+            binary(
+                Expr::UnaryOp {
+                    op: UnaryOp::Negate,
+                    expr: Box::new(int(1)),
+                    span: Span::ZERO,
+                },
+                BinaryOp::Or,
+                raise_abort(),
+            ),
+            binary(int(5_000_000_000), BinaryOp::Or, raise_abort()),
+            binary(
+                Expr::Literal(Literal::Float(1.0), Span::ZERO),
+                BinaryOp::Or,
+                raise_abort(),
+            ),
+            binary(
+                Expr::Literal(Literal::String("1".to_owned()), Span::ZERO),
+                BinaryOp::Or,
+                raise_abort(),
+            ),
+            binary(int(0), BinaryOp::Add, raise_abort()),
+        ];
+        for expr in &unchanged {
+            assert!(
+                std::ptr::eq(expr.simplified_and_or(), expr),
+                "{expr:?} must not simplify"
+            );
+        }
+        let not_and_or = raise_abort();
+        assert!(std::ptr::eq(
+            not_and_or.simplified_and_or(),
+            &raw const not_and_or
+        ));
+    }
+
+    #[test]
+    fn and_folds_to_zero_only_on_an_integer_zero_with_no_function_call() {
+        let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
+            name: name.to_owned(),
+            args: FunctionArgs::List(args),
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+            over: None,
+            span: Span::ZERO,
+        };
+        // Pinned against SQLite 3.54.1 (UPDATE ... WHERE <expr> outside a
+        // trigger is accepted exactly when the AND folds).
+        let folds = [
+            binary(int(0), BinaryOp::And, raise_abort()),
+            binary(raise_abort(), BinaryOp::And, int(0)),
+            // (a = 1 AND 0) folds first, then the outer AND.
+            binary(
+                binary(
+                    binary(col("a"), BinaryOp::Eq, int(1)),
+                    BinaryOp::And,
+                    int(0),
+                ),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            binary(
+                int(0),
+                BinaryOp::And,
+                binary(col("a"), BinaryOp::And, raise_abort()),
+            ),
+        ];
+        for expr in &folds {
+            assert!(expr.and_folds_to_zero(), "{expr:?} must fold");
+        }
+        let stays = [
+            // FALSE is not a literal yet when the parser folds.
+            binary(
+                Expr::Literal(Literal::False, Span::ZERO),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            binary(int(1), BinaryOp::And, raise_abort()),
+            binary(
+                Expr::Literal(Literal::Float(0.0), Span::ZERO),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            // A function call anywhere in either operand blocks the fold.
+            binary(
+                int(0),
+                BinaryOp::And,
+                call(
+                    "coalesce",
+                    vec![Expr::Literal(Literal::Null, Span::ZERO), raise_abort()],
+                ),
+            ),
+            binary(
+                binary(
+                    binary(call("abs", vec![col("a")]), BinaryOp::Eq, int(1)),
+                    BinaryOp::And,
+                    int(0),
+                ),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            binary(
+                int(0),
+                BinaryOp::And,
+                Expr::Like {
+                    expr: Box::new(raise_abort()),
+                    pattern: Box::new(col("p")),
+                    escape: None,
+                    op: LikeOp::Like,
+                    not: false,
+                    span: Span::ZERO,
+                },
+            ),
+            binary(int(0), BinaryOp::Or, raise_abort()),
+        ];
+        for expr in &stays {
+            assert!(!expr.and_folds_to_zero(), "{expr:?} must not fold");
+        }
+        // A function inside a subquery is the subquery's own.
+        let exists_abs = Expr::Exists {
+            subquery: Box::new(SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: SelectCore::Select {
+                        distinct: Distinctness::All,
+                        columns: vec![ResultColumn::Expr {
+                            expr: call("abs", vec![int(1)]),
+                            alias: None,
+                        }],
+                        from: None,
+                        where_clause: None,
+                        group_by: Vec::new(),
+                        having: None,
+                        windows: Vec::new(),
+                    },
+                    compounds: Vec::new(),
+                },
+                order_by: Vec::new(),
+                limit: None,
+            }),
+            not: false,
+            span: Span::ZERO,
+        };
+        assert!(!exists_abs.calls_function());
+        assert!(Expr::Literal(Literal::CurrentTimestamp, Span::ZERO).calls_function());
+        assert!(!raise_abort().calls_function());
+    }
+
+    #[test]
+    fn codes_raise_skips_only_what_and_or_simplification_drops() {
+        let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
+            name: name.to_owned(),
+            args: FunctionArgs::List(args),
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+            over: None,
+            span: Span::ZERO,
+        };
+        // Pinned against SQLite 3.54.1 (CREATE INDEX f(<expr>) and a VIRTUAL
+        // generated column refuse exactly these).
+        let coded = [
+            raise_abort(),
+            binary(col("a"), BinaryOp::Or, raise_abort()),
+            binary(
+                Expr::UnaryOp {
+                    op: UnaryOp::Negate,
+                    expr: Box::new(int(1)),
+                    span: Span::ZERO,
+                },
+                BinaryOp::Or,
+                raise_abort(),
+            ),
+            // A lazily evaluated argument is still coded.
+            call("coalesce", vec![col("a"), raise_abort()]),
+            Expr::Case {
+                operand: None,
+                whens: vec![(int(0), raise_abort())],
+                else_expr: None,
+                span: Span::ZERO,
+            },
+        ];
+        for expr in &coded {
+            assert!(expr.codes_raise(), "{expr:?} codes its RAISE");
+        }
+        let dropped = [
+            binary(int(0), BinaryOp::And, raise_abort()),
+            binary(
+                Expr::Literal(Literal::False, Span::ZERO),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            binary(int(1), BinaryOp::Or, raise_abort()),
+            call("abs", vec![binary(int(0), BinaryOp::And, raise_abort())]),
+            col("a"),
+        ];
+        for expr in &dropped {
+            assert!(!expr.codes_raise(), "{expr:?} codes no RAISE");
+        }
+        // bd-rurdt: a function call inside RAISE's dynamic message expression
+        // sets EP_HasFunc in SQLite, preventing `0 AND RAISE(ABORT, abs(1))`
+        // from folding in WHERE (`and_folds_to_zero()` is false), while value
+        // context (`codes_raise()` / `simplified_and_or()`) still drops it.
+        let raise_with_func_msg = Expr::Raise {
+            action: RaiseAction::Abort,
+            message: Some(Box::new(call("abs", vec![int(1)]))),
+            span: Span::ZERO,
+        };
+        let zero_and_func_raise = binary(int(0), BinaryOp::And, raise_with_func_msg);
+        assert!(zero_and_func_raise.calls_function());
+        assert!(!zero_and_func_raise.and_folds_to_zero());
+        assert!(!zero_and_func_raise.codes_raise());
+
+        // Dynamic RAISE message renders back as SQL expression via Display.
+        let dyn_raise = Expr::Raise {
+            action: RaiseAction::Abort,
+            message: Some(Box::new(binary(
+                Expr::Literal(Literal::String("neg ".to_owned()), Span::ZERO),
+                BinaryOp::Concat,
+                Expr::Column(ColumnRef::qualified("new", "v"), Span::ZERO),
+            ))),
+            span: Span::ZERO,
+        };
+        assert_eq!(dyn_raise.to_string(), "RAISE(ABORT, 'neg ' || new.v)");
     }
 }

@@ -1233,6 +1233,13 @@ pub fn parse_slt(content: &str) -> Vec<SltEntry> {
             }
             include_next_record = true;
         } else if line.starts_with("halt") {
+            // `onlyif mssql` / `halt` opens the corpus's evidence files: a
+            // halt excluded for SQLite stops nothing.
+            if !include_next_record {
+                include_next_record = true;
+                i += 1;
+                continue;
+            }
             entries.push(SltEntry {
                 kind: SltKind::Halt,
                 sql: String::new(),
@@ -1571,6 +1578,44 @@ SELECT 99
         assert_eq!(entries[2].kind, SltKind::Query);
         assert_eq!(entries[2].expected, vec!["1".to_owned()]);
         assert_eq!(entries[3].kind, SltKind::Halt);
+    }
+
+    #[test]
+    fn test_slt_parser_skips_halts_excluded_for_sqlite() {
+        // The corpus's evidence files open with these halts for other engines.
+        let slt_content = "\
+onlyif mssql
+halt
+
+onlyif oracle
+halt
+
+statement ok
+CREATE TABLE t1(x INTEGER)
+
+skipif sqlite
+halt
+
+query I nosort
+SELECT 1
+----
+1
+
+onlyif sqlite
+halt
+
+statement ok
+SELECT 99
+";
+
+        let entries = parse_slt(slt_content);
+        let kinds: Vec<SltKind> = entries.iter().map(|entry| entry.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![SltKind::Statement, SltKind::Query, SltKind::Halt],
+            "only the halt that applies to SQLite stops the file"
+        );
+        assert_eq!(entries[0].sql, "CREATE TABLE t1(x INTEGER)");
     }
 
     #[test]

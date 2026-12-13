@@ -1,13 +1,15 @@
 #![recursion_limit = "512"]
 
 //! Differential oracle: DML write paths, RETURNING, and LIMIT/OFFSET vs
-//! rusqlite (bundled SQLite 3.53). A probe sweep found this surface
+//! rusqlite (bundled SQLite 3.54). A probe sweep found this surface
 //! stock-correct across 15 cases; this keeper locks it in.
 //!
 //! Covers INSERT ... SELECT, INSERT DEFAULT VALUES, multi-row INSERT with
 //! expressions, UPDATE with an expression / a correlated subquery / a FROM
 //! clause (SQLite 3.33+), DELETE with a WHERE / a NOT IN subquery, RETURNING on
-//! INSERT/UPDATE/DELETE (rows and final state), and LIMIT/OFFSET edges
+//! INSERT/UPDATE/DELETE (rows and final state), RETURNING after an insert
+//! whose program fuses into FusedAppendInsert (bd-vpa87, `:memory:` and
+//! file-backed, with bound parameters), and LIMIT/OFFSET edges
 //! (LIMIT -1 = no limit, OFFSET past end, `LIMIT off, lim` comma syntax).
 
 use fsqlite_core::connection::Connection;
@@ -97,6 +99,72 @@ async fn agree_returning(setup: &[&str], write: &str, read: &str, msg: &str) {
     let fstate = fq(&f, read).await;
     let rstate = rq(&r, read);
     assert_eq!(fstate, rstate, "{msg} (final state)\n  read={read}");
+}
+
+/// [`agree_returning`] on `:memory:` and then on file-backed databases, with
+/// `?1` bound to `param` when given. Setup statements must succeed on both.
+async fn agree_returning_bound(
+    setup: &[&str],
+    write: &str,
+    param: Option<i64>,
+    read: &str,
+    msg: &str,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for file_backed in [false, true] {
+        let (f, r) = if file_backed {
+            let f_path = dir.path().join("f.db").to_string_lossy().into_owned();
+            (
+                Connection::open(f_path).await.expect("fsqlite open"),
+                rusqlite::Connection::open(dir.path().join("r.db")).expect("stock open"),
+            )
+        } else {
+            (
+                Connection::open(":memory:").await.expect("fsqlite open"),
+                rusqlite::Connection::open_in_memory().expect("stock open"),
+            )
+        };
+        for s in setup {
+            f.execute(s)
+                .await
+                .unwrap_or_else(|e| panic!("{msg}: fsqlite setup {s}: {e:?}"));
+            r.execute_batch(s)
+                .unwrap_or_else(|e| panic!("{msg}: stock setup {s}: {e}"));
+        }
+        let f_params: Vec<SqliteValue> = param.map(SqliteValue::Integer).into_iter().collect();
+        let mut fret = match f.query_with_params(write, &f_params).await {
+            Ok(rows) => rows
+                .iter()
+                .map(|row| row.values().iter().map(tag_f).collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            Err(e) => vec![vec![format!("<ERR {e:?}>")]],
+        };
+        let r_params: Vec<i64> = param.into_iter().collect();
+        let mut st = r.prepare(write).expect("stock prepare");
+        let n = st.column_count();
+        let mut rret = st
+            .query_map(rusqlite::params_from_iter(r_params), |row| {
+                Ok((0..n)
+                    .map(|i| tag_r(&row.get_unwrap::<_, rusqlite::types::Value>(i)))
+                    .collect::<Vec<_>>())
+            })
+            .expect("stock query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("stock rows");
+        drop(st);
+        assert!(!rret.is_empty(), "{msg}: the stock statement returns rows");
+        fret.sort();
+        rret.sort();
+        assert_eq!(
+            fret, rret,
+            "{msg} (RETURNING rows, file_backed={file_backed})\n  sql={write}"
+        );
+        assert_eq!(
+            fq(&f, read).await,
+            rq(&r, read),
+            "{msg} (final state, file_backed={file_backed})\n  read={read}"
+        );
+    }
 }
 
 #[test]
@@ -231,6 +299,63 @@ fn returning_clause() {
             "DELETE FROM t WHERE v >= 20 RETURNING id",
             "SELECT id FROM t ORDER BY id",
             "RETURNING on DELETE",
+        )
+        .await;
+    });
+}
+
+/// bd-vpa87: a rowid table whose columns have no affinity and no constraint,
+/// filled with values computed at run time, compiles to a program whose
+/// NewRowid+MakeRecord+Insert fuse into FusedAppendInsert. The fused op left
+/// NewRowid's register unwritten, RETURNING's re-read of the row seeks by
+/// that register, and so the rows were inserted but RETURNING returned none.
+#[test]
+fn returning_after_fused_append_bd_vpa87() {
+    asupersync::test_utils::run_test(|| async {
+        agree_returning_bound(
+            &["CREATE TABLE t(a)"],
+            "INSERT INTO t VALUES (abs(-8)) RETURNING a, rowid",
+            None,
+            "SELECT rowid, a FROM t ORDER BY rowid",
+            "function-call value",
+        )
+        .await;
+        agree_returning_bound(
+            &["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"],
+            "INSERT INTO t VALUES (?1) RETURNING rowid",
+            Some(5),
+            "SELECT rowid, a FROM t ORDER BY rowid",
+            "bound parameter, RETURNING rowid (insert-and-get-id)",
+        )
+        .await;
+        agree_returning_bound(
+            &[
+                "CREATE TABLE src(x)",
+                "INSERT INTO src VALUES (41),(42)",
+                "CREATE TABLE t(a)",
+            ],
+            "INSERT INTO t SELECT x FROM src RETURNING *",
+            None,
+            "SELECT rowid, a FROM t ORDER BY rowid",
+            "INSERT ... SELECT, RETURNING *",
+        )
+        .await;
+        agree_returning_bound(
+            &["CREATE TABLE t(a, b DEFAULT 9)"],
+            "INSERT INTO t(a) VALUES (?1), (?1 + 1) RETURNING b, a, rowid",
+            Some(3),
+            "SELECT rowid, a, b FROM t ORDER BY rowid",
+            "column subset with a DEFAULT, multi-row",
+        )
+        .await;
+        // Control: NOT NULL adds a check between NewRowid and Insert, so this
+        // insert never fused and returned its row before the fix too.
+        agree_returning_bound(
+            &["CREATE TABLE t(a NOT NULL)"],
+            "INSERT INTO t VALUES (?1) RETURNING a, rowid",
+            Some(7),
+            "SELECT rowid, a FROM t ORDER BY rowid",
+            "NOT NULL control",
         )
         .await;
     });

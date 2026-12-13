@@ -373,6 +373,10 @@ pub(crate) fn opcode_register_spans(op: &VdbeOp) -> OpcodeRegisterSpans {
             let (read_start, read_len) = register_range(op.p3, 1);
             (read_start, read_len, -1, 0)
         }
+        Opcode::Halt if op.p5 == OPFLAG_HALT_RAISE && op.p3 > 0 => {
+            let (read_start, read_len) = register_range(op.p3, 1);
+            (read_start, read_len, -1, 0)
+        }
         Opcode::MakeRecord => {
             let (read_start, read_len) = register_range(op.p1, op.p2);
             let (write_start, write_len) = register_range(op.p3, 1);
@@ -567,6 +571,74 @@ impl Default for RegisterAllocator {
 
 // ── VDBE Program Builder ────────────────────────────────────────────────────
 
+/// Stock's refusal of a `RAISE(...)` it codes outside a trigger program
+/// (`sqlite3ExprCodeTarget`, `TK_RAISE`).
+pub const RAISE_OUTSIDE_TRIGGER_PROGRAM: &str = "RAISE() may only be used within a trigger-program";
+
+/// `OP_Halt` P5 flag of a coded `RAISE(...)`: P2 holds the action as stock's
+/// `OE_*` code and P4 the message.
+pub(crate) const OPFLAG_HALT_RAISE: u16 = 0x04;
+
+/// Stock's `OE_Rollback`, `OE_Abort`, `OE_Fail` and `OE_Ignore`: the action a
+/// coded RAISE's halt carries in P2.
+const fn raise_action_oe(action: fsqlite_ast::RaiseAction) -> i32 {
+    match action {
+        fsqlite_ast::RaiseAction::Rollback => 1,
+        fsqlite_ast::RaiseAction::Abort => 2,
+        fsqlite_ast::RaiseAction::Fail => 3,
+        fsqlite_ast::RaiseAction::Ignore => 4,
+    }
+}
+
+/// The error a `RAISE(action, message)` raises when a trigger program
+/// evaluates it: the trigger runner turns each into the action stock takes.
+#[must_use]
+pub fn raise_error(action: fsqlite_ast::RaiseAction, message: String) -> FrankenError {
+    match action {
+        fsqlite_ast::RaiseAction::Rollback => FrankenError::RaiseRollback(message),
+        fsqlite_ast::RaiseAction::Abort => FrankenError::TriggerRaise(message),
+        fsqlite_ast::RaiseAction::Fail => FrankenError::RaiseFail(message),
+        fsqlite_ast::RaiseAction::Ignore => FrankenError::RaiseIgnore,
+    }
+}
+
+/// Convert a dynamically evaluated `RAISE(action, expr)` message value to text.
+///
+/// Matches SQLite's `OP_Halt` + `sqlite3_errmsg` conversion: NULL produces an
+/// empty string, integers/floats use SQLite's canonical text formatting, and
+/// TEXT/BLOB values truncate at the first NUL byte.
+#[must_use]
+pub fn raise_message_from_value(value: &fsqlite_types::SqliteValue) -> String {
+    match value {
+        fsqlite_types::SqliteValue::Blob(bytes) => {
+            let prefix = bytes.split(|&byte| byte == 0).next().unwrap_or(&[]);
+            String::from_utf8_lossy(prefix).into_owned()
+        }
+        fsqlite_types::SqliteValue::Text(text) => text.split('\0').next().unwrap_or("").to_owned(),
+        other => other.to_text(),
+    }
+}
+
+/// The error a coded RAISE's halt (P2 action, resolved message) raises.
+pub(crate) fn raise_halt_error_with_message(action_oe: i32, message: String) -> FrankenError {
+    let action = match action_oe {
+        1 => fsqlite_ast::RaiseAction::Rollback,
+        3 => fsqlite_ast::RaiseAction::Fail,
+        4 => fsqlite_ast::RaiseAction::Ignore,
+        _ => fsqlite_ast::RaiseAction::Abort,
+    };
+    raise_error(action, message)
+}
+
+/// The error a coded RAISE's halt (P2 action, P4 message) raises.
+pub(crate) fn raise_halt_error(action_oe: i32, message: &P4) -> FrankenError {
+    let message = match message {
+        P4::Str(message) => message.clone(),
+        _ => String::new(),
+    };
+    raise_halt_error_with_message(action_oe, message)
+}
+
 #[derive(Debug, Default)]
 struct GeneratedColumnEmission {
     active: Vec<(usize, usize)>,
@@ -612,8 +684,27 @@ pub struct ProgramBuilder {
     /// bd-w4pr1.13.11: the aggregate loop the engine may run on several
     /// threads instead (see [`Self::set_parallel_aggregate`]).
     parallel_aggregate: Option<parallel_aggregate::ParallelAggregatePlan>,
+    /// bd-w4pr1.13.11.1: the `ORDER BY ... LIMIT` scan the engine may run on
+    /// several threads instead (see [`Self::set_parallel_top_n`]).
+    parallel_top_n: Option<parallel_aggregate::ParallelTopNPlan>,
     /// The top-level SELECT's remaining OFFSET, excluding nested subqueries.
     result_offset_register: Option<i32>,
+    /// Where a `RAISE(...)` this program codes stands.
+    raise_scope: RaiseScope,
+}
+
+/// Where a [`ProgramBuilder`] codes a `RAISE(...)`. Stock codes one only as
+/// part of a trigger program (`pParse->pTriggerTab`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaiseScope {
+    /// Not part of a trigger program, and no `RAISE(...)` coded.
+    OutsideTrigger,
+    /// A `RAISE(...)` was coded outside a trigger program: stock refuses the
+    /// statement, which [`ProgramBuilder::finish`] reports whatever the
+    /// builder is told afterwards.
+    CodedOutsideTrigger,
+    /// Part of a trigger program, where a `RAISE(...)` is a halt.
+    TriggerProgram,
 }
 
 /// A literal a program loads once, before its first instruction after
@@ -643,8 +734,83 @@ impl ProgramBuilder {
             materialized_virtual_generated_roots: Vec::new(),
             hoisted_literals: Vec::new(),
             parallel_aggregate: None,
+            parallel_top_n: None,
             result_offset_register: None,
+            raise_scope: RaiseScope::OutsideTrigger,
         }
+    }
+
+    /// Mark this program as coded for a statement of a trigger program, where
+    /// `RAISE(...)` halts it instead of refusing the statement.
+    pub fn set_trigger_program(&mut self, trigger_program: bool) {
+        if self.raise_scope != RaiseScope::CodedOutsideTrigger {
+            self.raise_scope = if trigger_program {
+                RaiseScope::TriggerProgram
+            } else {
+                RaiseScope::OutsideTrigger
+            };
+        }
+    }
+
+    /// Whether this builder is currently compiling a trigger program (where
+    /// `RAISE(...)` is permitted).
+    #[must_use]
+    pub fn is_trigger_program(&self) -> bool {
+        self.raise_scope == RaiseScope::TriggerProgram
+    }
+
+    /// Code `RAISE(action, message)` in the position whose value goes to
+    /// `reg`. Inside a trigger program it is a halt the engine turns into the
+    /// raise's error, as stock's `OP_Halt P2=OE_<action>`; anywhere else stock
+    /// refuses the statement as it codes it, which [`Self::finish`] reports.
+    /// `reg` is set to NULL first, so it is written on every path that reads it.
+    pub fn emit_raise(
+        &mut self,
+        action: fsqlite_ast::RaiseAction,
+        message: Option<&str>,
+        reg: i32,
+    ) {
+        self.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
+        if self.raise_scope != RaiseScope::TriggerProgram {
+            self.raise_scope = RaiseScope::CodedOutsideTrigger;
+            return;
+        }
+        let message = message.map_or(P4::None, |message| P4::Str(message.to_owned()));
+        // SQLITE_CONSTRAINT_TRIGGER in P1 keeps the halt off every fast path
+        // that ends a program at a `Halt` whose P1 is 0.
+        self.emit_op(
+            Opcode::Halt,
+            0x13 | (7 << 8),
+            raise_action_oe(action),
+            0,
+            message,
+            OPFLAG_HALT_RAISE,
+        );
+    }
+
+    /// Code `RAISE(action, expr)` using a message value already evaluated into `msg_reg`.
+    ///
+    /// `P3` carries `msg_reg` (> 0) so the VDBE engine converts `regs[P3]` to
+    /// text via [`raise_message_from_value`] when the halt executes.
+    pub fn emit_raise_from_reg(
+        &mut self,
+        action: fsqlite_ast::RaiseAction,
+        msg_reg: i32,
+        reg: i32,
+    ) {
+        self.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
+        if self.raise_scope != RaiseScope::TriggerProgram {
+            self.raise_scope = RaiseScope::CodedOutsideTrigger;
+            return;
+        }
+        self.emit_op(
+            Opcode::Halt,
+            0x13 | (7 << 8),
+            raise_action_oe(action),
+            msg_reg,
+            P4::None,
+            OPFLAG_HALT_RAISE,
+        );
     }
 
     /// Record the top-level SELECT's OFFSET counter.
@@ -663,6 +829,14 @@ impl ProgramBuilder {
         plan: parallel_aggregate::ParallelAggregatePlan,
     ) {
         self.parallel_aggregate = Some(plan);
+    }
+
+    /// bd-w4pr1.13.11.1: record that the scan starting at `plan`'s
+    /// `OpenRead` may instead run on several threads, which fill its bounded
+    /// sorter with the rows the scan would have left there. The program's
+    /// instructions do not change.
+    pub(crate) fn set_parallel_top_n(&mut self, plan: parallel_aggregate::ParallelTopNPlan) {
+        self.parallel_top_n = Some(plan);
     }
 
     /// A register holding `literal` for the whole run of the program, loaded
@@ -1020,6 +1194,11 @@ impl ProgramBuilder {
             // runtime Halt inside the row loop would never be reached.
             return Err(FrankenError::FunctionError(message));
         }
+        if self.raise_scope == RaiseScope::CodedOutsideTrigger {
+            return Err(FrankenError::FunctionError(
+                RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
+            ));
+        }
         // Check for unresolved labels.
         for (i, state) in self.labels.iter().enumerate() {
             if let LabelState::Unresolved(refs) = state
@@ -1077,6 +1256,7 @@ impl ProgramBuilder {
                 ConstraintFailureRows::Discard
             },
             parallel_aggregate: self.parallel_aggregate.map(Arc::new),
+            parallel_top_n: self.parallel_top_n.map(Arc::new),
             result_offset_register: self.result_offset_register,
         };
         program.verify_control_flow_targets()?;
@@ -1235,6 +1415,15 @@ fn collect_jump_targets(ops: &[VdbeOp]) -> smallvec::SmallVec<[bool; 64]> {
 
 /// bd-perf (V2.1): Peephole optimizer — fuse NewRowid+MakeRecord+Insert into
 /// FusedAppendInsert. Called from `ProgramBuilder::finish()` after label resolution.
+///
+/// FusedAppendInsert P1 is the cursor, P2 the first data register, P3 the
+/// column count, P4 MakeRecord's P4 and P5 Insert's flags. It allocates the
+/// rowid and stores it in register P2-1, appends the record, and does not
+/// materialize the record register. So the fusion applies only when
+/// NewRowid's register is exactly P2-1, the layout the INSERT codegen emits.
+/// Later instructions read the new rowid from that register: RETURNING
+/// re-reads the inserted row with `SeekRowid cursor, skip, rowid_reg`, which
+/// found NULL there and returned no row (bd-vpa87).
 fn peephole_fuse_append_insert(ops: &mut smallvec::SmallVec<[VdbeOp; 64]>) {
     let len = ops.len();
     if len < 3 {
@@ -1284,6 +1473,7 @@ fn peephole_fuse_append_insert(ops: &mut smallvec::SmallVec<[VdbeOp; 64]>) {
             if cursor == insert_cursor
                 && r_record == insert_record_reg
                 && r_rowid == insert_rowid_reg
+                && r_rowid.saturating_add(1) == r_start
                 && oe_flag == 2
                 && (insert_flags & 0x10) == 0
                 && !reg_read_elsewhere
@@ -1358,13 +1548,15 @@ fn compute_attached_memdb_requirement_reason(ops: &[VdbeOp]) -> Option<&'static 
                 storage_cursor_ids.remove(&op.p1);
                 sorter_cursor_ids.remove(&op.p1);
             }
+            // A TEMP Clear empties a MemDatabase table; a main-database one
+            // empties the pager b-tree and needs none (bd-pjuj8).
+            Opcode::Clear if op.p2 != 0 => return Some("temp_database_cursor"),
             Opcode::OpenEphemeral
             | Opcode::OpenAutoindex
             | Opcode::OpenPseudo
             | Opcode::OpenDup
             | Opcode::ReopenIdx
             | Opcode::CreateBtree
-            | Opcode::Clear
             | Opcode::Destroy
             | Opcode::Pagecount
             | Opcode::Program
@@ -1453,6 +1645,7 @@ pub enum StorageRootAccess {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageRootUsage {
     pub pc: usize,
+    /// The cursor the op opens, or -1 for `Clear`, which opens none.
     pub cursor_id: i32,
     pub root_page: i32,
     pub access: StorageRootAccess,
@@ -1460,9 +1653,11 @@ pub struct StorageRootUsage {
 }
 
 fn storage_root_usage_for_op(pc: usize, op: &VdbeOp) -> Option<StorageRootUsage> {
-    let access = match op.opcode {
-        Opcode::OpenRead => StorageRootAccess::Read,
-        Opcode::OpenWrite | Opcode::FusedOpenWriteLast => StorageRootAccess::Write,
+    let (access, cursor_id, root_page) = match op.opcode {
+        Opcode::OpenRead => (StorageRootAccess::Read, op.p1, op.p2),
+        Opcode::OpenWrite | Opcode::FusedOpenWriteLast => (StorageRootAccess::Write, op.p1, op.p2),
+        // bd-pjuj8: Clear writes its root (P1) without a cursor.
+        Opcode::Clear => (StorageRootAccess::Write, -1, op.p1),
         _ => return None,
     };
     let role = match &op.p4 {
@@ -1473,8 +1668,8 @@ fn storage_root_usage_for_op(pc: usize, op: &VdbeOp) -> Option<StorageRootUsage>
 
     Some(StorageRootUsage {
         pc,
-        cursor_id: op.p1,
-        root_page: op.p2,
+        cursor_id,
+        root_page,
         access,
         role,
     })
@@ -1524,6 +1719,9 @@ pub struct VdbeProgram {
     /// bd-w4pr1.13.11: an aggregate loop the engine may run on several
     /// threads instead, continuing at its `ResultRow`.
     parallel_aggregate: Option<Arc<parallel_aggregate::ParallelAggregatePlan>>,
+    /// bd-w4pr1.13.11.1: an `ORDER BY ... LIMIT` scan the engine may run on
+    /// several threads instead, continuing after the scan.
+    parallel_top_n: Option<Arc<parallel_aggregate::ParallelTopNPlan>>,
     /// The top-level SELECT's remaining OFFSET, excluding nested subqueries.
     result_offset_register: Option<i32>,
 }
@@ -1676,6 +1874,9 @@ impl VdbeProgram {
             {
                 op.p3 = 1;
                 routed_any = true;
+            } else if op.opcode == Opcode::Clear && temp_roots.contains(&op.p1) {
+                op.p2 = 1;
+                routed_any = true;
             }
         }
         if routed_any {
@@ -1811,6 +2012,15 @@ impl VdbeProgram {
         &self.ops
     }
 
+    /// Whether the program codes a `RAISE(...)`, which only a program coded
+    /// for a trigger program does.
+    #[must_use]
+    pub fn contains_raise(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| op.opcode == Opcode::Halt && op.p5 == OPFLAG_HALT_RAISE)
+    }
+
     /// Number of instructions.
     pub fn len(&self) -> usize {
         self.ops.len()
@@ -1905,6 +2115,25 @@ impl VdbeProgram {
     /// threads instead, if codegen proved one.
     pub(crate) fn parallel_aggregate(&self) -> Option<&parallel_aggregate::ParallelAggregatePlan> {
         self.parallel_aggregate.as_deref()
+    }
+
+    /// bd-w4pr1.13.11.1: the `ORDER BY ... LIMIT` scan the engine may run on
+    /// several threads instead, if codegen proved one.
+    pub(crate) fn parallel_top_n(&self) -> Option<&parallel_aggregate::ParallelTopNPlan> {
+        self.parallel_top_n.as_deref()
+    }
+
+    /// Whether executing this program can make use of `parallel_workers > 1`
+    /// (a proven parallel aggregate or top-N plan, or an `Opcode::Count`
+    /// B-tree count). Programs that return `false` never inspect a worker
+    /// count above 1, letting `Connection` defer Linux cgroup
+    /// `available_parallelism()` probes on short-lived opens
+    /// (`bd-w4pr1.13.10`).
+    #[must_use]
+    pub fn may_use_parallel_workers(&self) -> bool {
+        self.parallel_aggregate.is_some()
+            || self.parallel_top_n.is_some()
+            || self.ops.iter().any(|op| op.opcode == Opcode::Count)
     }
 
     /// Disassemble the program to a human-readable string.
@@ -2155,6 +2384,26 @@ pub mod pragma {
         /// Whether cache spilling is enabled (`PRAGMA cache_spill = ON|OFF`).
         /// Default `true`.
         pub cache_spill_enabled: bool,
+        /// `PRAGMA analysis_limit` row-sampling cap for `ANALYZE` (default 0 =
+        /// unlimited, masked to 31 bits matching SQLite `db->nAnalysisLimit`,
+        /// bd-e8ynp).
+        pub analysis_limit: u32,
+        /// `PRAGMA count_changes` toggle (default OFF). When ON, top-level
+        /// `INSERT`/`UPDATE`/`DELETE` without `RETURNING` emit a 1-row change
+        /// count (`rows inserted` / `rows updated` / `rows deleted`, bd-e8ynp).
+        pub count_changes: bool,
+        /// `PRAGMA empty_result_callbacks` toggle (default OFF, bd-e8ynp).
+        pub empty_result_callbacks: bool,
+        /// `PRAGMA full_column_names` toggle (default OFF, bd-e8ynp).
+        pub full_column_names: bool,
+        /// `PRAGMA short_column_names` toggle (default ON, bd-e8ynp).
+        pub short_column_names: bool,
+        /// `PRAGMA fullfsync` toggle (default OFF, bd-e8ynp).
+        pub fullfsync: bool,
+        /// `PRAGMA legacy_alter_table` toggle (default OFF). When ON,
+        /// `ALTER TABLE ... RENAME TO ...` skips view/trigger-body/FK rewrites
+        /// and pre-rename schema validation, matching stock SQLite (bd-e8ynp).
+        pub legacy_alter_table: bool,
     }
 
     impl Default for ConnectionPragmaState {
@@ -2199,6 +2448,13 @@ pub mod pragma {
                 threads_set_count: 0,
                 cache_spill_pages: 1,
                 cache_spill_enabled: true,
+                analysis_limit: 0,
+                count_changes: false,
+                empty_result_callbacks: false,
+                full_column_names: false,
+                short_column_names: true,
+                fullfsync: false,
+                legacy_alter_table: false,
             }
         }
     }
@@ -2331,6 +2587,30 @@ pub mod pragma {
                 stmt,
             ));
         }
+        if name.eq_ignore_ascii_case("analysis_limit") {
+            return Ok(apply_analysis_limit(state, stmt));
+        }
+        if name.eq_ignore_ascii_case("count_changes") {
+            return Ok(apply_sqlite_flag_bool(&mut state.count_changes, stmt));
+        }
+        if name.eq_ignore_ascii_case("empty_result_callbacks") {
+            return Ok(apply_sqlite_flag_bool(
+                &mut state.empty_result_callbacks,
+                stmt,
+            ));
+        }
+        if name.eq_ignore_ascii_case("full_column_names") {
+            return Ok(apply_sqlite_flag_bool(&mut state.full_column_names, stmt));
+        }
+        if name.eq_ignore_ascii_case("short_column_names") {
+            return Ok(apply_sqlite_flag_bool(&mut state.short_column_names, stmt));
+        }
+        if name.eq_ignore_ascii_case("fullfsync") {
+            return Ok(apply_sqlite_flag_bool(&mut state.fullfsync, stmt));
+        }
+        if name.eq_ignore_ascii_case("legacy_alter_table") {
+            return Ok(apply_sqlite_flag_bool(&mut state.legacy_alter_table, stmt));
+        }
         if name.eq_ignore_ascii_case("soft_heap_limit") {
             return Ok(apply_soft_heap_limit(stmt));
         }
@@ -2428,6 +2708,83 @@ pub mod pragma {
             Expr::Column(col, _) => from_text(&col.column),
             _ => false,
         }
+    }
+
+    /// Parse a decimal or hexadecimal signed 64-bit integer string matching
+    /// stock SQLite's `sqlite3DecOrHexToI64` for `PRAGMA analysis_limit`.
+    fn parse_sqlite_dec_or_hex_str(raw: &str) -> Option<i64> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            #[allow(clippy::cast_possible_wrap)]
+            return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
+        }
+        if let Some(rest) = s.strip_prefix('-') {
+            if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                #[allow(clippy::cast_possible_wrap)]
+                let mag = u64::from_str_radix(hex, 16).ok()? as i64;
+                return Some(mag.wrapping_neg());
+            }
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            return s.parse::<i64>().ok();
+        }
+        let digits = s.strip_prefix('+').unwrap_or(s);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<i64>().ok()
+    }
+
+    fn parse_sqlite_dec_or_hex_i64(expr: &Expr) -> Option<i64> {
+        match expr {
+            Expr::Literal(Literal::Integer(n), _) => Some(*n),
+            Expr::UnaryOp {
+                op: UnaryOp::Negate,
+                expr,
+                ..
+            } => parse_sqlite_dec_or_hex_i64(expr).and_then(i64::checked_neg),
+            Expr::UnaryOp {
+                op: UnaryOp::Plus,
+                expr,
+                ..
+            } => parse_sqlite_dec_or_hex_i64(expr),
+            Expr::Literal(Literal::String(s), _) => parse_sqlite_dec_or_hex_str(s),
+            Expr::Column(col, _) if col.table.is_none() => {
+                parse_sqlite_dec_or_hex_str(&col.column)
+            }
+            _ => None,
+        }
+    }
+
+    /// `PRAGMA analysis_limit [= N]` (bd-e8ynp). Both bare queries and
+    /// assignments emit one integer row with the effective value. Negative or
+    /// non-integer arguments leave the limit unchanged; non-negative 64-bit
+    /// integers are masked to 31 bits (`n & 0x7fff_ffff`), matching SQLite
+    /// 3.54.1's `PragTyp_ANALYSIS_LIMIT`.
+    fn apply_analysis_limit(
+        state: &mut ConnectionPragmaState,
+        stmt: &PragmaStatement,
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value
+            && let Some(n) = parse_sqlite_dec_or_hex_i64(expr)
+            && n >= 0
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                state.analysis_limit = (n as u64 & 0x7fff_ffff) as u32;
+            }
+        }
+        PragmaOutput::Int(i64::from(state.analysis_limit))
     }
 
     /// `PRAGMA soft_heap_limit [= N]`. Process-global, mirroring C SQLite's
@@ -2857,33 +3214,43 @@ pub mod pragma {
         }
     }
 
+    /// Per-page cache metadata overhead in 64-bit SQLite 3.54.1.
+    ///
+    /// Equals `ROUND8(sizeof(MemPage))` and is added to `page_size` by
+    /// `numberOfCachePages()` and `sqlite3PcacheSetSpillsize()` when converting
+    /// negative KiB budgets into page counts (`(-1024 * N) / (page_size +
+    /// szExtra)`). At default `cache_size = -2000` and `page_size = 4096`, this
+    /// yields `483` pages (bd-8zi1b).
+    pub const SQLITE_PCACHE_EXTRA_BYTES: i64 = 136;
+
+    /// Upper clamp matching SQLite's `numberOfCachePages()` (`1_000_000_000`).
+    const SQLITE_PCACHE_MAX_PAGES: i64 = 1_000_000_000;
+
     /// Convert a cache-size suggestion into a resident-page target.
     ///
-    /// Following SQLite's numeric convention, a non-negative value is a literal page
-    /// count, a negative value is a budget of `-cache_size` KiB converted to
-    /// pages by dividing by the page size. FrankenSQLite uses `0` for the
-    /// per-page bookkeeping overhead C SQLite calls `szExtra` (a C-build malloc
-    /// artifact that must not be matched byte-for-byte), so the negative form
-    /// differs from stock by that constant — the *algebra* is what conforms
-    /// (GH #275 / bd-uaxab).
+    /// Following SQLite's `numberOfCachePages()` (`pcache.c`), a non-negative
+    /// value is a literal page count and a negative value is a `-cache_size`
+    /// KiB budget divided by `page_size + SQLITE_PCACHE_EXTRA_BYTES`, clamped
+    /// to `1_000_000_000` (GH #275 / bd-uaxab / bd-8zi1b).
     #[must_use]
     pub fn cache_pages_from_size(cache_size: i64, page_size: u32) -> i64 {
         if cache_size >= 0 {
             cache_size
         } else {
-            let page_bytes = i64::from(page_size).max(1);
-            cache_size.saturating_mul(-1024) / page_bytes
+            let page_bytes = i64::from(page_size).max(1) + SQLITE_PCACHE_EXTRA_BYTES;
+            (cache_size.saturating_mul(-1024) / page_bytes).min(SQLITE_PCACHE_MAX_PAGES)
         }
     }
 
-    /// `PRAGMA cache_spill [= N|ON|OFF]`. Per-connection (GH #275 / bd-uaxab).
+    /// `PRAGMA cache_spill [= N|ON|OFF]`. Per-connection (GH #275 / bd-uaxab / bd-8zi1b).
     /// A bare query emits one integer row: `0` when spilling is disabled, else
     /// `max(cache_pages, szSpill)`. An assignment emits NO rows (suppressed by
     /// the `has_value` gate in `pragma_result_columns`) and does two independent
     /// things, mirroring pragma.c: (1) `sqlite3GetInt32` sets the spill threshold
     /// — `n > 0` stores `n` pages, `n < 0` stores the `-n`-KiB budget converted to
-    /// pages, `n == 0` leaves it unchanged; (2) `sqlite3GetBoolean` sets the
-    /// enabled flag, defaulting to `n != 0` when the argument is not a recognized
+    /// pages via `(-1024 * n) / (page_size + SQLITE_PCACHE_EXTRA_BYTES)`,
+    /// `n == 0` leaves it unchanged; (2) `sqlite3GetBoolean` sets the enabled
+    /// flag, defaulting to `n != 0` when the argument is not a recognized
     /// boolean (so `= ON`/`= OFF` toggle without touching the threshold, while a
     /// bare number sets the threshold and enables spilling).
     fn apply_cache_spill(
@@ -2895,8 +3262,9 @@ pub mod pragma {
             if n > 0 {
                 state.cache_spill_pages = n;
             } else if n < 0 {
-                let page_bytes = i64::from(state.page_size).max(1);
-                state.cache_spill_pages = n.saturating_mul(-1024) / page_bytes;
+                let page_bytes = i64::from(state.page_size).max(1) + SQLITE_PCACHE_EXTRA_BYTES;
+                state.cache_spill_pages =
+                    (n.saturating_mul(-1024) / page_bytes).min(i64::from(i32::MAX));
             }
             state.cache_spill_enabled = parse_bool(expr).unwrap_or(n != 0);
         }
@@ -4311,6 +4679,52 @@ mod tests {
         ));
     }
 
+    // ── test_append_fusion_requires_the_rowid_register_before_the_data ──
+    #[test]
+    fn test_append_fusion_requires_the_rowid_register_before_the_data() {
+        // bd-vpa87: FusedAppendInsert stores the new rowid in register P2-1,
+        // so NewRowid+MakeRecord+Insert fuse only when NewRowid's register
+        // sits right before the data registers.
+        fn append(rowid_reg: i32) -> Vec<VdbeOp> {
+            let mut b = ProgramBuilder::new();
+            let end = b.emit_label();
+            b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+            b.emit_op(Opcode::OpenWrite, 0, 2, 0, P4::Int(2), 0);
+            b.emit_op(Opcode::Integer, 7, 2, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, 8, 3, 0, P4::None, 0);
+            b.emit_op(Opcode::NewRowid, 0, rowid_reg, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, 2, 2, 4, P4::None, 0);
+            b.emit_op(Opcode::Insert, 0, 4, rowid_reg, P4::None, 2);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            b.resolve_label(end);
+            b.finish().unwrap().ops().to_vec()
+        }
+
+        let fused = append(1);
+        assert_eq!(
+            (fused[4].opcode, fused[4].p1, fused[4].p2, fused[4].p3),
+            (Opcode::FusedAppendInsert, 0, 2, 2),
+            "{fused:?}"
+        );
+        assert_eq!((fused[5].opcode, fused[6].opcode), (Opcode::Noop, Opcode::Noop));
+
+        // The rowid lives in register 5, not P2-1 = 1. Fusing would leave
+        // register 5 unwritten for anything that reads it later.
+        let unfused = append(5);
+        assert_eq!(
+            unfused[4..7]
+                .iter()
+                .map(|op| (op.opcode, op.p1, op.p2, op.p3))
+                .collect::<Vec<_>>(),
+            [
+                (Opcode::NewRowid, 0, 5, 0),
+                (Opcode::MakeRecord, 2, 2, 4),
+                (Opcode::Insert, 0, 4, 5),
+            ],
+            "{unfused:?}"
+        );
+    }
+
     // ── test_hoisted_literals_load_once_in_the_init_prologue ────────────
     #[test]
     fn test_hoisted_literals_load_once_in_the_init_prologue() {
@@ -5374,6 +5788,94 @@ mod tests {
     }
 
     #[test]
+    fn test_connection_pragma_bd_e8ynp_defaults_and_clamping() {
+        use pragma::PragmaOutput::{Bool, Int};
+        let mut state = pragma::ConnectionPragmaState::default();
+
+        // Defaults verified against SQLite 3.54.1.
+        assert_eq!(apply_sql(&mut state, "PRAGMA analysis_limit"), Int(0));
+        assert_eq!(apply_sql(&mut state, "PRAGMA count_changes"), Bool(false));
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA empty_result_callbacks"),
+            Bool(false)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA full_column_names"),
+            Bool(false)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA short_column_names"),
+            Bool(true)
+        );
+        assert_eq!(apply_sql(&mut state, "PRAGMA fullfsync"), Bool(false));
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA legacy_alter_table"),
+            Bool(false)
+        );
+
+        // analysis_limit parsing and 31-bit masking.
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 500"),
+            Int(500)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = -1"),
+            Int(500)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 'abc'"),
+            Int(500)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = '123abc'"),
+            Int(500)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = '  42  '"),
+            Int(42)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = '0x10'"),
+            Int(16)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 2147483648"),
+            Int(0)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 2147483649"),
+            Int(1)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 999999999999"),
+            Int(1_420_103_679)
+        );
+
+        // Flag pragmas accept permissive SQLite flag tokens.
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA count_changes = ON"),
+            Bool(true)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA short_column_names = OFF"),
+            Bool(false)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA legacy_alter_table = yes"),
+            Bool(true)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA full_column_names = 1"),
+            Bool(true)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA empty_result_callbacks = true"),
+            Bool(true)
+        );
+        assert_eq!(apply_sql(&mut state, "PRAGMA fullfsync = 1"), Bool(true));
+    }
+
+    #[test]
     fn test_connection_pragma_locking_mode_readback() {
         // GH #273: locking_mode echoes normal/exclusive (lowercased).
         use pragma::PragmaOutput::Text;
@@ -5567,10 +6069,33 @@ mod tests {
 
     #[test]
     fn test_connection_pragma_cache_spill_gh275() {
-        // GH #275: cache_spill bare query = 0 when disabled, else
-        // max(cache_pages, szSpill). A positive cache_size makes cache_pages
-        // exact (= that many pages), sidestepping the szExtra caveat.
+        // GH #275 / bd-8zi1b: cache_spill bare query = 0 when disabled, else
+        // max(cache_pages, szSpill), using SQLite's szExtra=136 per-page
+        // overhead for negative KiB budgets.
         use pragma::PragmaOutput::Int;
+        let mut default_state = pragma::ConnectionPragmaState::default();
+        assert_eq!(apply_sql(&mut default_state, "PRAGMA cache_spill"), Int(483));
+        assert_eq!(
+            apply_sql(&mut default_state, "PRAGMA cache_spill=-3000"),
+            Int(725)
+        );
+        for (page_size, expected) in [
+            (512_u32, 3160_i64),
+            (1024, 1765),
+            (2048, 937),
+            (4096, 483),
+            (8192, 245),
+            (16384, 123),
+            (32768, 62),
+            (65536, 31),
+        ] {
+            assert_eq!(
+                pragma::cache_pages_from_size(-2000, page_size),
+                expected,
+                "page_size={page_size}"
+            );
+        }
+
         let mut state = pragma::ConnectionPragmaState::default();
         assert_eq!(apply_sql(&mut state, "PRAGMA cache_size=1000"), Int(1000));
 

@@ -152,17 +152,31 @@ pub struct FrameSubmission {
     /// Database page number this frame writes.
     pub page_number: u32,
     /// Page data (must be exactly `page_size` bytes).
-    pub page_data: Vec<u8>,
+    ///
+    /// Stored as [`fsqlite_types::PageData`] (`bd-ih8ak` Lever 4) so staged
+    /// shared page images pass zero-copy from the pager write set through
+    /// group commit and into `PublishedPages` without extra 4 KiB allocations.
+    pub page_data: fsqlite_types::PageData,
     /// Database size in pages for commit frames, or 0 for non-commit frames.
     pub db_size_if_commit: u32,
 }
+
+/// Stack-backed frame list on [`TransactionFrameBatch`] (`bd-ih8ak` Lever 5 v7).
+pub type TransactionBatchFrames = smallvec::SmallVec<[FrameSubmission; 1]>;
+
+/// Stack-backed conflict/watch page list on [`TransactionFrameBatch`] (`bd-ih8ak` Lever 5 v7).
+pub type TransactionBatchPageNumbers = smallvec::SmallVec<[u32; 4]>;
+
+/// Stack-backed conflict baseline list on [`TransactionFrameBatch`] (`bd-ih8ak` Lever 5 v7).
+pub type TransactionBatchConflictBaselines =
+    smallvec::SmallVec<[TransactionConflictPageBaseline; 2]>;
 
 /// A batch of frames from a single transaction, submitted atomically.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TransactionFrameBatch {
     /// Frames belonging to this transaction, in write order.
-    pub frames: Vec<FrameSubmission>,
+    pub frames: TransactionBatchFrames,
     /// Pages that must obey first-committer-wins against committed WAL frames
     /// newer than this transaction's read snapshot.
     ///
@@ -170,7 +184,7 @@ pub struct TransactionFrameBatch {
     /// in the same process. These fields carry the same commit intent through
     /// the process-global WAL group-commit queue so the eventual flusher can
     /// also reject stale cross-process commits under the WAL append gate.
-    pub conflict_pages: Vec<u32>,
+    pub conflict_pages: TransactionBatchPageNumbers,
     /// WAL visibility snapshot pinned when the submitting transaction began.
     /// If another process has committed any of `conflict_pages` after this
     /// horizon, the batch must fail with BUSY_SNAPSHOT instead of appending a
@@ -185,7 +199,7 @@ pub struct TransactionFrameBatch {
     /// an otherwise unchanged WAL. The eventual flusher may admit that benign
     /// transition only when every conflict candidate has a baseline and the
     /// latest committed full-page image is identical to it.
-    pub conflict_page_baselines: Vec<TransactionConflictPageBaseline>,
+    pub conflict_page_baselines: TransactionBatchConflictBaselines,
     /// Lane-local staging context captured before group-commit submission.
     pub context: TransactionFrameBatchContext,
     /// bd-gh302 / bd-0shxy: the exact durable freelist content this batch's
@@ -250,7 +264,7 @@ pub struct TransactionFrameBatch {
     /// They are not write intent, so batches of one group-commit epoch never
     /// conflict on them. Their snapshot images are among
     /// `conflict_page_baselines`.
-    pub route_watch_pages: Vec<u32>,
+    pub route_watch_pages: TransactionBatchPageNumbers,
     /// Whether the submitting transaction's read cache kept every page it
     /// read. Only then do `route_watch_pages` reach each tree's root, so a
     /// route can be derived again from the top; otherwise a changed watch
@@ -292,6 +306,12 @@ pub struct TransactionFrameBatch {
     /// bd-emim5 (b) step 2: set by the flusher that renumbered this batch: the
     /// shift added to every frame above the snapshot size (0: not renumbered).
     pub relocated_by: u32,
+    /// bd-ssgi3: optional per-connection `PRAGMA max_page_count` ceiling active
+    /// for the submitting transaction (`None` when at the format limit
+    /// `MAX_PAGE_COUNT`). Enforced under the serialized WAL append gate after
+    /// any concurrent EOF-growth relocation so two racing writers can never
+    /// commit a database larger than a growing writer's limit.
+    pub max_page_count: Option<u32>,
 }
 
 /// WAL conflict horizon captured by a submitting transaction.
@@ -339,12 +359,12 @@ pub struct TransactionFrameBatchContext {
 impl TransactionFrameBatch {
     /// Create a new batch with the given frames.
     #[must_use]
-    pub fn new(frames: Vec<FrameSubmission>) -> Self {
+    pub fn new(frames: impl Into<TransactionBatchFrames>) -> Self {
         Self {
-            frames,
-            conflict_pages: Vec::new(),
+            frames: frames.into(),
+            conflict_pages: TransactionBatchPageNumbers::new(),
             conflict_snapshot: None,
-            conflict_page_baselines: Vec::new(),
+            conflict_page_baselines: TransactionBatchConflictBaselines::new(),
             context: TransactionFrameBatchContext::default(),
             published_durable_freelist: None,
             freed_pages: Vec::new(),
@@ -354,7 +374,7 @@ impl TransactionFrameBatch {
             synthetic_freelist_trunk_pages: Vec::new(),
             zeroed_freelist_trunks: Vec::new(),
             reserved_per_page: 0,
-            route_watch_pages: Vec::new(),
+            route_watch_pages: TransactionBatchPageNumbers::new(),
             route_watch_complete: false,
             explicit_db_size_shrink: None,
             whole_image_replace: false,
@@ -362,7 +382,16 @@ impl TransactionFrameBatch {
             eof_renumbered: false,
             relocatable_raw_pages: None,
             relocated_by: 0,
+            max_page_count: None,
         }
+    }
+
+    /// Attach the submitting transaction's `PRAGMA max_page_count` ceiling
+    /// when stricter than `MAX_PAGE_COUNT` (bd-ssgi3).
+    #[must_use]
+    pub const fn with_max_page_count(mut self, max_page_count: Option<u32>) -> Self {
+        self.max_page_count = max_page_count;
+        self
     }
 
     /// Attach the sorted list of freshly allocated EOF page numbers carried by
@@ -387,8 +416,12 @@ impl TransactionFrameBatch {
     /// survive, and whether they reach each tree's root (bd-1epn5,
     /// bd-p9wzl).
     #[must_use]
-    pub fn with_route_watch(mut self, route_watch_pages: Vec<u32>, complete: bool) -> Self {
-        self.route_watch_pages = route_watch_pages;
+    pub fn with_route_watch(
+        mut self,
+        route_watch_pages: impl Into<TransactionBatchPageNumbers>,
+        complete: bool,
+    ) -> Self {
+        self.route_watch_pages = route_watch_pages.into();
         self.route_watch_complete = complete;
         self
     }
@@ -448,10 +481,10 @@ impl TransactionFrameBatch {
     #[must_use]
     pub fn with_conflict_snapshot(
         mut self,
-        conflict_pages: Vec<u32>,
+        conflict_pages: impl Into<TransactionBatchPageNumbers>,
         conflict_snapshot: Option<TransactionConflictSnapshot>,
     ) -> Self {
-        self.conflict_pages = conflict_pages;
+        self.conflict_pages = conflict_pages.into();
         self.conflict_snapshot = conflict_snapshot;
         self
     }
@@ -460,9 +493,9 @@ impl TransactionFrameBatch {
     #[must_use]
     pub fn with_conflict_page_baselines(
         mut self,
-        conflict_page_baselines: Vec<TransactionConflictPageBaseline>,
+        conflict_page_baselines: impl Into<TransactionBatchConflictBaselines>,
     ) -> Self {
-        self.conflict_page_baselines = conflict_page_baselines;
+        self.conflict_page_baselines = conflict_page_baselines.into();
         self
     }
 
@@ -517,6 +550,29 @@ pub struct SubmitReceipt {
     pub outcome: SubmitOutcome,
     /// The epoch whose completion makes this submitted batch durable.
     pub target_epoch: u64,
+}
+
+/// Result of [`GroupCommitConsolidator::submit_or_begin_immediate_flush`].
+///
+/// Consumed immediately in the synchronous submission block (never stored in
+/// collections or async state machines), so returning `TransactionFrameBatch`
+/// directly avoids an extra heap allocation on the single-writer fast path.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum SubmitOrImmediateFlush {
+    /// Standard submission receipt (`Flusher` or `Waiter`) when peers may
+    /// arrive or another epoch is already filling/flushing.
+    Submitted(SubmitReceipt),
+    /// Fast path when no peers can join (`immediate_flush == true`) and the
+    /// consolidator was idle: transitioned directly into `Flushing` for
+    /// `target_epoch` without queueing through `pending_batches`, timestamping
+    /// `filling_started`, or allocating an intermediate `Vec`.
+    ImmediateFlush {
+        /// Epoch assigned to this flush (matches `consolidator.epoch()`).
+        target_epoch: u64,
+        /// The submitted batch returned directly for immediate flushing.
+        batch: TransactionFrameBatch,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,6 +1711,53 @@ impl GroupCommitConsolidator {
         })
     }
 
+    /// Submit a transaction batch and, when `immediate_flush` is true and the
+    /// consolidator has no active flush or pending batches, transition directly
+    /// into [`ConsolidationPhase::Flushing`] in one lock acquisition
+    /// (`bd-ih8ak` Lever 5 v3).
+    ///
+    /// Preserves the exact state machine transitions of [`Self::submit_batch`]
+    /// followed immediately by [`Self::begin_flush`], without queueing through
+    /// `pending_batches`, calling `Instant::now()`, or allocating a `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if fallback submission fails.
+    pub fn submit_or_begin_immediate_flush(
+        &mut self,
+        batch: TransactionFrameBatch,
+        immediate_flush: bool,
+    ) -> Result<SubmitOrImmediateFlush> {
+        if immediate_flush
+            && self.phase != ConsolidationPhase::Flushing
+            && self.pending_batches.is_empty()
+        {
+            if self.phase == ConsolidationPhase::Complete {
+                self.transition_to_filling();
+            }
+            self.phase = ConsolidationPhase::Flushing;
+            self.promoted_epoch_flusher_vacant = false;
+            self.filling_started = None;
+            self.epoch += 1;
+            GLOBAL_CONSOLIDATION_METRICS.record_flush_batch_size(1);
+
+            debug!(
+                target: "fsqlite_wal::group_commit",
+                epoch = self.epoch,
+                batches = 1,
+                frames = batch.frame_count(),
+                "submit_or_begin_immediate_flush: direct FILLING → FLUSHING"
+            );
+
+            return Ok(SubmitOrImmediateFlush::ImmediateFlush {
+                target_epoch: self.epoch,
+                batch,
+            });
+        }
+        self.submit_batch(batch)
+            .map(SubmitOrImmediateFlush::Submitted)
+    }
+
     /// Whether the pending frames reached `max_group_size`: the size half of
     /// [`Self::should_flush_now`], without its delay half (bd-6a8a5).
     #[must_use]
@@ -1721,7 +1824,11 @@ impl GroupCommitConsolidator {
         self.promoted_epoch_flusher_vacant = false;
         self.epoch += 1;
 
-        let batches: Vec<_> = self.pending_batches.drain(..).collect();
+        // Drain rather than `mem::take` so `self.pending_batches` keeps its
+        // ring-buffer allocation across steady-state commits instead of hitting
+        // `RawVec::finish_grow` on every single `submit()` (`bd-ih8ak`).
+        let mut batches = Vec::with_capacity(self.pending_batches.len());
+        batches.extend(self.pending_batches.drain(..));
         GLOBAL_CONSOLIDATION_METRICS.record_flush_batch_size(batches.len());
         let frame_count = self.pending_frame_count;
         self.pending_frame_count = 0;
@@ -1735,6 +1842,28 @@ impl GroupCommitConsolidator {
         );
 
         Ok(batches)
+    }
+
+    /// Enter `Flushing` directly for a sole-writer synchronous WAL commit when
+    /// no batches are currently queued or flushing (`bd-ih8ak` Lever 5 v7).
+    ///
+    /// Preserves the exact epoch/phase invariants of `submit_batch` + `begin_flush`:
+    /// any peer submitting concurrently while this epoch is in `Flushing` queues
+    /// into `next_epoch_batches` with `target_epoch = returned_epoch + 1` and is
+    /// promoted by `complete_flush()`.
+    #[must_use]
+    pub fn try_begin_sole_sync_flush(&mut self) -> Option<u64> {
+        if self.phase != ConsolidationPhase::Complete
+            || !self.pending_batches.is_empty()
+            || !self.next_epoch_batches.is_empty()
+        {
+            return None;
+        }
+        self.phase = ConsolidationPhase::Flushing;
+        self.promoted_epoch_flusher_vacant = false;
+        self.epoch += 1;
+        GLOBAL_CONSOLIDATION_METRICS.record_flush_batch_size(1);
+        Some(self.epoch)
     }
 
     /// Mark the current flush as complete. Waiters can now proceed.
@@ -1958,7 +2087,7 @@ pub async fn write_consolidated_frames<F: VfsFile>(
     let frame_refs = batches.iter().flat_map(|batch| {
         batch.frames.iter().map(|frame| WalAppendFrameRef {
             page_number: frame.page_number,
-            page_data: &frame.page_data,
+            page_data: frame.page_data.as_slice(),
             db_size_if_commit: frame.db_size_if_commit,
         })
     });
@@ -2065,7 +2194,7 @@ mod tests {
         let mut c = GroupCommitConsolidator::new(GroupCommitConfig::default());
         let batch = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 0,
         }]);
         let receipt = c.submit_batch(batch).unwrap();
@@ -2081,7 +2210,7 @@ mod tests {
 
         let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 0,
         }]);
         assert_eq!(
@@ -2091,7 +2220,7 @@ mod tests {
 
         let batch2 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 2,
-            page_data: sample_page(0x02),
+            page_data: sample_page(0x02).into(),
             db_size_if_commit: 0,
         }]);
         assert_eq!(
@@ -2109,7 +2238,7 @@ mod tests {
             let receipt = c
                 .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number,
-                    page_data: sample_page(u8::try_from(page_number).unwrap()),
+                    page_data: sample_page(u8::try_from(page_number).unwrap()).into(),
                     db_size_if_commit: page_number,
                 }]))
                 .unwrap();
@@ -2128,7 +2257,7 @@ mod tests {
         let replacement = c
             .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 3,
-                page_data: sample_page(0x03),
+                page_data: sample_page(0x03).into(),
                 db_size_if_commit: 3,
             }]))
             .unwrap();
@@ -2145,7 +2274,7 @@ mod tests {
         let receipt = c
             .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x01),
+                page_data: sample_page(0x01).into(),
                 db_size_if_commit: 1,
             }]))
             .unwrap();
@@ -2172,7 +2301,7 @@ mod tests {
         for i in 0..3u8 {
             let batch = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: u32::from(i) + 1,
-                page_data: sample_page(i),
+                page_data: sample_page(i).into(),
                 db_size_if_commit: if i == 2 { 3 } else { 0 },
             }]);
             c.submit_batch(batch).unwrap();
@@ -2190,7 +2319,7 @@ mod tests {
         // Pipelined submissions during FLUSHING become waiters for the next epoch.
         let batch_extra = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 10,
-            page_data: sample_page(0x10),
+            page_data: sample_page(0x10).into(),
             db_size_if_commit: 0,
         }]);
         let receipt = c.submit_batch(batch_extra).unwrap();
@@ -2271,7 +2400,7 @@ mod tests {
             for i in 0..40_u32 {
                 c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: i + 1,
-                    page_data: sample_page(0),
+                    page_data: sample_page(0).into(),
                     db_size_if_commit: if i == 39 { 40 } else { 0 },
                 }]))
                 .unwrap();
@@ -2299,7 +2428,7 @@ mod tests {
         // First cycle.
         let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 1,
         }]);
         c.submit_batch(batch1).unwrap();
@@ -2310,7 +2439,7 @@ mod tests {
         // Second submission auto-transitions to FILLING.
         let batch2 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 2,
-            page_data: sample_page(0x02),
+            page_data: sample_page(0x02).into(),
             db_size_if_commit: 2,
         }]);
         let receipt = c.submit_batch(batch2).unwrap();
@@ -2331,7 +2460,7 @@ mod tests {
         for i in 0..2u8 {
             c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: u32::from(i) + 1,
-                page_data: sample_page(i),
+                page_data: sample_page(i).into(),
                 db_size_if_commit: 0,
             }]))
             .unwrap();
@@ -2342,7 +2471,7 @@ mod tests {
         assert!(!c.is_full());
         c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 3,
-            page_data: sample_page(2),
+            page_data: sample_page(2).into(),
             db_size_if_commit: 3,
         }]))
         .unwrap();
@@ -2358,7 +2487,7 @@ mod tests {
         });
         late.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0),
+            page_data: sample_page(0).into(),
             db_size_if_commit: 1,
         }]))
         .unwrap();
@@ -2373,7 +2502,7 @@ mod tests {
         // Submit and begin flush.
         c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 1,
         }]))
         .unwrap();
@@ -2396,7 +2525,7 @@ mod tests {
 
         c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 1,
         }]))
         .unwrap();
@@ -2408,7 +2537,7 @@ mod tests {
         let receipt = c
             .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x02),
+                page_data: sample_page(0x02).into(),
                 db_size_if_commit: 2,
             }]))
             .unwrap();
@@ -2425,7 +2554,7 @@ mod tests {
 
         let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 1,
         }]);
         assert_eq!(
@@ -2439,7 +2568,7 @@ mod tests {
 
         let pipelined_batch = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 2,
-            page_data: sample_page(0x02),
+            page_data: sample_page(0x02).into(),
             db_size_if_commit: 2,
         }]);
         let receipt = c.submit_batch(pipelined_batch).unwrap();
@@ -2460,7 +2589,7 @@ mod tests {
 
         let takeover_batch = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 3,
-            page_data: sample_page(0x03),
+            page_data: sample_page(0x03).into(),
             db_size_if_commit: 3,
         }]);
         let receipt = c.submit_batch(takeover_batch).unwrap();
@@ -2492,17 +2621,17 @@ mod tests {
         let batches = vec![TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x01),
+                page_data: sample_page(0x01).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x02),
+                page_data: sample_page(0x02).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 3,
-                page_data: sample_page(0x03),
+                page_data: sample_page(0x03).into(),
                 db_size_if_commit: 3,
             },
         ])];
@@ -2541,24 +2670,24 @@ mod tests {
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 10,
-                    page_data: sample_page(0x10),
+                    page_data: sample_page(0x10).into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 11,
-                    page_data: sample_page(0x11),
+                    page_data: sample_page(0x11).into(),
                     db_size_if_commit: 11,
                 },
             ]),
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 20,
-                    page_data: sample_page(0x20),
+                    page_data: sample_page(0x20).into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 21,
-                    page_data: sample_page(0x21),
+                    page_data: sample_page(0x21).into(),
                     db_size_if_commit: 21,
                 },
             ]),
@@ -2597,12 +2726,12 @@ mod tests {
         let batches = vec![TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 3,
-                page_data: sample_page(0x03),
+                page_data: sample_page(0x03).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 4,
-                page_data: sample_page(0x04),
+                page_data: sample_page(0x04).into(),
                 db_size_if_commit: 4,
             },
         ])];
@@ -2647,7 +2776,7 @@ mod tests {
 
         let batches = vec![TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: vec![0u8; 100], // wrong size
+            page_data: vec![0u8; 100].into(), // wrong size
             db_size_if_commit: 0,
         }])];
 
@@ -2819,12 +2948,12 @@ mod tests {
         let batch_with_commit = TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 1,
-                page_data: vec![],
+                page_data: vec![].into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 2,
-                page_data: vec![],
+                page_data: vec![].into(),
                 db_size_if_commit: 5,
             },
         ]);
@@ -2832,7 +2961,7 @@ mod tests {
 
         let batch_without = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: vec![],
+            page_data: vec![].into(),
             db_size_if_commit: 0,
         }]);
         assert!(!batch_without.has_commit_frame());
@@ -2856,12 +2985,12 @@ mod tests {
         let batch1 = TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x01),
+                page_data: sample_page(0x01).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x02),
+                page_data: sample_page(0x02).into(),
                 db_size_if_commit: 2,
             },
         ]);
@@ -2871,7 +3000,7 @@ mod tests {
 
         let batch2 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 3,
-            page_data: sample_page(0x03),
+            page_data: sample_page(0x03).into(),
             db_size_if_commit: 3,
         }]);
         let receipt2 = consolidator.submit_batch(batch2).unwrap();
@@ -2881,12 +3010,12 @@ mod tests {
         let batch3 = TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 4,
-                page_data: sample_page(0x04),
+                page_data: sample_page(0x04).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 5,
-                page_data: sample_page(0x05),
+                page_data: sample_page(0x05).into(),
                 db_size_if_commit: 5,
             },
         ]);
@@ -3149,7 +3278,7 @@ mod tests {
     fn transaction_frame_batch_builders() {
         let frame = FrameSubmission {
             page_number: 5,
-            page_data: vec![0u8; 16],
+            page_data: vec![0u8; 16].into(),
             db_size_if_commit: 0,
         };
         let batch = TransactionFrameBatch::new(vec![frame.clone()])
@@ -3162,7 +3291,7 @@ mod tests {
             });
         assert_eq!(batch.frame_count(), 1);
         assert!(!batch.has_commit_frame());
-        assert_eq!(batch.conflict_pages, vec![5, 10]);
+        assert_eq!(batch.conflict_pages.as_slice(), &[5, 10]);
         assert!(batch.conflict_snapshot.is_none());
         assert_eq!(batch.context.batch_id, 99);
         assert_eq!(batch.context.lane_id, 2);
@@ -3183,7 +3312,7 @@ mod tests {
     fn frame_submission_debug_clone() {
         let fs = FrameSubmission {
             page_number: 42,
-            page_data: vec![0xAB; 8],
+            page_data: vec![0xAB; 8].into(),
             db_size_if_commit: 0,
         };
         let cloned = fs.clone();
@@ -3213,5 +3342,166 @@ mod tests {
         assert_eq!(copied, ws);
         let dbg = format!("{ws:?}");
         assert!(dbg.contains("WakeReasonSnapshot"));
+    }
+
+    #[test]
+    fn bd_ih8ak_submit_or_begin_immediate_flush_preserves_state_machine() {
+        let mut c = GroupCommitConsolidator::new(GroupCommitConfig::default());
+        let b1 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 2,
+            page_data: vec![1_u8; 4096].into(),
+            db_size_if_commit: 2,
+        }]);
+        let immediate = c
+            .submit_or_begin_immediate_flush(b1, true)
+            .expect("idle immediate flush succeeds");
+        match immediate {
+            SubmitOrImmediateFlush::ImmediateFlush {
+                target_epoch,
+                batch,
+            } => {
+                assert_eq!(target_epoch, 1);
+                assert_eq!(c.epoch(), 1);
+                assert_eq!(c.phase(), ConsolidationPhase::Flushing);
+                assert_eq!(batch.frame_count(), 1);
+            }
+            SubmitOrImmediateFlush::Submitted(_) => {
+                panic!("idle consolidator must take ImmediateFlush fast path");
+            }
+        }
+
+        // A concurrent submitter arriving during FLUSHING must still pipeline
+        // into the next epoch as a Waiter even if it passes immediate_flush=true.
+        let b2 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 3,
+            page_data: vec![2_u8; 4096].into(),
+            db_size_if_commit: 3,
+        }]);
+        let pipelined = c
+            .submit_or_begin_immediate_flush(b2, true)
+            .expect("pipelined submit during flush succeeds");
+        match pipelined {
+            SubmitOrImmediateFlush::Submitted(receipt) => {
+                assert_eq!(receipt.outcome, SubmitOutcome::Waiter);
+                assert_eq!(receipt.target_epoch, 2);
+            }
+            SubmitOrImmediateFlush::ImmediateFlush { .. } => {
+                panic!("cannot take ImmediateFlush while another epoch is flushing");
+            }
+        }
+
+        assert!(
+            c.complete_flush().expect("complete_flush promotes epoch 2"),
+            "pipelined batch must be promoted"
+        );
+        assert_eq!(c.phase(), ConsolidationPhase::Filling);
+        assert_eq!(c.pending_batch_count(), 1);
+
+        let batches = c.begin_flush().expect("begin_flush promoted epoch 2");
+        assert_eq!(c.epoch(), 2);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].frames[0].page_number, 3);
+        assert!(
+            !c.complete_flush().expect("complete_flush finishes epoch 2"),
+            "no more pipelined batches"
+        );
+        assert_eq!(c.phase(), ConsolidationPhase::Complete);
+
+        // From Complete, immediate_flush transitions cleanly to Flushing epoch 3.
+        let b3 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 4,
+            page_data: vec![3_u8; 4096].into(),
+            db_size_if_commit: 4,
+        }]);
+        match c
+            .submit_or_begin_immediate_flush(b3, true)
+            .expect("complete -> immediate flush succeeds")
+        {
+            SubmitOrImmediateFlush::ImmediateFlush { target_epoch, .. } => {
+                assert_eq!(target_epoch, 3);
+                assert_eq!(c.phase(), ConsolidationPhase::Flushing);
+            }
+            SubmitOrImmediateFlush::Submitted(_) => {
+                panic!("Complete consolidator must take ImmediateFlush fast path");
+            }
+        }
+        assert!(
+            !c.complete_flush().expect("complete_flush epoch 3"),
+            "no pipelined batches"
+        );
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v7_try_begin_sole_sync_flush_and_peer_pipelining() {
+        let mut c = GroupCommitConsolidator::new(GroupCommitConfig::default());
+        assert_eq!(c.phase(), ConsolidationPhase::Filling);
+        assert!(
+            c.try_begin_sole_sync_flush().is_none(),
+            "Filling phase must decline sole-sync flush until consolidator reaches Complete"
+        );
+
+        // Drive consolidator to Complete with one standard epoch.
+        let b1 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 2,
+            page_data: vec![1_u8; 4096].into(),
+            db_size_if_commit: 2,
+        }]);
+        assert!(matches!(
+            c.submit_or_begin_immediate_flush(b1, true)
+                .expect("epoch 1"),
+            SubmitOrImmediateFlush::ImmediateFlush {
+                target_epoch: 1,
+                ..
+            }
+        ));
+        assert!(!c.complete_flush().expect("complete epoch 1"));
+        assert_eq!(c.phase(), ConsolidationPhase::Complete);
+
+        // From Complete with empty queues, sole-sync enters Flushing directly.
+        assert_eq!(c.try_begin_sole_sync_flush(), Some(2));
+        assert_eq!(c.phase(), ConsolidationPhase::Flushing);
+        assert_eq!(c.epoch(), 2);
+        assert!(
+            c.try_begin_sole_sync_flush().is_none(),
+            "concurrent sole-sync claim must fail while Flushing"
+        );
+
+        // Peer submitting while sole-sync is Flushing must pipeline into epoch 3.
+        let b2 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 3,
+            page_data: vec![2_u8; 4096].into(),
+            db_size_if_commit: 3,
+        }]);
+        match c
+            .submit_or_begin_immediate_flush(b2, true)
+            .expect("peer submit")
+        {
+            SubmitOrImmediateFlush::Submitted(receipt) => {
+                assert_eq!(receipt.outcome, SubmitOutcome::Waiter);
+                assert_eq!(receipt.target_epoch, 3);
+            }
+            SubmitOrImmediateFlush::ImmediateFlush { .. } => {
+                panic!("peer must queue behind active sole-sync flush");
+            }
+        }
+
+        // Completing sole-sync promotes the pipelined peer into Filling.
+        assert!(
+            c.complete_flush().expect("complete sole-sync epoch 2"),
+            "pipelined peer batch must be promoted"
+        );
+        assert_eq!(c.phase(), ConsolidationPhase::Filling);
+        assert_eq!(c.pending_batch_count(), 1);
+        assert!(
+            c.try_begin_sole_sync_flush().is_none(),
+            "promoted peer batch must prevent sole-sync bypass"
+        );
+
+        let promoted = c.begin_flush().expect("flush promoted peer epoch 3");
+        assert_eq!(c.epoch(), 3);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].frames[0].page_number, 3);
+        assert!(!c.complete_flush().expect("complete epoch 3"));
+        assert_eq!(c.phase(), ConsolidationPhase::Complete);
     }
 }

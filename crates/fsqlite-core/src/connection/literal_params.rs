@@ -49,12 +49,61 @@
 use std::borrow::Cow;
 
 use fsqlite_parser::TokenKind;
-use fsqlite_types::value::SqliteValue;
+use fsqlite_types::value::{SmallText, SqliteValue};
 use smallvec::SmallVec;
 
 /// Most parameters one statement may be rewritten to. A wider row stays
 /// literal text.
 const MAX_LITERAL_PARAMETERS: usize = 256;
+
+/// 256-byte lookup table matching `u8::is_ascii_whitespace`
+/// (`\t`, `\n`, `\x0C`, `\r`, `' '`) for tight branch-free whitespace skipping
+/// (`bd-ih8ak` Lever 5 v4).
+const WS_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    lut[b' ' as usize] = true;
+    lut[b'\t' as usize] = true;
+    lut[b'\n' as usize] = true;
+    lut[b'\x0C' as usize] = true;
+    lut[b'\r' as usize] = true;
+    lut
+};
+
+/// 256-byte lookup table matching `b.is_ascii_alphanumeric() || b == b'_'`
+/// for tight word scanning (`bd-ih8ak` Lever 5 v4).
+const WORD_CONT_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        lut[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'Z' {
+        lut[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        lut[b as usize] = true;
+        b += 1;
+    }
+    lut[b'_' as usize] = true;
+    lut
+};
+
+/// Preformatted 1-based parameter slot labels `"?1"`..`"?99"` so `Scan::slot`
+/// appends each placeholder in one contiguous `push_str` (`bd-ih8ak` Lever 5 v4).
+const SLOT_LABELS: [&str; 100] = [
+    "", "?1", "?2", "?3", "?4", "?5", "?6", "?7", "?8", "?9", "?10", "?11", "?12", "?13", "?14",
+    "?15", "?16", "?17", "?18", "?19", "?20", "?21", "?22", "?23", "?24", "?25", "?26", "?27",
+    "?28", "?29", "?30", "?31", "?32", "?33", "?34", "?35", "?36", "?37", "?38", "?39", "?40",
+    "?41", "?42", "?43", "?44", "?45", "?46", "?47", "?48", "?49", "?50", "?51", "?52", "?53",
+    "?54", "?55", "?56", "?57", "?58", "?59", "?60", "?61", "?62", "?63", "?64", "?65", "?66",
+    "?67", "?68", "?69", "?70", "?71", "?72", "?73", "?74", "?75", "?76", "?77", "?78", "?79",
+    "?80", "?81", "?82", "?83", "?84", "?85", "?86", "?87", "?88", "?89", "?90", "?91", "?92",
+    "?93", "?94", "?95", "?96", "?97", "?98", "?99",
+];
 
 /// Aggregates a recognized SELECT may apply to one column (`count` also to
 /// `*`). None takes a literal, and each is the built-in aggregate in a SELECT
@@ -124,6 +173,215 @@ impl ParameterizedLiteralStatement<'_> {
         }
         u32::try_from(original).unwrap_or(u32::MAX)
     }
+
+    /// Split `self.sql` into the `k + 1` verbatim byte ranges before, between,
+    /// and after the `k` parameter placeholders (`?1..=?k`) so consecutive
+    /// literal `INSERT` statements matching the exact same template can extract
+    /// parameters directly without rewriting `sql` (`bd-ih8ak` Lever 5 v12).
+    pub(super) fn template_segments(&self) -> Option<SmallVec<[(u16, u16); 6]>> {
+        if self.kind != LiteralStatementKind::Insert || self.slots.is_empty() {
+            return None;
+        }
+        let total_len = u16::try_from(self.sql.len()).ok()?;
+        let mut segments = SmallVec::with_capacity(self.slots.len() + 1);
+        let mut cursor: u16 = 0;
+        for slot in &self.slots {
+            let start = u16::try_from(slot.rewritten_start).ok()?;
+            let end = u16::try_from(slot.rewritten_end).ok()?;
+            if start < cursor || end < start || end > total_len {
+                return None;
+            }
+            segments.push((cursor, start));
+            cursor = end;
+        }
+        segments.push((cursor, total_len));
+        Some(segments)
+    }
+}
+
+/// Match raw `sql` against a cached single-row literal `INSERT` template
+/// split into verbatim `segments` (`k + 1` byte ranges into `template_sql`),
+/// extracting all `k` literal values directly into `out_params` with zero
+/// string rewriting or copying (`bd-ih8ak` Lever 5 v12).
+///
+/// Returns `true` iff [`parameterize_literal_statement`] would produce
+/// `statement.sql == template_sql` and `statement.params == *out_params`.
+#[inline]
+pub(super) fn try_match_insert_template_fast(
+    sql: &str,
+    template_sql: &str,
+    segments: &[(u16, u16)],
+    out_params: &mut SmallVec<[SqliteValue; 4]>,
+) -> bool {
+    let Some((&(first_start, first_end), rest_segments)) = segments.split_first() else {
+        return false;
+    };
+    if rest_segments.is_empty() {
+        return false;
+    }
+    let template_bytes = template_sql.as_bytes();
+    let sql_bytes = sql.as_bytes();
+    let first_seg = &template_bytes[usize::from(first_start)..usize::from(first_end)];
+    if !sql_bytes.starts_with(first_seg) {
+        return false;
+    }
+    out_params.clear();
+    let mut pos = first_seg.len();
+    let len = sql_bytes.len();
+    for &(seg_start, seg_end) in rest_segments {
+        let Some(&first) = sql_bytes.get(pos) else {
+            return false;
+        };
+        let value = if first == b'\'' {
+            let Some((val, next_pos)) = parse_single_quoted_string_at(sql, sql_bytes, pos) else {
+                return false;
+            };
+            pos = next_pos;
+            val
+        } else if first.is_ascii_digit() {
+            let Some((val, next_pos)) = parse_unsigned_number_at(sql, sql_bytes, pos, false) else {
+                return false;
+            };
+            pos = next_pos;
+            val
+        } else if first == b'-' || first == b'+' {
+            let negative = first == b'-';
+            pos += 1;
+            while pos < len && WS_LUT[usize::from(sql_bytes[pos])] {
+                pos += 1;
+            }
+            let Some((val, next_pos)) = parse_unsigned_number_at(sql, sql_bytes, pos, negative)
+            else {
+                return false;
+            };
+            pos = next_pos;
+            val
+        } else {
+            return false;
+        };
+        out_params.push(value);
+        let seg = &template_bytes[usize::from(seg_start)..usize::from(seg_end)];
+        if !sql_bytes.get(pos..).is_some_and(|tail| tail.starts_with(seg)) {
+            return false;
+        }
+        pos += seg.len();
+    }
+    pos == len
+}
+
+#[inline]
+fn parse_unsigned_number_at(
+    sql: &str,
+    bytes: &[u8],
+    start: usize,
+    negative: bool,
+) -> Option<(SqliteValue, usize)> {
+    let len = bytes.len();
+    let mut end = start;
+    let mut acc: u64 = 0;
+    while end < len {
+        let b = bytes[end];
+        if !b.is_ascii_digit() {
+            break;
+        }
+        acc = acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let next = bytes.get(end).copied();
+    if next == Some(b'.') {
+        return parse_unsigned_float_at(sql, bytes, start, end, negative);
+    }
+    if next.is_some_and(|byte| {
+        byte.is_ascii_alphabetic() || byte == b'_' || byte == b'.' || byte >= 0x80
+    }) {
+        return None;
+    }
+    let value = if end - start <= 18 {
+        #[allow(clippy::cast_possible_wrap)]
+        let value = acc as i64;
+        SqliteValue::Integer(if negative { -value } else { value })
+    } else {
+        let text = sql.get(start..end)?;
+        let value = text.parse::<i64>().ok()?;
+        SqliteValue::Integer(if negative { -value } else { value })
+    };
+    Some((value, end))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_unsigned_float_at(
+    sql: &str,
+    bytes: &[u8],
+    start: usize,
+    dot_pos: usize,
+    negative: bool,
+) -> Option<(SqliteValue, usize)> {
+    let fraction = dot_pos + 1;
+    let mut end = fraction;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if end == fraction {
+        return None;
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte == b'.' || *byte >= 0x80)
+    {
+        return None;
+    }
+    let text = sql.get(start..end)?;
+    let value = text.parse::<f64>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some((SqliteValue::Float(if negative { -value } else { value }), end))
+}
+
+#[inline]
+fn parse_single_quoted_string_at(
+    sql: &str,
+    bytes: &[u8],
+    pos: usize,
+) -> Option<(SqliteValue, usize)> {
+    let start = pos + 1;
+    let rel = bytes.get(start..)?.iter().position(|&byte| byte == b'\'')?;
+    let quote = start + rel;
+    if bytes.get(quote + 1) != Some(&b'\'') {
+        return Some((
+            SqliteValue::Text(SmallText::new(sql.get(start..quote)?)),
+            quote + 1,
+        ));
+    }
+    parse_single_quoted_string_escaped_at(sql, bytes, start, quote)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_single_quoted_string_escaped_at(
+    sql: &str,
+    bytes: &[u8],
+    start: usize,
+    first_quote: usize,
+) -> Option<(SqliteValue, usize)> {
+    let mut value = String::with_capacity((first_quote - start).saturating_add(16));
+    value.push_str(sql.get(start..first_quote)?);
+    value.push('\'');
+    let mut cursor = first_quote + 2;
+    loop {
+        let quote = cursor + bytes.get(cursor..)?.iter().position(|&byte| byte == b'\'')?;
+        value.push_str(sql.get(cursor..quote)?);
+        if bytes.get(quote + 1) == Some(&b'\'') {
+            value.push('\'');
+            cursor = quote + 2;
+        } else {
+            return Some((SqliteValue::from(value), quote + 1));
+        }
+    }
 }
 
 /// Rewrite `sql` to its parameterized form when it is one of the shapes this
@@ -131,32 +389,63 @@ impl ParameterizedLiteralStatement<'_> {
 pub(super) fn parameterize_literal_statement(
     sql: &str,
 ) -> Option<ParameterizedLiteralStatement<'_>> {
+    parameterize_literal_statement_with_buf(sql, String::new()).ok()
+}
+
+/// Rewrite `sql` to its parameterized form while reusing `out`'s heap
+/// capacity when available (bd-ih8ak).
+///
+/// On recognition, returns `Ok(statement)` whose `statement.sql` owns `out`'s
+/// buffer (callers can reclaim it after cache lookup via `std::mem::take`).
+/// On rejection, returns `Err(out)` so the caller can keep the buffer warm.
+pub(super) fn parameterize_literal_statement_with_buf(
+    sql: &str,
+    mut out: String,
+) -> Result<ParameterizedLiteralStatement<'_>, String> {
+    out.clear();
     let mut scan = Scan {
         sql,
         bytes: sql.as_bytes(),
         pos: 0,
-        out: String::new(),
+        out,
         copied_to: 0,
         params: SmallVec::new(),
         slots: SmallVec::new(),
     };
-    let verb = scan.word()?;
+    let Some(verb) = scan.word() else {
+        return Err(scan.out);
+    };
     let (kind, table, key_column) = if verb.eq_ignore_ascii_case("insert") {
-        (LiteralStatementKind::Insert, scan.insert()?, None)
+        let Some(table) = scan.insert() else {
+            return Err(scan.out);
+        };
+        (LiteralStatementKind::Insert, table, None)
     } else if verb.eq_ignore_ascii_case("select") {
-        if scan.peek()? == b'*' {
+        let Some(first_byte) = scan.peek() else {
+            return Err(scan.out);
+        };
+        if first_byte == b'*' {
             scan.pos += 1;
         } else {
-            let first = scan.identifier()?;
-            let next = scan.peek()?;
+            let Some(first) = scan.identifier() else {
+                return Err(scan.out);
+            };
+            let Some(next) = scan.peek() else {
+                return Err(scan.out);
+            };
             if next == b'(' {
                 return scan.finish_aggregate_select(first);
             }
             if next == b',' {
                 scan.pos += 1;
                 loop {
-                    scan.identifier()?;
-                    if scan.peek()? == b',' {
+                    if scan.identifier().is_none() {
+                        return Err(scan.out);
+                    }
+                    let Some(sep) = scan.peek() else {
+                        return Err(scan.out);
+                    };
+                    if sep == b',' {
                         scan.pos += 1;
                     } else {
                         break;
@@ -164,21 +453,33 @@ pub(super) fn parameterize_literal_statement(
                 }
             }
         }
-        scan.keyword("from")?;
-        let table = scan.identifier()?;
-        let key = scan.key_filter()?;
+        if scan.keyword("from").is_none() {
+            return Err(scan.out);
+        }
+        let Some(table) = scan.identifier() else {
+            return Err(scan.out);
+        };
+        let Some(key) = scan.key_filter() else {
+            return Err(scan.out);
+        };
         (LiteralStatementKind::Select, table, Some(key))
     } else if verb.eq_ignore_ascii_case("update") {
-        let (table, key) = scan.update()?;
+        let Some((table, key)) = scan.update() else {
+            return Err(scan.out);
+        };
         (LiteralStatementKind::Update, table, Some(key))
     } else if verb.eq_ignore_ascii_case("delete") {
-        let (table, key) = scan.delete()?;
+        let Some((table, key)) = scan.delete() else {
+            return Err(scan.out);
+        };
         (LiteralStatementKind::Delete, table, Some(key))
     } else {
-        return None;
+        return Err(scan.out);
     };
-    scan.finish()?;
-    Some(ParameterizedLiteralStatement {
+    if scan.finish().is_none() {
+        return Err(scan.out);
+    }
+    Ok(ParameterizedLiteralStatement {
         kind,
         sql: scan.out,
         params: scan.params,
@@ -203,16 +504,18 @@ impl<'a> Scan<'a> {
     /// Skip what the lexer skips between tokens, comments aside: a comment is
     /// simply not skipped here, and whatever token is expected next then
     /// fails to match.
+    #[inline]
     fn skip_whitespace(&mut self) {
-        while self
-            .bytes
-            .get(self.pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.pos += 1;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        while pos < len && WS_LUT[usize::from(bytes[pos])] {
+            pos += 1;
         }
+        self.pos = pos;
     }
 
+    #[inline]
     fn peek(&mut self) -> Option<u8> {
         self.skip_whitespace();
         self.bytes.get(self.pos).copied()
@@ -225,19 +528,20 @@ impl<'a> Scan<'a> {
     fn word(&mut self) -> Option<&'a str> {
         self.skip_whitespace();
         let start = self.pos;
-        let first = *self.bytes.get(start)?;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        if start >= len {
+            return None;
+        }
+        let first = bytes[start];
         if !(first.is_ascii_alphabetic() || first == b'_') {
             return None;
         }
         let mut end = start + 1;
-        while self
-            .bytes
-            .get(end)
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        {
+        while end < len && WORD_CONT_LUT[usize::from(bytes[end])] {
             end += 1;
         }
-        if self.bytes.get(end).is_some_and(|byte| *byte >= 0x80) {
+        if end < len && bytes[end] >= 0x80 {
             return None;
         }
         self.pos = end;
@@ -261,7 +565,9 @@ impl<'a> Scan<'a> {
     #[inline(always)]
     fn identifier(&mut self) -> Option<&'a str> {
         let word = self.word()?;
-        TokenKind::lookup_keyword(word).is_none().then_some(word)
+        // Shortest SQLite keyword is 2 bytes (`AS`, `BY`, `DO`, `IF`, `IN`,
+        // `IS`, `NO`, `OF`, `ON`, `OR`, `TO`); 1-byte words are always identifiers.
+        (word.len() == 1 || TokenKind::lookup_keyword(word).is_none()).then_some(word)
     }
 
     fn punctuation(&mut self, expected: u8) -> Option<()> {
@@ -279,15 +585,21 @@ impl<'a> Scan<'a> {
         if self.params.len() >= MAX_LITERAL_PARAMETERS {
             return None;
         }
-        if self.out.capacity() == 0 {
-            self.out.reserve(self.sql.len());
+        if self.out.capacity() < self.sql.len() {
+            self.out.reserve(self.sql.len() - self.out.len());
         }
         self.out.push_str(self.sql.get(self.copied_to..start)?);
         let rewritten_start = self.out.len();
         self.params.push(value);
-        self.out.push('?');
-        let mut digits = itoa::Buffer::new();
-        self.out.push_str(digits.format(self.params.len()));
+        let idx = self.params.len();
+        // `idx` is bounded by `MAX_LITERAL_PARAMETERS` (256).
+        if let Some(label) = SLOT_LABELS.get(idx) {
+            self.out.push_str(label);
+        } else {
+            self.out.push('?');
+            let mut digits = itoa::Buffer::new();
+            self.out.push_str(digits.format(idx));
+        }
         self.slots.push(Slot {
             rewritten_start,
             rewritten_end: self.out.len(),
@@ -305,47 +617,7 @@ impl<'a> Scan<'a> {
     /// dot) is refused, as is a number the lexer would reject for running
     /// into a letter.
     fn unsigned_number(&mut self, negative: bool) -> Option<SqliteValue> {
-        let start = self.pos;
-        let mut end = start;
-        while self.bytes.get(end).is_some_and(u8::is_ascii_digit) {
-            end += 1;
-        }
-        if end == start {
-            return None;
-        }
-        let mut is_float = false;
-        if self.bytes.get(end) == Some(&b'.') {
-            let fraction = end + 1;
-            let mut fraction_end = fraction;
-            while self.bytes.get(fraction_end).is_some_and(u8::is_ascii_digit) {
-                fraction_end += 1;
-            }
-            if fraction_end == fraction {
-                return None;
-            }
-            is_float = true;
-            end = fraction_end;
-        }
-        if self
-            .bytes
-            .get(end)
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte == b'.' || *byte >= 0x80)
-        {
-            return None;
-        }
-        let text = self.sql.get(start..end)?;
-        let value = if is_float {
-            let value = text.parse::<f64>().ok()?;
-            if !value.is_finite() {
-                return None;
-            }
-            SqliteValue::Float(if negative { -value } else { value })
-        } else {
-            // Too large for i64 is a REAL to SQLite, except right after a
-            // minus sign: neither is what a bound integer would be.
-            let value = text.parse::<i64>().ok()?;
-            SqliteValue::Integer(if negative { -value } else { value })
-        };
+        let (value, end) = parse_unsigned_number_at(self.sql, self.bytes, self.pos, negative)?;
         self.pos = end;
         Some(value)
     }
@@ -374,19 +646,9 @@ impl<'a> Scan<'a> {
     /// A single-quoted string at the current position: its value with
     /// doubled quotes undone, and the scan left just past the closing quote.
     fn string(&mut self) -> Option<SqliteValue> {
-        let mut cursor = self.pos + 1;
-        let mut value = String::new();
-        loop {
-            let quote = cursor + self.bytes.get(cursor..)?.iter().position(|byte| *byte == b'\'')?;
-            value.push_str(self.sql.get(cursor..quote)?);
-            if self.bytes.get(quote + 1) == Some(&b'\'') {
-                value.push('\'');
-                cursor = quote + 2;
-            } else {
-                self.pos = quote + 1;
-                return Some(SqliteValue::from(value));
-            }
-        }
+        let (value, end) = parse_single_quoted_string_at(self.sql, self.bytes, self.pos)?;
+        self.pos = end;
+        Some(value)
     }
 
     /// One VALUES term or SET value: a signed number or a string (each
@@ -467,21 +729,33 @@ impl<'a> Scan<'a> {
     fn finish_aggregate_select(
         mut self,
         first: &'a str,
-    ) -> Option<ParameterizedLiteralStatement<'a>> {
-        self.aggregate_args(first)?;
-        while self.peek()? == b',' {
+    ) -> Result<ParameterizedLiteralStatement<'a>, String> {
+        if self.aggregate_args(first).is_none() {
+            return Err(self.out);
+        }
+        while self.peek() == Some(b',') {
             self.pos += 1;
-            let name = self.identifier()?;
+            let Some(name) = self.identifier() else {
+                return Err(self.out);
+            };
             // A bare column beside an aggregate reports a row the plan
             // chooses, so any non-aggregate result item refuses the statement.
             if self.peek() != Some(b'(') {
-                return None;
+                return Err(self.out);
             }
-            self.aggregate_args(name)?;
+            if self.aggregate_args(name).is_none() {
+                return Err(self.out);
+            }
         }
-        self.keyword("from")?;
-        let table = self.identifier()?;
-        let first_key = self.key_filter()?;
+        if self.keyword("from").is_none() {
+            return Err(self.out);
+        }
+        let Some(table) = self.identifier() else {
+            return Err(self.out);
+        };
+        let Some(first_key) = self.key_filter() else {
+            return Err(self.out);
+        };
         let mut keys: Cow<'a, str> = Cow::Borrowed(first_key);
         // Further terms are `AND k = int`; any other word after a term
         // (OR, ORDER, LIMIT, GROUP, ...) refuses the statement.
@@ -489,8 +763,12 @@ impl<'a> Scan<'a> {
             .peek()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
         {
-            self.keyword("and")?;
-            let next_key = self.key_term()?;
+            if self.keyword("and").is_none() {
+                return Err(self.out);
+            }
+            let Some(next_key) = self.key_term() else {
+                return Err(self.out);
+            };
             let owned = keys.to_mut();
             owned.push(',');
             owned.push_str(next_key);
@@ -500,10 +778,13 @@ impl<'a> Scan<'a> {
             self.pos += 1;
         }
         if self.peek().is_some() || self.params.is_empty() {
-            return None;
+            return Err(self.out);
         }
-        self.out.push_str(self.sql.get(self.copied_to..)?);
-        Some(ParameterizedLiteralStatement {
+        let Some(tail) = self.sql.get(self.copied_to..) else {
+            return Err(self.out);
+        };
+        self.out.push_str(tail);
+        Ok(ParameterizedLiteralStatement {
             kind: LiteralStatementKind::AggregateSelect,
             sql: self.out,
             params: self.params,
@@ -1436,5 +1717,80 @@ mod tests {
         assert!(scanned.params.spilled());
         assert_eq!(scanned.table, "wide_tbl");
         assert_eq!(scanned.key_column, None);
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v12_insert_template_fast_matcher_is_exact_bijection() {
+        let seed = parameterize_literal_statement("INSERT INTO t VALUES(1, 3, 'row_1');")
+            .expect("seed recognized");
+        let segments = seed.template_segments().expect("segments");
+        assert_eq!(segments.len(), 4);
+
+        let mut params = SmallVec::new();
+        let positive_cases = [
+            "INSERT INTO t VALUES(2, 6, 'row_2');",
+            "INSERT INTO t VALUES(999999999999999999, -42, 'it''s ''quoted''');",
+            "INSERT INTO t VALUES(+ 7, - 3.25, 'café_λ');",
+            "INSERT INTO t VALUES(9223372036854775807, 0, '');",
+            "INSERT INTO t VALUES('swap_type', 12.5, 'long_string_exceeding_inline_smalltext_23_bytes');",
+        ];
+        for sql in positive_cases {
+            let expected = parameterize_literal_statement(sql).expect(sql);
+            assert_eq!(expected.sql, seed.sql, "{sql}");
+            assert!(
+                try_match_insert_template_fast(sql, &seed.sql, &segments, &mut params),
+                "expected fast match for {sql}"
+            );
+            assert_eq!(params, expected.params, "{sql}");
+        }
+
+        let negative_cases = [
+            "INSERT INTO t VALUES(1, NULL, 'row_1');",
+            "INSERT INTO t VALUES(1, 3, 'row_1')",
+            "INSERT INTO t VALUES (1, 3, 'row_1');",
+            "INSERT INTO t VALUES(1, 3, 'row_1'); -- trailing comment",
+            "INSERT INTO t VALUES(1, 3, 'row_1'); SELECT 1;",
+            "INSERT INTO t VALUES(0x10, 3, 'row_1');",
+            "INSERT INTO t VALUES(1e5, 3, 'row_1');",
+            "INSERT INTO t VALUES(-9223372036854775808, 3, 'row_1');",
+            "INSERT INTO t VALUES(9223372036854775808, 3, 'row_1');",
+            "INSERT INTO t VALUES(1, 3, 'unterminated);",
+            "INSERT INTO t VALUES(1, 3, 'a', 4);",
+            "INSERT INTO t VALUES(?1, ?2, ?3);",
+            "SELECT * FROM t WHERE id = 1;",
+            "BEGIN;",
+            "COMMIT;",
+        ];
+        for sql in negative_cases {
+            assert!(
+                !try_match_insert_template_fast(sql, &seed.sql, &segments, &mut params),
+                "expected fast-match rejection for {sql}"
+            );
+        }
+
+        // NULL-preserving template matches consecutive NULL inserts too.
+        let null_seed = parameterize_literal_statement("INSERT INTO t VALUES(1, NULL, 'a');")
+            .expect("null seed");
+        let null_segments = null_seed.template_segments().expect("null segments");
+        assert_eq!(null_segments.len(), 3);
+        assert!(try_match_insert_template_fast(
+            "INSERT INTO t VALUES(99, NULL, 'z');",
+            &null_seed.sql,
+            &null_segments,
+            &mut params,
+        ));
+        assert_eq!(
+            params.as_slice(),
+            &[
+                SqliteValue::Integer(99),
+                SqliteValue::Text(SmallText::new("z")),
+            ]
+        );
+        assert!(!try_match_insert_template_fast(
+            "INSERT INTO t VALUES(99, 5, 'z');",
+            &null_seed.sql,
+            &null_segments,
+            &mut params,
+        ));
     }
 }

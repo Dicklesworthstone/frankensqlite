@@ -55,6 +55,8 @@ pub enum TokenKind {
     AtParam(String),
     /// `$name` dollar-prefixed named.
     DollarParam(String),
+    /// `#name` hash-prefixed named.
+    HashParam(String),
 
     // === Operators ===
     Plus,
@@ -657,6 +659,7 @@ impl TokenKind {
             Self::ColonParam(s) => format!(":{s}"),
             Self::AtParam(s) => format!("@{s}"),
             Self::DollarParam(s) => format!("${s}"),
+            Self::HashParam(s) => format!("#{s}"),
             Self::Plus => "+".to_owned(),
             Self::Minus => "-".to_owned(),
             Self::Star => "*".to_owned(),

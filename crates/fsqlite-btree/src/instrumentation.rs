@@ -2637,13 +2637,22 @@ mod tests {
         );
 
         // Explicit `Some(false)` suppresses global enable on the calling thread.
+        // The global switch is process-wide: while it is on, any other test
+        // thread that materializes a payload adds to the shared counter, so a
+        // single before/after reading depends on what else is scheduled. A
+        // record here must add nothing in at least one of several attempts;
+        // an ignored override adds one on every attempt.
         set_btree_copy_profile_enabled(true);
         super::set_btree_copy_profile_thread_override(Some(false));
         assert!(!super::btree_copy_profile_enabled());
-        super::record_owned_payload_materialization(64);
-        assert_eq!(
-            btree_copy_profile_snapshot().owned_payload_materialization_calls,
-            1
+        let suppressed = (0..16).any(|_| {
+            let before = btree_copy_profile_snapshot().owned_payload_materialization_calls;
+            super::record_owned_payload_materialization(64);
+            btree_copy_profile_snapshot().owned_payload_materialization_calls == before
+        });
+        assert!(
+            suppressed,
+            "a Some(false) override must keep its thread's records out of the profile"
         );
 
         drop(_override_guard);

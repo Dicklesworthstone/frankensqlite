@@ -515,7 +515,7 @@ fn make_batch(num_frames: usize) -> TransactionFrameBatch {
     let frames: Vec<_> = (0..num_frames)
         .map(|i| FrameSubmission {
             page_number: (i + 1) as u32,
-            page_data: vec![0u8; 4096],
+            page_data: vec![0u8; 4096].into(),
             db_size_if_commit: if i == num_frames - 1 { 100 } else { 0 },
         })
         .collect();

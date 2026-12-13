@@ -52,15 +52,16 @@ thread_local! {
     /// and other LIKE evaluation paths so the pragma never has to be threaded
     /// through every call site.
     static CASE_SENSITIVE_LIKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The `'now'` Julian-day value captured once for the statement currently
-    /// executing on this thread. C SQLite reads the wall clock exactly once per
-    /// `sqlite3_step()` and reuses it for every `'now'`/`CURRENT_*` within that
-    /// statement, so `julianday('now')` is stable across the rows a single
-    /// statement produces. `None` means "not captured yet this statement"; the
+    /// The `'now'` instant captured once for the statement currently executing
+    /// on this thread, as date.c's `iJD` (whole milliseconds since Julian day
+    /// 0). C SQLite reads the wall clock exactly once per `sqlite3_step()` and
+    /// reuses it for every `'now'`/`CURRENT_*` within that statement, so
+    /// `julianday('now')` is stable across the rows a single statement
+    /// produces. `None` means "not captured yet this statement"; the
     /// Connection resets it to `None` at each statement start (see
     /// `sync_change_tracking_context`) and the datetime path captures it lazily
     /// on the first `'now'` use.
-    static STATEMENT_NOW: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    static STATEMENT_NOW: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     /// The database TEXT encoding for the connection whose statement is
     /// currently executing on this thread (bd-iubwb). `octet_length(X)` must
     /// report the byte length of X's TEXT representation *in the database
@@ -80,15 +81,17 @@ pub fn reset_statement_now() {
     STATEMENT_NOW.set(None);
 }
 
-/// The `'now'` value already captured for the current statement, if any.
+/// The `'now'` instant (`iJD` milliseconds) already captured for the current
+/// statement, if any.
 #[must_use]
-pub fn statement_now() -> Option<f64> {
+pub fn statement_now() -> Option<i64> {
     STATEMENT_NOW.with(std::cell::Cell::get)
 }
 
-/// Record the statement `'now'` captured on its first use this statement.
-pub fn set_statement_now(now_jdn: f64) {
-    STATEMENT_NOW.set(Some(now_jdn));
+/// Record the statement `'now'` (`iJD` milliseconds) captured on its first
+/// use this statement.
+pub fn set_statement_now(now_ijd: i64) {
+    STATEMENT_NOW.set(Some(now_ijd));
 }
 
 /// Set the active `case_sensitive_like` flag for LIKE evaluation on this thread
@@ -295,17 +298,41 @@ impl ScalarFunction for AbsFunc {
 pub struct CharFunc;
 
 impl ScalarFunction for CharFunc {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        let mut result = String::new();
+        // func.c charFunc: each argument is read with sqlite3_value_int64
+        // (NULL reads as 0, so it yields U+0000); a value outside
+        // 0..=0x10FFFF becomes U+FFFD; the code point is written in the
+        // 1-4 byte UTF-8 pattern without a surrogate check, so 0xD800 is
+        // the bytes ED A0 80 (bd-9edwu). TEXT keeps those bytes as they are.
+        let mut bytes = Vec::with_capacity(args.len() * 4);
         for arg in args {
-            // C SQLite: sqlite3_value_int(NULL) returns 0, so NULL → U+0000.
-            let ch = u32::try_from(arg.to_integer())
-                .ok()
-                .and_then(char::from_u32)
-                .unwrap_or(char::REPLACEMENT_CHARACTER);
-            result.push(ch);
+            let x = arg.to_integer();
+            let c = if (0..=0x10_FFFF).contains(&x) {
+                x as u32
+            } else {
+                0xFFFD
+            };
+            if c < 0x80 {
+                bytes.push(c as u8);
+            } else if c < 0x800 {
+                bytes.extend_from_slice(&[0xC0 | (c >> 6) as u8, 0x80 | (c & 0x3F) as u8]);
+            } else if c < 0x1_0000 {
+                bytes.extend_from_slice(&[
+                    0xE0 | (c >> 12) as u8,
+                    0x80 | ((c >> 6) & 0x3F) as u8,
+                    0x80 | (c & 0x3F) as u8,
+                ]);
+            } else {
+                bytes.extend_from_slice(&[
+                    0xF0 | (c >> 18) as u8,
+                    0x80 | ((c >> 12) & 0x3F) as u8,
+                    0x80 | ((c >> 6) & 0x3F) as u8,
+                    0x80 | (c & 0x3F) as u8,
+                ]);
+            }
         }
-        Ok(SqliteValue::Text(SmallText::from_string(result)))
+        Ok(SqliteValue::Text(SmallText::from_bytes(&bytes)))
     }
 
     fn is_deterministic(&self) -> bool {
@@ -1012,10 +1039,19 @@ impl ScalarFunction for SubtypeFunc {
 
 pub struct ReplaceFunc;
 
+fn replace_pattern_is_empty_or_leading_nul(value: &SqliteValue) -> bool {
+    match value {
+        SqliteValue::Text(s) => s.as_bytes_direct().first().is_none_or(|&b| b == 0),
+        SqliteValue::Blob(b) => b.first().is_none_or(|&b| b == 0),
+        // Numeric values always stringify to non-empty ASCII starting with `-` or `'0'..='9'`.
+        SqliteValue::Integer(_) | SqliteValue::Float(_) | SqliteValue::Null => false,
+    }
+}
+
 /// replace() over exact bytes, as stock's `replaceFunc` does (a `memcmp`
 /// search), for a BLOB or non-UTF-8 TEXT argument.
 fn replace_raw_bytes(x: &[u8], y: &[u8], z: &[u8]) -> Result<SqliteValue> {
-    if y.is_empty() {
+    if y.first().is_none_or(|&b| b == 0) {
         return Ok(text_from_bytes(x.to_vec()));
     }
     let mut out = Vec::with_capacity(x.len());
@@ -1038,8 +1074,24 @@ fn replace_raw_bytes(x: &[u8], y: &[u8], z: &[u8]) -> Result<SqliteValue> {
 
 impl ScalarFunction for ReplaceFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if let Some(null) = null_propagate(args) {
-            return Ok(null);
+        if args[0].is_null() || args[1].is_null() {
+            return Ok(SqliteValue::Null);
+        }
+        // SQLite's replaceFunc checks `zPattern[0] == 0` right after coercing
+        // argv[0] and argv[1] to text — before checking argv[2] for NULL —
+        // treating both an empty pattern and any pattern whose first byte is
+        // NUL as a no-op returning argv[0] coerced to TEXT (bd-nvfg0).
+        if replace_pattern_is_empty_or_leading_nul(&args[1]) {
+            return if text_needs_bytes(&args[0]) {
+                Ok(text_from_bytes(args[0].text_bytes().into_owned()))
+            } else {
+                Ok(SqliteValue::Text(SmallText::from_string(text_arg(
+                    &args[0],
+                ))))
+            };
+        }
+        if args[2].is_null() {
+            return Ok(SqliteValue::Null);
         }
         if args.iter().any(text_needs_bytes) {
             return replace_raw_bytes(
@@ -1051,9 +1103,6 @@ impl ScalarFunction for ReplaceFunc {
         let x = text_arg(&args[0]);
         let y = text_arg(&args[1]);
         let z = text_arg(&args[2]);
-        if y.is_empty() {
-            return Ok(SqliteValue::Text(SmallText::from_string(x)));
-        }
 
         // Prevent OOM from massive string expansion
         if z.len() > y.len() {
@@ -1673,91 +1722,150 @@ fn sqlite_blob_first_codepoint(bytes: &[u8]) -> Option<i64> {
 
 // ── substr(X, START [, LENGTH]) / substring() ───────────────────────────
 
+/// SQLite's `substrFunc` offsets: the `(skip, take)` characters (bytes for a
+/// BLOB) that `substr(X, start [, length])` selects, before clamping to X.
+/// `len` is X's length and only matters for a negative `start`.
+///
+/// This is the pinned oracle's (3.54.1) arithmetic: `start` and `length` are
+/// full 64-bit values (`sqlite3_value_int64`; 3.46.1 truncated both to 32
+/// bits, which bd-t3tbx had copied), an omitted length is `i64::MAX`, a start
+/// of 0 shortens a positive length by one, and a negative length selects up
+/// to `-length` characters that end just before the start.
+fn sqlite_substr_offsets(start: i64, length: Option<i64>, len: i64) -> (i64, i64) {
+    let mut p1 = start;
+    let mut p2 = length.unwrap_or(i64::MAX);
+    if p1 < 0 {
+        // p1 < 0 <= len, so the sum cannot overflow.
+        p1 += len;
+        if p1 < 0 {
+            // A non-negative p2 plus a negative p1 cannot overflow either.
+            p2 = if p2 < 0 { 0 } else { p2 + p1 };
+            p1 = 0;
+        }
+    } else if p1 > 0 {
+        p1 -= 1;
+    } else if p2 > 0 {
+        p2 -= 1;
+    }
+    if p2 < 0 {
+        // p1 >= 0 here, so -p1 cannot overflow; on the second arm
+        // -p1 <= p2 < 0, so -p2 is at most p1.
+        p2 = if p2 < -p1 { p1 } else { -p2 };
+        p1 -= p2;
+    }
+    (p1, p2)
+}
+
+/// The `(skip, take)` window that `substr(X, start [, length])` selects from
+/// the `len` characters of X (bytes when X is a BLOB), clamped to X.
+#[must_use]
+pub fn sqlite_substr_window(start: i64, length: Option<i64>, len: usize) -> (usize, usize) {
+    let len = i64::try_from(len).unwrap_or(i64::MAX);
+    let (p1, p2) = sqlite_substr_offsets(start, length, len);
+    let skip = p1.min(len);
+    let take = p2.min(len - skip);
+    (
+        usize::try_from(skip).unwrap_or(0),
+        usize::try_from(take).unwrap_or(0),
+    )
+}
+
+/// `substr(value, start [, length])` for a non-NULL value, start and length.
+///
+/// A BLOB yields its selected bytes, except that an empty BLOB yields NULL:
+/// stock reads it with `sqlite3_value_blob`, which returns a NULL pointer for
+/// a zero-length BLOB, and `substrFunc` returns NULL for that. Anything else
+/// yields characters of its TEXT form, which ends at the first NUL as in all of
+/// SQLite's text functions (bd-7c6g7 #2). TEXT that is not valid UTF-8 is
+/// walked byte by byte the way stock walks it, never through a U+FFFD rewrite
+/// (bd-w4pr1.18).
+#[must_use]
+pub fn sqlite_substr(value: &SqliteValue, start: i64, length: Option<i64>) -> SqliteValue {
+    if let SqliteValue::Blob(bytes) = value {
+        if bytes.is_empty() {
+            return SqliteValue::Null;
+        }
+        let (skip, take) = sqlite_substr_window(start, length, bytes.len());
+        return SqliteValue::Blob(Arc::from(&bytes[skip..skip + take]));
+    }
+    if text_needs_bytes(value) {
+        return sqlite_substr_text_bytes(&value.text_bytes(), start, length);
+    }
+    let text = text_arg(value);
+    let s = sqlite_text_until_nul(text.as_ref());
+    if s.is_ascii() {
+        let (skip, take) = sqlite_substr_window(start, length, s.len());
+        return SqliteValue::Text(SmallText::new(&s[skip..skip + take]));
+    }
+    let (skip, take) = sqlite_substr_window(start, length, s.chars().count());
+    // Byte offsets of the character boundaries, the end of the text included.
+    let mut boundaries = s
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(s.len()));
+    let begin = boundaries.nth(skip).unwrap_or(s.len());
+    let end = match take.checked_sub(1) {
+        Some(last) => boundaries.nth(last).unwrap_or(s.len()),
+        None => begin,
+    };
+    SqliteValue::Text(SmallText::new(&s[begin..end]))
+}
+
+/// `substr` over TEXT bytes that are not valid UTF-8, as stock's `substrFunc`
+/// walks them: a negative start counts characters the `SQLITE_SKIP_UTF8` way
+/// (a byte below 0xC0 is a character of its own), while the walk to the
+/// window treats every byte of 0x80 or above as a lead that absorbs the
+/// continuation bytes after it.
+fn sqlite_substr_text_bytes(bytes: &[u8], start: i64, length: Option<i64>) -> SqliteValue {
+    let bytes = text_bytes_until_nul(bytes);
+    let len = if start < 0 {
+        let mut count = 0_usize;
+        let mut at = 0;
+        while at < bytes.len() {
+            let lead = bytes[at];
+            at += 1;
+            if lead >= 0xC0 {
+                while at < bytes.len() && bytes[at] & 0xC0 == 0x80 {
+                    at += 1;
+                }
+            }
+            count += 1;
+        }
+        i64::try_from(count).unwrap_or(i64::MAX)
+    } else {
+        0
+    };
+    let (p1, p2) = sqlite_substr_offsets(start, length, len);
+    let walk = |mut at: usize, characters: i64| {
+        let mut remaining = characters;
+        while remaining > 0 && at < bytes.len() {
+            at += 1;
+            if bytes[at - 1] >= 0x80 {
+                while at < bytes.len() && bytes[at] & 0xC0 == 0x80 {
+                    at += 1;
+                }
+            }
+            remaining -= 1;
+        }
+        at
+    };
+    let begin = walk(0, p1);
+    let end = walk(begin, p2);
+    text_from_bytes(bytes[begin..end].to_vec())
+}
+
 pub struct SubstrFunc;
 
 impl ScalarFunction for SubstrFunc {
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if args.iter().any(SqliteValue::is_null) {
             return Ok(SqliteValue::Null);
         }
-        let is_blob = matches!(&args[0], SqliteValue::Blob(_));
-        if is_blob {
-            return self.invoke_blob(args);
-        }
-
-        let text = text_arg(&args[0]);
-        // bd-7c6g7 #2: SQLite treats an embedded NUL as a string terminator for
-        // text functions (`length('a'||char(0)||'bc')` == 1), so substr operates
-        // on the prefix before the first NUL — the is_ascii() fast path (NUL is
-        // ASCII) would otherwise index into bytes past the terminator.
-        let full = text.as_ref();
-        let s = full.split_once('\0').map_or(full, |(prefix, _)| prefix);
-        let ascii_fast_path = s.is_ascii();
-        let len = if ascii_fast_path {
-            s.len() as i64
-        } else {
-            s.chars().count() as i64
-        };
-        let has_length = args.len() > 2;
-
-        // bd-substr-i32-truncate-t3tbx: C SQLite reads substr's position/length
-        // via sqlite3_value_int, i.e. TRUNCATED to i32 (low 32 bits), before the
-        // 2-phase algorithm below. So substr('x', i64::MAX) sees -1 (from-end),
-        // not a past-end no-op, and a huge i64 length wraps to a negative i32.
-        let mut p1 = i64::from(args[1].to_integer() as i32);
-        let mut p2 = if has_length {
-            i64::from(args[2].to_integer() as i32)
-        } else {
-            1_000_000_000
-        };
-
-        // Match C SQLite's 2-phase substr algorithm exactly:
-        // Phase 1: remember if length was negative, make it positive
-        // Use saturating_neg to avoid panic on i64::MIN.
-        let neg_p2 = p2 < 0;
-        if neg_p2 {
-            p2 = p2.saturating_neg();
-        }
-
-        // Phase 2: resolve start position (1-based to 0-based)
-        if p1 < 0 {
-            p1 = p1.saturating_add(len);
-            if p1 < 0 {
-                p2 = p2.saturating_add(p1);
-                p1 = 0;
-            }
-        } else if p1 > 0 {
-            p1 -= 1;
-        } else if p2 > 0 {
-            p2 -= 1; // start=0 quirk
-        }
-
-        // Phase 3: apply negative-length shift (move start backward)
-        if neg_p2 {
-            p1 = p1.saturating_sub(p2);
-            if p1 < 0 {
-                p2 = p2.saturating_add(p1);
-                p1 = 0;
-            }
-        }
-
-        if p1.saturating_add(p2) > len {
-            p2 = len.saturating_sub(p1);
-        }
-        if p2 <= 0 {
-            return Ok(SqliteValue::Text(SmallText::new("")));
-        }
-
-        if ascii_fast_path {
-            let start = p1 as usize;
-            let end = (p1 + p2) as usize;
-            return Ok(SqliteValue::Text(SmallText::new(&s[start..end])));
-        }
-
-        let chars: Vec<char> = s.chars().collect();
-        let result: String = chars[p1 as usize..(p1 + p2) as usize].iter().collect();
-        Ok(SqliteValue::Text(SmallText::from_string(result)))
+        Ok(sqlite_substr(
+            &args[0],
+            args[1].to_integer(),
+            args.get(2).map(SqliteValue::to_integer),
+        ))
     }
 
     fn num_args(&self) -> i32 {
@@ -1774,69 +1882,6 @@ impl ScalarFunction for SubstrFunc {
 
     fn name(&self) -> &str {
         "substr"
-    }
-}
-
-impl SubstrFunc {
-    #[allow(
-        clippy::unused_self,
-        clippy::cast_sign_loss,
-        clippy::cast_possible_wrap
-    )]
-    fn invoke_blob(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        let blob = match &args[0] {
-            SqliteValue::Blob(b) => b,
-            _ => return Ok(SqliteValue::Null),
-        };
-        let len = blob.len() as i64;
-        let has_length = args.len() > 2;
-
-        // bd-substr-i32-truncate-t3tbx: C SQLite reads substr's position/length
-        // via sqlite3_value_int, i.e. TRUNCATED to i32 (low 32 bits), before the
-        // 2-phase algorithm below. So substr('x', i64::MAX) sees -1 (from-end),
-        // not a past-end no-op, and a huge i64 length wraps to a negative i32.
-        let mut p1 = i64::from(args[1].to_integer() as i32);
-        let mut p2 = if has_length {
-            i64::from(args[2].to_integer() as i32)
-        } else {
-            1_000_000_000
-        };
-
-        let neg_p2 = p2 < 0;
-        if neg_p2 {
-            p2 = p2.saturating_neg();
-        }
-
-        if p1 < 0 {
-            p1 = p1.saturating_add(len);
-            if p1 < 0 {
-                p2 = p2.saturating_add(p1);
-                p1 = 0;
-            }
-        } else if p1 > 0 {
-            p1 -= 1;
-        } else if p2 > 0 {
-            p2 -= 1;
-        }
-
-        if neg_p2 {
-            p1 = p1.saturating_sub(p2);
-            if p1 < 0 {
-                p2 = p2.saturating_add(p1);
-                p1 = 0;
-            }
-        }
-
-        if p1.saturating_add(p2) > len {
-            p2 = len.saturating_sub(p1);
-        }
-        if p2 <= 0 {
-            return Ok(SqliteValue::Blob(Arc::from([] as [u8; 0])));
-        }
-
-        Ok(SqliteValue::Blob(Arc::from(
-            &blob[p1 as usize..(p1 + p2) as usize],
-        )))
     }
 }
 
@@ -3614,6 +3659,16 @@ fn altform2_render_fixed(digits: &[u8], exp: i32, max_frac: usize) -> String {
     altform2_trim_float(&out)
 }
 
+/// `printf('%.<prec>f', val)` for a finite `val`, unsigned and unpadded, with
+/// the digits the `%f` conversion above writes: at most 16 significant
+/// digits, an exact binary tie such as `5.0625` rounded away from zero where
+/// Rust's `{:.3}` rounds it to even.
+pub(crate) fn format_sqlite_fixed(val: f64, prec: usize) -> String {
+    let (digits, exp) =
+        sqlite_float_printf_digits(val, SqliteFloatRounding::Fractional(prec), false);
+    pad_fixed_fraction(altform2_render_fixed(&digits, exp, prec), prec, false)
+}
+
 fn pad_fixed_fraction(mut body: String, precision: usize, force_decimal: bool) -> String {
     let point = body.find('.').unwrap_or(body.len());
     if precision == 0 && !force_decimal {
@@ -4033,21 +4088,86 @@ mod tests {
     }
 
     #[test]
-    fn test_substr_i64_extreme_bd_t3tbx() {
-        // bd-substr-i32-truncate-t3tbx. Oracle: sqlite3 3.46.1. substr() reads
-        // position/length via sqlite3_value_int (i32-truncated), so i64::MAX -> -1
-        // (from-end -> 'f') and a huge i64 length wraps to a negative i32 (-> '').
+    fn test_substr_i64_extreme_matches_3_54() {
+        // Oracle: bundled SQLite 3.54.1 (the pinned oracle). substr() reads the
+        // start and length with sqlite3_value_int64, an omitted length is
+        // LARGEST_INT64, and a negative length past the start is cut to the
+        // characters before it. (3.46.1 truncated both to i32; bd-t3tbx pinned
+        // those answers: 'f', 'f', 'abcdef', '', '', '', 'e' for the first seven.)
         let t = |s: &str| SqliteValue::Text(SmallText::from_string(s));
+        let blob = |b: &[u8]| SqliteValue::Blob(Arc::from(b));
         let int = SqliteValue::Integer;
         let run = |args: &[SqliteValue]| -> SqliteValue { SubstrFunc.invoke(args).unwrap() };
 
-        assert_eq!(run(&[t("abcdef"), int(i64::MAX)]), t("f"));
-        assert_eq!(run(&[t("abcdef"), int(i64::MAX), int(5)]), t("f"));
-        assert_eq!(run(&[t("abcdef"), int(i64::MIN)]), t("abcdef"));
-        assert_eq!(run(&[t("abcdef"), int(1), int(i64::MAX)]), t(""));
-        assert_eq!(run(&[t("abcdef"), int(3), int(i64::MIN)]), t(""));
-        assert_eq!(run(&[t("abcdef"), int(i64::MIN), int(i64::MAX)]), t(""));
-        assert_eq!(run(&[t("abcdef"), int(i64::MAX), int(-1)]), t("e"));
+        assert_eq!(run(&[t("abcdef"), int(i64::MAX)]), t(""));
+        assert_eq!(run(&[t("abcdef"), int(i64::MAX), int(5)]), t(""));
+        assert_eq!(run(&[t("abcdef"), int(i64::MIN)]), t("abcde"));
+        assert_eq!(run(&[t("abcdef"), int(1), int(i64::MAX)]), t("abcdef"));
+        assert_eq!(run(&[t("abcdef"), int(3), int(i64::MIN)]), t("ab"));
+        assert_eq!(
+            run(&[t("abcdef"), int(i64::MIN), int(i64::MAX)]),
+            t("abcde")
+        );
+        assert_eq!(run(&[t("abcdef"), int(i64::MAX), int(-1)]), t(""));
+        // Values whose low 32 bits are small: no truncation.
+        assert_eq!(run(&[t("abcdef"), int(4_294_967_298), int(2)]), t(""));
+        assert_eq!(run(&[t("abcdef"), int(2), int(4_294_967_297)]), t("bcdef"));
+        assert_eq!(run(&[t("abc"), int(-1), int(i64::MIN)]), t("ab"));
+        assert_eq!(run(&[t("abc"), int(3), int(-i64::MAX)]), t("ab"));
+        assert_eq!(run(&[t("abc"), int(0), int(i64::MAX)]), t("abc"));
+        assert_eq!(run(&[t("abc"), int(-5), int(i64::MAX)]), t("abc"));
+        assert_eq!(run(&[t("abc"), int(-5), int(-1)]), t(""));
+        assert_eq!(run(&[t("héllo"), int(2), int(i64::MAX)]), t("éllo"));
+        assert_eq!(run(&[t("héllo"), int(-2), int(-i64::MAX)]), t("hél"));
+        assert_eq!(run(&[t("héllo"), int(i64::MAX), int(-2)]), t(""));
+        // REAL and TEXT arguments convert like sqlite3_value_int64 (saturating).
+        let real = SqliteValue::Float;
+        assert_eq!(run(&[t("abc"), real(1e19)]), t(""));
+        assert_eq!(run(&[t("abc"), int(1), real(1e19)]), t("abc"));
+        assert_eq!(run(&[t("abc"), real(-1e19), int(2)]), t(""));
+        assert_eq!(run(&[t("abc"), t("9223372036854775807")]), t(""));
+        // BLOBs take the same window over bytes.
+        let abcd = blob(b"ABCD");
+        assert_eq!(run(&[abcd.clone(), int(4_294_967_298), int(1)]), blob(b""));
+        assert_eq!(
+            run(&[abcd.clone(), int(1), int(4_294_967_297)]),
+            blob(b"ABCD")
+        );
+        assert_eq!(
+            run(&[abcd.clone(), int(i64::MIN), int(i64::MAX)]),
+            blob(b"ABC")
+        );
+        assert_eq!(run(&[abcd.clone(), int(2), int(i64::MIN)]), blob(b"A"));
+        assert_eq!(run(&[abcd, int(i64::MAX)]), blob(b""));
+        // An empty BLOB has no blob pointer in stock, so substr() is NULL; an
+        // empty TEXT is still ''.
+        assert_eq!(run(&[blob(b""), int(1)]), SqliteValue::Null);
+        assert_eq!(run(&[blob(b""), int(-1), int(-1)]), SqliteValue::Null);
+        assert_eq!(run(&[t(""), int(1)]), t(""));
+    }
+
+    #[test]
+    fn test_substr_walks_non_utf8_text_like_stock() {
+        // Oracle: bundled SQLite 3.54.1, hex(substr(CAST(x'..' AS TEXT), ..)).
+        // A negative start counts characters the SQLITE_SKIP_UTF8 way (each
+        // byte below 0xC0 is one), the walk absorbs continuation bytes after
+        // any byte >= 0x80, and the text still ends at its first NUL. A lossy
+        // U+FFFD rewrite would answer EFBFBD instead of FF.
+        let raw = |b: &[u8]| SqliteValue::Text(SmallText::from_bytes(b));
+        let int = SqliteValue::Integer;
+        let run = |args: &[SqliteValue]| -> Vec<u8> {
+            match SubstrFunc.invoke(args).unwrap() {
+                SqliteValue::Text(text) => text.as_bytes_direct().to_vec(),
+                other => panic!("substr of TEXT returned {other:?}"),
+            }
+        };
+        let mixed = raw(b"\x41\xff\x42\x80\x80\x80\x43");
+        assert_eq!(run(&[mixed.clone(), int(2), int(1)]), b"\xff");
+        assert_eq!(run(&[mixed.clone(), int(3), int(2)]), b"\x42\x80\x80\x80");
+        assert_eq!(run(&[mixed.clone(), int(-2)]), b"");
+        assert_eq!(run(&[mixed, int(-4), int(2)]), b"\x80\x80\x80\x43");
+        assert_eq!(run(&[raw(b"\xc3\xa9\xff"), int(2)]), b"\xff");
+        assert_eq!(run(&[raw(b"\x41\xff\x00\xff\x42"), int(1)]), b"\x41\xff");
     }
 
     #[test]
@@ -4368,6 +4488,39 @@ mod tests {
             result,
             SqliteValue::Text(SmallText::from_string("\u{fffd}A\u{fffd}"))
         );
+    }
+
+    #[test]
+    fn test_char_writes_surrogates_and_boundaries_like_stock_bd_9edwu() {
+        // hex(char(X)) from rusqlite's bundled SQLite 3.54.1.
+        let bytes = |codes: &[i64]| -> Vec<u8> {
+            let args: Vec<SqliteValue> = codes.iter().copied().map(SqliteValue::Integer).collect();
+            match CharFunc.invoke(&args).unwrap() {
+                SqliteValue::Text(text) => text.as_bytes_direct().to_vec(),
+                other => unreachable!("char() returned {other:?}"),
+            }
+        };
+        assert_eq!(bytes(&[0xD800]), [0xED, 0xA0, 0x80]);
+        assert_eq!(bytes(&[0xDFFF]), [0xED, 0xBF, 0xBF]);
+        assert_eq!(bytes(&[0xDC00]), [0xED, 0xB0, 0x80]);
+        // A surrogate pair stays two three-byte sequences.
+        assert_eq!(
+            bytes(&[0xD83D, 0xDE00]),
+            [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]
+        );
+        assert_eq!(bytes(&[0x7F, 0x80]), [0x7F, 0xC2, 0x80]);
+        assert_eq!(bytes(&[0x7FF, 0x800]), [0xDF, 0xBF, 0xE0, 0xA0, 0x80]);
+        assert_eq!(
+            bytes(&[0xFFFF, 0x1_0000]),
+            [0xEF, 0xBF, 0xBF, 0xF0, 0x90, 0x80, 0x80]
+        );
+        assert_eq!(bytes(&[0x10_FFFF]), [0xF4, 0x8F, 0xBF, 0xBF]);
+        assert_eq!(
+            bytes(&[-1, 0x11_0000]),
+            [0xEF, 0xBF, 0xBD, 0xEF, 0xBF, 0xBD]
+        );
+        // A surrogate is not U+FFFD, so the two TEXT values differ.
+        assert_ne!(bytes(&[0xD800]), bytes(&[0xFFFD]));
     }
 
     // ── coalesce ─────────────────────────────────────────────────────────
@@ -5361,6 +5514,57 @@ mod tests {
             ])
             .unwrap(),
             SqliteValue::Text(SmallText::from_string("hello"))
+        );
+    }
+
+    #[test]
+    fn test_replace_leading_nul_pattern_matches_sqlite_bd_nvfg0() {
+        let f = ReplaceFunc;
+        let t = |s: &str| SqliteValue::Text(SmallText::from_string(s));
+        // Leading NUL pattern is treated as an empty pattern (no-op).
+        assert_eq!(
+            out_bytes(&f.invoke(&[t("a\0b"), t("\0"), t("X")]).unwrap()),
+            b"a\0b"
+        );
+        assert_eq!(
+            out_bytes(&f.invoke(&[t("a\0b"), t("\0b"), t("X")]).unwrap()),
+            b"a\0b"
+        );
+        assert_eq!(
+            out_bytes(
+                &f.invoke(&[raw_blob(b"a\0b"), raw_blob(b"\0"), t("X")])
+                    .unwrap()
+            ),
+            b"a\0b"
+        );
+        assert_eq!(
+            out_bytes(
+                &f.invoke(&[raw_blob(b"a\0b"), raw_blob(b"\0b"), t("X")])
+                    .unwrap()
+            ),
+            b"a\0b"
+        );
+        // Empty or leading-NUL pattern short-circuits before checking argv[2] for NULL.
+        assert_eq!(
+            f.invoke(&[t("abc"), t(""), SqliteValue::Null]).unwrap(),
+            t("abc")
+        );
+        assert_eq!(
+            f.invoke(&[t("abc"), t("\0"), SqliteValue::Null]).unwrap(),
+            t("abc")
+        );
+        assert_eq!(
+            f.invoke(&[t("abc"), t("a"), SqliteValue::Null]).unwrap(),
+            SqliteValue::Null
+        );
+        // Pattern with NUL after its first byte still matches and replaces.
+        assert_eq!(f.invoke(&[t("a\0"), t("a\0"), t("X")]).unwrap(), t("X"));
+        assert_eq!(
+            out_bytes(
+                &f.invoke(&[raw_blob(b"a\0b"), raw_blob(b"a\0"), t("X")])
+                    .unwrap()
+            ),
+            b"Xb"
         );
     }
 

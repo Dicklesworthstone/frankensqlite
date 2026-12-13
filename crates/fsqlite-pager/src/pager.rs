@@ -15,7 +15,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
-use asupersync::sync::{Notify, RwLock as AsyncRwLock};
+use asupersync::sync::Notify;
 use dashmap::DashMap;
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_observability::PageCacheEfficiencySnapshot;
@@ -263,7 +263,6 @@ impl SmallPageReadCache {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -334,6 +333,21 @@ impl SmallPageReadCache {
         }
     }
 
+    fn drain_into_recycler(&mut self, published: &PublishedPagerState) {
+        match self {
+            Self::Inline(entries) => {
+                for (_, page) in entries.drain(..) {
+                    published.recycle_page_data(page);
+                }
+            }
+            Self::Spilled(map) => {
+                for (_, page) in map.drain() {
+                    published.recycle_page_data(page);
+                }
+            }
+        }
+    }
+
     #[inline]
     fn iter(&self) -> SmallPageReadCacheIter<'_> {
         match self {
@@ -352,12 +366,14 @@ use fsqlite_wal::{
     ParallelWalDurabilityCombiner, ParallelWalDurabilityReceipt, ParallelWalDurabilityRequest,
     ParallelWalFallbackReason, ParallelWalFramePayloadDigestBuilder, ParallelWalLaneBatch,
     ParallelWalLaneStager, ParallelWalOperatingMode, ParallelWalPendingPublication,
-    ParallelWalShadowVerdict, ParallelWalVisibilitySnapshot, RecoveryFence, SubmitOutcome,
-    TransactionConflictPageBaseline, TransactionConflictSnapshot, TransactionFrameBatch,
+    ParallelWalShadowVerdict, ParallelWalVisibilitySnapshot, RecoveryFence, SubmitOrImmediateFlush,
+    SubmitOutcome, TransactionBatchConflictBaselines, TransactionBatchFrames,
+    TransactionBatchPageNumbers, TransactionConflictPageBaseline, TransactionConflictSnapshot,
+    TransactionFrameBatch,
     TransactionFrameBatchContext, WalFile, WalGenerationIdentity, commit_phase_timing_enabled,
     detailed_consolidation_metrics_enabled, parallel_wal_fallback_reason_name,
     parallel_wal_mode_name, parallel_wal_shadow_verdict_name, parallel_wal_should_shadow_compare,
-    resolve_parallel_wal_control_surface_from_env,
+    resolve_parallel_wal_control_surface_from_env, single_frame_xxh3_128_digest,
 };
 
 #[inline]
@@ -785,6 +801,24 @@ struct ArrivalWaitDecision {
 }
 
 impl ArrivalWaitDecision {
+    #[inline]
+    const fn immediate_single_writer() -> Self {
+        Self {
+            control_epoch: 0,
+            wait_budget: Duration::ZERO,
+            fairness_budget: Duration::ZERO,
+            max_wait: Duration::ZERO,
+            mode: CommitServiceMode::LowLatency,
+            policy: GROUP_COMMIT_ARRIVAL_WAIT_POLICY,
+            reason: "single_writer_immediate",
+            mode_switch_reason: "single_writer_immediate",
+            queue_age_p95: Duration::ZERO,
+            fill_age: Duration::ZERO,
+            used_legacy_fallback: false,
+            starvation_prevented: false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn skip(
         control_epoch: u64,
@@ -1265,18 +1299,23 @@ fn nonterminal_epoch_wake_reason(wait_result: KeyedWaitResult) -> EpochWakeReaso
 
 #[derive(Debug)]
 struct KeyedWaitSlot {
-    state: Mutex<u64>,
+    /// Authoritative signal generation, incremented with `SeqCst` in `signal`
+    /// so uncontended `signal` avoids locking `state` and calling
+    /// `Notify::notify_waiters` via Dekker ordering against `sync_waiters` and
+    /// `active_async_waiters` (`bd-ih8ak` Lever 5 v2).
+    generation: AtomicU64,
+    state: Mutex<()>,
     cv: Condvar,
-    /// Threads parked on `cv`, counted under `state`. std's futex condvar
-    /// makes a FUTEX_WAKE syscall on every `notify_all`, waiter or not, and
-    /// the group-commit queue signals on every transaction begin and exit
-    /// (bd-ih8ak); a zero count lets `signal` skip that syscall.
+    /// Threads parked on `cv`, incremented under `state` with `SeqCst` before
+    /// re-checking `generation` so `signal` never misses a parking waiter.
     sync_waiters: AtomicUsize,
+    /// Tasks awaiting `notify`, incremented with `SeqCst` before re-checking
+    /// `generation` so `signal` skips `notify.notify_waiters()` when zero
+    /// async waiters are registered.
+    active_async_waiters: AtomicUsize,
     notify: Notify,
     #[cfg(test)]
     drop_next_async_notify: AtomicBool,
-    #[cfg(test)]
-    active_async_waiters: AtomicUsize,
     #[cfg(test)]
     timeout_recoveries: AtomicUsize,
     #[cfg(test)]
@@ -1335,23 +1374,20 @@ impl KeyedWaitTestRendezvous {
     }
 }
 
-#[cfg(test)]
 struct ActiveAsyncKeyedWaiter<'a> {
     count: &'a AtomicUsize,
 }
 
-#[cfg(test)]
 impl<'a> ActiveAsyncKeyedWaiter<'a> {
     fn new(count: &'a AtomicUsize) -> Self {
-        count.fetch_add(1, AtomicOrdering::AcqRel);
+        count.fetch_add(1, AtomicOrdering::SeqCst);
         Self { count }
     }
 }
 
-#[cfg(test)]
 impl Drop for ActiveAsyncKeyedWaiter<'_> {
     fn drop(&mut self) {
-        let previous = self.count.fetch_sub(1, AtomicOrdering::AcqRel);
+        let previous = self.count.fetch_sub(1, AtomicOrdering::SeqCst);
         debug_assert!(previous > 0, "active keyed waiter count must not underflow");
     }
 }
@@ -1359,14 +1395,14 @@ impl Drop for ActiveAsyncKeyedWaiter<'_> {
 impl Default for KeyedWaitSlot {
     fn default() -> Self {
         Self {
-            state: Mutex::new(0),
+            generation: AtomicU64::new(0),
+            state: Mutex::new(()),
             cv: Condvar::new(),
             sync_waiters: AtomicUsize::new(0),
+            active_async_waiters: AtomicUsize::new(0),
             notify: Notify::new(),
             #[cfg(test)]
             drop_next_async_notify: AtomicBool::new(false),
-            #[cfg(test)]
-            active_async_waiters: AtomicUsize::new(0),
             #[cfg(test)]
             timeout_recoveries: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1376,31 +1412,36 @@ impl Default for KeyedWaitSlot {
 }
 
 impl KeyedWaitSlot {
+    #[inline]
     fn generation(&self) -> u64 {
-        *self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.generation.load(AtomicOrdering::SeqCst)
     }
 
     fn wait_for_change(&self, observed_generation: u64, timeout: Duration) -> KeyedWaitResult {
+        if self.generation.load(AtomicOrdering::SeqCst) != observed_generation {
+            return KeyedWaitResult::Signaled;
+        }
         let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard != observed_generation {
+        // Registered with `SeqCst` while `state` is held and BEFORE re-checking
+        // `generation`, so a concurrent `signal` that already incremented
+        // `generation` is observed here, and one that increments `generation`
+        // after our check must observe `sync_waiters > 0` and serialize on
+        // `state` before calling `cv.notify_all()`.
+        self.sync_waiters.fetch_add(1, AtomicOrdering::SeqCst);
+        if self.generation.load(AtomicOrdering::SeqCst) != observed_generation {
+            self.sync_waiters.fetch_sub(1, AtomicOrdering::SeqCst);
             return KeyedWaitResult::Signaled;
         }
-        // Registered while `state` is held, before `cv` releases it, so a
-        // `signal` that finds no waiter cannot be racing one into its sleep.
-        self.sync_waiters.fetch_add(1, AtomicOrdering::Relaxed);
         let (guard, timeout_result) = self
             .cv
-            .wait_timeout_while(guard, timeout, |generation| {
-                *generation == observed_generation
+            .wait_timeout_while(guard, timeout, |()| {
+                self.generation.load(AtomicOrdering::SeqCst) == observed_generation
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.sync_waiters.fetch_sub(1, AtomicOrdering::Relaxed);
+        self.sync_waiters.fetch_sub(1, AtomicOrdering::SeqCst);
         drop(guard);
         if timeout_result.timed_out() {
             KeyedWaitResult::TimedOut
@@ -1410,6 +1451,10 @@ impl KeyedWaitSlot {
     }
 
     async fn wait_for_change_async(&self, observed_generation: u64) -> KeyedWaitResult {
+        // Register before re-checking `generation` (`SeqCst` Dekker pair with
+        // `signal`) so any signal after our check observes `active_async_waiters > 0`
+        // and calls `self.notify.notify_waiters()`.
+        let _active_waiter = ActiveAsyncKeyedWaiter::new(&self.active_async_waiters);
         if self.generation() != observed_generation {
             return KeyedWaitResult::Signaled;
         }
@@ -1420,8 +1465,6 @@ impl KeyedWaitSlot {
         {
             self.advance_generation_without_notify();
         }
-        #[cfg(test)]
-        let _active_waiter = ActiveAsyncKeyedWaiter::new(&self.active_async_waiters);
         #[cfg(test)]
         let rendezvous = self
             .async_wait_rendezvous
@@ -1454,11 +1497,7 @@ impl KeyedWaitSlot {
 
     #[cfg(any(test, feature = "fault-injection"))]
     fn advance_generation_without_notify(&self) {
-        let mut generation = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = generation.wrapping_add(1);
+        self.generation.fetch_add(1, AtomicOrdering::SeqCst);
     }
 
     #[cfg(test)]
@@ -1489,16 +1528,19 @@ impl KeyedWaitSlot {
         );
     }
 
+    #[inline]
     fn signal(&self) {
-        let mut generation = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = generation.wrapping_add(1);
-        if self.sync_waiters.load(AtomicOrdering::Relaxed) > 0 {
+        self.generation.fetch_add(1, AtomicOrdering::SeqCst);
+        if self.sync_waiters.load(AtomicOrdering::SeqCst) > 0 {
+            let _guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.cv.notify_all();
         }
-        self.notify.notify_waiters();
+        if self.active_async_waiters.load(AtomicOrdering::SeqCst) > 0 {
+            self.notify.notify_waiters();
+        }
     }
 }
 
@@ -1626,12 +1668,17 @@ struct PendingEpochResolutionClaim {
 
 #[derive(Default)]
 struct GroupCommitExternalLockCoordination {
-    physical_lock_windows: GroupCommitKeyedSet<SharedDbFileKey>,
-    logical_exit_in_flight: GroupCommitKeyedSet<SharedDbFileKey>,
+    /// Stack-backed exact-handle lock-window set (`bd-ih8ak` Lever 5 v5):
+    /// holds 0-1 entries on almost every commit, avoiding 3x/txn `HashSet`
+    /// hashing and probing.
+    physical_lock_windows: SmallVec<[SharedDbFileKey; 4]>,
+    logical_exit_in_flight: SmallVec<[SharedDbFileKey; 4]>,
 }
 
 trait PendingGroupCommitTxnAttemptOperation: Send + Sync {
     fn pager_inner_identity(&self) -> *const ();
+
+    fn has_allocator_delta(&self) -> bool;
 
     fn allocator_delta(&self) -> PendingGroupCommitAllocatorDelta;
 
@@ -1642,7 +1689,7 @@ trait PendingGroupCommitTxnAttemptOperation: Send + Sync {
     fn complete_authorized_global(
         &self,
         authorization: ParallelWalPublicationAuthorization,
-        complete_group_pages: &[(PageNumber, &[u8])],
+        complete_group_pages: &[(PageNumber, &PageData)],
         group_allocator_delta: &PendingGroupCommitAllocatorDelta,
         apply_allocator_delta: bool,
         reconciled_durable_freelist: Option<&[u32]>,
@@ -1693,6 +1740,10 @@ struct GroupCommitQueue {
     /// Failure outcomes by epoch. Kept so late-scheduled waiters cannot miss
     /// a failed flush after a newer epoch completes successfully.
     failed_epochs: Mutex<GroupCommitKeyedMap<u64, GroupCommitEpochFailure>>,
+    /// Lock-free hint indicating whether `failed_epochs` may be non-empty
+    /// (`bd-ih8ak` Lever 5 v3), letting steady-state epoch reclamation skip
+    /// locking `failed_epochs` when no epoch has failed.
+    has_failed_epochs: AtomicBool,
     /// Certificate-backed durable membership by completed epoch.
     ///
     /// Unlike the former trace-only map, this is part of the publication
@@ -1833,6 +1884,21 @@ struct GroupCommitQueue {
     /// dies with the queue, so a later attachment that outlives a peer's
     /// reclaim publishes again.
     hole_marker_published: Mutex<bool>,
+    /// bd-w4pr1.7: the size floor (see [`DurableDbSizeFloor`]) of the last
+    /// flush any connection of this process published on this file, with the
+    /// maintenance image generation it was published under.
+    ///
+    /// A connection remembers the floor of its own last flush, but with
+    /// several connections committing, the last flush is almost always a
+    /// peer's, so every flusher read the WAL tail, the commit marker and the
+    /// certificate sidecar before the append gate, and again under it, inside
+    /// the serialized section every committer waits on. The floor is a
+    /// function of the published WAL-index header alone, so it holds for any
+    /// connection while that header is the published one; a flusher takes it
+    /// from here only on that equality, exactly as it takes its own, and only
+    /// while no whole-image replacement advanced the image generation (the
+    /// WAL index can stay unchanged across one).
+    published_db_size_floor: Mutex<Option<(u64, DurableDbSizeFloor)>>,
     /// Test-local proof that a resolved wake dropped during post-wake
     /// finalization is classified instead of being silently discarded.
     #[cfg(test)]
@@ -2166,6 +2232,26 @@ fn set_parallel_wal_control_override(control: Option<ParallelWalControlSurface>)
 }
 
 impl GroupCommitQueue {
+    /// bd-w4pr1.7: the floor of this process's last published flush, while
+    /// the maintenance image generation is still the one it was published
+    /// under. The caller still compares its header with the published one.
+    fn published_db_size_floor(&self, image_generation: u64) -> Option<DurableDbSizeFloor> {
+        self.published_db_size_floor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(published_under, _)| *published_under == image_generation)
+            .map(|(_, floor)| floor.clone())
+    }
+
+    fn publish_db_size_floor(&self, image_generation: u64, floor: Option<DurableDbSizeFloor>) {
+        *self
+            .published_db_size_floor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            floor.map(|floor| (image_generation, floor));
+    }
+
     fn bind_finalization_path(self: &Arc<Self>, path: &Path) {
         let path = lexical_normalize_path(path.to_path_buf());
         {
@@ -2306,6 +2392,7 @@ impl GroupCommitQueue {
             flush_complete: Condvar::new(),
             completed_epoch: AtomicU64::new(0),
             failed_epochs: Mutex::new(GroupCommitKeyedMap::default()),
+            has_failed_epochs: AtomicBool::new(false),
             persisted_epochs: Mutex::new(GroupCommitKeyedMap::default()),
             epoch_consumer_counts: Mutex::new(GroupCommitKeyedMap::default()),
             next_finalization_sequence: AtomicU64::new(1),
@@ -2331,6 +2418,7 @@ impl GroupCommitQueue {
             disowned_pen_keys: Mutex::new(HashSet::new()),
             hole_marker_path: OnceLock::new(),
             hole_marker_published: Mutex::new(false),
+            published_db_size_floor: Mutex::new(None),
             #[cfg(test)]
             unaccounted_epoch_wake_drops: AtomicUsize::new(0),
         }
@@ -2496,30 +2584,41 @@ impl GroupCommitQueue {
         cx: &Cx,
         input: PersistedGroupCommitInput<'_>,
     ) -> Result<Arc<PendingGroupCommitPublication>> {
-        let mut members: SmallVec<[u64; 4]> = SmallVec::with_capacity(input.batches.len());
-        for batch in input.batches {
-            let id = batch.context.batch_id;
-            if !members.contains(&id) {
-                members.push(id);
+        let (members, batch_ids, lane_record_counts) = if let [only_batch] = input.batches {
+            let batch_id = only_batch.context.batch_id;
+            let lane_id = usize::from(only_batch.context.lane_id);
+            let mut lane_record_counts: fsqlite_wal::ParallelWalLaneRecordCounts =
+                smallvec::smallvec![0_u32; lane_id + 1];
+            lane_record_counts[lane_id] =
+                u32::try_from(only_batch.frames.len()).unwrap_or(u32::MAX);
+            (
+                smallvec::smallvec![batch_id],
+                smallvec::smallvec![batch_id],
+                lane_record_counts,
+            )
+        } else {
+            let mut members: SmallVec<[u64; 4]> = SmallVec::with_capacity(input.batches.len());
+            let mut batch_ids: fsqlite_wal::ParallelWalBatchIds =
+                SmallVec::with_capacity(input.batches.len());
+            let mut max_lane_id = 0_u16;
+            for batch in input.batches {
+                let id = batch.context.batch_id;
+                if !members.contains(&id) {
+                    members.push(id);
+                }
+                batch_ids.push(id);
+                max_lane_id = max_lane_id.max(batch.context.lane_id);
             }
-        }
-        let max_lane_id = input
-            .batches
-            .iter()
-            .map(|batch| batch.context.lane_id)
-            .max()
-            .unwrap_or(0);
-        let mut lane_record_counts = vec![0_u32; usize::from(max_lane_id) + 1];
-        for batch in input.batches {
-            let lane_record_count = &mut lane_record_counts[usize::from(batch.context.lane_id)];
-            *lane_record_count = lane_record_count
-                .saturating_add(u32::try_from(batch.frames.len()).unwrap_or(u32::MAX));
-        }
-        let batch_ids = input
-            .batches
-            .iter()
-            .map(|batch| batch.context.batch_id)
-            .collect::<Vec<_>>();
+            let mut lane_record_counts: fsqlite_wal::ParallelWalLaneRecordCounts =
+                smallvec::smallvec![0_u32; usize::from(max_lane_id) + 1];
+            for batch in input.batches {
+                let lane_record_count =
+                    &mut lane_record_counts[usize::from(batch.context.lane_id)];
+                *lane_record_count = lane_record_count
+                    .saturating_add(u32::try_from(batch.frames.len()).unwrap_or(u32::MAX));
+            }
+            (members, batch_ids, lane_record_counts)
+        };
         let combiner =
             self.durability_combiner(input.initial_visible_commit_seq, input.db_size_pages);
         if let Some(certificate) = input.authorized_seed.as_ref()
@@ -2560,8 +2659,8 @@ impl GroupCommitQueue {
                     .map(|batch| batch.context.lane_id)
                     .max()
                     .unwrap_or(0);
-                let mut raw_lane_record_counts =
-                    vec![0_u32; usize::from(raw_max_lane_id).saturating_add(1)];
+                let mut raw_lane_record_counts: fsqlite_wal::ParallelWalLaneRecordCounts =
+                    smallvec::smallvec![0_u32; usize::from(raw_max_lane_id).saturating_add(1)];
                 for batch in input.batches {
                     raw_lane_record_counts[usize::from(batch.context.lane_id)] =
                         raw_lane_record_counts[usize::from(batch.context.lane_id)]
@@ -2697,8 +2796,71 @@ impl GroupCommitQueue {
         epoch: u64,
         batches: &[TransactionFrameBatch],
         durability_receipt: &Arc<ParallelWalDurabilityReceipt>,
-        complete_group_pages: &[(PageNumber, &[u8])],
+        complete_group_pages: &[(PageNumber, &PageData)],
     ) -> Result<SmallVec<[*const (); 4]>> {
+        // Single-batch fast path (`bd-ih8ak` Lever 5 v5): avoid scanning all
+        // pending attempts and building an intermediate `SmallVec` when this
+        // epoch has the lone registered owner.
+        if let [only_batch] = batches {
+            let batch_id = only_batch.context.batch_id;
+            let single_owner = {
+                #[cfg(test)]
+                record_commit_fast_path_lock(CommitFastPathLockClass::QueueEpochState);
+                let attempts = self
+                    .pending_txn_attempts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if attempts.len() == 1 {
+                    attempts
+                        .get(&batch_id)
+                        .filter(|reg| reg.epoch == epoch)
+                        .map(|reg| Arc::clone(&reg.operation))
+                } else {
+                    None
+                }
+            };
+            if let Some(operation) = single_owner {
+                let assigned_commit_seq = durability_receipt
+                    .commit_seq_for_batch(batch_id)
+                    .ok_or_else(|| {
+                        FrankenError::internal(format!(
+                            "authorized group-commit receipt has no sequence for batch {batch_id}"
+                        ))
+                    })?;
+                let group_allocator_delta = if operation.has_allocator_delta() {
+                    let mut delta = operation.allocator_delta();
+                    if !delta.is_empty() {
+                        delta.normalize();
+                    }
+                    delta
+                } else {
+                    PendingGroupCommitAllocatorDelta::default()
+                };
+                if only_batch.relocated_by != 0 {
+                    operation.note_relocated_by(only_batch.relocated_by);
+                }
+                let pager_inner_identity = operation.pager_inner_identity();
+                operation.complete_authorized_global(
+                    ParallelWalPublicationAuthorization {
+                        durability_receipt: Arc::clone(durability_receipt),
+                        batch_id,
+                        assigned_commit_seq,
+                    },
+                    complete_group_pages,
+                    &group_allocator_delta,
+                    true,
+                    only_batch.published_durable_freelist.as_deref(),
+                    only_batch.eof_renumbered,
+                )?;
+                #[cfg(test)]
+                record_commit_fast_path_lock(CommitFastPathLockClass::QueueEpochState);
+                self.pending_txn_attempts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&batch_id);
+                return Ok(smallvec::smallvec![pager_inner_identity]);
+            }
+        }
         let (attempts, registered_for_epoch) = {
             #[cfg(test)]
             record_commit_fast_path_lock(CommitFastPathLockClass::QueueEpochState);
@@ -2738,7 +2900,9 @@ impl GroupCommitQueue {
 
         let mut group_allocator_delta = PendingGroupCommitAllocatorDelta::default();
         for (_, _, operation) in &attempts {
-            group_allocator_delta.extend(operation.allocator_delta());
+            if operation.has_allocator_delta() {
+                group_allocator_delta.extend(operation.allocator_delta());
+            }
         }
         if !group_allocator_delta.is_empty() {
             group_allocator_delta.normalize();
@@ -3058,14 +3222,85 @@ impl GroupCommitQueue {
     }
 
     fn remove_epoch_metadata(&self, epoch: u64) {
-        self.failed_epochs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&epoch);
+        if self.has_failed_epochs.load(AtomicOrdering::Acquire) {
+            let mut failed = self
+                .failed_epochs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            failed.remove(&epoch);
+            if failed.is_empty() {
+                self.has_failed_epochs.store(false, AtomicOrdering::Release);
+            }
+        }
         self.persisted_epochs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&epoch);
+    }
+
+    /// Complete the active flushing epoch and publish it to waiters under one
+    /// `consolidator` mutex acquisition (`bd-ih8ak` Lever 5 v3).
+    fn complete_and_publish_flush_epoch(&self, target_epoch: u64) -> Result<(u64, bool)> {
+        let (epoch, has_promoted) = {
+            #[cfg(test)]
+            record_commit_fast_path_lock(CommitFastPathLockClass::QueueConsolidator);
+            let mut consolidator = self
+                .consolidator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let promoted = consolidator.complete_flush()?;
+            let epoch = consolidator.epoch();
+            self.completed_epoch.store(epoch, AtomicOrdering::Release);
+
+            #[cfg(any(test, feature = "fault-injection"))]
+            let suppress_waiter_notify = crate::fault_hooks::maybe_inject_drop_waiter_notify(
+                epoch,
+                GROUP_COMMIT_WAIT_PATH_MODE.as_str(),
+                GROUP_COMMIT_WAIT_PATH_MODE.notification_surface(),
+            );
+            #[cfg(not(any(test, feature = "fault-injection")))]
+            let suppress_waiter_notify = false;
+            if suppress_waiter_notify {
+                tracing::trace!(
+                    target: "fsqlite::wal::epoch_wait",
+                    wait_strategy = GROUP_COMMIT_WAIT_PATH_MODE.as_str(),
+                    published_epoch = epoch,
+                    wake_next_epoch = promoted && epoch >= target_epoch,
+                    fallback = "timeout_recheck",
+                    "suppressed direct waiter wake after completion publish"
+                );
+            }
+
+            self.signal_completed_epoch_waiters(
+                epoch,
+                promoted && epoch >= target_epoch,
+                !suppress_waiter_notify,
+            );
+            (epoch, promoted)
+        };
+        self.reclaim_epoch_metadata_if_unowned(epoch);
+        Ok((epoch, has_promoted))
+    }
+
+    /// Complete a sole-writer synchronous WAL flush started with
+    /// `GroupCommitConsolidator::try_begin_sole_sync_flush` (`bd-ih8ak` Lever 5 v7).
+    ///
+    /// Holds `self.consolidator` once to transition `Flushing -> Complete` (or
+    /// promote any pipelined peer batches to `Filling`), advances
+    /// `self.completed_epoch`, and wakes epoch waiters whenever peers arrived.
+    fn complete_sole_sync_flush(&self) -> Result<()> {
+        let mut consolidator = self
+            .consolidator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let promoted = consolidator.complete_flush()?;
+        let epoch = consolidator.epoch();
+        self.completed_epoch.store(epoch, AtomicOrdering::Release);
+        if promoted {
+            self.signal_completed_epoch_waiters(epoch, true, true);
+        }
+        drop(consolidator);
+        Ok(())
     }
 
     /// Publish a completed epoch and wake all waiters.
@@ -3122,6 +3357,7 @@ impl GroupCommitQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         failed_epochs.insert(epoch, GroupCommitEpochFailure::from_error(error));
+        self.has_failed_epochs.store(true, AtomicOrdering::Release);
         drop(failed_epochs);
         drop(guard);
         if let Err(logical_error) = self.complete_txn_attempts_not_committed(epoch) {
@@ -3163,6 +3399,7 @@ impl GroupCommitQueue {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(epoch, GroupCommitEpochFailure::from_error(error));
+            self.has_failed_epochs.store(true, AtomicOrdering::Release);
             wake_next_epoch
         };
         self.complete_txn_attempts_not_committed(epoch)?;
@@ -3783,6 +4020,7 @@ impl GroupCommitQueue {
                             failed_epoch,
                             GroupCommitEpochFailure::from_error(&FrankenError::Abort),
                         );
+                    self.has_failed_epochs.store(true, AtomicOrdering::Release);
                     failed_epoch
                 }
                 Err(error) => {
@@ -3918,6 +4156,9 @@ impl GroupCommitQueue {
     }
 
     fn observe_failed_epoch(&self, target_epoch: u64) -> Option<FrankenError> {
+        if !self.has_failed_epochs.load(AtomicOrdering::Acquire) {
+            return None;
+        }
         let failed_detail = self
             .failed_epochs
             .lock()
@@ -4446,6 +4687,63 @@ struct PendingGroupCommitRecovery<F: VfsFile + 'static> {
     resolution: Mutex<Option<PendingGroupCommitRecoveryResolution>>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_authorized_group_commit_logical_publish<F: VfsFile + 'static>(
+    cx: &Cx,
+    queue: &Arc<GroupCommitQueue>,
+    epoch: u64,
+    batches: &[TransactionFrameBatch],
+    receipt: &Arc<ParallelWalDurabilityReceipt>,
+    complete_group_pages: &[(PageNumber, &PageData)],
+    inner_arc: &Arc<Mutex<PagerInner<F>>>,
+    published: Option<&Arc<PublishedPagerState>>,
+    final_db_size: u32,
+) -> Result<()> {
+    let normalized_pager_inners = queue.complete_txn_attempts_authorized(
+        epoch,
+        batches,
+        receipt,
+        complete_group_pages,
+    )?;
+    let self_inner_identity = Arc::as_ptr(inner_arc).cast::<()>();
+    if !normalized_pager_inners.contains(&self_inner_identity) {
+        let publish_update = {
+            #[cfg(test)]
+            record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
+            let mut inner = inner_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Concurrent transactions may reserve later EOF pages while the
+            // physical writer is in flight. Never erase those reservations.
+            inner.db_size = inner.db_size.max(final_db_size);
+            let next_unallocated_page = if inner.db_size >= 2 {
+                inner.db_size.saturating_add(1)
+            } else {
+                2
+            };
+            inner.next_page = inner.next_page.max(next_unallocated_page);
+            inner.note_own_wal_commit_first_seq(receipt.certificate.commit_seq_lo);
+            inner.record_local_wal_commit_at(receipt.certificate.commit_seq_hi);
+            PublishedPagerUpdate {
+                visible_commit_seq: receipt.certificate.commit_seq_hi,
+                db_size: inner.db_size,
+                journal_mode: inner.journal_mode,
+                freelist_count: inner.freelist.len(),
+                checkpoint_active: inner.checkpoint_active,
+            }
+        };
+        if let Some(published) = published {
+            published.publish_prepared_parallel_wal_group(
+                cx,
+                publish_update,
+                complete_group_pages,
+                receipt.certificate.commit_seq_lo,
+            );
+        }
+    }
+    Ok(())
+}
+
 impl<F: VfsFile + 'static> PendingGroupCommitRecovery<F> {
     fn writes_are_terminal(&self) -> bool {
         let sidecar_terminal = self
@@ -4515,49 +4813,17 @@ impl<F: VfsFile + 'static> PendingGroupCommitRecovery<F> {
                 | PendingGroupCommitRecoveryResolution::NotCommittedPendingLogical,
             ) => unreachable!("terminal recovery states returned above"),
         };
-        let normalized_pager_inners = queue.complete_txn_attempts_authorized(
+        finish_authorized_group_commit_logical_publish(
+            cx,
+            &queue,
             self.epoch,
             &self.batches,
             &receipt,
             &complete_group_pages,
+            &self.inner,
+            self.published.as_ref(),
+            self.final_db_size,
         )?;
-        let self_inner_identity = Arc::as_ptr(&self.inner).cast::<()>();
-        if !normalized_pager_inners.contains(&self_inner_identity) {
-            let publish_update = {
-                #[cfg(test)]
-                record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
-                let mut inner = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Concurrent transactions may reserve later EOF pages while the
-                // physical writer is in flight. Never erase those reservations.
-                inner.db_size = inner.db_size.max(self.final_db_size);
-                let next_unallocated_page = if inner.db_size >= 2 {
-                    inner.db_size.saturating_add(1)
-                } else {
-                    2
-                };
-                inner.next_page = inner.next_page.max(next_unallocated_page);
-                inner.note_own_wal_commit_first_seq(receipt.certificate.commit_seq_lo);
-                inner.record_local_wal_commit_at(receipt.certificate.commit_seq_hi);
-                PublishedPagerUpdate {
-                    visible_commit_seq: receipt.certificate.commit_seq_hi,
-                    db_size: inner.db_size,
-                    journal_mode: inner.journal_mode,
-                    freelist_count: inner.freelist.len(),
-                    checkpoint_active: inner.checkpoint_active,
-                }
-            };
-            if let Some(published) = self.published.as_ref() {
-                published.publish_prepared_parallel_wal_group(
-                    cx,
-                    publish_update,
-                    &complete_group_pages,
-                    receipt.certificate.commit_seq_lo,
-                );
-            }
-        }
         *self
             .resolution
             .lock()
@@ -4701,7 +4967,7 @@ impl GroupCommitPhysicalLockWindow {
         {
             return None;
         }
-        coordination.physical_lock_windows.insert(handle_key);
+        coordination.physical_lock_windows.push(handle_key);
         drop(coordination);
         Some(Self {
             queue: Arc::clone(queue),
@@ -4737,7 +5003,13 @@ impl GroupCommitPhysicalLockWindow {
             .external_lock_coordination
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !coordination.physical_lock_windows.remove(&self.handle_key) {
+        if let Some(pos) = coordination
+            .physical_lock_windows
+            .iter()
+            .position(|key| *key == self.handle_key)
+        {
+            coordination.physical_lock_windows.swap_remove(pos);
+        } else {
             tracing::error!(
                 handle_key = self.handle_key.0,
                 "group-commit physical lock window released without ownership"
@@ -4772,7 +5044,7 @@ impl GroupCommitLogicalExitClaim {
         {
             return None;
         }
-        coordination.logical_exit_in_flight.insert(handle_key);
+        coordination.logical_exit_in_flight.push(handle_key);
         drop(coordination);
         Some(Self {
             queue: Arc::clone(queue),
@@ -4808,7 +5080,13 @@ impl GroupCommitLogicalExitClaim {
             .external_lock_coordination
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !coordination.logical_exit_in_flight.remove(&self.handle_key) {
+        if let Some(pos) = coordination
+            .logical_exit_in_flight
+            .iter()
+            .position(|key| *key == self.handle_key)
+        {
+            coordination.logical_exit_in_flight.swap_remove(pos);
+        } else {
             tracing::error!(
                 handle_key = self.handle_key.0,
                 "group-commit logical exit claim released without ownership"
@@ -4890,6 +5168,11 @@ struct NativeReaderAttempt {
     /// attachment was held when the admission read the header, so this
     /// process can vouch for it (see `WalRefreshSignature`).
     main_wal_lifetime_held: bool,
+    /// Region 0 mapped and `fstat`-validated (`bd-7do1d`) during `BEGIN`
+    /// reader admission while `WAL_DMS_LOCK` + `WAL_READ_LOCK` remain
+    /// continuously held (`bd-ih8ak` Lever 5). Cleared if the claim is
+    /// restored or released.
+    region_zero: Option<fsqlite_vfs::ShmRegion>,
     /// WAL begin conflict snapshot + page index captured under the already-held
     /// `wal_backend` write guard in `try_bind_runtime_native_reader`, valid so
     /// long as `refresh_committed_state_unless_unchanged` skips full reload
@@ -4941,6 +5224,7 @@ impl NativeReaderAttempt {
             self.claim = None;
         }
         self.validated = None;
+        self.region_zero = None;
         Ok(())
     }
 }
@@ -5940,7 +6224,7 @@ type SharedDbFile<F> = Arc<AsyncRwLock<F>>;
 type LocalPagerFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
 
 type CachedWalIndexHeaderSlot = Arc<
-    parking_lot::Mutex<
+    fsqlite_types::sync_primitives::Mutex<
         Option<(
             fsqlite_wal::wal_index::WalIndexHdr,
             [u8; fsqlite_wal::wal_index::WAL_INDEX_HDR_BYTES],
@@ -6048,17 +6332,37 @@ impl<F: VfsFile> WalIndexShmSource<F> {
         &self,
         region: &fsqlite_vfs::ShmRegion,
     ) -> Result<Option<fsqlite_wal::wal_index::WalIndexHdr>> {
+        Ok(self
+            .read_shared_wal_index_header_cached_with_bytes(region)?
+            .map(|(header, _)| header))
+    }
+
+    /// Like [`Self::read_shared_wal_index_header_cached`], also returning the
+    /// validated 48-byte serialized representation so callers like
+    /// `revalidate_shared_wal_index_reader_with_bytes` skip re-encoding
+    /// (`bd-ih8ak` Lever 5 v4).
+    pub fn read_shared_wal_index_header_cached_with_bytes(
+        &self,
+        region: &fsqlite_vfs::ShmRegion,
+    ) -> Result<
+        Option<(
+            fsqlite_wal::wal_index::WalIndexHdr,
+            [u8; fsqlite_wal::wal_index::WAL_INDEX_HDR_BYTES],
+        )>,
+    > {
         let cached = *self.cached_wal_index_header.lock();
         if let Some((header, bytes)) = cached
             && fsqlite_wal::wal_index::shared_wal_index_header_matches_bytes(region, &bytes)?
         {
-            return Ok(Some(header));
+            return Ok(Some((header, bytes)));
         }
         let live = fsqlite_wal::wal_index::read_shared_wal_index_header(region)?;
         if let Some(header) = live {
-            *self.cached_wal_index_header.lock() = Some((header, header.to_bytes()));
+            let bytes = header.to_bytes();
+            *self.cached_wal_index_header.lock() = Some((header, bytes));
+            return Ok(Some((header, bytes)));
         }
-        Ok(live)
+        Ok(None)
     }
 }
 
@@ -6114,16 +6418,44 @@ impl<F: VfsFile + 'static> WalIndexShmSource<F> {
         owner: &mut BeginExternalLockState<F>,
         maximum_frame: u32,
     ) -> Result<(u32, u32, bool)> {
-        use fsqlite_vfs::shm::{
-            SHM_READ_MARK_OFFSET, WAL_NREADER, WAL_READ_LOCK_BASE,
-        };
-        use fsqlite_wal::wal_index::read_shared_wal_index_read_mark;
+        use fsqlite_vfs::shm::SHM_READ_MARK_OFFSET;
+
+        let mut mark_bytes = [0_u8; 16];
+        region.atomic_copy_u32_ne(
+            SHM_READ_MARK_OFFSET + 4,
+            &mut mark_bytes,
+            AtomicOrdering::Acquire,
+        )?;
+        let preloaded_marks = [
+            u32::from_ne_bytes([mark_bytes[0], mark_bytes[1], mark_bytes[2], mark_bytes[3]]),
+            u32::from_ne_bytes([mark_bytes[4], mark_bytes[5], mark_bytes[6], mark_bytes[7]]),
+            u32::from_ne_bytes([mark_bytes[8], mark_bytes[9], mark_bytes[10], mark_bytes[11]]),
+            u32::from_ne_bytes([
+                mark_bytes[12],
+                mark_bytes[13],
+                mark_bytes[14],
+                mark_bytes[15],
+            ]),
+        ];
+        self.select_reader_mark_with_marks(cx, file, region, owner, maximum_frame, preloaded_marks)
+    }
+
+    fn select_reader_mark_with_marks(
+        &self,
+        cx: &Cx,
+        file: &mut F,
+        region: &fsqlite_vfs::ShmRegion,
+        owner: &mut BeginExternalLockState<F>,
+        maximum_frame: u32,
+        preloaded_marks: [u32; 4],
+    ) -> Result<(u32, u32, bool)> {
+        use fsqlite_vfs::shm::{SHM_READ_MARK_OFFSET, WAL_NREADER, WAL_READ_LOCK_BASE};
 
         let mut selected = None;
         let mut selected_mark = 0;
         let mut shared_already_held = false;
-        for slot in 1..WAL_NREADER {
-            let mark = read_shared_wal_index_read_mark(region, slot)?;
+        for (idx, mark) in preloaded_marks.into_iter().enumerate() {
+            let slot = u32::try_from(idx + 1).expect("reader slot fits u32");
             if mark != u32::MAX && selected_mark <= mark && mark <= maximum_frame {
                 selected = Some(slot);
                 selected_mark = mark;
@@ -6377,7 +6709,7 @@ impl<F: VfsFile + 'static> WalIndexShmSource<F> {
         use fsqlite_vfs::shm::{SQLITE_SHM_LOCK, SQLITE_SHM_SHARED, WAL_READ_LOCK_BASE};
         use fsqlite_wal::wal_index::{
             WAL_INDEX_HDR_BYTES, read_shared_wal_index_header,
-            revalidate_shared_wal_index_reader, shared_wal_index_header_is_torn,
+            revalidate_shared_wal_index_reader_with_bytes, shared_wal_index_header_is_torn,
         };
         use NativeReaderAdmission::{Admitted, Retry};
 
@@ -6415,7 +6747,12 @@ impl<F: VfsFile + 'static> WalIndexShmSource<F> {
             }
             Err(error) => return Err(error),
         };
-        let Some(header) = self.read_shared_wal_index_header_cached(&region)? else {
+        if let Some(reader) = owner.native_reader.as_mut()
+            && reader.main_wal_lifetime_held
+        {
+            reader.region_zero = Some(region.clone());
+        }
+        let Some((header, header_bytes)) = self.read_shared_wal_index_header_cached_with_bytes(&region)? else {
             let invalid = Ok(WalNativeReadOutcome::RecoveryRequired(
                 WalNativeRecoveryReason::SharedHeaderInvalid,
             ));
@@ -6431,7 +6768,27 @@ impl<F: VfsFile + 'static> WalIndexShmSource<F> {
                 Admitted(invalid?)
             });
         };
-        let backfilled = region.atomic_load_u32_ne(2 * WAL_INDEX_HDR_BYTES, AtomicOrdering::Acquire)?;
+        // Read `nBackfill` (offset 96) and `aReadMark[0..5]` (offsets 100..120)
+        // under one SHM backing lock instead of five separate atomic word loads
+        // (`bd-ih8ak` Lever 5 v4).
+        let mut ckpt_words = [0_u8; 24];
+        region.atomic_copy_u32_ne(
+            2 * WAL_INDEX_HDR_BYTES,
+            &mut ckpt_words,
+            AtomicOrdering::Acquire,
+        )?;
+        let backfilled = u32::from_ne_bytes([
+            ckpt_words[0],
+            ckpt_words[1],
+            ckpt_words[2],
+            ckpt_words[3],
+        ]);
+        let preloaded_marks = [
+            u32::from_ne_bytes([ckpt_words[8], ckpt_words[9], ckpt_words[10], ckpt_words[11]]),
+            u32::from_ne_bytes([ckpt_words[12], ckpt_words[13], ckpt_words[14], ckpt_words[15]]),
+            u32::from_ne_bytes([ckpt_words[16], ckpt_words[17], ckpt_words[18], ckpt_words[19]]),
+            u32::from_ne_bytes([ckpt_words[20], ckpt_words[21], ckpt_words[22], ckpt_words[23]]),
+        ];
         // A read-only opener cannot publish a new nonzero read mark after
         // TRUNCATE has retired them all. An empty, fully backfilled snapshot
         // has no WAL pages: slot zero protects its actual main-file authority.
@@ -6452,12 +6809,13 @@ impl<F: VfsFile + 'static> WalIndexShmSource<F> {
         let (slot, read_mark) = match database_slot {
             Some(slot) => (slot, 0),
             None => {
-                let (slot, mark, shared_already_held) = match self.select_reader_mark(
+                let (slot, mark, shared_already_held) = match self.select_reader_mark_with_marks(
                     cx,
                     &mut *file,
                     &region,
                     owner,
                     header.mx_frame,
+                    preloaded_marks,
                 ) {
                     Ok(selection) => selection,
                     // GH#430: readers only publish marks at or below the
@@ -6507,7 +6865,13 @@ impl<F: VfsFile + 'static> WalIndexShmSource<F> {
             });
         drop(file);
         // The publication or mark moved after the claim: WAL_RETRY.
-        let Some(boundary) = revalidate_shared_wal_index_reader(&region, &header, slot, read_mark)? else {
+        let Some(boundary) = revalidate_shared_wal_index_reader_with_bytes(
+            &region,
+            &header,
+            &header_bytes,
+            slot,
+            read_mark,
+        )? else {
             return Ok(Retry { exhausted: Err(FrankenError::BusyRecovery), torn_header: false });
         };
         owner.native_reader.as_mut().expect("shared reader owner").validated =
@@ -6562,71 +6926,440 @@ fn shared_db_file_key<F>(file: &SharedDbFile<F>) -> SharedDbFileKey {
     SharedDbFileKey(Arc::as_ptr(file).cast::<()>() as usize)
 }
 
-async fn async_rwlock_read<'a, T>(
-    lock: &'a AsyncRwLock<T>,
-    cx: &Cx,
-    label: &str,
-) -> Result<asupersync::sync::RwLockReadGuard<'a, T>> {
-    // The native fast path delegates cancellation to the attached native cx's
-    // own `checkpoint()`, which does NOT observe the wrapper's `mask_depth`.
-    // Inside a masked section (a mandatory post-commit rebind, or a caller that
-    // has masked cancellation across a critical read) the acquire must still
-    // complete even if the attached native cx is cancelled, so skip the native
-    // fast path and fall through to the mask-aware loop below, whose
-    // `cx.checkpoint()` honors the mask.
-    #[cfg(feature = "native")]
-    if cx.mask_depth() == 0 {
-        if !cx.is_cancel_requested()
-            && cx.attached_native_cx_allows_uncontended_lock()
-            && let Ok(guard) = lock.try_read()
-        {
-            return Ok(guard);
-        }
-        if let Some(native_cx) = cx.attached_native_cx() {
-            return await_pager_admission(cx, Some(&native_cx), lock.read(&native_cx))
-                .await?
-                .map_err(|error| match error {
-                    asupersync::sync::RwLockError::Cancelled => FrankenError::Abort,
-                    error => FrankenError::internal(format!("{label} read lock failed: {error}")),
-                });
+/// Lightweight, `#![forbid(unsafe_code)]`, writer-preferring async RwLock for
+/// internal pager handles (`WalBackendHandle`, `SharedDbFile<F>`).
+///
+/// Replaces `asupersync::sync::RwLock` on private pager handles (`bd-ih8ak`
+/// Lever 4): avoids per-acquire/release TLS causality bookkeeping (~96 Ir/pair
+/// across ~60 pairs/txn) while preserving full concurrent reads, exclusive
+/// `DerefMut` via unique `Arc::get_mut`, writer-preference fairness, and
+/// cancel-safe waker wakeup on guard or waiting-writer drop.
+struct FastAsyncRwLockState<T> {
+    value: Option<Arc<T>>,
+    readers: usize,
+    writer_active: bool,
+    writers_waiting: usize,
+    next_waiter_id: u64,
+    waiters: smallvec::SmallVec<[(u64, std::task::Waker); 4]>,
+}
+
+pub struct FastAsyncRwLock<T> {
+    state: fsqlite_types::sync_primitives::Mutex<FastAsyncRwLockState<T>>,
+}
+
+type AsyncRwLock<T> = FastAsyncRwLock<T>;
+
+impl<T> std::fmt::Debug for FastAsyncRwLock<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock();
+        f.debug_struct("FastAsyncRwLock")
+            .field("readers", &state.readers)
+            .field("writer_active", &state.writer_active)
+            .field("writers_waiting", &state.writers_waiting)
+            .finish()
+    }
+}
+
+impl<T> FastAsyncRwLock<T> {
+    fn new(value: T) -> Self {
+        Self {
+            state: fsqlite_types::sync_primitives::Mutex::new(FastAsyncRwLockState {
+                value: Some(Arc::new(value)),
+                readers: 0,
+                writer_active: false,
+                writers_waiting: 0,
+                next_waiter_id: 0,
+                waiters: smallvec::SmallVec::new(),
+            }),
         }
     }
 
-    loop {
-        cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-        match lock.try_read() {
-            Ok(guard) => return Ok(guard),
-            Err(asupersync::sync::TryReadError::Locked) => {
-                asupersync::runtime::yield_now().await;
+    fn with_name(_name: &'static str, value: T) -> Self {
+        Self::new(value)
+    }
+
+    #[inline]
+    fn try_read(
+        &self,
+    ) -> std::result::Result<FastAsyncRwLockReadGuard<'_, T>, asupersync::sync::TryReadError> {
+        let mut state = self.state.lock();
+        if state.writer_active || state.writers_waiting > 0 {
+            return Err(asupersync::sync::TryReadError::Locked);
+        }
+        state.readers += 1;
+        let value = Arc::clone(
+            state
+                .value
+                .as_ref()
+                .expect("FastAsyncRwLock value must be present when no writer is active"),
+        );
+        Ok(FastAsyncRwLockReadGuard {
+            lock: self,
+            value: Some(value),
+        })
+    }
+
+    #[inline]
+    fn try_write(
+        &self,
+    ) -> std::result::Result<FastAsyncRwLockWriteGuard<'_, T>, asupersync::sync::TryWriteError> {
+        let mut state = self.state.lock();
+        if state.writer_active || state.readers > 0 {
+            return Err(asupersync::sync::TryWriteError::Locked);
+        }
+        state.writer_active = true;
+        let value = state
+            .value
+            .take()
+            .expect("FastAsyncRwLock value must be present when unheld");
+        Ok(FastAsyncRwLockWriteGuard {
+            lock: self,
+            value: Some(value),
+        })
+    }
+
+    fn read_wait(&self) -> FastAsyncRwLockReadFuture<'_, T> {
+        FastAsyncRwLockReadFuture {
+            lock: self,
+            waiter_id: None,
+        }
+    }
+
+    fn write_wait(&self) -> FastAsyncRwLockWriteFuture<'_, T> {
+        FastAsyncRwLockWriteFuture {
+            lock: self,
+            waiter_id: None,
+            counted_waiting: false,
+        }
+    }
+}
+
+struct FastAsyncRwLockReadGuard<'a, T> {
+    lock: &'a FastAsyncRwLock<T>,
+    value: Option<Arc<T>>,
+}
+
+impl<T> std::ops::Deref for FastAsyncRwLockReadGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.value
+            .as_deref()
+            .expect("FastAsyncRwLockReadGuard holds live Arc until Drop")
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wake_fast_async_rwlock_waiters<T>(
+    mut state: fsqlite_types::sync_primitives::MutexGuard<'_, FastAsyncRwLockState<T>>,
+) {
+    let wakers: smallvec::SmallVec<[std::task::Waker; 4]> =
+        state.waiters.drain(..).map(|(_, waker)| waker).collect();
+    drop(state);
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+impl<T> Drop for FastAsyncRwLockReadGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // Release this guard's Arc clone BEFORE decrementing `readers` so that
+        // any writer observing `readers == 0` under `state.lock()` is
+        // guaranteed `Arc::strong_count == 1` (happens-before via Arc::drop
+        // Release + Mutex unlock Release -> Mutex lock Acquire).
+        drop(self.value.take());
+        let mut state = self.lock.state.lock();
+        state.readers -= 1;
+        if state.readers == 0 && !state.waiters.is_empty() {
+            wake_fast_async_rwlock_waiters(state);
+        }
+    }
+}
+
+struct FastAsyncRwLockWriteGuard<'a, T> {
+    lock: &'a FastAsyncRwLock<T>,
+    value: Option<Arc<T>>,
+}
+
+impl<T> std::ops::Deref for FastAsyncRwLockWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.value
+            .as_deref()
+            .expect("FastAsyncRwLockWriteGuard holds live Arc until Drop")
+    }
+}
+
+impl<T> std::ops::DerefMut for FastAsyncRwLockWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::get_mut(
+            self.value
+                .as_mut()
+                .expect("FastAsyncRwLockWriteGuard holds live Arc until Drop"),
+        )
+        .expect("FastAsyncRwLock exclusive write guard owns sole Arc reference")
+    }
+}
+
+impl<T> Drop for FastAsyncRwLockWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let mut state = self.lock.state.lock();
+        state.value = self.value.take();
+        state.writer_active = false;
+        if !state.waiters.is_empty() {
+            wake_fast_async_rwlock_waiters(state);
+        }
+    }
+}
+
+struct FastAsyncRwLockReadFuture<'a, T> {
+    lock: &'a FastAsyncRwLock<T>,
+    waiter_id: Option<u64>,
+}
+
+impl<'a, T> std::future::Future for FastAsyncRwLockReadFuture<'a, T> {
+    type Output = FastAsyncRwLockReadGuard<'a, T>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = self.lock.state.lock();
+        if !state.writer_active && state.writers_waiting == 0 {
+            if let Some(id) = self.waiter_id.take()
+                && let Some(pos) = state.waiters.iter().position(|(wid, _)| *wid == id)
+            {
+                state.waiters.swap_remove(pos);
             }
-            Err(asupersync::sync::TryReadError::Poisoned) => {
-                return Err(FrankenError::internal(format!(
-                    "{label} read lock failed: rwlock poisoned"
-                )));
+            state.readers += 1;
+            let value = Arc::clone(
+                state
+                    .value
+                    .as_ref()
+                    .expect("FastAsyncRwLock value must be present when no writer is active"),
+            );
+            return std::task::Poll::Ready(FastAsyncRwLockReadGuard {
+                lock: self.lock,
+                value: Some(value),
+            });
+        }
+        let waker = cx.waker();
+        if let Some(id) = self.waiter_id {
+            if let Some((_, slot)) = state.waiters.iter_mut().find(|(wid, _)| *wid == id) {
+                slot.clone_from(waker);
+            } else {
+                state.waiters.push((id, waker.clone()));
+            }
+        } else {
+            let id = state.next_waiter_id;
+            state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+            self.waiter_id = Some(id);
+            state.waiters.push((id, waker.clone()));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl<T> Drop for FastAsyncRwLockReadFuture<'_, T> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut state = self.lock.state.lock();
+            if let Some(pos) = state.waiters.iter().position(|(wid, _)| *wid == id) {
+                state.waiters.swap_remove(pos);
             }
         }
     }
 }
 
+struct FastAsyncRwLockWriteFuture<'a, T> {
+    lock: &'a FastAsyncRwLock<T>,
+    waiter_id: Option<u64>,
+    counted_waiting: bool,
+}
+
+impl<'a, T> std::future::Future for FastAsyncRwLockWriteFuture<'a, T> {
+    type Output = FastAsyncRwLockWriteGuard<'a, T>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = self.lock.state.lock();
+        if !state.writer_active && state.readers == 0 {
+            if self.counted_waiting {
+                state.writers_waiting -= 1;
+                self.counted_waiting = false;
+            }
+            if let Some(id) = self.waiter_id.take()
+                && let Some(pos) = state.waiters.iter().position(|(wid, _)| *wid == id)
+            {
+                state.waiters.swap_remove(pos);
+            }
+            state.writer_active = true;
+            let value = state
+                .value
+                .take()
+                .expect("FastAsyncRwLock value must be present when unheld");
+            return std::task::Poll::Ready(FastAsyncRwLockWriteGuard {
+                lock: self.lock,
+                value: Some(value),
+            });
+        }
+        if !self.counted_waiting {
+            state.writers_waiting += 1;
+            self.counted_waiting = true;
+        }
+        let waker = cx.waker();
+        if let Some(id) = self.waiter_id {
+            if let Some((_, slot)) = state.waiters.iter_mut().find(|(wid, _)| *wid == id) {
+                slot.clone_from(waker);
+            } else {
+                state.waiters.push((id, waker.clone()));
+            }
+        } else {
+            let id = state.next_waiter_id;
+            state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+            self.waiter_id = Some(id);
+            state.waiters.push((id, waker.clone()));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl<T> Drop for FastAsyncRwLockWriteFuture<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.counted_waiting || self.waiter_id.is_some() {
+            let mut state = self.lock.state.lock();
+            if let Some(id) = self.waiter_id.take()
+                && let Some(pos) = state.waiters.iter().position(|(wid, _)| *wid == id)
+            {
+                state.waiters.swap_remove(pos);
+            }
+            if self.counted_waiting {
+                state.writers_waiting -= 1;
+                self.counted_waiting = false;
+                if !state.writer_active
+                    && state.writers_waiting == 0
+                    && !state.waiters.is_empty()
+                {
+                    wake_fast_async_rwlock_waiters(state);
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn async_rwlock_read_contended<'a, T>(
+    lock: &'a AsyncRwLock<T>,
+    cx: &Cx,
+) -> Result<FastAsyncRwLockReadGuard<'a, T>> {
+    #[cfg(feature = "native")]
+    if cx.mask_depth() == 0
+        && let Some(native_cx) = cx.attached_native_cx()
+    {
+        if native_cx.checkpoint().is_err() || cx.checkpoint().is_err() {
+            return Err(FrankenError::Abort);
+        }
+        if let Ok(guard) = lock.try_read() {
+            return Ok(guard);
+        }
+        return await_pager_admission(cx, Some(&native_cx), lock.read_wait()).await;
+    }
+
+    if cx.mask_depth() == 0 {
+        cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        if let Ok(guard) = lock.try_read() {
+            return Ok(guard);
+        }
+        return await_pager_admission(cx, None, lock.read_wait()).await;
+    }
+
+    if let Ok(guard) = lock.try_read() {
+        return Ok(guard);
+    }
+    Ok(lock.read_wait().await)
+}
+
+type BoxedRwLockFuture<'f, G> = std::pin::Pin<Box<dyn Future<Output = Result<G>> + Send + 'f>>;
+
+struct FastAsyncRwLockReadAcquire<'a, 'f, T: Send + Sync> {
+    lock: &'a AsyncRwLock<T>,
+    cx: &'f Cx,
+    contended: Option<BoxedRwLockFuture<'f, FastAsyncRwLockReadGuard<'a, T>>>,
+}
+
+impl<'a, 'f, T: Send + Sync> Future for FastAsyncRwLockReadAcquire<'a, 'f, T>
+where
+    'a: 'f,
+{
+    type Output = Result<FastAsyncRwLockReadGuard<'a, T>>;
+
+    #[inline]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        task_cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(contended) = this.contended.as_mut() {
+            return contended.as_mut().poll(task_cx);
+        }
+        // Masked contexts bypass cancellation checkpoints (`bd-ih8ak` Lever 5 v6),
+        // so try the lock directly without boxing the contended coroutine.
+        if this.cx.mask_depth() != 0 {
+            if let Ok(guard) = this.lock.try_read() {
+                return std::task::Poll::Ready(Ok(guard));
+            }
+        } else {
+            #[cfg(feature = "native")]
+            if !this.cx.is_cancel_requested()
+                && this.cx.attached_native_cx_allows_uncontended_lock()
+                && let Ok(guard) = this.lock.try_read()
+            {
+                return std::task::Poll::Ready(Ok(guard));
+            }
+        }
+        let lock = this.lock;
+        let cx = this.cx;
+        let contended = this
+            .contended
+            .insert(Box::pin(async_rwlock_read_contended(lock, cx)));
+        contended.as_mut().poll(task_cx)
+    }
+}
+
+#[inline]
+fn async_rwlock_read<'a, 'f, T: Send + Sync>(
+    lock: &'a AsyncRwLock<T>,
+    cx: &'f Cx,
+    _label: &str,
+) -> FastAsyncRwLockReadAcquire<'a, 'f, T>
+where
+    'a: 'f,
+{
+    FastAsyncRwLockReadAcquire {
+        lock,
+        cx,
+        contended: None,
+    }
+}
+
 /// [`async_rwlock_read`] for the lock a page read takes: free on almost every
 /// call and taken once per page (bd-w4pr1.13.14).
-///
-/// When the section is not masked, no cancellation is published and the lock
-/// is free, take it with `try_read` instead of building the native read
-/// future. That future's first poll runs a full native checkpoint (a clock
-/// read and a budget snapshot) before it looks at the lock. The cursor that
-/// asked for the page already runs that checkpoint on its own schedule
-/// (`observe_cursor_cancellation`), and this path checks the same two
-/// published flags [`await_pager_admission`] checks before an uncontended
-/// acquisition. `try_read` admits a reader under the rule of the future's
-/// first poll: no active writer and none waiting. Everything else (a
-/// published cancellation, a masked section, no native context, a held or
-/// poisoned lock) takes [`async_rwlock_read`] unchanged.
-async fn async_rwlock_read_for_page<'a, T>(
+async fn async_rwlock_read_for_page<'a, T: Send + Sync>(
     lock: &'a AsyncRwLock<T>,
     cx: &Cx,
     label: &str,
-) -> Result<asupersync::sync::RwLockReadGuard<'a, T>> {
+) -> Result<FastAsyncRwLockReadGuard<'a, T>> {
     #[cfg(feature = "native")]
     if cx.mask_depth() == 0
         && !cx.is_cancel_requested()
@@ -6638,60 +7371,120 @@ async fn async_rwlock_read_for_page<'a, T>(
     async_rwlock_read(lock, cx, label).await
 }
 
-async fn async_rwlock_write<'a, T>(
+#[cold]
+#[inline(never)]
+async fn async_rwlock_write_contended<'a, T>(
     lock: &'a AsyncRwLock<T>,
     cx: &Cx,
-    label: &str,
-) -> Result<asupersync::sync::RwLockWriteGuard<'a, T>> {
-    // See `async_rwlock_read`: the native fast path bypasses the wrapper's
-    // `mask_depth`, so a masked acquisition must fall through to the mask-aware
-    // loop below to complete under a cancelled-but-masked context.
+) -> Result<FastAsyncRwLockWriteGuard<'a, T>> {
     #[cfg(feature = "native")]
-    if cx.mask_depth() == 0 {
-        if !cx.is_cancel_requested()
-            && cx.attached_native_cx_allows_uncontended_lock()
-            && let Ok(guard) = lock.try_write()
-        {
+    if cx.mask_depth() == 0
+        && let Some(native_cx) = cx.attached_native_cx()
+    {
+        if native_cx.checkpoint().is_err() || cx.checkpoint().is_err() {
+            return Err(FrankenError::Abort);
+        }
+        if let Ok(guard) = lock.try_write() {
             return Ok(guard);
         }
-        if let Some(native_cx) = cx.attached_native_cx() {
-            return await_pager_admission(cx, Some(&native_cx), lock.write(&native_cx))
-                .await?
-                .map_err(|error| match error {
-                    asupersync::sync::RwLockError::Cancelled => FrankenError::Abort,
-                    error => FrankenError::internal(format!("{label} write lock failed: {error}")),
-                });
-        }
+        return await_pager_admission(cx, Some(&native_cx), lock.write_wait()).await;
     }
 
-    loop {
+    if cx.mask_depth() == 0 {
         cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-        match lock.try_write() {
-            Ok(guard) => return Ok(guard),
-            Err(asupersync::sync::TryWriteError::Locked) => {
-                asupersync::runtime::yield_now().await;
+        if let Ok(guard) = lock.try_write() {
+            return Ok(guard);
+        }
+        return await_pager_admission(cx, None, lock.write_wait()).await;
+    }
+
+    if let Ok(guard) = lock.try_write() {
+        return Ok(guard);
+    }
+    Ok(lock.write_wait().await)
+}
+
+struct FastAsyncRwLockWriteAcquire<'a, 'f, T: Send + Sync> {
+    lock: &'a AsyncRwLock<T>,
+    cx: &'f Cx,
+    contended: Option<BoxedRwLockFuture<'f, FastAsyncRwLockWriteGuard<'a, T>>>,
+}
+
+impl<'a, 'f, T: Send + Sync> Future for FastAsyncRwLockWriteAcquire<'a, 'f, T>
+where
+    'a: 'f,
+{
+    type Output = Result<FastAsyncRwLockWriteGuard<'a, T>>;
+
+    #[inline]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        task_cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(contended) = this.contended.as_mut() {
+            return contended.as_mut().poll(task_cx);
+        }
+        // Masked contexts bypass cancellation checkpoints (`bd-ih8ak` Lever 5 v6),
+        // so try the lock directly without boxing the contended coroutine.
+        if this.cx.mask_depth() != 0 {
+            if let Ok(guard) = this.lock.try_write() {
+                return std::task::Poll::Ready(Ok(guard));
             }
-            Err(asupersync::sync::TryWriteError::Poisoned) => {
-                return Err(FrankenError::internal(format!(
-                    "{label} write lock failed: rwlock poisoned"
-                )));
+        } else {
+            #[cfg(feature = "native")]
+            if !this.cx.is_cancel_requested()
+                && this.cx.attached_native_cx_allows_uncontended_lock()
+                && let Ok(guard) = this.lock.try_write()
+            {
+                return std::task::Poll::Ready(Ok(guard));
             }
         }
+        let lock = this.lock;
+        let cx = this.cx;
+        let contended = this
+            .contended
+            .insert(Box::pin(async_rwlock_write_contended(lock, cx)));
+        contended.as_mut().poll(task_cx)
     }
 }
 
-async fn shared_db_file_read<'a, F: VfsFile>(
-    file: &'a SharedDbFile<F>,
-    cx: &Cx,
-) -> Result<asupersync::sync::RwLockReadGuard<'a, F>> {
-    async_rwlock_read(file, cx, "database-file").await
+#[inline]
+fn async_rwlock_write<'a, 'f, T: Send + Sync>(
+    lock: &'a AsyncRwLock<T>,
+    cx: &'f Cx,
+    _label: &str,
+) -> FastAsyncRwLockWriteAcquire<'a, 'f, T>
+where
+    'a: 'f,
+{
+    FastAsyncRwLockWriteAcquire {
+        lock,
+        cx,
+        contended: None,
+    }
 }
 
-async fn shared_db_file_write<'a, F: VfsFile>(
+#[inline]
+fn shared_db_file_read<'a, 'f, F: VfsFile>(
     file: &'a SharedDbFile<F>,
-    cx: &Cx,
-) -> Result<asupersync::sync::RwLockWriteGuard<'a, F>> {
-    async_rwlock_write(file, cx, "database-file").await
+    cx: &'f Cx,
+) -> FastAsyncRwLockReadAcquire<'a, 'f, F>
+where
+    'a: 'f,
+{
+    async_rwlock_read(file, cx, "database-file")
+}
+
+#[inline]
+fn shared_db_file_write<'a, 'f, F: VfsFile>(
+    file: &'a SharedDbFile<F>,
+    cx: &'f Cx,
+) -> FastAsyncRwLockWriteAcquire<'a, 'f, F>
+where
+    'a: 'f,
+{
+    async_rwlock_write(file, cx, "database-file")
 }
 
 /// Read a single full database page, decrypting in place when `page_cipher` is active.
@@ -6838,7 +7631,7 @@ async fn cipher_write_page_batch<F: VfsFile>(
 async fn shared_db_file_write_within_budget<'a, F: VfsFile>(
     file: &'a SharedDbFile<F>,
     cx: &Cx,
-) -> Result<asupersync::sync::RwLockWriteGuard<'a, F>> {
+) -> Result<FastAsyncRwLockWriteGuard<'a, F>> {
     let Some(budget) = cx.busy_wait_budget() else {
         return shared_db_file_write(file, cx).await;
     };
@@ -9609,6 +10402,47 @@ where
     }
 }
 
+/// Like [`with_main_shared_lock`], except `operation` returns `(value, promote_wal_lifetime)`.
+/// When `promote_wal_lifetime` is `true`, promotes the still-held `SHARED` lock
+/// directly into the file handle's WAL-lifetime read claim before restoring the
+/// snapshot attempt (`bd-w4pr1.13.10`).
+async fn with_main_shared_lock_promoting_wal_lifetime<F, S, T>(
+    cx: &Cx,
+    queue: &Arc<GroupCommitQueue>,
+    db_file: &SharedDbFile<F>,
+    state: &mut S,
+    operation: impl for<'a> FnOnce(&'a Cx, &'a F, &'a mut S) -> LocalPagerFuture<'a, (T, bool)>,
+) -> Result<T>
+where
+    F: VfsFile + 'static,
+{
+    let mut attempt = BeginExternalLockState::new(queue, Arc::clone(db_file), cx);
+    attempt.acquire_snapshot(cx).await?;
+    let file = shared_db_file_read(db_file, cx).await?;
+    let operation_result = operation(cx, &*file, state).await;
+    drop(file);
+    let operation_result = match operation_result {
+        Ok((value, true)) => {
+            let mut file = shared_db_file_write(db_file, cx).await?;
+            match file.promote_held_shared_to_wal_lifetime_claim() {
+                Ok(_) => Ok(value),
+                Err(error) => Err(error),
+            }
+        }
+        Ok((value, false)) => Ok(value),
+        Err(error) => Err(error),
+    };
+    let unlock_result = attempt.restore().await;
+    drop(attempt);
+    match (operation_result, unlock_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(operation_error), Err(unlock_error)) => Err(FrankenError::internal(format!(
+            "database snapshot failed and could not release the main-file SHARED lock: operation={operation_error}; unlock={unlock_error}"
+        ))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Immutable committed-state snapshot (bd-db300.5.3.3.1 / Card 1: M6)
 // ---------------------------------------------------------------------------
@@ -9650,6 +10484,31 @@ impl PagerCommittedSnapshot {
             writer_active: inner.writer_active,
             db_file_size_bytes: inner.committed_db_file_size_bytes,
         }
+    }
+}
+
+/// Publish a committed-state snapshot into `slot` without allocating a fresh
+/// `Arc` when no reader retained a clone of the prior snapshot (`Arc::get_mut`
+/// succeeds) or when the snapshot values are unchanged (`bd-ih8ak` Lever 5 v6).
+///
+/// Whenever any reader holds a retained `Arc<PagerCommittedSnapshot>`,
+/// `Arc::get_mut` returns `None` and this swaps in a fresh `Arc`, preserving
+/// immutable reader snapshots and exact `Arc::strong_count` semantics.
+#[inline]
+fn publish_committed_snapshot_into_slot(
+    slot: &RwLock<Arc<PagerCommittedSnapshot>>,
+    next: PagerCommittedSnapshot,
+) {
+    let mut guard = slot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if **guard == next {
+        return;
+    }
+    if let Some(existing) = Arc::get_mut(&mut *guard) {
+        *existing = next;
+    } else {
+        *guard = Arc::new(next);
     }
 }
 
@@ -9728,6 +10587,9 @@ async fn observe_wal_refresh_signature<V: Vfs>(
 struct BeginSignatureObservation {
     /// The `-wal` path's identity, for the WAL backend's path check.
     wal_identity: FileIdentity,
+    /// Optional `-wal` file size returned by the same `stat` syscall
+    /// (`bd-w4pr1.13.10`).
+    wal_size: Option<u64>,
 }
 
 /// bd-sz9j5: a joiner of a live namespace generation takes its WAL-lifetime
@@ -9863,11 +10725,18 @@ struct OwnFlushPublication {
 /// commit marker is the flush's own publication, and the size that marker and
 /// its certificate carry is `certified_db_size`. This holds for a flush of any
 /// number of batches, with or without a prior signature.
+///
+/// bd-w4pr1.7: the floor is also published to `queue` for every connection
+/// of the process, unless `shares_floor` is false (a flush that shrank or
+/// replaced the image, whose own connection keeps no floor once that is
+/// applied); then the queue keeps none either.
 async fn carry_refresh_state_past_own_flush<F: VfsFile>(
     cx: &Cx,
     wal_backend: &SharedWalBackend,
     db_file: &SharedDbFile<F>,
     inner_arc: &Arc<Mutex<PagerInner<F>>>,
+    queue: &GroupCommitQueue,
+    shares_floor: bool,
     flush: OwnFlushPublication,
 ) {
     // bd-126l1: if this flush established the first real WAL header on a
@@ -9922,6 +10791,11 @@ async fn carry_refresh_state_past_own_flush<F: VfsFile>(
             db_size: flush.certified_db_size,
             certificate: flush.seed_certificate,
         });
+    let shared_floor = inner
+        .durable_db_size_floor
+        .clone()
+        .filter(|_| shares_floor && !inner.image_replaced_by_peer());
+    queue.publish_db_size_floor(inner.image_generation, shared_floor);
     if let Some((previous, committed_seq)) = flush.own_single_commit
         && header.a_salt == previous.shm_header.a_salt
         && header.i_change == previous.shm_header.i_change.wrapping_add(1)
@@ -9934,6 +10808,7 @@ async fn carry_refresh_state_past_own_flush<F: VfsFile>(
             commit_seq: committed_seq,
         });
     }
+    *inner.cached_wal_index_header.lock() = Some((header, header.to_bytes()));
 }
 
 /// The inner mutable pager state protected by a mutex.
@@ -10435,7 +11310,7 @@ struct RefreshPublication<'a> {
     snapshot: &'a RwLock<Arc<PagerCommittedSnapshot>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VisibleCommitProbe {
     visible_commit_seq: CommitSeq,
     file_size: u64,
@@ -10446,6 +11321,10 @@ struct VisibleCommitProbe {
     wal_visible_commit_count: u64,
     native_db_size: Option<u32>,
     disk_header_requests_wal: bool,
+    /// When `committed_metadata_needs_refresh` already guarantees a full page-1
+    /// read and the WAL has no visible frames, read page 1 once here and reuse
+    /// its first 100 bytes as the base header (`bd-w4pr1.13.10`).
+    preloaded_page1: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10914,6 +11793,29 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttempt<F> {
         &self,
         logical_exit_claim: &GroupCommitLogicalExitClaim,
     ) -> Result<()> {
+        self.finish_txn_exit_inner(logical_exit_claim, false, false)
+            .await
+    }
+
+    /// Finish logical transaction exit while also publishing `committed_snapshot`
+    /// under the same `PagerInner` mutex acquisition (`bd-ih8ak` Lever 5 v5).
+    #[allow(clippy::await_holding_lock)]
+    async fn finish_txn_exit_publishing_snapshot(
+        &self,
+        logical_exit_claim: &GroupCommitLogicalExitClaim,
+        memory_db_bump_alloc: bool,
+    ) -> Result<()> {
+        self.finish_txn_exit_inner(logical_exit_claim, true, memory_db_bump_alloc)
+            .await
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    async fn finish_txn_exit_inner(
+        &self,
+        logical_exit_claim: &GroupCommitLogicalExitClaim,
+        publish_snapshot: bool,
+        memory_db_bump_alloc: bool,
+    ) -> Result<()> {
         let queue = self.queue.upgrade().ok_or_else(|| {
             FrankenError::internal("group-commit queue dropped before logical transaction exit")
         })?;
@@ -10922,6 +11824,21 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttempt<F> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.transaction_exit_complete {
+            drop(state);
+            if publish_snapshot {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+                if memory_db_bump_alloc {
+                    inner.committed_db_file_size_bytes =
+                        u64::from(inner.db_size) * u64::from(inner.page_size.get());
+                }
+                publish_committed_snapshot_into_slot(
+                    &self.committed_snapshot,
+                    PagerCommittedSnapshot::from_inner(&inner),
+                );
+            }
             return Ok(());
         }
         #[cfg(test)]
@@ -10935,6 +11852,16 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttempt<F> {
                 error.into_inner()
             }
         };
+        if publish_snapshot {
+            if memory_db_bump_alloc {
+                inner.committed_db_file_size_bytes =
+                    u64::from(inner.db_size) * u64::from(inner.page_size.get());
+            }
+            publish_committed_snapshot_into_slot(
+                &self.committed_snapshot,
+                PagerCommittedSnapshot::from_inner(&inner),
+            );
+        }
         let releases_writer_baton = self.is_writer && self.mode != TransactionMode::Concurrent;
         let notify_writer_idle = coordinated_transaction_exit(
             &queue,
@@ -10994,6 +11921,10 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttemptOperation
         Arc::as_ptr(&self.inner).cast()
     }
 
+    fn has_allocator_delta(&self) -> bool {
+        !self.allocator_delta.is_empty()
+    }
+
     fn allocator_delta(&self) -> PendingGroupCommitAllocatorDelta {
         self.allocator_delta.clone()
     }
@@ -11008,7 +11939,7 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttemptOperation
     fn complete_authorized_global(
         &self,
         authorization: ParallelWalPublicationAuthorization,
-        complete_group_pages: &[(PageNumber, &[u8])],
+        complete_group_pages: &[(PageNumber, &PageData)],
         group_allocator_delta: &PendingGroupCommitAllocatorDelta,
         apply_allocator_delta: bool,
         reconciled_durable_freelist: Option<&[u32]>,
@@ -11182,11 +12113,10 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttemptOperation
         let certificate_commit_seq_lo = authorization.durability_receipt.certificate.commit_seq_lo;
         inner.note_own_wal_commit_first_seq(certificate_commit_seq_lo);
         inner.record_local_wal_commit_at(publication_intent.visible_commit_seq);
-        let committed_snapshot = Arc::new(PagerCommittedSnapshot::from_inner(&inner));
-        *self
-            .committed_snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = committed_snapshot;
+        publish_committed_snapshot_into_slot(
+            &self.committed_snapshot,
+            PagerCommittedSnapshot::from_inner(&inner),
+        );
         let update = PublishedPagerUpdate {
             visible_commit_seq: publication_intent.visible_commit_seq,
             db_size: inner.db_size,
@@ -11651,11 +12581,10 @@ impl<F: VfsFile + 'static> PendingGroupCommitLogicalCleanupOperation
                 freelist_count: inner.freelist.len(),
                 checkpoint_active: inner.checkpoint_active,
             };
-            let committed_snapshot = Arc::new(PagerCommittedSnapshot::from_inner(&inner));
-            *self
-                .committed_snapshot
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = committed_snapshot;
+            publish_committed_snapshot_into_slot(
+                &self.committed_snapshot,
+                PagerCommittedSnapshot::from_inner(&inner),
+            );
             drop(inner);
             self.maintenance_lease.take();
             if notify_writer_idle {
@@ -12073,6 +13002,18 @@ impl<F: VfsFile> PagerInner<F> {
         wal_backend: &SharedWalBackend,
         page_no: PageNumber,
     ) -> Result<Vec<u8>> {
+        self.read_committed_page_copy_with_known_file_size(cx, cache, wal_backend, page_no, None)
+            .await
+    }
+
+    async fn read_committed_page_copy_with_known_file_size(
+        &self,
+        cx: &Cx,
+        cache: &ShardedPageCache,
+        wal_backend: &SharedWalBackend,
+        page_no: PageNumber,
+        known_file_size: Option<u64>,
+    ) -> Result<Vec<u8>> {
         // bd-db300.3.8.7: try shared-lock path first for WAL reads.
         if self.journal_mode == JournalMode::Wal
             && let Some(data) = read_page_from_wal_backend(wal_backend, cx, page_no).await?
@@ -12094,7 +13035,10 @@ impl<F: VfsFile> PagerInner<F> {
         let page_size = self.page_size.as_usize();
         let offset = u64::from(page_no.get().saturating_sub(1)) * page_size as u64;
         let db_file = shared_db_file_read(&self.db_file, cx).await?;
-        let file_size = db_file.file_size(cx)?;
+        let file_size = match known_file_size {
+            Some(size) => size,
+            None => db_file.file_size(cx)?,
+        };
         if page_no == PageNumber::ONE && self.serves_zero_length_main_file(file_size) {
             return zero_length_main_file_page_one(self.page_size);
         }
@@ -12282,38 +13226,75 @@ impl<F: VfsFile> PagerInner<F> {
             && wal_generation.is_some()
             && self.committed_wal_generation == wal_generation
             && !self.image_replaced_by_peer();
-        let (base_commit_seq, raw_base_change_counter, disk_header_requests_wal) =
-            if cached_wal_base_is_current {
-                (
-                    previous_base_commit_seq,
-                    self.committed_db_change_counter,
-                    false,
-                )
+        let (
+            base_commit_seq,
+            raw_base_change_counter,
+            disk_header_requests_wal,
+            preloaded_page1,
+        ) = if cached_wal_base_is_current {
+            (
+                previous_base_commit_seq,
+                self.committed_db_change_counter,
+                false,
+                None,
+            )
+        } else {
+            // When `committed_metadata_needs_refresh` already forces a full
+            // page-1 refresh and the WAL has no visible frames (e.g. cold open
+            // of a cleanly closed WAL database), read page 1 once and extract
+            // its 100-byte header instead of issuing pread(100) + pread(4096)
+            // back to back (`bd-w4pr1.13.10`).
+            let page_size = self.page_size.as_usize();
+            let (base_header_bytes, preloaded_page1) = if self.committed_metadata_needs_refresh
+                && self.journal_mode == JournalMode::Wal
+                && physical_wal_visible_commit_count == 0
+                && !self.serves_zero_length_main_file(file_size)
+                && file_size >= page_size as u64
+            {
+                let mut page1 = vec![0_u8; page_size];
+                let db_file = shared_db_file_read(&self.db_file, cx).await?;
+                let bytes_read =
+                    cipher_read_page(cx, &*db_file, &self.page_cipher, 1, &mut page1).await?;
+                if bytes_read < page_size {
+                    return Err(FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "short read fetching committed page 1: got {bytes_read} of {page_size}"
+                        ),
+                    });
+                }
+                let mut header_bytes = [0_u8; DATABASE_HEADER_SIZE];
+                header_bytes.copy_from_slice(&page1[..DATABASE_HEADER_SIZE]);
+                (header_bytes, Some(page1))
             } else {
-                let base_header_bytes = self.read_database_file_header_bytes(cx, file_size).await?;
-                let base_header = DatabaseHeader::from_bytes(&base_header_bytes).map_err(|error| {
-                    error.to_franken_error(if self.journal_mode == JournalMode::Wal {
-                        "invalid database-file header during WAL refresh"
-                    } else {
-                        "invalid database header during pager refresh"
-                    })
-                })?;
-                let raw_base_change_counter = base_header.change_counter;
-                let disk_header_requests_wal = self.journal_mode != JournalMode::Wal
-                    && (base_header.write_version == 2 || base_header.read_version == 2);
-                let previous_raw_change_counter =
-                    u32::try_from(previous_db_change_counter).map_err(|_| {
-                        FrankenError::internal("cached database change counter did not fit u32")
-                    })?;
-                let base_commit_seq = previous_base_commit_seq.saturating_add(u64::from(
-                    raw_base_change_counter.wrapping_sub(previous_raw_change_counter),
-                ));
                 (
-                    base_commit_seq,
-                    u64::from(raw_base_change_counter),
-                    disk_header_requests_wal,
+                    self.read_database_file_header_bytes(cx, file_size).await?,
+                    None,
                 )
             };
+            let base_header = DatabaseHeader::from_bytes(&base_header_bytes).map_err(|error| {
+                error.to_franken_error(if self.journal_mode == JournalMode::Wal {
+                    "invalid database-file header during WAL refresh"
+                } else {
+                    "invalid database header during pager refresh"
+                })
+            })?;
+            let raw_base_change_counter = base_header.change_counter;
+            let disk_header_requests_wal = self.journal_mode != JournalMode::Wal
+                && (base_header.write_version == 2 || base_header.read_version == 2);
+            let previous_raw_change_counter =
+                u32::try_from(previous_db_change_counter).map_err(|_| {
+                    FrankenError::internal("cached database change counter did not fit u32")
+                })?;
+            let base_commit_seq = previous_base_commit_seq.saturating_add(u64::from(
+                raw_base_change_counter.wrapping_sub(previous_raw_change_counter),
+            ));
+            (
+                base_commit_seq,
+                u64::from(raw_base_change_counter),
+                disk_header_requests_wal,
+                preloaded_page1,
+            )
+        };
         let low_u32 = |value: u64| u32::try_from(value & u64::from(u32::MAX)).expect("masked to u32");
         // A parallel WAL group may collapse multiple logical commits behind a
         // single physical marker. A current-generation certificate can widen
@@ -12398,6 +13379,7 @@ impl<F: VfsFile> PagerInner<F> {
             wal_visible_commit_count,
             native_db_size,
             disk_header_requests_wal,
+            preloaded_page1,
         })
     }
 
@@ -12584,10 +13566,20 @@ impl<F: VfsFile> PagerInner<F> {
         // identity fields only after every awaited page/freelist read below
         // succeeds, so cancellation cannot make a partial refresh look
         // accepted to the next transaction.
+        let mut preloaded_page1 = probe.preloaded_page1;
         let full_refresh_result = (async {
-            let page1 = self
-                .read_committed_page_copy(cx, cache, wal_backend, PageNumber::ONE)
-                .await?;
+            let page1 = if let Some(page1) = preloaded_page1.take() {
+                page1
+            } else {
+                self.read_committed_page_copy_with_known_file_size(
+                    cx,
+                    cache,
+                    wal_backend,
+                    PageNumber::ONE,
+                    Some(probe.file_size),
+                )
+                .await?
+            };
             if page1.len() < DATABASE_HEADER_SIZE {
                 return Err(FrankenError::DatabaseCorrupt {
                     detail: format!(
@@ -12618,9 +13610,9 @@ impl<F: VfsFile> PagerInner<F> {
             // page_count stale even when the stale marker is not set.  Using
             // max(header, file) ensures newly-committed pages are visible and
             // avoids BusySnapshot errors on startup (see GH issue #49).
-            let file_size = shared_db_file_read(&self.db_file, cx)
-                .await?
-                .file_size(cx)?;
+            // Reuse `probe.file_size` measured under the same snapshot lock
+            // above (bd-w4pr1.13.10).
+            let file_size = probe.file_size;
             let file_derived = header
                 .page_count_from_file_size(file_size)
                 .unwrap_or(header.page_count);
@@ -12654,10 +13646,11 @@ impl<F: VfsFile> PagerInner<F> {
                 dropped,
                 header.reserved_per_page,
                 PointerMapState::from_header(header.largest_root_page, header.incremental_vacuum),
+                page1,
             ))
         })
         .await;
-        let (db_size, freelist, freelist_entries_dropped, reserved_per_page, pointer_map) =
+        let (db_size, freelist, freelist_entries_dropped, reserved_per_page, pointer_map, page1) =
             match full_refresh_result {
                 Ok(refreshed) => refreshed,
                 Err(err) => return Err(err),
@@ -12773,6 +13766,17 @@ impl<F: VfsFile> PagerInner<F> {
         if page_cache_invalidated {
             cache.clear();
         }
+        // Cache the freshly-verified committed page 1 so the immediately
+        // following open/schema reload serves page 1 from the buffer pool
+        // instead of issuing a second 4 KiB pread64 (`bd-w4pr1.13.10`).
+        if page1.len() == self.page_size.as_usize()
+            && !self.serves_zero_length_main_file(probe.file_size)
+            && probe.file_size >= u64::from(self.page_size.get())
+            && let Ok(mut buf) = cache.pool().acquire()
+        {
+            buf.as_mut_slice().copy_from_slice(&page1);
+            cache.insert_buffer(PageNumber::ONE, buf);
+        }
         // Cross-process monotonicity (bd-rjc): an external WAL checkpoint of our
         // own already-committed frames is durability-increasing and
         // visibility-preserving — it must never regress this connection's
@@ -12817,8 +13821,10 @@ impl<F: VfsFile> PagerInner<F> {
                 freelist_count: self.freelist.len(),
                 checkpoint_active: self.checkpoint_active,
             });
-            *publication.snapshot.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Arc::new(PagerCommittedSnapshot::from_inner(self));
+            publish_committed_snapshot_into_slot(
+                publication.snapshot,
+                PagerCommittedSnapshot::from_inner(self),
+            );
             if image_replaced {
                 self.image_generation =
                     self.maintenance_gate.image_generation.load(AtomicOrdering::Acquire);
@@ -12848,12 +13854,20 @@ impl<F: VfsFile> PagerInner<F> {
 /// filters every durable load and every serialization, and `free_page`
 /// refuses it), but a corrupt in-memory list must still never produce it, so
 /// this discards it instead of allocating it.
-fn pop_allocatable_freelist_page<F: VfsFile>(inner: &mut PagerInner<F>) -> Option<PageNumber> {
+fn pop_allocatable_freelist_page_within<F: VfsFile>(
+    inner: &mut PagerInner<F>,
+    max_page_count: u32,
+) -> Option<PageNumber> {
     let reserved = crate::journal::lock_byte_page(inner.page_size);
     let check_ptrmap = inner.pointer_map.uses_pointer_map();
     let page_size = inner.page_size.get();
     let usable_size = inner.page_size.usable(inner.reserved_per_page);
-    while let Some(page) = inner.freelist.pop() {
+    while let Some(idx) = inner
+        .freelist
+        .iter()
+        .rposition(|page| page.get() <= max_page_count)
+    {
+        let page = inner.freelist.remove(idx);
         if page.get() == reserved {
             tracing::warn!(
                 page = page.get(),
@@ -12892,17 +13906,25 @@ fn pop_allocatable_freelist_page<F: VfsFile>(inner: &mut PagerInner<F>) -> Optio
 /// drops it when a peer wrote it, and publishes it free when it is a hole.
 /// A rollback-journal or private-memory pager has no fold and keeps the
 /// plain pop.
-fn pop_reusable_freelist_page<F: VfsFile>(inner: &mut PagerInner<F>) -> Option<PageNumber> {
+fn pop_reusable_freelist_page_within<F: VfsFile>(
+    inner: &mut PagerInner<F>,
+    max_page_count: u32,
+) -> Option<PageNumber> {
     if inner.journal_mode != JournalMode::Wal {
-        return pop_allocatable_freelist_page(inner);
+        return pop_allocatable_freelist_page_within(inner, max_page_count);
     }
-    while let Some(page) = pop_allocatable_freelist_page(inner) {
+    while let Some(page) = pop_allocatable_freelist_page_within(inner, max_page_count) {
         if page.get() > inner.db_size || inner.durable_freelist_view.contains(&page.get()) {
             return Some(page);
         }
         inner.abandoned_eof_reservations.push(page);
     }
     None
+}
+
+#[cfg(test)]
+fn pop_reusable_freelist_page<F: VfsFile>(inner: &mut PagerInner<F>) -> Option<PageNumber> {
+    pop_reusable_freelist_page_within(inner, fsqlite_types::limits::MAX_PAGE_COUNT)
 }
 
 fn normalize_freelist(pages: &[PageNumber], db_size: u32, page_size: PageSize) -> Vec<PageNumber> {
@@ -13304,7 +14326,7 @@ async fn try_renumber_aliased_eof_batches_under_gate<F: VfsFile>(
             return Ok(None);
         }
         if let Some(synth_p1) = batch.frames.iter().find(|f| f.page_number == 1)
-            && !synthetic_page_one_compatible_with_durable(&synth_p1.page_data, &durable_p1)
+            && !synthetic_page_one_compatible_with_durable(synth_p1.page_data.as_bytes(), &durable_p1)
         {
             return Ok(None);
         }
@@ -13376,7 +14398,7 @@ async fn try_renumber_aliased_eof_batches_under_gate<F: VfsFile>(
                 if frame.page_number == 1 {
                     had_synthetic_p1 = true;
                 } else {
-                    owned_frames.push((frame.page_number, frame.page_data.clone()));
+                    owned_frames.push((frame.page_number, frame.page_data.as_bytes().to_vec()));
                 }
             }
             let stats = match fsqlite_types::btree_layout::rewrite_batch_eof_page_references(
@@ -13405,14 +14427,17 @@ async fn try_renumber_aliased_eof_batches_under_gate<F: VfsFile>(
                 any_page_one_present = true;
                 rebuilt_frames.push(FrameSubmission {
                     page_number: 1,
-                    page_data: restamp_synthetic_page_one(&durable_p1, new_final_db_size),
+                    page_data: PageData::from_vec(restamp_synthetic_page_one(
+                        &durable_p1,
+                        new_final_db_size,
+                    )),
                     db_size_if_commit: 0,
                 });
             }
             for (pgno, page_data) in owned_frames {
                 rebuilt_frames.push(FrameSubmission {
                     page_number: pgno,
-                    page_data,
+                    page_data: PageData::from_vec(page_data),
                     db_size_if_commit: 0,
                 });
             }
@@ -13420,7 +14445,7 @@ async fn try_renumber_aliased_eof_batches_under_gate<F: VfsFile>(
             if let Some(last) = rebuilt_frames.last_mut() {
                 last.db_size_if_commit = new_final_db_size;
             }
-            batch.frames = rebuilt_frames;
+            batch.frames = rebuilt_frames.into();
             let mut new_eof_pages: Vec<u32> = remap.values().copied().collect();
             new_eof_pages.sort_unstable();
             batch.eof_allocated_pages = new_eof_pages;
@@ -13446,7 +14471,10 @@ async fn try_renumber_aliased_eof_batches_under_gate<F: VfsFile>(
                 0,
                 FrameSubmission {
                     page_number: 1,
-                    page_data: restamp_synthetic_page_one(&durable_p1, new_final_db_size),
+                    page_data: PageData::from_vec(restamp_synthetic_page_one(
+                        &durable_p1,
+                        new_final_db_size,
+                    )),
                     db_size_if_commit: 0,
                 },
             );
@@ -14350,14 +15378,21 @@ fn build_group_commit_batch<S: std::hash::BuildHasher>(
     write_set: &HashMap<PageNumber, StagedPage, S>,
     write_pages_sorted: &[PageNumber],
 ) -> Result<Option<(TransactionFrameBatch, u32)>> {
-    build_group_commit_batch_with_shrink(current_db_size, None, write_set, write_pages_sorted)
+    build_group_commit_batch_with_shrink_and_recycler(
+        current_db_size,
+        None,
+        write_set,
+        write_pages_sorted,
+        None,
+    )
 }
 
-fn build_group_commit_batch_with_shrink<S: std::hash::BuildHasher>(
+fn build_group_commit_batch_with_shrink_and_recycler<S: std::hash::BuildHasher>(
     current_db_size: u32,
     explicit_db_size_shrink: Option<u32>,
     write_set: &HashMap<PageNumber, StagedPage, S>,
     write_pages_sorted: &[PageNumber],
+    published: Option<&PublishedPagerState>,
 ) -> Result<Option<(TransactionFrameBatch, u32)>> {
     if write_pages_sorted.is_empty() {
         return Ok(None);
@@ -14366,7 +15401,7 @@ fn build_group_commit_batch_with_shrink<S: std::hash::BuildHasher>(
     let max_written = write_pages_sorted.last().map_or(0, |page| page.get());
     let new_db_size = explicit_db_size_shrink.unwrap_or_else(|| current_db_size.max(max_written));
     let frame_count = write_pages_sorted.len();
-    let mut frames = Vec::with_capacity(frame_count);
+    let mut frames = TransactionBatchFrames::with_capacity(frame_count);
 
     for (idx, page_no) in write_pages_sorted.iter().enumerate() {
         let staged_page = write_set.get(page_no).ok_or_else(|| {
@@ -14383,7 +15418,7 @@ fn build_group_commit_batch_with_shrink<S: std::hash::BuildHasher>(
 
         frames.push(FrameSubmission {
             page_number: page_no.get(),
-            page_data: staged_page.as_page_bytes().to_vec(), // Clone data for ownership
+            page_data: staged_page.published_page_with_recycler(published),
             db_size_if_commit,
         });
     }
@@ -14406,6 +15441,23 @@ fn transaction_conflict_snapshot_from_wal(
     }
 }
 
+fn attach_group_commit_conflict_metadata_in_place(
+    batch: &mut TransactionFrameBatch,
+    conflict_pages: &[PageNumber],
+    conflict_snapshot: Option<traits::WalPublicationSnapshot>,
+    conflict_page_baselines: TransactionBatchConflictBaselines,
+    snapshot_db_size: u32,
+) {
+    batch.conflict_pages = conflict_pages
+        .iter()
+        .map(|page| page.get())
+        .collect::<TransactionBatchPageNumbers>();
+    batch.conflict_snapshot = conflict_snapshot
+        .map(|snapshot| transaction_conflict_snapshot_from_wal(snapshot, snapshot_db_size));
+    batch.conflict_page_baselines = conflict_page_baselines;
+}
+
+#[cfg(test)]
 fn attach_group_commit_conflict_metadata(
     mut batch: TransactionFrameBatch,
     conflict_pages: &[PageNumber],
@@ -14413,14 +15465,13 @@ fn attach_group_commit_conflict_metadata(
     conflict_page_baselines: Vec<TransactionConflictPageBaseline>,
     snapshot_db_size: u32,
 ) -> TransactionFrameBatch {
-    let conflict_pages = conflict_pages
-        .iter()
-        .map(|page| page.get())
-        .collect::<Vec<_>>();
-    let conflict_snapshot = conflict_snapshot
-        .map(|snapshot| transaction_conflict_snapshot_from_wal(snapshot, snapshot_db_size));
-    batch = batch.with_conflict_snapshot(conflict_pages, conflict_snapshot);
-    batch = batch.with_conflict_page_baselines(conflict_page_baselines);
+    attach_group_commit_conflict_metadata_in_place(
+        &mut batch,
+        conflict_pages,
+        conflict_snapshot,
+        conflict_page_baselines.into(),
+        snapshot_db_size,
+    );
     batch
 }
 
@@ -14815,18 +15866,19 @@ async fn conflicting_pages_since_batch_snapshots(
             );
         }
         // Watch pages are interior pages the batch read and does not write.
-        let candidates = if batch.route_watch_pages.is_empty() {
-            std::borrow::Cow::Borrowed(batch.conflict_pages.as_slice())
+        let mut combined_candidates = TransactionBatchPageNumbers::new();
+        let candidates: &[u32] = if batch.route_watch_pages.is_empty() {
+            batch.conflict_pages.as_slice()
         } else {
-            let mut candidates = batch.conflict_pages.clone();
-            candidates.extend_from_slice(&batch.route_watch_pages);
-            std::borrow::Cow::Owned(candidates)
+            combined_candidates.extend_from_slice(&batch.conflict_pages);
+            combined_candidates.extend_from_slice(&batch.route_watch_pages);
+            combined_candidates.as_slice()
         };
         let batch_conflicts = wal
             .conflicting_pages_since_snapshot(
                 cx,
                 snapshot,
-                &candidates,
+                candidates,
                 &batch.conflict_page_baselines,
             )
             .await?;
@@ -15098,7 +16150,10 @@ async fn bind_commit_read_claim<F: VfsFile + 'static>(
     }
     let token = *binding.token();
     wal.note_begin_wal_path_identity(None);
-    let outcome = wal.begin_native_read(cx, binding).await?;
+    let outcome = match wal.try_begin_native_read_sync(cx, binding) {
+        Ok(result) => result?,
+        Err(binding) => wal.begin_native_read(cx, binding).await?,
+    };
     if outcome != traits::WalNativeReadOutcome::Ready {
         return Ok(false);
     }
@@ -16064,11 +17119,12 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
         let synthetic_page1_stale = batches.iter().any(|batch| {
             !batch.conflict_pages.contains(&1)
                 && batch.frames.iter().any(|frame| {
-                    if frame.page_number != 1 || frame.page_data.len() < DATABASE_HEADER_SIZE {
+                    let bytes = frame.page_data.as_bytes();
+                    if frame.page_number != 1 || bytes.len() < DATABASE_HEADER_SIZE {
                         return false;
                     }
                     let frame_cc = u32::from_be_bytes(
-                        frame.page_data[24..28]
+                        bytes[24..28]
                             .try_into()
                             .expect("frame change-counter slice"),
                     );
@@ -16076,9 +17132,9 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
                         || frame_cc.wrapping_sub(durable_change_counter) >= (u32::MAX / 2);
                     any_direct_page_one_in_group
                         || cc_stale
-                        || frame.page_data[..24] != durable_page_one[..24]
-                        || frame.page_data[40..92] != durable_page_one[40..92]
-                        || frame.page_data[96..] != durable_page_one[96..]
+                        || bytes[..24] != durable_page_one[..24]
+                        || bytes[40..92] != durable_page_one[40..92]
+                        || bytes[96..] != durable_page_one[96..]
                 })
         });
         if !nonpub_stale && !synthetic_page1_stale {
@@ -16127,13 +17183,13 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
         for frame in &mut batch.frames {
             frame.db_size_if_commit = 0;
         }
-        let mut kept = Vec::with_capacity(batch.frames.len());
+        let mut kept = TransactionBatchFrames::with_capacity(batch.frames.len());
         for mut frame in std::mem::take(&mut batch.frames) {
             if synthetic_trunks.contains(&frame.page_number) {
                 if zeroed.contains(&frame.page_number) && !new_trunk_set.contains(&frame.page_number)
                 {
                     let end = usable.min(frame.page_data.len());
-                    frame.page_data[..end].fill(0);
+                    frame.page_data.as_bytes_mut()[..end].fill(0);
                     kept.push(frame);
                 }
             } else {
@@ -16167,7 +17223,7 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
                     .flat_map(|batch| batch.frames.iter())
                     .find(|frame| frame.page_number == trunk_pg)
                 {
-                    buf.copy_from_slice(&existing_frame.page_data);
+                    buf.copy_from_slice(existing_frame.page_data.as_bytes());
                 } else if let Some(original) = read_durable_page_under_gate(
                     cx,
                     wal,
@@ -16196,7 +17252,7 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
             leaf_index += take;
             rebuilt_trunks.push(fsqlite_wal::group_commit::FrameSubmission {
                 page_number: trunk_pg,
-                page_data: buf,
+                page_data: PageData::from_vec(buf),
                 db_size_if_commit: 0,
             });
         }
@@ -16218,9 +17274,9 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
             .iter()
             .position(|frame| frame.page_number == 1)
             .unwrap_or(pub_batch.frames.len());
-        pub_batch
-            .frames
-            .splice(insert_pos..insert_pos, rebuilt_trunks);
+        let tail: TransactionBatchFrames = pub_batch.frames.drain(insert_pos..).collect();
+        pub_batch.frames.extend(rebuilt_trunks);
+        pub_batch.frames.extend(tail);
         if let Some(last) = pub_batch.frames.last_mut() {
             last.db_size_if_commit = target_db_size;
         }
@@ -16229,7 +17285,7 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
     // Determine authoritative base image for synthetic page-1 frames: if a batch
     // in this group carries a direct (schema) page-1 write, preserve its body;
     // otherwise use the fresh durable page 1 read under the gate.
-    let direct_page_one_body: Option<Vec<u8>> = batches
+    let direct_page_one_body: Option<PageData> = batches
         .iter()
         .find(|batch| batch.conflict_pages.contains(&1))
         .and_then(|batch| {
@@ -16240,15 +17296,15 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
                 .map(|frame| frame.page_data.clone())
         });
     let base_page_one: &[u8] = direct_page_one_body
-        .as_deref()
-        .unwrap_or(durable_page_one.as_slice());
+        .as_ref()
+        .map_or(durable_page_one.as_slice(), PageData::as_bytes);
 
     let mut next_change_counter = durable_change_counter;
     for batch in batches.iter() {
         for frame in &batch.frames {
             if frame.page_number == 1 && frame.page_data.len() >= DATABASE_HEADER_SIZE {
                 let cc = u32::from_be_bytes(
-                    frame.page_data[24..28]
+                    frame.page_data.as_bytes()[24..28]
                         .try_into()
                         .expect("frame change-counter slice"),
                 );
@@ -16268,20 +17324,21 @@ async fn reconcile_commit_planned_freelist_under_gate<F: VfsFile>(
             if frame.page_number != 1 || frame.page_data.len() < DATABASE_HEADER_SIZE {
                 continue;
             }
-            if !is_direct_page_one && frame.page_data.len() == base_page_one.len() {
-                frame.page_data.copy_from_slice(base_page_one);
+            let bytes = frame.page_data.as_bytes_mut();
+            if !is_direct_page_one && bytes.len() == base_page_one.len() {
+                bytes.copy_from_slice(base_page_one);
             }
             let existing_page_count = u32::from_be_bytes(
-                frame.page_data[28..32]
+                bytes[28..32]
                     .try_into()
                     .expect("frame page-count slice"),
             );
-            frame.page_data[24..28].copy_from_slice(&next_change_counter.to_be_bytes());
-            frame.page_data[28..32]
+            bytes[24..28].copy_from_slice(&next_change_counter.to_be_bytes());
+            bytes[28..32]
                 .copy_from_slice(&existing_page_count.max(target_db_size).to_be_bytes());
-            frame.page_data[32..36].copy_from_slice(&first_trunk.to_be_bytes());
-            frame.page_data[36..40].copy_from_slice(&total_free.to_be_bytes());
-            frame.page_data[92..96].copy_from_slice(&next_change_counter.to_be_bytes());
+            bytes[32..36].copy_from_slice(&first_trunk.to_be_bytes());
+            bytes[36..40].copy_from_slice(&total_free.to_be_bytes());
+            bytes[92..96].copy_from_slice(&next_change_counter.to_be_bytes());
         }
         if idx == last_pub_idx {
             batch.published_durable_freelist = Some(reconciled_u32.clone());
@@ -16415,7 +17472,10 @@ fn relocate_growing_batch(
         let Some(durable) = durable_page_one else {
             return Err("no durable page 1 to rebuild page 1 from".to_owned());
         };
-        if !page_one_matches_durable_outside_growth_fields(&batch.frames[index].page_data, durable)
+        if !page_one_matches_durable_outside_growth_fields(
+            batch.frames[index].page_data.as_bytes(),
+            durable,
+        )
         {
             return Err("page 1 changed beyond its growth fields since the snapshot".to_owned());
         }
@@ -16427,7 +17487,8 @@ fn relocate_growing_batch(
     let reserved = durable_page_one
         .and_then(|page| page.get(20).copied())
         .or_else(|| {
-            page_one_index.and_then(|index| batch.frames[index].page_data.get(20).copied())
+            page_one_index
+                .and_then(|index| batch.frames[index].page_data.as_bytes().get(20).copied())
         })
         .ok_or("no page 1 to read the reserved bytes from")?;
     let usable_size = u32::try_from(page_size)
@@ -16463,11 +17524,12 @@ fn relocate_growing_batch(
     }
     if let (Some(index), Some(durable)) = (page_one_index, durable_page_one) {
         let frame = &mut batch.frames[index].page_data;
+        let frame_bytes = frame.as_bytes();
         let mut rebuilt = durable.to_vec();
-        rebuilt[24..28].copy_from_slice(&frame[24..28]);
-        rebuilt[92..100].copy_from_slice(&frame[92..100]);
+        rebuilt[24..28].copy_from_slice(&frame_bytes[24..28]);
+        rebuilt[92..100].copy_from_slice(&frame_bytes[92..100]);
         rebuilt[28..32].copy_from_slice(&commit_db_size.to_be_bytes());
-        *frame = rebuilt;
+        *frame = PageData::from_vec(rebuilt);
     }
     for page in &mut batch.conflict_pages {
         *page = renumber(*page);
@@ -16500,11 +17562,12 @@ fn promote_group_commit_page_one_headers(
                 continue;
             }
             let mut existing_page_count_bytes = [0_u8; 4];
-            existing_page_count_bytes.copy_from_slice(&frame.page_data[28..32]);
+            existing_page_count_bytes.copy_from_slice(&frame.page_data.as_bytes()[28..32]);
             let existing_page_count = u32::from_be_bytes(existing_page_count_bytes);
             let promoted_page_count = existing_page_count.max(final_db_size);
             if promoted_page_count != existing_page_count {
-                frame.page_data[28..32].copy_from_slice(&promoted_page_count.to_be_bytes());
+                frame.page_data.as_bytes_mut()[28..32]
+                    .copy_from_slice(&promoted_page_count.to_be_bytes());
                 promoted = true;
             }
         }
@@ -16546,12 +17609,13 @@ fn promote_group_commit_page_one_freelist_headers(
             if frame.page_number != 1 || frame.page_data.len() < DATABASE_HEADER_SIZE {
                 continue;
             }
-            let head = u32::from_be_bytes(frame.page_data[32..36].try_into().expect("head slice"));
-            let count =
-                u32::from_be_bytes(frame.page_data[36..40].try_into().expect("count slice"));
+            let bytes = frame.page_data.as_bytes();
+            let head = u32::from_be_bytes(bytes[32..36].try_into().expect("head slice"));
+            let count = u32::from_be_bytes(bytes[36..40].try_into().expect("count slice"));
             if head != durable_freelist_head || count != durable_freelist_count {
-                frame.page_data[32..36].copy_from_slice(&durable_freelist_head.to_be_bytes());
-                frame.page_data[36..40].copy_from_slice(&durable_freelist_count.to_be_bytes());
+                let bytes_mut = frame.page_data.as_bytes_mut();
+                bytes_mut[32..36].copy_from_slice(&durable_freelist_head.to_be_bytes());
+                bytes_mut[36..40].copy_from_slice(&durable_freelist_count.to_be_bytes());
                 promoted = true;
             }
         }
@@ -16586,7 +17650,7 @@ fn group_publication_page_one_freelist_header(
         for frame in &batch.frames {
             if frame.page_number == 1 && frame.page_data.len() >= DATABASE_HEADER_SIZE {
                 let mut header = [0_u8; 8];
-                header.copy_from_slice(&frame.page_data[32..40]);
+                header.copy_from_slice(&frame.page_data.as_bytes()[32..40]);
                 return Some(header);
             }
         }
@@ -16609,7 +17673,7 @@ fn nonpublication_page_one_freelist_header_differs(
         for frame in &batch.frames {
             if frame.page_number == 1
                 && frame.page_data.len() >= DATABASE_HEADER_SIZE
-                && frame.page_data[32..40] != expected[..]
+                && frame.page_data.as_bytes()[32..40] != expected[..]
             {
                 return true;
             }
@@ -16641,7 +17705,7 @@ fn stale_synthetic_page_one_freelist_header(
             if frame.page_number != 1 || frame.page_data.len() < DATABASE_HEADER_SIZE {
                 continue;
             }
-            if frame.page_data[32..40] != durable[32..40] {
+            if frame.page_data.as_bytes()[32..40] != durable[32..40] {
                 return true;
             }
         }
@@ -16666,7 +17730,7 @@ fn flatten_group_commit_batches<'a>(
             }
             frame_refs.push(traits::WalFrameRef {
                 page_number: frame.page_number,
-                page_data: &frame.page_data,
+                page_data: frame.page_data.as_bytes(),
                 db_size_if_commit: 0,
             });
         }
@@ -16682,6 +17746,19 @@ fn flatten_group_commit_batches<'a>(
 /// The payload digest a group commit's certificate carries over its flattened
 /// frames, commit db_size included.
 fn group_commit_frame_payload_digest(frame_refs: &[traits::WalFrameRef<'_>]) -> Result<[u8; 32]> {
+    if let [frame] = frame_refs {
+        let page_number = PageNumber::new(frame.page_number).ok_or_else(|| {
+            FrankenError::internal(format!(
+                "group commit contains invalid WAL page number {}",
+                frame.page_number
+            ))
+        })?;
+        return Ok(single_frame_xxh3_128_digest(
+            page_number,
+            frame.db_size_if_commit,
+            frame.page_data,
+        ));
+    }
     let mut digest = ParallelWalFramePayloadDigestBuilder::new();
     for frame in frame_refs {
         let page_number = PageNumber::new(frame.page_number).ok_or_else(|| {
@@ -16725,7 +17802,7 @@ fn group_commit_batch_frame_refs(batch: &TransactionFrameBatch) -> Vec<traits::W
         .iter()
         .map(|frame| traits::WalFrameRef {
             page_number: frame.page_number,
-            page_data: &frame.page_data,
+            page_data: frame.page_data.as_bytes(),
             db_size_if_commit: frame.db_size_if_commit,
         })
         .collect()
@@ -17503,14 +18580,15 @@ impl AtomicPublishedPages {
             .store(retained_total, AtomicOrdering::Release);
     }
 
-    fn insert_batch<I>(&self, pages: I)
+    fn insert_batch_evicting<I, F>(&self, pages: I, mut on_evict: F)
     where
         I: IntoIterator<Item = (PageNumber, PageData)>,
+        F: FnMut(PageData),
     {
-        let mut active_indices = self
-            .active_indices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Acquire `active_indices` lazily only when a previously absent slot
+        // is populated; steady-state overwrites of resident pages need neither
+        // the mutex nor an index push (`bd-ih8ak` Lever 5 v6).
+        let mut active_indices = None;
         let mut total_added = 0_usize;
         for (page_no, page) in pages {
             let Some(idx) = self.slot_index(page_no) else {
@@ -17521,53 +18599,25 @@ impl AtomicPublishedPages {
                 .page
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let inserted = guard.is_none();
-            *guard = Some(page);
-            if inserted {
+            let evicted = guard.replace(page);
+            if evicted.is_none() {
+                let indices = active_indices.get_or_insert_with(|| {
+                    self.active_indices
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
                 slot.active_pos
-                    .store(active_indices.len(), AtomicOrdering::Relaxed);
-                active_indices.push(idx);
+                    .store(indices.len(), AtomicOrdering::Relaxed);
+                indices.push(idx);
                 total_added = total_added.saturating_add(1);
             }
             drop(guard);
             slot.present.store(true, AtomicOrdering::Release);
-        }
-        if total_added > 0 {
-            self.page_count
-                .fetch_add(total_added, AtomicOrdering::Relaxed);
-        }
-    }
-
-    fn insert_borrowed_batch<'a, I>(&self, pages: I)
-    where
-        I: IntoIterator<Item = (PageNumber, &'a [u8])>,
-    {
-        let mut active_indices = self
-            .active_indices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut total_added = 0_usize;
-        for (page_no, bytes) in pages {
-            let Some(idx) = self.slot_index(page_no) else {
-                continue;
-            };
-            let page = PageData::from_shared(Arc::<[u8]>::from(bytes));
-            let slot = self.get_or_init_slot(idx);
-            let mut guard = slot
-                .page
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let inserted = guard.is_none();
-            *guard = Some(page);
-            if inserted {
-                slot.active_pos
-                    .store(active_indices.len(), AtomicOrdering::Relaxed);
-                active_indices.push(idx);
-                total_added = total_added.saturating_add(1);
+            if let Some(old_page) = evicted {
+                on_evict(old_page);
             }
-            drop(guard);
-            slot.present.store(true, AtomicOrdering::Release);
         }
+        drop(active_indices);
         if total_added > 0 {
             self.page_count
                 .fetch_add(total_added, AtomicOrdering::Relaxed);
@@ -17735,30 +18785,6 @@ impl ConcurrentPublishedPages {
         }
     }
 
-    /// Insert multiple borrowed page slices into the overflow plane, allocating
-    /// `PageData` only for entries that are not skipped at capacity.
-    fn insert_borrowed_batch<'a, I>(&self, pages: I)
-    where
-        I: IntoIterator<Item = (PageNumber, &'a [u8])>,
-    {
-        let mut total_added = 0_usize;
-        let mut map: Option<&DashMap<PageNumber, PageData, foldhash::fast::FixedState>> = None;
-        for (page_no, bytes) in pages {
-            if self.skips_at_capacity(page_no, total_added) {
-                continue;
-            }
-            let page = PageData::from_shared(Arc::<[u8]>::from(bytes));
-            let target = *map.get_or_insert_with(|| self.pages_or_init());
-            if target.insert(page_no, page).is_none() {
-                total_added = total_added.saturating_add(1);
-            }
-        }
-        if total_added > 0 {
-            self.page_count
-                .fetch_add(total_added, AtomicOrdering::Relaxed);
-        }
-    }
-
     /// Total number of pages in the overflow plane.
     fn len(&self) -> usize {
         self.page_count.load(AtomicOrdering::Acquire)
@@ -17836,8 +18862,16 @@ impl PublishedPages {
     where
         I: IntoIterator<Item = (PageNumber, PageData)>,
     {
-        let mut direct_pages = Vec::new();
-        let mut overflow_pages = Vec::new();
+        self.insert_batch_evicting(pages, |_| {});
+    }
+
+    fn insert_batch_evicting<I, F>(&self, pages: I, mut on_evict: F)
+    where
+        I: IntoIterator<Item = (PageNumber, PageData)>,
+        F: FnMut(PageData),
+    {
+        let mut direct_pages = smallvec::SmallVec::<[(PageNumber, PageData); 8]>::new();
+        let mut overflow_pages = smallvec::SmallVec::<[(PageNumber, PageData); 8]>::new();
         for (page_no, page) in pages {
             if self.atomic.accepts(page_no) {
                 direct_pages.push((page_no, page));
@@ -17847,32 +18881,10 @@ impl PublishedPages {
             }
         }
         if !direct_pages.is_empty() {
-            self.atomic.insert_batch(direct_pages);
+            self.atomic.insert_batch_evicting(direct_pages, &mut on_evict);
         }
         if !overflow_pages.is_empty() {
             self.overflow.insert_batch(overflow_pages);
-        }
-    }
-
-    fn insert_borrowed_batch<'a, I>(&self, pages: I)
-    where
-        I: IntoIterator<Item = (PageNumber, &'a [u8])>,
-    {
-        let mut direct_pages = smallvec::SmallVec::<[(PageNumber, &'a [u8]); 8]>::new();
-        let mut overflow_pages = smallvec::SmallVec::<[(PageNumber, &'a [u8]); 8]>::new();
-        for (page_no, bytes) in pages {
-            if self.atomic.accepts(page_no) {
-                direct_pages.push((page_no, bytes));
-            } else {
-                record_published_slot_exhaustion_fallback(page_no);
-                overflow_pages.push((page_no, bytes));
-            }
-        }
-        if !direct_pages.is_empty() {
-            self.atomic.insert_borrowed_batch(direct_pages);
-        }
-        if !overflow_pages.is_empty() {
-            self.overflow.insert_borrowed_batch(overflow_pages);
         }
     }
 
@@ -18142,11 +19154,17 @@ struct PublishedPagerState {
     // F2: Hybrid published pages - atomic direct slots for the hot low-page
     // range, with sharded overflow for large page numbers.
     pages: PublishedPages,
+    // Bounded recycler for uniquely-owned evicted/drained `Arc<[u8]>` page
+    // snapshots (`bd-ih8ak` Lever 5 v6), completely separate from `PageBufPool`
+    // so pool capacity budgets remain untouched.
+    recycled_page_arcs: Mutex<SmallVec<[Arc<[u8]>; 8]>>,
 }
 
-type PreparedParallelWalGroupPages<'a> = smallvec::SmallVec<[(PageNumber, &'a [u8]); 8]>;
+type PreparedParallelWalGroupPages<'a> = smallvec::SmallVec<[(PageNumber, &'a PageData); 8]>;
 
 impl PublishedPagerState {
+    const MAX_RECYCLED_PAGE_ARCS: usize = 8;
+
     fn new(
         db_size: u32,
         visible_commit_seq: CommitSeq,
@@ -18170,7 +19188,30 @@ impl PublishedPagerState {
             read_retry_count: StripedCounter64::new(),
             published_page_hits: StripedCounter64::new(),
             pages: PublishedPages::new(db_size),
+            recycled_page_arcs: Mutex::new(SmallVec::new()),
         }
+    }
+
+    fn recycle_page_data(&self, page: PageData) {
+        let Some(arc) = page.into_unique_shared_arc() else {
+            return;
+        };
+        let mut recycled = self
+            .recycled_page_arcs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if recycled.len() < Self::MAX_RECYCLED_PAGE_ARCS {
+            recycled.push(arc);
+        }
+    }
+
+    fn take_recycled_page_arc(&self, len: usize) -> Option<Arc<[u8]>> {
+        let mut recycled = self
+            .recycled_page_arcs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = recycled.iter().rposition(|arc| arc.len() == len)?;
+        Some(recycled.swap_remove(pos))
     }
 
     fn signal_sequence_waiters(&self, observed_sequence: u64, stage: &'static str) {
@@ -18196,6 +19237,17 @@ impl PublishedPagerState {
         }
     }
 
+    #[inline]
+    fn visible_commit_seq(&self) -> CommitSeq {
+        CommitSeq::new(self.visible_commit_seq.load(AtomicOrdering::Acquire))
+    }
+
+    #[inline]
+    fn journal_mode(&self) -> JournalMode {
+        decode_journal_mode(self.journal_mode.load(AtomicOrdering::Acquire))
+    }
+
+    #[inline]
     fn snapshot(&self) -> PagerPublishedSnapshot {
         loop {
             let snapshot_gen = self.sequence.load(AtomicOrdering::Acquire);
@@ -18225,6 +19277,28 @@ impl PublishedPagerState {
                 };
             }
 
+            self.record_retry();
+            self.wait_for_sequence_change(snapshot_gen, PUBLISHED_SNAPSHOT_WAIT_SLICE);
+        }
+    }
+
+    /// Lightweight seqlock read of only `visible_commit_seq`, avoiding 6 extra
+    /// atomic loads and the 56-byte [`PagerPublishedSnapshot`] copy on callers
+    /// that only inspect the published commit sequence (`bd-ih8ak` Lever 5 v12).
+    #[inline]
+    fn visible_commit_seq_fast(&self) -> CommitSeq {
+        loop {
+            let snapshot_gen = self.sequence.load(AtomicOrdering::Acquire);
+            if snapshot_gen % 2 == 1 {
+                self.record_retry();
+                self.wait_for_sequence_change(snapshot_gen, PUBLISHED_SNAPSHOT_WAIT_SLICE);
+                continue;
+            }
+            let visible_commit_seq =
+                CommitSeq::new(self.visible_commit_seq.load(AtomicOrdering::Acquire));
+            if self.sequence.load(AtomicOrdering::Acquire) == snapshot_gen {
+                return visible_commit_seq;
+            }
             self.record_retry();
             self.wait_for_sequence_change(snapshot_gen, PUBLISHED_SNAPSHOT_WAIT_SLICE);
         }
@@ -18537,10 +19611,11 @@ impl PublishedPagerState {
         }
 
         // Bulk insert committed pages
-        self.pages.insert_batch(
+        self.pages.insert_batch_evicting(
             write_set
                 .iter()
-                .map(|(&page_no, staged)| (page_no, staged.published_page())),
+                .map(|(&page_no, staged)| (page_no, staged.published_page_with_recycler(Some(self)))),
+            |old_page| self.recycle_page_data(old_page),
         );
 
         let page_set_size = self.pages.len();
@@ -18561,23 +19636,24 @@ impl PublishedPagerState {
                             frame.page_number
                         ))
                     })?;
-                    let slice = frame.page_data.as_slice();
+                    let page = &frame.page_data;
                     // Later frames in certificate order replace earlier images of
                     // the same page, matching WAL replay semantics.
                     if let Some(existing) = complete_group_pages
                         .iter_mut()
                         .find(|(existing_page, _)| *existing_page == page_no)
                     {
-                        existing.1 = slice;
+                        existing.1 = page;
                     } else {
-                        complete_group_pages.push((page_no, slice));
+                        complete_group_pages.push((page_no, page));
                     }
                 }
             }
             return Ok(complete_group_pages);
         }
         complete_group_pages.reserve(total_frames);
-        let mut slot_by_page: HashMap<PageNumber, usize> = HashMap::with_capacity(total_frames);
+        let mut slot_by_page: HashMap<PageNumber, usize, PageNumberTagBuildHasher> =
+            HashMap::with_capacity_and_hasher(total_frames, PageNumberTagBuildHasher::default());
         for batch in batches {
             for frame in &batch.frames {
                 let page_no = PageNumber::new(frame.page_number).ok_or_else(|| {
@@ -18586,12 +19662,12 @@ impl PublishedPagerState {
                         frame.page_number
                     ))
                 })?;
-                let slice = frame.page_data.as_slice();
+                let page = &frame.page_data;
                 if let Some(&slot) = slot_by_page.get(&page_no) {
-                    complete_group_pages[slot].1 = slice;
+                    complete_group_pages[slot].1 = page;
                 } else {
                     slot_by_page.insert(page_no, complete_group_pages.len());
-                    complete_group_pages.push((page_no, slice));
+                    complete_group_pages.push((page_no, page));
                 }
             }
         }
@@ -18608,7 +19684,7 @@ impl PublishedPagerState {
         &self,
         cx: &Cx,
         update: PublishedPagerUpdate,
-        complete_group_pages: &[(PageNumber, &[u8])],
+        complete_group_pages: &[(PageNumber, &PageData)],
         certificate_commit_seq_lo: CommitSeq,
     ) {
         #[cfg(test)]
@@ -18642,8 +19718,12 @@ impl PublishedPagerState {
             self.pages.retain(|page_no| page_no.get() <= update.db_size);
         }
 
-        self.pages
-            .insert_borrowed_batch(complete_group_pages.iter().copied());
+        self.pages.insert_batch_evicting(
+            complete_group_pages
+                .iter()
+                .map(|&(page_no, page)| (page_no, page.clone())),
+            |old_page| self.recycle_page_data(old_page),
+        );
         let page_set_size = self.pages.len();
         self.finalize_publish(cx, update, page_set_size, start, true);
     }
@@ -18656,7 +19736,7 @@ impl PublishedPagerState {
         &self,
         cx: &Cx,
         update: PublishedPagerUpdate,
-        complete_group_pages: &[(PageNumber, &[u8])],
+        complete_group_pages: &[(PageNumber, &PageData)],
     ) {
         #[cfg(test)]
         record_commit_fast_path_lock(CommitFastPathLockClass::PublishedPagerState);
@@ -18672,8 +19752,12 @@ impl PublishedPagerState {
         self.visible_commit_seq
             .store(update.visible_commit_seq.get(), AtomicOrdering::Release);
         self.db_size.store(update.db_size, AtomicOrdering::Release);
-        self.pages
-            .insert_borrowed_batch(complete_group_pages.iter().copied());
+        self.pages.insert_batch_evicting(
+            complete_group_pages
+                .iter()
+                .map(|&(page_no, page)| (page_no, page.clone())),
+            |old_page| self.recycle_page_data(old_page),
+        );
         let page_set_size = self.pages.len();
         self.finalize_publish(cx, update, page_set_size, start, true);
     }
@@ -19122,6 +20206,10 @@ pub struct SimplePager<V: Vfs> {
     /// `Self::journal_path(&db_path)`, built once at open: every begin
     /// probes it and every transaction keeps it (bd-05xlf).
     rollback_journal_path: Arc<Path>,
+    /// `<db_path>-wal`, built once at open so `begin_wal_path_identity` does
+    /// not heap-allocate a `PathBuf` on every transaction begin (`bd-ih8ak`
+    /// Lever 4).
+    wal_path: Arc<Path>,
     /// Native namespace generation retained for the pager lifetime.
     #[cfg(all(feature = "native", any(unix, windows)))]
     namespace_binding: Option<Arc<DatabaseNamespaceBinding>>,
@@ -19460,6 +20548,7 @@ struct ReadWriteOpenPolicy {
     expected_identity: Option<FileIdentity>,
     finish_namespace_bootstrap: bool,
     defer_locked_header: bool,
+    path_already_canonical: bool,
 }
 
 /// Pager-open intent used by the SQL connection layer while it retains the
@@ -19815,32 +20904,673 @@ fn bootstrap_header_from_stale_main_file(
     }
 }
 
-impl<V> MvccPager for SimplePager<V>
+struct BegunTransactionState<F> {
+    #[cfg(all(feature = "native", any(unix, windows)))]
+    path_proof: Option<TransactionPathProof>,
+    maintenance_lease: PagerMaintenanceLease,
+    read_only_pager: bool,
+    pointer_map: PointerMapState,
+    wal_conflict_snapshot: Option<traits::WalPublicationSnapshot>,
+    wal_snapshot_page_index: Option<Arc<crate::snapshot_reader::WalPageIndex>>,
+    bound_visible_commit_seq: CommitSeq,
+    bound_db_size: u32,
+    mode: TransactionMode,
+    eager_writer: bool,
+    original_db_size: u32,
+    journal_mode: JournalMode,
+    cleanup_cx: Cx,
+    memory_db_bump_alloc: bool,
+    txn_read_cache_page_budget: usize,
+    _file: std::marker::PhantomData<F>,
+}
+
+impl<V> SimplePager<V>
 where
     V: Vfs + Send + Sync,
     V::File: Send + Sync + 'static,
 {
-    type Txn = SimpleTransaction<V>;
+    fn assemble_begun_transaction(
+        &self,
+        recycled: &mut Option<Box<SimpleTransaction<V>>>,
+        inner: &PagerInner<V::File>,
+        mut state: BegunTransactionState<V::File>,
+    ) -> Box<SimpleTransaction<V>> {
+        if recycled
+            .as_ref()
+            .is_some_and(|tx| tx.can_reuse_for_pager(&self.inner))
+        {
+            let mut tx = recycled
+                .take()
+                .expect("checked recycled transaction presence");
+            if !Arc::ptr_eq(&tx.db_file, &inner.db_file) {
+                tx.db_file = Arc::clone(&inner.db_file);
+            }
+            if !Arc::ptr_eq(
+                &tx.rollback_recovery_pending,
+                &inner.rollback_recovery_pending,
+            ) {
+                tx.rollback_recovery_pending = Arc::clone(&inner.rollback_recovery_pending);
+            }
+            if tx.shared_connection_count.is_none()
+                && let Some(counter) = self.shared_connection_count.get()
+            {
+                tx.shared_connection_count = Some(Arc::clone(counter));
+            }
+            #[cfg(all(feature = "native", any(unix, windows)))]
+            {
+                tx.path_proof = state.path_proof.take();
+            }
+            tx.maintenance_lease = Some(state.maintenance_lease);
+            tx.pending_group_commit_attempt = None;
+            tx.owned_rollback_recovery = None;
+            tx.rollback_commit_finalization_pending = false;
+            tx.memory_commit_finalization_pending = false;
+            tx.read_only_pager = state.read_only_pager;
+            tx.pointer_map = state.pointer_map;
+            tx.page_space_edits = None;
+            tx.vacuum_override_freelist = None;
+            tx.vacuum_relocated_conflict_pages.clear();
+            tx.whole_image_replace = false;
+            tx.whole_image_reserved_per_page = None;
+            tx.wal_conflict_snapshot = state.wal_conflict_snapshot;
+            tx.wal_snapshot_page_index = state.wal_snapshot_page_index;
+            tx.snapshot_reader_lifetime.get_mut().take();
+            tx.published_visible_commit_seq
+                .set(state.bound_visible_commit_seq);
+            tx.published_db_size.set(state.bound_db_size);
+            tx.write_set.clear();
+            tx.write_pages_sorted.clear();
+            tx.accounted_write_pages.clear();
+            tx.freed_pages.clear();
+            tx.freed_pages_index.clear();
+            tx.freed_page_bounds = None;
+            tx.zeroed_freelist_trunks.clear();
+            tx.allocated_from_freelist.clear();
+            tx.allocated_from_durable_freelist.clear();
+            tx.allocated_from_eof.clear();
+            tx.savepoint_quarantined_allocations.clear();
+            tx.reclaimed_abandoned_reservations.clear();
+            tx.writes_observed = false;
+            tx.secure_delete_mode = SecureDeleteMode::Off;
+            tx.secure_delete_zero_page = None;
+            tx.max_page_count = fsqlite_types::limits::MAX_PAGE_COUNT;
+            tx.mode = state.mode;
+            tx.is_writer = state.eager_writer;
+            tx.committed = false;
+            tx.own_commit_seq = None;
+            tx.finished = false;
+            tx.cursor_cache_reuse_disabled = false;
+            tx.original_db_size = state.original_db_size;
+            tx.savepoint_stack.clear();
+            tx.savepoint_journal.clear();
+            tx.savepoint_journal.write_epoch = 0;
+            tx.txn_generation = next_simple_txn_generation();
+            tx.journal_mode = state.journal_mode;
+            tx.cleanup_cx = state.cleanup_cx;
+            tx.page_lease.clear();
+            tx.memory_db_bump_alloc = state.memory_db_bump_alloc;
+            tx.rolled_back_pages.clear();
+            tx.txn_read_cache
+                .get_mut()
+                .drain_into_recycler(&tx.published);
+            tx.txn_read_cache_page_budget = state.txn_read_cache_page_budget;
+            tx.txn_read_cache_incomplete.set(false);
+            tx.retained_memory_overlay_dirty_pages.clear();
+            tx.reset_scratch_arena();
+            return tx;
+        }
 
+        Box::new(SimpleTransaction {
+            vfs: Arc::clone(&self.vfs),
+            journal_path: Arc::clone(&self.rollback_journal_path),
+            #[cfg(all(feature = "native", any(unix, windows)))]
+            namespace_binding: self.namespace_binding.clone(),
+            #[cfg(all(feature = "native", any(unix, windows)))]
+            path_proof: state.path_proof.take(),
+            group_commit_queue: Arc::clone(&self.group_commit_queue),
+            inner: Arc::clone(&self.inner),
+            write_set_accounting: Arc::clone(&self.write_set_accounting),
+            db_file: Arc::clone(&inner.db_file),
+            page_cipher: self.page_cipher.clone(),
+            writer_idle: Arc::clone(&self.writer_idle),
+            cache: Arc::clone(&self.cache),
+            published: Arc::clone(&self.published),
+            wal_backend: Arc::clone(&self.wal_backend),
+            committed_snapshot: Arc::clone(&self.committed_snapshot),
+            shared_connection_count: self.shared_connection_count.get().cloned(),
+            maintenance_lease: Some(state.maintenance_lease),
+            pending_group_commit_attempt: None,
+            owned_rollback_recovery: None,
+            rollback_commit_finalization_pending: false,
+            memory_commit_finalization_pending: false,
+            rollback_recovery_pending: Arc::clone(&inner.rollback_recovery_pending),
+            recovery_fence: Arc::clone(&self.recovery_fence),
+            read_only_pager: state.read_only_pager,
+            pointer_map: state.pointer_map,
+            page_space_edits: None,
+            vacuum_override_freelist: None,
+            vacuum_relocated_conflict_pages: Vec::new(),
+            whole_image_replace: false,
+            whole_image_reserved_per_page: None,
+            wal_conflict_snapshot: state.wal_conflict_snapshot,
+            wal_snapshot_page_index: state.wal_snapshot_page_index,
+            snapshot_reader_lifetime: RefCell::new(None),
+            published_visible_commit_seq: Cell::new(state.bound_visible_commit_seq),
+            published_db_size: Cell::new(state.bound_db_size),
+            write_set: PagePageMap::default(),
+            write_pages_sorted: Vec::new(),
+            accounted_write_pages: AccountedWritePages::default(),
+            freed_pages: Vec::new(),
+            freed_pages_index: PagePageSet::default(),
+            freed_page_bounds: None,
+            zeroed_freelist_trunks: PagePageSet::default(),
+            allocated_from_freelist: Vec::new(),
+            allocated_from_durable_freelist: GroupCommitKeyedSet::default(),
+            allocated_from_eof: Vec::new(),
+            savepoint_quarantined_allocations: Vec::new(),
+            reclaimed_abandoned_reservations: Vec::new(),
+            writes_observed: false,
+            secure_delete_mode: SecureDeleteMode::Off,
+            secure_delete_zero_page: None,
+            max_page_count: fsqlite_types::limits::MAX_PAGE_COUNT,
+            mode: state.mode,
+            is_writer: state.eager_writer,
+            committed: false,
+            own_commit_seq: None,
+            finished: false,
+            cursor_cache_reuse_disabled: false,
+            original_db_size: state.original_db_size,
+            savepoint_stack: Vec::new(),
+            savepoint_journal: SavepointJournal::default(),
+            txn_generation: next_simple_txn_generation(),
+            journal_mode: state.journal_mode,
+            pool: self.pool.clone(),
+            cleanup_cx: state.cleanup_cx,
+            page_lease: Vec::new(),
+            memory_db_bump_alloc: state.memory_db_bump_alloc,
+            rolled_back_pages: PagePageSet::default(),
+            txn_read_cache: RefCell::new(SmallPageReadCache::default()),
+            txn_read_cache_page_budget: state.txn_read_cache_page_budget,
+            txn_read_cache_incomplete: Cell::new(false),
+            retained_memory_overlay_dirty_pages: BTreeSet::new(),
+            scratch_arena: bumpalo::Bump::new(),
+            scratch_arena_used: Cell::new(false),
+        })
+    }
+
+    /// Attempt to begin a steady-state file-backed WAL concurrent transaction
+    /// synchronously with zero async future state machine or `BeginAdmission`
+    /// heap churn (`bd-ih8ak` Lever 5 v7).
+    ///
+    /// Executes the exact same namespace-binding (`statx(.db)`), WAL-path
+    /// (`statx(-wal)`), external snapshot lock (`fcntl(.db)`), `-shm` map
+    /// (`statx(-shm)`), read-mark slot acquisition (`fcntl(-shm)`), header
+    /// revalidation, and `wal.try_begin_native_read_sync` steps as
+    /// [`Self::begin_boxed_reusing`]. Returns `None` with zero retained lock or
+    /// state mutation whenever the shared WAL header changed, a lock is
+    /// contended, recovery/refresh is needed, or any precondition is unmet so
+    /// the caller falls back cleanly to [`Self::begin_boxed_reusing`].
+    #[allow(clippy::too_many_lines)]
+    pub fn try_begin_boxed_reusing_sync(
+        &self,
+        cx: &Cx,
+        mode: TransactionMode,
+        recycled: &mut Option<Box<SimpleTransaction<V>>>,
+    ) -> Option<Result<Box<SimpleTransaction<V>>>> {
+        use fsqlite_vfs::shm::{
+            SHM_READ_MARK_OFFSET, SQLITE_SHM_LOCK, SQLITE_SHM_SHARED, WAL_NREADER,
+            WAL_READ_LOCK_BASE,
+        };
+        use fsqlite_wal::wal_index::{
+            WAL_INDEX_HDR_BYTES, read_shared_wal_index_header,
+            revalidate_shared_wal_index_reader_with_bytes, shared_wal_index_header_matches_bytes,
+        };
+        use traits::{WalNativeReadBinding, WalNativeReadOutcome, WalNativeReadToken};
+
+        if self.vfs.is_memory() || mode != TransactionMode::Concurrent {
+            return None;
+        }
+        if self
+            .group_commit_queue
+            .has_process_root_finalization_attempt()
+        {
+            return None;
+        }
+        #[cfg(feature = "native")]
+        if cx.mask_depth() == 0
+            && (cx.is_cancel_requested() || !cx.attached_native_cx_allows_uncontended_lock())
+        {
+            return None;
+        }
+        #[cfg(not(feature = "native"))]
+        if cx.mask_depth() == 0 && cx.is_cancel_requested() {
+            return None;
+        }
+
+        let operation_cx = match pager_busy_wait_cx(cx, &self.inner) {
+            Ok(cx) => cx,
+            Err(err) => return Some(Err(err)),
+        };
+        let cx = &operation_cx;
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return None;
+        };
+        if inner.journal_mode != JournalMode::Wal
+            || inner.active_transactions != 0
+            || inner.checkpoint_active
+            || inner.wal_reader_join != WalReaderJoin::Open
+            || inner.access_mode.is_readonly()
+            || inner.rollback_journal_recovery_state.is_pending()
+            || inner.wal_reader.is_some()
+        {
+            return None;
+        }
+        let prev_sig = inner.wal_refresh_signature?;
+        if inner.commit_seq != prev_sig.commit_seq {
+            return None;
+        }
+        let published_snapshot = self.published.snapshot();
+        if (
+            published_snapshot.visible_commit_seq,
+            published_snapshot.db_size,
+            published_snapshot.journal_mode,
+            published_snapshot.freelist_count,
+            published_snapshot.checkpoint_active,
+        ) != (
+            inner.commit_seq,
+            inner.db_size,
+            inner.journal_mode,
+            inner.freelist.len(),
+            inner.checkpoint_active,
+        ) {
+            return None;
+        }
+
+        let handle_key = shared_db_file_key(&inner.db_file);
+        let _logical_claim =
+            GroupCommitLogicalExitClaim::try_register(&self.group_commit_queue, handle_key)?;
+        if let Err(err) = self.validate_namespace_binding_locked(&mut inner) {
+            return Some(Err(err));
+        }
+        #[cfg(all(feature = "native", any(unix, windows)))]
+        let path_proof = self
+            .namespace_binding
+            .as_ref()
+            .map(DatabaseNamespaceBinding::hold_transaction_proof);
+        if let Err(err) = inner.adopt_orphaned_rollback_journal_recovery() {
+            return Some(Err(err));
+        }
+        if inner.rollback_journal_recovery_state.is_pending() {
+            return None;
+        }
+        let wal_identity = match self.begin_wal_path_identity(cx, &inner) {
+            Ok(id) => id,
+            Err(err) => return Some(Err(err)),
+        };
+        if wal_identity != Some(prev_sig.wal_identity) {
+            return None;
+        }
+        let maintenance_lease = match self
+            .maintenance_gate
+            .enter_transaction_with_recovery_owner(None)
+        {
+            Ok(lease) => lease,
+            Err(err) => return Some(Err(err)),
+        };
+
+        let backend = match wal_backend_handle(&self.wal_backend) {
+            Ok(backend) => backend,
+            Err(err) => return Some(Err(err)),
+        };
+
+        let cleanup_cx = cx.clone().without_busy_wait_budget();
+        let (region, header, header_bytes, slot, read_mark, claim) = {
+            let Ok(mut file) = inner.db_file.try_write() else {
+                return None;
+            };
+            if !file.holds_main_wal_lifetime_read_lock() {
+                return None;
+            }
+            if file.lock_external_shared_snapshot(cx).is_err() {
+                let _mask = cleanup_cx.masked();
+                let _ = file.restore_external_shared_snapshot_attempt(&cleanup_cx);
+                return None;
+            }
+            let rollback_snapshot = |file: &mut V::File, claim: Option<PendingExternalUnlockTarget>| {
+                let _mask = cleanup_cx.masked();
+                if let Some(claim) = claim {
+                    let _ = claim.restore(file, &cleanup_cx);
+                }
+                let _ = file.restore_external_shared_snapshot_attempt(&cleanup_cx);
+            };
+            let Ok(region) = file.shm_map(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, false) else {
+                rollback_snapshot(&mut file, None);
+                return None;
+            };
+            let header_pair = {
+                let cached = *inner.cached_wal_index_header.lock();
+                if let Some((hdr, bytes)) = cached
+                    && shared_wal_index_header_matches_bytes(&region, &bytes).ok() == Some(true)
+                {
+                    Some((hdr, bytes))
+                } else {
+                    match read_shared_wal_index_header(&region) {
+                        Ok(Some(live)) => {
+                            let bytes = live.to_bytes();
+                            *inner.cached_wal_index_header.lock() = Some((live, bytes));
+                            Some((live, bytes))
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            let Some((header, header_bytes)) = header_pair else {
+                rollback_snapshot(&mut file, None);
+                return None;
+            };
+            if header != prev_sig.shm_header {
+                rollback_snapshot(&mut file, None);
+                return None;
+            }
+            let mut ckpt_words = [0_u8; 24];
+            if region
+                .atomic_copy_u32_ne(
+                    2 * WAL_INDEX_HDR_BYTES,
+                    &mut ckpt_words,
+                    AtomicOrdering::Acquire,
+                )
+                .is_err()
+            {
+                rollback_snapshot(&mut file, None);
+                return None;
+            }
+            let preloaded_marks = [
+                u32::from_ne_bytes([ckpt_words[8], ckpt_words[9], ckpt_words[10], ckpt_words[11]]),
+                u32::from_ne_bytes([ckpt_words[12], ckpt_words[13], ckpt_words[14], ckpt_words[15]]),
+                u32::from_ne_bytes([ckpt_words[16], ckpt_words[17], ckpt_words[18], ckpt_words[19]]),
+                u32::from_ne_bytes([ckpt_words[20], ckpt_words[21], ckpt_words[22], ckpt_words[23]]),
+            ];
+            let mut selected = None;
+            let mut selected_mark = 0_u32;
+            let mut shared_already_held = false;
+            for (idx, mark) in preloaded_marks.into_iter().enumerate() {
+                let slot = u32::try_from(idx + 1).expect("reader slot fits u32");
+                if mark != u32::MAX && selected_mark <= mark && mark <= header.mx_frame {
+                    selected = Some(slot);
+                    selected_mark = mark;
+                }
+            }
+            let mut active_claim: Option<PendingExternalUnlockTarget> = None;
+            if selected.is_none() || selected_mark < header.mx_frame {
+                for slot in 1..WAL_NREADER {
+                    let native_slot = WAL_READ_LOCK_BASE + slot;
+                    match file.wal_reader_mark_exclusive_acquire(cx, slot) {
+                        Ok(()) => {}
+                        Err(FrankenError::Busy) => continue,
+                        Err(_) => {
+                            rollback_snapshot(&mut file, active_claim);
+                            return None;
+                        }
+                    }
+                    active_claim = Some(PendingExternalUnlockTarget::NativeShmLock {
+                        slot: native_slot,
+                        exclusive: true,
+                    });
+                    if region
+                        .atomic_store_u32_ne(
+                            SHM_READ_MARK_OFFSET
+                                + usize::try_from(slot).expect("reader slot fits usize") * 4,
+                            header.mx_frame,
+                            AtomicOrdering::Release,
+                        )
+                        .is_err()
+                    {
+                        rollback_snapshot(&mut file, active_claim);
+                        return None;
+                    }
+                    file.shm_barrier();
+                    match file.try_wal_reader_mark_downgrade_to_shared(cx, slot) {
+                        Ok(true) => {
+                            active_claim = Some(PendingExternalUnlockTarget::NativeShmLock {
+                                slot: native_slot,
+                                exclusive: false,
+                            });
+                            shared_already_held = true;
+                        }
+                        Ok(false) => {
+                            let _mask = cleanup_cx.masked();
+                            if let Some(claim) = active_claim.take()
+                                && claim.restore(&mut *file, &cleanup_cx).is_err()
+                            {
+                                let _ = file.restore_external_shared_snapshot_attempt(&cleanup_cx);
+                                return None;
+                            }
+                        }
+                        Err(_) => {
+                            rollback_snapshot(&mut file, active_claim);
+                            return None;
+                        }
+                    }
+                    selected = Some(slot);
+                    selected_mark = header.mx_frame;
+                    break;
+                }
+            }
+            let Some(slot) = selected else {
+                rollback_snapshot(&mut file, active_claim);
+                return None;
+            };
+            if !shared_already_held {
+                if file
+                    .shm_lock(
+                        cx,
+                        WAL_READ_LOCK_BASE + slot,
+                        1,
+                        SQLITE_SHM_LOCK | SQLITE_SHM_SHARED,
+                    )
+                    .is_err()
+                {
+                    rollback_snapshot(&mut file, active_claim);
+                    return None;
+                }
+                active_claim = Some(PendingExternalUnlockTarget::NativeShmLock {
+                    slot: WAL_READ_LOCK_BASE + slot,
+                    exclusive: false,
+                });
+            }
+            let claim = active_claim?;
+            (region, header, header_bytes, slot, selected_mark, claim)
+        };
+
+        let release_acquired_claim = |inner: &PagerInner<V::File>, claim: PendingExternalUnlockTarget| {
+            let _mask = cleanup_cx.masked();
+            let mut file = loop {
+                match inner.db_file.try_write() {
+                    Ok(guard) => break guard,
+                    Err(asupersync::sync::TryWriteError::Locked) => std::thread::yield_now(),
+                    Err(asupersync::sync::TryWriteError::Poisoned) => return,
+                }
+            };
+            let _ = claim.restore(&mut *file, &cleanup_cx);
+            let _ = file.restore_external_shared_snapshot_attempt(&cleanup_cx);
+        };
+
+        let Ok(Some(boundary)) = revalidate_shared_wal_index_reader_with_bytes(
+            &region,
+            &header,
+            &header_bytes,
+            slot,
+            read_mark,
+        ) else {
+            release_acquired_claim(&inner, claim);
+            return None;
+        };
+
+        let token = WalNativeReadToken::new();
+        let binding = WalNativeReadBinding {
+            token,
+            source_key: handle_key.0,
+            header,
+            boundary,
+        };
+
+        let (wal_conflict_snapshot, wal_snapshot_page_index) = {
+            let Ok(mut wal) = backend.try_write() else {
+                release_acquired_claim(&inner, claim);
+                return None;
+            };
+            if !wal.native_reader_required()
+                || wal.native_recovery_required().is_some()
+                || wal.native_read_binding().is_some()
+            {
+                drop(wal);
+                release_acquired_claim(&inner, claim);
+                return None;
+            }
+            wal.note_begin_wal_path_identity(wal_identity);
+            let outcome = match wal.try_begin_native_read_sync(cx, binding.clone()) {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) | Err(_) => {
+                    if wal
+                        .native_read_binding()
+                        .is_some_and(|bound| bound.token().matches(&token))
+                    {
+                        let _ = wal.end_native_read(&token);
+                    }
+                    drop(wal);
+                    release_acquired_claim(&inner, claim);
+                    return None;
+                }
+            };
+            if outcome != WalNativeReadOutcome::Ready
+                || !wal
+                    .native_read_binding()
+                    .is_some_and(|bound| bound.token().matches(&token))
+            {
+                if wal
+                    .native_read_binding()
+                    .is_some_and(|bound| bound.token().matches(&token))
+                {
+                    let _ = wal.end_native_read(&token);
+                }
+                drop(wal);
+                release_acquired_claim(&inner, claim);
+                return None;
+            }
+            let pinned = wal.pinned_read_snapshot();
+            let page_index = pinned.and_then(|pinned| {
+                wal.pinned_snapshot_page_index()
+                    .filter(|(publication, _)| *publication == pinned)
+                    .map(|(_, page_index)| page_index)
+            });
+            (pinned.or_else(|| wal.published_snapshot()), page_index)
+        };
+
+        inner.wal_reader = Some(WalReaderWindow::Native(NativeReaderAttempt {
+            claim: Some(claim),
+            validated: Some(binding),
+            backend_pin: Some(NativeReaderBackendPin { backend, token }),
+            main_wal_lifetime_held: true,
+            region_zero: Some(region),
+            begin_snapshot: None,
+        }));
+        inner.active_transactions = 1;
+        inner.shared_allocator_window = false;
+        let original_db_size = inner.db_size;
+        let journal_mode = inner.journal_mode;
+        let bound_visible_commit_seq = inner.commit_seq;
+        let bound_db_size = inner.db_size;
+        let read_only_pager = inner.access_mode.is_readonly();
+        let pointer_map = inner.pointer_map;
+        let tx = self.assemble_begun_transaction(
+            recycled,
+            &inner,
+            BegunTransactionState {
+                #[cfg(all(feature = "native", any(unix, windows)))]
+                path_proof,
+                maintenance_lease,
+                read_only_pager,
+                pointer_map,
+                wal_conflict_snapshot,
+                wal_snapshot_page_index,
+                bound_visible_commit_seq,
+                bound_db_size,
+                mode,
+                eager_writer: false,
+                original_db_size,
+                journal_mode,
+                cleanup_cx,
+                memory_db_bump_alloc: false,
+                txn_read_cache_page_budget: self.transaction_read_cache_page_budget(),
+                _file: std::marker::PhantomData,
+            },
+        );
+        Some(Ok(tx))
+    }
+
+    /// Begin a boxed transaction, reusing a clean finished shell from the same
+    /// pager when available (`bd-ih8ak`).
+    ///
+    /// On error, `recycled` is left untouched so a busy-timeout retry retains
+    /// the shell.
     // bd-h9o9r: a sync mutex guard is held across an await in this
     // function's body; reachable-deadlock audit and lock-scope repair
     // belong to the Phase-C pager reconstruction.
-    #[allow(clippy::await_holding_lock)]
-    fn begin<'a>(
-        &'a self,
-        cx: &'a Cx,
+    #[allow(clippy::await_holding_lock, clippy::too_many_lines)]
+    pub async fn begin_boxed_reusing(
+        &self,
+        cx: &Cx,
         mode: TransactionMode,
-    ) -> impl Future<Output = Result<Self::Txn>> + 'a {
-        async move {
+        recycled: &mut Option<Box<SimpleTransaction<V>>>,
+    ) -> Result<Box<SimpleTransaction<V>>> {
+        self.begin_boxed_reusing_impl(cx, mode, recycled, false)
+            .await
+    }
+
+    /// Begin the initial open-time read-only reload transaction while borrowing
+    /// the pager's `Open` maintenance lease for WAL-index recovery
+    /// (`bd-w4pr1.13.10`). This combines the open snapshot refresh and schema
+    /// reload into a single read transaction instead of acquiring and releasing
+    /// `READ_LOCK(0)` twice on every connection open.
+    #[allow(clippy::await_holding_lock)]
+    pub async fn begin_read_only_for_open(&self, cx: &Cx) -> Result<Box<SimpleTransaction<V>>> {
+        let mut none = None;
+        self.begin_boxed_reusing_impl(cx, TransactionMode::ReadOnly, &mut none, true)
+            .await
+    }
+
+    #[allow(clippy::await_holding_lock, clippy::too_many_lines)]
+    async fn begin_boxed_reusing_impl(
+        &self,
+        cx: &Cx,
+        mode: TransactionMode,
+        recycled: &mut Option<Box<SimpleTransaction<V>>>,
+        borrow_open_lease: bool,
+    ) -> Result<Box<SimpleTransaction<V>>> {
             let operation_cx = pager_busy_wait_cx(cx, &self.inner)?;
             let cx = &operation_cx;
+            if borrow_open_lease {
+                settle_pending_group_commit_finalization(&self.group_commit_queue).await?;
+            }
+            // Match `refresh_published_snapshot`'s lock order: `maintenance_open_lease`
+            // before `inner`.
+            let mut open_lease_slot = if borrow_open_lease {
+                Some(
+                    self.maintenance_open_lease
+                        .lock()
+                        .map_err(|_| FrankenError::internal("pager open-lease lock poisoned"))?,
+                )
+            } else {
+                None
+            };
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
-            if self
-                .group_commit_queue
-                .has_process_root_finalization_attempt()
+            if !borrow_open_lease
+                && self
+                    .group_commit_queue
+                    .has_process_root_finalization_attempt()
             {
                 let begin_handle_key = shared_db_file_key(&inner.db_file);
                 drop(inner);
@@ -19890,10 +21620,23 @@ where
             } else {
                 None
             };
-            let mut maintenance_lease = Some(
-                self.maintenance_gate
-                    .enter_transaction_with_recovery_owner(expected_recovery_owner)?,
-            );
+            let will_borrow_open_lease = borrow_open_lease
+                && !self.vfs.is_memory()
+                && inner.active_transactions == 0
+                && open_lease_slot
+                    .as_ref()
+                    .is_some_and(|slot| slot.is_some());
+            if !will_borrow_open_lease {
+                drop(open_lease_slot.take());
+            }
+            let mut maintenance_lease = if will_borrow_open_lease {
+                None
+            } else {
+                Some(
+                    self.maintenance_gate
+                        .enter_transaction_with_recovery_owner(expected_recovery_owner)?,
+                )
+            };
             if inner.checkpoint_active {
                 let active_transactions = inner.active_transactions;
                 let checkpoint_active = inner.checkpoint_active;
@@ -20043,85 +21786,35 @@ where
                 let bound_visible_commit_seq =
                     std::cmp::max(published_snapshot.visible_commit_seq, inner.commit_seq);
                 let bound_db_size = published_snapshot.db_size.max(original_db_size);
-                let pool = self.pool.clone();
                 let cleanup_cx = cx.clone().without_busy_wait_budget();
                 let memory_db_bump_alloc =
                     self.vfs.is_memory() && self.db_path == Path::new("/:memory:");
+                let read_only_pager = inner.access_mode.is_readonly();
+                let pointer_map = inner.pointer_map;
                 let maintenance_lease = admission.complete(&mut inner)?;
-                return Ok(SimpleTransaction {
-                    vfs: Arc::clone(&self.vfs),
-                    journal_path: Arc::clone(&self.rollback_journal_path),
-                    #[cfg(all(feature = "native", any(unix, windows)))]
-                    namespace_binding: self.namespace_binding.clone(),
-                    #[cfg(all(feature = "native", any(unix, windows)))]
-                    path_proof: path_proof.take(),
-                    group_commit_queue: Arc::clone(&self.group_commit_queue),
-                    inner: Arc::clone(&self.inner),
-                    write_set_accounting: Arc::clone(&self.write_set_accounting),
-                    db_file: Arc::clone(&inner.db_file),
-                    page_cipher: self.page_cipher.clone(),
-                    writer_idle: Arc::clone(&self.writer_idle),
-                    cache: Arc::clone(&self.cache),
-                    published: Arc::clone(&self.published),
-                    wal_backend: Arc::clone(&self.wal_backend),
-                    committed_snapshot: Arc::clone(&self.committed_snapshot),
-                    shared_connection_count: self.shared_connection_count.get().cloned(),
-                    maintenance_lease: Some(maintenance_lease),
-                    pending_group_commit_attempt: None,
-                    owned_rollback_recovery: None,
-                    rollback_commit_finalization_pending: false,
-                    memory_commit_finalization_pending: false,
-                    rollback_recovery_pending: Arc::clone(&inner.rollback_recovery_pending),
-                    recovery_fence: Arc::clone(&self.recovery_fence),
-                    read_only_pager: inner.access_mode.is_readonly(),
-                    pointer_map: inner.pointer_map,
-                    page_space_edits: None,
-                    vacuum_override_freelist: None,
-                    vacuum_relocated_conflict_pages: Vec::new(),
-                    whole_image_replace: false,
-                    whole_image_reserved_per_page: None,
-                    wal_conflict_snapshot,
-                    wal_snapshot_page_index,
-                    snapshot_reader_lifetime: RefCell::new(None),
-                    published_visible_commit_seq: Cell::new(bound_visible_commit_seq),
-                    published_db_size: Cell::new(bound_db_size),
-                    write_set: PagePageMap::default(),
-                    write_pages_sorted: Vec::new(),
-                    accounted_write_pages: AccountedWritePages::default(),
-                    freed_pages: Vec::new(),
-                    freed_pages_index: PagePageSet::default(),
-                    freed_page_bounds: None,
-                    zeroed_freelist_trunks: PagePageSet::default(),
-                    allocated_from_freelist: Vec::new(),
-                    allocated_from_durable_freelist: GroupCommitKeyedSet::default(),
-                    allocated_from_eof: Vec::new(),
-                    savepoint_quarantined_allocations: Vec::new(),
-                    reclaimed_abandoned_reservations: Vec::new(),
-                    writes_observed: false,
-                    secure_delete_mode: SecureDeleteMode::Off,
-                    secure_delete_zero_page: None,
-                    mode,
-                    is_writer: eager_writer,
-                    committed: false,
-                    own_commit_seq: None,
-                    finished: false,
-                    cursor_cache_reuse_disabled: false,
-                    original_db_size,
-                    savepoint_stack: Vec::new(),
-                    savepoint_journal: SavepointJournal::default(),
-                    txn_generation: next_simple_txn_generation(),
-                    journal_mode,
-                    pool,
-                    cleanup_cx,
-                    page_lease: Vec::new(),
-                    memory_db_bump_alloc,
-                    rolled_back_pages: PagePageSet::default(),
-                    txn_read_cache: RefCell::new(SmallPageReadCache::default()),
-                    txn_read_cache_page_budget: self.transaction_read_cache_page_budget(),
-                    txn_read_cache_incomplete: Cell::new(false),
-                    retained_memory_overlay_dirty_pages: BTreeSet::new(),
-                    scratch_arena: bumpalo::Bump::new(),
-                });
+                return Ok(self.assemble_begun_transaction(
+                    recycled,
+                    &inner,
+                    BegunTransactionState {
+                        #[cfg(all(feature = "native", any(unix, windows)))]
+                        path_proof: path_proof.take(),
+                        maintenance_lease,
+                        read_only_pager,
+                        pointer_map,
+                        wal_conflict_snapshot,
+                        wal_snapshot_page_index,
+                        bound_visible_commit_seq,
+                        bound_db_size,
+                        mode,
+                        eager_writer,
+                        original_db_size,
+                        journal_mode,
+                        cleanup_cx,
+                        memory_db_bump_alloc,
+                        txn_read_cache_page_budget: self.transaction_read_cache_page_budget(),
+                        _file: std::marker::PhantomData,
+                    },
+                ));
             }
 
             // ── File-backed path (full locking + recovery) ──────────────
@@ -20137,6 +21830,23 @@ where
             } else {
                 None
             };
+            let initial_lease = if will_borrow_open_lease {
+                let open_lease = open_lease_slot
+                    .as_mut()
+                    .and_then(|slot| slot.take())
+                    .ok_or(FrankenError::BusyRecovery)?;
+                if !matches!(open_lease.kind, PagerMaintenanceLeaseKind::Open) {
+                    if let Some(slot) = open_lease_slot.as_mut() {
+                        **slot = Some(open_lease);
+                    }
+                    return Err(FrankenError::BusyRecovery);
+                }
+                open_lease
+            } else {
+                maintenance_lease
+                    .take()
+                    .expect("file begin must own its transaction maintenance lease")
+            };
             // Declared after `inner` for the same publication-before-visibility
             // rule as the memory-backed path above.
             let mut admission = BeginAdmission::new(
@@ -20144,29 +21854,85 @@ where
                 Arc::clone(&self.inner),
                 Arc::clone(&inner.db_file),
                 Arc::clone(&self.writer_idle),
-                maintenance_lease
-                    .take()
-                    .expect("file begin must own its transaction maintenance lease"),
+                initial_lease,
                 logical_transition_claim,
                 cx,
             );
             let commit_seq_before_refresh = inner.commit_seq;
             let (committed_refresh, journal_visibility_invalidation) =
                 if active_transactions_before_begin == 0 {
-                    let maintenance_lease =
-                        admission.maintenance_lease.as_mut().ok_or_else(|| {
-                            FrankenError::internal(
-                                "file begin admission lost its maintenance lease before refresh",
-                            )
+                    let refresh_result = {
+                        let maintenance_lease =
+                            admission.maintenance_lease.as_mut().ok_or_else(|| {
+                                FrankenError::internal(
+                                    "file begin admission lost its maintenance lease before refresh",
+                                )
+                            })?;
+                        self.refresh_runtime_committed_state(
+                            cx,
+                            maintenance_lease,
+                            &mut inner,
+                            Some(&mut admission.external_lock),
+                            eager_writer,
+                        )
+                        .await
+                    };
+                    if will_borrow_open_lease {
+                        let open_slot = open_lease_slot.as_mut().ok_or_else(|| {
+                            FrankenError::internal("open begin lost its open-lease guard")
                         })?;
-                    self.refresh_runtime_committed_state(
-                        cx,
-                        maintenance_lease,
-                        &mut inner,
-                        Some(&mut admission.external_lock),
-                        eager_writer,
-                    )
-                    .await?
+                        match refresh_result {
+                            Ok(refreshed) => {
+                                match self
+                                    .maintenance_gate
+                                    .enter_transaction_with_recovery_owner(None)
+                                {
+                                    Ok(txn_lease) => {
+                                        let restored_open =
+                                            admission.maintenance_lease.replace(txn_lease);
+                                        if open_slot.is_some()
+                                            || restored_open.as_ref().is_none_or(|lease| {
+                                                !matches!(
+                                                    lease.kind,
+                                                    PagerMaintenanceLeaseKind::Open
+                                                )
+                                            })
+                                        {
+                                            return Err(FrankenError::BusyRecovery);
+                                        }
+                                        **open_slot = restored_open;
+                                        drop(open_lease_slot.take());
+                                        refreshed
+                                    }
+                                    Err(err) => {
+                                        let restore_result = admission
+                                            .restore_refresh_admission(open_slot, true)
+                                            .await;
+                                        return match restore_result {
+                                            Ok(()) => Err(err),
+                                            Err(restore_err) => Err(FrankenError::internal(
+                                                format!(
+                                                    "open begin transaction admission failed: admission={err}; restoration={restore_err}"
+                                                ),
+                                            )),
+                                        };
+                                    }
+                                }
+                            }
+                            Err(refresh_err) => {
+                                let restore_result =
+                                    admission.restore_refresh_admission(open_slot, true).await;
+                                return match restore_result {
+                                    Ok(()) => Err(refresh_err),
+                                    Err(restore_err) => Err(FrankenError::internal(format!(
+                                        "open begin refresh failed: refresh={refresh_err}; restoration={restore_err}"
+                                    ))),
+                                };
+                            }
+                        }
+                    } else {
+                        refresh_result?
+                    }
                 } else {
                     (
                         CommittedStateRefresh {
@@ -20328,7 +22094,6 @@ where
             inner.shared_allocator_window = active_transactions_before_begin != 0;
             let original_db_size = inner.db_size;
             let journal_mode = inner.journal_mode;
-            let pool = self.pool.clone();
             // The WAL backend pinned this exact refreshed image above. Shared
             // publication may advance after that pin, so binding the
             // transaction to a later global snapshot would mix two images.
@@ -20342,90 +22107,58 @@ where
                 self.vfs.is_memory() && self.db_path == Path::new("/:memory:");
             let read_only_pager = inner.access_mode.is_readonly();
             let pointer_map = inner.pointer_map;
-            let db_file = Arc::clone(&inner.db_file);
-            let rollback_recovery_pending = Arc::clone(&inner.rollback_recovery_pending);
             let maintenance_lease = admission.complete(&mut inner)?;
+            let tx = self.assemble_begun_transaction(
+                recycled,
+                &inner,
+                BegunTransactionState {
+                    #[cfg(all(feature = "native", any(unix, windows)))]
+                    path_proof: path_proof.take(),
+                    maintenance_lease,
+                    read_only_pager,
+                    pointer_map,
+                    wal_conflict_snapshot,
+                    wal_snapshot_page_index,
+                    bound_visible_commit_seq,
+                    bound_db_size,
+                    mode,
+                    eager_writer,
+                    original_db_size,
+                    journal_mode,
+                    cleanup_cx,
+                    memory_db_bump_alloc,
+                    txn_read_cache_page_budget: self.transaction_read_cache_page_budget(),
+                    _file: std::marker::PhantomData,
+                },
+            );
             drop(inner);
 
-            Ok(SimpleTransaction {
-                vfs: Arc::clone(&self.vfs),
-                journal_path: Arc::clone(&self.rollback_journal_path),
-                #[cfg(all(feature = "native", any(unix, windows)))]
-                namespace_binding: self.namespace_binding.clone(),
-                #[cfg(all(feature = "native", any(unix, windows)))]
-                path_proof: path_proof.take(),
-                group_commit_queue: Arc::clone(&self.group_commit_queue),
-                inner: Arc::clone(&self.inner),
-                write_set_accounting: Arc::clone(&self.write_set_accounting),
-                db_file,
-                page_cipher: self.page_cipher.clone(),
-                writer_idle: Arc::clone(&self.writer_idle),
-                cache: Arc::clone(&self.cache),
-                published: Arc::clone(&self.published),
-                wal_backend: Arc::clone(&self.wal_backend),
-                committed_snapshot: Arc::clone(&self.committed_snapshot),
-                shared_connection_count: self.shared_connection_count.get().cloned(),
-                maintenance_lease: Some(maintenance_lease),
-                pending_group_commit_attempt: None,
-                owned_rollback_recovery: None,
-                rollback_commit_finalization_pending: false,
-                memory_commit_finalization_pending: false,
-                rollback_recovery_pending,
-                recovery_fence: Arc::clone(&self.recovery_fence),
-                read_only_pager,
-                pointer_map,
-                page_space_edits: None,
-                vacuum_override_freelist: None,
-                vacuum_relocated_conflict_pages: Vec::new(),
-                whole_image_replace: false,
-                whole_image_reserved_per_page: None,
-                wal_conflict_snapshot,
-                wal_snapshot_page_index,
-                snapshot_reader_lifetime: RefCell::new(None),
-                published_visible_commit_seq: Cell::new(bound_visible_commit_seq),
-                published_db_size: Cell::new(bound_db_size),
-                write_set: PagePageMap::default(),
-                write_pages_sorted: Vec::new(),
-                accounted_write_pages: AccountedWritePages::default(),
-                freed_pages: Vec::new(),
-                freed_pages_index: PagePageSet::default(),
-                freed_page_bounds: None,
-                zeroed_freelist_trunks: PagePageSet::default(),
-                allocated_from_freelist: Vec::new(),
-                allocated_from_durable_freelist: GroupCommitKeyedSet::default(),
-                allocated_from_eof: Vec::new(),
-                savepoint_quarantined_allocations: Vec::new(),
-                reclaimed_abandoned_reservations: Vec::new(),
-                writes_observed: false,
-                secure_delete_mode: SecureDeleteMode::Off,
-                secure_delete_zero_page: None,
-                mode,
-                is_writer: eager_writer,
-                committed: false,
-                own_commit_seq: None,
-                finished: false,
-                cursor_cache_reuse_disabled: false,
-                original_db_size,
-                savepoint_stack: Vec::new(),
-                savepoint_journal: SavepointJournal::default(),
-                txn_generation: next_simple_txn_generation(),
-                journal_mode,
-                pool,
-                cleanup_cx,
-                page_lease: Vec::new(),
-                memory_db_bump_alloc,
-                rolled_back_pages: PagePageSet::default(),
-                txn_read_cache: RefCell::new(SmallPageReadCache::default()),
-                txn_read_cache_page_budget: self.transaction_read_cache_page_budget(),
-                txn_read_cache_incomplete: Cell::new(false),
-                retained_memory_overlay_dirty_pages: BTreeSet::new(),
-                scratch_arena: bumpalo::Bump::new(),
-            })
+            Ok(tx)
+    }
+}
+
+impl<V> MvccPager for SimplePager<V>
+where
+    V: Vfs + Send + Sync,
+    V::File: Send + Sync + 'static,
+{
+    type Txn = SimpleTransaction<V>;
+
+    fn begin<'a>(
+        &'a self,
+        cx: &'a Cx,
+        mode: TransactionMode,
+    ) -> impl Future<Output = Result<Self::Txn>> + 'a {
+        async move {
+            let mut none = None;
+            self.begin_boxed_reusing(cx, mode, &mut none)
+                .await
+                .map(|boxed| *boxed)
         }
     }
 
     fn journal_mode(&self) -> JournalMode {
-        self.published.snapshot().journal_mode
+        self.published.journal_mode()
     }
 
     fn is_readonly(&self) -> bool {
@@ -21499,6 +23232,12 @@ where
                 "WAL initialization failed: operation={operation}; external_unlock={restoration}"
             ))),
         }
+    }
+
+    /// Whether a WAL backend is currently installed on this pager.
+    #[must_use]
+    pub fn has_wal_backend(&self) -> bool {
+        has_wal_backend(&self.wal_backend).unwrap_or(false)
     }
 
     /// Install a concrete WAL backend while preserving ownership on failure.
@@ -23485,6 +25224,14 @@ where
         self.published.snapshot()
     }
 
+    /// Lightweight seqlock read of only the published `visible_commit_seq`
+    /// (`bd-ih8ak` Lever 5 v12).
+    #[must_use]
+    #[inline]
+    pub fn published_visible_commit_seq(&self) -> CommitSeq {
+        self.published.visible_commit_seq_fast()
+    }
+
     /// The WAL-index header and `-wal` file as they stand now, when this
     /// connection can vouch for them (see [`WalRefreshSignature`]).
     async fn current_wal_refresh_signature(
@@ -23495,32 +25242,39 @@ where
         if inner.journal_mode != JournalMode::Wal {
             return Ok(None);
         }
-        let mut wal_path = self.db_path.as_os_str().to_owned();
-        wal_path.push("-wal");
         observe_wal_refresh_signature(
             cx,
             &*self.vfs,
             &self.wal_backend,
             &inner.db_file,
-            Path::new(&wal_path),
+            &self.wal_path,
             inner.commit_seq,
         )
         .await
     }
 
-    /// The `-wal` path's identity, probed at a begin of a file-backed WAL-mode
-    /// pager: the begin's once-per-transaction path probe.
+    /// The `-wal` path's identity (and optional size from the same `stat`),
+    /// probed at a begin of a file-backed WAL-mode pager: the begin's
+    /// once-per-transaction path probe.
+    fn begin_wal_path_identity_and_size(
+        &self,
+        cx: &Cx,
+        inner: &PagerInner<V::File>,
+    ) -> Result<Option<(FileIdentity, Option<u64>)>> {
+        if inner.journal_mode != JournalMode::Wal || self.vfs.is_memory() {
+            return Ok(None);
+        }
+        self.vfs.path_file_identity_and_size(cx, &self.wal_path)
+    }
+
     fn begin_wal_path_identity(
         &self,
         cx: &Cx,
         inner: &PagerInner<V::File>,
     ) -> Result<Option<FileIdentity>> {
-        if inner.journal_mode != JournalMode::Wal || self.vfs.is_memory() {
-            return Ok(None);
-        }
-        let mut wal_path = self.db_path.as_os_str().to_owned();
-        wal_path.push("-wal");
-        self.vfs.path_file_identity(cx, Path::new(&wal_path))
+        Ok(self
+            .begin_wal_path_identity_and_size(cx, inner)?
+            .map(|(identity, _)| identity))
     }
 
     /// The refresh signature of the WAL-index header this begin's reader
@@ -23712,6 +25466,11 @@ where
                 self.validate_namespace_binding_locked(&mut inner)?;
                 inner.adopt_orphaned_rollback_journal_recovery()?;
             }
+            #[cfg(all(feature = "native", any(unix, windows)))]
+            let _path_proof = self
+                .namespace_binding
+                .as_ref()
+                .map(DatabaseNamespaceBinding::hold_transaction_proof);
             if inner.active_transactions > 0 || inner.checkpoint_active {
                 return if inner.rollback_journal_recovery_state.is_pending() {
                     Err(FrankenError::BusyRecovery)
@@ -23739,10 +25498,19 @@ where
         };
         // The header stays the pre-refresh one; the commit sequence is the
         // refreshed one, which later local commits must differ from.
-        inner.wal_refresh_signature = pre_refresh_signature.map(|signature| WalRefreshSignature {
-            commit_seq: inner.commit_seq,
-            ..signature
-        });
+        // When `returning_open == true`, `pre_refresh_signature` was skipped
+        // before the refresh; keep the fresh bound signature populated by
+        // `refresh_committed_state_unless_unchanged` instead of clobbering it
+        // with `None` (bd-w4pr1.13.10), so the immediately following open
+        // schema reload hits the unchanged fast path without re-reading the
+        // database header.
+        if !returning_open {
+            inner.wal_refresh_signature =
+                pre_refresh_signature.map(|signature| WalRefreshSignature {
+                    commit_seq: inner.commit_seq,
+                    ..signature
+                });
+        }
 
         let clear_published_pages = had_recovery_pending
             || journal_visibility_invalidation
@@ -24098,12 +25866,10 @@ where
     /// exercise publication/reclamation invariants without manufacturing a
     /// full commit path.
     fn publish_committed_snapshot_from_inner(&self, inner: &PagerInner<V::File>) {
-        let snapshot = Arc::new(PagerCommittedSnapshot::from_inner(inner));
-        let mut guard = self
-            .committed_snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = snapshot;
+        publish_committed_snapshot_into_slot(
+            &self.committed_snapshot,
+            PagerCommittedSnapshot::from_inner(inner),
+        );
     }
 
     /// Bind a same-path connection counter owned by the SQL connection layer.
@@ -24241,6 +26007,13 @@ where
         let mut jp = db_path.as_os_str().to_owned();
         jp.push("-journal");
         PathBuf::from(jp)
+    }
+
+    /// Compute the WAL path from the database path.
+    fn wal_path_for(db_path: &Path) -> PathBuf {
+        let mut wp = db_path.as_os_str().to_owned();
+        wp.push("-wal");
+        PathBuf::from(wp)
     }
 
     /// Whether nothing of a database survives at `db_path`: no main file, no
@@ -24808,7 +26581,22 @@ where
         }
         let backend = wal_backend_handle(&self.wal_backend)?;
         {
-            let wal = async_rwlock_read(&backend, cx, "native reader admission").await?;
+            #[cfg(feature = "native")]
+            let fast_guard = if cx.mask_depth() == 0
+                && !cx.is_cancel_requested()
+                && cx.attached_native_cx_allows_uncontended_lock()
+            {
+                backend.try_read().ok()
+            } else {
+                None
+            };
+            #[cfg(not(feature = "native"))]
+            let fast_guard: Option<FastAsyncRwLockReadGuard<'_, Box<dyn traits::WalBackend>>> =
+                None;
+            let wal = match fast_guard {
+                Some(guard) => guard,
+                None => async_rwlock_read(&backend, cx, "native reader admission").await?,
+            };
             if !wal.native_reader_required() {
                 return Ok(WalNativeReadOutcome::Ready);
             }
@@ -24829,7 +26617,8 @@ where
             may_rebuild_index: inner.access_mode.may_rebuild_wal_index(),
             cached_wal_index_header: Arc::clone(&inner.cached_wal_index_header),
         };
-        let observed_wal_identity = observed.map(|observed| observed.wal_identity);
+        let observed_wal_identity_and_size =
+            observed.map(|observed| (observed.wal_identity, observed.wal_size));
         match source.acquire_reader_into(cx, external_lock, true).await? {
             WalNativeReadOutcome::Ready => {}
             outcome => return Ok(outcome),
@@ -24850,8 +26639,11 @@ where
         // Always set, `None` included, so no other begin's observation
         // reaches this one's path check. It names `<db_path>-wal`, the path
         // `current_wal_refresh_signature` states.
-        wal.note_begin_wal_path_identity(observed_wal_identity);
-        let outcome = wal.begin_native_read(cx, binding).await?;
+        wal.note_begin_wal_path_identity_and_size(observed_wal_identity_and_size);
+        let outcome = match wal.try_begin_native_read_sync(cx, binding) {
+            Ok(result) => result?,
+            Err(binding) => wal.begin_native_read(cx, binding).await?,
+        };
         if outcome == WalNativeReadOutcome::Ready {
             if !wal
                 .native_read_binding()
@@ -25053,10 +26845,20 @@ where
             drop(cleanup_mask);
             drop(recovery_guard);
             drop(rebuild_drain);
-            external_lock.acquire_snapshot(cx).await?;
+            let wal_lifetime_held = external_lock
+                .acquire_snapshot_reporting_wal_lifetime(cx)
+                .await?;
             self.validate_namespace_binding_locked(inner)?;
-            let journal_path = Self::journal_path(&self.db_path);
-            Self::verify_readonly_rollback_journal_state(cx, &*self.vfs, &journal_path).await?;
+            let skip_post_recovery_journal_probe = wal_lifetime_held
+                && inner.journal_mode == JournalMode::Wal
+                && !inner.rollback_journal_recovery_state.is_pending()
+                && !inner.access_mode.is_readonly()
+                && !self.vfs.is_memory();
+            if !skip_post_recovery_journal_probe {
+                let journal_path = Self::journal_path(&self.db_path);
+                Self::verify_readonly_rollback_journal_state(cx, &*self.vfs, &journal_path)
+                    .await?;
+            }
             recovered_once = true;
         }
     }
@@ -25276,14 +27078,18 @@ where
         // half of the refresh signature is the one the reader admission below
         // reads, locks its slot for and revalidates (bd-w4pr1.7): a separate
         // observation before admission read the same header a second time.
-        let wal_identity = self.begin_wal_path_identity(cx, inner)?;
+        let wal_identity_and_size = self.begin_wal_path_identity_and_size(cx, inner)?;
+        let wal_identity = wal_identity_and_size.map(|(identity, _)| identity);
         let refresh_result = match self.prepare_runtime_native_reader(
             cx,
             maintenance_lease,
             inner,
             external_lock,
             reserve_writer,
-            wal_identity.map(|wal_identity| BeginSignatureObservation { wal_identity }),
+            wal_identity_and_size.map(|(wal_identity, wal_size)| BeginSignatureObservation {
+                wal_identity,
+                wal_size,
+            }),
         ).await {
             Ok(()) => {
                 let bound_signature =
@@ -25325,6 +27131,53 @@ where
         page_buffer_max: Option<usize>,
         mode: ConnectionPagerOpenMode,
     ) -> Result<Self> {
+        Self::open_for_connection_with_path_policy(
+            cx,
+            vfs,
+            path,
+            requested_page_size,
+            page_buffer_max,
+            mode,
+            false,
+        )
+        .await
+    }
+
+    /// Like [`Self::open_for_connection_with_cx_and_page_buffer_max`], for
+    /// callers that have already canonicalized `path` through the platform VFS
+    /// (`bd-w4pr1.13.10`), avoiding a redundant second `canonicalize()` walk.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_lines)]
+    pub async fn open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+        cx: &Cx,
+        vfs: V,
+        path: &Path,
+        requested_page_size: PageSize,
+        page_buffer_max: Option<usize>,
+        mode: ConnectionPagerOpenMode,
+    ) -> Result<Self> {
+        Self::open_for_connection_with_path_policy(
+            cx,
+            vfs,
+            path,
+            requested_page_size,
+            page_buffer_max,
+            mode,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn open_for_connection_with_path_policy(
+        cx: &Cx,
+        vfs: V,
+        path: &Path,
+        requested_page_size: PageSize,
+        page_buffer_max: Option<usize>,
+        mode: ConnectionPagerOpenMode,
+        path_already_canonical: bool,
+    ) -> Result<Self> {
         match mode {
             ConnectionPagerOpenMode::CreateIfMissing => {
                 Self::open_readwrite_with_cx_and_page_buffer_max(
@@ -25338,6 +27191,7 @@ where
                         expected_identity: None,
                         finish_namespace_bootstrap: false,
                         defer_locked_header: false,
+                        path_already_canonical,
                     },
                 )
                 .await
@@ -25354,6 +27208,7 @@ where
                         expected_identity,
                         finish_namespace_bootstrap: false,
                         defer_locked_header: false,
+                        path_already_canonical,
                     },
                 )
                 .await
@@ -25370,6 +27225,7 @@ where
                         expected_identity: Some(expected_identity),
                         finish_namespace_bootstrap: false,
                         defer_locked_header: false,
+                        path_already_canonical,
                     },
                 )
                 .await
@@ -25387,6 +27243,7 @@ where
                         finish_bootstrap: false,
                     },
                     false,
+                    path_already_canonical,
                 )
                 .await?;
                 if matches!(mode, ConnectionPagerOpenMode::ReadOnlyWithWalIndexRecovery(_)) {
@@ -25406,6 +27263,7 @@ where
                     page_buffer_max,
                     ReadOnlyAdmission::Immutable,
                     false,
+                    path_already_canonical,
                 )
                 .await
             }
@@ -25457,6 +27315,7 @@ where
                 expected_identity: None,
                 finish_namespace_bootstrap: true,
                 defer_locked_header: false,
+                path_already_canonical: false,
             },
         )
         .await
@@ -25489,6 +27348,7 @@ where
                 expected_identity: Some(expected_identity),
                 finish_namespace_bootstrap: true,
                 defer_locked_header: false,
+                path_already_canonical: false,
             },
         )
         .await
@@ -25522,6 +27382,7 @@ where
                 expected_identity,
                 finish_namespace_bootstrap: true,
                 defer_locked_header: false,
+                path_already_canonical: false,
             },
         )
         .await
@@ -25541,9 +27402,14 @@ where
             expected_identity,
             finish_namespace_bootstrap,
             defer_locked_header,
+            path_already_canonical,
         } = policy;
         let vfs = Arc::new(vfs);
-        let db_path = vfs.full_pathname(cx, path)?;
+        let db_path = if path_already_canonical {
+            path.to_path_buf()
+        } else {
+            vfs.full_pathname(cx, path)?
+        };
         // A lexical path gate runs before namespace admission or file open so
         // a prior caller cannot leave process-root finalization work while a
         // replacement opener begins inspecting the same name.
@@ -25696,9 +27562,10 @@ where
             let binding = if replace_quiescent_namespace_record {
                 pending.bind_replacing_quiescent_record(identity)?
             } else {
-                pending.bind(identity)?
+                let binding = pending.bind(identity)?;
+                binding.validate_path_identity()?;
+                binding
             };
-            binding.validate_path_identity()?;
             Some(binding)
         } else {
             None
@@ -25873,24 +27740,33 @@ where
                         continue;
                     }
 
+                    let promote_wal_lifetime = path_already_canonical && !vfs.is_memory();
                     let mut snapshot_state = (
                         Arc::clone(&vfs),
                         journal_path.clone(),
                         accept_proven_non_hot_leftover,
                         disposition,
                         db_path.clone(),
+                        promote_wal_lifetime,
                     );
-                    let snapshot = with_main_shared_lock(
+                    let snapshot = with_main_shared_lock_promoting_wal_lifetime(
                     cx,
                     &group_commit_queue,
                     &db_file,
                     &mut snapshot_state,
                     |cx, db_file, state| {
-                    let (vfs, journal_path, accept_non_hot, disposition, db_path) = state;
+                    let (
+                        vfs,
+                        journal_path,
+                        accept_non_hot,
+                        disposition,
+                        db_path,
+                        promote_wal_lifetime,
+                    ) = state;
                     Box::pin(async move {
                     if vfs.access(cx, journal_path, AccessFlags::EXISTS)? {
                         if !*accept_non_hot {
-                            return Ok(None);
+                            return Ok((None, false));
                         }
                         match Self::verify_readonly_rollback_journal_state(
                             cx,
@@ -25899,7 +27775,7 @@ where
                         )
                         .await {
                             Ok(()) => {}
-                            Err(FrankenError::BusyRecovery) => return Ok(None),
+                            Err(FrankenError::BusyRecovery) => return Ok((None, false)),
                             Err(error) => return Err(error),
                         }
                     }
@@ -25912,6 +27788,7 @@ where
                             path: db_path.clone(),
                         });
                     }
+                    let mut should_promote_wal = false;
                     let header_bytes = if file_size >= DATABASE_HEADER_SIZE as u64 {
                         let mut header_bytes = [0_u8; DATABASE_HEADER_SIZE];
                         let bytes_read = db_file.read_fully(cx, &mut header_bytes, 0).await?;
@@ -25922,11 +27799,24 @@ where
                                 ),
                             });
                         }
+                        // Under this unbroken main-file SHARED lock we have
+                        // already verified `-journal` absent and read a WAL-mode
+                        // header (bytes 18/19 == 2). Promote the held SHARED lock
+                        // directly into the WAL-lifetime read claim so connection
+                        // WAL install does not release SHARED only to re-lock and
+                        // re-read the header 6 syscalls later (`bd-w4pr1.13.10`).
+                        if *promote_wal_lifetime
+                            && !*accept_non_hot
+                            && header_bytes[18] == 2
+                            && header_bytes[19] == 2
+                        {
+                            should_promote_wal = true;
+                        }
                         Some(header_bytes)
                     } else {
                         None
                     };
-                    Ok(Some((file_size, header_bytes)))
+                    Ok((Some((file_size, header_bytes)), should_promote_wal))
                     })
                 })
                 .await?;
@@ -26286,6 +28176,7 @@ where
         let pager = Self {
             vfs,
             rollback_journal_path: Arc::from(Self::journal_path(&db_path)),
+            wal_path: Arc::from(Self::wal_path_for(&db_path)),
             db_path,
             #[cfg(all(feature = "native", any(unix, windows)))]
             namespace_binding,
@@ -26324,7 +28215,7 @@ where
                 freelist_repair_pending: open_freelist_entries_dropped > 0,
                 freelist_repair_dropped: open_freelist_entries_dropped,
                 wal_reader: None,
-                cached_wal_index_header: Arc::new(parking_lot::Mutex::new(None)),
+                cached_wal_index_header: Arc::new(fsqlite_types::sync_primitives::Mutex::new(None)),
                 wal_reader_join: WalReaderJoin::Open,
                 disowned_page_ledger: Some(Arc::clone(&group_commit_queue.disowned_pages)),
                 disowned_page_ledger_generation: Some(Arc::clone(
@@ -26480,6 +28371,7 @@ where
                 finish_bootstrap: true,
             },
             false,
+            false,
         )
         .await
     }
@@ -26508,6 +28400,7 @@ where
                 finish_bootstrap: true,
             },
             false,
+            false,
         )
         .await
     }
@@ -26522,10 +28415,15 @@ where
         page_buffer_max: Option<usize>,
         admission: ReadOnlyAdmission,
         defer_locked_header: bool,
+        path_already_canonical: bool,
     ) -> Result<Self> {
         let immutable = admission == ReadOnlyAdmission::Immutable;
         let vfs = Arc::new(vfs);
-        let db_path = vfs.full_pathname(cx, path)?;
+        let db_path = if path_already_canonical {
+            path.to_path_buf()
+        } else {
+            vfs.full_pathname(cx, path)?
+        };
         if !vfs.is_memory() {
             settle_process_root_finalizations_for_path(&db_path).await?;
         }
@@ -26846,6 +28744,7 @@ where
         let pager = Self {
             vfs,
             rollback_journal_path: Arc::from(Self::journal_path(&db_path)),
+            wal_path: Arc::from(Self::wal_path_for(&db_path)),
             db_path,
             #[cfg(all(feature = "native", any(unix, windows)))]
             namespace_binding,
@@ -26882,7 +28781,7 @@ where
                 freelist_repair_pending: false,
                 freelist_repair_dropped: 0,
                 wal_reader: None,
-                cached_wal_index_header: Arc::new(parking_lot::Mutex::new(None)),
+                cached_wal_index_header: Arc::new(fsqlite_types::sync_primitives::Mutex::new(None)),
                 wal_reader_join: WalReaderJoin::Open,
                 disowned_page_ledger: Some(Arc::clone(&group_commit_queue.disowned_pages)),
                 disowned_page_ledger_generation: Some(Arc::clone(
@@ -27072,6 +28971,7 @@ where
                     finish_bootstrap: false,
                 },
                 true,
+                false,
             )
             .await
         } else {
@@ -27086,6 +28986,7 @@ where
                     expected_identity,
                     finish_namespace_bootstrap: false,
                     defer_locked_header: true,
+                    path_already_canonical: false,
                 },
             )
             .await
@@ -28410,10 +30311,22 @@ impl StagedPage {
     }
 
     fn published_page(&self) -> PageData {
+        self.published_page_with_recycler(None)
+    }
+
+    fn published_page_with_recycler(&self, published: Option<&PublishedPagerState>) -> PageData {
         self.published
             .get_or_init(|| match &self.backing {
                 StagedPageBacking::Buffered(buf) => {
-                    PageData::from_shared(Arc::<[u8]>::from(buf.as_slice()))
+                    let bytes = buf.as_slice();
+                    if let Some(mut arc) =
+                        published.and_then(|state| state.take_recycled_page_arc(bytes.len()))
+                        && let Some(dst) = Arc::get_mut(&mut arc)
+                    {
+                        dst.copy_from_slice(bytes);
+                        return PageData::from_shared(arc);
+                    }
+                    PageData::from_shared(Arc::<[u8]>::from(bytes))
                 }
                 StagedPageBacking::Owned(data) => data.clone(),
             })
@@ -28718,6 +30631,9 @@ where
     /// Pages without a reserved trailer share one immutable zero image. A large
     /// DROP must not retain a buffer-pool page for every freed overflow page.
     secure_delete_zero_page: Option<PageData>,
+    /// Connection-local `PRAGMA max_page_count` ceiling enforced on page
+    /// allocation and growth commits without mutating shared pager state (bd-ssgi3).
+    max_page_count: u32,
     mode: TransactionMode,
     is_writer: bool,
     committed: bool,
@@ -28790,6 +30706,10 @@ where
     /// (returns `&bumpalo::Bump`) — `Bump::alloc` takes `&self`, so
     /// interior mutability is not required.
     scratch_arena: bumpalo::Bump,
+    /// Tracks whether `scratch_arena` was borrowed since the last reset so
+    /// commit/recycle skip calling `bumpalo::Bump::reset` on untouched arenas
+    /// (`bd-ih8ak` Lever 5 v6).
+    scratch_arena_used: Cell<bool>,
 }
 
 impl<V> traits::sealed::Sealed for SimpleTransaction<V>
@@ -28887,6 +30807,132 @@ where
     fn reset_txn_generation_and_write_epoch(&mut self) {
         self.txn_generation = next_simple_txn_generation();
         self.bump_write_epoch();
+    }
+
+    #[inline]
+    fn can_reuse_for_pager(&self, pager_inner: &Arc<Mutex<PagerInner<V::File>>>) -> bool {
+        self.finished
+            && Arc::ptr_eq(&self.inner, pager_inner)
+            && self.maintenance_lease.is_none()
+            && self.pending_group_commit_attempt.is_none()
+            && self.owned_rollback_recovery.is_none()
+            && !self.rollback_commit_finalization_pending
+            && !self.memory_commit_finalization_pending
+            && self.page_lease.is_empty()
+            && self.reclaimed_abandoned_reservations.is_empty()
+            && self.savepoint_quarantined_allocations.is_empty()
+            && self.retained_memory_overlay_dirty_pages.is_empty()
+            && self.write_set.is_empty()
+            && self.accounted_write_pages.is_empty()
+    }
+
+    /// Release all per-transaction resources from a cleanly finished
+    /// transaction and report whether the boxed shell is safe to park for
+    /// reuse by [`SimplePager::begin_boxed_reusing`] (`bd-ih8ak`).
+    ///
+    /// Returns `false` if the transaction is still live or retains any
+    /// unfinished cleanup obligation; callers must drop it normally in that
+    /// case.
+    #[must_use]
+    pub fn prepare_for_recycle(&mut self) -> bool {
+        if !self.finished
+            || self.maintenance_lease.is_some()
+            || self.pending_group_commit_attempt.is_some()
+            || self.owned_rollback_recovery.is_some()
+            || self.rollback_commit_finalization_pending
+            || self.memory_commit_finalization_pending
+            || !self.page_lease.is_empty()
+            || !self.reclaimed_abandoned_reservations.is_empty()
+            || !self.savepoint_quarantined_allocations.is_empty()
+            || !self.retained_memory_overlay_dirty_pages.is_empty()
+            || !self.write_set.is_empty()
+            || !self.accounted_write_pages.is_empty()
+        {
+            return false;
+        }
+        // Release all per-transaction resources immediately so a parked shell
+        // never retains path proofs, WAL snapshot handles, cached page images,
+        // or oversized collection buffers while idle between transactions.
+        self.invalidate_snapshot_readers();
+        #[cfg(all(feature = "native", any(unix, windows)))]
+        {
+            self.path_proof = None;
+        }
+        self.wal_conflict_snapshot = None;
+        self.wal_snapshot_page_index = None;
+        self.page_space_edits = None;
+        self.vacuum_override_freelist = None;
+        self.vacuum_relocated_conflict_pages.clear();
+        self.whole_image_replace = false;
+        self.whole_image_reserved_per_page = None;
+        self.secure_delete_zero_page = None;
+        self.write_pages_sorted.clear();
+        self.freed_pages.clear();
+        self.freed_pages_index.clear();
+        self.freed_page_bounds = None;
+        self.zeroed_freelist_trunks.clear();
+        self.allocated_from_freelist.clear();
+        self.allocated_from_durable_freelist.clear();
+        self.allocated_from_eof.clear();
+        self.rolled_back_pages.clear();
+        self.savepoint_stack.clear();
+        self.savepoint_journal.clear();
+        self.txn_read_cache
+            .get_mut()
+            .drain_into_recycler(&self.published);
+        self.reset_scratch_arena();
+        const MAX_RECYCLED_CAP: usize = 64;
+        if self.write_set.capacity() > MAX_RECYCLED_CAP {
+            self.write_set = PagePageMap::default();
+        }
+        if self.write_pages_sorted.capacity() > MAX_RECYCLED_CAP {
+            self.write_pages_sorted = Vec::new();
+        }
+        if self.freed_pages.capacity() > MAX_RECYCLED_CAP {
+            self.freed_pages = Vec::new();
+        }
+        if self.freed_pages_index.capacity() > MAX_RECYCLED_CAP {
+            self.freed_pages_index = PagePageSet::default();
+        }
+        if self.zeroed_freelist_trunks.capacity() > MAX_RECYCLED_CAP {
+            self.zeroed_freelist_trunks = PagePageSet::default();
+        }
+        if self.allocated_from_freelist.capacity() > MAX_RECYCLED_CAP {
+            self.allocated_from_freelist = Vec::new();
+        }
+        if self.allocated_from_durable_freelist.capacity() > MAX_RECYCLED_CAP {
+            self.allocated_from_durable_freelist = GroupCommitKeyedSet::default();
+        }
+        if self.allocated_from_eof.capacity() > MAX_RECYCLED_CAP {
+            self.allocated_from_eof = Vec::new();
+        }
+        if self.rolled_back_pages.capacity() > MAX_RECYCLED_CAP {
+            self.rolled_back_pages = PagePageSet::default();
+        }
+        if self.vacuum_relocated_conflict_pages.capacity() > MAX_RECYCLED_CAP {
+            self.vacuum_relocated_conflict_pages = Vec::new();
+        }
+        if self.savepoint_stack.capacity() > MAX_RECYCLED_CAP {
+            self.savepoint_stack = Vec::new();
+        }
+        if self.savepoint_journal.undo.capacity() > MAX_RECYCLED_CAP
+            || self.savepoint_journal.pages.capacity() > MAX_RECYCLED_CAP
+        {
+            self.savepoint_journal = SavepointJournal::default();
+        }
+        if matches!(
+            &self.accounted_write_pages,
+            AccountedWritePages::Spilled(set) if set.capacity() > MAX_RECYCLED_CAP
+        ) {
+            self.accounted_write_pages = AccountedWritePages::default();
+        }
+        if matches!(
+            self.txn_read_cache.get_mut(),
+            SmallPageReadCache::Spilled(map) if map.capacity() > MAX_RECYCLED_CAP
+        ) {
+            *self.txn_read_cache.get_mut() = SmallPageReadCache::default();
+        }
+        true
     }
 
     #[cfg(all(feature = "native", any(unix, windows)))]
@@ -29092,7 +31138,15 @@ where
     /// method call) via `bumpalo::collections::Vec::new_in(&self.scratch_arena)`.
     #[must_use]
     pub(crate) fn scratch_arena(&self) -> &bumpalo::Bump {
+        self.scratch_arena_used.set(true);
         &self.scratch_arena
+    }
+
+    #[inline]
+    fn reset_scratch_arena(&mut self) {
+        if self.scratch_arena_used.replace(false) {
+            self.scratch_arena.reset();
+        }
     }
 
     #[inline]
@@ -29193,7 +31247,7 @@ where
         self.committed = committed;
         self.maintenance_lease.take();
         self.finished = true;
-        self.scratch_arena.reset();
+        self.reset_scratch_arena();
         Ok(())
     }
 
@@ -29238,7 +31292,7 @@ where
         }
         self.memory_commit_finalization_pending = false;
         self.finished = true;
-        self.scratch_arena.reset();
+        self.reset_scratch_arena();
         Ok(())
     }
 
@@ -29388,7 +31442,7 @@ where
         self.owned_rollback_recovery = None;
         self.rollback_commit_finalization_pending = false;
         self.finished = true;
-        self.scratch_arena.reset();
+        self.reset_scratch_arena();
         Ok(())
     }
 
@@ -30438,6 +32492,7 @@ where
             commit_planned_freelist,
             &[],
         )
+        .into_vec()
     }
 
     #[cfg(test)]
@@ -30446,7 +32501,7 @@ where
         inner: &PagerInner<V::File>,
         wal_page1_plan: WalPageOneWritePlan,
         freed_conflict_pages: &[PageNumber],
-    ) -> Vec<PageNumber> {
+    ) -> smallvec::SmallVec<[PageNumber; 4]> {
         let commit_planned_freelist =
             self.uses_commit_planned_freelist(inner.freelist_repair_pending);
         self.predicted_conflict_pages_for_wal_commit_with_synthetic_trunks(
@@ -30465,24 +32520,32 @@ where
         freed_conflict_pages: &[PageNumber],
         commit_planned_freelist: bool,
         synthetic_freelist_trunk_pages: &[PageNumber],
-    ) -> Vec<PageNumber> {
-        let mut pages = if commit_planned_freelist {
+    ) -> smallvec::SmallVec<[PageNumber; 4]> {
+        let mut already_sorted_unique = false;
+        let mut pages: smallvec::SmallVec<[PageNumber; 4]> = if commit_planned_freelist {
             // bd-yh9gm: in WAL Concurrent mode, freelist trunk pages are
             // commit-planned (rebuilt from the current durable freelist under
             // the serialized WAL append gate). Exclude synthetic trunk writes
             // from the FCW surface so disjoint-table writers freeing pages do
             // not collide on the shared trunk; newly freed B-tree pages still
             // enter via `freed_conflict_pages` below.
-            let mut base = self.write_pages_sorted.clone();
+            let mut base = smallvec::SmallVec::<[PageNumber; 4]>::from_slice(&self.write_pages_sorted);
             if !synthetic_freelist_trunk_pages.is_empty() {
                 base.retain(|page| !synthetic_freelist_trunk_pages.contains(page));
             }
+            already_sorted_unique = true;
             base
         } else {
-            self.predicted_commit_pages_with_inner(inner)
+            smallvec::SmallVec::from_vec(self.predicted_commit_pages_with_inner(inner))
         };
-        pages.extend(freed_conflict_pages.iter().copied());
-        pages.extend(self.vacuum_relocated_conflict_pages.iter().copied());
+        if !freed_conflict_pages.is_empty() {
+            pages.extend_from_slice(freed_conflict_pages);
+            already_sorted_unique = false;
+        }
+        if !self.vacuum_relocated_conflict_pages.is_empty() {
+            pages.extend_from_slice(&self.vacuum_relocated_conflict_pages);
+            already_sorted_unique = false;
+        }
 
         if self.mode == TransactionMode::Concurrent && self.journal_mode == JournalMode::Wal {
             // bd-3wop3.8 (D1-CRITICAL): In WAL mode, synthetic page 1 changes
@@ -30506,8 +32569,10 @@ where
             }
         }
 
-        pages.sort_unstable();
-        pages.dedup();
+        if !already_sorted_unique && pages.len() > 1 {
+            pages.sort_unstable();
+            pages.dedup();
+        }
         pages
     }
 
@@ -30528,12 +32593,15 @@ where
     /// for written pages under it (see `stale_route_checks`). Nothing is
     /// staged for them, and no in-process conflict surface sees them. Only the
     /// page-type byte of each cached page is read here.
-    fn route_watch_pages(&self, conflict_pages: &[PageNumber]) -> Vec<u32> {
+    fn route_watch_pages(&self, conflict_pages: &[PageNumber]) -> TransactionBatchPageNumbers {
         if self.write_set.is_empty() {
-            return Vec::new();
+            return TransactionBatchPageNumbers::new();
         }
         let txn_read_cache = self.txn_read_cache.borrow();
-        let mut pages: Vec<u32> = txn_read_cache
+        if txn_read_cache.is_empty() {
+            return TransactionBatchPageNumbers::new();
+        }
+        let mut pages: TransactionBatchPageNumbers = txn_read_cache
             .iter()
             .filter(|(page_no, image)| {
                 is_interior_btree_page(**page_no, image.as_bytes())
@@ -30542,7 +32610,9 @@ where
             })
             .map(|(page_no, _)| page_no.get())
             .collect();
-        pages.sort_unstable();
+        if pages.len() > 1 {
+            pages.sort_unstable();
+        }
         pages
     }
 
@@ -30560,7 +32630,7 @@ where
     fn conflict_page_baselines(
         &self,
         conflict_pages: &[PageNumber],
-    ) -> Vec<TransactionConflictPageBaseline> {
+    ) -> TransactionBatchConflictBaselines {
         let txn_read_cache = self.txn_read_cache.borrow();
         conflict_pages
             .iter()
@@ -30583,13 +32653,27 @@ where
         &self,
         conflict_pages: &[PageNumber],
         route_watch_pages: &[u32],
-    ) -> Vec<TransactionConflictPageBaseline> {
+    ) -> TransactionBatchConflictBaselines {
         if route_watch_pages.is_empty() {
             return self.conflict_page_baselines(conflict_pages);
         }
-        let mut pages = conflict_pages.to_vec();
-        pages.extend(route_watch_pages.iter().filter_map(|page| PageNumber::new(*page)));
-        self.conflict_page_baselines(&pages)
+        let txn_read_cache = self.txn_read_cache.borrow();
+        let mut baselines = TransactionBatchConflictBaselines::with_capacity(
+            conflict_pages.len().saturating_add(route_watch_pages.len()),
+        );
+        for page_no in conflict_pages
+            .iter()
+            .copied()
+            .chain(route_watch_pages.iter().filter_map(|page| PageNumber::new(*page)))
+        {
+            if let Some(image) = txn_read_cache.get(&page_no) {
+                baselines.push(TransactionConflictPageBaseline {
+                    page_number: page_no.get(),
+                    page: image.clone(),
+                });
+            }
+        }
+        baselines
     }
 
     /// Whether another same-process transaction on this file could join a
@@ -30745,12 +32829,10 @@ where
     ///
     /// The write lock is held only long enough to swap the immutable snapshot Arc.
     fn publish_committed_snapshot_from_inner(&self, inner: &PagerInner<V::File>) {
-        let snapshot = Arc::new(PagerCommittedSnapshot::from_inner(inner));
-        let mut guard = self
-            .committed_snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = snapshot;
+        publish_committed_snapshot_into_slot(
+            &self.committed_snapshot,
+            PagerCommittedSnapshot::from_inner(inner),
+        );
     }
 
     fn drain_committed_cache_pages(&mut self) -> Vec<(PageNumber, PageBuf)> {
@@ -30857,6 +32939,231 @@ where
     fn discard_committed_pages(&mut self) {
         self.write_set.clear();
         self.write_pages_sorted.clear();
+    }
+
+    /// Post-commit teardown for WAL sole-writer commits whose pages were just
+    /// published into `self.published` (`bd-ih8ak` Lever 5 v11).
+    ///
+    /// Pages staged directly into uniquely-owned recycled `Arc<[u8]>` buffers
+    /// (`StagedPageBacking::Owned`) are already resident in `self.published`
+    /// with zero extra copies; evict any stale pre-WAL image from `self.cache`
+    /// instead of copying 4 KiB back into a `PageBuf`. Any `Buffered` pages
+    /// retain the existing pool-owned cache admission path.
+    fn drain_committed_wal_pages_after_publish(&mut self) {
+        let single_conn = self.single_connection_fast_path_enabled();
+        let max_admit = self.cache.cache_page_budget().min(self.pool.capacity());
+        let mut admitted = 0usize;
+        let check_cap = self.write_set.len() > max_admit;
+        for (page_no, staged) in self.write_set.drain() {
+            match staged.backing {
+                StagedPageBacking::Owned(_) => {
+                    self.cache.evict(page_no);
+                    drop(staged);
+                }
+                StagedPageBacking::Buffered(_) if single_conn && (!check_cap || admitted < max_admit) => {
+                    match staged.into_cache_buf(&self.pool, &self.cache) {
+                        Ok(buffer) => {
+                            self.cache.insert_buffer(page_no, buffer);
+                            admitted = admitted.saturating_add(1);
+                        }
+                        Err(error) => {
+                            self.cache.evict(page_no);
+                            tracing::debug!(
+                                page_no = page_no.get(),
+                                error = %error,
+                                "skipping optional committed-page cache admission at pool capacity"
+                            );
+                        }
+                    }
+                }
+                StagedPageBacking::Buffered(_) => {
+                    if single_conn {
+                        self.cache.evict(page_no);
+                    }
+                    drop(staged);
+                }
+            }
+        }
+        self.write_pages_sorted.clear();
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn try_stage_resident_page_and_mutate_sync_inner(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        mut check: Option<&mut dyn FnMut(&[u8]) -> bool>,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        if self.read_only_pager {
+            return Err(FrankenError::ReadOnly);
+        }
+        self.ensure_no_pending_group_commit_attempt()?;
+        if !self.is_writer {
+            if self.mode != TransactionMode::Concurrent
+                || self
+                    .group_commit_queue
+                    .has_process_root_finalization_attempt()
+            {
+                return Ok(false);
+            }
+            self.invalidate_snapshot_readers();
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+            self.ensure_writer_upgrade_recovery_clean(&inner)?;
+            if self
+                .group_commit_queue
+                .has_relevant_process_root(shared_db_file_key(&self.db_file))
+            {
+                return Err(FrankenError::BusyRecovery);
+            }
+            if inner.checkpoint_active {
+                let active_transactions = inner.active_transactions;
+                let checkpoint_active = inner.checkpoint_active;
+                drop(inner);
+                log_checkpoint_coordination(
+                    cx,
+                    &self.group_commit_queue,
+                    "active_gate",
+                    "ensure_writer",
+                    transaction_mode_name(self.mode),
+                    "checkpoint_excludes_foreground_writer_upgrade",
+                    true,
+                    active_transactions,
+                    checkpoint_active,
+                );
+                return Err(FrankenError::Busy);
+            }
+            let upgrade_gate = inner.maintenance_gate.lock_clean_writer_upgrade()?;
+            self.ensure_writer_upgrade_recovery_clean(&inner)?;
+            self.is_writer = true;
+            drop(upgrade_gate);
+            drop(inner);
+        }
+
+        if self.contains_freed_page(page_no) {
+            return Ok(false);
+        }
+
+        if !self.write_set.is_empty() {
+            let needs_journal = self.journals_savepoint_mutations();
+            let hit = if self.write_set.len() == 1 {
+                self.write_set
+                    .iter_mut()
+                    .next()
+                    .and_then(|(&only_page, entry)| (only_page == page_no).then_some(entry))
+            } else {
+                self.write_set.get_mut(&page_no)
+            };
+            if let Some(existing) = hit {
+                if let Some(check_fn) = check.as_mut()
+                    && !check_fn(existing.as_page_bytes())
+                {
+                    return Ok(false);
+                }
+                let existing = if needs_journal {
+                    self.journal_page_before_mutation(page_no);
+                    self.write_set
+                        .get_mut(&page_no)
+                        .expect("write_set contains page_no")
+                } else {
+                    existing
+                };
+                existing.make_unpublished_for_mutation(
+                    &self.pool,
+                    &self.cache,
+                    "transaction_stage_resident_page_mutate",
+                )?;
+                mutate(existing.as_page_bytes_mut());
+                self.writes_observed = true;
+                self.bump_write_epoch();
+                STAGED_PAGE_OVERWRITE_STEALS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(true);
+            }
+        }
+
+        // Fast direct published-plane read without polluting `txn_read_cache`:
+        // `page_no` is about to enter `write_set` (which shadows `txn_read_cache`),
+        // and skipping the read-cache clone keeps `old_page` at `strong_count == 1`
+        // so `PublishedPagerState` can recycle it directly (`bd-ih8ak` Lever 5 v11).
+        let source = if !tracing::enabled!(
+            target: "fsqlite.snapshot_publication",
+            tracing::Level::TRACE
+        ) && !dk9ra_trace_enabled()
+            && !self.rolled_back_pages.contains(&page_no)
+            && let Some(snapshot) = self
+                .published
+                .snapshot_for_page_plane(self.published_visible_commit_seq.get())
+            && page_no.get() <= snapshot.db_size
+            && let Some(page) = self.published.try_get_page(page_no)
+            && self.published.current_sequence_gen() == snapshot.snapshot_gen
+        {
+            self.published.note_published_hit();
+            page
+        } else {
+            let Some(source_res) = self.try_get_published_or_cached_page_sync(cx, page_no) else {
+                return Ok(false);
+            };
+            source_res?
+        };
+        let page_size = self.pool.page_size();
+        if source.len() != page_size {
+            return Ok(false);
+        }
+        if let Some(check_fn) = check.as_mut()
+            && !check_fn(source.as_bytes())
+        {
+            return Ok(false);
+        }
+
+        let account_page = self.admit_new_write_set_page(page_no)?;
+        self.journal_page_before_mutation(page_no);
+        // For file-backed concurrent WAL transactions, stage directly into a
+        // uniquely-owned recycled `Arc<[u8]>` so commit publishes the page with
+        // ZERO second 4 KiB memcpy and ZERO `PageBufPool` round-trip (`bd-ih8ak`
+        // Lever 5 v11).
+        let staged = if !self.vfs.is_memory()
+            && self.journal_mode == JournalMode::Wal
+            && self.mode == TransactionMode::Concurrent
+        {
+            let mut arc = if let Some(mut recycled) =
+                self.published.take_recycled_page_arc(page_size)
+                && let Some(dst) = Arc::get_mut(&mut recycled)
+            {
+                dst.copy_from_slice(source.as_bytes());
+                recycled
+            } else {
+                Arc::<[u8]>::from(source.as_bytes())
+            };
+            let dst =
+                Arc::get_mut(&mut arc).expect("freshly staged WAL page Arc must be uniquely owned");
+            mutate(dst);
+            StagedPage::from_page_data(PageData::from_shared(arc))
+        } else {
+            let mut buffer = acquire_page_buf_with_clean_cache_recovery(
+                &self.pool,
+                &self.cache,
+                "transaction_stage_resident_page_mutate",
+            )?;
+            buffer.copy_from_slice(source.as_bytes());
+            mutate(buffer.as_mut_slice());
+            StagedPage::from_buf(buffer)
+        };
+        self.writes_observed = true;
+        self.bump_write_epoch();
+        self.remove_freed_page_if_present(page_no);
+        insert_staged_page(
+            &mut self.write_set,
+            &mut self.write_pages_sorted,
+            page_no,
+            staged,
+        );
+        if account_page {
+            self.record_staged_write_set_page(page_no);
+        }
+        Ok(true)
     }
 
     /// Finish the private-memory decision while PagerInner still excludes a
@@ -31746,8 +34053,8 @@ where
             write_pages_sorted,
             conflict_pages,
             conflict_snapshot,
-            Vec::new(),
-            Vec::new(),
+            TransactionBatchConflictBaselines::new(),
+            TransactionBatchPageNumbers::new(),
             false,
             None,
             false,
@@ -31757,6 +34064,7 @@ where
             Vec::new(),
             Vec::new(),
             CommitPlannedFreelistInput::default(),
+            None,
             None,
             queue,
             &mut publication_authorization,
@@ -31786,10 +34094,10 @@ where
         write_pages_sorted: &[PageNumber],
         conflict_pages: &[PageNumber],
         conflict_snapshot: Option<traits::WalPublicationSnapshot>,
-        conflict_page_baselines: Vec<TransactionConflictPageBaseline>,
+        conflict_page_baselines: TransactionBatchConflictBaselines,
         // bd-1epn5, bd-p9wzl: the interior pages this commit read and does
         // not write, and whether its read cache kept every page it read.
-        route_watch_pages: Vec<u32>,
+        route_watch_pages: TransactionBatchPageNumbers,
         route_watch_complete: bool,
         explicit_db_size_shrink: Option<u32>,
         // bd-kvfbb: true when this commit publishes a complete validated
@@ -31818,6 +34126,10 @@ where
         // no pointer map or cipher, no vacuum override, no returned page above
         // its snapshot size); the batch adds its own conditions below.
         relocatable_raw_pages: Option<Vec<u32>>,
+        // bd-ssgi3: optional `PRAGMA max_page_count` ceiling (`Some` only when
+        // stricter than `MAX_PAGE_COUNT`), enforced under `HeldAppendGate`
+        // after any concurrent EOF-growth relocation.
+        max_page_count: Option<u32>,
         queue: &GroupCommitQueueRef,
         publication_authorization: &mut Option<ParallelWalPublicationAuthorization>,
         txn_attempt: Option<&Arc<PendingGroupCommitTxnAttempt<V::File>>>,
@@ -31862,7 +34174,11 @@ where
                     .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
                 shared_db_file_key(&inner.db_file)
             };
-            settle_pending_group_commit_finalization_for_handle(queue, current_handle_key).await?;
+            Box::pin(settle_pending_group_commit_finalization_for_handle(
+                queue,
+                current_handle_key,
+            ))
+            .await?;
         }
 
         let detailed_metrics = detailed_consolidation_metrics_enabled();
@@ -31881,11 +34197,12 @@ where
         // re-acquire the pager mutex before entering the group-commit queue.
 
         let t_batch_build_start = detailed_metrics.then(Instant::now);
-        let (batch, our_new_db_size) = match build_group_commit_batch_with_shrink(
+        let (mut batch, our_new_db_size) = match build_group_commit_batch_with_shrink_and_recycler(
             current_db_size,
             explicit_db_size_shrink,
             write_set,
             write_pages_sorted,
+            published.as_deref(),
         )? {
             Some(b) => b,
             None => {
@@ -31929,11 +34246,16 @@ where
             // (exactly their pre-D1 semantics; the write lock serializes
             // their writers); snapshot-capable backends keep the full
             // fail-closed refusal, preserving what def2ed8c5 protects.
-            let backend_has_snapshot_facility = with_wal_backend_read(wal_backend, cx, |wal, _| {
-                Box::pin(async move {
-                    Ok(wal.published_snapshot().is_some() || wal.pinned_read_snapshot().is_some())
-                })
-            })
+            let backend_has_snapshot_facility = Box::pin(with_wal_backend_read(
+                wal_backend,
+                cx,
+                |wal, _| {
+                    Box::pin(async move {
+                        Ok(wal.published_snapshot().is_some()
+                            || wal.pinned_read_snapshot().is_some())
+                    })
+                },
+            ))
             .await?;
             if backend_has_snapshot_facility {
                 if let Some(attempt) = txn_attempt {
@@ -31954,21 +34276,24 @@ where
         }
 
         let t_conflict_snapshot_start = detailed_metrics.then(Instant::now);
-        let batch = attach_group_commit_conflict_metadata(
-            batch,
+        // Mutate `batch` in place instead of chaining 8 by-value `.with_*`
+        // moves of the 352-byte `TransactionFrameBatch` (`bd-ih8ak` Lever 5 v5).
+        attach_group_commit_conflict_metadata_in_place(
+            &mut batch,
             conflict_pages,
             conflict_snapshot,
             conflict_page_baselines,
             allocation_base_db_size,
-        )
-        .with_route_watch(route_watch_pages, route_watch_complete);
+        );
+        batch.route_watch_pages = route_watch_pages;
+        batch.route_watch_complete = route_watch_complete;
         // bd-emim5 (b) step 2: the batch's own conditions for renumbering its
         // fresh pages at the flusher. No freelist publication, freed or
         // consumed freelist page, no commit-planned synthetic or zeroed trunk
         // page (bd-yh9gm) and no explicit shrink (their page lists name old
         // numbers), and the fresh pages are one run from the snapshot size
         // + 1 (so the commit leaves no unwritten page among them).
-        let relocatable_raw_pages = relocatable_raw_pages.filter(|_| {
+        batch.relocatable_raw_pages = relocatable_raw_pages.filter(|_| {
             let fresh_start = write_pages_sorted
                 .partition_point(|page| page.get() <= allocation_base_db_size);
             let fresh = &write_pages_sorted[fresh_start..];
@@ -31987,23 +34312,20 @@ where
                     .zip(allocation_base_db_size + 1..)
                     .all(|(page, expected)| page.get() == expected)
         });
-        let batch = batch.with_relocatable_raw_pages(relocatable_raw_pages);
+        batch.max_page_count = max_page_count;
         let carries_freelist_publication = published_durable_freelist.is_some();
-        let batch = batch
-            .with_whole_image_replace(whole_image_replace)
-            .with_eof_allocated_pages(eof_allocated_pages)
-            .with_freelist_publication(
-                published_durable_freelist,
-                freelist_publication_freed_pages,
-                freelist_publication_consumed_pages,
-                freelist_publication_consumed_durable_pages,
-            )
-            .with_commit_planned_freelist(
-                commit_planned_freelist.enabled,
-                commit_planned_freelist.synthetic_freelist_trunk_pages,
-                commit_planned_freelist.zeroed_freelist_trunks,
-                commit_planned_freelist.reserved_per_page,
-            );
+        let has_eof_allocated_pages = !eof_allocated_pages.is_empty();
+        batch.whole_image_replace = whole_image_replace;
+        batch.eof_allocated_pages = eof_allocated_pages;
+        batch.published_durable_freelist = published_durable_freelist;
+        batch.freed_pages = freelist_publication_freed_pages;
+        batch.consumed_freelist_pages = freelist_publication_consumed_pages;
+        batch.consumed_durable_freelist_pages = freelist_publication_consumed_durable_pages;
+        batch.commit_planned_freelist = commit_planned_freelist.enabled;
+        batch.synthetic_freelist_trunk_pages =
+            commit_planned_freelist.synthetic_freelist_trunk_pages;
+        batch.zeroed_freelist_trunks = commit_planned_freelist.zeroed_freelist_trunks;
+        batch.reserved_per_page = commit_planned_freelist.reserved_per_page;
         let conflict_snapshot_us = elapsed_profile_us(t_conflict_snapshot_start);
 
         let parallel_wal_control = queue.parallel_wal_control().clone();
@@ -32025,10 +34347,11 @@ where
         // `allocation_base_db_size == 0` means the base is untracked
         // (memory/test harness paths) — no coordination is possible or
         // needed there.
-        let commits_fresh_eof_pages = allocation_base_db_size > 0
+        let commits_fresh_eof_pages = (allocation_base_db_size > 0
             && write_pages_sorted
                 .last()
-                .is_some_and(|page| page.get() > allocation_base_db_size);
+                .is_some_and(|page| page.get() > allocation_base_db_size))
+            || (max_page_count.is_some() && has_eof_allocated_pages);
         let mut staging_fallback_reason = if matches!(
             parallel_wal_control.mode,
             ParallelWalOperatingMode::Conservative
@@ -32064,24 +34387,24 @@ where
         } else {
             None
         };
-        let mut batch = batch.with_context(TransactionFrameBatchContext {
+        batch.context = TransactionFrameBatchContext {
             batch_id,
             lane_id,
             staged_frame_count: 0,
             staging_elapsed_ns: 0,
-        });
+        };
 
         let mut lane_prepare_us = 0;
         if staging_fallback_reason.is_none() {
             let t_lane_prepare_start = detailed_metrics.then(Instant::now);
-            let staged_prepared = prepare_group_commit_batch_for_lane(
+            let staged_prepared = Box::pin(prepare_group_commit_batch_for_lane(
                 cx,
                 wal_backend,
                 &batch,
                 batch_id,
                 lane_id,
                 &parallel_wal_control,
-            )
+            ))
             .await?;
             lane_prepare_us = elapsed_profile_us(t_lane_prepare_start);
             if let Some(staged_prepared) = staged_prepared {
@@ -32092,12 +34415,12 @@ where
                 if lane_staging_debug_enabled {
                     lane_backlog = Some(new_lane_backlog);
                 }
-                batch = batch.with_context(TransactionFrameBatchContext {
+                batch.context = TransactionFrameBatchContext {
                     batch_id,
                     lane_id,
                     staged_frame_count,
                     staging_elapsed_ns,
-                });
+                };
             } else {
                 staging_fallback_reason = Some(ParallelWalFallbackReason::ControllerEvidenceLost);
             }
@@ -32149,10 +34472,14 @@ where
         let waiter_frames_contributed = batch.frames.len();
 
         // Step 2: Submit batch to consolidator, get Flusher or Waiter role and
-        // the exact epoch that will make this batch durable.
+        // the exact epoch that will make this batch durable. When no peers can
+        // arrive and no durable join is requested, transition an idle
+        // consolidator straight into FLUSHING in one lock acquisition
+        // (`bd-ih8ak` Lever 5 v3).
+        let try_immediate_flush = !peers_may_arrive && durable_join_target <= 1;
         let t_consolidator_lock_start = phase_timing.then(Instant::now);
         let (
-            outcome,
+            submit_result,
             our_epoch,
             target_epoch,
             consolidator_lock_wait_us,
@@ -32175,39 +34502,53 @@ where
             let flushing_wait = 0u64; // No longer blocks
 
             let epoch_at_queue = consolidator.epoch();
-            let receipt = consolidator.submit_batch(batch)?;
+            let submit_result =
+                consolidator.submit_or_begin_immediate_flush(batch, try_immediate_flush)?;
+            let target_epoch = match &submit_result {
+                SubmitOrImmediateFlush::Submitted(receipt) => receipt.target_epoch,
+                SubmitOrImmediateFlush::ImmediateFlush { target_epoch, .. } => *target_epoch,
+            };
             // Register before releasing the consolidator mutex. A flusher
             // cannot publish this target epoch between admission and consumer
             // ownership becoming visible.
-            let epoch_consumer = queue.register_epoch_consumer(receipt.target_epoch);
+            let epoch_consumer = queue.register_epoch_consumer(target_epoch);
             if let Some(attempt) = txn_attempt {
                 attempt.admit(Arc::clone(&epoch_consumer), waiter_id)?;
                 let operation: Arc<dyn PendingGroupCommitTxnAttemptOperation> = attempt.clone();
-                queue.register_txn_attempt(receipt.target_epoch, waiter_id, operation)?;
+                queue.register_txn_attempt(target_epoch, waiter_id, operation)?;
             }
             (
-                receipt.outcome,
+                submit_result,
                 epoch_at_queue,
-                receipt.target_epoch,
+                target_epoch,
                 lock_wait_us,
                 flushing_wait,
                 epoch_consumer,
             )
         };
+        let trace_role = match &submit_result {
+            SubmitOrImmediateFlush::Submitted(receipt) => receipt.outcome,
+            SubmitOrImmediateFlush::ImmediateFlush { .. } => SubmitOutcome::Flusher,
+        };
         trace_group_commit(format_args!(
-            "waiter waiter_id={waiter_id} role={outcome:?} epoch_at_queue={our_epoch} target_epoch={target_epoch} frames_i_contributed={waiter_frames_contributed}"
+            "waiter waiter_id={waiter_id} role={trace_role:?} epoch_at_queue={our_epoch} target_epoch={target_epoch} frames_i_contributed={waiter_frames_contributed}"
         ));
 
         let run_flusher_loop = |mut record_initial_metrics: bool,
                                 mut needs_arrival_wait: bool,
                                 mut filling_obligation: Option<GroupCommitFillingObligation>,
                                 mut prefetched_flush: Option<(
-            Vec<TransactionFrameBatch>,
+            Arc<[TransactionFrameBatch]>,
             u64,
             GroupCommitFlushObligation,
         )>| async move {
             'flusher_loop: loop {
-                let arrival_wait_decision = {
+                let arrival_wait_decision = if prefetched_flush.is_some()
+                    && !lock_scope_debug_enabled
+                    && !lane_staging_debug_enabled
+                {
+                    ArrivalWaitDecision::immediate_single_writer()
+                } else {
                     let (observation, max_wait) = {
                         #[cfg(test)]
                         record_commit_fast_path_lock(CommitFastPathLockClass::QueueConsolidator);
@@ -32330,7 +34671,7 @@ where
                         obligation.disarm();
                     }
                     let flush_obligation = GroupCommitFlushObligation::new(queue, flush.1);
-                    (flush.0, flush.1, flush_obligation)
+                    (Arc::from(flush.0), flush.1, flush_obligation)
                 };
 
                 let t_flush_frame_prep_start = detailed_metrics.then(Instant::now);
@@ -32345,20 +34686,35 @@ where
                     .iter()
                     .flat_map(|batch| batch.frames.iter())
                     .any(|frame| frame.page_number == 1);
+                // Coalesce the initial `inner_arc` reads (db_size, floor,
+                // db_file, cipher, commit_seq, checkpoint_active, and BEGIN
+                // `region_zero`) into a single lock acquisition on attempt 0
+                // (`bd-ih8ak` Lever 5 v3).
                 let (
                     flush_base_db_size,
                     remembered_floor,
                     db_file,
                     wal_encryption_active,
                     skip_pre_gate_shm_probe,
+                    prefetched_initial_commit_seq,
+                    prefetched_checkpoint_active,
+                    mut prefetched_begin_region_zero,
                 ) = {
                     #[cfg(test)]
                     record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
                     let inner = inner_arc
                         .lock()
                         .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+                    // bd-w4pr1.7: the last flush of any connection of this
+                    // process, when there is one, is at least as recent as
+                    // this connection's own. Either is used only while its
+                    // header is the published one, checked below.
+                    let remembered_floor = (!inner.image_replaced_by_peer())
+                        .then(|| queue.published_db_size_floor(inner.image_generation))
+                        .flatten()
+                        .or_else(|| inner.durable_db_size_floor.clone());
                     let floor_matches_begin_signature =
-                        inner.durable_db_size_floor.as_ref().is_some_and(|remembered| {
+                        remembered_floor.as_ref().is_some_and(|remembered| {
                             inner
                                 .wal_refresh_signature
                                 .is_some_and(|sig| sig.shm_header == remembered.shm_header)
@@ -32366,12 +34722,21 @@ where
                     let skip_pre_gate_shm_probe = !has_relocatable_batches
                         && !carries_page_one
                         && floor_matches_begin_signature;
+                    let cached_begin_region_zero = match inner.wal_reader.as_ref() {
+                        Some(WalReaderWindow::Native(reader)) if reader.main_wal_lifetime_held => {
+                            reader.region_zero.clone()
+                        }
+                        _ => None,
+                    };
                     (
                         inner.db_size,
-                        inner.durable_db_size_floor.clone(),
+                        remembered_floor,
                         Arc::clone(&inner.db_file),
                         inner.page_cipher.is_enabled(),
                         skip_pre_gate_shm_probe,
+                        inner.commit_seq,
+                        inner.checkpoint_active,
+                        cached_begin_region_zero,
                     )
                 };
                 // bd-vnxjd: the flusher connection's `inner.db_size` lags the
@@ -32406,38 +34771,41 @@ where
                 {
                     remembered.db_size
                 } else {
-                    let published_header = if !skip_pre_gate_shm_probe && remembered_floor.is_some()
-                    {
-                        observe_vouched_wal_index_header(cx, wal_backend, &db_file)
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|(header, _)| header)
-                    } else {
-                        None
-                    };
-                    if let Some(remembered) = remembered_floor
-                        .as_ref()
-                        .filter(|remembered| Some(remembered.shm_header) == published_header)
-                    {
-                        remembered.db_size
-                    } else {
-                        match wal_backend_handle(wal_backend) {
-                            Ok(backend) => {
-                                match async_rwlock_write(&backend, cx, "WAL backend").await {
-                                    Ok(mut wal_guard) => wal_guard
-                                        .as_mut()
-                                        .current_parallel_wal_db_size_floor(cx)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .unwrap_or(0),
-                                    Err(_) => 0,
+                    Box::pin(async {
+                        let published_header =
+                            if !skip_pre_gate_shm_probe && remembered_floor.is_some() {
+                                observe_vouched_wal_index_header(cx, wal_backend, &db_file)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .map(|(header, _)| header)
+                            } else {
+                                None
+                            };
+                        if let Some(remembered) = remembered_floor
+                            .as_ref()
+                            .filter(|remembered| Some(remembered.shm_header) == published_header)
+                        {
+                            remembered.db_size
+                        } else {
+                            match wal_backend_handle(wal_backend) {
+                                Ok(backend) => {
+                                    match async_rwlock_write(&backend, cx, "WAL backend").await {
+                                        Ok(mut wal_guard) => wal_guard
+                                            .as_mut()
+                                            .current_parallel_wal_db_size_floor(cx)
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or(0),
+                                        Err(_) => 0,
+                                    }
                                 }
+                                Err(_) => 0,
                             }
-                            Err(_) => 0,
                         }
-                    }
+                    })
+                    .await
                 };
                 // bd-9inpb: preserve the PRE-floor snapshot base. Our newly
                 // allocated EOF pages start at flush_snapshot_db_size + 1;
@@ -32476,7 +34844,9 @@ where
                         let mut durable_page_one: Option<Vec<u8>> = None;
                         let mut durable_page_one_read = false;
                         let mut epoch_top = durable_certified_db_size;
-                        for batch in &mut batches {
+                        for batch in Arc::get_mut(&mut batches)
+                            .expect("exclusive ownership of batches before publication")
+                        {
                             let base = batch
                                 .conflict_snapshot
                                 .map_or(0, |snapshot| snapshot.snapshot_db_size);
@@ -32491,29 +34861,34 @@ where
                                         .first()
                                         .map_or(0, |frame| frame.page_data.len());
                                     let image = if page_size >= DATABASE_HEADER_SIZE {
-                                        match wal_backend_handle(wal_backend) {
-                                            Ok(backend) => match async_rwlock_write(
-                                                &backend,
-                                                cx,
-                                                "WAL backend",
-                                            )
-                                            .await
-                                            {
-                                                Ok(mut wal_guard) => read_durable_page_under_gate(
+                                        Box::pin(async {
+                                            match wal_backend_handle(wal_backend) {
+                                                Ok(backend) => match async_rwlock_write(
+                                                    &backend,
                                                     cx,
-                                                    wal_guard.as_mut(),
-                                                    &db_file,
-                                                    &page_cipher,
-                                                    page_size,
-                                                    1,
+                                                    "WAL backend",
                                                 )
                                                 .await
-                                                .ok()
-                                                .flatten(),
+                                                {
+                                                    Ok(mut wal_guard) => {
+                                                        read_durable_page_under_gate(
+                                                            cx,
+                                                            wal_guard.as_mut(),
+                                                            &db_file,
+                                                            &page_cipher,
+                                                            page_size,
+                                                            1,
+                                                        )
+                                                        .await
+                                                        .ok()
+                                                        .flatten()
+                                                    }
+                                                    Err(_) => None,
+                                                },
                                                 Err(_) => None,
-                                            },
-                                            Err(_) => None,
-                                        }
+                                            }
+                                        })
+                                        .await
                                     } else {
                                         None
                                     };
@@ -32654,17 +35029,26 @@ where
                 // The flush base and the durable floor were read before the
                 // cross-batch overlap check (see bd-emim5 (b) step 2 there).
                 let consolidated_db_size = group_commit_final_db_size(flush_base_db_size, &batches);
-                let promoted_page_one_headers =
-                    promote_group_commit_page_one_headers(&mut batches, consolidated_db_size);
+                let promoted_page_one_headers = if carries_page_one {
+                    promote_group_commit_page_one_headers(
+                        Arc::get_mut(&mut batches)
+                            .expect("exclusive ownership of batches before publication"),
+                        consolidated_db_size,
+                    )
+                } else {
+                    false
+                };
                 // bd-dw8oe: synthetic page-1 rewrites must carry the CURRENT
                 // durable freelist header, not the transaction's begin-time
                 // bytes (which republish a consumed freelist head). Advisory
                 // freshness here; the append gate fail-closes the residual
                 // promote→append window.
-                if batches.iter().any(|batch| {
-                    batch.published_durable_freelist.is_none()
-                        && batch.frames.iter().any(|frame| frame.page_number == 1)
-                }) {
+                if carries_page_one
+                    && batches.iter().any(|batch| {
+                        batch.published_durable_freelist.is_none()
+                            && batch.frames.iter().any(|frame| frame.page_number == 1)
+                    })
+                {
                     let frame_page_size = batches
                         .iter()
                         .flat_map(|batch| batch.frames.iter())
@@ -32689,7 +35073,8 @@ where
                                 header[4..8].try_into().expect("in-group count slice"),
                             );
                             let changed = promote_group_commit_page_one_freelist_headers(
-                                &mut batches,
+                                Arc::get_mut(&mut batches)
+                                    .expect("exclusive ownership of batches before publication"),
                                 head,
                                 count,
                             );
@@ -32705,7 +35090,7 @@ where
                                 })?;
                                 (Arc::clone(&inner.db_file), inner.page_cipher.clone())
                             };
-                            let durable_page_one = {
+                            let durable_page_one = Box::pin(async {
                                 let backend = wal_backend_handle(wal_backend)?;
                                 let mut wal_guard =
                                     async_rwlock_write(&backend, cx, "WAL backend").await?;
@@ -32717,8 +35102,9 @@ where
                                     frame_page_size,
                                     1,
                                 )
-                                .await?
-                            };
+                                .await
+                            })
+                            .await?;
                             if let Some(image) = durable_page_one
                                 && image.len() >= DATABASE_HEADER_SIZE
                             {
@@ -32729,7 +35115,9 @@ where
                                     image[36..40].try_into().expect("durable count slice"),
                                 );
                                 let changed = promote_group_commit_page_one_freelist_headers(
-                                    &mut batches,
+                                    Arc::get_mut(&mut batches).expect(
+                                        "exclusive ownership of batches before publication",
+                                    ),
                                     head,
                                     count,
                                 );
@@ -32744,14 +35132,11 @@ where
                         }
                     }
                 }
-                let mut batches: Arc<[TransactionFrameBatch]> = Arc::from(batches);
                 // Mutable for the bd-yh9gm commit-planned freelist reconciler
                 // and bd-vnxjd floor certification under the append gate.
-                let (frame_refs, mut final_db_size) =
-                    flatten_group_commit_batches(flush_base_db_size, &batches);
-                debug_assert_eq!(final_db_size, consolidated_db_size);
-                let mut frame_count = frame_refs.len();
-                let mut wal_frame_payload_digest = group_commit_frame_payload_digest(&frame_refs)?;
+                let mut final_db_size = consolidated_db_size;
+                let mut frame_count: usize;
+                let mut wal_frame_payload_digest: [u8; 32];
                 let mut fallback_reason = if matches!(
                     parallel_wal_control.mode,
                     ParallelWalOperatingMode::Conservative
@@ -32762,112 +35147,155 @@ where
                 };
                 let mut shadow_verdict = ParallelWalShadowVerdict::NotRun;
                 let mut prepared_is_digested_frames = false;
+                let mut prepared_batch: Option<traits::PreparedWalFrameBatch> = None;
 
-                let mut prepared_batch = if wal_encryption_active {
-                    let _ = queue.discard_prepared_batches_for_flush(&batches);
-                    None
-                } else if fallback_reason.is_none() {
-                    match queue.take_prepared_batches_for_flush_ordered(&batches) {
-                        Some(ordered_staged_batches) => {
-                            if promoted_page_one_headers {
-                                // Lane-local prepared batches were created
-                                // before the flusher knew the consolidated
-                                // group db_size. Once Page 1 header bytes are
-                                // promoted to that final size, those prepared
-                                // byte streams are stale. They have been
-                                // drained from the lane queues here; discard
-                                // them and rebuild from patched `frame_refs`.
-                                fallback_reason =
-                                    Some(ParallelWalFallbackReason::ControllerEvidenceLost);
-                                None
-                            } else {
-                                let staged_shadow_verdict =
-                                    aggregate_shadow_verdict(&ordered_staged_batches);
-                                match merge_prepared_group_commit_batches(
-                                    ordered_staged_batches,
-                                    final_db_size,
-                                ) {
-                                    Ok(merged) => {
-                                        if should_shadow_compare_batches(
-                                            &parallel_wal_control,
-                                            &batches,
-                                        ) {
-                                            if prepared_batch_matches_frame_refs(
-                                                &merged,
-                                                &frame_refs,
+                // Single-frame Conservative fast path (`bd-ih8ak` Lever 5 v3):
+                // avoid allocating/filling `SmallVec<[WalFrameRef; 8]>` when
+                // one batch carries a single frame and no prepared lane batch
+                // will inspect `frame_refs`.
+                if !wal_encryption_active
+                    && matches!(
+                        parallel_wal_control.mode,
+                        ParallelWalOperatingMode::Conservative
+                    )
+                    && let [only_batch] = &*batches
+                    && let [only_frame] = only_batch.frames.as_slice()
+                {
+                    frame_count = 1;
+                    let page_number = PageNumber::new(only_frame.page_number).ok_or_else(|| {
+                        FrankenError::internal(format!(
+                            "group commit contains invalid WAL page number {}",
+                            only_frame.page_number
+                        ))
+                    })?;
+                    let db_size_if_commit = if only_frame.db_size_if_commit != 0 {
+                        final_db_size
+                    } else {
+                        0
+                    };
+                    wal_frame_payload_digest = single_frame_xxh3_128_digest(
+                        page_number,
+                        db_size_if_commit,
+                        only_frame.page_data.as_bytes(),
+                    );
+                } else {
+                    let (frame_refs, flattened_db_size) =
+                        flatten_group_commit_batches(flush_base_db_size, &batches);
+                    debug_assert_eq!(flattened_db_size, consolidated_db_size);
+                    final_db_size = flattened_db_size;
+                    frame_count = frame_refs.len();
+                    wal_frame_payload_digest = group_commit_frame_payload_digest(&frame_refs)?;
+
+                    prepared_batch = if wal_encryption_active {
+                        let _ = queue.discard_prepared_batches_for_flush(&batches);
+                        None
+                    } else if fallback_reason.is_none() {
+                        match queue.take_prepared_batches_for_flush_ordered(&batches) {
+                            Some(ordered_staged_batches) => {
+                                if promoted_page_one_headers {
+                                    // Lane-local prepared batches were created
+                                    // before the flusher knew the consolidated
+                                    // group db_size. Once Page 1 header bytes are
+                                    // promoted to that final size, those prepared
+                                    // byte streams are stale. They have been
+                                    // drained from the lane queues here; discard
+                                    // them and rebuild from patched `frame_refs`.
+                                    fallback_reason =
+                                        Some(ParallelWalFallbackReason::ControllerEvidenceLost);
+                                    None
+                                } else {
+                                    let staged_shadow_verdict =
+                                        aggregate_shadow_verdict(&ordered_staged_batches);
+                                    match merge_prepared_group_commit_batches(
+                                        ordered_staged_batches,
+                                        final_db_size,
+                                    ) {
+                                        Ok(merged) => {
+                                            if should_shadow_compare_batches(
+                                                &parallel_wal_control,
+                                                &batches,
                                             ) {
-                                                shadow_verdict = ParallelWalShadowVerdict::Clean;
-                                                prepared_is_digested_frames = true;
-                                                Some(merged)
+                                                if prepared_batch_matches_frame_refs(
+                                                    &merged,
+                                                    &frame_refs,
+                                                ) {
+                                                    shadow_verdict = ParallelWalShadowVerdict::Clean;
+                                                    prepared_is_digested_frames = true;
+                                                    Some(merged)
+                                                } else {
+                                                    shadow_verdict =
+                                                        ParallelWalShadowVerdict::Diverged;
+                                                    fallback_reason = Some(
+                                                        ParallelWalFallbackReason::PublicationMismatch,
+                                                    );
+                                                    None
+                                                }
                                             } else {
-                                                shadow_verdict = ParallelWalShadowVerdict::Diverged;
-                                                fallback_reason = Some(
-                                                    ParallelWalFallbackReason::PublicationMismatch,
-                                                );
-                                                None
+                                                shadow_verdict = staged_shadow_verdict;
+                                                Some(merged)
                                             }
-                                        } else {
-                                            shadow_verdict = staged_shadow_verdict;
-                                            Some(merged)
                                         }
-                                    }
-                                    Err(_) => {
-                                        fallback_reason =
-                                            Some(ParallelWalFallbackReason::ControllerEvidenceLost);
-                                        None
+                                        Err(_) => {
+                                            fallback_reason = Some(
+                                                ParallelWalFallbackReason::ControllerEvidenceLost,
+                                            );
+                                            None
+                                        }
                                     }
                                 }
                             }
-                        }
-                        None => {
-                            let discarded_prepared_batches =
-                                queue.discard_prepared_batches_for_flush(&batches);
-                            if discarded_prepared_batches > 0 {
-                                tracing::trace!(
-                                    target: "fsqlite::wal::lane_staging",
-                                    discarded_prepared_batches,
-                                    "discarded stale prepared WAL lane payloads after raw fallback"
-                                );
+                            None => {
+                                let discarded_prepared_batches =
+                                    queue.discard_prepared_batches_for_flush(&batches);
+                                if discarded_prepared_batches > 0 {
+                                    tracing::trace!(
+                                        target: "fsqlite::wal::lane_staging",
+                                        discarded_prepared_batches,
+                                        "discarded stale prepared WAL lane payloads after raw fallback"
+                                    );
+                                }
+                                fallback_reason =
+                                    Some(ParallelWalFallbackReason::ControllerEvidenceLost);
+                                None
                             }
-                            fallback_reason =
-                                Some(ParallelWalFallbackReason::ControllerEvidenceLost);
-                            None
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        None
+                    };
 
-                // Operator-forced conservative mode is the production
-                // comparator for D1.c: it retains the former centralized
-                // frame serialization/checksum preparation inside the
-                // durability combiner. Every other mode prepares before the
-                // ordered residue, either from a lane-staged batch or through
-                // this safe raw fallback.
-                if prepared_batch.is_none()
-                    && (wal_encryption_active
-                        || !matches!(
-                            parallel_wal_control.mode,
-                            ParallelWalOperatingMode::Conservative
-                        ))
-                {
-                    let backend = wal_backend_handle(wal_backend)?;
-                    #[cfg(test)]
-                    record_commit_fast_path_lock(CommitFastPathLockClass::WalBackendRead);
-                    let wal = async_rwlock_read(&backend, cx, "WAL backend").await?;
-                    let mut prepared = wal.prepare_append_frames(&frame_refs)?;
-                    if let Some(prepared) = prepared.as_mut() {
-                        wal.finalize_prepared_frames(cx, prepared)?;
-                        if wal_encryption_active {
-                            wal_frame_payload_digest =
-                                group_commit_prepared_batch_payload_digest(prepared)?;
-                        }
+                    // Operator-forced conservative mode is the production
+                    // comparator for D1.c: it retains the former centralized
+                    // frame serialization/checksum preparation inside the
+                    // durability combiner. Every other mode prepares before the
+                    // ordered residue, either from a lane-staged batch or through
+                    // this safe raw fallback.
+                    if prepared_batch.is_none()
+                        && (wal_encryption_active
+                            || !matches!(
+                                parallel_wal_control.mode,
+                                ParallelWalOperatingMode::Conservative
+                            ))
+                    {
+                        prepared_batch = Box::pin(async {
+                            let backend = wal_backend_handle(wal_backend)?;
+                            #[cfg(test)]
+                            record_commit_fast_path_lock(CommitFastPathLockClass::WalBackendRead);
+                            let wal = async_rwlock_read(&backend, cx, "WAL backend").await?;
+                            let mut prepared = wal.prepare_append_frames(&frame_refs)?;
+                            if let Some(prepared) = prepared.as_mut() {
+                                wal.finalize_prepared_frames(cx, prepared)?;
+                                if wal_encryption_active {
+                                    wal_frame_payload_digest =
+                                        group_commit_prepared_batch_payload_digest(prepared)?;
+                                }
+                            }
+                            drop(wal);
+                            Ok::<_, FrankenError>(prepared)
+                        })
+                        .await?;
+                        prepared_is_digested_frames = true;
                     }
-                    drop(wal);
-                    prepared_batch = prepared;
-                    prepared_is_digested_frames = true;
                 }
-                drop(frame_refs);
                 // Whether the bytes about to be appended are the frames the
                 // certificate's payload digest was computed over: appended
                 // straight from `frame_refs`, prepared from them just above,
@@ -32927,7 +35355,10 @@ where
                         cx,
                     )
                     .await?;
-                    let (initial_visible_commit_seq, checkpoint_active) = {
+                    let (initial_visible_commit_seq, checkpoint_active) = if retry_attempt == 0 {
+                        inner_lock_wait_us = elapsed_profile_us(t_inner_lock_start);
+                        (prefetched_initial_commit_seq, prefetched_checkpoint_active)
+                    } else {
                         #[cfg(test)]
                         record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
                         let inner = inner_arc.lock().map_err(|_| {
@@ -32975,6 +35406,32 @@ where
                             // bd-dd5bh: the handle is waited for no longer than
                             // the statement's busy budget, as stock's busy
                             // handler bounds a COMMIT's lock waits.
+                            // Reuse the region-0 handle already mapped and
+                            // `fstat`-validated (`bd-7do1d`) at `BEGIN` while
+                            // this transaction continuously holds
+                            // `WAL_DMS_LOCK` + `WAL_READ_LOCK`, avoiding a
+                            // redundant second `statx(-shm)` at `COMMIT`
+                            // (`bd-ih8ak` Lever 5). Checked before locking
+                            // `db_file` so lock order stays flat.
+                            let cached_begin_region_zero =
+                                if matches!(read_claim, CommitReadClaimState::Held) {
+                                    if retry_attempt == 0 {
+                                        prefetched_begin_region_zero.take()
+                                    } else {
+                                        inner_arc.lock().ok().and_then(|inner| {
+                                            match inner.wal_reader.as_ref() {
+                                                Some(WalReaderWindow::Native(reader))
+                                                    if reader.main_wal_lifetime_held =>
+                                                {
+                                                    reader.region_zero.clone()
+                                                }
+                                                _ => None,
+                                            }
+                                        })
+                                    }
+                                } else {
+                                    None
+                                };
                             let mut append_handle =
                                 shared_db_file_write_within_budget(&db_file, cx).await?;
                             append_lock_requested = true;
@@ -32988,19 +35445,21 @@ where
                             let holds_wal_lifetime_under_gate =
                                 matches!(read_claim, CommitReadClaimState::Held)
                                     .then(|| append_handle.holds_main_wal_lifetime_read_lock());
-                            let pre_mapped_region_zero = if holds_wal_lifetime_under_gate == Some(true)
-                            {
-                                append_handle
-                                    .shm_map(
-                                        cx,
-                                        0,
-                                        fsqlite_vfs::shm::SHM_SEGMENT_SIZE,
-                                        false,
-                                    )
-                                    .ok()
-                            } else {
-                                None
-                            };
+                            let pre_mapped_region_zero =
+                                if holds_wal_lifetime_under_gate == Some(true) {
+                                    cached_begin_region_zero.or_else(|| {
+                                        append_handle
+                                            .shm_map(
+                                                cx,
+                                                0,
+                                                fsqlite_vfs::shm::SHM_SEGMENT_SIZE,
+                                                false,
+                                            )
+                                            .ok()
+                                    })
+                                } else {
+                                    None
+                                };
                             drop(append_handle);
                             write_acquired = true;
                             exclusive_lock_us = elapsed_profile_us(t_excl_start);
@@ -33009,14 +35468,14 @@ where
                             // before anything reads the WAL for this append.
                             match &read_claim {
                                 CommitReadClaimState::Released(released) => {
-                                    readmit_commit_read_claim(
+                                    Box::pin(readmit_commit_read_claim(
                                         cx,
                                         wal_backend,
                                         inner_arc,
                                         &db_file,
                                         queue,
                                         released,
-                                    )
+                                    ))
                                     .await?;
                                     read_claim = CommitReadClaimState::Readmitted;
                                 }
@@ -33028,33 +35487,34 @@ where
                                     // `readmit_commit_read_claim`.
                                     let source =
                                         commit_read_claim_source(inner_arc, &db_file, queue)?;
-                                    let header_valid = match source.map_region(cx, 0, false).await {
-                                        Ok(region_zero) => {
-                                            fsqlite_wal::wal_index::read_shared_wal_index_header(
-                                                &region_zero,
-                                            )?
-                                            .is_some()
-                                        }
-                                        Err(FrankenError::CannotOpen { .. }) => false,
-                                        Err(FrankenError::Io(error))
-                                            if error.kind() == std::io::ErrorKind::NotFound =>
-                                        {
-                                            false
-                                        }
-                                        Err(error) => return Err(error),
-                                    };
+                                    let header_valid =
+                                        match Box::pin(source.map_region(cx, 0, false)).await {
+                                            Ok(region_zero) => {
+                                                fsqlite_wal::wal_index::read_shared_wal_index_header(
+                                                    &region_zero,
+                                                )?
+                                                .is_some()
+                                            }
+                                            Err(FrankenError::CannotOpen { .. }) => false,
+                                            Err(FrankenError::Io(error))
+                                                if error.kind() == std::io::ErrorKind::NotFound =>
+                                            {
+                                                false
+                                            }
+                                            Err(error) => return Err(error),
+                                        };
                                     if !header_valid {
                                         torn_shm_header_under_write = true;
                                         return Err(FrankenError::BusyRecovery);
                                     }
-                                    readmit_commit_read_claim(
+                                    Box::pin(readmit_commit_read_claim(
                                         cx,
                                         wal_backend,
                                         inner_arc,
                                         &db_file,
                                         queue,
                                         released,
-                                    )
+                                    ))
                                     .await?;
                                     read_claim = CommitReadClaimState::Readmitted;
                                 }
@@ -33080,12 +35540,17 @@ where
                                 // refreshes, so compute the interval only
                                 // after every operation that can advance the
                                 // backend's view of the durable tail.
-                                if let Err(error) = wal.preflight_native_append(cx).await {
+                                let preflight_result = match wal.try_preflight_native_append_sync(cx) {
+                                    Some(result) => result,
+                                    None => wal.preflight_native_append(cx).await,
+                                };
+                                if let Err(error) = preflight_result {
                                     if matches!(error, FrankenError::BusyRecovery)
-                                        && wal
-                                            .native_shared_header_invalid_under_append_gate(cx)
-                                            .await
-                                            .unwrap_or(false)
+                                        && Box::pin(
+                                            wal.native_shared_header_invalid_under_append_gate(cx),
+                                        )
+                                        .await
+                                        .unwrap_or(false)
                                     {
                                         torn_shm_header_under_write = true;
                                     }
@@ -33177,7 +35642,7 @@ where
                                         for check in route_checks {
                                             let holds = match page_size {
                                                 Some(page_size) => {
-                                                    route_check_holds(
+                                                    Box::pin(route_check_holds(
                                                         cx,
                                                         wal,
                                                         &db_file,
@@ -33185,7 +35650,7 @@ where
                                                         page_size,
                                                         &mut durable,
                                                         check,
-                                                    )
+                                                    ))
                                                     .await?
                                                 }
                                                 None => false,
@@ -33229,18 +35694,18 @@ where
                                         })?;
                                         inner.page_cipher.clone()
                                     };
-                                    let durable_page_one = read_durable_page_under_gate(
+                                    let durable_page_one = Box::pin(read_durable_page_under_gate(
                                         cx,
                                         wal,
                                         &db_file,
                                         &page_cipher,
                                         page_one.page_data.len(),
                                         1,
-                                    )
+                                    ))
                                     .await?;
                                     if !durable_page_one.as_deref().is_some_and(|durable| {
                                         page_one_matches_durable_outside_growth_fields(
-                                            &page_one.page_data,
+                                            page_one.page_data.as_bytes(),
                                             durable,
                                         )
                                     }) {
@@ -33346,7 +35811,7 @@ where
                                     if let Ok(frame_page_size_u64) = u64::try_from(frame_page_size)
                                         && frame_page_size_u64 > 0
                                     {
-                                        let file_bytes = shared_db_file_read(&db_file, cx)
+                                        let file_bytes = Box::pin(shared_db_file_read(&db_file, cx))
                                             .await?
                                             .file_size(cx)?;
                                         let pages =
@@ -33386,7 +35851,7 @@ where
                                     let renumbered = if !group_explicit_shrink
                                         && !group_whole_image_replace
                                     {
-                                        try_renumber_aliased_eof_batches_under_gate(
+                                        Box::pin(try_renumber_aliased_eof_batches_under_gate(
                                             cx,
                                             wal,
                                             &db_file,
@@ -33394,7 +35859,7 @@ where
                                             &batches,
                                             renumber_floor,
                                             &pure_eof_conflicts,
-                                        )
+                                        ))
                                         .await?
                                     } else {
                                         None
@@ -33505,7 +35970,7 @@ where
                                             final_db_size.max(durable_db_size_floor.unwrap_or(0));
                                         let mut mutable_batches = batches.to_vec();
                                         if let Some(reconciled_db_size) =
-                                            reconcile_commit_planned_freelist_under_gate(
+                                            Box::pin(reconcile_commit_planned_freelist_under_gate(
                                                 cx,
                                                 wal,
                                                 &db_file,
@@ -33513,7 +35978,7 @@ where
                                                 frame_page_size,
                                                 &mut mutable_batches,
                                                 effective_db_size,
-                                            )
+                                            ))
                                             .await?
                                         {
                                             batches = Arc::from(mutable_batches);
@@ -33578,7 +36043,7 @@ where
                                                             batch
                                                                 .published_durable_freelist
                                                                 .is_some(),
-                                                            hex_bytes(&frame.page_data[32..40]),
+                                                            hex_bytes(&frame.page_data.as_bytes()[32..40]),
                                                         );
                                                     }
                                                 }
@@ -33607,14 +36072,14 @@ where
                                                     inner.page_cipher.clone()
                                                 };
                                                 let durable_page_one =
-                                                    read_durable_page_under_gate(
+                                                    Box::pin(read_durable_page_under_gate(
                                                         cx,
                                                         wal,
                                                         &db_file,
                                                         &page_cipher,
                                                         frame_page_size,
                                                         1,
-                                                    )
+                                                    ))
                                                     .await?;
                                                 if dw8oe_trace_enabled() {
                                                     eprintln!(
@@ -33643,39 +36108,45 @@ where
                                                 });
                                             }
                                         }
-                                        let page_cipher_for_guard = {
-                                            let inner = inner_arc.lock().map_err(|_| {
-                                                FrankenError::internal(
-                                                    "SimpleTransaction lock poisoned",
-                                                )
-                                            })?;
-                                            inner.page_cipher.clone()
-                                        };
-                                        let freelist_guard_pages =
-                                            resurrected_or_erased_freelist_pages(
-                                                cx,
-                                                wal,
-                                                &db_file,
-                                                &page_cipher_for_guard,
-                                                frame_page_size,
-                                                &batches,
-                                            )
-                                            .await?;
-                                        if !freelist_guard_pages.is_empty() {
-                                            tracing::debug!(
-                                                target: "fsqlite.wal.conflict",
-                                                pages = ?freelist_guard_pages,
-                                                "freelist publication is stale against the \
-                                                 current durable freelist; failing closed \
-                                                 with BusySnapshot (bd-gh302/bd-0shxy)"
-                                            );
-                                            return Err(FrankenError::BusySnapshot {
-                                                conflicting_pages: freelist_guard_pages
-                                                    .iter()
-                                                    .map(u32::to_string)
-                                                    .collect::<Vec<_>>()
-                                                    .join(","),
-                                            });
+                                        if batches
+                                            .iter()
+                                            .any(|batch| batch.published_durable_freelist.is_some())
+                                            || rh4_trace_enabled()
+                                        {
+                                            let page_cipher_for_guard = {
+                                                let inner = inner_arc.lock().map_err(|_| {
+                                                    FrankenError::internal(
+                                                        "SimpleTransaction lock poisoned",
+                                                    )
+                                                })?;
+                                                inner.page_cipher.clone()
+                                            };
+                                            let freelist_guard_pages =
+                                                Box::pin(resurrected_or_erased_freelist_pages(
+                                                    cx,
+                                                    wal,
+                                                    &db_file,
+                                                    &page_cipher_for_guard,
+                                                    frame_page_size,
+                                                    &batches,
+                                                ))
+                                                .await?;
+                                            if !freelist_guard_pages.is_empty() {
+                                                tracing::debug!(
+                                                    target: "fsqlite.wal.conflict",
+                                                    pages = ?freelist_guard_pages,
+                                                    "freelist publication is stale against the \
+                                                     current durable freelist; failing closed \
+                                                     with BusySnapshot (bd-gh302/bd-0shxy)"
+                                                );
+                                                return Err(FrankenError::BusySnapshot {
+                                                    conflicting_pages: freelist_guard_pages
+                                                        .iter()
+                                                        .map(u32::to_string)
+                                                        .collect::<Vec<_>>()
+                                                        .join(","),
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -33788,6 +36259,31 @@ where
                                     frame_count = rebuilt_frame_refs.len();
                                     final_db_size = rebuilt_db_size;
                                 }
+                                // bd-ssgi3: enforce per-connection `PRAGMA max_page_count`
+                                // under `HeldAppendGate` AFTER any concurrent EOF-growth
+                                // renumbering and floor certification, BEFORE appending
+                                // WAL frames. A growing writer whose final page or grown
+                                // db_size exceeds its limit fails with `DatabaseFull`
+                                // while pure in-place updates on existing pages are not
+                                // penalized by an uncapped peer's earlier growth.
+                                for batch in batches.iter() {
+                                    if let Some(limit) = batch.max_page_count {
+                                        let batch_max_page = batch
+                                            .frames
+                                            .iter()
+                                            .map(|frame| frame.page_number)
+                                            .max()
+                                            .unwrap_or(0);
+                                        let grew_past_limit = batch_max_page > limit
+                                            || (!batch.eof_allocated_pages.is_empty()
+                                                && final_db_size > limit
+                                                && final_db_size
+                                                    > durable_db_size_floor.unwrap_or(0));
+                                        if grew_past_limit {
+                                            return Err(FrankenError::DatabaseFull);
+                                        }
+                                    }
+                                }
                                 frames_written_start = u64::try_from(wal.frame_count())
                                     .unwrap_or(u64::MAX)
                                     .saturating_add(1);
@@ -33850,37 +36346,87 @@ where
                                     Ok(publication) => publication,
                                     Err(error) => return Err(error),
                                 };
-                                let recovery_epoch_consumer =
-                                    db_lock_obligation.epoch_consumer.clone();
-                                let recovery =
-                                    Arc::new(PendingGroupCommitRecovery::<V::File> {
-                                        queue: Arc::downgrade(queue),
-                                        epoch: flush_epoch,
-                                        _epoch_consumer: recovery_epoch_consumer,
-                                        publication: Arc::clone(&publication),
-                                        wal_backend: Arc::clone(&backend),
-                                        inner: Arc::clone(inner_arc),
-                                        published: published.clone(),
-                                        batches: Arc::clone(&batches),
-                                        final_db_size,
-                                        sync: sync_policy.should_sync_on_commit(),
-                                        sidecar_completion: Mutex::new(None),
-                                        wal_completion: Mutex::new(None),
-                                        // Defer child Cx allocation until reconcile() actually
-                                        // runs after a dropped commit future (bd-ih8ak Lever 2).
-                                        cleanup_cx: cx.clone().without_busy_wait_budget(),
-                                        signals: Arc::clone(&flush_signals),
-                                        resolution: Mutex::new(None),
-                                    });
-                                let recovery_operation: Arc<
-                                    dyn PendingGroupCommitRecoveryOperation,
-                                > = recovery.clone();
-
                                 if cx.checkpoint().is_err() {
                                     publication.abort()?;
                                     return Err(FrankenError::Abort);
                                 }
-                                db_lock_obligation.set_recovery(recovery_operation);
+                                // Materialize `PendingGroupCommitRecovery` lazily only
+                                // before entering an `.await` branch, on a post-durability
+                                // error, or under fault injection (`bd-ih8ak` Lever 4 v3).
+                                // A synchronous commit cannot be dropped mid-flight
+                                // without yielding at an `.await`.
+                                let mut recovery: Option<Arc<PendingGroupCommitRecovery<V::File>>> =
+                                    None;
+                                let mut sidecar_completion_sync: Option<VfsWriteCompletion> = None;
+                                let mut wal_completion_sync: Option<VfsWriteCompletion> = None;
+                                let ensure_recovery = |recovery: &mut Option<
+                                    Arc<PendingGroupCommitRecovery<V::File>>,
+                                >,
+                                                       obligation: &mut GroupCommitDbLockObligation<
+                                    V::File,
+                                >,
+                                                       sidecar_completion: Option<
+                                    VfsWriteCompletion,
+                                >,
+                                                       wal_completion: Option<VfsWriteCompletion>,
+                                                       resolution: Option<
+                                    PendingGroupCommitRecoveryResolution,
+                                >|
+                                 -> Arc<PendingGroupCommitRecovery<V::File>> {
+                                    if let Some(existing) = recovery.as_ref() {
+                                        if let Some(completion) = sidecar_completion {
+                                            *existing
+                                                .sidecar_completion
+                                                .lock()
+                                                .unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                ) = Some(completion);
+                                        }
+                                        if let Some(completion) = wal_completion {
+                                            *existing
+                                                .wal_completion
+                                                .lock()
+                                                .unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                ) = Some(completion);
+                                        }
+                                        if let Some(res) = resolution {
+                                            *existing
+                                                .resolution
+                                                .lock()
+                                                .unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                ) = Some(res);
+                                        }
+                                        return Arc::clone(existing);
+                                    }
+                                    let created =
+                                        Arc::new(PendingGroupCommitRecovery::<V::File> {
+                                            queue: Arc::downgrade(queue),
+                                            epoch: flush_epoch,
+                                            _epoch_consumer: obligation.epoch_consumer.clone(),
+                                            publication: Arc::clone(&publication),
+                                            wal_backend: Arc::clone(&backend),
+                                            inner: Arc::clone(inner_arc),
+                                            published: published.clone(),
+                                            batches: Arc::clone(&batches),
+                                            final_db_size,
+                                            sync: sync_policy.should_sync_on_commit(),
+                                            sidecar_completion: Mutex::new(sidecar_completion),
+                                            wal_completion: Mutex::new(wal_completion),
+                                            // Defer child Cx allocation until reconcile() actually
+                                            // runs after a dropped commit future (bd-ih8ak Lever 2).
+                                            cleanup_cx: cx.clone().without_busy_wait_budget(),
+                                            signals: Arc::clone(&flush_signals),
+                                            resolution: Mutex::new(resolution),
+                                        });
+                                    let recovery_operation: Arc<
+                                        dyn PendingGroupCommitRecoveryOperation,
+                                    > = created.clone();
+                                    obligation.set_recovery(recovery_operation);
+                                    *recovery = Some(Arc::clone(&created));
+                                    created
+                                };
                                 // Mask cancellation on the caller's Cx directly (zero heap
                                 // allocation vs `cleanup_child_cx`); drop-time recovery
                                 // materializes its own detached child Cx on demand (`bd-ih8ak`).
@@ -33895,32 +36441,80 @@ where
                                 // diagnostic, instead of leaving the commit in
                                 // doubt with RESERVED held for a
                                 // reconciliation that meets the same suffix.
-                                if let Err(error) =
-                                    wal.prepare_certificate_append(&durability_cx).await
-                                {
+                                let prepare_cert_result =
+                                    match wal.try_prepare_certificate_append_sync(&durability_cx) {
+                                        Some(result) => result,
+                                        None => {
+                                            let _ = ensure_recovery(
+                                                &mut recovery,
+                                                &mut db_lock_obligation,
+                                                None,
+                                                None,
+                                                None,
+                                            );
+                                            wal.prepare_certificate_append(&durability_cx).await
+                                        }
+                                    };
+                                if let Err(error) = prepare_cert_result {
                                     publication.abort()?;
                                     return Err(error);
                                 }
+                                #[cfg(feature = "fault-injection")]
+                                {
+                                    let _ = ensure_recovery(
+                                        &mut recovery,
+                                        &mut db_lock_obligation,
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                }
                                 let mut certificate_is_in_sidecar = false;
-                                let certificate_completion = VfsWriteCompletion::new();
-                                *recovery
-                                    .sidecar_completion
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(certificate_completion.clone());
                                 flush_signals
                                     .durability_started
                                     .store(true, AtomicOrdering::Release);
-                                match wal
-                                    .persist_parallel_wal_commit_certificate_tracked(
+                                let persist_result = if let Some((result, completion)) = wal
+                                    .try_persist_parallel_wal_commit_certificate_tracked_sync(
                                         &durability_cx,
                                         &certificate,
                                         frames_written_start,
                                         frames_written_end,
-                                        certificate_completion.clone(),
                                     )
-                                    .await
                                 {
+                                    if let Some(existing) = recovery.as_ref() {
+                                        *existing
+                                            .sidecar_completion
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                            Some(completion);
+                                    } else {
+                                        sidecar_completion_sync = Some(completion);
+                                    }
+                                    result
+                                } else {
+                                    let certificate_completion = VfsWriteCompletion::new();
+                                    let _ = ensure_recovery(
+                                        &mut recovery,
+                                        &mut db_lock_obligation,
+                                        Some(certificate_completion.clone()),
+                                        None,
+                                        None,
+                                    );
+                                    let result = wal
+                                        .persist_parallel_wal_commit_certificate_tracked(
+                                            &durability_cx,
+                                            &certificate,
+                                            frames_written_start,
+                                            frames_written_end,
+                                            certificate_completion.clone(),
+                                        )
+                                        .await;
+                                    if matches!(result, Err(FrankenError::Unsupported)) {
+                                        certificate_completion.complete_success();
+                                    }
+                                    result
+                                };
+                                match persist_result {
                                     Ok(()) => certificate_is_in_sidecar = true,
                                     Err(FrankenError::Unsupported) => {
                                         // Unsupported is the backend DECLARING
@@ -33941,24 +36535,34 @@ where
                                         // production backends implement
                                         // persist; their genuine failures
                                         // still fail closed below.
-                                        certificate_completion.complete_success();
                                     }
-                                    Err(error) => return Err(error),
+                                    Err(error) => {
+                                        let _ = ensure_recovery(
+                                            &mut recovery,
+                                            &mut db_lock_obligation,
+                                            sidecar_completion_sync.take(),
+                                            wal_completion_sync.take(),
+                                            None,
+                                        );
+                                        return Err(error);
+                                    }
                                 }
                                 #[cfg(feature = "fault-injection")]
                                 fsqlite_wal::fault_hooks::process_crash_point(
                                     "commit_after_certificate",
                                 );
 
-                                let frame_completion = VfsWriteCompletion::new();
-                                *recovery
-                                    .wal_completion
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(frame_completion.clone());
                                 let t_append_frames_start =
                                     detailed_metrics.then(Instant::now);
                                 if let Some(prepared) = prepared_batch.as_mut() {
+                                    let frame_completion = VfsWriteCompletion::new();
+                                    let _ = ensure_recovery(
+                                        &mut recovery,
+                                        &mut db_lock_obligation,
+                                        sidecar_completion_sync.take(),
+                                        Some(frame_completion.clone()),
+                                        None,
+                                    );
                                     wal.append_prepared_frames_tracked(
                                         &durability_cx,
                                         prepared,
@@ -33967,14 +36571,69 @@ where
                                     .await?;
                                     prepared_batch = None;
                                 } else {
-                                    let (append_frame_refs, _) =
-                                        flatten_group_commit_batches(final_db_size, &batches);
-                                    wal.append_frames_tracked(
-                                        &durability_cx,
-                                        &append_frame_refs,
-                                        frame_completion,
-                                    )
-                                    .await?;
+                                    let single_frame_storage: [traits::WalFrameRef<'_>; 1];
+                                    let flattened_storage;
+                                    let append_frame_refs: &[traits::WalFrameRef<'_>] =
+                                        if let [only_batch] = &*batches
+                                            && let [only_frame] = only_batch.frames.as_slice()
+                                        {
+                                            single_frame_storage = [traits::WalFrameRef {
+                                                page_number: only_frame.page_number,
+                                                page_data: only_frame.page_data.as_bytes(),
+                                                db_size_if_commit: if only_frame.db_size_if_commit != 0 {
+                                                    final_db_size
+                                                } else {
+                                                    0
+                                                },
+                                            }];
+                                            &single_frame_storage
+                                        } else {
+                                            flattened_storage =
+                                                flatten_group_commit_batches(final_db_size, &batches).0;
+                                            &flattened_storage
+                                        };
+                                    if let Some((result, completion)) = wal
+                                        .try_append_frames_tracked_sync(
+                                            &durability_cx,
+                                            append_frame_refs,
+                                        )
+                                    {
+                                        if let Some(existing) = recovery.as_ref() {
+                                            *existing
+                                                .wal_completion
+                                                .lock()
+                                                .unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                ) = Some(completion);
+                                        } else {
+                                            wal_completion_sync = Some(completion);
+                                        }
+                                        if let Err(error) = result {
+                                            let _ = ensure_recovery(
+                                                &mut recovery,
+                                                &mut db_lock_obligation,
+                                                sidecar_completion_sync.take(),
+                                                wal_completion_sync.take(),
+                                                None,
+                                            );
+                                            return Err(error);
+                                        }
+                                    } else {
+                                        let frame_completion = VfsWriteCompletion::new();
+                                        let _ = ensure_recovery(
+                                            &mut recovery,
+                                            &mut db_lock_obligation,
+                                            sidecar_completion_sync.take(),
+                                            Some(frame_completion.clone()),
+                                            None,
+                                        );
+                                        wal.append_frames_tracked(
+                                            &durability_cx,
+                                            append_frame_refs,
+                                            frame_completion,
+                                        )
+                                        .await?;
+                                    }
                                 }
                                 append_frames_us =
                                     elapsed_profile_us(t_append_frames_start);
@@ -33986,6 +36645,13 @@ where
                                 let actual_frames_written_end =
                                     u64::try_from(wal.frame_count()).unwrap_or(u64::MAX);
                                 if actual_frames_written_end != frames_written_end {
+                                    let _ = ensure_recovery(
+                                        &mut recovery,
+                                        &mut db_lock_obligation,
+                                        sidecar_completion_sync.take(),
+                                        wal_completion_sync.take(),
+                                        None,
+                                    );
                                     return Err(FrankenError::internal(format!(
                                         "parallel WAL certificate covers frames {frames_written_start}..={frames_written_end}, append ended at {actual_frames_written_end}"
                                     )));
@@ -33996,7 +36662,16 @@ where
                                     // durable-join wait (bd-6a8a5), and one
                                     // clock read pair is noise against a sync.
                                     let t_sync_start = Instant::now();
-                                    wal.sync(&durability_cx)?;
+                                    if let Err(error) = wal.sync(&durability_cx) {
+                                        let _ = ensure_recovery(
+                                            &mut recovery,
+                                            &mut db_lock_obligation,
+                                            sidecar_completion_sync.take(),
+                                            wal_completion_sync.take(),
+                                            None,
+                                        );
+                                        return Err(error);
+                                    }
                                     let sync_elapsed = t_sync_start.elapsed();
                                     queue.record_wal_sync(sync_elapsed);
                                     if phase_timing {
@@ -34005,8 +36680,17 @@ where
                                     GLOBAL_CONSOLIDATION_METRICS
                                         .fsyncs_total
                                         .fetch_add(1, AtomicOrdering::Relaxed);
-                                } else {
-                                    wal.publish_authorized_deferred_commit(&durability_cx)?;
+                                } else if let Err(error) =
+                                    wal.publish_authorized_deferred_commit(&durability_cx)
+                                {
+                                    let _ = ensure_recovery(
+                                        &mut recovery,
+                                        &mut db_lock_obligation,
+                                        sidecar_completion_sync.take(),
+                                        wal_completion_sync.take(),
+                                        None,
+                                    );
+                                    return Err(error);
                                 }
                                 // Published: the certificate this flush appended
                                 // covers exactly the bytes its digest was
@@ -34045,7 +36729,69 @@ where
                                             inner.committed_wal_visible_commit_count == 0,
                                         )
                                     });
-                                let receipt = recovery.complete_authorized(&durability_cx)?;
+                                let receipt = if let Some(existing_recovery) = recovery.as_ref() {
+                                    existing_recovery.complete_authorized(&durability_cx)?
+                                } else {
+                                    let complete_group_pages =
+                                        match PublishedPagerState::prepare_parallel_wal_group_pages(
+                                            &batches,
+                                        ) {
+                                            Ok(pages) => pages,
+                                            Err(error) => {
+                                                let _ = ensure_recovery(
+                                                    &mut recovery,
+                                                    &mut db_lock_obligation,
+                                                    sidecar_completion_sync.take(),
+                                                    wal_completion_sync.take(),
+                                                    None,
+                                                );
+                                                return Err(error);
+                                            }
+                                        };
+                                    let receipt = match publication.finalize(queue) {
+                                        Ok(receipt) => receipt,
+                                        Err(error) => {
+                                            let _ = ensure_recovery(
+                                                &mut recovery,
+                                                &mut db_lock_obligation,
+                                                sidecar_completion_sync.take(),
+                                                wal_completion_sync.take(),
+                                                None,
+                                            );
+                                            return Err(error);
+                                        }
+                                    };
+                                    if let Err(error) =
+                                        finish_authorized_group_commit_logical_publish(
+                                            &durability_cx,
+                                            queue,
+                                            flush_epoch,
+                                            &batches,
+                                            &receipt,
+                                            &complete_group_pages,
+                                            inner_arc,
+                                            published.as_ref(),
+                                            final_db_size,
+                                        )
+                                    {
+                                        let _ = ensure_recovery(
+                                            &mut recovery,
+                                            &mut db_lock_obligation,
+                                            sidecar_completion_sync.take(),
+                                            wal_completion_sync.take(),
+                                            Some(
+                                                PendingGroupCommitRecoveryResolution::AuthorizedPendingLogical(
+                                                    Arc::clone(&receipt),
+                                                ),
+                                            ),
+                                        );
+                                        return Err(error);
+                                    }
+                                    flush_signals
+                                        .durable_io_completed
+                                        .store(true, AtomicOrdering::Release);
+                                    receipt
+                                };
                                 let own_single_commit = signature_before_publish
                                     .filter(|previous| {
                                         receipt.batch_size == 1
@@ -34058,6 +36804,8 @@ where
                                     wal_backend,
                                     &db_file,
                                     inner_arc,
+                                    queue,
+                                    !group_explicit_shrink && !group_whole_image_replace,
                                     OwnFlushPublication {
                                         own_single_commit,
                                         published_header,
@@ -34161,7 +36909,7 @@ where
                                 )
                                 && let Some(recovery_ctx) = torn_shm_recovery.as_mut()
                             {
-                                match try_recover_torn_shm_header_at_commit(
+                                match Box::pin(try_recover_torn_shm_header_at_commit(
                                     cx,
                                     wal_backend,
                                     inner_arc,
@@ -34170,7 +36918,7 @@ where
                                     &batches,
                                     &mut read_claim,
                                     recovery_ctx,
-                                )
+                                ))
                                 .await
                                 {
                                     Ok(true) => {
@@ -34208,13 +36956,13 @@ where
                                     .is_multiple_of(COMMIT_READ_CLAIM_RELEASE_EVERY)
                                 && matches!(read_claim, CommitReadClaimState::Held)
                             {
-                                match release_commit_read_claim_for_write_wait(
+                                match Box::pin(release_commit_read_claim_for_write_wait(
                                     cx,
                                     wal_backend,
                                     inner_arc,
                                     &db_file,
                                     &batches,
-                                )
+                                ))
                                 .await
                                 {
                                     Ok(Some(released)) => {
@@ -34285,14 +37033,14 @@ where
                                 })?;
                                 Arc::clone(&inner.db_file)
                             };
-                            match repin_commit_read_claim(
+                            match Box::pin(repin_commit_read_claim(
                                 cx,
                                 wal_backend,
                                 inner_arc,
                                 &db_file,
                                 queue,
                                 released,
-                            )
+                            ))
                             .await
                             {
                                 Ok(true) => read_claim = CommitReadClaimState::Held,
@@ -34305,7 +37053,12 @@ where
                             }
                         }
                         if !matches!(read_claim, CommitReadClaimState::Held) {
-                            abandon_released_commit_read_claim(cx, wal_backend, inner_arc).await;
+                            Box::pin(abandon_released_commit_read_claim(
+                                cx,
+                                wal_backend,
+                                inner_arc,
+                            ))
+                            .await;
                         }
                     }
                     CommitReadClaimState::ReleasedForRecovery(released) => {
@@ -34321,31 +37074,32 @@ where
                                 })?;
                                 Arc::clone(&inner.db_file)
                             };
-                            match repin_commit_read_claim(
+                            match Box::pin(repin_commit_read_claim(
                                 cx,
                                 wal_backend,
                                 inner_arc,
                                 &db_file,
                                 queue,
                                 released,
-                            )
+                            ))
                             .await
                             {
                                 Ok(true) => read_claim = CommitReadClaimState::Held,
                                 Ok(false) => {
                                     let source =
                                         commit_read_claim_source(inner_arc, &db_file, queue)?;
-                                    let still_torn = match source.map_region(cx, 0, false).await {
-                                        Ok(region_zero) => {
-                                            fsqlite_wal::wal_index::read_shared_wal_index_header(
-                                                &region_zero,
-                                            )
-                                            .ok()
-                                            .flatten()
-                                            .is_none()
-                                        }
-                                        Err(_) => true,
-                                    };
+                                    let still_torn =
+                                        match Box::pin(source.map_region(cx, 0, false)).await {
+                                            Ok(region_zero) => {
+                                                fsqlite_wal::wal_index::read_shared_wal_index_header(
+                                                    &region_zero,
+                                                )
+                                                .ok()
+                                                .flatten()
+                                                .is_none()
+                                            }
+                                            Err(_) => true,
+                                        };
                                     flush_result = if still_torn {
                                         Err(FrankenError::BusyRecovery)
                                     } else {
@@ -34359,7 +37113,12 @@ where
                             }
                         }
                         if !matches!(read_claim, CommitReadClaimState::Held) {
-                            abandon_released_commit_read_claim(cx, wal_backend, inner_arc).await;
+                            Box::pin(abandon_released_commit_read_claim(
+                                cx,
+                                wal_backend,
+                                inner_arc,
+                            ))
+                            .await;
                         }
                     }
                     CommitReadClaimState::Held | CommitReadClaimState::Readmitted => {}
@@ -34556,23 +37315,9 @@ where
                                 );
                             }
                         }
-                        let (completed_epoch, has_promoted) = {
-                            #[cfg(test)]
-                            record_commit_fast_path_lock(
-                                CommitFastPathLockClass::QueueConsolidator,
-                            );
-                            let mut consolidator = queue
-                                .consolidator
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let promoted = consolidator.complete_flush()?;
-                            (consolidator.epoch(), promoted)
-                        };
+                        let (completed_epoch, has_promoted) =
+                            queue.complete_and_publish_flush_epoch(target_epoch)?;
                         let caller_target_completed = completed_epoch >= target_epoch;
-                        queue.publish_completed_epoch(
-                            completed_epoch,
-                            has_promoted && caller_target_completed,
-                        );
                         flush_obligation.disarm();
 
                         if has_promoted {
@@ -34681,119 +37426,129 @@ where
             Ok(())
         };
 
-        match outcome {
-            SubmitOutcome::Flusher => {
-                let filling_obligation = GroupCommitFillingObligation::new(queue, target_epoch);
-                run_flusher_loop(true, true, Some(filling_obligation), None).await?;
+        let flusher_args = match submit_result {
+            SubmitOrImmediateFlush::ImmediateFlush {
+                target_epoch: flush_epoch,
+                batch,
+            } => {
+                let flush_obligation = GroupCommitFlushObligation::new(queue, flush_epoch);
+                Some((
+                    true,
+                    false,
+                    None,
+                    Some((Arc::from([batch]), flush_epoch, flush_obligation)),
+                ))
             }
-
-            SubmitOutcome::Waiter => {
-                // Step 3b: WAITER path — wait for flusher to complete our epoch.
-                //
-                // The consolidator receipt tells us the exact epoch that owns
-                // this batch. A batch submitted while another epoch is already
-                // flushing is queued for the promoted next epoch, so deriving
-                // `epoch_at_queue + 1` here can wake too early.
-                let t_waiter_start = phase_timing.then(Instant::now);
-                // bd-6a8a5: a commit-sync waiter that takes over a promoted
-                // epoch leaves it FILLING and waits for its file's peers.
-                let wait_outcome = queue
-                    .wait_for_epoch_outcome_async(cx, target_epoch, durable_join_target > 1)
+            SubmitOrImmediateFlush::Submitted(receipt) => match receipt.outcome {
+                SubmitOutcome::Flusher => {
+                    let filling_obligation =
+                        GroupCommitFillingObligation::new(queue, target_epoch);
+                    Some((true, true, Some(filling_obligation), None))
+                }
+                SubmitOutcome::Waiter => {
+                    // Step 3b: WAITER path — wait for flusher to complete our epoch.
+                    let t_waiter_start = phase_timing.then(Instant::now);
+                    let wait_outcome = Box::pin(queue.wait_for_epoch_outcome_async(
+                        cx,
+                        target_epoch,
+                        durable_join_target > 1,
+                    ))
                     .await?;
-                let waiter_epoch_wait_us = elapsed_profile_us(t_waiter_start);
+                    let waiter_epoch_wait_us = elapsed_profile_us(t_waiter_start);
 
-                match wait_outcome {
-                    WaitForEpochOutcome::Completed => {
-                        if group_commit_trace_enabled() {
-                            let completed_epoch =
-                                queue.completed_epoch.load(AtomicOrdering::Acquire);
-                            let persisted = queue.persisted_epoch_for(target_epoch);
-                            let persisted_contains_waiter = persisted
-                                .as_ref()
-                                .is_some_and(|record| record.members.contains(&waiter_id));
-                            let (frames_start, frames_end, fsync_seq) =
-                                persisted.as_ref().map_or((0, 0, 0), |record| {
-                                    (record.frames_start, record.frames_end, record.fsync_seq)
-                                });
-                            trace_group_commit(format_args!(
-                                "waiter_wake waiter_id={waiter_id} epoch_at_queue={our_epoch} target_epoch={target_epoch} completed_epoch_when_woken={completed_epoch} frames_i_contributed={waiter_frames_contributed} persisted_contains_waiter={persisted_contains_waiter} frames_written_range={frames_start}..={frames_end} fsync_seq={fsync_seq}"
-                            ));
-                            assert!(
-                                target_epoch <= completed_epoch && persisted_contains_waiter,
-                                "group commit waiter {waiter_id} woke for completed_epoch={completed_epoch}, target_epoch={target_epoch}, epoch_at_queue={our_epoch}, but its frames were not recorded in the persisted epoch"
-                            );
-                        }
-                        // Record phase timing for waiter
-                        if detailed_metrics {
-                            GLOBAL_CONSOLIDATION_METRICS.record_prepare_breakdown(
-                                batch_build_us,
-                                conflict_snapshot_us,
-                                lane_prepare_us,
-                            );
-                        }
-                        if phase_timing {
-                            GLOBAL_CONSOLIDATION_METRICS.record_phase_timing(
-                                prepare_us,
+                    match wait_outcome {
+                        WaitForEpochOutcome::Completed => {
+                            if group_commit_trace_enabled() {
+                                let completed_epoch =
+                                    queue.completed_epoch.load(AtomicOrdering::Acquire);
+                                let persisted = queue.persisted_epoch_for(target_epoch);
+                                let persisted_contains_waiter = persisted
+                                    .as_ref()
+                                    .is_some_and(|record| record.members.contains(&waiter_id));
+                                let (frames_start, frames_end, fsync_seq) =
+                                    persisted.as_ref().map_or((0, 0, 0), |record| {
+                                        (record.frames_start, record.frames_end, record.fsync_seq)
+                                    });
+                                trace_group_commit(format_args!(
+                                    "waiter_wake waiter_id={waiter_id} epoch_at_queue={our_epoch} target_epoch={target_epoch} completed_epoch_when_woken={completed_epoch} frames_i_contributed={waiter_frames_contributed} persisted_contains_waiter={persisted_contains_waiter} frames_written_range={frames_start}..={frames_end} fsync_seq={fsync_seq}"
+                                ));
+                                assert!(
+                                    target_epoch <= completed_epoch && persisted_contains_waiter,
+                                    "group commit waiter {waiter_id} woke for completed_epoch={completed_epoch}, target_epoch={target_epoch}, epoch_at_queue={our_epoch}, but its frames were not recorded in the persisted epoch"
+                                );
+                            }
+                            if detailed_metrics {
+                                GLOBAL_CONSOLIDATION_METRICS.record_prepare_breakdown(
+                                    batch_build_us,
+                                    conflict_snapshot_us,
+                                    lane_prepare_us,
+                                );
+                            }
+                            if phase_timing {
+                                GLOBAL_CONSOLIDATION_METRICS.record_phase_timing(
+                                    prepare_us,
+                                    consolidator_lock_wait_us,
+                                    flushing_wait_us,
+                                    false, // is_flusher
+                                    0,     // arrival_wait_us (N/A for waiter)
+                                    0,     // inner_lock_wait_us (N/A for waiter)
+                                    0,     // exclusive_lock_us (N/A for waiter)
+                                    0,     // wal_append_us (N/A for waiter)
+                                    0,     // wal_sync_us (N/A for waiter)
+                                    waiter_epoch_wait_us,
+                                );
+                            }
+                            let lock_wait_total_us =
+                                consolidator_lock_wait_us + flushing_wait_us + waiter_epoch_wait_us;
+                            tracing::debug!(
+                                target: "fsqlite::wal::lock_scope",
+                                role = "waiter",
+                                lock_wait_us = lock_wait_total_us,
                                 consolidator_lock_wait_us,
                                 flushing_wait_us,
-                                false, // is_flusher
-                                0,     // arrival_wait_us (N/A for waiter)
-                                0,     // inner_lock_wait_us (N/A for waiter)
-                                0,     // exclusive_lock_us (N/A for waiter)
-                                0,     // wal_append_us (N/A for waiter)
-                                0,     // wal_sync_us (N/A for waiter)
                                 waiter_epoch_wait_us,
+                                wal_service_us = 0_u64,
+                                wal_append_us = 0_u64,
+                                wal_sync_us = 0_u64,
+                                "WAL backend commit: lock_wait={lock_wait_total_us}us \
+                                 service=0us (waiter — flusher did I/O)"
                             );
+                            None
                         }
-
-                        // bd-db300.3.8.2: per-waiter structured event showing
-                        // time spent waiting for the flusher (all lock-wait,
-                        // zero WAL service time on this thread).
-                        let lock_wait_total_us =
-                            consolidator_lock_wait_us + flushing_wait_us + waiter_epoch_wait_us;
-                        tracing::debug!(
-                            target: "fsqlite::wal::lock_scope",
-                            role = "waiter",
-                            lock_wait_us = lock_wait_total_us,
-                            consolidator_lock_wait_us,
-                            flushing_wait_us,
-                            waiter_epoch_wait_us,
-                            wal_service_us = 0_u64,
-                            wal_append_us = 0_u64,
-                            wal_sync_us = 0_u64,
-                            "WAL backend commit: lock_wait={lock_wait_total_us}us \
-                             service=0us (waiter — flusher did I/O)"
-                        );
-
-                        // The flusher already updated inner.db_size.
-                        // Our frames are now durable in the WAL.
-                    }
-                    WaitForEpochOutcome::TakeOverFlusher {
-                        batches,
-                        flush_epoch,
-                    } => {
-                        let _ = waiter_epoch_wait_us;
-                        let flush_obligation = GroupCommitFlushObligation::new(queue, flush_epoch);
-                        run_flusher_loop(
-                            true,
-                            false,
-                            None,
-                            Some((batches, flush_epoch, flush_obligation)),
-                        )
-                        .await?;
-                    }
-                    WaitForEpochOutcome::ClaimedPromotedFlusher => {
-                        let _ = waiter_epoch_wait_us;
-                        // The epoch is still FILLING and this waiter owns its
-                        // flush, exactly as a first submitter owns a fresh
-                        // epoch's: the same obligation fails it if this
-                        // future is dropped before the flush begins.
-                        let filling_obligation =
-                            GroupCommitFillingObligation::new(queue, target_epoch);
-                        run_flusher_loop(true, true, Some(filling_obligation), None).await?;
+                        WaitForEpochOutcome::TakeOverFlusher {
+                            batches,
+                            flush_epoch,
+                        } => {
+                            let _ = waiter_epoch_wait_us;
+                            let flush_obligation =
+                                GroupCommitFlushObligation::new(queue, flush_epoch);
+                            Some((
+                                true,
+                                false,
+                                None,
+                                Some((Arc::from(batches), flush_epoch, flush_obligation)),
+                            ))
+                        }
+                        WaitForEpochOutcome::ClaimedPromotedFlusher => {
+                            let _ = waiter_epoch_wait_us;
+                            let filling_obligation =
+                                GroupCommitFillingObligation::new(queue, target_epoch);
+                            Some((true, true, Some(filling_obligation), None))
+                        }
                     }
                 }
-            }
+            },
+        };
+        if let Some((record_initial_metrics, needs_arrival_wait, filling_obligation, prefetched)) =
+            flusher_args
+        {
+            run_flusher_loop(
+                record_initial_metrics,
+                needs_arrival_wait,
+                filling_obligation,
+                prefetched,
+            )
+            .await?;
         }
 
         let persisted = queue.persisted_epoch_for(target_epoch).ok_or_else(|| {
@@ -35152,7 +37907,28 @@ where
         // the same group shares.
         self.own_commit_seq = Some(authorization.assigned_commit_seq);
 
-        {
+        if release {
+            // Release this transaction's pinned WAL page-index reference
+            // before `end_native_read` drops the backend's `read_snapshot`,
+            // allowing deferred page-index updates to flush in-place without
+            // cloning the `WalPageIndex` map (bd-ih8ak Lever 2).
+            self.wal_snapshot_page_index = None;
+            let logical_exit_claim = GroupCommitLogicalExitClaim::acquire(
+                &self.group_commit_queue,
+                shared_db_file_key(&self.db_file),
+                cx,
+            )
+            .await?;
+            // Publish `committed_snapshot` inside `finish_txn_exit`'s single
+            // `PagerInner` lock instead of taking `self.inner.lock()` twice
+            // (`bd-ih8ak` Lever 5 v5).
+            attempt
+                .finish_txn_exit_publishing_snapshot(
+                    &logical_exit_claim,
+                    self.memory_db_bump_alloc,
+                )
+                .await?;
+        } else {
             let mut inner = self
                 .inner
                 .lock()
@@ -35166,21 +37942,6 @@ where
                     u64::from(inner.db_size) * u64::from(inner.page_size.get());
             }
             self.publish_committed_snapshot_from_inner(&inner);
-        }
-
-        if release {
-            // Release this transaction's pinned WAL page-index reference
-            // before `end_native_read` drops the backend's `read_snapshot`,
-            // allowing deferred page-index updates to flush in-place without
-            // cloning the `WalPageIndex` map (bd-ih8ak Lever 2).
-            self.wal_snapshot_page_index = None;
-            let logical_exit_claim = GroupCommitLogicalExitClaim::acquire(
-                &self.group_commit_queue,
-                shared_db_file_key(&self.db_file),
-                cx,
-            )
-            .await?;
-            attempt.finish_txn_exit(&logical_exit_claim).await?;
         }
 
         #[cfg(any(test, feature = "fault-injection"))]
@@ -35236,7 +37997,7 @@ where
         self.rolled_back_pages.clear();
         self.writes_observed = false;
         self.reset_txn_generation_and_write_epoch();
-        self.scratch_arena.reset();
+        self.reset_scratch_arena();
 
         attempt.finish_terminal(release)?;
         self.pending_group_commit_attempt.take();
@@ -35249,6 +38010,768 @@ where
             self.original_db_size = publication_intent.db_size;
         }
         Ok(())
+    }
+
+    /// Attempt to commit a steady-state sole-writer file-backed WAL transaction
+    /// synchronously with zero group-commit `Arc` allocations (`PendingGroupCommitTxnAttempt`,
+    /// `Arc<[TransactionFrameBatch]>`, `PendingGroupCommitPublication`,
+    /// `ParallelWalDurabilityReceipt`, `GroupCommitEpochConsumer`,
+    /// `GroupCommitFlushSignals`) and zero async future state machine (`bd-ih8ak`
+    /// Lever 5 v7).
+    ///
+    /// Returns `None` with zero durable or transaction mutation whenever any
+    /// slow-path condition holds (DB growth / synthetic Page 1, freelist change,
+    /// peer commit since `BEGIN`, contention, fault injection, shadow compare,
+    /// encryption, or same-process peers), falling back cleanly to
+    /// [`TransactionHandle::commit`].
+    #[allow(clippy::too_many_lines)]
+    fn try_commit_wal_sole_writer_sync(&mut self, cx: &Cx) -> Option<Result<()>> {
+        #[cfg(feature = "fault-injection")]
+        {
+            let _ = cx;
+            return None;
+        }
+        #[cfg(not(feature = "fault-injection"))]
+        {
+            if self.finished
+                || self.committed
+                || !self.is_writer
+                || self.read_only_pager
+                || self.vfs.is_memory()
+                || self.journal_mode != JournalMode::Wal
+                || self.mode != TransactionMode::Concurrent
+                || self.memory_commit_finalization_pending
+                || self.rollback_commit_finalization_pending
+                || self.owned_rollback_recovery.is_some()
+                || self.pending_group_commit_attempt.is_some()
+                || self.identity_rollback_recovery_pending()
+                || !self.savepoint_stack.is_empty()
+                || self.snapshot_reader_lifetime.borrow().is_some()
+                || self.write_pages_sorted.is_empty()
+                || !self.freed_pages.is_empty()
+                || !self.allocated_from_freelist.is_empty()
+                || !self.allocated_from_eof.is_empty()
+                || !self.page_lease.is_empty()
+                || !self.reclaimed_abandoned_reservations.is_empty()
+                || self.whole_image_replace
+                || self.truncated_db_size().is_some()
+                || self.vacuum_override_freelist.is_some()
+                || !self.vacuum_relocated_conflict_pages.is_empty()
+                || self.pointer_map.uses_pointer_map()
+                || self.page_space_edits.is_some()
+                || self.group_commit_peers_may_arrive()
+                || self
+                    .group_commit_queue
+                    .has_process_root_finalization_attempt()
+                || matches!(
+                    self.group_commit_queue.parallel_wal_control().mode,
+                    ParallelWalOperatingMode::ShadowCompare
+                )
+                || race_amplify_window_us().is_some()
+            {
+                return None;
+            }
+            let expected_snapshot = self.wal_conflict_snapshot?;
+            #[cfg(feature = "native")]
+            if cx.mask_depth() == 0
+                && (cx.is_cancel_requested() || !cx.attached_native_cx_allows_uncontended_lock())
+            {
+                return None;
+            }
+            #[cfg(not(feature = "native"))]
+            if cx.mask_depth() == 0 && cx.is_cancel_requested() {
+                return None;
+            }
+
+            let operation_cx = match pager_busy_wait_cx(cx, &self.inner) {
+                Ok(cx) => cx,
+                Err(err) => return Some(Err(err)),
+            };
+            let cx = &operation_cx;
+
+            // Phase A snapshot check under a single `try_lock()` on `self.inner`.
+            let (
+                wal_current_db_size,
+                wal_sync_policy,
+                remembered_floor,
+                initial_visible_commit_seq,
+                signature_before_publish,
+                cached_begin_region_zero,
+                freelist_len,
+            ) = {
+                #[cfg(test)]
+                record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
+                let Ok(inner) = self.inner.try_lock() else {
+                    return None;
+                };
+                if inner.active_transactions != 1
+                    || inner.checkpoint_active
+                    || inner.freelist_repair_pending
+                    || inner.page_cipher.is_enabled()
+                    || inner.rollback_journal_recovery_state.is_pending()
+                    || !inner.abandoned_eof_reservations.is_empty()
+                    || inner.committed_wal_visible_commit_count == 0
+                {
+                    return None;
+                }
+                if !ioq6x_ledger_disabled()
+                    && let Some(ledger) = inner.disowned_page_ledger.as_ref()
+                {
+                    let Ok(guard) = ledger.try_lock() else {
+                        return None;
+                    };
+                    if !guard.is_empty() {
+                        return None;
+                    }
+                }
+                let committed_db_size = self.committed_db_size_with_inner(&inner);
+                if committed_db_size != inner.db_size
+                    || self.original_db_size != inner.db_size
+                    || (self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT
+                        && committed_db_size > self.max_page_count)
+                    || self
+                        .write_pages_sorted
+                        .last()
+                        .is_none_or(|last| last.get() > inner.db_size)
+                {
+                    return None;
+                }
+                let freelist_dirty =
+                    self.freelist_metadata_dirty_with_inner(&inner, committed_db_size);
+                if freelist_dirty {
+                    return None;
+                }
+                let wal_page1_plan =
+                    self.classify_wal_page_one_write(inner.db_size, freelist_dirty);
+                if wal_page1_plan.requires_page_one_rewrite()
+                    || wal_page1_plan.requires_page_count_advance()
+                {
+                    return None;
+                }
+                let remembered = inner.durable_db_size_floor.clone()?;
+                if remembered.db_size != inner.db_size || remembered.certificate.is_none() {
+                    return None;
+                }
+                let Some(WalReaderWindow::Native(reader)) = inner.wal_reader.as_ref() else {
+                    return None;
+                };
+                if !reader.main_wal_lifetime_held {
+                    return None;
+                }
+                let sig = inner
+                    .wal_refresh_signature
+                    .filter(|sig| sig.commit_seq == inner.commit_seq);
+                (
+                    inner.db_size,
+                    inner.wal_commit_sync_policy,
+                    remembered,
+                    inner.commit_seq,
+                    sig,
+                    reader.region_zero.clone(),
+                    inner.freelist.len(),
+                )
+            };
+
+            // Verify every staged page exists and capture page size before touching any locks.
+            let frame_count = self.write_pages_sorted.len();
+            let first_page = *self.write_pages_sorted.first()?;
+            let page_size = self.write_set.get(&first_page)?.as_page_bytes().len();
+            if self
+                .write_pages_sorted
+                .iter()
+                .any(|page_no| !self.write_set.contains_key(page_no))
+            {
+                return None;
+            }
+
+            // Preserve exact commit-entry namespace probe (`2 statx(.db) + 2 statx(-wal)` floor).
+            if let Err(err) = self.validate_namespace_binding_at_commit_entry() {
+                return Some(Err(err));
+            }
+
+            let handle_key = shared_db_file_key(&self.db_file);
+            let _physical_lock_window =
+                GroupCommitPhysicalLockWindow::try_register(&self.group_commit_queue, handle_key)?;
+
+            // Claim sole flush epoch on the consolidator without allocating a batch.
+            let flush_epoch = {
+                #[cfg(test)]
+                record_commit_fast_path_lock(CommitFastPathLockClass::QueueConsolidator);
+                let mut consolidator = self
+                    .group_commit_queue
+                    .consolidator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                consolidator.try_begin_sole_sync_flush()?
+            };
+            let abort_sole_flush = |queue: &GroupCommitQueue| {
+                let _ = queue.complete_sole_sync_flush();
+            };
+
+            // Acquire external WAL append lock (`WAL_WRITE_LOCK`).
+            let durability_cx = cx.clone().without_busy_wait_budget();
+            let pre_mapped_region_zero = {
+                let Ok(mut append_handle) = self.db_file.try_write() else {
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                };
+                if append_handle.lock_external_wal_append(cx).is_err() {
+                    let _mask = durability_cx.masked();
+                    let _ = append_handle.restore_external_wal_append_attempt(&durability_cx);
+                    drop(append_handle);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                }
+                if !append_handle.holds_main_wal_lifetime_read_lock() {
+                    let _mask = durability_cx.masked();
+                    let _ = append_handle.restore_external_wal_append_attempt(&durability_cx);
+                    drop(append_handle);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                }
+                cached_begin_region_zero.or_else(|| {
+                    append_handle
+                        .shm_map(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, false)
+                        .ok()
+                })
+            };
+
+            let unlock_append_gate_already_masked =
+                |db_file: &SharedDbFile<V::File>, cx: &Cx| -> Result<()> {
+                    let mut file = loop {
+                        match db_file.try_write() {
+                            Ok(guard) => break guard,
+                            Err(asupersync::sync::TryWriteError::Locked) => {
+                                std::thread::yield_now();
+                            }
+                            Err(asupersync::sync::TryWriteError::Poisoned) => {
+                                return Err(FrankenError::internal("db_file lock poisoned"));
+                            }
+                        }
+                    };
+                    file.restore_external_wal_append_attempt(cx)
+                };
+            let unlock_append_gate = |db_file: &SharedDbFile<V::File>, cx: &Cx| -> Result<()> {
+                let _mask = cx.masked();
+                unlock_append_gate_already_masked(db_file, cx)
+            };
+
+            let backend = match wal_backend_handle(&self.wal_backend) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return Some(Err(err));
+                }
+            };
+
+            let combiner = self
+                .group_commit_queue
+                .durability_combiner(initial_visible_commit_seq, wal_current_db_size);
+            let remembered_cert = remembered_floor
+                .certificate
+                .as_ref()
+                .expect("checked remembered certificate above");
+            if !combiner.is_last_published_certificate(remembered_cert) {
+                let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                abort_sole_flush(&self.group_commit_queue);
+                return None;
+            }
+
+            let batch_id = self.group_commit_queue.next_parallel_wal_batch_id();
+            let lane_id = self.group_commit_queue.current_parallel_wal_lane_id();
+
+            // Run preflight, conflict-unchanged check, certificate + WAL frame durability under
+            // the WAL backend write lock. Keep one `MaskGuard` across durability, append-gate
+            // unlock, and Phase C reader-slot retirement so steady-state sync commits enter and
+            // drop `Cx::masked` once instead of three times (`bd-ih8ak` Lever 5 v12).
+            let (durability_mask, receipt, seed_certificate, published_header, frames_written_end) = {
+                #[cfg(test)]
+                record_commit_fast_path_lock(CommitFastPathLockClass::WalBackendWrite);
+                let Ok(mut wal_guard) = backend.try_write() else {
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                };
+                let mut append_gate = HeldAppendGate::enter(wal_guard.as_mut());
+                if let Some(region_zero) = pre_mapped_region_zero {
+                    append_gate.note_append_gate_region_zero(region_zero);
+                }
+                let wal = &mut *append_gate;
+
+                // Preflight native append synchronously (`bd-759e1` stale-tail probe intact).
+                match wal.try_preflight_native_append_sync(cx) {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) | None => {
+                        drop(append_gate);
+                        drop(wal_guard);
+                        let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                        abort_sole_flush(&self.group_commit_queue);
+                        return None;
+                    }
+                }
+
+                // Confirm zero peer commits landed since `BEGIN` and the published header still
+                // matches our remembered floor & seed certificate.
+                let Some(current_snapshot) = wal.published_snapshot() else {
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                };
+                let gate_header = wal.native_header_under_append_gate();
+                if current_snapshot.generation != expected_snapshot.generation
+                    || current_snapshot.commit_count > expected_snapshot.commit_count
+                    || current_snapshot.last_commit_frame > expected_snapshot.last_commit_frame
+                    || gate_header != Some(remembered_floor.shm_header)
+                    || wal.frame_count() == 0
+                {
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                }
+
+                // Build frame references directly from `self.write_set` without cloning pages or
+                // allocating a `TransactionFrameBatch`.
+                let mut frame_refs: smallvec::SmallVec<[traits::WalFrameRef<'_>; 4]> =
+                    smallvec::SmallVec::with_capacity(frame_count);
+                if self.write_set.len() == 1 {
+                    let (&page_no, staged) = self
+                        .write_set
+                        .iter()
+                        .next()
+                        .expect("verified single-entry write_set");
+                    frame_refs.push(traits::WalFrameRef {
+                        page_number: page_no.get(),
+                        page_data: staged.as_page_bytes(),
+                        db_size_if_commit: wal_current_db_size,
+                    });
+                } else {
+                    for (idx, &page_no) in self.write_pages_sorted.iter().enumerate() {
+                        let staged = self
+                            .write_set
+                            .get(&page_no)
+                            .expect("verified write_set membership above");
+                        frame_refs.push(traits::WalFrameRef {
+                            page_number: page_no.get(),
+                            page_data: staged.as_page_bytes(),
+                            db_size_if_commit: if idx + 1 == frame_count {
+                                wal_current_db_size
+                            } else {
+                                0
+                            },
+                        });
+                    }
+                }
+
+                if !wal.can_try_append_frames_tracked_sync(&frame_refs) {
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                }
+
+                let wal_frame_payload_digest = if let [only] = frame_refs.as_slice() {
+                    fsqlite_wal::single_frame_xxh3_128_digest(
+                        PageNumber::new(only.page_number)
+                            .expect("validated nonzero WAL page number"),
+                        only.db_size_if_commit,
+                        only.page_data,
+                    )
+                } else {
+                    let mut digest_builder =
+                        fsqlite_wal::ParallelWalFramePayloadDigestBuilder::new();
+                    for frame in &frame_refs {
+                        digest_builder.update(
+                            PageNumber::new(frame.page_number)
+                                .expect("validated nonzero WAL page number"),
+                            frame.db_size_if_commit,
+                            frame.page_data,
+                        );
+                    }
+                    digest_builder.finalize()
+                };
+
+                let frames_written_start = u64::try_from(wal.frame_count())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                let Some(frames_written_end) = frames_written_start.checked_add(
+                    u64::try_from(frame_count)
+                        .unwrap_or(u64::MAX)
+                        .saturating_sub(1),
+                ) else {
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return Some(Err(FrankenError::DatabaseFull));
+                };
+
+                let mut lane_record_counts: fsqlite_wal::ParallelWalLaneRecordCounts =
+                    smallvec::smallvec![0_u32; usize::from(lane_id) + 1];
+                lane_record_counts[usize::from(lane_id)] =
+                    u32::try_from(frame_count).unwrap_or(u32::MAX);
+                let request = ParallelWalDurabilityRequest {
+                    trace_id: cx.trace_id(),
+                    scenario_id: std::borrow::Cow::Borrowed(PARALLEL_WAL_PUBLICATION_SCENARIO_ID),
+                    certificate_epoch: 0,
+                    durable_segment_epoch: 0,
+                    batch_size: 1,
+                    batch_ids: smallvec::smallvec![batch_id],
+                    lane_record_counts,
+                    db_size_pages: wal_current_db_size,
+                    page_set_size: u32::try_from(frame_count).unwrap_or(u32::MAX),
+                    control_mode: self.group_commit_queue.parallel_wal_control().mode,
+                    fallback_reason: None,
+                    checkpoint_active: false,
+                    wal_frame_payload_digest,
+                };
+                let sole_pub = match combiner.try_prepare_sole_sync_publication(request) {
+                    Some(Ok(sole_pub)) => sole_pub,
+                    Some(Err(error)) => {
+                        drop(append_gate);
+                        drop(wal_guard);
+                        let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                        abort_sole_flush(&self.group_commit_queue);
+                        return Some(Err(FrankenError::internal(format!(
+                            "parallel WAL sole-sync publication preparation failed for epoch {flush_epoch}: {error}"
+                        ))));
+                    }
+                    None => {
+                        drop(append_gate);
+                        drop(wal_guard);
+                        let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                        abort_sole_flush(&self.group_commit_queue);
+                        return None;
+                    }
+                };
+
+                let durability_mask = durability_cx.masked();
+                match wal.try_prepare_certificate_append_sync(&durability_cx) {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) | None => {
+                        drop(sole_pub);
+                        drop(append_gate);
+                        drop(wal_guard);
+                        let _ = unlock_append_gate_already_masked(&self.db_file, &durability_cx);
+                        abort_sole_flush(&self.group_commit_queue);
+                        return None;
+                    }
+                }
+
+                // Count logical page bytes once at the WAL-commit choke (bd-t6sv2.9).
+                fsqlite_wal::metrics::GLOBAL_WAL_METRICS
+                    .record_logical_page_write(frame_count as u64 * page_size as u64);
+
+                let cert_arc = sole_pub.certificate_arc();
+                let mut certificate_is_in_sidecar = false;
+                if let Some((persist_res, _completion)) = wal
+                    .try_persist_parallel_wal_commit_certificate_tracked_sync(
+                        &durability_cx,
+                        sole_pub.certificate(),
+                        frames_written_start,
+                        frames_written_end,
+                    )
+                {
+                    match persist_res {
+                        Ok(()) => certificate_is_in_sidecar = true,
+                        Err(FrankenError::Unsupported) => {}
+                        Err(error) => {
+                            drop(sole_pub);
+                            drop(append_gate);
+                            drop(wal_guard);
+                            let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                            abort_sole_flush(&self.group_commit_queue);
+                            return Some(Err(error));
+                        }
+                    }
+                } else {
+                    drop(sole_pub);
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                }
+
+                let Some((append_res, _wal_completion)) =
+                    wal.try_append_frames_tracked_sync(&durability_cx, &frame_refs)
+                else {
+                    drop(sole_pub);
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return Some(Err(FrankenError::internal(
+                        "sync WAL frame append unavailable after sync certificate persist",
+                    )));
+                };
+                if let Err(error) = append_res {
+                    drop(sole_pub);
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return Some(Err(error));
+                }
+                let actual_frames_written_end =
+                    u64::try_from(wal.frame_count()).unwrap_or(u64::MAX);
+                if actual_frames_written_end != frames_written_end {
+                    drop(sole_pub);
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return Some(Err(FrankenError::internal(format!(
+                        "parallel WAL certificate covers frames {frames_written_start}..={frames_written_end}, append ended at {actual_frames_written_end}"
+                    ))));
+                }
+                if wal_sync_policy.should_sync_on_commit() {
+                    let t_sync_start = Instant::now();
+                    if let Err(error) = wal.sync(&durability_cx) {
+                        drop(sole_pub);
+                        drop(append_gate);
+                        drop(wal_guard);
+                        let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                        abort_sole_flush(&self.group_commit_queue);
+                        return Some(Err(error));
+                    }
+                    self.group_commit_queue
+                        .record_wal_sync(t_sync_start.elapsed());
+                    GLOBAL_CONSOLIDATION_METRICS
+                        .fsyncs_total
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                } else if let Err(error) = wal.publish_authorized_deferred_commit(&durability_cx) {
+                    drop(sole_pub);
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return Some(Err(error));
+                }
+                if certificate_is_in_sidecar {
+                    wal.note_own_certificate_published(frames_written_start, frames_written_end);
+                }
+                let published_header = wal.native_header_and_bytes_under_append_gate();
+                let receipt = sole_pub.finalize_summary();
+                (
+                    durability_mask,
+                    receipt,
+                    certificate_is_in_sidecar.then_some(cert_arc),
+                    published_header,
+                    frames_written_end,
+                )
+            };
+
+            let unlock_res = unlock_append_gate_already_masked(&self.db_file, &durability_cx);
+            let complete_flush_res = self.group_commit_queue.complete_sole_sync_flush();
+
+            let frame_count_u64 = u64::try_from(frame_count).unwrap_or(u64::MAX);
+            GLOBAL_CONSOLIDATION_METRICS
+                .groups_flushed
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            GLOBAL_CONSOLIDATION_METRICS
+                .frames_consolidated
+                .fetch_add(frame_count_u64, AtomicOrdering::Relaxed);
+            if frame_count_u64
+                > GLOBAL_CONSOLIDATION_METRICS
+                    .max_group_size_observed
+                    .load(AtomicOrdering::Relaxed)
+            {
+                GLOBAL_CONSOLIDATION_METRICS
+                    .max_group_size_observed
+                    .fetch_max(frame_count_u64, AtomicOrdering::Relaxed);
+            }
+
+            let visible_commit_seq = receipt.commit_seq_hi;
+            let certificate_commit_seq_lo = receipt.commit_seq_lo;
+            let publication_intent = ParallelWalPublicationIntent {
+                certificate_epoch: receipt.certificate_epoch,
+                visible_commit_seq,
+                page_plane_visible_commit_seq: visible_commit_seq,
+                db_size: wal_current_db_size.max(receipt.db_size_pages),
+                journal_mode: JournalMode::Wal,
+                freelist_count: freelist_len,
+                checkpoint_active: false,
+                page_set_size: frame_count,
+            };
+
+            // Release the pinned WAL page-index reference before `end_native_read`
+            // so deferred page-index updates flush in-place without cloning (`bd-ih8ak` Lever 2),
+            // and drop transaction-local read-cache clones BEFORE publishing so replaced
+            // `PublishedPagerState` page `Arc<[u8]>` buffers recycle with `strong_count == 1`
+            // (`bd-ih8ak` Lever 5 v11).
+            self.wal_snapshot_page_index = None;
+            self.txn_read_cache.borrow_mut().clear();
+
+            // Publish page images reusing recycled `Arc<[u8]>` slots before draining `write_set`.
+            let owned_pages: smallvec::SmallVec<[(PageNumber, PageData); 4]> =
+                if self.write_set.len() == 1 {
+                    let (&page_no, staged) = self
+                        .write_set
+                        .iter()
+                        .next()
+                        .expect("verified single-entry write_set");
+                    smallvec::smallvec![(
+                        page_no,
+                        staged.published_page_with_recycler(Some(&self.published)),
+                    )]
+                } else {
+                    self.write_pages_sorted
+                        .iter()
+                        .map(|&page_no| {
+                            let staged = self
+                                .write_set
+                                .get(&page_no)
+                                .expect("verified write_set membership above");
+                            (
+                                page_no,
+                                staged.published_page_with_recycler(Some(&self.published)),
+                            )
+                        })
+                        .collect()
+                };
+            let page_refs: smallvec::SmallVec<[(PageNumber, &PageData); 4]> = owned_pages
+                .iter()
+                .map(|(page_no, page)| (*page_no, page))
+                .collect();
+
+            // Publish the new page plane before decrementing `active_transactions`
+            // so no subsequent `begin` can observe `active_transactions == 0` with
+            // stale `PublishedPagerState`.
+            let update = PublishedPagerUpdate {
+                visible_commit_seq,
+                db_size: publication_intent.db_size,
+                journal_mode: JournalMode::Wal,
+                freelist_count: freelist_len,
+                checkpoint_active: false,
+            };
+            self.published.publish_prepared_parallel_wal_group(
+                &durability_cx,
+                update,
+                &page_refs,
+                certificate_commit_seq_lo,
+            );
+            drop(page_refs);
+            drop(owned_pages);
+            self.published
+                .bind_parallel_wal_publication(publication_intent);
+
+            // Phase C: update `PagerInner`, carry refresh signature & header cache, retire native
+            // reader slot, release external snapshot lock, and publish `committed_snapshot`.
+            let (exit_res, replaced_floor_certificate): (
+                Result<()>,
+                Option<Arc<fsqlite_wal::ParallelWalCommitCertificate>>,
+            ) = {
+                #[cfg(test)]
+                record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.note_own_wal_commit_first_seq(certificate_commit_seq_lo);
+                inner.record_local_wal_commit_at(visible_commit_seq);
+                let mut replaced_cert = None;
+                if let Some((header, header_bytes)) = published_header {
+                    replaced_cert = inner
+                        .durable_db_size_floor
+                        .take()
+                        .and_then(|floor| floor.certificate);
+                    inner.durable_db_size_floor = (u64::from(header.mx_frame) == frames_written_end)
+                        .then_some(DurableDbSizeFloor {
+                            shm_header: header,
+                            db_size: wal_current_db_size,
+                            certificate: seed_certificate,
+                        });
+                    if let Some(previous) = signature_before_publish
+                        && visible_commit_seq == previous.commit_seq.next()
+                        && header.a_salt == previous.shm_header.a_salt
+                        && header.i_change == previous.shm_header.i_change.wrapping_add(1)
+                        && inner.commit_seq == visible_commit_seq
+                        && inner.wal_refresh_signature == Some(previous)
+                    {
+                        inner.wal_refresh_signature = Some(WalRefreshSignature {
+                            shm_header: header,
+                            wal_identity: previous.wal_identity,
+                            commit_seq: visible_commit_seq,
+                        });
+                    }
+                    *inner.cached_wal_index_header.lock() = Some((header, header_bytes));
+                }
+                if let Some(WalReaderWindow::Native(reader)) = &mut inner.wal_reader {
+                    loop {
+                        match reader.try_retire_backend() {
+                            Ok(true) => break,
+                            Ok(false) => std::thread::yield_now(),
+                            Err(err) => {
+                                publish_committed_snapshot_into_slot(
+                                    &self.committed_snapshot,
+                                    PagerCommittedSnapshot::from_inner(&inner),
+                                );
+                                return Some(Err(err));
+                            }
+                        }
+                    }
+                }
+                let mut file = loop {
+                    match self.db_file.try_write() {
+                        Ok(guard) => break guard,
+                        Err(asupersync::sync::TryWriteError::Locked) => std::thread::yield_now(),
+                        Err(asupersync::sync::TryWriteError::Poisoned) => {
+                            return Some(Err(FrankenError::internal("db_file lock poisoned")));
+                        }
+                    }
+                };
+                let exit_unlock_res =
+                    release_wal_reader_claim(&mut inner, &mut *file, &durability_cx).and_then(
+                        |()| file.restore_external_shared_snapshot_attempt(&durability_cx),
+                    );
+                drop(file);
+                if exit_unlock_res.is_ok() {
+                    inner.active_transactions = inner.active_transactions.saturating_sub(1);
+                }
+                publish_committed_snapshot_into_slot(
+                    &self.committed_snapshot,
+                    PagerCommittedSnapshot::from_inner(&inner),
+                );
+                (exit_unlock_res, replaced_cert)
+            };
+            drop(durability_mask);
+            if let Some(old_cert) = replaced_floor_certificate {
+                drop(remembered_floor);
+                combiner.recycle_certificate(old_cert);
+            }
+
+            self.published_visible_commit_seq.set(visible_commit_seq);
+            self.published_db_size.set(publication_intent.db_size);
+            self.own_commit_seq = Some(visible_commit_seq);
+
+            self.drain_committed_wal_pages_after_publish();
+            self.reset_current_write_set_accounting();
+            self.retained_memory_overlay_dirty_pages.clear();
+            self.clear_freed_pages();
+            self.clear_raw_page_writes();
+            self.clear_savepoints();
+            self.rolled_back_pages.clear();
+            self.writes_observed = false;
+            self.reset_txn_generation_and_write_epoch();
+            self.reset_scratch_arena();
+            self.committed = true;
+            self.maintenance_lease.take();
+            self.finished = true;
+
+            if let Err(err) = unlock_res {
+                return Some(Err(err));
+            }
+            if let Err(err) = complete_flush_res {
+                return Some(Err(err));
+            }
+            Some(exit_res)
+        }
     }
 }
 
@@ -35500,6 +39023,10 @@ where
         self.secure_delete_mode = mode;
     }
 
+    fn set_max_page_count(&mut self, max_page_count: u32) {
+        self.max_page_count = max_page_count.clamp(1, fsqlite_types::limits::MAX_PAGE_COUNT);
+    }
+
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
         if self.secure_delete_mode.scrubs_cells() && self.contains_freed_page(page_no) {
             self.journal_freed_pages_before_mutation();
@@ -35533,7 +39060,7 @@ where
         async move {
             self.ensure_uncached_snapshot_sequence(
                 page_no,
-                self.published.snapshot().visible_commit_seq,
+                self.published.visible_commit_seq(),
             )?;
             let single_connection_fast_path = self.single_connection_fast_path_enabled();
             let trace_read_start =
@@ -35631,7 +39158,7 @@ where
                     // shared cache in that interval, so check that watermark
                     // too. It may lag after a refresh, hence max rather than an
                     // equality requirement on the immutable snapshot alone.
-                    let observed_commit_seq = self.published.snapshot().visible_commit_seq.max(
+                    let observed_commit_seq = self.published.visible_commit_seq().max(
                         self.committed_snapshot
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -35681,7 +39208,7 @@ where
                     let page = image.into_page_data();
                     self.ensure_uncached_snapshot_sequence(
                         page_no,
-                        self.published.snapshot().visible_commit_seq,
+                        self.published.visible_commit_seq(),
                     )?;
                     self.cache_transaction_read_page(page_no, &page);
                     return Ok(page);
@@ -35749,7 +39276,9 @@ where
                     .read_page_copy(cx, &self.cache, &self.wal_backend, page_no)
                     .await?
             };
-            let page = PageData::from_vec(data);
+            // bd-w37wf: this image's buffer is the fetch's own copy, so its
+            // drop hands it back for the next fetch copy on this thread.
+            let page = PageData::from_fetch_copy(data);
             let publish_update = PublishedPagerUpdate {
                 visible_commit_seq: inner.commit_seq,
                 db_size: inner.db_size,
@@ -35777,6 +39306,159 @@ where
             Ok(ResidentPageLookup::NotResident) => None,
             Err(error) => Some(Err(error)),
         }
+    }
+
+    fn try_get_published_or_cached_page_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+    ) -> Option<Result<PageData>> {
+        match self.resident_page_lookup(cx, page_no) {
+            Ok(ResidentPageLookup::Page(page)) => return Some(Ok(page)),
+            Ok(ResidentPageLookup::RolledBackAllocation) => {
+                return Some(self.rolled_back_allocation_page());
+            }
+            Ok(ResidentPageLookup::NotResident) => {}
+            Err(error) => return Some(Err(error)),
+        }
+
+        if tracing::enabled!(target: "fsqlite.snapshot_publication", tracing::Level::TRACE)
+            || dk9ra_trace_enabled()
+        {
+            return None;
+        }
+
+        if let Err(error) =
+            self.ensure_uncached_snapshot_sequence(page_no, self.published.visible_commit_seq())
+        {
+            return Some(Err(error));
+        }
+
+        if let Some(snapshot) = self
+            .published
+            .snapshot_for_page_plane(self.published_visible_commit_seq.get())
+        {
+            if page_no.get() > snapshot.db_size {
+                if self.published.current_sequence_gen() == snapshot.snapshot_gen {
+                    let page = PageData::from_vec(vec![0_u8; self.pool.page_size()]);
+                    self.cache_transaction_read_page(page_no, &page);
+                    return Some(Ok(page));
+                }
+                return None;
+            }
+            if let Some(page) = self.published.try_get_page(page_no) {
+                if self.published.current_sequence_gen() == snapshot.snapshot_gen {
+                    self.published.note_published_hit();
+                    self.cache_transaction_read_page(page_no, &page);
+                    return Some(Ok(page));
+                }
+                return None;
+            }
+        }
+
+        let committed_snapshot = self.published.snapshot();
+        if committed_snapshot.visible_commit_seq == self.published_visible_commit_seq.get()
+            && committed_snapshot.journal_mode != JournalMode::Wal
+            && page_no.get() <= committed_snapshot.db_size
+            && let Some(page_data) = self.cache.get_shared(page_no)
+        {
+            let observed_commit_seq = self.published.visible_commit_seq().max(
+                self.committed_snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .commit_seq,
+            );
+            if observed_commit_seq != self.published_visible_commit_seq.get() {
+                return Some(Err(FrankenError::BusySnapshot {
+                    conflicting_pages: format!(
+                        "page {} shared-cache read crossed snapshot commit_seq {} -> {}",
+                        page_no.get(),
+                        self.published_visible_commit_seq.get().get(),
+                        observed_commit_seq.get()
+                    ),
+                }));
+            }
+            self.cache_transaction_read_page(page_no, &page_data);
+            return Some(Ok(page_data));
+        }
+
+        if self.journal_mode == JournalMode::Wal {
+            let pinned_wal_miss = if self
+                .wal_snapshot_page_index
+                .as_ref()
+                .is_some_and(|page_index| !page_index.contains_key(&page_no.get()))
+            {
+                true
+            } else {
+                if cx.checkpoint().is_err() {
+                    return None;
+                }
+                let Ok(backend) = wal_backend_handle(&self.wal_backend) else {
+                    return None;
+                };
+                #[cfg(test)]
+                record_commit_fast_path_lock(CommitFastPathLockClass::WalBackendRead);
+                let Ok(guard) = backend.try_read() else {
+                    return None;
+                };
+                if !guard.supports_pinned_reads() {
+                    return None;
+                }
+                match guard.read_page_pinned_without_io(page_no.get()) {
+                    Some(Ok(Some(image))) => {
+                        let page = image.into_page_data();
+                        drop(guard);
+                        if let Err(error) = self.ensure_uncached_snapshot_sequence(
+                            page_no,
+                            self.published.visible_commit_seq(),
+                        ) {
+                            return Some(Err(error));
+                        }
+                        self.cache_transaction_read_page(page_no, &page);
+                        return Some(Ok(page));
+                    }
+                    Some(Ok(None)) => true,
+                    Some(Err(error)) => return Some(Err(error)),
+                    None => return None,
+                }
+            };
+
+            if pinned_wal_miss
+                && let Ok(inner) = self.inner.try_lock()
+            {
+                if let Err(error) =
+                    self.ensure_uncached_snapshot_sequence(page_no, inner.commit_seq)
+                {
+                    return Some(Err(error));
+                }
+                if page_no.get() <= inner.db_size
+                    && !(page_no == PageNumber::ONE
+                        && inner.serves_zero_length_main_file(inner.committed_db_file_size_bytes))
+                    && !inner.page_cipher.is_enabled()
+                    && let Some(shared) = self.cache.get_shared_bytes(page_no)
+                {
+                    let page = PageData::from_shared(shared);
+                    let publish_update = PublishedPagerUpdate {
+                        visible_commit_seq: inner.commit_seq,
+                        db_size: inner.db_size,
+                        journal_mode: inner.journal_mode,
+                        freelist_count: inner.freelist.len(),
+                        checkpoint_active: inner.checkpoint_active,
+                    };
+                    let publish_page = inner.commit_seq == self.published_visible_commit_seq.get();
+                    let single_connection_fast_path = self.single_connection_fast_path_enabled();
+                    drop(inner);
+                    if publish_page && !single_connection_fast_path {
+                        self.published
+                            .publish_observed_page(cx, publish_update, page_no, page.clone());
+                    }
+                    self.cache_transaction_read_page(page_no, &page);
+                    return Some(Ok(page));
+                }
+            }
+        }
+
+        None
     }
 
     fn forget_cached_page(&self, page_no: PageNumber) {
@@ -35921,6 +39603,187 @@ where
         }
     }
 
+    fn try_write_page_data_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        data: PageData,
+    ) -> Result<Option<PageData>> {
+        if self.read_only_pager {
+            return Err(FrankenError::ReadOnly);
+        }
+        self.ensure_no_pending_group_commit_attempt()?;
+        if !self.is_writer {
+            if self.mode != TransactionMode::Concurrent
+                || self
+                    .group_commit_queue
+                    .has_process_root_finalization_attempt()
+            {
+                return Ok(Some(data));
+            }
+            self.invalidate_snapshot_readers();
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+            self.ensure_writer_upgrade_recovery_clean(&inner)?;
+            if self
+                .group_commit_queue
+                .has_relevant_process_root(shared_db_file_key(&self.db_file))
+            {
+                return Err(FrankenError::BusyRecovery);
+            }
+            if inner.checkpoint_active {
+                let active_transactions = inner.active_transactions;
+                let checkpoint_active = inner.checkpoint_active;
+                drop(inner);
+                log_checkpoint_coordination(
+                    cx,
+                    &self.group_commit_queue,
+                    "active_gate",
+                    "ensure_writer",
+                    transaction_mode_name(self.mode),
+                    "checkpoint_excludes_foreground_writer_upgrade",
+                    true,
+                    active_transactions,
+                    checkpoint_active,
+                );
+                return Err(FrankenError::Busy);
+            }
+            let upgrade_gate = inner.maintenance_gate.lock_clean_writer_upgrade()?;
+            self.ensure_writer_upgrade_recovery_clean(&inner)?;
+            self.is_writer = true;
+            drop(upgrade_gate);
+            drop(inner);
+        }
+
+        self.journal_page_before_mutation(page_no);
+        if let Some(existing) = self.write_set.get_mut(&page_no)
+            && existing.try_overwrite_page_data_in_place(&data)
+        {
+            self.writes_observed = true;
+            self.bump_write_epoch();
+            self.remove_freed_page_if_present(page_no);
+            STAGED_PAGE_OVERWRITE_STEALS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(None);
+        }
+
+        let account_page = self.admit_new_write_set_page(page_no)?;
+        let staged = StagedPage::from_page_data_with_cache_recovery(
+            &self.pool,
+            &self.cache,
+            data,
+            "transaction_write_page_data",
+        )?;
+        self.writes_observed = true;
+        self.bump_write_epoch();
+        self.remove_freed_page_if_present(page_no);
+        if let Some(existing) = self.write_set.get_mut(&page_no) {
+            *existing = staged;
+            if account_page {
+                self.record_staged_write_set_page(page_no);
+            }
+            return Ok(None);
+        }
+
+        insert_staged_page(
+            &mut self.write_set,
+            &mut self.write_pages_sorted,
+            page_no,
+            staged,
+        );
+        if account_page {
+            self.record_staged_write_set_page(page_no);
+        }
+        Ok(None)
+    }
+
+    fn try_visit_resident_page_bytes_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> Option<Result<()>> {
+        if let Err(err) = self.ensure_no_pending_group_commit_attempt() {
+            return Some(Err(err));
+        }
+        if self.contains_freed_page(page_no) {
+            return Some(Err(FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "page {} was freed earlier in this transaction",
+                    page_no.get()
+                ),
+            }));
+        }
+        if let Some(staged) = self.write_set.get(&page_no) {
+            visitor(staged.as_page_bytes());
+            return Some(Ok(()));
+        }
+        match self.try_get_published_or_cached_page_sync(cx, page_no)? {
+            Ok(page) => {
+                visitor(page.as_bytes());
+                Some(Ok(()))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn try_stage_resident_page_and_mutate_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        self.try_stage_resident_page_and_mutate_sync_inner(cx, page_no, None, mutate)
+    }
+
+    fn try_stage_resident_page_and_mutate_checked_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        check: &mut dyn FnMut(&[u8]) -> bool,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        self.try_stage_resident_page_and_mutate_sync_inner(cx, page_no, Some(check), mutate)
+    }
+
+    fn try_mutate_staged_page_bytes_sync(
+        &mut self,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> bool {
+        if self.has_pending_recovery_barrier() {
+            return false;
+        }
+        self.journal_page_before_mutation(page_no);
+        let staged = if self.write_set.len() == 1 {
+            let Some((&only_page, only_staged)) = self.write_set.iter_mut().next() else {
+                return false;
+            };
+            if only_page != page_no {
+                return false;
+            }
+            only_staged
+        } else {
+            let Some(staged) = self.write_set.get_mut(&page_no) else {
+                return false;
+            };
+            staged
+        };
+        if staged.published.get().is_some() {
+            if matches!(staged.backing, StagedPageBacking::Buffered(_)) {
+                let _ = staged.published.take();
+            } else {
+                return false;
+            }
+        }
+        let changed = mutate(staged.as_page_bytes_mut());
+        if changed {
+            self.bump_write_epoch();
+        }
+        changed
+    }
+
     fn try_take_staged_page_data(&mut self, page_no: PageNumber) -> Option<PageData> {
         if self.has_pending_recovery_barrier() {
             return None;
@@ -35949,15 +39812,29 @@ where
             return false;
         }
         self.journal_page_before_mutation(page_no);
-        let Some(staged) = self.write_set.get_mut(&page_no) else {
-            return false;
+        let staged = if self.write_set.len() == 1 {
+            let Some((&only_page, only_staged)) = self.write_set.iter_mut().next() else {
+                return false;
+            };
+            if only_page != page_no {
+                return false;
+            }
+            only_staged
+        } else {
+            let Some(staged) = self.write_set.get_mut(&page_no) else {
+                return false;
+            };
+            staged
         };
-        if staged.published.get().is_some() {
-            return false;
-        }
         let StagedPageBacking::Owned(data) = &mut staged.backing else {
             return false;
         };
+        // The published image a read handed out is a clone of `data`. Drop
+        // the cell's copy so `f` can write in place (bd-9oroq: every b-tree
+        // descent publishes the staged pages it reads); a reader still
+        // holding the image keeps its bytes by copy on write, as when a
+        // write replaces the staged page, and the next read publishes anew.
+        let _ = staged.published.take();
         f(data);
         self.bump_write_epoch();
         true
@@ -36019,8 +39896,16 @@ where
 
             // ── Local lease fast path ──────────────────────────────────────
             // If we have pre-allocated pages from a previous batch, hand one
-            // out without touching the global `inner` mutex at all.
-            if let Some(page) = self.page_lease.pop() {
+            // out without touching the global `inner` mutex at all. Because
+            // `page_lease` is stored descending, `.last()` is the lowest leased
+            // page; if it exceeds `self.max_page_count`, leave the over-limit
+            // lease intact for rollback/commit tail return.
+            if self
+                .page_lease
+                .last()
+                .is_some_and(|page| page.get() <= self.max_page_count)
+                && let Some(page) = self.page_lease.pop()
+            {
                 self.allocated_from_eof.push(page);
                 alloc_ledger(
                     std::ptr::from_ref(self) as usize,
@@ -36034,7 +39919,12 @@ where
             // shared-state allocation. These are this transaction's own
             // rolled-back allocations; handing them back to the same
             // transaction is the only re-grant that cannot alias.
-            if let Some(page) = self.savepoint_quarantined_allocations.pop() {
+            if let Some(pos) = self
+                .savepoint_quarantined_allocations
+                .iter()
+                .rposition(|page| page.get() <= self.max_page_count)
+            {
+                let page = self.savepoint_quarantined_allocations.remove(pos);
                 if self.allocated_from_durable_freelist.contains(&page.get()) {
                     self.allocated_from_freelist.push(page);
                 } else {
@@ -36057,6 +39947,7 @@ where
             let inner_arc = Arc::clone(&self.inner);
             let mut first_page: Option<PageNumber> = None;
             let mut skipped_ptrmap_pages: SmallVec<[PageNumber; 2]> = SmallVec::new();
+            let mut hit_max_page_count = false;
             let dbg_alloc_db_size;
             {
                 let mut inner = inner_arc
@@ -36071,7 +39962,8 @@ where
                         .page_size
                         .usable(commit_reserved_per_page(&self.write_set, inner.reserved_per_page));
                     if let Some(pos) = override_fl.iter().rposition(|page| {
-                        page.get() != lock_byte
+                        page.get() <= self.max_page_count
+                            && page.get() != lock_byte
                             && (!check_ptrmap
                                 || !is_ptrmap_page(*page, ptrmap_usable_size, ptrmap_page_size))
                     }) {
@@ -36098,6 +39990,7 @@ where
                         if sole_current_snapshot
                             && let Some(idx) = inner.freelist.iter().rposition(|page| {
                                 page.get() > inner.db_size
+                                    && page.get() <= self.max_page_count
                                     && page.get() != crate::journal::lock_byte_page(inner.page_size)
                                     && (!check_ptrmap
                                         || !is_ptrmap_page(
@@ -36122,7 +40015,8 @@ where
                         }
 
                         if sole_current_snapshot
-                            && let Some(page) = pop_reusable_freelist_page(&mut inner)
+                            && let Some(page) =
+                                pop_reusable_freelist_page_within(&mut inner, self.max_page_count)
                         {
                             let durable_origin = inner.durable_freelist_view.contains(&page.get());
                             if durable_origin {
@@ -36145,7 +40039,9 @@ where
                             );
                             return Ok(page);
                         }
-                    } else if let Some(page) = pop_reusable_freelist_page(&mut inner) {
+                    } else if let Some(page) =
+                        pop_reusable_freelist_page_within(&mut inner, self.max_page_count)
+                    {
                         if inner.durable_freelist_view.contains(&page.get()) {
                             self.allocated_from_durable_freelist.insert(page.get());
                         }
@@ -36192,10 +40088,93 @@ where
                     } else {
                         inner.next_page
                     };
+                    // bd-ssgi3: if a prior rolled-back Concurrent WAL write
+                    // pushed `inner.next_page` above `self.max_page_count` and
+                    // parked its uncommitted EOF numbers in
+                    // `abandoned_eof_reservations`, safely rewind the unreferenced
+                    // tail when we are the sole active transaction (or reuse a
+                    // parked reservation within `self.max_page_count` if a peer
+                    // reader is active).
+                    if raw > self.max_page_count && self.truncated_db_size().is_none() {
+                        if inner.active_transactions == 1
+                            && self.published_visible_commit_seq.get() == inner.commit_seq
+                        {
+                            let live_top = inner
+                                .db_size
+                                .max(1)
+                                .max(
+                                    self.allocated_from_eof
+                                        .iter()
+                                        .map(|p| p.get())
+                                        .max()
+                                        .unwrap_or(0),
+                                )
+                                .max(self.page_lease.iter().map(|p| p.get()).max().unwrap_or(0))
+                                .max(
+                                    self.savepoint_quarantined_allocations
+                                        .iter()
+                                        .map(|p| p.get())
+                                        .max()
+                                        .unwrap_or(0),
+                                )
+                                .max(self.max_live_written_page().map_or(0, PageNumber::get))
+                                .max(
+                                    inner
+                                        .freelist
+                                        .iter()
+                                        .filter(|p| p.get() <= self.max_page_count)
+                                        .map(|p| p.get())
+                                        .max()
+                                        .unwrap_or(0),
+                                );
+                            let rewound = live_top.saturating_add(1).max(2);
+                            if rewound < inner.next_page {
+                                inner.next_page = rewound;
+                                inner
+                                    .abandoned_eof_reservations
+                                    .retain(|p| p.get() <= live_top);
+                                raw = rewound;
+                            }
+                        }
+                        if raw > self.max_page_count
+                            && let Some((idx, page)) = inner
+                                .abandoned_eof_reservations
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| {
+                                    let n = p.get();
+                                    n > inner.db_size
+                                        && n <= self.max_page_count
+                                        && n != pending_byte_page
+                                        && (!check_ptrmap
+                                            || !is_ptrmap_page(
+                                                **p,
+                                                ptrmap_usable_size,
+                                                ptrmap_page_size,
+                                            ))
+                                        && !self.allocated_from_eof.contains(p)
+                                        && !self.page_lease.contains(p)
+                                        && !self.write_set.contains_key(p)
+                                })
+                                .min_by_key(|(_, p)| p.get())
+                                .map(|(idx, p)| (idx, *p))
+                        {
+                            inner.abandoned_eof_reservations.remove(idx);
+                            if first_page.is_none() {
+                                first_page = Some(page);
+                            } else {
+                                self.page_lease.push(page);
+                            }
+                            continue;
+                        }
+                    }
+                    let mut iter_skipped: SmallVec<[PageNumber; 2]> = SmallVec::new();
+                    let mut overflowed = false;
                     loop {
                         if raw == pending_byte_page {
                             let advanced = raw.saturating_add(1);
                             if advanced == raw {
+                                overflowed = true;
                                 break;
                             }
                             raw = advanced;
@@ -36205,9 +40184,14 @@ where
                             && let Some(pg) = PageNumber::new(raw)
                             && is_ptrmap_page(pg, ptrmap_usable_size, ptrmap_page_size)
                         {
-                            skipped_ptrmap_pages.push(pg);
+                            if raw > self.max_page_count {
+                                overflowed = true;
+                                break;
+                            }
+                            iter_skipped.push(pg);
                             let advanced = raw.saturating_add(1);
                             if advanced == raw {
+                                overflowed = true;
                                 break;
                             }
                             raw = advanced;
@@ -36215,10 +40199,16 @@ where
                         }
                         break;
                     }
-                    let next = raw.saturating_add(1);
-                    if next == raw {
+                    if overflowed || raw > self.max_page_count {
+                        hit_max_page_count = true;
                         break;
                     }
+                    let next = raw.saturating_add(1);
+                    if next == raw {
+                        hit_max_page_count = true;
+                        break;
+                    }
+                    skipped_ptrmap_pages.extend(iter_skipped);
                     if self.truncated_db_size().is_none() || next > inner.next_page {
                         inner.next_page = next;
                     }
@@ -36241,13 +40231,23 @@ where
                 dbg_alloc_db_size = inner.db_size;
             }
 
+            if first_page.is_none() && hit_max_page_count {
+                return Err(FrankenError::DatabaseFull);
+            }
+
             for pm_page in skipped_ptrmap_pages {
                 self.ensure_ptrmap_page_initialized(cx, pm_page).await?;
             }
 
-            let page = first_page.ok_or_else(|| FrankenError::OutOfRange {
-                what: "allocated page number".to_owned(),
-                value: "0".to_owned(),
+            let page = first_page.ok_or_else(|| {
+                if hit_max_page_count {
+                    FrankenError::DatabaseFull
+                } else {
+                    FrankenError::OutOfRange {
+                        what: "allocated page number".to_owned(),
+                        value: "0".to_owned(),
+                    }
+                }
             })?;
             if dk9ra_trace_enabled() {
                 eprintln!(
@@ -36375,6 +40375,10 @@ where
         }
     }
 
+    fn try_commit_sync(&mut self, cx: &Cx) -> Option<Result<()>> {
+        self.try_commit_wal_sole_writer_sync(cx)
+    }
+
     #[allow(clippy::too_many_lines)]
     // bd-h9o9r: a sync mutex guard is held across an await in this
     // function's body; reachable-deadlock audit and lock-scope repair
@@ -36382,6 +40386,9 @@ where
     #[allow(clippy::await_holding_lock)]
     fn commit<'a>(&'a mut self, cx: &'a Cx) -> impl Future<Output = Result<()>> + 'a {
         async move {
+            if let Some(result) = self.try_commit_wal_sole_writer_sync(cx) {
+                return result;
+            }
             self.invalidate_snapshot_readers();
             if self.finished {
                 return Ok(());
@@ -36476,7 +40483,7 @@ where
                 self.clear_savepoints();
                 self.finished = true;
                 // IMPL-3 / AG-4B: reset scratch arena on read-only commit path.
-                self.scratch_arena.reset();
+                self.reset_scratch_arena();
                 return Ok(());
             }
             self.validate_namespace_binding_at_commit_entry()?;
@@ -36550,7 +40557,7 @@ where
                 self.clear_savepoints();
                 self.finished = true;
                 // IMPL-3 / AG-4B: reset scratch arena on no-writes commit path.
-                self.scratch_arena.reset();
+                self.reset_scratch_arena();
                 return Ok(());
             }
 
@@ -36623,6 +40630,12 @@ where
                 return Err(FrankenError::BusyRecovery);
             }
             let committed_db_size = self.committed_db_size_with_inner(&inner);
+            if self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT
+                && committed_db_size > self.max_page_count
+                && committed_db_size > inner.db_size
+            {
+                return Err(FrankenError::DatabaseFull);
+            }
             self.return_unused_lease_tail_to_eof(&mut inner, committed_db_size);
             // Keep unused allocations and leases transaction-owned across the
             // fallible abandonment fold. Transfer them only once the pending WAL
@@ -36771,7 +40784,7 @@ where
             // pages are promoted into inner.freelist after successful WAL commit.
             let mut pending_freed: Vec<PageNumber>;
             let mut wal_attempt: Option<Arc<PendingGroupCommitTxnAttempt<V::File>>> = None;
-            let cross_process_conflict_pages: Vec<PageNumber>;
+            let cross_process_conflict_pages: smallvec::SmallVec<[PageNumber; 4]>;
             // bd-gh302/bd-0shxy: exact durable-freelist content this commit
             // publishes (None when freelist metadata is not serialized),
             // carried to the append-gate resurrection/erasure guard.
@@ -36911,7 +40924,7 @@ where
                     }
                 }
                 if freelist_dirty {
-                    match serialize_freelist_to_write_set(
+                    match Box::pin(serialize_freelist_to_write_set(
                         cx,
                         &mut inner,
                         &self.cache,
@@ -36925,7 +40938,7 @@ where
                         wal_attempt.as_ref().map(|attempt| &attempt.phase_a_undo),
                         self.vacuum_override_freelist.as_deref(),
                         self.pointer_map.uses_pointer_map(),
-                    )
+                    ))
                     .await
                     {
                         Ok((published, synthetic_trunks)) => {
@@ -36997,14 +41010,14 @@ where
                             .phase_a_undo
                             .capture(&self.write_set, PageNumber::ONE);
                     }
-                    let mut page1 = match ensure_page_one_in_write_set(
+                    let mut page1 = match Box::pin(ensure_page_one_in_write_set(
                         cx,
                         &inner,
                         &self.cache,
                         &self.wal_backend,
                         &self.pool,
                         &mut self.write_set,
-                    )
+                    ))
                     .await
                     {
                         Ok(p) => p,
@@ -37064,13 +41077,13 @@ where
                         &synthetic_freelist_trunk_pages,
                     )
                 } else {
-                    Vec::new()
+                    smallvec::SmallVec::new()
                 };
             }
             let route_watch_pages = if self.journal_mode == JournalMode::Wal {
                 self.route_watch_pages(&cross_process_conflict_pages)
             } else {
-                Vec::new()
+                TransactionBatchPageNumbers::new()
             };
             let cross_process_conflict_page_baselines = self
                 .cross_process_conflict_page_baselines(
@@ -37088,7 +41101,7 @@ where
             // threads can start their Phase A (prepare) while we wait for
             // the consolidator lock. This is the key parallelization win.
             let mut wal_publication_authorization = None;
-            let commit_result = if self.journal_mode == JournalMode::Wal {
+            if self.journal_mode == JournalMode::Wal {
                 // Drop inner lock BEFORE acquiring consolidator lock.
                 // This allows other threads to run Phase A concurrently.
                 drop(inner);
@@ -37096,22 +41109,29 @@ where
                 // WAL mode: Use group commit for same-process batching.
                 // commit_wal_group_commit will acquire consolidator.lock() first,
                 // then briefly inner.lock() for the actual WAL I/O.
-                let mut eof_allocated_pages: Vec<u32> = self
-                    .allocated_from_eof
-                    .iter()
-                    .copied()
-                    .chain(self.allocated_from_freelist.iter().copied().filter(|page| {
-                        !self.allocated_from_durable_freelist.contains(&page.get())
-                    }))
-                    .filter(|page| {
-                        page.get() > self.original_db_size
-                            && self.write_set.contains_key(page)
-                            && !pending_free_pages.contains(page)
-                    })
-                    .map(PageNumber::get)
-                    .collect();
-                eof_allocated_pages.sort_unstable();
-                eof_allocated_pages.dedup();
+                let eof_allocated_pages: Vec<u32> =
+                    if self.allocated_from_eof.is_empty() && self.allocated_from_freelist.is_empty()
+                    {
+                        Vec::new()
+                    } else {
+                        let mut pages: Vec<u32> = self
+                            .allocated_from_eof
+                            .iter()
+                            .copied()
+                            .chain(self.allocated_from_freelist.iter().copied().filter(|page| {
+                                !self.allocated_from_durable_freelist.contains(&page.get())
+                            }))
+                            .filter(|page| {
+                                page.get() > self.original_db_size
+                                    && self.write_set.contains_key(page)
+                                    && !pending_free_pages.contains(page)
+                            })
+                            .map(PageNumber::get)
+                            .collect();
+                        pages.sort_unstable();
+                        pages.dedup();
+                        pages
+                    };
                 let peers_may_arrive = self.group_commit_peers_may_arrive();
                 let durable_join_target = self.group_commit_durable_join_target(wal_sync_policy);
                 let truncated_db_size = self.truncated_db_size();
@@ -37123,8 +41143,52 @@ where
                         retain_external_snapshot,
                     }
                 });
+                let freed_pages_u32 = if pending_free_pages.is_empty() {
+                    Vec::new()
+                } else {
+                    pending_free_pages.iter().map(|page| page.get()).collect()
+                };
+                let (consumed_freelist_u32, consumed_durable_freelist_u32) =
+                    if self.allocated_from_freelist.is_empty() {
+                        (Vec::new(), Vec::new())
+                    } else {
+                        let consumed: Vec<u32> = self
+                            .allocated_from_freelist
+                            .iter()
+                            .map(|page| page.get())
+                            .collect();
+                        let consumed_durable: Vec<u32> =
+                            if self.allocated_from_durable_freelist.is_empty() {
+                                Vec::new()
+                            } else {
+                                consumed
+                                    .iter()
+                                    .copied()
+                                    .filter(|page| {
+                                        self.allocated_from_durable_freelist.contains(page)
+                                    })
+                                    .collect()
+                            };
+                        (consumed, consumed_durable)
+                    };
+                let synthetic_trunks_u32 = if synthetic_freelist_trunk_pages.is_empty() {
+                    Vec::new()
+                } else {
+                    synthetic_freelist_trunk_pages
+                        .iter()
+                        .map(|page| page.get())
+                        .collect()
+                };
+                let zeroed_trunks_u32 = if self.zeroed_freelist_trunks.is_empty() {
+                    Vec::new()
+                } else {
+                    self.zeroed_freelist_trunks
+                        .iter()
+                        .map(|page| page.get())
+                        .collect()
+                };
                 let t_wal_commit_start = pager_commit_profile_start(pager_commit_profile_active);
-                let result = Self::commit_wal_group_commit_with_snapshot(
+                let commit_result = Self::commit_wal_group_commit_with_snapshot(
                     cx,
                     &self.wal_backend,
                     &self.inner,
@@ -37143,30 +41207,18 @@ where
                     self.whole_image_replace,
                     eof_allocated_pages,
                     published_durable_freelist.take(),
-                    pending_free_pages.iter().map(|page| page.get()).collect(),
-                    self.allocated_from_freelist
-                        .iter()
-                        .map(|page| page.get())
-                        .collect(),
-                    self.allocated_from_freelist
-                        .iter()
-                        .map(|page| page.get())
-                        .filter(|page| self.allocated_from_durable_freelist.contains(page))
-                        .collect(),
+                    freed_pages_u32,
+                    consumed_freelist_u32,
+                    consumed_durable_freelist_u32,
                     CommitPlannedFreelistInput {
                         enabled: commit_planned_freelist_enabled,
-                        synthetic_freelist_trunk_pages: synthetic_freelist_trunk_pages
-                            .iter()
-                            .map(|page| page.get())
-                            .collect(),
-                        zeroed_freelist_trunks: self
-                            .zeroed_freelist_trunks
-                            .iter()
-                            .map(|page| page.get())
-                            .collect(),
+                        synthetic_freelist_trunk_pages: synthetic_trunks_u32,
+                        zeroed_freelist_trunks: zeroed_trunks_u32,
                         reserved_per_page: commit_planned_reserved_per_page,
                     },
                     relocatable_raw_pages,
+                    (self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT)
+                        .then_some(self.max_page_count),
                     &self.group_commit_queue,
                     &mut wal_publication_authorization,
                     wal_attempt.as_ref(),
@@ -37177,19 +41229,58 @@ where
                 .await;
                 record_pager_commit_duration(&PAGER_COMMIT_WAL_TIME_NS, t_wal_commit_start);
 
-                // Re-acquire inner lock for Phase C (finalize).
-                #[cfg(test)]
-                record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
-                inner = match inner_arc
-                    .lock()
-                    .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))
-                {
-                    Ok(guard) => guard,
-                    Err(e) => return Err(e),
-                };
+                // Finalize WAL commit directly without a dead `inner_arc.lock()`
+                // round-trip (`bd-ih8ak` Lever 5 v5).
+                let attempt = wal_attempt.clone().ok_or_else(|| {
+                    FrankenError::internal(
+                        "WAL commit reached Phase B without a logical transaction owner",
+                    )
+                })?;
+                let commit_error = commit_result.err();
+                match attempt.resolution() {
+                    PendingGroupCommitTxnResolution::Authorized(_) => {
+                        if commit_error.is_none() && wal_publication_authorization.is_none() {
+                            return Err(FrankenError::internal(
+                                "successful WAL group commit omitted publication authorization",
+                            ));
+                        }
+                        let cleanup_cx = cx.clone().without_busy_wait_budget();
+                        let _cleanup_mask = cleanup_cx.masked();
+                        if self
+                            .group_commit_queue
+                            .has_process_root_finalization_attempt()
+                        {
+                            settle_pending_group_commit_finalization_for_handle(
+                                &self.group_commit_queue,
+                                shared_db_file_key(&self.db_file),
+                            )
+                            .await?;
+                        }
+                        self.finish_authorized_wal_attempt(&cleanup_cx, true)
+                            .await?;
+                        // bd-r82et / bd-yh9gm: `complete_authorized_global`
+                        // already updated `inner.durable_freelist_view` from
+                        // the authoritative (possibly append-gate reconciled)
+                        // publication in `batches`. Avoid clobbering it with
+                        // the stale Phase-A snapshot.
+                        let _ = published_for_durable_view.take();
+                        return Ok(());
+                    }
+                    PendingGroupCommitTxnResolution::NotCommitted => {
+                        self.restore_not_committed_wal_attempt()?;
+                        return Err(commit_error.unwrap_or_else(|| {
+                            FrankenError::internal(
+                                "WAL group commit reported success after a NotCommitted verdict",
+                            )
+                        }));
+                    }
+                    PendingGroupCommitTxnResolution::Pending => {
+                        return Err(commit_error.unwrap_or(FrankenError::BusyRecovery));
+                    }
+                }
+            }
 
-                result
-            } else if self.memory_db_bump_alloc {
+            let commit_result = if self.memory_db_bump_alloc {
                 // Private `:memory:` commits do not need rollback-journal
                 // creation/sync. Page 1 has already been staged above, so flush
                 // the final committed image directly once at the release boundary.
@@ -37269,57 +41360,6 @@ where
             };
 
             let t_phase_b_done = phase_timing.then(Instant::now);
-
-            if self.journal_mode == JournalMode::Wal {
-                drop(inner);
-                let attempt = wal_attempt.clone().ok_or_else(|| {
-                    FrankenError::internal(
-                        "WAL commit reached Phase B without a logical transaction owner",
-                    )
-                })?;
-                let commit_error = commit_result.err();
-                match attempt.resolution() {
-                    PendingGroupCommitTxnResolution::Authorized(_) => {
-                        if commit_error.is_none() && wal_publication_authorization.is_none() {
-                            return Err(FrankenError::internal(
-                                "successful WAL group commit omitted publication authorization",
-                            ));
-                        }
-                        let cleanup_cx = cx.clone().without_busy_wait_budget();
-                        let _cleanup_mask = cleanup_cx.masked();
-                        if self
-                            .group_commit_queue
-                            .has_process_root_finalization_attempt()
-                        {
-                            settle_pending_group_commit_finalization_for_handle(
-                                &self.group_commit_queue,
-                                shared_db_file_key(&self.db_file),
-                            )
-                            .await?;
-                        }
-                        self.finish_authorized_wal_attempt(&cleanup_cx, true)
-                            .await?;
-                        // bd-r82et / bd-yh9gm: `complete_authorized_global`
-                        // already updated `inner.durable_freelist_view` from
-                        // the authoritative (possibly append-gate reconciled)
-                        // publication in `batches`. Avoid clobbering it with
-                        // the stale Phase-A snapshot.
-                        let _ = published_for_durable_view.take();
-                        return Ok(());
-                    }
-                    PendingGroupCommitTxnResolution::NotCommitted => {
-                        self.restore_not_committed_wal_attempt()?;
-                        return Err(commit_error.unwrap_or_else(|| {
-                            FrankenError::internal(
-                                "WAL group commit reported success after a NotCommitted verdict",
-                            )
-                        }));
-                    }
-                    PendingGroupCommitTxnResolution::Pending => {
-                        return Err(commit_error.unwrap_or(FrankenError::BusyRecovery));
-                    }
-                }
-            }
 
             if commit_result.is_ok() {
                 let t_phase_c_metadata_start =
@@ -37487,7 +41527,7 @@ where
                     // publish the now-empty transaction as another commit.
                     self.memory_commit_finalization_pending = false;
                     self.finished = true;
-                    self.scratch_arena.reset();
+                    self.reset_scratch_arena();
                     return Ok(());
                 }
 
@@ -37603,7 +41643,7 @@ where
                 // transient per-transaction allocations do not linger. The arena
                 // is dropped when the transaction drops; this reset is the
                 // amortization hook that keeps the txn-committed state compact.
-                self.scratch_arena.reset();
+                self.reset_scratch_arena();
                 record_pager_commit_duration(
                     &PAGER_COMMIT_CACHE_FINISH_TIME_NS,
                     t_cache_finish_start,
@@ -37794,6 +41834,12 @@ where
                 return Err(FrankenError::BusyRecovery);
             }
             let mut committed_db_size = self.committed_db_size_with_inner(&inner);
+            if self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT
+                && committed_db_size > self.max_page_count
+                && committed_db_size > inner.db_size
+            {
+                return Err(FrankenError::DatabaseFull);
+            }
             let mut pending_free_pages_for_retain = self.pending_free_pages_for_commit();
             let mut freelist_dirty_for_retain = self
                 .freelist_metadata_dirty_with_pending_free_pages(
@@ -37824,6 +41870,12 @@ where
                     return Err(FrankenError::BusyRecovery);
                 }
                 committed_db_size = self.committed_db_size_with_inner(&inner);
+                if self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT
+                    && committed_db_size > self.max_page_count
+                    && committed_db_size > inner.db_size
+                {
+                    return Err(FrankenError::DatabaseFull);
+                }
                 pending_free_pages_for_retain = self.pending_free_pages_for_commit();
                 freelist_dirty_for_retain = self.freelist_metadata_dirty_with_pending_free_pages(
                     &inner,
@@ -37956,7 +42008,7 @@ where
                     }
                 }
                 if freelist_dirty {
-                    match serialize_freelist_to_write_set(
+                    match Box::pin(serialize_freelist_to_write_set(
                         cx,
                         &mut inner,
                         &self.cache,
@@ -37970,7 +42022,7 @@ where
                         wal_attempt.as_ref().map(|attempt| &attempt.phase_a_undo),
                         self.vacuum_override_freelist.as_deref(),
                         self.pointer_map.uses_pointer_map(),
-                    )
+                    ))
                     .await
                     {
                         Ok((published, synthetic_trunks)) => {
@@ -38049,14 +42101,14 @@ where
                             .phase_a_undo
                             .capture(&self.write_set, PageNumber::ONE);
                     }
-                    let mut page1 = match ensure_page_one_in_write_set(
+                    let mut page1 = match Box::pin(ensure_page_one_in_write_set(
                         cx,
                         &inner,
                         &self.cache,
                         &self.wal_backend,
                         &self.pool,
                         &mut self.write_set,
-                    )
+                    ))
                     .await
                     {
                         Ok(p) => p,
@@ -38112,12 +42164,12 @@ where
                         &synthetic_freelist_trunk_pages,
                     )
                 } else {
-                    Vec::new()
+                    smallvec::SmallVec::new()
                 };
                 let route_watch_pages = if self.journal_mode == JournalMode::Wal {
                     self.route_watch_pages(&cross_process_conflict_pages)
                 } else {
-                    Vec::new()
+                    TransactionBatchPageNumbers::new()
                 };
                 let cross_process_conflict_page_baselines = self
                     .cross_process_conflict_page_baselines(
@@ -38201,6 +42253,8 @@ where
                             reserved_per_page: commit_planned_reserved_per_page,
                         },
                         relocatable_raw_pages,
+                        (self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT)
+                            .then_some(self.max_page_count),
                         &self.group_commit_queue,
                         &mut wal_publication_authorization,
                         wal_attempt.as_ref(),
@@ -38467,7 +42521,7 @@ where
                 // transaction stays active for reuse, but arena-allocated scratch
                 // from the committed logical transaction must not leak into the
                 // next one.
-                self.scratch_arena.reset();
+                self.reset_scratch_arena();
                 self.original_db_size = committed_db_size;
                 self.published_visible_commit_seq
                     .set(publish_update.visible_commit_seq);
@@ -38614,8 +42668,19 @@ where
     }
 
     fn pending_conflict_pages_conservative(&self) -> Vec<PageNumber> {
+        let mut pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        self.fill_pending_conflict_pages_conservative(&mut pages);
+        pages.into_vec()
+    }
+
+    fn fill_pending_conflict_pages_conservative(
+        &self,
+        out: &mut smallvec::SmallVec<[PageNumber; 8]>,
+    ) {
+        out.clear();
         if self.has_pending_recovery_barrier() {
-            return vec![PageNumber::ONE];
+            out.push(PageNumber::ONE);
+            return;
         }
         // Repair can rewrite an entire trunk chain even with no local writes
         // or frees. Include the full synthesized surface, not only page 1.
@@ -38623,16 +42688,24 @@ where
             && let Ok(inner) = self.inner.lock()
             && inner.freelist_repair_pending
         {
-            return self.predicted_conflict_pages_with_inner(&inner);
+            out.extend(self.predicted_conflict_pages_with_inner(&inner));
+            return;
         }
-        let mut pages = Vec::with_capacity(
+        // Fast path: `write_pages_sorted` is already sorted and deduplicated,
+        // so when no pages were freed we avoid extra sorting/deduping and any
+        // heap allocation for small transactions (`bd-ih8ak` Lever 5 v2).
+        if self.freed_pages.is_empty() {
+            out.extend_from_slice(&self.write_pages_sorted);
+            return;
+        }
+        out.reserve(
             self.write_pages_sorted
                 .len()
                 .saturating_add(self.freed_pages.len())
                 .saturating_add(1),
         );
-        pages.extend(self.write_pages_sorted.iter().copied());
-        pages.extend(self.freed_pages.iter().copied());
+        out.extend_from_slice(&self.write_pages_sorted);
+        out.extend(self.freed_pages.iter().copied());
 
         // A free at or below the transaction's begin snapshot necessarily
         // rewrites durable freelist metadata. Locally allocated pages can
@@ -38654,13 +42727,12 @@ where
                 .iter()
                 .any(|page| page.get() <= durable_bound)
             {
-                pages.push(PageNumber::ONE);
+                out.push(PageNumber::ONE);
             }
         }
 
-        pages.sort_unstable();
-        pages.dedup();
-        pages
+        out.sort_unstable();
+        out.dedup();
     }
 
     fn write_set_page_numbers(&self) -> Vec<PageNumber> {
@@ -38877,7 +42949,7 @@ where
             self.finished = true;
             // IMPL-3 / AG-4B: reset scratch arena so transient allocations do not
             // carry across transaction boundaries.
-            self.scratch_arena.reset();
+            self.reset_scratch_arena();
             Ok(())
         }
     }
@@ -39130,6 +43202,11 @@ where
             && page_no.get() > self.published_db_size.get()
     }
 
+    #[inline]
+    fn has_freed_pages(&self) -> bool {
+        !self.freed_pages.is_empty()
+    }
+
     fn is_page_freed(&self, page_no: PageNumber) -> bool {
         self.contains_freed_page(page_no)
     }
@@ -39366,6 +43443,11 @@ where
     fn drop(&mut self) {
         self.invalidate_snapshot_readers();
         if self.finished {
+            if !self.txn_read_cache.get_mut().is_empty() {
+                self.txn_read_cache
+                    .get_mut()
+                    .drain_into_recycler(&self.published);
+            }
             return;
         }
         // The handle is no longer observable as an active transaction even if
@@ -40673,6 +44755,23 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
 
+    /// bd-w4pr1.13.10: acquire the main-file WAL-lifetime SHARED claim and
+    /// re-verify under that lock that the on-disk header still declares WAL
+    /// mode (bytes 18/19 == 2). Returns `Ok(true)` once the claim is held,
+    /// excluding any concurrent `EXCLUSIVE` closer or `PRAGMA journal_mode`
+    /// exit without blocking concurrent WAL readers or writers.
+    pub async fn claim_wal_lifetime_if_wal(&self, cx: &Cx) -> Result<bool> {
+        let db_file = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+            Arc::clone(&inner.db_file)
+        };
+        let mut file = shared_db_file_write(&db_file, cx).await?;
+        file.claim_wal_lifetime_before_join(cx)
+    }
+
     /// bd-ioq6x: ask the main-file handle to make its FIRST `-shm`
     /// attachment stock's first-attach EXCLUSIVE try on the dead-man-switch
     /// byte. Call before the WAL backend attaches; no effect afterwards.
@@ -41601,6 +45700,88 @@ mod tests {
                     .is_ok()
             );
         });
+    }
+
+    /// `bd-ih8ak` Lever 4 keeper: verifies `FastAsyncRwLock` supports
+    /// concurrent reads, exclusive mutable access via unique `Arc::get_mut`,
+    /// writer-preference blocking, and wakes blocked readers via their
+    /// registered `Waker` when the sole waiting writer is dropped/cancelled.
+    #[test]
+    fn bd_ih8ak_fast_async_rwlock_concurrent_reads_writer_exclusion_and_cancel_wakeup() {
+        use std::future::Future;
+
+        #[derive(Default)]
+        struct CountWake(AtomicUsize);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, AtomicOrdering::Release);
+            }
+        }
+
+        let lock = FastAsyncRwLock::new(41_u32);
+        let r1 = lock.try_read().expect("first reader acquires");
+        let r2 = lock.try_read().expect("second concurrent reader acquires");
+        assert_eq!(*r1, 41);
+        assert_eq!(*r2, 41);
+        assert!(lock.try_write().is_err(), "writer blocked while readers active");
+
+        // Queue a writer behind r1+r2; writer-preference must block a late reader.
+        let writer_wake = Arc::new(CountWake::default());
+        let writer_waker = std::task::Waker::from(Arc::clone(&writer_wake));
+        let mut writer_cx = std::task::Context::from_waker(&writer_waker);
+        let mut writer_fut = lock.write_wait();
+        assert!(Pin::new(&mut writer_fut).poll(&mut writer_cx).is_pending());
+        assert!(
+            lock.try_read().is_err(),
+            "new reader must not overtake a waiting writer"
+        );
+
+        // Queue a late reader behind the waiting writer.
+        let reader_wake = Arc::new(CountWake::default());
+        let reader_waker = std::task::Waker::from(Arc::clone(&reader_wake));
+        let mut reader_cx = std::task::Context::from_waker(&reader_waker);
+        let mut reader_fut = lock.read_wait();
+        assert!(Pin::new(&mut reader_fut).poll(&mut reader_cx).is_pending());
+        assert_eq!(reader_wake.0.load(AtomicOrdering::Acquire), 0);
+
+        // Cancel/drop the waiting writer while r1+r2 still hold the lock:
+        // writers_waiting drops to 0 and the queued reader MUST be woken!
+        drop(writer_fut);
+        assert!(
+            reader_wake.0.load(AtomicOrdering::Acquire) >= 1,
+            "dropping the sole waiting writer must wake blocked readers"
+        );
+        let r3 = match Pin::new(&mut reader_fut).poll(&mut reader_cx) {
+            std::task::Poll::Ready(guard) => guard,
+            std::task::Poll::Pending => panic!("woken reader must acquire after writer cancel"),
+        };
+        assert_eq!(*r3, 41);
+
+        // Queue another writer and verify dropping the final reader wakes it
+        // and grants exclusive mutable access (`Arc::get_mut` succeeds).
+        let mut writer_fut2 = lock.write_wait();
+        assert!(Pin::new(&mut writer_fut2).poll(&mut writer_cx).is_pending());
+        let wakes_before = writer_wake.0.load(AtomicOrdering::Acquire);
+        drop(r1);
+        drop(r2);
+        assert_eq!(
+            writer_wake.0.load(AtomicOrdering::Acquire),
+            wakes_before,
+            "writer must not wake until final reader drops"
+        );
+        drop(r3);
+        assert!(
+            writer_wake.0.load(AtomicOrdering::Acquire) > wakes_before,
+            "dropping final reader must wake queued writer"
+        );
+        let mut w = match Pin::new(&mut writer_fut2).poll(&mut writer_cx) {
+            std::task::Poll::Ready(guard) => guard,
+            std::task::Poll::Pending => panic!("woken writer must acquire after final reader drops"),
+        };
+        *w = 99;
+        assert!(lock.try_read().is_err(), "readers blocked while writer active");
+        drop(w);
+        assert_eq!(*lock.try_read().expect("reader acquires after writer drop"), 99);
     }
 
     #[cfg(all(feature = "native", unix))]
@@ -43302,10 +47483,11 @@ mod tests {
             txn.pending_group_commit_attempt = Some(Arc::clone(&attempt));
             let authorization = publication_authorization_for_test(false);
             let group_delta = attempt.allocator_delta();
+            let committed_page_data = PageData::from_vec(committed_bytes.clone());
             attempt
                 .complete_authorized_global(
                     authorization,
-                    &[(committed_page, committed_bytes.as_slice())],
+                    &[(committed_page, &committed_page_data)],
                     &group_delta,
                     true,
                     None,
@@ -43375,7 +47557,7 @@ mod tests {
             attempt
                 .complete_authorized_global(
                     publication_authorization_for_test(false),
-                    &[(PageNumber::ONE, certified_page_one.as_bytes())],
+                    &[(PageNumber::ONE, &certified_page_one)],
                     &group_delta,
                     true,
                     None,
@@ -43802,12 +47984,18 @@ mod tests {
 
                 let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
                 let dirty_page = PageNumber::ONE;
+                // Since 3ec355b58 (bd-w4pr1.13.10) the refresh at begin caches
+                // the verified committed page 1 when a buffer is free, which
+                // here is the pool's only one. This case needs a cache holding
+                // nothing but one dirty page, so drop that clean image first.
+                pager.cache.evict(dirty_page);
                 pager
                     .cache
                     .insert_fresh(dirty_page, |bytes| bytes[0] = 0xD1)
                     .unwrap();
                 assert_eq!(pager.pool.total_buffers(), 1);
                 assert_eq!(pager.pool.available(), 0);
+                assert_eq!(pager.cache.metrics_snapshot().cached_pages, 1);
 
                 vfs.arm_after_db_writes(0);
                 let error = txn
@@ -51635,6 +55823,38 @@ mod tests {
     }
 
     #[test]
+    fn test_staged_page_read_then_mutated_in_place_leaves_the_reader_its_image() {
+        // bd-9oroq: a read of a staged page publishes it; a later in-place
+        // mutation must still run, must not change the bytes the reader
+        // holds, and the next read must see the new bytes under a new token.
+        asupersync::test_utils::run_test(|| async {
+            let (pager, _) = test_pager().await;
+            let cx = Cx::new();
+            let mut txn = pager.begin(&cx, TransactionMode::Concurrent).await.unwrap();
+            let page = txn.allocate_page(&cx).await.unwrap();
+            txn.write_page_data(&cx, page, PageData::from_vec(sample_page(0x11)))
+                .await
+                .unwrap();
+            let reader = txn.get_page(&cx, page).await.unwrap();
+            let token = reader.image_token();
+            assert_eq!(txn.staged_page_image_token(page), Some(token));
+            let mut saw_token = None;
+            assert!(txn.try_mutate_staged_page_data(page, &mut |data| {
+                saw_token = Some(data.image_token());
+                data.as_bytes_mut()[0] = 0x22;
+            }));
+            assert_eq!(saw_token, Some(token));
+            assert_eq!(reader.as_bytes()[0], 0x11);
+            let after = txn.get_page(&cx, page).await.unwrap();
+            assert_eq!(after.as_bytes()[0], 0x22);
+            assert_ne!(after.image_token(), token);
+            assert_eq!(txn.staged_page_image_token(page), Some(after.image_token()));
+            assert_eq!(reader.as_bytes()[0], 0x11);
+            txn.rollback(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
     fn test_savepoint_journal_restores_freed_order_and_accounting() {
         asupersync::test_utils::run_test(|| async {
             let (pager, _) = test_pager().await;
@@ -57072,7 +61292,7 @@ mod tests {
                 attach_group_commit_conflict_metadata(
                     TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: page,
-                        page_data: sample_page(u8::try_from(page).unwrap()),
+                        page_data: sample_page(u8::try_from(page).unwrap()).into(),
                         db_size_if_commit: 6,
                     }]),
                     &[PageNumber::new(page).unwrap()],
@@ -57152,7 +61372,7 @@ mod tests {
                 let first = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 2,
-                        page_data: sample_page(0x52),
+                        page_data: sample_page(0x52).into(),
                         db_size_if_commit: 3,
                     }]))
                     .unwrap();
@@ -57161,7 +61381,7 @@ mod tests {
                 let leader = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 2,
-                        page_data: sample_page(0x55),
+                        page_data: sample_page(0x55).into(),
                         db_size_if_commit: 3,
                     }]))
                     .unwrap();
@@ -58118,14 +62338,14 @@ mod tests {
                 let first = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 2,
-                        page_data: vec![0x33; PageSize::DEFAULT.as_usize()],
+                        page_data: vec![0x33; PageSize::DEFAULT.as_usize()].into(),
                         db_size_if_commit: 2,
                     }]))
                     .unwrap();
                 let second = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 3,
-                        page_data: vec![0x44; PageSize::DEFAULT.as_usize()],
+                        page_data: vec![0x44; PageSize::DEFAULT.as_usize()].into(),
                         db_size_if_commit: 3,
                     }]))
                     .unwrap();
@@ -58316,7 +62536,7 @@ mod tests {
                 let submission = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 2,
-                        page_data: vec![0x5A; PageSize::DEFAULT.as_usize()],
+                        page_data: vec![0x5A; PageSize::DEFAULT.as_usize()].into(),
                         db_size_if_commit: 2,
                     }]))
                     .expect("keeper batch must enter the exact target epoch");
@@ -58502,7 +62722,7 @@ mod tests {
                 let submission = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 2,
-                        page_data: vec![0x6B; PageSize::DEFAULT.as_usize()],
+                        page_data: vec![0x6B; PageSize::DEFAULT.as_usize()].into(),
                         db_size_if_commit: 2,
                     }]))
                     .expect("failure keeper batch must enter its target epoch");
@@ -59348,11 +63568,11 @@ mod tests {
             "bead_id={BEAD_ID} case=group_commit_batch_helper_commit_marker_last"
         );
         assert_eq!(
-            batch.frames[0].page_data[0], 0x22,
+            batch.frames[0].page_data.as_bytes()[0], 0x22,
             "bead_id={BEAD_ID} case=group_commit_batch_helper_preserves_first_payload_after_source_drop"
         );
         assert_eq!(
-            batch.frames[1].page_data[0], 0x33,
+            batch.frames[1].page_data.as_bytes()[0], 0x33,
             "bead_id={BEAD_ID} case=group_commit_batch_helper_preserves_second_payload_after_source_drop"
         );
     }
@@ -59511,7 +63731,7 @@ mod tests {
         let out_of_order = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 3,
-                page_data: page_b.clone(),
+                page_data: page_b.clone().into(),
                 db_size_if_commit: 3,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -59522,7 +63742,7 @@ mod tests {
             }),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: page_a.clone(),
+                page_data: page_a.clone().into(),
                 db_size_if_commit: 2,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -59548,7 +63768,7 @@ mod tests {
         let in_order = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: page_a,
+                page_data: page_a.into(),
                 db_size_if_commit: 2,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -59559,7 +63779,7 @@ mod tests {
             }),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 3,
-                page_data: page_b,
+                page_data: page_b.into(),
                 db_size_if_commit: 3,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -59620,7 +63840,7 @@ mod tests {
         let raw_fallback_batches = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 3,
-                page_data: page_b,
+                page_data: page_b.into(),
                 db_size_if_commit: 3,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -59631,7 +63851,7 @@ mod tests {
             }),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: page_a,
+                page_data: page_a.into(),
                 db_size_if_commit: 2,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -60130,7 +64350,7 @@ mod tests {
         let overlapping_batches = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: page_a,
+                page_data: page_a.into(),
                 db_size_if_commit: 2,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -60141,7 +64361,7 @@ mod tests {
             }),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: page_b,
+                page_data: page_b.into(),
                 db_size_if_commit: 2,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -60201,7 +64421,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let batch = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x42),
+                page_data: sample_page(0x42).into(),
                 db_size_if_commit: 2,
             }]);
             let prepared = prepare_group_commit_batch_for_lane(
@@ -60721,7 +64941,7 @@ mod tests {
                 ] {
                     let batch = TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 1,
-                        page_data: page_one.clone(),
+                        page_data: page_one.clone().into(),
                         db_size_if_commit: db_size,
                     }])
                     .with_freelist_publication(
@@ -60783,7 +65003,7 @@ mod tests {
                 trunk[8..12].copy_from_slice(&leaf.to_be_bytes());
                 let batch = TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: 7,
-                    page_data: trunk,
+                    page_data: trunk.into(),
                     db_size_if_commit: publication_size,
                 }])
                 .with_freelist_publication(
@@ -60833,7 +65053,7 @@ mod tests {
                 trunk[8..12].copy_from_slice(&5_u32.to_be_bytes());
                 let publisher = TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: 7,
-                    page_data: trunk,
+                    page_data: trunk.into(),
                     db_size_if_commit: 8,
                 }])
                 .with_freelist_publication(
@@ -60844,7 +65064,7 @@ mod tests {
                 );
                 let sibling = TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: sibling_frame,
-                    page_data: sample_page(0x62),
+                    page_data: sample_page(0x62).into(),
                     db_size_if_commit: 8,
                 }])
                 .with_freelist_publication(None, Vec::new(), consumed, Vec::new());
@@ -60889,8 +65109,10 @@ mod tests {
             for batch in batches {
                 for frame in &batch.frames {
                     if frame.page_number == 1 {
-                        let t = u32::from_be_bytes(frame.page_data[32..36].try_into().unwrap());
-                        let c = u32::from_be_bytes(frame.page_data[36..40].try_into().unwrap());
+                        let t =
+                            u32::from_be_bytes(frame.page_data.as_bytes()[32..36].try_into().unwrap());
+                        let c =
+                            u32::from_be_bytes(frame.page_data.as_bytes()[36..40].try_into().unwrap());
                         last = Some((t, c));
                     }
                 }
@@ -60902,7 +65124,7 @@ mod tests {
         // count 2, and serialized them into its page-1 + trunk frames.
         let pub_batch = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: make_page_one(7, 2),
+            page_data: make_page_one(7, 2).into(),
             db_size_if_commit: 20,
         }])
         .with_freelist_publication(Some(vec![7, 9]), vec![7, 9], Vec::new(), Vec::new());
@@ -60912,7 +65134,7 @@ mod tests {
         // AFTER the publication (worst-case ordering for erasure).
         let grow_batch = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: make_page_one(0, 0),
+            page_data: make_page_one(0, 0).into(),
             db_size_if_commit: 21,
         }]);
 
@@ -61872,7 +66094,7 @@ mod tests {
             let receipt = consolidator
                 .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: 1,
-                    page_data: sample_page(0x61),
+                    page_data: sample_page(0x61).into(),
                     db_size_if_commit: 1,
                 }]))
                 .unwrap();
@@ -61923,7 +66145,7 @@ mod tests {
             consolidator
                 .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: 1,
-                    page_data: sample_page(0x62),
+                    page_data: sample_page(0x62).into(),
                     db_size_if_commit: 1,
                 }]))
                 .unwrap();
@@ -61965,7 +66187,7 @@ mod tests {
             consolidator
                 .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: 1,
-                    page_data: sample_page(0x64),
+                    page_data: sample_page(0x64).into(),
                     db_size_if_commit: 1,
                 }]))
                 .unwrap();
@@ -62024,7 +66246,7 @@ mod tests {
             consolidator
                 .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: 1,
-                    page_data: sample_page(0x63),
+                    page_data: sample_page(0x63).into(),
                     db_size_if_commit: 1,
                 }]))
                 .unwrap();
@@ -62064,7 +66286,7 @@ mod tests {
         consolidator
             .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x64),
+                page_data: sample_page(0x64).into(),
                 db_size_if_commit: 1,
             }]))
             .unwrap();
@@ -64772,7 +68994,7 @@ mod tests {
         let receipt = guard
             .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0xD1),
+                page_data: sample_page(0xD1).into(),
                 db_size_if_commit: 1,
             }]))
             .expect("test batch should be admitted");
@@ -64840,7 +69062,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x01),
+                page_data: sample_page(0x01).into(),
                 db_size_if_commit: 1,
             }]);
             let receipt = consolidator.submit_batch(batch1).unwrap();
@@ -64849,7 +69071,7 @@ mod tests {
             let _ = consolidator.begin_flush().unwrap();
             let pipelined_batch = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x02),
+                page_data: sample_page(0x02).into(),
                 db_size_if_commit: 2,
             }]);
             let receipt = consolidator.submit_batch(pipelined_batch).unwrap();
@@ -64899,7 +69121,7 @@ mod tests {
                 let first = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 1,
-                        page_data: sample_page(0x71),
+                        page_data: sample_page(0x71).into(),
                         db_size_if_commit: 1,
                     }]))
                     .unwrap();
@@ -64908,7 +69130,7 @@ mod tests {
                 let promoted = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 2,
-                        page_data: sample_page(0x72),
+                        page_data: sample_page(0x72).into(),
                         db_size_if_commit: 2,
                     }]))
                     .unwrap();
@@ -64970,7 +69192,7 @@ mod tests {
                 let first = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 1,
-                        page_data: sample_page(0x61),
+                        page_data: sample_page(0x61).into(),
                         db_size_if_commit: 1,
                     }]))
                     .unwrap();
@@ -64979,7 +69201,7 @@ mod tests {
                 let promoted = consolidator
                     .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                         page_number: 2,
-                        page_data: sample_page(0x62),
+                        page_data: sample_page(0x62).into(),
                         db_size_if_commit: 2,
                     }]))
                     .unwrap();
@@ -64996,7 +69218,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: 3,
-                    page_data: sample_page(0x63),
+                    page_data: sample_page(0x63).into(),
                     db_size_if_commit: 3,
                 }]))
                 .unwrap()
@@ -65266,7 +69488,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x10),
+                page_data: sample_page(0x10).into(),
                 db_size_if_commit: 1,
             }]);
             let receipt = consolidator.submit_batch(batch1).unwrap();
@@ -65275,7 +69497,7 @@ mod tests {
             let _ = consolidator.begin_flush().unwrap();
             let pipelined_batch = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x20),
+                page_data: sample_page(0x20).into(),
                 db_size_if_commit: 2,
             }]);
             let receipt = consolidator.submit_batch(pipelined_batch).unwrap();
@@ -65344,7 +69566,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x31),
+                page_data: sample_page(0x31).into(),
                 db_size_if_commit: 1,
             }]);
             let receipt = consolidator.submit_batch(batch1).unwrap();
@@ -65353,7 +69575,7 @@ mod tests {
             let _ = consolidator.begin_flush().unwrap();
             let pipelined_batch = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x32),
+                page_data: sample_page(0x32).into(),
                 db_size_if_commit: 2,
             }]);
             let receipt = consolidator.submit_batch(pipelined_batch).unwrap();
@@ -65461,7 +69683,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x51),
+                page_data: sample_page(0x51).into(),
                 db_size_if_commit: 1,
             }]);
             let receipt = consolidator.submit_batch(batch1).unwrap();
@@ -65470,7 +69692,7 @@ mod tests {
             let _ = consolidator.begin_flush().unwrap();
             let pipelined_batch = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x52),
+                page_data: sample_page(0x52).into(),
                 db_size_if_commit: 2,
             }]);
             let receipt = consolidator.submit_batch(pipelined_batch).unwrap();
@@ -65552,7 +69774,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x41),
+                page_data: sample_page(0x41).into(),
                 db_size_if_commit: 1,
             }]);
             let receipt = consolidator.submit_batch(batch1).unwrap();
@@ -65562,7 +69784,7 @@ mod tests {
             let _ = consolidator.begin_flush().unwrap();
             let pipelined_batch = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x42),
+                page_data: sample_page(0x42).into(),
                 db_size_if_commit: 2,
             }]);
             let receipt = consolidator.submit_batch(pipelined_batch).unwrap();
@@ -66237,7 +70459,7 @@ mod tests {
         let batches = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x55),
+                page_data: sample_page(0x55).into(),
                 db_size_if_commit: 2,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -66248,7 +70470,7 @@ mod tests {
             }),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 3,
-                page_data: sample_page(0x66),
+                page_data: sample_page(0x66).into(),
                 db_size_if_commit: 3,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -70841,7 +75063,7 @@ mod tests {
     fn bd_emim5_growing_batch(page_one: Vec<u8>) -> TransactionFrameBatch {
         let frame = |page_number: u32, page_data: Vec<u8>, db_size_if_commit: u32| FrameSubmission {
             page_number,
-            page_data,
+            page_data: PageData::from_vec(page_data),
             db_size_if_commit,
         };
         let mut batch = TransactionFrameBatch::new(vec![
@@ -70852,7 +75074,7 @@ mod tests {
             frame(13, vec![13; 4096], 13),
         ])
         .with_relocatable_raw_pages(Some(vec![12]));
-        batch.conflict_pages = vec![3, 11, 12, 13];
+        batch.conflict_pages = vec![3, 11, 12, 13].into();
         batch.conflict_snapshot = Some(TransactionConflictSnapshot {
             generation: fsqlite_wal::WalGenerationIdentity {
                 checkpoint_seq: 0,
@@ -70897,9 +75119,9 @@ mod tests {
             "fresh frames move past the floor, committed ones stay, order is kept"
         );
         assert_eq!(batch.frames[4].db_size_if_commit, 23);
-        assert_eq!(batch.conflict_pages, vec![3, 21, 22, 23]);
+        assert_eq!(batch.conflict_pages.as_slice(), &[3, 21, 22, 23]);
         assert_eq!(batch.relocated_by, 10);
-        let page_one = &batch.frames[0].page_data;
+        let page_one = batch.frames[0].page_data.as_bytes();
         assert_eq!(&page_one[28..32], &23_u32.to_be_bytes(), "the new page count");
         assert_eq!(&page_one[24..28], &5_u32.to_be_bytes(), "its own change counter");
         assert_eq!(&page_one[92..96], &5_u32.to_be_bytes());
@@ -70933,7 +75155,7 @@ mod tests {
                 .collect();
             assert_eq!(after, before, "{why}: the batch is unchanged");
             assert_eq!(batch.relocated_by, 0, "{why}");
-            assert_eq!(batch.conflict_pages, vec![3, 11, 12, 13], "{why}");
+            assert_eq!(batch.conflict_pages.as_slice(), &[3, 11, 12, 13], "{why}");
         };
         let quiet = BdEmim5RecordingRelocator::default();
         refused(
@@ -71879,7 +76101,7 @@ mod tests {
         };
         let watch = txn.route_watch_pages(&conflict_pages);
         txn.rollback(cx).await.unwrap();
-        (watch, conflict_pages)
+        (watch.into_vec(), conflict_pages.into_vec())
     }
 
     /// bd-1epn5, bd-p9wzl: another writer can move the keys of a page this
@@ -71987,10 +76209,10 @@ mod tests {
                 .iter()
                 .map(|(page, image)| FrameSubmission {
                     page_number: page.get(),
-                    page_data: image.clone(),
+                    page_data: PageData::from_vec(image.clone()),
                     db_size_if_commit: 0,
                 })
-                .collect(),
+                .collect::<TransactionBatchFrames>(),
         )
         .with_route_watch(vec![root.get(), parent.get()], complete);
         batch.conflict_pages = staged.iter().map(|(page, _)| page.get()).collect();
@@ -79857,6 +84079,83 @@ mod tests {
     }
 
     #[test]
+    fn bd_ih8ak_try_get_published_or_cached_page_sync_matches_get_page_and_preserves_snapshot() {
+        asupersync::test_utils::run_test(|| async {
+            let (pager, _) = test_pager().await;
+            let cx = Cx::new();
+            let ps = PageSize::DEFAULT.as_usize();
+
+            let mut seed = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            let page_a = seed.allocate_page(&cx).await.unwrap();
+            let page_b = seed.allocate_page(&cx).await.unwrap();
+            seed.write_page(&cx, page_a, &vec![0x33; ps]).await.unwrap();
+            seed.write_page(&cx, page_b, &vec![0x44; ps]).await.unwrap();
+            seed.commit(&cx).await.unwrap();
+
+            let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            // `get_resident_page` still consults only transaction-local state.
+            assert!(reader.get_resident_page(&cx, page_a).is_none());
+            // `try_get_published_or_cached_page_sync` answers synchronously from
+            // the published/cached snapshot and populates `txn_read_cache`.
+            let sync_page = reader
+                .try_get_published_or_cached_page_sync(&cx, page_a)
+                .expect("published page must resolve synchronously")
+                .unwrap();
+            assert_eq!(sync_page.as_ref(), vec![0x33; ps].as_slice());
+            assert_eq!(
+                reader
+                    .get_resident_page(&cx, page_a)
+                    .expect("sync read populated txn_read_cache")
+                    .unwrap()
+                    .as_ref(),
+                vec![0x33; ps].as_slice()
+            );
+
+            // A later peer commit must never bleed into `reader`'s already-read
+            // page or advance its snapshot for an unread page via the sync path.
+            let mut writer = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            writer
+                .write_page(&cx, page_a, &vec![0xAA; ps])
+                .await
+                .unwrap();
+            writer
+                .write_page(&cx, page_b, &vec![0xBB; ps])
+                .await
+                .unwrap();
+            writer.commit(&cx).await.unwrap();
+
+            assert_eq!(
+                reader
+                    .try_get_published_or_cached_page_sync(&cx, page_a)
+                    .expect("re-read stays on pinned txn image")
+                    .unwrap()
+                    .as_ref(),
+                vec![0x33; ps].as_slice()
+            );
+            assert!(
+                reader
+                    .try_get_published_or_cached_page_sync(&cx, page_b)
+                    .is_none(),
+                "stale snapshot must not read peer's newer published/cached image"
+            );
+            reader.commit(&cx).await.unwrap();
+
+            // A fresh transaction observes the peer's committed image synchronously.
+            let mut fresh = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let fresh_b = fresh
+                .try_get_published_or_cached_page_sync(&cx, page_b)
+                .expect("fresh snapshot resolves latest published image synchronously")
+                .unwrap();
+            assert_eq!(fresh_b.as_ref(), vec![0xBB; ps].as_slice());
+            assert_eq!(
+                fresh_b.as_ref(),
+                fresh.get_page(&cx, page_b).await.unwrap().as_ref()
+            );
+            fresh.commit(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
     fn test_get_page_asks_the_pinned_wal_snapshot_once_per_miss() {
         asupersync::test_utils::run_test(|| async {
             use crate::traits::WalBackend;
@@ -80442,29 +84741,29 @@ mod tests {
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 2,
-                    page_data: vec![0xAA; 4096],
+                    page_data: vec![0xAA; 4096].into(),
                     db_size_if_commit: 0, // non-commit frame
                 },
                 FrameSubmission {
                     page_number: 3,
-                    page_data: vec![0xBB; 4096],
+                    page_data: vec![0xBB; 4096].into(),
                     db_size_if_commit: 10, // commit: db has 10 pages
                 },
             ]),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 5,
-                page_data: vec![0xCC; 4096],
+                page_data: vec![0xCC; 4096].into(),
                 db_size_if_commit: 12, // commit: db has 12 pages
             }]),
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 7,
-                    page_data: vec![0xDD; 4096],
+                    page_data: vec![0xDD; 4096].into(),
                     db_size_if_commit: 0, // non-commit
                 },
                 FrameSubmission {
                     page_number: 8,
-                    page_data: vec![0xEE; 4096],
+                    page_data: vec![0xEE; 4096].into(),
                     db_size_if_commit: 8, // commit: db has 8 pages (smaller)
                 },
             ]),
@@ -80529,12 +84828,12 @@ mod tests {
         let mut batches = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: page_one_with_page_count(0xAA, 12),
+                page_data: page_one_with_page_count(0xAA, 12).into(),
                 db_size_if_commit: 12,
             }]),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: page_one_with_page_count(0xBA, 8),
+                page_data: page_one_with_page_count(0xBA, 8).into(),
                 db_size_if_commit: 8,
             }]),
         ];
@@ -80548,8 +84847,8 @@ mod tests {
             promote_group_commit_page_one_headers(&mut batches, final_db_size),
             "a smaller trailing Page 1 header must be promoted before WAL append"
         );
-        assert_eq!(page_count(&batches[0].frames[0].page_data), 12);
-        assert_eq!(page_count(&batches[1].frames[0].page_data), 12);
+        assert_eq!(page_count(batches[0].frames[0].page_data.as_bytes()), 12);
+        assert_eq!(page_count(batches[1].frames[0].page_data.as_bytes()), 12);
 
         let (frame_refs, flattened_db_size) = flatten_group_commit_batches(5, &batches);
         assert_eq!(flattened_db_size, 12);
@@ -80571,7 +84870,7 @@ mod tests {
         page[28..32].copy_from_slice(&20_u32.to_be_bytes());
         let mut batches = vec![TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: page,
+            page_data: page.into(),
             db_size_if_commit: 12,
         }])];
 
@@ -80580,7 +84879,7 @@ mod tests {
             "Page 1 promotion should not shrink a header that already advertises a larger database"
         );
         let mut bytes = [0_u8; 4];
-        bytes.copy_from_slice(&batches[0].frames[0].page_data[28..32]);
+        bytes.copy_from_slice(&batches[0].frames[0].page_data.as_bytes()[28..32]);
         assert_eq!(u32::from_be_bytes(bytes), 20);
     }
 
@@ -80592,51 +84891,51 @@ mod tests {
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 1,
-                    page_data: vec![0xA0; 4096],
+                    page_data: vec![0xA0; 4096].into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 2,
-                    page_data: vec![0xAA; 4096],
+                    page_data: vec![0xAA; 4096].into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 2,
-                    page_data: vec![0xAB; 4096],
+                    page_data: vec![0xAB; 4096].into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 3,
-                    page_data: vec![0xAC; 4096],
+                    page_data: vec![0xAC; 4096].into(),
                     db_size_if_commit: 10,
                 },
             ]),
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 1,
-                    page_data: vec![0xB0; 4096],
+                    page_data: vec![0xB0; 4096].into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 4,
-                    page_data: vec![0xBA; 4096],
+                    page_data: vec![0xBA; 4096].into(),
                     db_size_if_commit: 11,
                 },
             ]),
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 1,
-                    page_data: vec![0xC0; 4096],
+                    page_data: vec![0xC0; 4096].into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 3,
-                    page_data: vec![0xCA; 4096],
+                    page_data: vec![0xCA; 4096].into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 4,
-                    page_data: vec![0xCB; 4096],
+                    page_data: vec![0xCB; 4096].into(),
                     db_size_if_commit: 12,
                 },
             ]),
@@ -80656,19 +84955,19 @@ mod tests {
         let batches = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: vec![0xAA; 4096],
+                page_data: vec![0xAA; 4096].into(),
                 db_size_if_commit: 10,
             }])
             .with_conflict_snapshot(vec![2, 50, 60], None),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 3,
-                page_data: vec![0xBA; 4096],
+                page_data: vec![0xBA; 4096].into(),
                 db_size_if_commit: 11,
             }])
             .with_conflict_snapshot(vec![50], None),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 60,
-                page_data: vec![0xCA; 4096],
+                page_data: vec![0xCA; 4096].into(),
                 db_size_if_commit: 12,
             }]),
         ];
@@ -80687,12 +84986,12 @@ mod tests {
         let synthetic_page_one_batches = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: vec![0xAA; 4096],
+                page_data: vec![0xAA; 4096].into(),
                 db_size_if_commit: 10,
             }]),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: vec![0xBA; 4096],
+                page_data: vec![0xBA; 4096].into(),
                 db_size_if_commit: 11,
             }]),
         ];
@@ -80706,13 +85005,13 @@ mod tests {
         let explicit_page_one_with_synthetic = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: vec![0xCA; 4096],
+                page_data: vec![0xCA; 4096].into(),
                 db_size_if_commit: 10,
             }])
             .with_conflict_snapshot(vec![1], None),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: vec![0xDA; 4096],
+                page_data: vec![0xDA; 4096].into(),
                 db_size_if_commit: 11,
             }]),
         ];
@@ -80734,12 +85033,12 @@ mod tests {
         let batches = vec![TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 2,
-                page_data: vec![0; 4096],
+                page_data: vec![0; 4096].into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 3,
-                page_data: vec![0; 4096],
+                page_data: vec![0; 4096].into(),
                 db_size_if_commit: 0,
             },
         ])];
@@ -81967,8 +86266,8 @@ mod tests {
                     certificate_epoch: 1,
                     durable_segment_epoch: 1,
                     batch_size: 2,
-                    batch_ids: vec![41, 42],
-                    lane_record_counts: vec![1, 1],
+                    batch_ids: smallvec::smallvec![41, 42],
+                    lane_record_counts: smallvec::smallvec![1, 1],
                     db_size_pages: 23,
                     page_set_size: 2,
                     control_mode: ParallelWalOperatingMode::Auto,
@@ -82030,7 +86329,7 @@ mod tests {
                 freelist_count: 0,
                 checkpoint_active: false,
             },
-            &[(current_group_page, current_page.as_bytes())],
+            &[(current_group_page, &current_page)],
             CommitSeq::new(3),
         );
 
@@ -82048,12 +86347,12 @@ mod tests {
         let published = PublishedPagerState::new(1, CommitSeq::new(1), JournalMode::Wal, 0);
         let overflow_total =
             usize::try_from(ATOMIC_PUBLISHED_PAGE_LIMIT).unwrap() + OVERFLOW_PUBLISHED_PAGE_CAP + 32;
-        let raw_page = sample_page(0x5A);
-        let group_pages: Vec<(PageNumber, &[u8])> = (1..=overflow_total)
+        let raw_page = PageData::from_vec(sample_page(0x5A));
+        let group_pages: Vec<(PageNumber, &PageData)> = (1..=overflow_total)
             .map(|idx| {
                 (
                     PageNumber::new(u32::try_from(idx).unwrap()).unwrap(),
-                    raw_page.as_slice(),
+                    &raw_page,
                 )
             })
             .collect();
@@ -82075,7 +86374,7 @@ mod tests {
 
         assert_eq!(
             published.try_get_page(PageNumber::ONE),
-            Some(PageData::from_vec(raw_page))
+            Some(raw_page)
         );
         assert_eq!(published.page_plane_visible_commit_seq(), CommitSeq::new(2));
     }
@@ -82143,7 +86442,7 @@ mod tests {
         let batches = vec![
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: page_two.get(),
-                page_data: committed_page_two.as_bytes().to_vec(),
+                page_data: committed_page_two.clone(),
                 db_size_if_commit: 3,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -82154,7 +86453,7 @@ mod tests {
             }),
             TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: page_three.get(),
-                page_data: committed_page_three.as_bytes().to_vec(),
+                page_data: committed_page_three.clone(),
                 db_size_if_commit: 3,
             }])
             .with_context(TransactionFrameBatchContext {
@@ -83338,5 +87637,265 @@ mod tests {
         assert!(!cache.contains_key(&PageNumber::new(7).unwrap()));
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn bd_ih8ak_recycled_txn_reuses_box_resets_state_and_rejects_foreign_or_live_shells() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let vfs = MemoryVfs::new();
+            let pager_a =
+                SimplePager::open(vfs.clone(), Path::new("/recycle_a.db"), PageSize::DEFAULT)
+                    .await
+                    .expect("open pager_a");
+            let pager_b = SimplePager::open(vfs, Path::new("/recycle_b.db"), PageSize::DEFAULT)
+                .await
+                .expect("open pager_b");
+
+            // Begin txn 1 on pager_a, allocate & write a page, then commit cleanly.
+            let mut shell: Option<Box<SimpleTransaction<MemoryVfs>>> = None;
+            let mut txn1 = pager_a
+                .begin_boxed_reusing(&cx, TransactionMode::Immediate, &mut shell)
+                .await
+                .expect("begin txn1");
+            assert!(
+                !txn1.prepare_for_recycle(),
+                "live unfinished transaction must refuse recycling"
+            );
+            let page_no = txn1.allocate_page(&cx).await.expect("alloc page");
+            let mut page_bytes = vec![0_u8; PageSize::DEFAULT.as_usize()];
+            page_bytes[0] = 0x5A;
+            txn1.write_page(&cx, page_no, &page_bytes)
+                .await
+                .expect("write page");
+            let first_ptr = std::ptr::from_ref(txn1.as_ref()) as usize;
+            let first_gen = txn1.txn_generation;
+            let first_epoch = txn1.write_epoch();
+            txn1.commit(&cx).await.expect("commit txn1");
+
+            assert!(
+                txn1.prepare_for_recycle(),
+                "cleanly committed transaction must accept recycling"
+            );
+            shell = Some(txn1);
+
+            // Foreign pager_b MUST NOT reuse pager_a's shell; it must leave pager_a's
+            // shell untouched and allocate its own transaction.
+            let mut foreign_txn = pager_b
+                .begin_boxed_reusing(&cx, TransactionMode::ReadOnly, &mut shell)
+                .await
+                .expect("begin on pager_b");
+            assert!(
+                shell.is_some(),
+                "foreign pager must not consume another pager's recycled shell"
+            );
+            assert_ne!(
+                std::ptr::from_ref(foreign_txn.as_ref()) as usize,
+                first_ptr
+            );
+            foreign_txn.rollback(&cx).await.expect("rollback foreign");
+
+            // Second begin on pager_a MUST reuse the exact same Box allocation while
+            // advancing txn_generation and resetting all per-txn state.
+            let mut txn2 = pager_a
+                .begin_boxed_reusing(&cx, TransactionMode::Concurrent, &mut shell)
+                .await
+                .expect("begin txn2");
+            assert!(shell.is_none(), "same pager must consume recycled shell");
+            assert_eq!(
+                std::ptr::from_ref(txn2.as_ref()) as usize,
+                first_ptr,
+                "recycled begin must reuse the existing Box<SimpleTransaction> allocation"
+            );
+            assert_ne!(txn2.txn_generation, first_gen);
+            assert_ne!(txn2.write_epoch(), first_epoch);
+            assert_eq!(txn2.mode, TransactionMode::Concurrent);
+            assert!(!txn2.committed);
+            assert!(!txn2.finished);
+            assert!(!txn2.writes_observed);
+            assert!(txn2.write_set.is_empty());
+            assert!(txn2.freed_pages.is_empty());
+            assert!(txn2.txn_read_cache.borrow().is_empty());
+
+            // Verify staged first-touch pooled write + in-place staged mutation on txn2.
+            let _ = txn2.get_page(&cx, page_no).await.expect("warm cache");
+            let staged_ok = txn2
+                .try_stage_resident_page_and_mutate_sync(&cx, page_no, &mut |bytes| {
+                    assert_eq!(bytes[0], 0x5A);
+                    bytes[1] = 0x77;
+                })
+                .expect("stage resident mutate");
+            assert!(staged_ok, "resident page should stage directly into pooled PageBuf");
+            assert!(matches!(
+                txn2.write_set.get(&page_no).expect("staged entry").backing,
+                StagedPageBacking::Buffered(_)
+            ));
+            let mutated_in_place = txn2.try_mutate_staged_page_bytes_sync(page_no, &mut |bytes| {
+                assert_eq!(bytes[1], 0x77);
+                bytes[2] = 0x88;
+                true
+            });
+            assert!(mutated_in_place, "already-staged page must mutate in place");
+            let mut observed = [0_u8; 3];
+            assert!(
+                txn2.try_visit_resident_page_bytes_sync(&cx, page_no, &mut |bytes| {
+                    observed.copy_from_slice(&bytes[..3]);
+                })
+                .transpose()
+                .expect("visit resident page bytes")
+                .is_some()
+            );
+            assert_eq!(observed, [0x5A, 0x77, 0x88]);
+            txn2.commit(&cx).await.expect("commit txn2");
+            assert!(txn2.prepare_for_recycle());
+
+            let verify = pager_a
+                .begin(&cx, TransactionMode::ReadOnly)
+                .await
+                .expect("verify read");
+            let persisted = verify.get_page(&cx, page_no).await.expect("read persisted");
+            assert_eq!(&persisted.as_bytes()[..3], &[0x5A, 0x77, 0x88]);
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v6_published_arc_recycler_snapshot_slot_and_masked_rwlock() {
+        asupersync::test_utils::run_test(|| async {
+            // 1. PublishedPagerState Arc<[u8]> recycler reuses unique buffers only
+            //    and never mutates any shared clone.
+            let published = PublishedPagerState::new(1, CommitSeq::new(1), JournalMode::Wal, 0);
+            let shared_orig = PageData::from_shared(Arc::<[u8]>::from(vec![0x11_u8; 4096]));
+            let shared_keep = shared_orig.clone();
+            published.recycle_page_data(shared_orig);
+            assert!(
+                published.take_recycled_page_arc(4096).is_none(),
+                "shared PageData must not enter recycler while another clone is live"
+            );
+            assert_eq!(shared_keep.as_bytes()[0], 0x11);
+
+            let unique = PageData::from_shared(Arc::<[u8]>::from(vec![0x22_u8; 4096]));
+            let orig_ptr = unique.as_bytes().as_ptr() as usize;
+            published.recycle_page_data(unique);
+            assert!(
+                published.take_recycled_page_arc(8192).is_none(),
+                "recycler must enforce exact page byte length match"
+            );
+            let pool = Arc::new(PageBufPool::new(PageSize::DEFAULT, 4));
+            let staged = StagedPage::from_bytes(&pool, &vec![0x33_u8; 4096]).expect("stage");
+            let reused = staged.published_page_with_recycler(Some(&published));
+            assert_eq!(
+                reused.as_bytes().as_ptr() as usize,
+                orig_ptr,
+                "staged publication must reuse the recycled unique Arc<[u8]> buffer"
+            );
+            assert_eq!(reused.as_bytes()[0], 0x33);
+            assert_eq!(shared_keep.as_bytes()[0], 0x11);
+
+            // 2. publish_committed_snapshot_into_slot updates in-place when unretained
+            //    and allocates a fresh Arc when a reader retains a clone.
+            let snap0 = PagerCommittedSnapshot {
+                commit_seq: CommitSeq::new(1),
+                db_size: 2,
+                journal_mode: JournalMode::Wal,
+                freelist_count: 0,
+                checkpoint_active: false,
+                writer_active: false,
+                db_file_size_bytes: 8192,
+            };
+            let slot = RwLock::new(Arc::new(snap0));
+            let slot_ptr_before = Arc::as_ptr(&slot.read().unwrap()) as usize;
+            let mut snap1 = snap0;
+            snap1.commit_seq = CommitSeq::new(2);
+            publish_committed_snapshot_into_slot(&slot, snap1);
+            let slot_ptr_in_place = Arc::as_ptr(&slot.read().unwrap()) as usize;
+            assert_eq!(
+                slot_ptr_in_place, slot_ptr_before,
+                "unretained snapshot slot must update in-place via Arc::get_mut"
+            );
+            assert_eq!(slot.read().unwrap().commit_seq, CommitSeq::new(2));
+
+            let retained = Arc::clone(&slot.read().unwrap());
+            let mut snap2 = snap1;
+            snap2.commit_seq = CommitSeq::new(3);
+            publish_committed_snapshot_into_slot(&slot, snap2);
+            let slot_ptr_swapped = Arc::as_ptr(&slot.read().unwrap()) as usize;
+            assert_ne!(
+                slot_ptr_swapped, slot_ptr_in_place,
+                "retained reader snapshot must trigger fresh Arc swap"
+            );
+            assert_eq!(retained.commit_seq, CommitSeq::new(2));
+            assert_eq!(slot.read().unwrap().commit_seq, CommitSeq::new(3));
+
+            // 3. Masked FastAsyncRwLockReadAcquire / FastAsyncRwLockWriteAcquire
+            //    complete immediately without boxing contended futures when uncontended.
+            let rw = AsyncRwLock::new(42_u32);
+            let cx = Cx::new();
+            let _mask = cx.masked();
+            let mut read_fut = async_rwlock_read(&rw, &cx, "l5v6_masked_read");
+            {
+                let guard = (&mut read_fut).await.expect("masked read acquire");
+                assert_eq!(*guard, 42);
+            }
+            assert!(
+                read_fut.contended.is_none(),
+                "uncontended masked read must not box contended future"
+            );
+            let mut write_fut = async_rwlock_write(&rw, &cx, "l5v6_masked_write");
+            {
+                let mut guard = (&mut write_fut).await.expect("masked write acquire");
+                *guard = 99;
+            }
+            assert!(
+                write_fut.contended.is_none(),
+                "uncontended masked write must not box contended future"
+            );
+            assert_eq!(*async_rwlock_read(&rw, &cx, "verify").await.unwrap(), 99);
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v7_sync_begin_and_sole_writer_commit_fallbacks() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let vfs = MemoryVfs::new();
+            let pager = SimplePager::open(vfs, Path::new("/l5v7_sync_fallback.db"), PageSize::DEFAULT)
+                .await
+                .expect("open pager");
+            let mut shell: Option<Box<SimpleTransaction<MemoryVfs>>> = None;
+
+            // MemoryVfs must decline both sync begin and sync sole-writer WAL commit
+            // cleanly (`None`) without mutating transaction state.
+            assert!(
+                pager
+                    .try_begin_boxed_reusing_sync(&cx, TransactionMode::Concurrent, &mut shell)
+                    .is_none(),
+                "MemoryVfs must decline file-backed WAL sync begin"
+            );
+            let mut txn = pager
+                .begin_boxed_reusing(&cx, TransactionMode::Concurrent, &mut shell)
+                .await
+                .expect("async begin");
+            let page_no = txn.allocate_page(&cx).await.expect("allocate");
+            let mut bytes = vec![0_u8; PageSize::DEFAULT.as_usize()];
+            bytes[0] = 0xAB;
+            txn.write_page(&cx, page_no, &bytes)
+                .await
+                .expect("write");
+            assert!(
+                txn.try_commit_sync(&cx).is_none(),
+                "MemoryVfs must decline file-backed WAL sole-writer sync commit"
+            );
+            assert!(
+                !txn.finished && !txn.committed,
+                "declined try_commit_sync must leave transaction untouched for async fallback"
+            );
+            txn.commit(&cx).await.expect("async commit succeeds");
+            let verify = pager
+                .begin(&cx, TransactionMode::ReadOnly)
+                .await
+                .expect("verify begin");
+            let persisted = verify.get_page(&cx, page_no).await.expect("read");
+            assert_eq!(persisted.as_bytes()[0], 0xAB);
+        });
     }
 }

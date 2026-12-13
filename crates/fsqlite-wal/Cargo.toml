@@ -25,6 +25,7 @@ crc32c = { workspace = true }
 blake3 = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
+smallvec = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 asupersync = { workspace = true }

@@ -157,11 +157,7 @@ impl AggregateFunction for AvgFunc {
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        if state.count == 0 {
-            Ok(SqliteValue::Null)
-        } else {
-            Ok(aggregate_float(state.sum.real_total() / state.count as f64))
-        }
+        Ok(state.sum.avg_result(state.count))
     }
 
     fn num_args(&self) -> i32 {
@@ -433,7 +429,13 @@ impl AggregateFunction for AggMinFunc {
 /// State for `sum()`: tracks whether all values are integers, the running
 /// integer sum, and the float sum as fallback.  Uses Kahan compensated
 /// summation for the float path to match C SQLite's precision.
-#[derive(Debug, Clone)]
+///
+/// This is the one SUM / TOTAL / AVG accumulator: an evaluator outside the
+/// aggregate registry (a specialized plan, a fallback evaluator) sums through
+/// it too, so every path keeps stock's exact-integer prefix, its split of
+/// large integers and its handling of an infinite running sum (bd-k303k).
+/// Equality lets a cached sum be compared with a rescan's (bd-44403).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SumState {
     int_sum: i64,
     float_sum: f64,
@@ -443,7 +445,50 @@ pub struct SumState {
     overflowed: bool,
 }
 
+impl Default for SumState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SumState {
+    /// An empty sum: SUM gives NULL, TOTAL 0.0, AVG NULL.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            int_sum: 0,
+            float_sum: 0.0,
+            float_compensation: 0.0,
+            all_integer: true,
+            has_values: false,
+            overflowed: false,
+        }
+    }
+
+    /// The state INTEGER inputs totalling `total` leave when no prefix of them
+    /// overflowed; `None` means no non-NULL input.
+    #[must_use]
+    pub const fn from_exact_integer_sum(total: Option<i64>) -> Self {
+        let mut state = Self::new();
+        if let Some(total) = total {
+            state.int_sum = total;
+            state.has_values = true;
+        }
+        state
+    }
+
+    /// The exact total while every input was an INTEGER and no prefix of them
+    /// overflowed (`Some(0)` before any input); `None` once a REAL input or an
+    /// overflow has made the total approximate.
+    #[must_use]
+    pub const fn exact_integer_sum(&self) -> Option<i64> {
+        if self.all_integer && !self.overflowed {
+            Some(self.int_sum)
+        } else {
+            None
+        }
+    }
+
     /// Return whether a non-NULL input was accumulated. SUM, TOTAL and AVG
     /// share both numeric coercion and the exact-integer prefix; AVG alone
     /// counts inputs, and SUM alone reports an all-integer overflow.
@@ -452,7 +497,7 @@ impl SumState {
     /// them unchanged); only TEXT and BLOB go through that coercion, which
     /// builds an owned value.
     #[inline]
-    pub(crate) fn add_value(&mut self, value: &SqliteValue) -> bool {
+    pub fn add_value(&mut self, value: &SqliteValue) -> bool {
         match *value {
             SqliteValue::Integer(value) => self.add_integer(value),
             SqliteValue::Float(value) => self.add_float(value),
@@ -466,8 +511,9 @@ impl SumState {
         }
     }
 
+    /// Add an INTEGER input (always accumulated; returns `true`).
     #[inline]
-    fn add_integer(&mut self, value: i64) -> bool {
+    pub fn add_integer(&mut self, value: i64) -> bool {
         self.has_values = true;
         if self.all_integer && !self.overflowed {
             if let Some(total) = self.int_sum.checked_add(value) {
@@ -481,8 +527,9 @@ impl SumState {
         true
     }
 
+    /// Add a REAL input; a NaN (which no SQL value holds) is not accumulated.
     #[inline]
-    fn add_float(&mut self, value: f64) -> bool {
+    pub fn add_float(&mut self, value: f64) -> bool {
         if value.is_nan() {
             return false;
         }
@@ -523,7 +570,14 @@ impl SumState {
         }
     }
 
-    pub(crate) fn sum_result(&self) -> Result<SqliteValue> {
+    /// SUM's answer: NULL for no input, the INTEGER while every input was an
+    /// integer (an error if that overflowed), else the REAL, NULL for NaN.
+    ///
+    /// # Errors
+    ///
+    /// `FrankenError::IntegerOverflow` when only integers were added and
+    /// their sum left the i64 range.
+    pub fn sum_result(&self) -> Result<SqliteValue> {
         if !self.has_values {
             return Ok(SqliteValue::Null);
         }
@@ -534,6 +588,23 @@ impl SumState {
             Ok(SqliteValue::Integer(self.int_sum))
         } else {
             Ok(aggregate_float(self.real_total()))
+        }
+    }
+
+    /// TOTAL's answer: the REAL sum (0.0 for no input), NULL for NaN.
+    #[must_use]
+    pub fn total_result(&self) -> SqliteValue {
+        aggregate_float(self.real_total())
+    }
+
+    /// AVG's answer over the `count` inputs `add_value` accepted: NULL for
+    /// none, else the REAL mean, NULL for NaN.
+    #[must_use]
+    pub fn avg_result(&self, count: i64) -> SqliteValue {
+        if count == 0 {
+            SqliteValue::Null
+        } else {
+            aggregate_float(self.real_total() / count as f64)
         }
     }
 
@@ -552,14 +623,7 @@ impl AggregateFunction for SumFunc {
     type State = SumState;
 
     fn initial_state(&self) -> Self::State {
-        SumState {
-            int_sum: 0,
-            float_sum: 0.0,
-            float_compensation: 0.0,
-            all_integer: true,
-            has_values: false,
-            overflowed: false,
-        }
+        SumState::new()
     }
 
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
@@ -621,7 +685,7 @@ impl AggregateFunction for TotalFunc {
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        Ok(aggregate_float(state.sum.real_total()))
+        Ok(state.sum.total_result())
     }
 
     fn num_args(&self) -> i32 {
@@ -1137,6 +1201,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// bd-44403: the results other engine paths read off a `SumState` are the
+    /// built-ins' own: NULL / 0.0 / NULL for no input, a NaN read as NULL by
+    /// all three, and an exact INTEGER prefix that can be rebuilt from its
+    /// total until a REAL input makes it approximate.
+    #[test]
+    fn test_sum_state_results_for_other_engine_paths() {
+        let mut state = SumState::new();
+        assert_eq!(state, SumState::from_exact_integer_sum(None));
+        assert_eq!(state.sum_result().unwrap(), null());
+        assert_eq!(state.total_result(), float(0.0));
+        assert_eq!(state.avg_result(0), null());
+        assert_eq!(state.exact_integer_sum(), Some(0));
+
+        assert!(state.add_value(&int(-7)));
+        assert!(!state.add_value(&null()));
+        assert!(state.add_value(&int(3)));
+        assert_eq!(state.exact_integer_sum(), Some(-4));
+        assert_eq!(state, SumState::from_exact_integer_sum(Some(-4)));
+        assert_eq!(state.sum_result().unwrap(), int(-4));
+        assert_eq!(state.total_result(), float(-4.0));
+        assert_eq!(state.avg_result(2), float(-2.0));
+
+        // 2^53 + 1 then 0.5: the INTEGER is split, so no low bit is lost.
+        let mut split = SumState::from_exact_integer_sum(Some(9_007_199_254_740_993));
+        assert!(split.add_value(&float(0.5)));
+        assert_eq!(split.exact_integer_sum(), None);
+        assert_eq!(split.sum_result().unwrap(), float(9_007_199_254_740_994.0));
+        assert_eq!(split.avg_result(2), float(4_503_599_627_370_497.0));
+
+        // An overflow to an infinity stays one; +Inf with -Inf is NaN: NULL.
+        assert!(state.add_value(&float(1e308)));
+        assert!(state.add_value(&float(1e308)));
+        assert_eq!(state.sum_result().unwrap(), float(f64::INFINITY));
+        assert_eq!(state.total_result(), float(f64::INFINITY));
+        assert!(state.add_value(&float(f64::NEG_INFINITY)));
+        assert_eq!(state.sum_result().unwrap(), null());
+        assert_eq!(state.total_result(), null());
+        assert_eq!(state.avg_result(5), null());
+
+        // An all-INTEGER prefix that overflowed has no exact total.
+        let mut overflowed = SumState::from_exact_integer_sum(Some(i64::MAX));
+        assert!(overflowed.add_value(&int(1)));
+        assert_eq!(overflowed.exact_integer_sum(), None);
+        assert!(overflowed.sum_result().is_err());
     }
 
     /// Run `values` through `function` once by its typed step and once by
