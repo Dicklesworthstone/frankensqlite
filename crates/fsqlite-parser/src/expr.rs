@@ -2567,7 +2567,12 @@ impl<'a> ParseMachine<'a> {
                 build,
             });
         } else {
+            // Stock's `distinct ::= DISTINCT | ALL | .`: `f(ALL x)` is
+            // `f(x)`, for any function, and `count(ALL)` is `count()`.
             build.distinct = self.parser.eat_kind(&TokenKind::KwDistinct);
+            if !build.distinct {
+                self.parser.eat_kind(&TokenKind::KwAll);
+            }
             if self.parser.at_kind(&TokenKind::RightParen) {
                 if build.distinct {
                     return Err(self
@@ -5225,7 +5230,11 @@ impl Parser {
                 (FunctionArgs::List(Vec::new()), false, 0)
             }
         } else {
+            // Stock's `distinct ::= DISTINCT | ALL | .` (see start_function).
             let distinct = self.eat_kind(&TokenKind::KwDistinct);
+            if !distinct {
+                self.eat_kind(&TokenKind::KwAll);
+            }
             let (args, height) = if matches!(self.peek_kind(), TokenKind::RightParen) {
                 if distinct {
                     return Err(self.err_here("DISTINCT requires at least one argument"));
@@ -6396,6 +6405,56 @@ mod tests {
                 expected_height,
                 "cached grammar height mismatch: {sql}"
             );
+        }
+    }
+
+    /// bd-tbnnt: `ALL` before a call's arguments is stock's default
+    /// quantifier (`distinct ::= DISTINCT | ALL | .`); the sqllogictest
+    /// corpus spells 131,167 of its records this way.
+    #[test]
+    fn test_all_before_call_arguments_is_the_default_quantifier() {
+        for (with_all, plain) in [
+            ("avg(ALL col3)", "avg(col3)"),
+            ("AVG ( ALL + col3 )", "AVG(+col3)"),
+            ("abs(ALL -1)", "abs(-1)"),
+            ("max(ALL 1, 2)", "max(1, 2)"),
+            ("count(ALL)", "count()"),
+            (
+                "group_concat(ALL x ORDER BY x DESC)",
+                "group_concat(x ORDER BY x DESC)",
+            ),
+            (
+                "sum(ALL x) FILTER (WHERE x > 1)",
+                "sum(x) FILTER (WHERE x > 1)",
+            ),
+            ("sum(ALL x) OVER ()", "sum(x) OVER ()"),
+        ] {
+            assert_eq!(
+                parse(with_all).to_string(),
+                parse(plain).to_string(),
+                "{with_all}"
+            );
+            assert!(
+                matches!(
+                    parse(with_all),
+                    Expr::FunctionCall {
+                        distinct: false,
+                        ..
+                    }
+                ),
+                "{with_all} is not DISTINCT"
+            );
+            assert_machine_matches_recursive_oracle(with_all);
+        }
+        // Stock rejects each of these.
+        for sql in [
+            "count(ALL *)",
+            "count(DISTINCT ALL x)",
+            "count(ALL DISTINCT x)",
+            "count(ALL ALL x)",
+        ] {
+            assert!(parse_expr(sql).is_err(), "`{sql}` must not parse");
+            assert_machine_matches_recursive_oracle(sql);
         }
     }
 
