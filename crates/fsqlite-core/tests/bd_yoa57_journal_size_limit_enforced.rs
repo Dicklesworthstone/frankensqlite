@@ -25,6 +25,18 @@ async fn scalar_int(conn: &Connection, sql: &str) -> i64 {
     }
 }
 
+/// The connection's `local_checkpoint_count` from `PRAGMA checkpoint_stats`.
+#[cfg(feature = "diagnostic-pragmas")]
+async fn local_checkpoint_count(conn: &Connection) -> Option<SqliteValue> {
+    let stats = conn.query("PRAGMA checkpoint_stats").await.expect("stats");
+    stats
+        .iter()
+        .find(|row| {
+            row.values().first() == Some(&SqliteValue::Text("local_checkpoint_count".into()))
+        })
+        .and_then(|row| row.values().get(1).cloned())
+}
+
 /// Drive `rows` single-row autocommit inserts (each a commit, so the
 /// post-commit adaptive auto-checkpoint runs) into a fresh WAL database at
 /// `path` configured with the given `journal_size_limit`, then return the
@@ -133,6 +145,15 @@ fn bd_5lw60_journal_size_limit_reclaims_wal_during_write_pressure() {
             .await
             .expect("enable autocheckpoint");
 
+        // The write rate is sampled only by commits that run with
+        // autocheckpoint on (since fff95d742 a commit with it off skips the
+        // advisor), so a small commit takes the first sample; the large one
+        // below is then measured against it (bd-5lw60).
+        conn.execute("INSERT INTO t VALUES (0, X'00')")
+            .await
+            .expect("first write-rate sample");
+        let checkpoints_before = local_checkpoint_count(&conn).await;
+
         // One large commit supplies hundreds of frames to the pressure sample,
         // rather than depending on a fast loop of tiny host-timed commits.
         conn.execute("INSERT INTO t VALUES (1, zeroblob(1048576))")
@@ -144,17 +165,11 @@ fn bd_5lw60_journal_size_limit_reclaims_wal_during_write_pressure() {
             pressure_wal > 1024 * 1024,
             "pressure fixture WAL was {pressure_wal}"
         );
-        let stats = conn.query("PRAGMA checkpoint_stats").await.expect("stats");
-        let local_checkpoints = stats
-            .iter()
-            .find(|row| {
-                row.values().first() == Some(&SqliteValue::Text("local_checkpoint_count".into()))
-            })
-            .and_then(|row| row.values().get(1));
         assert_eq!(
-            local_checkpoints,
-            Some(&SqliteValue::Integer(0)),
-            "the unlimited control must exercise write-pressure deferral"
+            local_checkpoint_count(&conn).await,
+            checkpoints_before,
+            "the unlimited control must exercise write-pressure deferral: the large commit \
+             runs no checkpoint"
         );
 
         conn.execute("PRAGMA journal_size_limit=16384")
@@ -191,7 +206,7 @@ fn bd_5lw60_journal_size_limit_reclaims_wal_during_write_pressure() {
             std::fs::metadata(&wal_path).expect("disabled WAL").len() > 1024 * 1024,
             "wal_autocheckpoint=0 must remain disabled with a size cap"
         );
-        assert_eq!(scalar_int(&conn, "SELECT count(*) FROM t").await, 4);
+        assert_eq!(scalar_int(&conn, "SELECT count(*) FROM t").await, 5);
         conn.close().await.expect("close");
 
         // Stock applies the size cap when it reuses a fully checkpointed WAL.
