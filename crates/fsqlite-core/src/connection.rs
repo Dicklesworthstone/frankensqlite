@@ -18867,6 +18867,11 @@ pub struct Connection {
     /// [`Connection::pay_owed_memdb_rows`]); a statement that runs in the VDBE
     /// reads the pager and never pays. Dropped by writes and by BEGIN.
     memdb_rows_owed: Cell<bool>,
+    /// Prepared reads with a file-backed MemDatabase fast-path shape that
+    /// found the mirror's rows unloaded since they were last loaded: the rent
+    /// paid toward the next row rebuild (see
+    /// [`Connection::memdb_row_rebuild_paid_for`], bd-956o7).
+    memdb_row_rebuild_rent: Cell<u64>,
     /// When true, `execute_join_select` reads table data directly from
     /// `self.db` (the MemDatabase) instead of calling `self.query()` which
     /// would go through the pager and return current data.
@@ -20872,6 +20877,7 @@ impl Connection {
             time_travel_materialized: RefCell::new(None),
             memdb_hydrate_at_next_read: Cell::new(false),
             memdb_rows_owed: Cell::new(false),
+            memdb_row_rebuild_rent: Cell::new(0),
             time_travel_active: Cell::new(false),
             time_travel_capture_enabled: Cell::new(true),
             time_travel_commit_delta: RefCell::new(None),
@@ -21708,6 +21714,7 @@ impl Connection {
             time_travel_materialized: RefCell::new(None),
             memdb_hydrate_at_next_read: Cell::new(false),
             memdb_rows_owed: Cell::new(false),
+            memdb_row_rebuild_rent: Cell::new(0),
             time_travel_active: Cell::new(false),
             time_travel_capture_enabled: Cell::new(true),
             time_travel_commit_delta: RefCell::new(None),
@@ -34448,6 +34455,39 @@ impl Connection {
         u64::from(db_size) * u64::from(self.pager.page_size().get()) <= MAX_IMAGE_BYTES
     }
 
+    /// Whether a prepared fast-path read of a file-backed connection may
+    /// rebuild the mirror's rows now, for an image of `db_size` pages
+    /// (bd-956o7, ski rental).
+    ///
+    /// A rebuild decodes every row of the image (about 29 us a page) to serve
+    /// reads that cost about 2 us from the mirror and about 14 us through the
+    /// pager. Rebuilding after every commit made an INSERT before each rowid
+    /// lookup 562x stock; never rebuilding gives the mirror up. So the rows
+    /// are rebuilt once the reads that found them unloaded since their last
+    /// load (`memdb_row_rebuild_rent`) would have paid for it, two reads a
+    /// page, which keeps any mix of reads and writes within about twice the
+    /// better of the two. Images of at most 16 pages rebuild at once (under
+    /// half a millisecond).
+    fn memdb_row_rebuild_paid_for(&self, db_size: u32) -> bool {
+        const FREE_PAGES: u64 = 16;
+        const READS_PER_PAGE: u64 = 2;
+        let rent_due = u64::from(db_size)
+            .saturating_sub(FREE_PAGES)
+            .saturating_mul(READS_PER_PAGE);
+        self.memdb_row_rebuild_rent.get() >= rent_due
+    }
+
+    /// Account one prepared fast-path read: rent accrues while the mirror's
+    /// rows are unloaded and is cleared by a read that finds them loaded.
+    fn note_memdb_row_rebuild_rent(&self) {
+        if self.memdb_rows_loaded.get() {
+            self.memdb_row_rebuild_rent.set(0);
+        } else {
+            self.memdb_row_rebuild_rent
+                .set(self.memdb_row_rebuild_rent.get().saturating_add(1));
+        }
+    }
+
     #[inline]
     fn version_store_ref(&self) -> &Arc<VersionStore> {
         self.version_store
@@ -35398,7 +35438,8 @@ impl Connection {
             MemdbRowHydrationMode::PreparedFastPath => {
                 !self.schema_only_open
                     && (self.pager.is_memory()
-                        || self.file_backed_memdb_hydration_within_budget(snapshot.db_size))
+                        || (self.file_backed_memdb_hydration_within_budget(snapshot.db_size)
+                            && self.memdb_row_rebuild_paid_for(snapshot.db_size)))
             }
         };
         if let Some(publication) = self.cached_autocommit_publication(scenario_id)
@@ -43099,6 +43140,7 @@ impl Connection {
                 MemdbRowHydrationMode::PreparedFastPath,
             )
             .await?;
+        self.note_memdb_row_rebuild_rent();
         stmt.ensure_schema_identity_unchanged_after_local_refresh()?;
         Ok(self.prepared_memdb_query_fast_path_ready(stmt))
     }
@@ -234552,6 +234594,114 @@ mod tests {
                 profile.direct_rowid_lookup_query_hits, 0,
                 "non-rowid predicate must not report the rowid-lookup lane: {profile:?}"
             );
+        });
+    }
+
+    #[test]
+    fn test_file_backed_prepared_read_rebuilds_mirror_rows_only_once_rent_is_paid() {
+        asupersync::test_utils::run_test(|| async {
+            // bd-956o7: after a commit, a prepared rowid lookup on a
+            // file-backed connection rebuilt the whole row mirror before
+            // answering (562x stock for INSERT-then-lookup). The rebuild now
+            // waits until (pages - 16) * 2 reads found the rows unloaded; those
+            // reads run pager-backed and must still see every commit.
+            let dir = tempfile::TempDir::new().unwrap();
+            let pad = "r".repeat(200);
+
+            let big_path = dir.path().join("rent-big.db");
+            let conn = Connection::open(big_path.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            conn.execute("PRAGMA journal_mode=WAL;").await.unwrap();
+            conn.execute("CREATE TABLE rent_t (id INTEGER PRIMARY KEY, b TEXT);")
+                .await
+                .unwrap();
+            conn.execute("BEGIN;").await.unwrap();
+            for id in 1..=800 {
+                conn.execute(&format!("INSERT INTO rent_t VALUES ({id}, '{pad}');"))
+                    .await
+                    .unwrap();
+            }
+            conn.execute("COMMIT;").await.unwrap();
+            let stmt = conn
+                .prepare("SELECT b FROM rent_t WHERE id = ?1;")
+                .await
+                .unwrap();
+            assert!(matches!(
+                stmt.prepared_query_fast_path.as_ref(),
+                Some(&super::PreparedQueryFastPath::SimpleProjectedRowidLookup { .. })
+            ));
+
+            conn.execute("INSERT INTO rent_t VALUES (801, 'fresh');")
+                .await
+                .unwrap();
+            let pages = conn.query_row("PRAGMA page_count;").await.unwrap();
+            let pages = match row_values(&pages)[0] {
+                SqliteValue::Integer(pages) => u64::try_from(pages).unwrap(),
+                ref other => panic!("page_count: {other:?}"),
+            };
+            assert!(pages > 30, "the image must be past the free pages: {pages}");
+            let rent_due = (pages - 16) * 2;
+
+            // The read that pays the last of the rent rebuilds the rows (in
+            // the prepared read's own refresh, after its fast-path check found
+            // them unloaded); the next read finds them loaded and clears it.
+            for read in 1..=rent_due + 1 {
+                let id = i64::try_from(read % 801).unwrap() + 1;
+                let rows = stmt
+                    .query_with_params(&[SqliteValue::Integer(id)])
+                    .await
+                    .unwrap();
+                let expected = if id == 801 { "fresh" } else { pad.as_str() };
+                assert_eq!(
+                    rows.iter().map(row_values).collect::<Vec<_>>(),
+                    vec![vec![SqliteValue::Text(expected.into())]],
+                    "read {read} of id {id}"
+                );
+                let expected_state = match read.cmp(&rent_due) {
+                    std::cmp::Ordering::Less => (false, read),
+                    std::cmp::Ordering::Equal => (true, read),
+                    std::cmp::Ordering::Greater => (true, 0),
+                };
+                assert_eq!(
+                    (conn.memdb_rows_loaded.get(), conn.memdb_row_rebuild_rent.get()),
+                    expected_state,
+                    "mirror rows loaded and rent after read {read}; rent due {rent_due}"
+                );
+            }
+
+            // Control: an image within the free pages rebuilds at the first
+            // read after a write.
+            let small_path = dir.path().join("rent-small.db");
+            let small = Connection::open(small_path.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            small.execute("PRAGMA journal_mode=WAL;").await.unwrap();
+            small
+                .execute("CREATE TABLE rent_s (id INTEGER PRIMARY KEY, b TEXT);")
+                .await
+                .unwrap();
+            small
+                .execute("INSERT INTO rent_s VALUES (1, 'one'), (2, 'two');")
+                .await
+                .unwrap();
+            let small_stmt = small
+                .prepare("SELECT b FROM rent_s WHERE id = ?1;")
+                .await
+                .unwrap();
+            small
+                .execute("INSERT INTO rent_s VALUES (3, 'three');")
+                .await
+                .unwrap();
+            let rows = small_stmt
+                .query_with_params(&[SqliteValue::Integer(3)])
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.iter().map(row_values).collect::<Vec<_>>(),
+                vec![vec![SqliteValue::Text("three".into())]]
+            );
+            assert!(small.memdb_rows_loaded.get());
         });
     }
 
