@@ -94,6 +94,25 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-13 - KEPT as a correctness fix, small cost (LANDED a79abd697; bd-n38h3: L3's peer size floor is taken before the append gate only under this pager's own refreshed header; mt-mvcc-bench B/A 0.94-1.01, stock 3.54.1 live in every run, every row still loses [x0.29-0.50]: MAINTENANCE)
+
+- Target: bd-w4pr1.7 L3 (7e6417520) let a flusher take a peer's published durable size floor and skip its own
+  pre-gate floor read. That read is what rebinds the WAL handle to a peer's newer WAL generation, so the
+  relocation and page-1 reads before the append gate hit `native_wal_path_mismatch` and returned BusyRecovery:
+  10 of 18 `bd_emim5_disjoint_growers` keepers red on main (bisect: efc0b048e 18/18, 7e6417520 8/18).
+- Change (`crates/fsqlite-pager/src/pager.rs`): before the gate a peer's floor stands in for the own floor only
+  when its shm header equals `wal_refresh_signature.shm_header`; under the gate (handle already bound by the
+  preflight) the peer floor is still taken on header equality alone, as L3 did.
+- Evidence: keepers emim5 18/18, ih8ak 2/2; gate (bf960b2b2 + fix, debug) pager lib 1190/0, 138 core targets
+  988 passed / 6 failed, all 6 red at bf960b2b2 without the fix (see the commit message).
+- Cost: mt-mvcc-bench one row per transaction, 5 alternating rounds, ELFs 9b2980e464229039 (A, bf960b2b2) and
+  52f91cc495698abd (B), thinkstation1, governor performance, load ~11, stock live. B/A median fsqlite writes/s:
+  separate tables 2/4/8 writers 1.006 / 0.989 / 0.939; one shared table 0.979 / 0.993 / 0.998. The 8-writer
+  separate rounds overlap (A 18.5k-20.8k, B 18.4k-23.2k). Log: /data/tmp/fsq_work/ab_n38h3.log.
+- Retry condition: L3's full pre-gate saving comes back only if the WAL handle can be rebound to the peer's
+  generation without the floor read (a cheap generation check before the relocation reads), not by trusting
+  a peer floor whose header this pager has not seen.
+
 ## 2026-12-13 - KEPT, prediction missed (LANDED e1d296e72; bd-w4pr1.13.11.1: ORDER BY ... LIMIT n over a rowid-table scan runs on several cores; order_by_text_limit10 1.75x -> 0.61x stock 3.54.1 live, order_by_int_limit100 1.81x -> 0.37x)
 
 - Target: a bounded-sorter scan (`SELECT ... FROM t [WHERE ...] ORDER BY keys LIMIT n`, BINARY keys, plain
