@@ -94,6 +94,37 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-13 - KEPT (LANDED 6d850234e; bd-w4pr1.13.11.2: :memory: databases run the parallel scans on their committed image; 200k rows filtered aggregate x5 91 -> 10 ms and top-N x5 76 -> 10 ms, stock 3.54.1 live 33.3 / 34.4 ms: WIN x3.3 / x3.4; count(*) 581 -> 176 us, stock 23 us: still x7.5 stock)
+
+- Target: a private `:memory:` database never reached the bd-w4pr1.13.11 parallel count, aggregate or top-N:
+  `SimpleTransaction::snapshot_page_reader` required WAL mode and an OS-file positional reader. Touched:
+  `crates/fsqlite-vfs/src/memory.rs` (MemoryFileReader: a write generation fails every read once any handle
+  writes, batch-writes or truncates; offered only to a file's one open handle), `crates/fsqlite-pager/src/
+  snapshot_reader.rs` (DbImage File / Memory), `crates/fsqlite-pager/src/pager.rs` (memory reader unless a
+  retained commit's flush is deferred, counted by DeferredMemoryPages across retained transactions and
+  detached exits, or a commit was published after the transaction bound its snapshot),
+  `crates/fsqlite-vdbe/src/engine.rs` (count of a memory image on the statement's own thread), keepers in
+  `crates/fsqlite-core/tests/bd_w4pr1_13_11_parallel_scan_oracle.rs` and the pager/vfs unit tests.
+- v1 also sent count(*) of a memory image to 8 threads: wall 587 -> 687 us at 6x the CPU (7 thread spawns per
+  statement, every page copied under the file's one lock). v2 counts a memory image on the statement's own
+  thread at every worker count: 176 us (count200 per statement, 5 rounds). Kept as v2, per the salvage rule.
+- Arms: base b9607cfde69f780c (trunc d1d55aa7c), cand 3253263201c11660 (that tree + this change), stock
+  d4b2b9543e3a000b, release-perf CLI, thinkstation1, governor performance, load 8.6-10.6, 64 CPUs, default
+  fsqlite.parallel_workers 8, 11 interleaved rounds, answers equal stock in every row. Observed threads:
+  base 1 clone3 over setup + 15 scans, cand 71. `:memory:` 200k rows: filtered aggregate x5 base 91 ms, cand
+  10 ms, stock 33.3 ms; top-N x5 76 / 10 / 34.4 ms; count(*) 581 / 176 / 23.3 us. mem_script (insert, DDL,
+  scan, GROUP BY, JOIN, UPDATE, DELETE, final aggregate) 233 -> 213.4 ms, stock 145.5 ms (x1.47): the
+  predicted 20 ms gain came out at 19.6 ms. File rows (WAL /dev/shm, 15 scans) wall 0.994; callgrind Ir
+  1,138,827,458 -> 1,138,799,104 at 8 workers and 2,278,429,205 -> 2,278,387,938 at 1 worker.
+- Found on the way: an unfiltered `SELECT count(*), sum(a) FROM t` stays serial on file and memory alike
+  (13-14 ms against stock 5.7 ms): its codegen emits Count plus a SUM loop and attaches no plan. Filed as
+  bd-y9frs.
+- Remaining `:memory:` losses in mem_script: CREATE TABLE after the bulk insert 8 ms vs 0.1 ms (the GH#494
+  time-travel capture reads every page), JOIN x2.1, UPDATE x2.1, DELETE x1.9, INSERT x1.5.
+- Retry condition: more threads for a memory image's count only with page reads that skip the copy and the
+  lock (a shared read guard over the file's bytes, or the pager's own cached pages), measured against the
+  176 us one-thread walk, not the 581 us cursor.
+
 ## 2026-12-13 - KEPT (LANDED c06db92c2; bd-gixsh: a comma join with no lookup chain runs as VDBE nested loops with scan levels; k08 2.0 s / 1.6 GB -> 0.04 s / 29 MB, stock 3.54.1 live 0.01 s / 7.8 MB: still x3-4 stock; select5.test 732 queries 1.14 s vs stock 0.27 s, main did not finish in 10 GiB)
 
 - Target: an inner/comma join of 3+ tables with no order that reaches every table by a lookup went to the
