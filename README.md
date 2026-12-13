@@ -1567,9 +1567,15 @@ used throughout the test suite is the SQLite bundled with `rusqlite`
 differently the engine follows 3.53 (for example 5e1d39431, subquery `ORDER BY`
 resolving outer columns). Most parity evidence lives in the integration tests
 under `crates/fsqlite-core/tests/`, `crates/fsqlite-e2e/tests/` and
-`crates/fsqlite/tests/` that compare against that oracle; the SQL Logic Test
-corpus under `conformance/slt/` is still a single smoke file. Not every one of
-those targets is run for every release (GitHub Actions is off; see AGENTS.md).
+`crates/fsqlite/tests/` that compare against that oracle. The public sqllogictest
+corpus (622 files, 5.93M records) runs against that oracle, live, with
+`slt_differential_runner`. On 2026-12-13 every record on which both engines
+answered matched, apart from 9 that differ only in the sign of a REAL zero
+(bd-xth2k). Two files (select4, select5) stopped at the 2 GiB cap, because
+fsqlite joins many tables in the written order (bd-9nh8k). The artifact and the
+command that reproduces it are in `docs/progress/bd-tbnnt-slt-differential.md`.
+Not every one of these targets is run for every release (GitHub Actions is off;
+see AGENTS.md).
 The conformance target covers:
 
 The runtime file-format surface covers encoding=1/UTF-8 plus encodings 2/3
