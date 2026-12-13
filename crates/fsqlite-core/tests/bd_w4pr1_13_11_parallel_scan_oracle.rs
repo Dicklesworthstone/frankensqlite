@@ -20,6 +20,13 @@
 //! rowid order (and one that only rowid order keeps in range), the rowid
 //! alias, rows ALTER TABLE left short, payloads on overflow pages, and the
 //! shapes that must stay serial.
+//!
+//! A third, `SELECT cols FROM t [WHERE ...] ORDER BY keys LIMIT n`
+//! (bd-w4pr1.13.11.1), fills the bounded sorter from the threads' runs. Its
+//! tests are mostly about ties: the serial sorter keeps the earlier of two
+//! rows with equal keys and emits equal keys in scan order, so a parallel
+//! top-N that merges runs without the rowid tie-break returns other rows, or
+//! the same rows in another order, on tables where most keys repeat.
 
 use fsqlite_btree::snapshot_walk::{
     SNAPSHOT_COUNT_MIN_LEAF_PAGES, SerialReason, SnapshotCountRecord, WalkRecord,
@@ -968,6 +975,293 @@ fn parallel_aggregate_reads_one_committed_snapshot_while_a_writer_commits() {
                 }
             }
             assert!(parallel_runs > 0, "no aggregate ran in parallel");
+        }
+    });
+    writer.join().expect("writer thread");
+}
+
+/// `t(id, a, b, c)` with `rows` rows: `a` repeats every 1,000 rows (so about
+/// `rows / 1000` rows share each value) and is NULL on every 97th row, `b` is
+/// a short text, `c` a REAL.
+async fn top_n_table(f: &Connection, r: &rusqlite::Connection, rows: i64) {
+    both(f, r, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL);").await;
+    both(
+        f,
+        r,
+        &format!(
+            "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < {rows}) \
+             INSERT INTO t SELECT x, CASE WHEN x % 97 = 0 THEN NULL ELSE (x * 7919) % 1000 END, \
+               'row-' || (x % 5000), x * 1.5 FROM s;"
+        ),
+    )
+    .await;
+}
+
+#[test]
+fn parallel_top_n_matches_stock_and_keeps_ties_in_scan_order() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "top_n.db").await;
+        top_n_table(&f, &r, 80_000).await;
+        for sql in [
+            // ASC puts the ~800 NULLs first: every kept row ties on its key.
+            "SELECT id, a FROM t ORDER BY a LIMIT 10;",
+            "SELECT id, a FROM t ORDER BY a LIMIT 10 OFFSET 795;",
+            "SELECT * FROM t ORDER BY a DESC LIMIT 25;",
+            // 80 rows per value of `a`: the cut falls inside a run of ties.
+            "SELECT id, a FROM t WHERE a IS NOT NULL ORDER BY a LIMIT 1000;",
+            "SELECT a, id FROM t ORDER BY a NULLS LAST LIMIT 30;",
+            "SELECT a, b FROM t ORDER BY a DESC NULLS FIRST LIMIT 900;",
+            "SELECT b, a FROM t ORDER BY a, b DESC LIMIT 100;",
+            "SELECT b, id FROM t WHERE a > 500 ORDER BY b LIMIT 50;",
+            "SELECT id FROM t ORDER BY c DESC LIMIT 7;",
+            "SELECT a AS k, id FROM t ORDER BY k DESC LIMIT 12;",
+            "SELECT id, a FROM t ORDER BY 2, 1 DESC LIMIT 40;",
+            "SELECT rowid, a FROM t ORDER BY a DESC, rowid DESC LIMIT 20;",
+            "SELECT id FROM t ORDER BY a LIMIT 1000 OFFSET 24;",
+            "SELECT id, b FROM t WHERE a = 7 OR a IS NULL ORDER BY b DESC LIMIT 64;",
+            // Fewer rows match than the LIMIT keeps, and none at all.
+            "SELECT id, b FROM t WHERE a = 7 ORDER BY b LIMIT 1000;",
+            "SELECT id FROM t WHERE a > 5000 ORDER BY a LIMIT 10;",
+            // The user-shape scorecard's row: the top-N inside a FROM subquery.
+            "SELECT count(*), sum(id) FROM (SELECT id FROM t ORDER BY b DESC LIMIT 10);",
+        ] {
+            let threads = same_at_every_worker_count(&f, &r, sql).await;
+            assert!(took_parallel_path(threads), "`{sql}` did not run in parallel: {threads:?}");
+        }
+        // A bound LIMIT is read from its register when the scan starts.
+        let sql = "SELECT id, a FROM t ORDER BY a DESC, id LIMIT ?1;";
+        for limit in [0_i64, 1, 33, 1024] {
+            let expected = stock(&r, &sql.replace("?1", &limit.to_string()));
+            for workers in WORKERS {
+                set_workers(&f, workers).await;
+                let _ = take_last_parallel_walk();
+                let rows: Vec<Vec<String>> = f
+                    .query_with_params(sql, &[SqliteValue::Integer(limit)])
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.values().iter().map(render).collect())
+                    .collect();
+                assert_eq!(rows, expected, "workers={workers} LIMIT {limit}");
+                let record = take_last_parallel_walk();
+                if workers == 1 || limit == 0 {
+                    assert_eq!(record, None, "workers={workers} LIMIT {limit}");
+                } else if workers == 8 {
+                    assert!(took_parallel_path(record), "LIMIT {limit}: {record:?}");
+                }
+            }
+        }
+        // LIMIT 0 keeps nothing; a LIMIT over the cap, a collation, DISTINCT,
+        // an expression key or result column, and no LIMIT at all stay serial.
+        for sql in [
+            "SELECT id FROM t ORDER BY a LIMIT 0;",
+            "SELECT id, a FROM t ORDER BY a LIMIT 1025;",
+            "SELECT id FROM t ORDER BY a LIMIT 1000 OFFSET 25;",
+            "SELECT id, b FROM t ORDER BY b COLLATE NOCASE LIMIT 10;",
+            "SELECT DISTINCT a FROM t ORDER BY a LIMIT 10;",
+            "SELECT id FROM t ORDER BY a + 1 LIMIT 10;",
+            "SELECT a * 2, id FROM t ORDER BY a LIMIT 10;",
+            "SELECT id, a FROM t WHERE a < 3 ORDER BY a;",
+        ] {
+            let threads = same_at_every_worker_count(&f, &r, sql).await;
+            assert_eq!(threads, None, "`{sql}`");
+        }
+    });
+}
+
+#[test]
+fn parallel_top_n_orders_mixed_storage_classes_as_the_sorter_does() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "top_n_types.db").await;
+        // `v` has no affinity and holds every storage class; `x` is REAL, so
+        // its integral values are stored as integers and read back as REALs.
+        both(&f, &r, "CREATE TABLE m(id INTEGER PRIMARY KEY, v, x REAL);").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 40000) \
+             INSERT INTO m SELECT i, \
+               CASE i % 6 WHEN 0 THEN i % 50 WHEN 1 THEN (i % 50) * 0.5 WHEN 2 THEN 'v' || (i % 40) \
+                 WHEN 3 THEN x'00ff' WHEN 4 THEN NULL ELSE '' || (i % 100) END, \
+               CASE i % 3 WHEN 0 THEN i % 70 ELSE (i % 70) + 0.25 END \
+             FROM q;",
+        )
+        .await;
+        for sql in [
+            "SELECT id, v FROM m ORDER BY v LIMIT 200;",
+            "SELECT id, v FROM m ORDER BY v DESC LIMIT 200;",
+            "SELECT v, id FROM m WHERE v > 10 ORDER BY v LIMIT 150;",
+            "SELECT v, id FROM m WHERE v < 'v2' ORDER BY v DESC LIMIT 150;",
+            "SELECT id, x FROM m ORDER BY x LIMIT 90;",
+            "SELECT x, v FROM m ORDER BY x DESC, v LIMIT 300;",
+        ] {
+            let threads = same_at_every_worker_count(&f, &r, sql).await;
+            assert!(took_parallel_path(threads), "`{sql}` did not run in parallel: {threads:?}");
+        }
+    });
+}
+
+#[test]
+fn parallel_top_n_reads_aliases_short_rows_and_overflow_payloads() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "top_n_layout.db").await;
+        // `b` spills onto overflow pages and differs only in length; `a` is
+        // stored after it.
+        both(&f, &r, "CREATE TABLE p(id INTEGER PRIMARY KEY, b TEXT, a INTEGER);").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 6000) \
+             INSERT INTO p SELECT i * 3, replace(hex(zeroblob(1500 + i % 1000)), '0', 'x'), \
+               i % 97 FROM q;",
+        )
+        .await;
+        both(&f, &r, "ALTER TABLE p ADD COLUMN z INTEGER DEFAULT 7;").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 6001 UNION ALL SELECT i + 1 FROM q WHERE i < 6500) \
+             INSERT INTO p SELECT i * 3, 'short', i % 97, i % 5 FROM q;",
+        )
+        .await;
+        for sql in [
+            "SELECT id FROM p ORDER BY b DESC LIMIT 20;",
+            "SELECT id, a FROM p ORDER BY a DESC, b LIMIT 50;",
+            // Short rows read z's default 7; stored z runs 0..=4.
+            "SELECT id, z FROM p ORDER BY z DESC LIMIT 40;",
+            "SELECT z, id FROM p WHERE a > 90 ORDER BY z LIMIT 40;",
+            "SELECT id, a FROM p ORDER BY id DESC LIMIT 5;",
+        ] {
+            same_at_every_worker_count(&f, &r, sql).await;
+        }
+        for sql in [
+            "SELECT id FROM p ORDER BY b DESC LIMIT 20;",
+            "SELECT id, z FROM p ORDER BY z DESC LIMIT 40;",
+        ] {
+            let threads = same_at_every_worker_count(&f, &r, sql).await;
+            assert!(took_parallel_path(threads), "`{sql}` did not run in parallel: {threads:?}");
+        }
+    });
+}
+
+#[test]
+fn parallel_top_n_declines_without_rowid_and_inside_transactions() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "top_n_decline.db").await;
+        both(&f, &r, "CREATE TABLE w(k INTEGER PRIMARY KEY, a INTEGER) WITHOUT ROWID;").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 30000) \
+             INSERT INTO w SELECT i, i % 1000 FROM q;",
+        )
+        .await;
+        top_n_table(&f, &r, 40_000).await;
+        let threads =
+            same_at_every_worker_count(&f, &r, "SELECT k, a FROM w ORDER BY a LIMIT 10;").await;
+        assert_eq!(threads, None);
+        // Explicit transaction: serial, and it sees its own writes.
+        set_workers(&f, 8).await;
+        both(&f, &r, "BEGIN;").await;
+        both(&f, &r, "UPDATE t SET a = -1 WHERE id % 1000 = 3;").await;
+        let sql = "SELECT id, a FROM t ORDER BY a LIMIT 50;";
+        let _ = take_last_parallel_walk();
+        assert_eq!(frank_result(&f, sql).await, stock_result(&r, sql));
+        assert_eq!(take_last_parallel_walk(), None);
+        both(&f, &r, "COMMIT;").await;
+        assert!(took_parallel_path(same_at_every_worker_count(&f, &r, sql).await));
+        // EXPLAIN is the serial program whatever the worker count.
+        set_workers(&f, 1).await;
+        let serial = frank(&f, &format!("EXPLAIN {sql}")).await;
+        set_workers(&f, 8).await;
+        assert_eq!(frank(&f, &format!("EXPLAIN {sql}")).await, serial);
+        // An application function anywhere in the registry: serial.
+        f.register_deterministic_scalar_function(Twice);
+        assert_eq!(same_at_every_worker_count(&f, &r, sql).await, None);
+    });
+}
+
+#[test]
+fn parallel_top_n_reads_one_committed_snapshot_while_a_writer_commits() {
+    const BASE: i64 = 30_000;
+    const BATCH: i64 = 100;
+    const BATCHES: i64 = 9;
+    const LIMIT: usize = 1000;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("top_n_race.db").to_str().unwrap().to_owned();
+    asupersync::test_utils::run_test(|| {
+        let path = path.clone();
+        async move {
+            let f = Connection::open(&path).await.unwrap();
+            f.execute("PRAGMA journal_mode = WAL;").await.unwrap();
+            f.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT);")
+                .await
+                .unwrap();
+            f.execute(&fill("t", BASE)).await.unwrap();
+        }
+    });
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        asupersync::test_utils::run_test(|| {
+            let path = writer_path.clone();
+            async move {
+                let w = Connection::open(&path).await.unwrap();
+                for batch in 0..BATCHES {
+                    let first = BASE + batch * BATCH + 1;
+                    let last = first + BATCH - 1;
+                    // Every row of a batch has a = -1, below every base row:
+                    // a committed batch puts exactly BATCH more of them first.
+                    w.execute(&format!(
+                        "WITH RECURSIVE c(x) AS (SELECT {first} UNION ALL SELECT x + 1 FROM c \
+                         WHERE x < {last}) INSERT INTO t SELECT x, -1, 'w' FROM c;"
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+    });
+    asupersync::test_utils::run_test(|| {
+        let path = path.clone();
+        async move {
+            let f = Connection::open(&path).await.unwrap();
+            set_workers(&f, 4).await;
+            // The base rows in (a, id) order, as `fill` wrote them.
+            let mut base: Vec<(i64, i64)> = (1..=BASE).map(|id| ((id * 7919) % 1000, id)).collect();
+            base.sort_unstable();
+            let batch = usize::try_from(BATCH).unwrap();
+            let mut parallel_runs = 0_usize;
+            let mut previous = 0;
+            for _ in 0..60 {
+                let rows = f
+                    .query(&format!("SELECT a, id FROM t ORDER BY a LIMIT {LIMIT};"))
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), LIMIT);
+                let keys: Vec<(i64, i64)> = rows
+                    .iter()
+                    .map(|row| match (&row.values()[0], &row.values()[1]) {
+                        (SqliteValue::Integer(a), SqliteValue::Integer(id)) => (*a, *id),
+                        other => panic!("not two integers: {other:?}"),
+                    })
+                    .collect();
+                // Equal keys come out in scan (rowid) order.
+                assert!(keys.windows(2).all(|w| w[0] < w[1]), "rows out of (a, id) order");
+                let written = keys.iter().filter(|(a, _)| *a == -1).count();
+                assert_eq!(written % batch, 0, "partial batch visible: {written}");
+                assert!(written >= previous, "batches went back from {previous} to {written}");
+                previous = written;
+                // The rest are the base rows that come first.
+                assert_eq!(keys[written..], base[..LIMIT - written]);
+                if matches!(take_last_parallel_walk(), Some(WalkRecord::Ran { .. })) {
+                    parallel_runs += 1;
+                }
+            }
+            assert!(parallel_runs > 0, "no top-N ran in parallel");
         }
     });
     writer.join().expect("writer thread");

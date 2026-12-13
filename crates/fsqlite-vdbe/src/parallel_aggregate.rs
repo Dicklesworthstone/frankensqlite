@@ -18,6 +18,15 @@
 //! integer (REAL and coerced TEXT sums depend on addition order), a record the
 //! threads cannot parse (the serial path then reports it), a database whose
 //! text is not UTF-8.
+//!
+//! The same walk runs `SELECT cols FROM t [WHERE ...] ORDER BY keys LIMIT n`
+//! (bd-w4pr1.13.11.1) when codegen attaches a [`ParallelTopNPlan`]: each run
+//! of subtrees keeps the `n` rows the program's bounded sorter would keep
+//! from it (first by the keys, ties to the lower rowid), the runs' rows are
+//! merged into the `n` that come first overall, and the engine builds and
+//! inserts each one's record with the program's own `MakeRecord` and
+//! `SorterInsert`, in rowid order, before continuing after the scan. The
+//! sorter then holds exactly the rows the serial loop would have left in it.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -117,6 +126,40 @@ pub struct ParallelAggregatePlan {
     pub aggregates: Vec<ParallelAggregate>,
     pub filter: Option<ScanPredicate>,
 }
+
+/// What codegen proved about one `SELECT ... FROM t [WHERE ...] ORDER BY ...
+/// LIMIT n` full scan into a bounded sorter (bd-w4pr1.13.11.1): every sort
+/// key and result column a column (or the rowid) of this rowid table, read as
+/// the serial `Column` opcode reads it, every key BINARY, and the WHERE one
+/// [`ScanPredicate`]. The engine checks the program still has this shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParallelTopNPlan {
+    /// Cursor and root page of the program's `OpenRead` at `open_addr`. The
+    /// `Rewind` right after it leaves the loop for `scan_done_addr`, whose
+    /// `Close` ends the scan.
+    pub cursor: i32,
+    pub root_page: i32,
+    pub open_addr: usize,
+    pub scan_done_addr: usize,
+    /// The bounded sorter the loop fills. The `MakeRecord` at
+    /// `make_record_addr` builds each row's record from `record.len()`
+    /// registers starting at `record_reg`, and the `SorterInsert` right after
+    /// it inserts the record.
+    pub sorter_cursor: i32,
+    pub make_record_addr: usize,
+    pub record_reg: i32,
+    /// The plan column each record register holds; the first `key_count`
+    /// are the sort keys.
+    pub record: Vec<usize>,
+    pub key_count: usize,
+    /// The columns the plan reads, each decoded at most once per row.
+    pub columns: Vec<ScanColumn>,
+    pub filter: Option<ScanPredicate>,
+}
+
+/// The largest LIMIT (plus OFFSET) a parallel top-N takes. Each run of
+/// subtrees keeps up to that many rows, so a larger one stays serial.
+pub const PARALLEL_TOP_N_MAX_LIMIT: usize = 1024;
 
 /// How the scanned table stores its rows, as the storage cursor knows it.
 #[derive(Debug, Clone)]
@@ -285,6 +328,22 @@ struct RowScratch {
     overflow: SnapshotPageBuf,
 }
 
+impl RowScratch {
+    /// Scratch for rows read through `reader` whose plan columns come from
+    /// `sources`.
+    fn new(sources: &[ColumnSource], reader: &SnapshotPageReader) -> Self {
+        Self {
+            layout: RecordColumnTable::default(),
+            sources: sources.to_vec(),
+            cells: vec![None; sources.len()],
+            wide: vec![SqliteValue::Null; sources.len()],
+            includes_rowid_alias: None,
+            payload: Vec::new(),
+            overflow: reader.new_buffer(),
+        }
+    }
+}
+
 /// Run `plan` over the table b-tree rooted at `root` on `workers` threads.
 /// `Ok(None)`: the plan declined or `stop` stopped it; run the serial loop.
 pub fn run_parallel_aggregate(
@@ -310,15 +369,7 @@ pub fn run_parallel_aggregate(
         .collect();
     let outcome = walk.run(
         &split,
-        || RowScratch {
-            layout: RecordColumnTable::default(),
-            sources: sources.clone(),
-            cells: vec![None; plan.columns.len()],
-            wide: vec![SqliteValue::Null; plan.columns.len()],
-            includes_rowid_alias: None,
-            payload: Vec::new(),
-            overflow: reader.new_buffer(),
-        },
+        || RowScratch::new(&sources, reader),
         || plan.aggregates.iter().map(|&agg| AggState::new(agg)).collect::<Vec<_>>(),
         |scratch, states, leaf| scan_leaf(plan, shape, reader, usable_size, scratch, states, leaf),
     )?;
@@ -341,6 +392,153 @@ pub fn run_parallel_aggregate(
         .map(Some)
 }
 
+/// A row a top-N run keeps: its rowid and its record's values.
+struct KeptRow {
+    rowid: i64,
+    values: Vec<SqliteValue>,
+}
+
+/// How `a` and `b` order in the bounded sorter: by the `key_count` sort keys,
+/// `key_order(k, ..)` ordering key `k` as the sorter orders it, then by rowid,
+/// which is the order the serial loop inserts them in (the sorter keeps the
+/// earlier of two rows with equal keys).
+fn kept_order(
+    key_count: usize,
+    key_order: &(dyn Fn(usize, &SqliteValue, &SqliteValue) -> Ordering + Sync),
+    a: &KeptRow,
+    b: &KeptRow,
+) -> Ordering {
+    (0..key_count)
+        .map(|k| key_order(k, &a.values[k], &b.values[k]))
+        .find(|ord| *ord != Ordering::Equal)
+        .unwrap_or_else(|| a.rowid.cmp(&b.rowid))
+}
+
+/// Run `plan` over the table b-tree rooted at `root` on `workers` threads,
+/// keeping the `limit` rows the bounded sorter would keep: the first by the
+/// sort keys, ties going to the lower rowid. `Ok(Some(rows))` holds their
+/// record values in rowid order, the order the serial loop would have
+/// inserted them in. `Ok(None)`: the plan does not take this `limit`, or
+/// the walk did not run or was stopped; run the serial loop.
+#[allow(clippy::too_many_arguments)]
+pub fn run_parallel_top_n(
+    plan: &ParallelTopNPlan,
+    shape: &TableShape,
+    reader: &SnapshotPageReader,
+    root: PageNumber,
+    usable_size: u32,
+    workers: usize,
+    limit: usize,
+    key_order: &(dyn Fn(usize, &SqliteValue, &SqliteValue) -> Ordering + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<Vec<SqliteValue>>>> {
+    if limit == 0 || limit > PARALLEL_TOP_N_MAX_LIMIT || plan.key_count > plan.record.len() {
+        return Ok(None);
+    }
+    let split = split_subtrees(reader, root, usable_size, workers.saturating_mul(4))?;
+    let walk = ParallelWalk {
+        reader,
+        usable_size,
+        workers,
+        stop,
+    };
+    let sources: Vec<ColumnSource> = plan
+        .columns
+        .iter()
+        .map(|&column| ColumnSource::resolve(column, shape))
+        .collect();
+    let outcome = walk.run(
+        &split,
+        || RowScratch::new(&sources, reader),
+        Vec::<KeptRow>::new,
+        |scratch, heap, leaf| {
+            for_each_leaf_row(plan.filter.as_ref(), shape, reader, usable_size, scratch, leaf, |row| {
+                offer_row(plan, limit, key_order, heap, row)
+            })
+        },
+    )?;
+    let WalkOutcome::Done(runs) = outcome else {
+        return Ok(None);
+    };
+    let mut kept: Vec<KeptRow> = runs.into_iter().flat_map(|(heap, _)| heap).collect();
+    kept.sort_by(|a, b| kept_order(plan.key_count, key_order, a, b));
+    kept.truncate(limit);
+    kept.sort_by_key(|row| row.rowid);
+    Ok(Some(kept.into_iter().map(|row| row.values).collect()))
+}
+
+/// Offer `row` to one run's kept rows, a max-heap (by [`kept_order`]) of at
+/// most `limit` rows whose root is the row a better one replaces. A full
+/// heap compares the root with the row's keys alone, decoding no more of
+/// them than it must, and builds the row's values only to keep it.
+fn offer_row(
+    plan: &ParallelTopNPlan,
+    limit: usize,
+    key_order: &(dyn Fn(usize, &SqliteValue, &SqliteValue) -> Ordering + Sync),
+    heap: &mut Vec<KeptRow>,
+    row: &mut Row<'_>,
+) -> Result<bool> {
+    if heap.len() == limit {
+        let worst = &heap[0];
+        let mut ord = Ordering::Equal;
+        for (k, &column) in plan.record[..plan.key_count].iter().enumerate() {
+            let cell = row.cell(column)?;
+            ord = row.with_value(column, cell, |value| key_order(k, value, &worst.values[k]));
+            if ord != Ordering::Equal {
+                break;
+            }
+        }
+        if ord.then(row.rowid.cmp(&worst.rowid)) != Ordering::Less {
+            return Ok(true);
+        }
+    }
+    let mut values = Vec::with_capacity(plan.record.len());
+    for &column in &plan.record {
+        let cell = row.cell(column)?;
+        values.push(row.with_value(column, cell, SqliteValue::clone));
+    }
+    let offered = KeptRow {
+        rowid: row.rowid,
+        values,
+    };
+    let greater = |a: &KeptRow, b: &KeptRow| kept_order(plan.key_count, key_order, a, b) == Ordering::Greater;
+    if heap.len() == limit {
+        // Replace the root and sift it down.
+        heap[0] = offered;
+        let mut at = 0;
+        loop {
+            let left = 2 * at + 1;
+            if left >= heap.len() {
+                break;
+            }
+            let right = left + 1;
+            let child = if right < heap.len() && greater(&heap[right], &heap[left]) {
+                right
+            } else {
+                left
+            };
+            if !greater(&heap[child], &heap[at]) {
+                break;
+            }
+            heap.swap(at, child);
+            at = child;
+        }
+    } else {
+        // Append and sift up.
+        heap.push(offered);
+        let mut at = heap.len() - 1;
+        while at > 0 {
+            let parent = (at - 1) / 2;
+            if !greater(&heap[at], &heap[parent]) {
+                break;
+            }
+            heap.swap(at, parent);
+            at = parent;
+        }
+    }
+    Ok(true)
+}
+
 /// Fold the rows of one table leaf into `states`. `Ok(false)` declines.
 fn scan_leaf(
     plan: &ParallelAggregatePlan,
@@ -350,6 +548,24 @@ fn scan_leaf(
     scratch: &mut RowScratch,
     states: &mut [AggState],
     leaf: LeafPage<'_>,
+) -> Result<bool> {
+    for_each_leaf_row(plan.filter.as_ref(), shape, reader, usable_size, scratch, leaf, |row| {
+        fold_row(plan, states, row)
+    })
+}
+
+/// Each row of the table leaf `leaf` that `filter` keeps, as a [`Row`] whose
+/// columns decode on first use. `visit` returns `Ok(false)` to decline the
+/// walk, and so does this.
+#[inline]
+fn for_each_leaf_row(
+    filter: Option<&ScanPredicate>,
+    shape: &TableShape,
+    reader: &SnapshotPageReader,
+    usable_size: u32,
+    scratch: &mut RowScratch,
+    leaf: LeafPage<'_>,
+    mut visit: impl FnMut(&mut Row<'_>) -> Result<bool>,
 ) -> Result<bool> {
     if leaf.header.page_type != BtreePageType::LeafTable {
         return Err(FrankenError::DatabaseCorrupt {
@@ -412,11 +628,24 @@ fn scan_leaf(
             wide,
             includes_rowid_alias,
         };
-        if let Some(filter) = &plan.filter
+        if let Some(filter) = filter
             && row.eval(filter)? != Some(true)
         {
             continue;
         }
+        if !visit(&mut row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Fold one row into `states`. `Ok(false)`: a sum met a value it does not
+/// add exactly, which declines the plan. Forced inline into the leaf loop, as
+/// it was before the loop became [`for_each_leaf_row`].
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn fold_row(plan: &ParallelAggregatePlan, states: &mut [AggState], row: &mut Row<'_>) -> Result<bool> {
         for (state, agg) in states.iter_mut().zip(&plan.aggregates) {
             match (state, *agg) {
                 (AggState::Count(n), ParallelAggregate::CountStar) => *n += 1,
@@ -485,7 +714,6 @@ fn scan_leaf(
                 _ => unreachable!("states follow the plan's aggregates"),
             }
         }
-    }
     Ok(true)
 }
 

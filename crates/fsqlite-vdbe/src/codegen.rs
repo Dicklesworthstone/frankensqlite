@@ -13425,6 +13425,7 @@ fn codegen_select_ordered_scan(
     };
 
     // Open table for reading unless a covering IN probe answers pass 1 alone.
+    let open_addr = b.current_addr();
     if covering_in_probe.is_none() {
         b.emit_op(
             Opcode::OpenRead,
@@ -13455,6 +13456,8 @@ fn codegen_select_ordered_scan(
         secondaries: &[],
     };
 
+    // Where pass 1 builds a row's sorter record (bd-w4pr1.13.11.1).
+    let pass1_make_record_addr = std::cell::Cell::new(None);
     let emit_pass1_row = |b: &mut ProgramBuilder,
                           skip_label: crate::Label,
                           covering_row: Option<CoveringOrderedRow<'_>>|
@@ -13567,6 +13570,7 @@ fn codegen_select_ordered_scan(
 
         // MakeRecord from all sorter columns, then SorterInsert.
         let record_reg = b.alloc_reg();
+        pass1_make_record_addr.set(Some(b.current_addr()));
         b.emit_op(
             Opcode::MakeRecord,
             sorter_base,
@@ -13588,6 +13592,7 @@ fn codegen_select_ordered_scan(
 
     // === Pass 1: Scan or probe rows into sorter ===
     let scan_done = b.emit_label();
+    let full_table_scan = matches!(input, OrderedScanInput::FullTable);
     match input {
         OrderedScanInput::IndexInProbe(target) => {
             let idx_schema = target.index;
@@ -13702,8 +13707,44 @@ fn codegen_select_ordered_scan(
     // this read cursor open so pass 2 can seek and re-evaluate the selected
     // expressions for each retained representative.
     b.resolve_label(scan_done);
+    let scan_done_addr = b.current_addr();
     if !keep_source_cursor_open && covering_in_probe.is_none() {
         b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
+    }
+
+    // bd-w4pr1.13.11.1: a bounded full scan whose keys and outputs are all
+    // plain columns may fill its sorter on several threads.
+    if full_table_scan
+        && top_n_bound_reg.is_some()
+        && distinct_cursor.is_none()
+        && distinct_projection_mode == OrderedDistinctProjectionMode::StoredOutput
+        && !keep_source_cursor_open
+        && covering_in_probe.is_none()
+        && let Some(make_record_addr) = pass1_make_record_addr.get()
+        && let Some(plan) = parallel_top_n_plan(
+            &ScanCtx {
+                cursor,
+                table,
+                table_alias,
+                schema: Some(schema),
+                register_base: None,
+                secondaries: &[],
+            },
+            columns,
+            where_clause,
+            &sort_keys,
+            &order_output_slots,
+            &sort_collations,
+            ParallelTopNSites {
+                open_addr,
+                scan_done_addr,
+                sorter_cursor,
+                make_record_addr,
+                record_reg: sorter_base,
+            },
+        )
+    {
+        b.set_parallel_top_n(plan);
     }
 
     // === Pass 2: Iterate the already-deduplicated sorted rows ===
@@ -29305,6 +29346,118 @@ fn parallel_scan_predicate(
         }
         _ => None,
     }
+}
+
+/// Where a bounded ordered scan's pieces stand in its program
+/// (bd-w4pr1.13.11.1): the table's `OpenRead`, the `Close` the scan ends at,
+/// the sorter, and the `MakeRecord` that builds each row's sorter record
+/// from the registers at `record_reg`.
+struct ParallelTopNSites {
+    open_addr: usize,
+    scan_done_addr: usize,
+    sorter_cursor: i32,
+    make_record_addr: usize,
+    record_reg: i32,
+}
+
+/// bd-w4pr1.13.11.1: the parallel plan of a bounded `ORDER BY` full scan of
+/// `scan.table`, whose sorter record holds the sort keys and then the result
+/// columns: every key and result column a column (or the rowid) of this rowid
+/// table without generated columns, read as `emit_column_reads_selected` and
+/// `emit_resolved_column` read it, every key BINARY, and the WHERE one that
+/// [`parallel_scan_predicate`] takes. `None` for anything else.
+fn parallel_top_n_plan(
+    scan: &ScanCtx<'_>,
+    columns: &[ResultColumn],
+    where_clause: Option<&Expr>,
+    sort_keys: &[SortKeySource],
+    order_output_slots: &[Option<usize>],
+    sort_collations: &[String],
+    sites: ParallelTopNSites,
+) -> Option<crate::parallel_aggregate::ParallelTopNPlan> {
+    use crate::parallel_aggregate::ScanColumn;
+
+    let table = scan.table;
+    if table.without_rowid
+        || table.columns.iter().any(|col| col.generated_expr.is_some())
+        || sort_collations.iter().any(|collation| !collation.is_empty())
+        || sort_keys.len() != order_output_slots.len()
+    {
+        return None;
+    }
+    // The column each result slot reads; the storage cursor decides at run
+    // time whether a declared column is the rowid alias.
+    let mut outputs: Vec<ScanColumn> = Vec::new();
+    for column in columns {
+        match column {
+            ResultColumn::Star => {
+                outputs.extend((0..table.columns.len()).map(ScanColumn::Declared));
+            }
+            ResultColumn::TableStar(qualifier)
+                if matches_table_or_alias(&qualifier.name, table, scan.table_alias) =>
+            {
+                outputs.extend((0..table.columns.len()).map(ScanColumn::Declared));
+            }
+            ResultColumn::Expr {
+                expr: Expr::Column(col_ref, _),
+                ..
+            } => {
+                if col_ref
+                    .table
+                    .as_ref()
+                    .is_some_and(|qualifier| !matches_table_or_alias(qualifier, table, scan.table_alias))
+                {
+                    return None;
+                }
+                if let Some(idx) = table.column_index(&col_ref.column) {
+                    outputs.push(ScanColumn::Declared(idx));
+                } else if table.resolves_to_hidden_rowid(&col_ref.column) {
+                    outputs.push(ScanColumn::Rowid);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut record = Vec::with_capacity(sort_keys.len() + outputs.len());
+    for (key, output_slot) in sort_keys.iter().zip(order_output_slots) {
+        record.push(match (output_slot, key) {
+            (Some(output_slot), _) => *outputs.get(*output_slot)?,
+            (None, SortKeySource::Column(idx)) => ScanColumn::Declared(*idx),
+            (None, SortKeySource::Rowid) => ScanColumn::Rowid,
+            (None, SortKeySource::Expression(_)) => return None,
+        });
+    }
+    record.extend(outputs.iter().copied());
+    let mut plan_columns: Vec<ScanColumn> = Vec::new();
+    let mut slot = |column: ScanColumn| -> usize {
+        plan_columns
+            .iter()
+            .position(|c| *c == column)
+            .unwrap_or_else(|| {
+                plan_columns.push(column);
+                plan_columns.len() - 1
+            })
+    };
+    let record: Vec<usize> = record.into_iter().map(&mut slot).collect();
+    let filter = match where_clause {
+        None => None,
+        Some(expr) => Some(parallel_scan_predicate(expr, scan, &mut slot)?),
+    };
+    Some(crate::parallel_aggregate::ParallelTopNPlan {
+        cursor: scan.cursor,
+        root_page: table.root_page,
+        open_addr: sites.open_addr,
+        scan_done_addr: sites.scan_done_addr,
+        sorter_cursor: sites.sorter_cursor,
+        make_record_addr: sites.make_record_addr,
+        record_reg: sites.record_reg,
+        record,
+        key_count: sort_keys.len(),
+        columns: plan_columns,
+        filter,
+    })
 }
 
 // Takes the same cursor / table / schema / label bundle as every other

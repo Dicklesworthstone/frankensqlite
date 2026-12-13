@@ -378,7 +378,10 @@ use crate::{
         InsertValueSource, RowidLookupSelectTemplate, SimpleInsertTemplate, try_compile_program,
     },
     opcode_register_spans,
-    parallel_aggregate::{ParallelAggregatePlan, TableShape, run_parallel_aggregate},
+    parallel_aggregate::{
+        ParallelAggregatePlan, ParallelTopNPlan, TableShape, run_parallel_aggregate,
+        run_parallel_top_n,
+    },
 };
 
 const VDBE_EXECUTION_CHECKPOINT_INTERVAL: u64 = 4096;
@@ -15188,28 +15191,9 @@ impl VdbeEngine {
         let Some(reader) = self.parallel_snapshot_reader() else {
             return Ok(None);
         };
-        let defaults = self
-            .column_defaults_by_root_page
-            .get(&plan.root_page)
-            .cloned()
-            .unwrap_or_default();
         let workers = self.parallel_workers;
-        let Some(sc) = self.storage_cursors.get(&cursor_id) else {
+        let Some((sc, btree, shape)) = self.parallel_scan_table(cursor_id, plan.root_page) else {
             return Ok(None);
-        };
-        if !sc.cursor.is_table_btree() {
-            return Ok(None);
-        }
-        let CursorBackend::Txn(btree) = &sc.cursor else {
-            return Ok(None);
-        };
-        let shape = TableShape {
-            ipk_col_idx: sc.ipk_col_idx,
-            table_column_count: sc.table_column_count,
-            first_not_null_non_ipk_col: sc.first_not_null_non_ipk_col,
-            record_slots: sc.record_slots.clone(),
-            real_columns: sc.real_columns.clone(),
-            defaults,
         };
         let cx = &sc.cx;
         match run_parallel_aggregate(
@@ -15227,6 +15211,146 @@ impl VdbeEngine {
             Err(FrankenError::IntegerOverflow) => Err(FrankenError::IntegerOverflow),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The storage cursor `cursor_id` with its table b-tree and how that
+    /// table (root page `root_page`) stores its rows, for a parallel walk;
+    /// `None` when the cursor is not a transaction's table b-tree.
+    fn parallel_scan_table(
+        &self,
+        cursor_id: i32,
+        root_page: i32,
+    ) -> Option<(&StorageCursor, &BtCursor<SharedTxnPageIo>, TableShape)> {
+        let sc = self.storage_cursors.get(&cursor_id)?;
+        if !sc.cursor.is_table_btree() {
+            return None;
+        }
+        let CursorBackend::Txn(btree) = &sc.cursor else {
+            return None;
+        };
+        let shape = TableShape {
+            ipk_col_idx: sc.ipk_col_idx,
+            table_column_count: sc.table_column_count,
+            first_not_null_non_ipk_col: sc.first_not_null_non_ipk_col,
+            record_slots: sc.record_slots.clone(),
+            real_columns: sc.real_columns.clone(),
+            defaults: self
+                .column_defaults_by_root_page
+                .get(&root_page)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        Some((sc, btree, shape))
+    }
+
+    /// bd-w4pr1.13.11.1: run `plan`, the program's parallel top-N, for the
+    /// table cursor `cursor_id` its `OpenRead` just opened, on the lent
+    /// transaction's committed snapshot, and insert the rows it keeps into
+    /// the plan's sorter with the program's own `MakeRecord` and
+    /// `SorterInsert`, in rowid order. `Ok(true)`: the sorter now holds what
+    /// the serial scan would have left in it; continue at the plan's
+    /// `scan_done_addr`. `Ok(false)` leaves the serial scan to run: the
+    /// program or its sorter does not have the plan's shape, the LIMIT is out
+    /// of the plan's range, the transaction offers no snapshot reader, user
+    /// code could change a comparison, the walk was stopped, or a page or
+    /// record failed to read (which the serial scan then reports itself).
+    fn try_parallel_top_n(
+        &mut self,
+        program: &VdbeProgram,
+        plan: &ParallelTopNPlan,
+        cursor_id: i32,
+    ) -> Result<bool> {
+        let ops = program.ops();
+        let at = |addr: usize, opcode: Opcode| ops.get(addr).filter(|op| op.opcode == opcode);
+        let Some(make_record) = at(plan.make_record_addr, Opcode::MakeRecord) else {
+            return Ok(false);
+        };
+        let Some(insert) = at(plan.make_record_addr + 1, Opcode::SorterInsert) else {
+            return Ok(false);
+        };
+        let fits = at(plan.open_addr + 1, Opcode::Rewind).is_some_and(|op| {
+            op.p1 == plan.cursor && usize::try_from(op.p2).is_ok_and(|to| to == plan.scan_done_addr)
+        }) && at(plan.scan_done_addr, Opcode::Close).is_some_and(|op| op.p1 == plan.cursor)
+            && make_record.p1 == plan.record_reg
+            && usize::try_from(make_record.p2).is_ok_and(|n| n == plan.record.len())
+            && matches!(make_record.p4, P4::None)
+            && insert.p1 == plan.sorter_cursor
+            && insert.p2 == make_record.p3
+            && at(plan.make_record_addr + 2, Opcode::Next).is_some_and(|op| op.p1 == plan.cursor);
+        if !fits
+            || self.text_encoding != TextEncoding::Utf8
+            || self
+                .func_registry
+                .as_ref()
+                .is_some_and(|registry| registry.has_application_functions())
+            || self.builtin_collations_overridden()
+        {
+            return Ok(false);
+        }
+        // The sorter the program just opened: empty, bounded, every key BINARY.
+        let Some(sorter) = self.sorters.get(&plan.sorter_cursor) else {
+            return Ok(false);
+        };
+        let Some(limit) = sorter.top_n_limit else {
+            return Ok(false);
+        };
+        let key_count = plan.key_count;
+        if !sorter.rows.is_empty()
+            || !sorter.spill_runs.is_empty()
+            || sorter.key_columns != key_count
+            || sorter.sort_key_orders.len() != key_count
+            || sorter.collations.iter().any(Option::is_some)
+            || sorter.text_encoding != TextEncoding::Utf8
+        {
+            return Ok(false);
+        }
+        let orders = sorter.sort_key_orders.clone();
+        let Some(reader) = self.parallel_snapshot_reader() else {
+            return Ok(false);
+        };
+        let workers = self.parallel_workers;
+        let kept = {
+            let Some((sc, btree, shape)) = self.parallel_scan_table(cursor_id, plan.root_page)
+            else {
+                return Ok(false);
+            };
+            let cx = &sc.cx;
+            // Key `k` as the sorter orders it (compare_sorter_rows with that
+            // key alone; no collation, so the registry is never consulted).
+            let key_order = |k: usize, lhs: &SqliteValue, rhs: &SqliteValue| {
+                compare_sorter_rows(
+                    std::slice::from_ref(lhs),
+                    std::slice::from_ref(rhs),
+                    1,
+                    &orders[k..=k],
+                    &[],
+                    &BUILTIN_COLLATION_REGISTRY,
+                    TextEncoding::Utf8,
+                )
+            };
+            match run_parallel_top_n(
+                plan,
+                &shape,
+                &reader,
+                btree.root_page(),
+                btree.usable_size(),
+                workers,
+                limit,
+                &key_order,
+                &|| cx.is_cancel_requested(),
+            ) {
+                Ok(Some(kept)) => kept,
+                Ok(None) | Err(_) => return Ok(false),
+            }
+        };
+        for values in kept {
+            for (reg, value) in (plan.record_reg..).zip(values) {
+                self.set_reg(reg, value);
+            }
+            self.execute_make_record_hot(make_record, false);
+            self.execute_sorter_insert(ops, insert)?;
+        }
+        Ok(true)
     }
 
     fn clear_storage_cursor_statement_state(sc: &mut StorageCursor) {
@@ -20283,6 +20407,20 @@ impl VdbeEngine {
                             self.set_reg(reg, value);
                         }
                         pc = plan.result_addr;
+                        continue;
+                    }
+                    // bd-w4pr1.13.11.1: the ORDER BY ... LIMIT scan this
+                    // OpenRead starts may run on several threads instead; on
+                    // success its sorter holds the rows the scan would have
+                    // left there and the program continues after the scan.
+                    if self.parallel_workers > 1
+                        && let Some(plan) = program.parallel_top_n()
+                        && plan.open_addr == pc
+                        && plan.cursor == cursor_id
+                        && plan.root_page == root_page
+                        && self.try_parallel_top_n(program, plan, cursor_id)?
+                    {
+                        pc = plan.scan_done_addr;
                         continue;
                     }
                     pc += 1;

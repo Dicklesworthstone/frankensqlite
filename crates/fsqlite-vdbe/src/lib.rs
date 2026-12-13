@@ -684,6 +684,9 @@ pub struct ProgramBuilder {
     /// bd-w4pr1.13.11: the aggregate loop the engine may run on several
     /// threads instead (see [`Self::set_parallel_aggregate`]).
     parallel_aggregate: Option<parallel_aggregate::ParallelAggregatePlan>,
+    /// bd-w4pr1.13.11.1: the `ORDER BY ... LIMIT` scan the engine may run on
+    /// several threads instead (see [`Self::set_parallel_top_n`]).
+    parallel_top_n: Option<parallel_aggregate::ParallelTopNPlan>,
     /// The top-level SELECT's remaining OFFSET, excluding nested subqueries.
     result_offset_register: Option<i32>,
     /// Where a `RAISE(...)` this program codes stands.
@@ -731,6 +734,7 @@ impl ProgramBuilder {
             materialized_virtual_generated_roots: Vec::new(),
             hoisted_literals: Vec::new(),
             parallel_aggregate: None,
+            parallel_top_n: None,
             result_offset_register: None,
             raise_scope: RaiseScope::OutsideTrigger,
         }
@@ -825,6 +829,14 @@ impl ProgramBuilder {
         plan: parallel_aggregate::ParallelAggregatePlan,
     ) {
         self.parallel_aggregate = Some(plan);
+    }
+
+    /// bd-w4pr1.13.11.1: record that the scan starting at `plan`'s
+    /// `OpenRead` may instead run on several threads, which fill its bounded
+    /// sorter with the rows the scan would have left there. The program's
+    /// instructions do not change.
+    pub(crate) fn set_parallel_top_n(&mut self, plan: parallel_aggregate::ParallelTopNPlan) {
+        self.parallel_top_n = Some(plan);
     }
 
     /// A register holding `literal` for the whole run of the program, loaded
@@ -1244,6 +1256,7 @@ impl ProgramBuilder {
                 ConstraintFailureRows::Discard
             },
             parallel_aggregate: self.parallel_aggregate.map(Arc::new),
+            parallel_top_n: self.parallel_top_n.map(Arc::new),
             result_offset_register: self.result_offset_register,
         };
         program.verify_control_flow_targets()?;
@@ -1706,6 +1719,9 @@ pub struct VdbeProgram {
     /// bd-w4pr1.13.11: an aggregate loop the engine may run on several
     /// threads instead, continuing at its `ResultRow`.
     parallel_aggregate: Option<Arc<parallel_aggregate::ParallelAggregatePlan>>,
+    /// bd-w4pr1.13.11.1: an `ORDER BY ... LIMIT` scan the engine may run on
+    /// several threads instead, continuing after the scan.
+    parallel_top_n: Option<Arc<parallel_aggregate::ParallelTopNPlan>>,
     /// The top-level SELECT's remaining OFFSET, excluding nested subqueries.
     result_offset_register: Option<i32>,
 }
@@ -2101,14 +2117,23 @@ impl VdbeProgram {
         self.parallel_aggregate.as_deref()
     }
 
+    /// bd-w4pr1.13.11.1: the `ORDER BY ... LIMIT` scan the engine may run on
+    /// several threads instead, if codegen proved one.
+    pub(crate) fn parallel_top_n(&self) -> Option<&parallel_aggregate::ParallelTopNPlan> {
+        self.parallel_top_n.as_deref()
+    }
+
     /// Whether executing this program can make use of `parallel_workers > 1`
-    /// (either a proven parallel aggregate plan or an `Opcode::Count` B-tree
-    /// count). Programs that return `false` never inspect a worker count above
-    /// 1, letting `Connection` defer Linux cgroup `available_parallelism()`
-    /// probes on short-lived opens (`bd-w4pr1.13.10`).
+    /// (a proven parallel aggregate or top-N plan, or an `Opcode::Count`
+    /// B-tree count). Programs that return `false` never inspect a worker
+    /// count above 1, letting `Connection` defer Linux cgroup
+    /// `available_parallelism()` probes on short-lived opens
+    /// (`bd-w4pr1.13.10`).
     #[must_use]
     pub fn may_use_parallel_workers(&self) -> bool {
-        self.parallel_aggregate.is_some() || self.ops.iter().any(|op| op.opcode == Opcode::Count)
+        self.parallel_aggregate.is_some()
+            || self.parallel_top_n.is_some()
+            || self.ops.iter().any(|op| op.opcode == Opcode::Count)
     }
 
     /// Disassemble the program to a human-readable string.

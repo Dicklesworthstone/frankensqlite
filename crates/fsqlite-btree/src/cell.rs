@@ -83,8 +83,12 @@ fn read_varint_one_byte_first(bytes: &[u8]) -> Option<(u64, usize)> {
 /// those. For a cell this
 /// returns, it gives the rowid and the bytes `CellRef::parse` plus
 /// [`CellRef::local_payload`] give, from the two varints alone. Read for every
-/// cell of a leaf by the parallel aggregate scan (bd-w4pr1.13.11).
-#[inline]
+/// cell of a leaf by the parallel aggregate scan (bd-w4pr1.13.11). Forced
+/// inline: once the leaf walk had a second caller (the parallel top-N,
+/// bd-w4pr1.13.11.1), LLVM kept it a call under `#[inline]`, a call frame per
+/// row.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 #[must_use]
 pub fn table_leaf_local_record(
     page: &[u8],
