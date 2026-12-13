@@ -34693,6 +34693,7 @@ where
                 let (
                     flush_base_db_size,
                     remembered_floor,
+                    gate_floor,
                     db_file,
                     wal_encryption_active,
                     skip_pre_gate_shm_probe,
@@ -34709,10 +34710,27 @@ where
                     // process, when there is one, is at least as recent as
                     // this connection's own. Either is used only while its
                     // header is the published one, checked below.
-                    let remembered_floor = (!inner.image_replaced_by_peer())
+                    //
+                    // bd-n38h3: before the append gate, a peer's floor stands
+                    // in for this connection's own only when this connection's
+                    // last WAL refresh observed the header it was published
+                    // under. A matching floor skips the floor read, and that
+                    // read is also what moves this connection's WAL handle on
+                    // to a peer's newer WAL generation: the relocation and
+                    // page-one reads below go through the handle and refuse
+                    // with `BusyRecovery` on a generation it never bound. Under
+                    // the gate the preflight binds the handle first, so there
+                    // a peer's floor is taken on header equality alone.
+                    let own_floor = inner.durable_db_size_floor.clone();
+                    let shared_floor = (!inner.image_replaced_by_peer())
                         .then(|| queue.published_db_size_floor(inner.image_generation))
-                        .flatten()
-                        .or_else(|| inner.durable_db_size_floor.clone());
+                        .flatten();
+                    let refreshed_header = inner.wal_refresh_signature.map(|sig| sig.shm_header);
+                    let remembered_floor = shared_floor
+                        .clone()
+                        .filter(|shared| Some(shared.shm_header) == refreshed_header)
+                        .or_else(|| own_floor.clone());
+                    let gate_floor = shared_floor.or(own_floor);
                     let floor_matches_begin_signature =
                         remembered_floor.as_ref().is_some_and(|remembered| {
                             inner
@@ -34731,6 +34749,7 @@ where
                     (
                         inner.db_size,
                         remembered_floor,
+                        gate_floor,
                         Arc::clone(&inner.db_file),
                         inner.page_cipher.is_enabled(),
                         skip_pre_gate_shm_probe,
@@ -35734,18 +35753,19 @@ where
                                 }
                                 // The preflight above validated the WAL path
                                 // and tail under this gate. When the header
-                                // it left published is still this flusher's
-                                // own last publication, the floor and the
+                                // it left published is still the publication
+                                // of this process's last flush (this
+                                // flusher's or a peer's), the floor and the
                                 // seed certificate are the ones that flush
                                 // wrote (see `DurableDbSizeFloor`); otherwise
                                 // both come from the files.
                                 // The preflight read that header as its
                                 // baseline; the backend reports it, so the
                                 // WAL index is not mapped again to learn it.
-                                let gate_header = remembered_floor
+                                let gate_header = gate_floor
                                     .as_ref()
                                     .and_then(|_| wal.native_header_under_append_gate());
-                                let own_publication = remembered_floor.as_ref().filter(
+                                let own_publication = gate_floor.as_ref().filter(
                                     |remembered| Some(remembered.shm_header) == gate_header,
                                 );
                                 let durable_db_size_floor = match own_publication {
