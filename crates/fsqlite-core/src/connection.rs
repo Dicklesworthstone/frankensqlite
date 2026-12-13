@@ -10249,6 +10249,9 @@ enum PreparedQueryFastPath {
         parameter_index: usize,
         rowid_alias_column_index: Option<usize>,
         projections: Option<Arc<[PreparedMemValueSource]>>,
+        /// The column has INTEGER or NUMERIC affinity (else TEXT); see
+        /// [`indexed_equality_probe_fits`].
+        numeric_key: bool,
     },
     SimpleRowidRangeScan {
         root_page: i32,
@@ -11666,6 +11669,7 @@ impl PreparedStatement<'_> {
             parameter_index,
             rowid_alias_column_index,
             projections,
+            numeric_key,
         }) = self.prepared_query_fast_path.as_ref()
         else {
             return Ok(None);
@@ -11701,9 +11705,9 @@ impl PreparedStatement<'_> {
             self.conn.note_connection_statement_execution_count(1);
             return Ok(Some(Vec::new()));
         }
-        let SqliteValue::Text(_) = probe_value else {
+        if !indexed_equality_probe_fits(*numeric_key, probe_value) {
             return Ok(None);
-        };
+        }
 
         self.ensure_schema_identity_unchanged_after_local_refresh()?;
         let cache_key = self.conn.prepared_indexed_equality_cache_key(
@@ -15377,6 +15381,32 @@ fn simple_index_supports_prepared_text_equality_fast_path(index: &IndexSchema) -
         && index
             .key_term_collation(0)
             .is_none_or(|collation| collation.eq_ignore_ascii_case("BINARY"))
+}
+
+/// Whether `SimpleIndexedEqualityLookup` serves a column of this affinity:
+/// `Some(false)` for TEXT, `Some(true)` for INTEGER or NUMERIC (its
+/// `numeric_key`), `None` for any other.
+const fn indexed_equality_numeric_key(affinity: char) -> Option<bool> {
+    match affinity {
+        'B' => Some(false),
+        'C' | 'D' => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether `SimpleIndexedEqualityLookup` can answer `column = probe` from the
+/// column's stored values, compared as the index compares them.
+///
+/// A TEXT column answers a TEXT probe (its index collates BINARY) and an
+/// INTEGER or NUMERIC column (`numeric_key`) an INTEGER probe. Any other
+/// pairing needs the comparison's affinity applied to the probe first (`'5'`
+/// against an INTEGER column compares as 5), so the statement runs in full.
+const fn indexed_equality_probe_fits(numeric_key: bool, probe: &SqliteValue) -> bool {
+    match probe {
+        SqliteValue::Text(_) => !numeric_key,
+        SqliteValue::Integer(_) => numeric_key,
+        _ => false,
+    }
 }
 
 fn select_indexed_numeric_probe_spec(
@@ -42976,12 +43006,19 @@ impl Connection {
                 rowid_alias_column_index: *rowid_alias_column_index,
                 projections: Arc::clone(projections),
             }),
+            // The overlay compares stored values with the probe as they are,
+            // which answers `=` only for a TEXT column's TEXT probe.
+            PreparedQueryFastPath::SimpleIndexedEqualityLookup {
+                numeric_key: true,
+                ..
+            } => None,
             PreparedQueryFastPath::SimpleIndexedEqualityLookup {
                 root_page,
                 column_index,
                 parameter_index,
                 rowid_alias_column_index,
                 projections,
+                numeric_key: false,
                 ..
             } => Some(RetainedAutocommitOverlayFastPath::IndexedEqualityLookup {
                 root_page: *root_page,
@@ -45341,6 +45378,7 @@ impl Connection {
                 parameter_index,
                 rowid_alias_column_index,
                 projections,
+                numeric_key,
             } => {
                 let Some(probe_value) = params.get(parameter_index) else {
                     return Ok(None);
@@ -45348,9 +45386,9 @@ impl Connection {
                 if matches!(probe_value, SqliteValue::Null) {
                     return Ok(Some(Vec::new()));
                 }
-                let SqliteValue::Text(_) = probe_value else {
+                if !indexed_equality_probe_fits(numeric_key, probe_value) {
                     return Ok(None);
-                };
+                }
                 let cache_key = self.prepared_indexed_equality_cache_key(
                     root_page,
                     index_root_page,
@@ -45518,6 +45556,7 @@ impl Connection {
                 parameter_index,
                 rowid_alias_column_index,
                 projections,
+                numeric_key,
             } => {
                 let Some(probe_value) = params.and_then(|p| p.get(parameter_index)) else {
                     return Ok(None);
@@ -45525,9 +45564,9 @@ impl Connection {
                 if matches!(probe_value, SqliteValue::Null) {
                     return Ok(Some(QueryRowCollectionOutcome::NoRows));
                 }
-                let SqliteValue::Text(_) = probe_value else {
+                if !indexed_equality_probe_fits(numeric_key, probe_value) {
                     return Ok(None);
-                };
+                }
                 let Some(outcome) = self.with_prepared_indexed_equality_rowids(
                     root_page,
                     index_root_page,
@@ -68681,7 +68720,7 @@ impl Connection {
         }
 
         if let Some(predicate) = where_clause.as_ref()
-            && let Some((column_index, parameter_index, index_root_page)) = table
+            && let Some((column_index, parameter_index, index_root_page, numeric_key)) = table
                 .indexes
                 .iter()
                 .filter(|index| simple_index_supports_prepared_text_equality_fast_path(index))
@@ -68689,10 +68728,14 @@ impl Connection {
                     let column_name = index.columns.first()?;
                     let column_index = table.column_index(column_name)?;
                     let column = table.columns.get(column_index)?;
-                    (!column.is_ipk && column.affinity == 'B').then_some((
+                    if column.is_ipk {
+                        return None;
+                    }
+                    Some((
                         column_index,
                         select_column_lookup_parameter_index(predicate, table_label, column_name)?,
                         index.root_page,
+                        indexed_equality_numeric_key(column.affinity)?,
                     ))
                 })
         {
@@ -68714,6 +68757,7 @@ impl Connection {
                 parameter_index,
                 rowid_alias_column_index,
                 projections,
+                numeric_key,
             });
         }
 
@@ -235621,6 +235665,103 @@ mod tests {
             assert_eq!(profile.parser.slow_path_executions, 0);
             assert_eq!(profile.direct_indexed_equality_query_hits, 2);
             assert_eq!(profile.direct_rowid_range_query_hits, 0);
+        });
+    }
+
+    /// An INTEGER column's indexed `=` takes the direct lookup for an INTEGER
+    /// probe. `'7'` and `7.0` bound to it match the rows 7 matches (the
+    /// comparison applies numeric affinity to the probe), so they run the full
+    /// statement; every probe answers as stock does.
+    #[test]
+    fn test_prepared_integer_indexed_equality_takes_fast_path_for_integer_probes_only() {
+        asupersync::test_utils::run_test(|| async {
+            let _profile_guard =
+                super::pager_routing_tests::StatementReuseHotPathProfileGuard::new();
+            let dir = tempfile::TempDir::new().unwrap();
+            let db_path = dir.path().join("integer-indexed-equality.db");
+            let db_path = db_path.to_string_lossy().into_owned();
+            let ids = |ids: &[i64]| {
+                ids.iter()
+                    .map(|id| vec![SqliteValue::Integer(*id)])
+                    .collect::<Vec<_>>()
+            };
+            for path in [":memory:".to_owned(), db_path.clone()] {
+                let conn = Connection::open(path.clone()).await.unwrap();
+                conn.execute("CREATE TABLE int_idx_eq (id INTEGER PRIMARY KEY, a INTEGER, b TEXT);")
+                    .await
+                    .unwrap();
+                conn.execute("CREATE INDEX int_idx_eq_a ON int_idx_eq(a);")
+                    .await
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO int_idx_eq VALUES (1, 7, 'x'), (2, '7', 'y'), (3, 7.0, 'z'),
+                     (4, 2.5, 'w'), (5, 'seven', 'v'), (6, NULL, 'u'), (7, 8, 't');",
+                )
+                .await
+                .unwrap();
+                let stmt = conn
+                    .prepare("SELECT id FROM int_idx_eq WHERE a = ?1;")
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(
+                        stmt.prepared_query_fast_path.as_ref(),
+                        Some(&super::PreparedQueryFastPath::SimpleIndexedEqualityLookup {
+                            numeric_key: true,
+                            ..
+                        })
+                    ),
+                    "{path}"
+                );
+
+                super::reset_hot_path_profile();
+                for (probe, expected) in [
+                    (SqliteValue::Integer(7), ids(&[1, 2, 3])),
+                    (SqliteValue::Integer(9), ids(&[])),
+                    (SqliteValue::Text("7".into()), ids(&[1, 2, 3])),
+                    (SqliteValue::Float(7.0), ids(&[1, 2, 3])),
+                    (SqliteValue::Float(2.5), ids(&[4])),
+                    (SqliteValue::Text("seven".into()), ids(&[5])),
+                ] {
+                    let rows = stmt
+                        .query_with_params(std::slice::from_ref(&probe))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        rows.iter().map(row_values).collect::<Vec<_>>(),
+                        expected,
+                        "{path}: a = {probe:?}"
+                    );
+                }
+                let profile = super::hot_path_profile_snapshot();
+                assert_eq!(
+                    profile.direct_indexed_equality_query_hits, 2,
+                    "{path}: only the two INTEGER probes take the direct lookup: {profile:?}"
+                );
+
+                let row = stmt
+                    .query_row_with_params(&[SqliteValue::Integer(8)])
+                    .await
+                    .unwrap();
+                assert_eq!(row_values(&row), vec![SqliteValue::Integer(7)], "{path}");
+
+                if path != ":memory:" {
+                    let writer = Connection::open(path.clone()).await.unwrap();
+                    writer
+                        .execute("INSERT INTO int_idx_eq VALUES (8, 7, 's');")
+                        .await
+                        .unwrap();
+                    let rows = stmt
+                        .query_with_params(&[SqliteValue::Integer(7)])
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        rows.iter().map(row_values).collect::<Vec<_>>(),
+                        ids(&[1, 2, 3, 8]),
+                        "{path}: a probe after another connection's commit"
+                    );
+                }
+            }
         });
     }
 
