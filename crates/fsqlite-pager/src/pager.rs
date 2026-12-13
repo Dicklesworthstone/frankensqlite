@@ -5829,12 +5829,9 @@ impl<F: VfsFile + 'static> BeginAdmission<F> {
         self.writer_baton_owned = false;
         self.coordination_owner.take();
         self.completed = true;
-        // Both begin paths call complete only after binding the transaction's
-        // visible snapshot. Admission/recovery leases alone are not snapshots.
-        if !fsqlite_observability::metrics::metrics_disabled() {
-            fsqlite_observability::metrics::global().active_readers.inc();
-            maintenance_lease.counted_snapshot = true;
-        }
+        // Both admission begin paths call complete only after binding the
+        // transaction's visible snapshot.
+        maintenance_lease.count_bound_snapshot();
         Ok(maintenance_lease)
     }
 }
@@ -9099,6 +9096,17 @@ impl PagerMaintenanceGate {
 }
 
 impl PagerMaintenanceLease {
+    /// Count the transaction's bound read snapshot on the `active_readers`
+    /// gauge; the lease's drop releases it. Every begin path calls this once,
+    /// after it has bound the snapshot: an admission or recovery lease alone is
+    /// not a snapshot.
+    fn count_bound_snapshot(&mut self) {
+        if !self.counted_snapshot && !fsqlite_observability::metrics::metrics_disabled() {
+            fsqlite_observability::metrics::global().active_readers.inc();
+            self.counted_snapshot = true;
+        }
+    }
+
     /// Whether this is a transaction lease and the only same-process
     /// admission on its file: no other transaction, no opener and no
     /// maintenance. The gate is shared by every pager of the file in this
@@ -21243,7 +21251,7 @@ where
         if wal_identity != Some(prev_sig.wal_identity) {
             return None;
         }
-        let maintenance_lease = match self
+        let mut maintenance_lease = match self
             .maintenance_gate
             .enter_transaction_with_recovery_owner(None)
         {
@@ -21509,6 +21517,9 @@ where
         }));
         inner.active_transactions = 1;
         inner.shared_allocator_window = false;
+        // bd-63bdn: this path binds the snapshot without a BeginAdmission, so
+        // it counts the snapshot itself, as BeginAdmission::complete does.
+        maintenance_lease.count_bound_snapshot();
         let original_db_size = inner.db_size;
         let journal_mode = inner.journal_mode;
         let bound_visible_commit_seq = inner.commit_seq;
