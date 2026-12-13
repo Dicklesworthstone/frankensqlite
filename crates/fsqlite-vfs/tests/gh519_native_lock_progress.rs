@@ -937,7 +937,7 @@ mod gh540 {
     }
 
     /// One full attachment of ours: open, map the SHM, lock, unlock, close.
-    fn attach_and_close(vfs: &UnixVfs, cx: &Cx, path: &Path) {
+    fn attach_and_close(vfs: UnixVfs, cx: &Cx, path: &Path) {
         let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
         let (mut ours, _) = vfs.open(cx, Some(path), flags).unwrap();
         let region = ours.shm_map(cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
@@ -989,7 +989,7 @@ mod gh540 {
         foreign.command("busy main");
         foreign.command("busy dms");
         // A reopen and a second final close of ours must keep them as well.
-        attach_and_close(&vfs, &cx, &path);
+        attach_and_close(vfs, &cx, &path);
         foreign.command("busy main");
         foreign.command("busy dms");
 
@@ -999,7 +999,7 @@ mod gh540 {
         classic_lock(&stock_shm, 128, 1, libc::F_UNLCK).unwrap();
         foreign.command("free main");
         foreign.command("free dms");
-        attach_and_close(&vfs, &cx, &path);
+        attach_and_close(vfs, &cx, &path);
         foreign.command("free main");
         foreign.command("free dms");
         foreign.finish();
