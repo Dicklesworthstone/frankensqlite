@@ -94,6 +94,38 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-13 - KEPT, prediction missed (LANDED e1d296e72; bd-w4pr1.13.11.1: ORDER BY ... LIMIT n over a rowid-table scan runs on several cores; order_by_text_limit10 1.75x -> 0.61x stock 3.54.1 live, order_by_int_limit100 1.81x -> 0.37x)
+
+- Target: a bounded-sorter scan (`SELECT ... FROM t [WHERE ...] ORDER BY keys LIMIT n`, BINARY keys, plain
+  columns) ran one row at a time through the VDBE loop; no serial lever was left after TN1. Touched:
+  `crates/fsqlite-vdbe/src/codegen.rs` (ParallelTopNPlan attach), `engine.rs` (try_parallel_top_n),
+  `parallel_aggregate.rs` (run_parallel_top_n, offer_row, for_each_leaf_row shared with the aggregate fold),
+  `crates/fsqlite-btree/src/cell.rs` (table_leaf_local_record forced inline). Bound LIMIT + OFFSET <= 1024.
+- Arms: stock 3.54.1 (d4b2b954); A = 5397808cb (ELF ce1e8c44); B = this change on 5397808cb (ELF 22860419);
+  thinkstation1, load ~8, 11 interleaved reps, 1M-row file-backed WAL table, default workers. Wall / CPU
+  (child user+sys) / instructions:u summed over threads:
+  order_by_text_limit10 stock 0.0676 s; A 0.1185 s (x1.75); B 0.0415 s (x0.61), CPU 0.197 s (1.66x A);
+  order_by_int_limit100 stock 0.0721 s; A 0.1303 s (x1.81); B 0.0268 s (x0.37), CPU 0.072 s (0.55x A).
+  scan_filter_agg / count_star / group_by_1000_groups / window_row_number B/A Ir 1.0043 / 1.0006 / 1.0000 /
+  1.0000. parallel_workers = 1: serial rows' Ir identical to A.
+- Prediction (pre-registered on the bead) for order_by_text_limit10: wall x0.33-0.57 stock, CPU within 1.3x
+  of serial. MISSED on both (x0.61, 1.66x). Kill lines (wall not below stock, any answer different, a serial
+  row above +0.5% Ir) not hit. Kept under the no-discard rule.
+- Attribution of the extra CPU (callgrind, symbolized B): the comparison chain, dyn key closure ->
+  compare_sorter_rows -> cmp_binary_in -> binary_text_cmp -> memcmp, about 1.2G of 2.8G Ir. The `row-N` keys
+  rise within each decade, so under DESC nearly every row displaces its run's heap root and sifts about three
+  levels (~7 comparisons a row); the serial bounded sorter pays the same churn.
+- Negative sub-result: refactoring the aggregate leaf loop into a closure shared with the top-N made LLVM
+  outline table_leaf_local_record and the fold: scan_filter_agg +5.2% Ir (+23.9M, deterministic). Forcing
+  both inline brought it to +0.43%. A shared hot leaf loop needs its callees forced inline.
+- Keepers: 5 parallel_top_n_* tests in `crates/fsqlite-core/tests/bd_w4pr1_13_11_parallel_scan_oracle.rs`
+  (ties at the LIMIT/OFFSET boundary, mixed storage classes, aliases/short rows/overflow, declines, one
+  snapshot while a writer commits); mutant "ties not broken by rowid" fails 3 of them.
+- Retry / extend: cut comparisons, not the walk. A per-run buffer of max(2n, 64) rows with a threshold key
+  and select_nth_unstable when full would take ~1 comparison a row plus an amortized partition instead of a
+  sift, and a comparator monomorphic in the key orders (no dyn closure, BINARY UTF-8 text as a byte compare)
+  would shrink each one. Worth it when order_by_text_limit10's CPU, not its wall, is the gate.
+
 ## 2026-12-13 - KEPT (LANDED d4a9d77ef; bd-956o7: a prepared read after a commit rebuilds the file-backed row mirror only once reads have paid for it; INSERT then rowid lookup 443x -> 3.12x stock 3.54.1 live)
 
 - Target: on a file connection whose image fits the 8 MiB hydration budget, a prepared read with a mirror
