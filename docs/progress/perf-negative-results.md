@@ -94,6 +94,27 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-13 - KEPT (LANDED c06db92c2; bd-gixsh: a comma join with no lookup chain runs as VDBE nested loops with scan levels; k08 2.0 s / 1.6 GB -> 0.04 s / 29 MB, stock 3.54.1 live 0.01 s / 7.8 MB: still x3-4 stock; select5.test 732 queries 1.14 s vs stock 0.27 s, main did not finish in 10 GiB)
+
+- Target: an inner/comma join of 3+ tables with no order that reaches every table by a lookup went to the
+  materializing executor (pairwise products before the WHERE and aggregate). Touched:
+  `crates/fsqlite-vdbe/src/codegen.rs` (MultiJoinStepAccess::Scan levels, connected_comma_join_order picks a
+  scan only for a table sharing no unused equality with the placed ones; planner precomputes for the 23-64
+  table select5 joins), keeper `crates/fsqlite-core/tests/bd_9nh8k_comma_join_order_oracle.rs`.
+- Arms: base e1d296e72 / a79abd697, B = this change, release-perf CLI, thinkstation1, stock live in the same
+  script. k08 `:memory:` base 1.96-2.05 s 1.6 GB, B 0.04-0.05 s 29-31 MB (8 of 9 runs; first run after the
+  build 0.13 s), stock 0.01-0.04 s 7.8 MB; file-backed base 1.99-2.08 s, B 0.03 s 27 MB, stock 0.01-0.02 s
+  7.4 MB; all answer 1000000. select5.test sum of per-query minimum: B 1.14 s, stock 0.27 s (x4.2); base
+  exceeds 10 GiB. sqllogictest corpus (slt_differential_runner --jobs 12): both arms 622/622 files, 0 result
+  mismatches, same 9 strict-only records; select5 12.6 s -> 1.6 s, corpus 1101 -> 1086 s.
+- Planning was the first cost after the plan change (select5 27.4 s with the first scan-level build, 6.2 /
+  1.95 / 1.30 / 1.14 s after each planner precompute); EXPLAIN QUERY PLAN of all 732 select5 queries is
+  byte-identical across those builds.
+- Remaining: select5's 1.14 s is mostly generic `resolve_column_ref` / `resolves_to_hidden_rowid` linear scans
+  over 23-64 bound tables per column reference; k08's 0.04 s vs 0.01 s is per-statement setup, not the loop.
+- Retry condition: select5 below 2x stock needs column resolution indexed by name once per statement (a
+  map from column name to bound tables), not more join-order work.
+
 ## 2026-12-13 - KEPT as a correctness fix, small cost (LANDED a79abd697; bd-n38h3: L3's peer size floor is taken before the append gate only under this pager's own refreshed header; mt-mvcc-bench B/A 0.94-1.01, stock 3.54.1 live in every run, every row still loses [x0.29-0.50]: MAINTENANCE)
 
 - Target: bd-w4pr1.7 L3 (7e6417520) let a flusher take a peer's published durable size floor and skip its own
