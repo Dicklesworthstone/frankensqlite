@@ -94,6 +94,31 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED 7072ee92b; bd-e7101: balance_nonroot gathers sibling cells without per-cell overhead; insert_index_txn 5.35x -> 5.02x stock 3.54.1 live)
+
+- Target: every insert into a full leaf runs `balance_nonroot`, which gathers every cell of up to three siblings
+  and rebuilds the pages. On insert_index_txn it was 1.32G of the timed loop's 5.04G Ir (26%), about 131 Ir a
+  gathered cell: an out-of-line `gathered_cell_span` per cell (page type and usable size re-read), two
+  `PageData::as_bytes` a cell, an overflow-slot test on every cell and a u16 size nobody read. Touched:
+  `crates/fsqlite-btree/src/balance.rs` (`gather_sibling_cells`, `local_leaf_cell_span`; pointers split at the
+  overflow slot; `GatheredCell` drops `size`, balance_deeper/balance_shallower keep their too-large check on the
+  data length).
+- Arms: A = ce9d13ce9's code (ELF e48baf34), C = A + this change (ELF a8f36692); release-perf, frame pointers, one
+  clone; bundled SQLite 3.54.1 live in every process.
+- Callgrind of the timed loop: insert_index_txn 5,038M -> 4,582M Ir (-9.0%); balance_nonroot inclusive 1,319M ->
+  866M (-34%); build_page 329M unchanged; insert_txn -0.41%; point_index +0.03%.
+- Native, B/A median of fsqlite ns [per-round range], 8 alternated rounds: insert_index_txn 0.961 [0.937, 0.985],
+  F/C 5.35x -> 5.02x; point_rowid 1.013; point_index 0.984; insert_txn 1.014. Prediction 0.90-0.95 missed; kill
+  line 0.97 cleared.
+- Rejected inside this change: writing build_page's cell pointers straight into the page instead of
+  `write_cell_pointers` measured build_page +33M Ir (bounds-checked writes); build_page is unchanged.
+- Keeper: `test_local_leaf_cell_span_declines_what_it_cannot_size` plus the bd-9hfsp span proptest; the overflow cell
+  placed after the last cell turns 22 btree tests red, a loosened max_local check 5.
+- Retry / extend: stock's balance costs about 940 Ir per insert against about 6k here, because it edits the
+  existing pages in place (editPage) when the cell distribution allows instead of rebuilding every sibling. An
+  incremental rebuild of only the cells that move is the next lever on this row; the remaining gather cost is
+  small.
+
 ## 2026-12-12 - KEPT (LANDED ce9d13ce9; bd-go24j: a prepared DML statement is boxed apart from its autocommit begin and commit; insert_index_txn 5.65x -> 5.31x stock 3.54.1 live)
 
 - Target: every prepared INSERT, UPDATE and DELETE boxed `execute_prepared_dml_entry`, a 15,392-byte future
