@@ -35,6 +35,14 @@
 //!    retries and stock `integrity_check == "ok"` (compared live against stock
 //!    SQLite 3.54.1).
 //!
+//! bd-ktged: since the first append writes the WAL header (bd-w4pr1.13.10),
+//! keeper 2 begins on a header-less WAL, so its second COMMIT sees a new WAL
+//! generation. The durable freelist leaves it reused have no snapshot image,
+//! and that alone refused them until the batch conflict check left durable
+//! reuses to the gate's freelist reconciliation. Keeper 2 asserts the
+//! header-less begin; `bd_ktged_headerless_begin_double_reuse_stays_refused`
+//! is the negative case on that path.
+//!
 //! Planted mutant: adding the freelist trunk page back into
 //! `predicted_conflict_pages_for_wal_commit_with_synthetic_trunks` turns
 //! keeper 1 (with `pre_free=true`) and keeper 2 red with `BusySnapshot` on the
@@ -70,6 +78,16 @@ async fn open_frank(path: &Path) -> Connection {
         .await
         .expect("busy_timeout");
     conn
+}
+
+/// bd-ktged: the WAL has no header (absent or empty), so the first commit
+/// from here writes one and moves the WAL generation under every transaction
+/// that began on it.
+fn assert_wal_headerless(db: &Path, context: &str) {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    let len = std::fs::metadata(&wal).map_or(0, |meta| meta.len());
+    assert_eq!(len, 0, "{context}: precondition: the WAL is header-less");
 }
 
 async fn scalar_frank(conn: &Connection, sql: &str) -> i64 {
@@ -439,6 +457,9 @@ fn bd_yh9gm_disjoint_table_free_and_reuse_commit_first_time() {
             let c_ins = open_frank(&db).await;
             c_del.execute("BEGIN CONCURRENT").await.expect("del begin");
             c_ins.execute("BEGIN CONCURRENT").await.expect("ins begin");
+            // bd-ktged: both begin on the header-less WAL the checkpoint left,
+            // so the first COMMIT moves the WAL generation under the second.
+            assert_wal_headerless(&db, "det_free_and_reuse");
 
             c_del
                 .execute("DELETE FROM t0 WHERE id > 10")
@@ -503,6 +524,120 @@ fn bd_yh9gm_disjoint_table_free_and_reuse_commit_first_time() {
                 .expect("t1 count");
             assert_eq!((c_t0, c_t1), (10, INITIAL_ROWS_PER_TABLE + 120));
         }
+    });
+}
+
+/// bd-ktged negative: on the header-less WAL path, where a durable freelist
+/// reuse with no snapshot image is left to the gate's freelist reconciliation,
+/// a page a peer PROCESS already reused is still refused. Stock SQLite is the
+/// peer, so fsqlite's in-process MVCC never sees its write and only the WAL
+/// conflict check and the reconciliation stand between the two reuses.
+///
+/// Layout: the freelist is one trunk and one leaf (the overflow pages of two
+/// deleted rows), and the rightmost leaf of `t0` and of `t1` is full (two
+/// ~1.9 KB rows a page, appended in order), so one appended row on each side
+/// takes exactly one page: the same free leaf, with no EOF growth.
+#[test]
+fn bd_ktged_headerless_begin_double_reuse_stays_refused() {
+    fn big(tag: i64) -> String {
+        format!("{tag:08}-{}", "y".repeat(1_890))
+    }
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("headerless_double_reuse.db");
+        {
+            let stock = rusqlite::Connection::open(&db).expect("stock seed");
+            stock
+                .execute_batch(
+                    "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; \
+                     CREATE TABLE t0(id INTEGER PRIMARY KEY, pad TEXT); \
+                     CREATE TABLE t1(id INTEGER PRIMARY KEY, pad TEXT); \
+                     CREATE TABLE z(id INTEGER PRIMARY KEY, pad TEXT);",
+                )
+                .expect("schema");
+            for table in ["t0", "t1"] {
+                for i in 1..=200_i64 {
+                    stock
+                        .execute(
+                            &format!("INSERT INTO {table}(id, pad) VALUES (?1, ?2)"),
+                            rusqlite::params![i, big(i)],
+                        )
+                        .expect("seed row");
+                }
+            }
+            for i in 1..=2_i64 {
+                stock
+                    .execute(
+                        "INSERT INTO z(id, pad) VALUES (?1, ?2)",
+                        rusqlite::params![i, "z".repeat(5_000)],
+                    )
+                    .expect("z row");
+            }
+            stock.execute("DELETE FROM z", []).expect("free z's overflow pages");
+        }
+        let layout = inspect_layout_after_checkpoint(&db);
+        assert_eq!(
+            (layout.trunks.len(), layout.leaves.len()),
+            (1, 1),
+            "precondition: the freelist is one trunk and one leaf: {layout:?}"
+        );
+
+        let c2 = open_frank(&db).await;
+        c2.execute("PRAGMA busy_timeout=150").await.expect("bt");
+        c2.execute("BEGIN CONCURRENT").await.expect("c2 begin");
+        let _ = scalar_frank(&c2, "SELECT count(*) FROM t1").await;
+        assert_wal_headerless(&db, "headerless_double_reuse");
+
+        let stock = rusqlite::Connection::open(&db).expect("stock peer");
+        stock
+            .busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))
+            .expect("stock busy");
+        stock
+            .execute(
+                "INSERT INTO t0(id, pad) VALUES (201, ?1)",
+                rusqlite::params![big(201)],
+            )
+            .expect("stock peer insert");
+        let stock_free: u32 = stock
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .expect("stock freelist_count");
+        assert_eq!(stock_free, 1, "precondition: the peer took the free leaf");
+
+        c2.execute(&format!(
+            "INSERT INTO t1(id, pad) VALUES (201, '{}')",
+            big(201)
+        ))
+        .await
+        .expect("c2 insert");
+        assert_eq!(
+            u32::try_from(scalar_frank(&c2, "PRAGMA page_count").await)
+                .expect("page_count fits u32"),
+            layout.page_count,
+            "precondition: c2 reused a durable free page without EOF growth"
+        );
+        let outcome = c2.execute("COMMIT").await;
+        assert!(
+            matches!(
+                outcome,
+                Err(FrankenError::Busy | FrankenError::BusySnapshot { .. })
+            ),
+            "bd-ktged: a durable free page a peer process reused after a header-less \
+             begin must be refused, got {outcome:?}"
+        );
+        let _ = c2.execute("ROLLBACK").await;
+        c2.close().await.expect("close c2");
+        drop(stock);
+
+        assert_stock_clean_and_accounted(&db, "headerless_double_reuse");
+        let stock = rusqlite::Connection::open(&db).expect("stock verify");
+        let counts: (i64, i64) = stock
+            .query_row(
+                "SELECT (SELECT count(*) FROM t0), (SELECT count(*) FROM t1)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("counts");
+        assert_eq!(counts, (201, 200), "the peer's row landed and c2's did not");
     });
 }
 

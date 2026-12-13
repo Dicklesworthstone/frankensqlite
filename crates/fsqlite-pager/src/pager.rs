@@ -15803,9 +15803,30 @@ async fn route_check_holds<F: VfsFile>(
     Ok(false)
 }
 
+/// Whether at least one batch of the group publishes a durable freelist and
+/// every one that does plans it at commit: the append gate then rebuilds the
+/// group's freelist from the committed one and refuses a durable reuse that is
+/// no longer free there ([`reconcile_commit_planned_freelist_under_gate`]).
+fn commit_planned_freelist_publishers(batches: &[TransactionFrameBatch]) -> bool {
+    let mut publishers = batches
+        .iter()
+        .filter(|batch| batch.published_durable_freelist.is_some())
+        .peekable();
+    publishers.peek().is_some() && publishers.all(|batch| batch.commit_planned_freelist)
+}
+
 /// The pages of `batches` committed by others after each batch's snapshot,
 /// and the route checks (bd-1epn5, bd-p9wzl) for the watch pages that were:
 /// those conflict only if [`route_check_holds`] fails for them.
+///
+/// bd-ktged: a page a batch took from the durable freelist is left out when
+/// no frame in the WAL wrote it and the commit-planned freelist reconciliation
+/// runs for the group. Whether the batch may take the page depends only on
+/// whether it is still free in the committed freelist, which that
+/// reconciliation checks under the append gate. After a WAL generation change
+/// (the first commit to a header-less WAL writes its header) such a page,
+/// which the batch never read, has no snapshot image to compare, and was
+/// refused for that alone.
 async fn conflicting_pages_since_batch_snapshots(
     cx: &Cx,
     wal: &mut dyn WalBackend,
@@ -15814,6 +15835,10 @@ async fn conflicting_pages_since_batch_snapshots(
 ) -> Result<(Vec<u32>, Vec<RouteCheck>)> {
     let mut conflicts = Vec::<u32>::new();
     let mut route_checks = Vec::<RouteCheck>::new();
+    // The conditions under which the append gate runs the reconciliation.
+    let reuses_checked_under_gate = !(batches.len() == 1 && batches[0].whole_image_replace)
+        && batches.iter().any(|batch| !batch.frames.is_empty())
+        && commit_planned_freelist_publishers(batches);
     let preflighted_latest = if preflighted_native && wal.native_reader_required() {
         wal.published_snapshot()
     } else {
@@ -15888,7 +15913,15 @@ async fn conflicting_pages_since_batch_snapshots(
                 && batch.route_watch_pages.binary_search(&page).is_ok()
             {
                 changed_watch_pages.push(page);
-            } else {
+                continue;
+            }
+            // The reconciliation checks reuses within the begin-time committed
+            // size only.
+            let reuse_checked_under_gate = reuses_checked_under_gate
+                && batch.consumed_durable_freelist_pages.contains(&page)
+                && (snapshot.snapshot_db_size == 0 || page <= snapshot.snapshot_db_size)
+                && wal.read_page_at_appended_tail(cx, page).await?.is_none();
+            if !reuse_checked_under_gate {
                 conflicts.push(page);
             }
         }
@@ -35967,17 +36000,7 @@ where
                                         .map(|frame| frame.page_data.len())
                                         .next()
                                 {
-                                    let has_freelist_publication = batches
-                                        .iter()
-                                        .any(|batch| batch.published_durable_freelist.is_some());
-                                    let all_publishers_commit_planned = has_freelist_publication
-                                        && batches
-                                            .iter()
-                                            .filter(|batch| {
-                                                batch.published_durable_freelist.is_some()
-                                            })
-                                            .all(|batch| batch.commit_planned_freelist);
-                                    if all_publishers_commit_planned {
+                                    if commit_planned_freelist_publishers(&batches) {
                                         let page_cipher_for_reconcile = {
                                             let inner = inner_arc.lock().map_err(|_| {
                                                 FrankenError::internal(
