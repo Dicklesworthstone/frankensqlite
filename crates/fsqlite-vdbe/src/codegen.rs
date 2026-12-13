@@ -11054,16 +11054,46 @@ fn codegen_select_count_star_plus_sum(
     b: &mut ProgramBuilder,
     cursor: i32,
     table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
     plan: &CountStarPlusSumPlan,
     out_regs: i32,
     done_label: crate::Label,
     end_label: crate::Label,
 ) -> Result<(), CodegenError> {
+    use crate::parallel_aggregate::{ParallelAggregate, ScanColumn};
+
     let count_reg = out_regs + i32::try_from(plan.count_out_idx).unwrap_or_default();
     let sum_reg = out_regs + i32::try_from(plan.sum_out_idx).unwrap_or_default();
 
     b.emit_jump_to_label(Opcode::Init, 0, 0, end_label, P4::None, 0);
     b.emit_op(Opcode::Transaction, 0, 0, 0, P4::None, 0);
+    // bd-y9frs: the scan below may run as the parallel aggregate instead,
+    // counting and summing in one pass on several threads. When the engine
+    // declines it, the `Count` and the serial SUM loop run as before.
+    let sum_column = if plan.sum_is_rowid {
+        Some(ScanColumn::Rowid)
+    } else {
+        plan.sum_col_idx.map(ScanColumn::Declared)
+    };
+    let parallel_plan = sum_column.and_then(|column| {
+        let aggregates = if plan.count_out_idx < plan.sum_out_idx {
+            vec![ParallelAggregate::CountStar, ParallelAggregate::Sum(0)]
+        } else {
+            vec![ParallelAggregate::Sum(0), ParallelAggregate::CountStar]
+        };
+        parallel_scan_plan(
+            cursor,
+            table,
+            table_alias,
+            schema,
+            None,
+            b.current_addr(),
+            out_regs,
+            vec![column],
+            aggregates,
+        )
+    });
     b.emit_op(
         Opcode::OpenRead,
         cursor,
@@ -11115,7 +11145,12 @@ fn codegen_select_count_star_plus_sum(
         0,
     );
     b.resolve_label(done_label);
+    let result_addr = b.current_addr();
     b.emit_op(Opcode::ResultRow, out_regs, 2, 0, P4::None, 0);
+    if let Some(mut plan) = parallel_plan {
+        plan.result_addr = result_addr;
+        b.set_parallel_aggregate(plan);
+    }
     b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
     b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
     b.resolve_label(end_label);
@@ -29475,6 +29510,18 @@ fn parallel_scan_plan(
     if table.without_rowid || table.columns.iter().any(|col| col.generated_expr.is_some()) {
         return None;
     }
+    // A column declared REAL reads every stored number as a float (the
+    // engine's `real_columns` flag is this affinity), and the threads give a
+    // float `sum` back to the serial loop, since its value depends on the
+    // order of the additions. Such a plan would start threads only to decline.
+    if aggregates.iter().any(|aggregate| {
+        matches!(aggregate, crate::parallel_aggregate::ParallelAggregate::Sum(column)
+            if matches!(columns.get(*column),
+                Some(crate::parallel_aggregate::ScanColumn::Declared(idx))
+                    if table.columns.get(*idx).is_some_and(|col| col.affinity == 'E')))
+    }) {
+        return None;
+    }
     let scan = ScanCtx {
         cursor,
         table,
@@ -29750,7 +29797,15 @@ fn codegen_select_aggregate(
         && let Some(plan) = simple_count_star_plus_sum_plan(columns, table, table_alias)
     {
         return codegen_select_count_star_plus_sum(
-            b, cursor, table, &plan, out_regs, done_label, end_label,
+            b,
+            cursor,
+            table,
+            table_alias,
+            schema,
+            &plan,
+            out_regs,
+            done_label,
+            end_label,
         );
     }
 

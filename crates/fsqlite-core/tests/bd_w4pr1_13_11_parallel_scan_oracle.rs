@@ -34,6 +34,7 @@ use fsqlite_btree::snapshot_walk::{
 };
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
+use fsqlite_vdbe::engine::{set_vdbe_metrics_thread_override, vdbe_metrics_snapshot};
 
 const WORKERS: [usize; 4] = [1, 2, 4, 8];
 
@@ -631,9 +632,11 @@ fn parallel_aggregates_match_stock_on_the_scorecard_shape() {
             let threads = same_at_every_worker_count(&f, &r, sql).await;
             assert!(took_parallel_path(threads), "`{sql}` did not run in parallel: {threads:?}");
         }
-        // A REAL sum depends on addition order: its walk declines at the
-        // first row and the serial loop answers.
-        same_at_every_worker_count(&f, &r, "SELECT sum(c) FROM t WHERE a > 500;").await;
+        // A REAL sum depends on addition order, so the threads would give it
+        // back at its first row: no plan is attached and no walk starts.
+        let sql = "SELECT sum(c) FROM t WHERE a > 500;";
+        let threads = same_at_every_worker_count(&f, &r, sql).await;
+        assert_eq!(threads, None, "`{sql}` started a walk");
         // No plan: order-dependent aggregates, and a rowid range, which
         // seeks instead of scanning.
         for sql in [
@@ -643,6 +646,97 @@ fn parallel_aggregates_match_stock_on_the_scorecard_shape() {
         ] {
             let threads = same_at_every_worker_count(&f, &r, sql).await;
             assert_eq!(threads, None, "`{sql}`");
+        }
+    });
+}
+
+/// The answer to `sql` and the opcodes it executed on this thread.
+async fn frank_with_opcodes(f: &Connection, sql: &str) -> (Vec<Vec<String>>, u64) {
+    set_vdbe_metrics_thread_override(Some(true));
+    let before = vdbe_metrics_snapshot().opcodes_executed_total;
+    let rows = frank(f, sql).await;
+    let opcodes = vdbe_metrics_snapshot().opcodes_executed_total - before;
+    set_vdbe_metrics_thread_override(None);
+    (rows, opcodes)
+}
+
+/// That the parallel aggregate itself answered `sql` over `rows` rows, not
+/// some other walk in the program followed by its serial loop: the loop runs
+/// at least one opcode per row, the aggregate a handful in all. The one-worker
+/// run is the control that the count sees this thread's opcodes at all.
+async fn aggregate_answered(f: &Connection, sql: &str, rows: u64) {
+    set_workers(f, 1).await;
+    let (serial_rows, serial) = frank_with_opcodes(f, sql).await;
+    assert!(serial >= rows, "`{sql}`: the serial loop ran only {serial} opcodes");
+    set_workers(f, 8).await;
+    // Sibling tests can hold the helper budget: retry until a walk runs.
+    for _ in 0..200 {
+        let _ = take_last_parallel_walk();
+        let (parallel_rows, opcodes) = frank_with_opcodes(f, sql).await;
+        assert_eq!(parallel_rows, serial_rows, "`{sql}`");
+        match take_last_parallel_walk() {
+            Some(WalkRecord::Ran { .. }) => {
+                assert!(opcodes < 100, "`{sql}`: a walk ran, then {opcodes} opcodes");
+                return;
+            }
+            Some(WalkRecord::Serial(SerialReason::BudgetExhausted)) => {}
+            other => panic!("`{sql}`: {other:?}"),
+        }
+    }
+    panic!("`{sql}`: the helper budget never had a thread");
+}
+
+/// bd-y9frs: an unfiltered `count(*)` with one `sum` compiles to a `Count`
+/// and a serial SUM loop. The plan its scan carries counts and sums in one
+/// parallel pass, on a file and on an in-memory database alike.
+#[test]
+fn unfiltered_count_star_and_sum_run_in_parallel() {
+    asupersync::test_utils::run_test(|| async {
+        for memory in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = if memory {
+                (
+                    Connection::open(":memory:").await.unwrap(),
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                )
+            } else {
+                file_pair(&dir, "count_sum.db").await
+            };
+            top_n_table(&f, &r, 80_000).await;
+            for sql in [
+                "SELECT count(*), sum(a) FROM t;",
+                "SELECT sum(a), count(*) FROM t;",
+                "SELECT count(*), sum(id) FROM t;",
+                "SELECT sum(rowid), count(*) FROM t;",
+            ] {
+                let threads = same_at_every_worker_count(&f, &r, sql).await;
+                assert!(
+                    took_parallel_path(threads),
+                    "memory={memory}: `{sql}` did not run in parallel: {threads:?}"
+                );
+                aggregate_answered(&f, sql, 80_000).await;
+            }
+            // A REAL sum would be given back at its first row, so it gets no
+            // plan and starts no walk. (On a file the `Count` of
+            // `count(*), sum(c)` walks the tree for its own count.)
+            for sql in ["SELECT sum(c) FROM t;", "SELECT count(*), sum(c) FROM t;"] {
+                let threads = same_at_every_worker_count(&f, &r, sql).await;
+                if memory || !sql.contains("count") {
+                    assert_eq!(threads, None, "memory={memory}: `{sql}` started a walk");
+                }
+            }
+            // An explicit transaction keeps the program serial.
+            set_workers(&f, 8).await;
+            both(&f, &r, "BEGIN;").await;
+            both(&f, &r, "DELETE FROM t WHERE id % 3 = 0;").await;
+            let sql = "SELECT count(*), sum(a) FROM t;";
+            let _ = take_last_parallel_walk();
+            assert_eq!(frank(&f, sql).await, stock(&r, sql), "memory={memory}");
+            assert_eq!(take_last_parallel_walk(), None, "memory={memory}: transaction");
+            both(&f, &r, "COMMIT;").await;
+            let _ = take_last_parallel_walk();
+            assert_eq!(frank(&f, sql).await, stock(&r, sql), "memory={memory}");
+            assert!(took_parallel_path(take_last_parallel_walk()), "memory={memory}: after COMMIT");
         }
     });
 }
@@ -773,6 +867,8 @@ fn parallel_sum_raises_integer_overflow_exactly_when_the_serial_sum_does() {
         .await;
         for sql in [
             "SELECT sum(v) FROM o;",
+            "SELECT count(*), sum(v) FROM o;",
+            "SELECT sum(w), count(*) FROM o;",
             "SELECT count(*), sum(v) FROM o WHERE w IS NOT NULL;",
             "SELECT sum(w) FROM o;",
             "SELECT sum(w), count(w) FROM o WHERE w <> 0;",
