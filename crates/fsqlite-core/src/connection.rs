@@ -276,8 +276,9 @@ use fsqlite_vdbe::codegen::{
     SelectPlannerDirective, Stat1RowEstimates, TableSchema, bind_explicit_index, codegen_delete,
     codegen_insert,
     codegen_select, codegen_update, emit_backfill_column_read, emit_backfill_key_expr,
-    emit_scan_filter, join_select_seeks_outer_table, join_select_uses_lookup,
-    parse_autoindex_ordinal, without_rowid_index_appended_pk, without_rowid_index_appended_pk_slots,
+    emit_scan_filter, join_select_reorders_for_lookups, join_select_seeks_outer_table,
+    join_select_uses_lookup, parse_autoindex_ordinal, without_rowid_index_appended_pk,
+    without_rowid_index_appended_pk_slots,
     without_rowid_pk_indices,
     without_rowid_pk_ordinal,
 };
@@ -33234,6 +33235,7 @@ impl Connection {
             let schema = self.schema.borrow();
             select_limited_join_is_vdbe_eligible(select, &schema)
                 || select_where_joined_lookup_is_vdbe_eligible(select, &schema)
+                || select_reordered_comma_join_is_vdbe_eligible(select, &schema)
         }
     }
 
@@ -135126,6 +135128,36 @@ impl Connection {
                 fsqlite_ast::JoinKind::Inner | fsqlite_ast::JoinKind::Cross
             )
         });
+        // bd-9nh8k: the sources are joined pairwise in the written order, so
+        // with two or more joins, sources that share no equality multiply
+        // before the WHERE prunes the product (select4.test of the
+        // sqllogictest corpus: six tables each pinned by `=` or IN terms grew
+        // past 2 GiB). With only inner and cross joins, a WHERE conjunct that
+        // reads one source's plain columns filters that source's rows first,
+        // as stock tests it in that table's loop. The WHERE still runs whole
+        // on the joined rows. The conjuncts taken here are those the fused
+        // join below tests on its left rows: no function call or subquery,
+        // so nothing raises an error stock would not.
+        if from.joins.len() >= 2
+            && from_joins_are_all_inner
+            && !where_already_applied
+            && !keyset_stream_active
+            && !limit_is_zero
+            && using_skip.is_none()
+            && current_join_eval_collation_context_snapshot()
+                .is_none_or(|ctx| ctx.using_column_projections.is_empty())
+            && let Some(where_expr) = effective_where_clause_for_eval
+        {
+            prefilter_join_sources_by_where(
+                where_expr,
+                &table_sources,
+                &lateral_tvf,
+                &col_map,
+                primary_where_pushdown.is_some(),
+                &mut combined,
+                &mut table_rows,
+            )?;
+        }
         for (join_idx, join) in from.joins.iter().enumerate() {
             if keyset_stream_active || limit_is_zero {
                 // GH#386 / bd-ct8zm: join already applied by the streaming
@@ -135333,7 +135365,11 @@ impl Connection {
                         .iter()
                         .take_while(|expr| {
                             !expr_has_any_subquery(expr)
-                                && expr_uses_only_left_plain_columns(expr, &col_map, current_width)
+                                && expr_uses_only_plain_columns_in(
+                                    expr,
+                                    &col_map,
+                                    &(0..current_width),
+                                )
                         })
                         .count()
                 } else {
@@ -135373,7 +135409,7 @@ impl Connection {
                                         .map(|b| JoinExprBindingsGuard::push_shared(Arc::clone(b)));
                                     let mut left_ok = true;
                                     for expr in &conjuncts[..left_prefix_len] {
-                                        // `expr_uses_only_left_plain_columns` admits no function
+                                        // `expr_uses_only_plain_columns_in` admits no function
                                         // calls, so no fallback function registry push is needed.
                                         if !eval_join_predicate(expr, &left_row, &col_map)? {
                                             left_ok = false;
@@ -149789,59 +149825,15 @@ fn select_where_joined_lookup_is_vdbe_eligible(
 /// (no constraint; inner or cross; a WHERE clause) or joined by ON (inner or
 /// left).
 fn select_join_shape_is_vdbe_eligible_as(select: &SelectStatement, joined_by_where: bool) -> bool {
-    let SelectCore::Select {
-        columns,
-        from: Some(from),
-        where_clause,
-        ..
-    } = &select.body.select
-    else {
+    let Some(from) = select_join_from_is_vdbe_eligible(select) else {
         return false;
     };
-    if from.joins.len() != 1
-        || select.with.is_some()
-        || !select.body.compounds.is_empty()
-        || has_group_by(select)
-        || has_implicit_aggregation(select)
-        || has_ordered_aggregate(select)
-        || has_window_functions(select)
-        || is_distinct_select(select)
-        || has_fallback_from_source(select)
-        || has_table_function_source(select)
-        || select_contains_match_operator(select)
-        || select_contains_rewritable_subquery(select)
-        || select_has_correlated_join_subquery(select)
-    {
+    let SelectCore::Select { where_clause, .. } = &select.body.select else {
         return false;
-    }
-    if !matches!(&from.source, TableOrSubquery::Table { .. }) {
+    };
+    let [join] = from.joins.as_slice() else {
         return false;
-    }
-    // bd-xvtao: cross-database (ATTACHed) tables must use the connection-level
-    // join executor, not VDBE codegen (which only knows the local schema).
-    if table_or_subquery_in_attached_schema(&from.source) {
-        return false;
-    }
-
-    if columns.iter().any(|column| match column {
-        ResultColumn::Expr { expr, .. } => {
-            expr_has_any_subquery(expr) || !join_expr_is_vdbe_eligible(expr)
-        }
-        ResultColumn::Star | ResultColumn::TableStar(_) => false,
-    }) {
-        return false;
-    }
-    if where_clause
-        .as_ref()
-        .is_some_and(|expr| expr_has_any_subquery(expr) || !join_expr_is_vdbe_eligible(expr))
-        || select.order_by.iter().any(|term| {
-            expr_has_any_subquery(&term.expr) || !join_expr_is_vdbe_eligible(&term.expr)
-        })
-    {
-        return false;
-    }
-
-    let join = &from.joins[0];
+    };
     let kind_is_eligible = if joined_by_where {
         matches!(
             join.join_type.kind,
@@ -149871,6 +149863,103 @@ fn select_join_shape_is_vdbe_eligible_as(select: &SelectStatement, joined_by_whe
         // The WHERE clause was checked above.
         None => joined_by_where && where_clause.is_some(),
     }
+}
+
+/// bd-9nh8k: a comma join of three or more tables (`FROM a, b, c WHERE ...`)
+/// whose written order has no all-lookup plan but which the VDBE join codegen
+/// runs as a chain of lookups in another order, as stock would
+/// ([`join_select_reorders_for_lookups`]). The materializing executor joins
+/// the tables pairwise in the written order, so first tables that share no
+/// equality multiply into a cross product (select5.test of the sqllogictest
+/// corpus: a 15-table join stock answers in 4.8 MB grew past 6 GiB). A LIMIT
+/// is taken as for a two-table join joined by its WHERE.
+fn select_reordered_comma_join_is_vdbe_eligible(
+    select: &SelectStatement,
+    schema: &[TableSchema],
+) -> bool {
+    let Some(from) = select_join_from_is_vdbe_eligible(select) else {
+        return false;
+    };
+    let SelectCore::Select { where_clause, .. } = &select.body.select else {
+        return false;
+    };
+    where_clause.is_some()
+        && from.joins.len() >= 2
+        && from.joins.iter().all(|join| {
+            join.join_type.kind == fsqlite_ast::JoinKind::Inner
+                && !join.join_type.natural
+                && join.constraint.is_none()
+                && matches!(&join.table, TableOrSubquery::Table { .. })
+                && !table_or_subquery_in_attached_schema(&join.table)
+        })
+        && select.limit.as_ref().is_none_or(|clause| {
+            (select.order_by.is_empty() || !join_keyset_limit_pushdown_candidate(select))
+                && !expr_has_any_subquery(&clause.limit)
+                && clause
+                    .offset
+                    .as_ref()
+                    .is_none_or(|offset| !expr_has_any_subquery(offset))
+        })
+        && join_select_reorders_for_lookups(select, schema)
+}
+
+/// The checks every VDBE join lane makes of a join SELECT apart from its
+/// joins: a plain SELECT (no CTE, compound, grouping, aggregate, window or
+/// DISTINCT) from a local table, whose result columns, WHERE and ORDER BY
+/// hold no subquery and nothing the join codegen cannot compile. Returns the
+/// FROM clause.
+fn select_join_from_is_vdbe_eligible(select: &SelectStatement) -> Option<&FromClause> {
+    let SelectCore::Select {
+        columns,
+        from: Some(from),
+        where_clause,
+        ..
+    } = &select.body.select
+    else {
+        return None;
+    };
+    if select.with.is_some()
+        || !select.body.compounds.is_empty()
+        || has_group_by(select)
+        || has_implicit_aggregation(select)
+        || has_ordered_aggregate(select)
+        || has_window_functions(select)
+        || is_distinct_select(select)
+        || has_fallback_from_source(select)
+        || has_table_function_source(select)
+        || select_contains_match_operator(select)
+        || select_contains_rewritable_subquery(select)
+        || select_has_correlated_join_subquery(select)
+    {
+        return None;
+    }
+    if !matches!(&from.source, TableOrSubquery::Table { .. }) {
+        return None;
+    }
+    // bd-xvtao: cross-database (ATTACHed) tables must use the connection-level
+    // join executor, not VDBE codegen (which only knows the local schema).
+    if table_or_subquery_in_attached_schema(&from.source) {
+        return None;
+    }
+
+    if columns.iter().any(|column| match column {
+        ResultColumn::Expr { expr, .. } => {
+            expr_has_any_subquery(expr) || !join_expr_is_vdbe_eligible(expr)
+        }
+        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+    }) {
+        return None;
+    }
+    if where_clause
+        .as_ref()
+        .is_some_and(|expr| expr_has_any_subquery(expr) || !join_expr_is_vdbe_eligible(expr))
+        || select.order_by.iter().any(|term| {
+            expr_has_any_subquery(&term.expr) || !join_expr_is_vdbe_eligible(&term.expr)
+        })
+    {
+        return None;
+    }
+    Some(from)
 }
 
 fn cte_join_prefers_memdb_hash_fallback(select: &SelectStatement) -> bool {
@@ -155828,18 +155917,19 @@ fn select_stmt_mentions_table_name(select: &SelectStatement, table_name: &str) -
     })
 }
 
-/// True when `expr` references only plain columns strictly to the left of
-/// `left_width` (no right-side columns, no FTS5 rank/MATCH, no subqueries).
-fn expr_uses_only_left_plain_columns(
+/// True when `expr` references only plain columns at `col_map` positions in
+/// `cols` (no other source's columns, no FTS5 rank/MATCH, no subqueries, no
+/// function calls).
+fn expr_uses_only_plain_columns_in(
     expr: &Expr,
     col_map: &[(String, String, bool)],
-    left_width: usize,
+    cols: &std::ops::Range<usize>,
 ) -> bool {
     match expr {
         Expr::Literal(..) | Expr::BoundOuterValue { .. } => true,
         Expr::Column(col_ref, _) => {
             find_col_in_map(col_map, col_ref.table.as_deref(), &col_ref.column, None)
-                .is_ok_and(|idx| idx < left_width)
+                .is_ok_and(|idx| cols.contains(&idx))
         }
         Expr::BinaryOp {
             left, op, right, ..
@@ -155847,24 +155937,22 @@ fn expr_uses_only_left_plain_columns(
             !matches!(left.as_ref(), Expr::RowValue(..))
                 && !matches!(right.as_ref(), Expr::RowValue(..))
                 && op.truth_test(right).is_none()
-                && expr_uses_only_left_plain_columns(left, col_map, left_width)
-                && expr_uses_only_left_plain_columns(right, col_map, left_width)
+                && expr_uses_only_plain_columns_in(left, col_map, cols)
+                && expr_uses_only_plain_columns_in(right, col_map, cols)
         }
         Expr::UnaryOp { expr: inner, .. }
         | Expr::IsNull { expr: inner, .. }
         | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. } => {
-            expr_uses_only_left_plain_columns(inner, col_map, left_width)
-        }
+        | Expr::Collate { expr: inner, .. } => expr_uses_only_plain_columns_in(inner, col_map, cols),
         Expr::Between {
             expr: inner,
             low,
             high,
             ..
         } => {
-            expr_uses_only_left_plain_columns(inner, col_map, left_width)
-                && expr_uses_only_left_plain_columns(low, col_map, left_width)
-                && expr_uses_only_left_plain_columns(high, col_map, left_width)
+            expr_uses_only_plain_columns_in(inner, col_map, cols)
+                && expr_uses_only_plain_columns_in(low, col_map, cols)
+                && expr_uses_only_plain_columns_in(high, col_map, cols)
         }
         Expr::In {
             expr: inner,
@@ -155872,10 +155960,10 @@ fn expr_uses_only_left_plain_columns(
             ..
         } => {
             !matches!(inner.as_ref(), Expr::RowValue(..))
-                && expr_uses_only_left_plain_columns(inner, col_map, left_width)
+                && expr_uses_only_plain_columns_in(inner, col_map, cols)
                 && items
                     .iter()
-                    .all(|item| expr_uses_only_left_plain_columns(item, col_map, left_width))
+                    .all(|item| expr_uses_only_plain_columns_in(item, col_map, cols))
         }
         _ => false,
     }
@@ -186906,9 +186994,27 @@ fn join_plan_eqp_details(
                                     .iter()
                                     .any(|c| c.name.eq_ignore_ascii_case(name))))
                 };
-                let (mut lower, mut upper) = (false, false);
+                // bd-9nh8k: a driver pinned by `rowid = <integer>` seeks the
+                // same way (lower and upper bound equal); stock shows it as
+                // `(rowid=?)`.
+                let reads_no_column = |expr: &Expr| {
+                    let mut reads = false;
+                    for_each_column_ref_in_expr(expr, &mut |_| reads = true);
+                    !reads
+                };
+                let (mut lower, mut upper, mut equal) = (false, false, false);
                 for term in &conjuncts {
                     match term {
+                        Expr::BinaryOp {
+                            left,
+                            op: BinaryOp::Eq,
+                            right,
+                            ..
+                        } if (names_rowid(left) && reads_no_column(right))
+                            || (names_rowid(right) && reads_no_column(left)) =>
+                        {
+                            equal = true;
+                        }
                         Expr::BinaryOp {
                             left, op, right, ..
                         } => {
@@ -186934,11 +187040,12 @@ fn join_plan_eqp_details(
                         _ => {}
                     }
                 }
-                let terms = match (lower, upper) {
-                    (true, true) => "rowid>? AND rowid<?",
-                    (true, false) => "rowid>?",
-                    (false, true) => "rowid<?",
-                    (false, false) => return None,
+                let terms = match (equal, lower, upper) {
+                    (true, ..) => "rowid=?",
+                    (false, true, true) => "rowid>? AND rowid<?",
+                    (false, true, false) => "rowid>?",
+                    (false, false, true) => "rowid<?",
+                    (false, false, false) => return None,
                 };
                 format!("SEARCH {displayed} USING INTEGER PRIMARY KEY ({terms}){left_suffix}")
             }
@@ -215446,6 +215553,84 @@ fn maybe_filter_primary_join_rows(
         }
     }
     Ok(filtered)
+}
+
+/// bd-9nh8k: filter each source of a join with only inner and cross joins by
+/// the WHERE conjuncts that read its plain columns alone, before the pairwise
+/// joins.
+///
+/// `combined` holds the primary source's rows and `table_rows[i]` source i's
+/// for i >= 1. Each row is tested in a scratch row of the joined width, at its
+/// source's offset, so the conjuncts resolve columns, collations and
+/// affinities as the WHERE does on the joined rows. A conjunct without a
+/// column, a lateral table-valued function's placeholder rows, and a primary
+/// source the whole WHERE already filtered are left alone.
+fn prefilter_join_sources_by_where(
+    where_expr: &Expr,
+    table_sources: &[JoinTableSource],
+    lateral_tvf: &[bool],
+    col_map: &[(String, String, bool)],
+    primary_already_filtered: bool,
+    combined: &mut Vec<Vec<SqliteValue>>,
+    table_rows: &mut [Vec<Vec<SqliteValue>>],
+) -> Result<()> {
+    let joined_width: usize = table_sources.iter().map(JoinTableSource::scan_width).sum();
+    if joined_width > col_map.len() || table_rows.len() < table_sources.len() {
+        return Ok(());
+    }
+    let mut conjuncts = SmallVec::<[&Expr; 4]>::new();
+    collect_same_binary_op_operands_small(where_expr, BinaryOp::And, &mut conjuncts);
+    let mut scratch = vec![SqliteValue::Null; joined_width];
+    let mut offset = 0;
+    for (index, source) in table_sources.iter().enumerate() {
+        let width = source.scan_width();
+        let cols = offset..offset + width;
+        offset += width;
+        if lateral_tvf.get(index).copied().unwrap_or(true)
+            || (index == 0 && primary_already_filtered)
+        {
+            continue;
+        }
+        let terms: SmallVec<[&Expr; 4]> = conjuncts
+            .iter()
+            .copied()
+            .filter(|term| {
+                let mut has_column = false;
+                for_each_column_ref_in_expr(term, &mut |_| has_column = true);
+                has_column && expr_uses_only_plain_columns_in(term, col_map, &cols)
+            })
+            .collect();
+        let rows = if index == 0 {
+            &mut *combined
+        } else {
+            &mut table_rows[index]
+        };
+        if terms.is_empty() || rows.iter().any(|row| row.len() < width) {
+            continue;
+        }
+        let mut bindings = JoinExprBindings::default();
+        for term in &terms {
+            bindings.bind_expr(term, col_map, None);
+        }
+        let _bindings_guard = JoinExprBindingsGuard::push(bindings);
+        let mut kept = Vec::with_capacity(rows.len());
+        for mut row in std::mem::take(rows) {
+            scratch[cols.clone()].swap_with_slice(&mut row[..width]);
+            let mut keep = true;
+            for term in &terms {
+                if !eval_join_predicate(term, &scratch, col_map)? {
+                    keep = false;
+                    break;
+                }
+            }
+            scratch[cols.clone()].swap_with_slice(&mut row[..width]);
+            if keep {
+                kept.push(row);
+            }
+        }
+        *rows = kept;
+    }
+    Ok(())
 }
 
 /// bd-kef4m: the integer a top-level AND term of the primary join source's
