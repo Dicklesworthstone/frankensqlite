@@ -67,6 +67,9 @@ fn render_stock(conn: &rusqlite::Connection, sql: &str) -> Option<Vec<String>> {
 /// transaction ending in COMMIT), and whether that boundary makes a
 /// snapshot. A transaction that only writes TEMP tables makes no pager
 /// commit and so no snapshot; its rows first appear in the next commit's.
+/// TEMP DDL is the same: since bd-s7bjg (89f541709) it never writes the main
+/// database, as in stock, so `CREATE TEMP TABLE` makes no snapshot and the
+/// new TEMP table first appears in the next commit's (bd-6mb1t).
 const BOUNDARIES: &[(bool, &[&str])] = &[
     (true, &["CREATE TABLE e(x)"]),
     (true, &["CREATE TABLE t(a INTEGER, b TEXT)"]),
@@ -80,7 +83,7 @@ const BOUNDARIES: &[(bool, &[&str])] = &[
             "COMMIT",
         ],
     ),
-    (true, &["CREATE TEMP TABLE tt(v)"]),
+    (false, &["CREATE TEMP TABLE tt(v)"]),
     (false, &["BEGIN", "INSERT INTO tt VALUES (10), (20)", "COMMIT"]),
     (
         true,
@@ -91,7 +94,7 @@ const BOUNDARIES: &[(bool, &[&str])] = &[
             "COMMIT",
         ],
     ),
-    (true, &["CREATE TEMP TABLE t(a INTEGER, b TEXT)"]),
+    (false, &["CREATE TEMP TABLE t(a INTEGER, b TEXT)"]),
     (false, &["BEGIN", "INSERT INTO temp.t VALUES (100, 'temp')", "COMMIT"]),
     (true, &["BEGIN", "INSERT INTO u VALUES (5, 'five')", "COMMIT"]),
 ];
@@ -305,7 +308,12 @@ fn main_qualified_reads_under_a_temp_shadow_match_stock() {
             "INSERT INTO u VALUES (1, 'one'), (3, 'three'), (4, 'four')",
             "CREATE TEMP TABLE t(a INTEGER, b TEXT)",
             "INSERT INTO temp.t VALUES (100, 'temp')",
+            // The snapshot under the shadow: neither TEMP DDL (bd-s7bjg) nor
+            // an autocommit INSERT (bd-batched-commit-cliff) takes one, an
+            // explicit COMMIT does (bd-6mb1t).
+            "BEGIN",
             "INSERT INTO u VALUES (5, 'five')",
+            "COMMIT",
         ] {
             conn.execute(sql)
                 .await
