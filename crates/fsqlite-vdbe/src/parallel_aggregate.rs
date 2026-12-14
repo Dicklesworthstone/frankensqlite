@@ -27,18 +27,35 @@
 //! inserts each one's record with the program's own `MakeRecord` and
 //! `SorterInsert`, in rowid order, before continuing after the scan. The
 //! sorter then holds exactly the rows the serial loop would have left in it.
+//!
+//! The walk also runs an ungrouped aggregate over a two-table join that
+//! scans its outer table and finds each outer row's inner row by rowid
+//! (`SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k`,
+//! bd-w4pr1.13.11.3) when codegen attaches a [`ParallelJoinAggregatePlan`]:
+//! the threads split the outer table, look each key up in the inner table of
+//! the same snapshot, and fold the joined rows as the single-table plan folds
+//! its rows. Inner pages come from a cache the threads share for the
+//! statement, so a page is read once rather than once per lookup.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+
+use hashbrown::HashMap;
+use hashbrown::hash_map::Entry;
 
 use fsqlite_btree::cell::{self, BtreePageType, CellRef};
 use fsqlite_btree::snapshot_walk::{LeafPage, ParallelWalk, WalkOutcome, split_subtrees};
 use fsqlite_error::{FrankenError, Result};
+use fsqlite_func::ScalarFunction;
+use fsqlite_func::builtins::LengthFunc;
 use fsqlite_pager::{SnapshotPageBuf, SnapshotPageReader};
+use fsqlite_types::limits::BTREE_MAX_DEPTH;
 use fsqlite_types::record::{
     ColumnOffset, NumericColumnValue, decode_column_from_offset_with_encoding,
     decode_numeric_column_from_offset, decode_scalar_value,
 };
+use fsqlite_types::serial_type::read_varint;
 use fsqlite_types::value::SqliteValue;
 use fsqlite_types::{PageNumber, TextEncoding};
 
@@ -160,6 +177,52 @@ pub struct ParallelTopNPlan {
 /// The largest LIMIT (plus OFFSET) a parallel top-N takes. Each run of
 /// subtrees keeps up to that many rows, so a larger one stays serial.
 pub const PARALLEL_TOP_N_MAX_LIMIT: usize = 1024;
+
+/// A value a parallel join aggregate reads from each joined row
+/// (bd-w4pr1.13.11.3): a plan column of the outer or the inner row, or
+/// `length()` of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinInput {
+    /// The inner (looked-up) row's plan column; otherwise the outer row's.
+    pub inner: bool,
+    /// The plan column, in `outer_columns` or `inner_columns`.
+    pub column: usize,
+    /// `length()` of the column's value, as the builtin computes it.
+    pub length: bool,
+}
+
+/// What codegen proved about one ungrouped aggregate over a two-table inner
+/// join (bd-w4pr1.13.11.3) that scans its outer rowid table in rowid order
+/// and reaches each outer row's inner row with `IsNull`, `MustBeInt` and
+/// `SeekRowid` on one outer column (or the outer rowid): no other WHERE or ON
+/// term, every result column `count(*)` or `count`, `sum`, `min` or `max` of
+/// a [`JoinInput`]. The engine checks the program still has this shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParallelJoinAggregatePlan {
+    /// Cursor and root page of the outer table's `OpenRead`, the instruction
+    /// before `open_addr`.
+    pub outer_cursor: i32,
+    pub outer_root_page: i32,
+    /// Cursor and root page of the inner table's `OpenRead` at `open_addr`:
+    /// once it has run, both tables are open.
+    pub inner_cursor: i32,
+    pub inner_root_page: i32,
+    pub open_addr: usize,
+    /// The `ResultRow` at `result_addr` emits `aggregates.len()` registers
+    /// from `out_reg`.
+    pub result_addr: usize,
+    pub out_reg: i32,
+    /// The columns the plan reads from each outer row and each inner row.
+    pub outer_columns: Vec<ScanColumn>,
+    pub inner_columns: Vec<ScanColumn>,
+    /// The outer plan column holding the inner rowid to look up.
+    pub key: usize,
+    /// What the aggregates read: a [`ParallelAggregate`]'s column indexes
+    /// these.
+    pub inputs: Vec<JoinInput>,
+    /// The result columns, in order.
+    pub aggregates: Vec<ParallelAggregate>,
+}
 
 /// How the scanned table stores its rows, as the storage cursor knows it.
 #[derive(Debug, Clone)]
@@ -376,7 +439,12 @@ pub fn run_parallel_aggregate(
     let WalkOutcome::Done(runs) = outcome else {
         return Ok(None);
     };
-    let mut runs = runs.into_iter().map(|(states, _)| states);
+    finish_runs(runs.into_iter().map(|(states, _)| states))
+}
+
+/// The values `AggFinal` would have produced from the runs' accumulators,
+/// the runs given in key order. `Ok(None)` when there was no run.
+fn finish_runs(mut runs: impl Iterator<Item = Vec<AggState>>) -> Result<Option<Vec<SqliteValue>>> {
     let Some(mut total) = runs.next() else {
         return Ok(None);
     };
@@ -390,6 +458,329 @@ pub fn run_parallel_aggregate(
         .map(AggState::finish)
         .collect::<Result<Vec<_>>>()
         .map(Some)
+}
+
+/// Run `plan`, a parallel join aggregate, over the outer table b-tree rooted
+/// at `outer_root` on `workers` threads, looking each outer row's key up in
+/// the inner table b-tree rooted at `inner_root` of the same snapshot. The
+/// threads share up to `cache_pages` inner pages. `Ok(None)`: the plan
+/// declined (a key that is not an integer or NULL, a sum it does not add
+/// exactly) or `stop` stopped it; run the serial loop.
+#[allow(clippy::too_many_arguments)]
+pub fn run_parallel_join_aggregate(
+    plan: &ParallelJoinAggregatePlan,
+    outer_shape: &TableShape,
+    inner_shape: &TableShape,
+    reader: &SnapshotPageReader,
+    outer_root: PageNumber,
+    inner_root: PageNumber,
+    usable_size: u32,
+    workers: usize,
+    cache_pages: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<SqliteValue>>> {
+    let split = split_subtrees(reader, outer_root, usable_size, workers.saturating_mul(4))?;
+    let walk = ParallelWalk {
+        reader,
+        usable_size,
+        workers,
+        stop,
+    };
+    let resolve = |columns: &[ScanColumn], shape: &TableShape| -> Vec<ColumnSource> {
+        columns
+            .iter()
+            .map(|&column| ColumnSource::resolve(column, shape))
+            .collect()
+    };
+    let outer_sources = resolve(&plan.outer_columns, outer_shape);
+    let inner_sources = resolve(&plan.inner_columns, inner_shape);
+    let inner = InnerTable {
+        shape: inner_shape,
+        root: inner_root,
+        pages: SharedPages::new(cache_pages),
+        reader,
+        usable_size,
+    };
+    let outcome = walk.run(
+        &split,
+        || JoinScratch {
+            outer: RowScratch::new(&outer_sources, reader),
+            inner: RowScratch::new(&inner_sources, reader),
+            pages: HashMap::new(),
+            buf: reader.new_buffer(),
+        },
+        || plan.aggregates.iter().map(|&agg| AggState::new(agg)).collect::<Vec<_>>(),
+        |scratch, states, leaf| {
+            let JoinScratch {
+                outer,
+                inner: inner_scratch,
+                pages,
+                buf,
+            } = scratch;
+            for_each_leaf_row(None, outer_shape, reader, usable_size, outer, leaf, |outer_row| {
+                let rowid = match outer_row.cell(plan.key)? {
+                    // `IsNull`: no inner row.
+                    ColumnCell::Null => return Ok(true),
+                    ColumnCell::Int(rowid) => rowid,
+                    // `MustBeInt` converts a REAL, TEXT or BLOB key or
+                    // rejects it; the serial loop does that.
+                    ColumnCell::Float(_) | ColumnCell::Wide => return Ok(false),
+                };
+                let folded = inner.seek(pages, buf, rowid, |page, offset| {
+                    inner.fold_joined(plan, inner_scratch, page, offset, outer_row, states)
+                })?;
+                // No inner row: no match.
+                Ok(folded.unwrap_or(true))
+            })
+        },
+    )?;
+    let WalkOutcome::Done(runs) = outcome else {
+        return Ok(None);
+    };
+    finish_runs(runs.into_iter().map(|(states, _)| states))
+}
+
+/// One thread's scratch for a parallel join: its outer and inner rows, the
+/// inner pages it has looked up, and a buffer for reading one.
+struct JoinScratch {
+    outer: RowScratch,
+    inner: RowScratch,
+    pages: PageMap,
+    buf: SnapshotPageBuf,
+}
+
+/// Inner pages by page number.
+type PageMap = HashMap<u32, Arc<[u8]>>;
+
+/// Inner pages the threads of one parallel join share: each is read, and a
+/// WAL frame validated, once, until the cache holds its budget of pages;
+/// after that a page it does not hold is read for each use.
+struct SharedPages {
+    shards: Box<[Mutex<PageMap>]>,
+    room: AtomicUsize,
+}
+
+impl SharedPages {
+    const SHARDS: usize = 64;
+
+    fn new(budget: usize) -> Self {
+        Self {
+            shards: (0..Self::SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            room: AtomicUsize::new(budget),
+        }
+    }
+
+    fn shard(&self, page_no: u32) -> &Mutex<PageMap> {
+        &self.shards[page_no as usize % Self::SHARDS]
+    }
+
+    fn get(&self, page_no: u32) -> Option<Arc<[u8]>> {
+        self.shard(page_no)
+            .lock()
+            .ok()
+            .and_then(|shard| shard.get(&page_no).cloned())
+    }
+
+    /// A shared copy of `page`, kept in the cache, if its budget has room.
+    fn keep(&self, page_no: u32, page: &[u8]) -> Option<Arc<[u8]>> {
+        self.room
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |room| room.checked_sub(1))
+            .ok()?;
+        let page: Arc<[u8]> = Arc::from(page);
+        let Ok(mut shard) = self.shard(page_no).lock() else {
+            return Some(page);
+        };
+        if shard.insert(page_no, Arc::clone(&page)).is_some() {
+            // Another thread kept it first: give the room back.
+            self.room.fetch_add(1, AtomicOrdering::AcqRel);
+        }
+        Some(page)
+    }
+}
+
+/// The inner table of a parallel join and the pages its lookups share.
+struct InnerTable<'a> {
+    shape: &'a TableShape,
+    root: PageNumber,
+    pages: SharedPages,
+    reader: &'a SnapshotPageReader,
+    usable_size: u32,
+}
+
+impl InnerTable<'_> {
+    /// Page `page_no`: this thread's copy, else the shared cache's (which
+    /// this thread then keeps), else read from the snapshot into `buf` and
+    /// kept by the cache while its budget has room. A page this thread
+    /// holds is lent without touching its reference count, which the
+    /// threads would otherwise contend for on every lookup.
+    fn page<'m>(
+        &self,
+        local: &'m mut PageMap,
+        buf: &'m mut SnapshotPageBuf,
+        page_no: PageNumber,
+    ) -> Result<&'m [u8]> {
+        let key = page_no.get();
+        match local.entry(key) {
+            Entry::Occupied(held) => Ok(&**held.into_mut()),
+            Entry::Vacant(slot) => {
+                if let Some(page) = self.pages.get(key) {
+                    return Ok(&**slot.insert(page));
+                }
+                let page = cell::usable_prefix(self.reader.read_page(page_no, buf)?, self.usable_size);
+                Ok(match self.pages.keep(key, page) {
+                    Some(kept) => &**slot.insert(kept),
+                    None => page,
+                })
+            }
+        }
+    }
+
+    /// `found(leaf, offset)` of the leaf holding the inner row `rowid` and
+    /// its cell's offset there, as `SeekRowid` finds it; `None` when the
+    /// table has no such row.
+    fn seek<R>(
+        &self,
+        local: &mut PageMap,
+        buf: &mut SnapshotPageBuf,
+        rowid: i64,
+        found: impl FnOnce(&[u8], usize) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let mut page_no = self.root;
+        for _ in 0..usize::from(BTREE_MAX_DEPTH) {
+            let page = self.page(local, buf, page_no)?;
+            let header = cell::parse_page_header(page, page_no)?;
+            let pointers =
+                cell::header_offset_for_page(page_no) + usize::from(header.page_type.header_size());
+            let count = usize::from(header.cell_count);
+            let pointer = |idx: usize| -> Result<usize> {
+                let at = pointers + idx * 2;
+                page.get(at..at + 2)
+                    .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+                    .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "cell pointer {idx} of page {} is past the page",
+                            page_no.get()
+                        ),
+                    })
+            };
+            match header.page_type {
+                BtreePageType::InteriorTable => {
+                    // The first cell whose key is at least `rowid` leads to
+                    // the child holding it; past every key, the right child.
+                    let (mut lo, mut hi) = (0, count);
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if interior_table_key(page, pointer(mid)?)? < rowid {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    page_no = if lo < count {
+                        CellRef::read_interior_left_child(page, pointer(lo)?)?
+                    } else {
+                        header.right_child.ok_or_else(|| FrankenError::DatabaseCorrupt {
+                            detail: format!("interior page {} has no right child", page_no.get()),
+                        })?
+                    };
+                }
+                BtreePageType::LeafTable => {
+                    let (mut lo, mut hi) = (0, count);
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let offset = pointer(mid)?;
+                        match CellRef::parse_leaf_table_rowid(page, offset)?.cmp(&rowid) {
+                            Ordering::Less => lo = mid + 1,
+                            Ordering::Greater => hi = mid,
+                            Ordering::Equal => return found(page, offset).map(Some),
+                        }
+                    }
+                    return Ok(None);
+                }
+                _ => {
+                    return Err(FrankenError::DatabaseCorrupt {
+                        detail: format!("page {} is not a table b-tree page", page_no.get()),
+                    });
+                }
+            }
+        }
+        Err(FrankenError::DatabaseCorrupt {
+            detail: format!("rowid lookup exceeds the maximum b-tree depth of {BTREE_MAX_DEPTH}"),
+        })
+    }
+
+    /// Fold the outer row joined with the inner row whose cell is at
+    /// `offset` of the leaf `page` into `states`. `Ok(false)` declines.
+    fn fold_joined(
+        &self,
+        plan: &ParallelJoinAggregatePlan,
+        scratch: &mut RowScratch,
+        page: &[u8],
+        offset: usize,
+        outer: &mut Row<'_>,
+        states: &mut [AggState],
+    ) -> Result<bool> {
+        let RowScratch {
+            layout,
+            sources,
+            cells,
+            wide,
+            includes_rowid_alias,
+            payload,
+            overflow,
+        } = scratch;
+        let (rowid, record): (i64, &[u8]) =
+            if let Some(local) = cell::table_leaf_local_record(page, offset, self.usable_size) {
+                local
+            } else {
+                let cell = CellRef::parse(page, offset, BtreePageType::LeafTable, self.usable_size)?;
+                let rowid = cell.rowid.ok_or_else(|| FrankenError::DatabaseCorrupt {
+                    detail: "table leaf cell without a rowid".to_owned(),
+                })?;
+                match cell.overflow_page {
+                    None => (rowid, cell.local_payload(page)),
+                    Some(first) => {
+                        reassemble_payload(self.reader, self.usable_size, &cell, page, first, payload, overflow)?;
+                        (rowid, payload.as_slice())
+                    }
+                }
+            };
+        if !layout.parse(record) {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: format!("malformed record header in row {rowid}"),
+            });
+        }
+        cells.fill(None);
+        *includes_rowid_alias = None;
+        let mut inner = Row {
+            sources,
+            shape: self.shape,
+            rowid,
+            record,
+            layout,
+            cells,
+            wide,
+            includes_rowid_alias,
+        };
+        let mut joined = JoinedRow {
+            outer,
+            inner: &mut inner,
+            inputs: &plan.inputs,
+        };
+        fold_row(&plan.aggregates, states, &mut joined)
+    }
+}
+
+/// The key of the interior table cell at `offset` of `page`: the varint after
+/// its four-byte left child.
+#[allow(clippy::cast_possible_wrap)]
+fn interior_table_key(page: &[u8], offset: usize) -> Result<i64> {
+    page.get(offset + 4..)
+        .and_then(read_varint)
+        .map(|(key, _)| key as i64)
+        .ok_or_else(|| FrankenError::DatabaseCorrupt {
+            detail: "truncated interior table cell".to_owned(),
+        })
 }
 
 /// A row a top-N run keeps: its rowid and its record's values.
@@ -550,7 +941,7 @@ fn scan_leaf(
     leaf: LeafPage<'_>,
 ) -> Result<bool> {
     for_each_leaf_row(plan.filter.as_ref(), shape, reader, usable_size, scratch, leaf, |row| {
-        fold_row(plan, states, row)
+        fold_row(&plan.aggregates, states, row)
     })
 }
 
@@ -640,13 +1031,87 @@ fn for_each_leaf_row(
     Ok(true)
 }
 
+/// The plan columns of a row being folded, as [`fold_row`] reads them.
+trait PlanCells {
+    /// Plan column `column`, decoded as the serial program decodes it.
+    fn cell(&mut self, column: usize) -> Result<ColumnCell>;
+
+    /// `f` of plan column `column`'s value, `cell` being its cell.
+    fn with_value<R>(&self, column: usize, cell: ColumnCell, f: impl FnOnce(&SqliteValue) -> R) -> R;
+}
+
+impl PlanCells for Row<'_> {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn cell(&mut self, column: usize) -> Result<ColumnCell> {
+        Row::cell(self, column)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn with_value<R>(&self, column: usize, cell: ColumnCell, f: impl FnOnce(&SqliteValue) -> R) -> R {
+        Row::with_value(self, column, cell, f)
+    }
+}
+
+/// An outer row joined with its inner row, read through the plan's
+/// [`JoinInput`]s.
+struct JoinedRow<'r, 'o, 'i> {
+    outer: &'r mut Row<'o>,
+    inner: &'r mut Row<'i>,
+    inputs: &'r [JoinInput],
+}
+
+impl JoinedRow<'_, '_, '_> {
+    /// `length()` of the value of `row`'s plan column `column`, as the
+    /// builtin the serial `PureFunc` calls computes it.
+    fn length(row: &mut Row<'_>, column: usize) -> Result<ColumnCell> {
+        let cell = row.cell(column)?;
+        if matches!(cell, ColumnCell::Null) {
+            return Ok(ColumnCell::Null);
+        }
+        match row.with_value(column, cell, |value| LengthFunc.invoke(std::slice::from_ref(value)))? {
+            SqliteValue::Integer(n) => Ok(ColumnCell::Int(n)),
+            SqliteValue::Null => Ok(ColumnCell::Null),
+            other => Err(FrankenError::Internal(format!("length() returned {other:?}"))),
+        }
+    }
+}
+
+impl PlanCells for JoinedRow<'_, '_, '_> {
+    fn cell(&mut self, column: usize) -> Result<ColumnCell> {
+        let input = self.inputs[column];
+        match (input.inner, input.length) {
+            (false, false) => self.outer.cell(input.column),
+            (true, false) => self.inner.cell(input.column),
+            (false, true) => Self::length(self.outer, input.column),
+            (true, true) => Self::length(self.inner, input.column),
+        }
+    }
+
+    fn with_value<R>(&self, column: usize, cell: ColumnCell, f: impl FnOnce(&SqliteValue) -> R) -> R {
+        // A length's cell is an integer or NULL, which `Row::with_value`
+        // builds from the cell alone.
+        let input = self.inputs[column];
+        if input.inner {
+            self.inner.with_value(input.column, cell, f)
+        } else {
+            self.outer.with_value(input.column, cell, f)
+        }
+    }
+}
+
 /// Fold one row into `states`. `Ok(false)`: a sum met a value it does not
 /// add exactly, which declines the plan. Forced inline into the leaf loop, as
 /// it was before the loop became [`for_each_leaf_row`].
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn fold_row(plan: &ParallelAggregatePlan, states: &mut [AggState], row: &mut Row<'_>) -> Result<bool> {
-        for (state, agg) in states.iter_mut().zip(&plan.aggregates) {
+fn fold_row(
+    aggregates: &[ParallelAggregate],
+    states: &mut [AggState],
+    row: &mut impl PlanCells,
+) -> Result<bool> {
+        for (state, agg) in states.iter_mut().zip(aggregates) {
             match (state, *agg) {
                 (AggState::Count(n), ParallelAggregate::CountStar) => *n += 1,
                 (AggState::Count(n), ParallelAggregate::Count(column)) => {

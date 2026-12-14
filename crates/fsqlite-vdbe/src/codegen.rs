@@ -17578,6 +17578,7 @@ fn codegen_single_join_lookup_select(
 
     let left_cursor = 0_i32;
     let right_cursor = 1_i32;
+    let opens_at = b.current_addr();
     if open_left_table {
         b.emit_op(
             Opcode::OpenRead,
@@ -18152,6 +18153,7 @@ fn codegen_single_join_lookup_select(
                 0,
             );
         }
+        let result_addr = b.current_addr();
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         b.emit_op(
             Opcode::ResultRow,
@@ -18161,6 +18163,32 @@ fn codegen_single_join_lookup_select(
             P4::None,
             0,
         );
+        // bd-w4pr1.13.11.3: a full scan of the outer table whose every row
+        // looks its inner row up by rowid, folded into the aggregates and
+        // filtered by nothing else, may run on several threads instead.
+        if open_left_table
+            && open_right_table
+            && outer_seek.is_none()
+            && scan_floor.is_none()
+            && matches!(outer_loop, OuterLoop::Scan)
+            && sorter.is_none()
+            && where_clause.is_none()
+            && plan.on_residual.is_empty()
+            && plan.probe_expr.is_none()
+            && matches!(plan.join_kind, fsqlite_ast::JoinKind::Inner)
+            && matches!(plan.lookup_target, SingleJoinLookupTarget::Rowid)
+            && let Some(parallel) = parallel_join_aggregate_plan(
+                &tables,
+                &plan.probe_source,
+                aggregates,
+                (left_cursor, right_cursor),
+                opens_at + 1,
+                result_addr,
+                base,
+            )
+        {
+            b.set_parallel_join_aggregate(parallel);
+        }
     }
 
     if let Some((sort_cursor, sort_regs, sort_key_count, _sort_record_reg)) = sorter {
@@ -18189,6 +18217,150 @@ fn codegen_single_join_lookup_select(
     b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
     b.resolve_label(end_label);
     Ok(())
+}
+
+/// bd-w4pr1.13.11.3: the parallel plan of a single-join lookup aggregate
+/// whose outer table (`tables[0]`, on `cursors.0`) is scanned in full and
+/// whose inner table (`tables[1]`) is reached by rowid from `probe`, once
+/// the caller has checked that nothing else filters the joined rows: every
+/// aggregate `count(*)`, or `count`, `sum`, `min` or `max` of a column of
+/// either table or of `length()` of one. `None` when the tables, the key or
+/// an aggregate fall outside what the threads compute exactly as the loop.
+fn parallel_join_aggregate_plan(
+    tables: &[(&TableSchema, Option<&str>); 2],
+    probe: &SortKeySource,
+    aggregates: &[JoinAggregateTerm<'_>],
+    cursors: (i32, i32),
+    open_addr: usize,
+    result_addr: usize,
+    out_reg: i32,
+) -> Option<crate::parallel_aggregate::ParallelJoinAggregatePlan> {
+    use crate::parallel_aggregate::{
+        JoinInput, ParallelAggregate, ParallelJoinAggregatePlan, ScanColumn,
+    };
+
+    let [(outer, _), (inner, _)] = *tables;
+    if [outer, inner]
+        .iter()
+        .any(|table| table.without_rowid || table.columns.iter().any(|col| col.generated_expr.is_some()))
+    {
+        return None;
+    }
+    let mut outer_columns: Vec<ScanColumn> = Vec::new();
+    let mut inner_columns: Vec<ScanColumn> = Vec::new();
+    let slot = |columns: &mut Vec<ScanColumn>, column: ScanColumn| -> usize {
+        columns.iter().position(|c| *c == column).unwrap_or_else(|| {
+            columns.push(column);
+            columns.len() - 1
+        })
+    };
+    let scan_column = |table: &TableSchema, idx: usize| -> Option<ScanColumn> {
+        Some(if table.columns.get(idx)?.is_ipk {
+            ScanColumn::Rowid
+        } else {
+            ScanColumn::Declared(idx)
+        })
+    };
+    // A REAL key reads back as a float, which `MustBeInt` converts and the
+    // threads would decline on every row.
+    let key_column = match probe {
+        SortKeySource::Rowid => ScanColumn::Rowid,
+        SortKeySource::Column(idx) => {
+            if outer.columns.get(*idx)?.affinity == 'E' {
+                return None;
+            }
+            scan_column(outer, *idx)?
+        }
+        SortKeySource::Expression(_) => return None,
+    };
+    let key = slot(&mut outer_columns, key_column);
+    let mut inputs: Vec<JoinInput> = Vec::new();
+    let mut parallel = Vec::with_capacity(aggregates.len());
+    for term in aggregates {
+        let min_or_max = matches!(term.name.as_str(), "min" | "max");
+        let input = match term.arg {
+            None => None,
+            Some(arg) => {
+                let (column_expr, length) = match arg {
+                    Expr::Column(..) => (arg, false),
+                    Expr::FunctionCall {
+                        name,
+                        args: fsqlite_ast::FunctionArgs::List(args),
+                        distinct: false,
+                        order_by,
+                        filter: None,
+                        over: None,
+                        ..
+                    } if name.eq_ignore_ascii_case("length")
+                        && order_by.is_empty()
+                        && args.len() == 1 =>
+                    {
+                        (&args[0], true)
+                    }
+                    _ => return None,
+                };
+                let Expr::Column(col_ref, _) = column_expr else {
+                    return None;
+                };
+                let (cursor, idx) =
+                    resolve_join_column(col_ref.table.as_deref(), &col_ref.column, tables).ok()?;
+                let table = tables[usize::try_from(cursor).ok()?].0;
+                let column = table.columns.get(idx)?;
+                if !length {
+                    // A REAL sum depends on the order of the additions; a
+                    // min or max under another collation compares otherwise.
+                    if term.name == "sum" && column.affinity == 'E' {
+                        return None;
+                    }
+                    if min_or_max
+                        && !column
+                            .collation
+                            .as_deref()
+                            .is_none_or(|collation| collation.eq_ignore_ascii_case("BINARY"))
+                    {
+                        return None;
+                    }
+                }
+                let inner_side = cursor == cursors.1;
+                let columns = if inner_side {
+                    &mut inner_columns
+                } else {
+                    &mut outer_columns
+                };
+                let input = JoinInput {
+                    inner: inner_side,
+                    column: slot(columns, scan_column(table, idx)?),
+                    length,
+                };
+                Some(inputs.iter().position(|i| *i == input).unwrap_or_else(|| {
+                    inputs.push(input);
+                    inputs.len() - 1
+                }))
+            }
+        };
+        parallel.push(match (term.name.as_str(), input) {
+            ("count", None) => ParallelAggregate::CountStar,
+            ("count", Some(i)) => ParallelAggregate::Count(i),
+            ("sum", Some(i)) => ParallelAggregate::Sum(i),
+            ("min", Some(i)) => ParallelAggregate::Min(i),
+            ("max", Some(i)) => ParallelAggregate::Max(i),
+            _ => return None,
+        });
+    }
+    Some(ParallelJoinAggregatePlan {
+        outer_cursor: cursors.0,
+        outer_root_page: outer.root_page,
+        inner_cursor: cursors.1,
+        inner_root_page: inner.root_page,
+        open_addr,
+        result_addr,
+        out_reg,
+        outer_columns,
+        inner_columns,
+        key,
+        inputs,
+        aggregates: parallel,
+    })
 }
 
 /// Plan for a multi-table join where every right-side table is reached via a

@@ -379,8 +379,8 @@ use crate::{
     },
     opcode_register_spans,
     parallel_aggregate::{
-        ParallelAggregatePlan, ParallelTopNPlan, TableShape, run_parallel_aggregate,
-        run_parallel_top_n,
+        ParallelAggregatePlan, ParallelJoinAggregatePlan, ParallelTopNPlan, TableShape,
+        run_parallel_aggregate, run_parallel_join_aggregate, run_parallel_top_n,
     },
 };
 
@@ -12810,6 +12810,10 @@ pub struct VdbeEngine {
     /// a scan read that snapshot on that many threads. Set per statement by
     /// the connection.
     parallel_workers: usize,
+    /// Inner-table pages the threads of one parallel join aggregate may keep
+    /// for the statement (bd-w4pr1.13.11.3): the connection's page-cache
+    /// budget. Set with `parallel_workers`.
+    parallel_cache_pages: usize,
     /// Active `PRAGMA temp_store` policy, byte budget, VFS temp-file backend,
     /// and live telemetry shared with the owning connection (bd-dwjnq.5).
     temp_store_runtime: TempStoreRuntime,
@@ -14284,6 +14288,7 @@ impl VdbeEngine {
             trace_opcodes: opcode_trace_enabled(),
             collect_vdbe_metrics: false,
             parallel_workers: 0,
+            parallel_cache_pages: 0,
             temp_store_runtime: TempStoreRuntime::default(),
             ephemeral_roots_by_cursor: HashMap::new(),
             results: Vec::with_capacity(64),
@@ -15078,6 +15083,13 @@ impl VdbeEngine {
         self.parallel_workers = workers;
     }
 
+    /// Inner-table pages a parallel join aggregate of the next execution may
+    /// keep for the statement (bd-w4pr1.13.11.3); 0 keeps none, so every
+    /// lookup reads its pages.
+    pub fn set_parallel_cache_pages(&mut self, pages: usize) {
+        self.parallel_cache_pages = pages;
+    }
+
     /// Configure the active `PRAGMA temp_store` runtime policy, byte budget,
     /// VFS temp-file backend, and live telemetry for this engine (bd-dwjnq.5).
     pub fn set_temp_store_runtime(&mut self, runtime: TempStoreRuntime) {
@@ -15241,6 +15253,73 @@ impl VdbeEngine {
                 .unwrap_or_default(),
         };
         Some((sc, btree, shape))
+    }
+
+    /// bd-w4pr1.13.11.3: run `plan`, the program's parallel join aggregate,
+    /// once its inner table's `OpenRead` has opened both tables, on the lent
+    /// transaction's committed snapshot. `Ok(Some(values))` holds the values
+    /// of the plan's `ResultRow`. `Ok(None)` leaves the serial loop to run:
+    /// the plan does not fit this program, the transaction offers no snapshot
+    /// reader, user code could change an aggregate, a function or a
+    /// comparison, a key was not an integer or NULL, a sum met a value it does
+    /// not add exactly, the walk was stopped, or a page or record failed to
+    /// read (which the serial loop then reports itself).
+    fn try_parallel_join_aggregate(
+        &mut self,
+        program: &VdbeProgram,
+        plan: &ParallelJoinAggregatePlan,
+    ) -> Result<Option<Vec<SqliteValue>>> {
+        let ops = program.ops();
+        let at = |addr: usize, opcode: Opcode| ops.get(addr).filter(|op| op.opcode == opcode);
+        let fits = at(plan.result_addr, Opcode::ResultRow).is_some_and(|op| {
+            op.p1 == plan.out_reg && usize::try_from(op.p2).is_ok_and(|n| n == plan.aggregates.len())
+        }) && plan.open_addr.checked_sub(1).and_then(|addr| at(addr, Opcode::OpenRead)).is_some_and(
+            |op| op.p1 == plan.outer_cursor && op.p2 == plan.outer_root_page && op.p3 == 0,
+        ) && at(plan.open_addr + 1, Opcode::Rewind).is_some_and(|op| op.p1 == plan.outer_cursor);
+        if !fits
+            || self.text_encoding != TextEncoding::Utf8
+            || self
+                .func_registry
+                .as_ref()
+                .is_some_and(|registry| registry.has_application_functions())
+            || self.builtin_collations_overridden()
+        {
+            return Ok(None);
+        }
+        let Some(reader) = self.parallel_snapshot_reader() else {
+            return Ok(None);
+        };
+        let workers = self.parallel_workers;
+        let cache_pages = self.parallel_cache_pages;
+        let Some((sc, outer, outer_shape)) =
+            self.parallel_scan_table(plan.outer_cursor, plan.outer_root_page)
+        else {
+            return Ok(None);
+        };
+        let Some((_, inner, inner_shape)) =
+            self.parallel_scan_table(plan.inner_cursor, plan.inner_root_page)
+        else {
+            return Ok(None);
+        };
+        let cx = &sc.cx;
+        match run_parallel_join_aggregate(
+            plan,
+            &outer_shape,
+            &inner_shape,
+            &reader,
+            outer.root_page(),
+            inner.root_page(),
+            outer.usable_size(),
+            workers,
+            cache_pages,
+            &|| cx.is_cancel_requested(),
+        ) {
+            Ok(values) => Ok(values),
+            // Raised only once every row was folded, as the serial AggFinal
+            // raises it for the same rows.
+            Err(FrankenError::IntegerOverflow) => Err(FrankenError::IntegerOverflow),
+            Err(_) => Ok(None),
+        }
     }
 
     /// bd-w4pr1.13.11.1: run `plan`, the program's parallel top-N, for the
@@ -20421,6 +20500,23 @@ impl VdbeEngine {
                         && self.try_parallel_top_n(program, plan, cursor_id)?
                     {
                         pc = plan.scan_done_addr;
+                        continue;
+                    }
+                    // bd-w4pr1.13.11.3: once this OpenRead has opened the
+                    // inner table of a join aggregate, its loop may run on
+                    // several threads instead; on success the program
+                    // continues at its ResultRow with the same values.
+                    if self.parallel_workers > 1
+                        && let Some(plan) = program.parallel_join_aggregate()
+                        && plan.open_addr == pc
+                        && plan.inner_cursor == cursor_id
+                        && plan.inner_root_page == root_page
+                        && let Some(values) = self.try_parallel_join_aggregate(program, plan)?
+                    {
+                        for (reg, value) in (plan.out_reg..).zip(values) {
+                            self.set_reg(reg, value);
+                        }
+                        pc = plan.result_addr;
                         continue;
                     }
                     pc += 1;

@@ -1476,3 +1476,309 @@ fn memory_scans_straight_after_autocommit_writes() {
         }
     });
 }
+
+/// The two scorecard joins' tables: `p(k)` holds keys into `t`'s rowids,
+/// NULL every 97th row, some past `t`'s last rowid, many repeated; `u` is
+/// keyed by its INTEGER PRIMARY KEY `a`, the value `t.a` cycles through, and
+/// its names have several lengths, characters past ASCII and NULLs.
+async fn join_tables(f: &Connection, r: &rusqlite::Connection) {
+    both(f, r, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, name TEXT);").await;
+    both(
+        f,
+        r,
+        "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 60000) \
+         INSERT INTO t SELECT x, CASE WHEN x % 89 = 0 THEN NULL ELSE (x * 7919) % 1000 END, \
+           'name-' || x FROM s;",
+    )
+    .await;
+    both(f, r, "CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER);").await;
+    both(
+        f,
+        r,
+        "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 80000) \
+         INSERT INTO p SELECT x, CASE WHEN x % 97 = 0 THEN NULL ELSE (x * 31) % 70000 END FROM s;",
+    )
+    .await;
+    both(f, r, "CREATE TABLE u(a INTEGER PRIMARY KEY, name TEXT);").await;
+    both(
+        f,
+        r,
+        "WITH RECURSIVE s(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM s WHERE x < 999) \
+         INSERT INTO u SELECT x, CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN 'ü' || x \
+           WHEN 2 THEN '' ELSE substr('abcdefghijklmnopqrstuvwxyz', 1, x % 26) END FROM s;",
+    )
+    .await;
+}
+
+/// bd-w4pr1.13.11.3: an ungrouped aggregate over a join that scans its outer
+/// table and looks each row's inner row up by rowid runs on several threads,
+/// on a file and on an in-memory database alike, and answers as stock does.
+#[test]
+fn parallel_join_aggregates_match_stock_on_the_scorecard_shapes() {
+    asupersync::test_utils::run_test(|| async {
+        for memory in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = if memory {
+                (
+                    Connection::open(":memory:").await.unwrap(),
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                )
+            } else {
+                file_pair(&dir, "join.db").await
+            };
+            join_tables(&f, &r).await;
+            let parallel = [
+                "SELECT count(*), sum(t.a) FROM p CROSS JOIN t WHERE t.id = p.k;",
+                "SELECT count(*), sum(length(u.name)) FROM t JOIN u ON u.a = t.a;",
+                "SELECT count(*), sum(t.a), min(t.name), max(t.name), count(p.k) \
+                 FROM p JOIN t ON t.id = p.k;",
+                "SELECT min(p.id), max(p.id), sum(p.id), count(t.a) FROM p, t WHERE t.id = p.k;",
+                "SELECT max(length(t.name)), min(length(u.name)), count(u.name) \
+                 FROM t JOIN u ON u.a = t.a;",
+                "SELECT count(*), sum(q.a) FROM t AS o JOIN t AS q ON q.id = o.a;",
+                "SELECT sum(t.a), count(*) FROM p JOIN t ON t.id = p.id;",
+            ];
+            for sql in parallel {
+                let threads = same_at_every_worker_count(&f, &r, sql).await;
+                assert!(
+                    took_parallel_path(threads),
+                    "memory={memory}: `{sql}` did not run in parallel: {threads:?}"
+                );
+            }
+            aggregate_answered(&f, parallel[0], 80_000).await;
+            aggregate_answered(&f, parallel[1], 60_000).await;
+            // A page cache of a page or two: the threads read most inner pages
+            // once per lookup, with the same answers.
+            both(&f, &r, "PRAGMA cache_size = 2;").await;
+            for sql in parallel {
+                same_at_every_worker_count(&f, &r, sql).await;
+            }
+            both(&f, &r, "PRAGMA cache_size = -2000;").await;
+            // Writes between scans: each scan reads the latest commit.
+            both(&f, &r, "UPDATE t SET a = a + 1 WHERE id % 10 = 0;").await;
+            both(&f, &r, "DELETE FROM t WHERE id % 7 = 0;").await;
+            both(&f, &r, "UPDATE p SET k = NULL WHERE id % 11 = 0;").await;
+            for sql in parallel {
+                same_at_every_worker_count(&f, &r, sql).await;
+            }
+        }
+    });
+}
+
+/// `MustBeInt` turns a REAL, TEXT or BLOB key that names an integer into
+/// that rowid ('5' and 5.0 find rowid 5) and rejects the rest; the threads
+/// decline such a key, and the serial loop gives stock's answer. A walk that
+/// skipped those keys, as it skips a NULL, would miss their rows.
+#[test]
+fn parallel_join_aggregates_decline_keys_must_be_int_converts() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "keys.db").await;
+        both(&f, &r, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER);").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 40000) \
+             INSERT INTO t SELECT x, x % 1000 FROM s;",
+        )
+        .await;
+        // `k` has no affinity, so it keeps every storage class.
+        both(&f, &r, "CREATE TABLE p(id INTEGER PRIMARY KEY, k);").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 50000) \
+             INSERT INTO p SELECT x, x % 45000 FROM s;",
+        )
+        .await;
+        let sql = "SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k;";
+        let threads = same_at_every_worker_count(&f, &r, sql).await;
+        assert!(took_parallel_path(threads), "`{sql}`: {threads:?}");
+        for (id, key) in [
+            (40_001, "'5'"),
+            (40_002, "5.0"),
+            (40_003, "2.5"),
+            (40_004, "'abc'"),
+            (40_005, "x'05'"),
+            (40_006, "' 7'"),
+            (40_007, "'9223372036854775807'"),
+        ] {
+            both(&f, &r, &format!("UPDATE p SET k = {key} WHERE id = {id};")).await;
+            same_at_every_worker_count(&f, &r, sql).await;
+            // The serial loop answered: one opcode or more per outer row.
+            set_workers(&f, 8).await;
+            let (_, opcodes) = frank_with_opcodes(&f, sql).await;
+            assert!(opcodes >= 50_000, "key {key}: only {opcodes} opcodes");
+        }
+        // The REAL and TEXT keys that name rowids are counted.
+        let counted = stock(&r, sql);
+        both(&f, &r, "UPDATE p SET k = NULL WHERE id IN (40001, 40002);").await;
+        assert_ne!(stock(&r, sql), counted, "the converted keys found no rows");
+        assert_eq!(frank(&f, sql).await, stock(&r, sql));
+    });
+}
+
+/// Shapes the threads do not compute exactly as the loop stay serial: a LEFT
+/// JOIN, a filter anywhere, an order-dependent or unplanned aggregate, a REAL
+/// key or sum, another collation, an explicit transaction and an
+/// application function.
+#[test]
+fn parallel_join_aggregates_stay_serial_where_they_must() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "serial.db").await;
+        join_tables(&f, &r).await;
+        both(&f, &r, "CREATE TABLE c(id INTEGER PRIMARY KEY, k REAL, x REAL, s TEXT COLLATE NOCASE);").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 40000) \
+             INSERT INTO c SELECT i, i % 50000, i * 0.5, CASE i % 3 WHEN 0 THEN 'B' ELSE 'a' END FROM q;",
+        )
+        .await;
+        for sql in [
+            "SELECT count(*), sum(t.a) FROM p LEFT JOIN t ON t.id = p.k;",
+            "SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k WHERE t.a > 500;",
+            "SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k AND p.id % 2 = 0;",
+            "SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k WHERE p.id > 100;",
+            "SELECT avg(t.a) FROM p JOIN t ON t.id = p.k;",
+            "SELECT total(t.a) FROM p JOIN t ON t.id = p.k;",
+            "SELECT sum(t.a + 1) FROM p JOIN t ON t.id = p.k;",
+            "SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k + 1;",
+            "SELECT count(*), sum(t.a) FROM c JOIN t ON t.id = c.k;",
+            "SELECT sum(c.x) FROM t JOIN c ON c.id = t.id;",
+            "SELECT min(c.s), max(c.s) FROM t JOIN c ON c.id = t.id;",
+            "SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k ORDER BY 1;",
+        ] {
+            let threads = same_at_every_worker_count(&f, &r, sql).await;
+            assert_eq!(threads, None, "`{sql}` started a walk");
+        }
+        // A count or a length's sum reads no collation, and an integer key
+        // walks.
+        for sql in [
+            "SELECT count(c.s), sum(length(c.s)) FROM t JOIN c ON c.id = t.id;",
+            "SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k;",
+        ] {
+            let threads = same_at_every_worker_count(&f, &r, sql).await;
+            assert!(took_parallel_path(threads), "`{sql}`: {threads:?}");
+        }
+        // An explicit transaction: serial, and it sees its own writes.
+        let sql = "SELECT count(*), sum(t.a) FROM p JOIN t ON t.id = p.k;";
+        set_workers(&f, 8).await;
+        both(&f, &r, "BEGIN;").await;
+        both(&f, &r, "UPDATE t SET a = a * 3 WHERE id % 2 = 0;").await;
+        let _ = take_last_parallel_walk();
+        assert_eq!(frank_result(&f, sql).await, stock_result(&r, sql));
+        assert_eq!(take_last_parallel_walk(), None);
+        both(&f, &r, "COMMIT;").await;
+        assert!(took_parallel_path(same_at_every_worker_count(&f, &r, sql).await));
+        // An application function anywhere in the registry: serial.
+        f.register_deterministic_scalar_function(Twice);
+        assert_eq!(same_at_every_worker_count(&f, &r, sql).await, None);
+    });
+}
+
+/// The joined rows fold in outer-scan order, so an integer `sum` raises
+/// exactly when the serial running sum leaves the range; inner rows on
+/// overflow pages and rows ALTER TABLE left short read as the loop reads
+/// them.
+#[test]
+fn parallel_join_aggregates_overflow_and_layout_match_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "overflow.db").await;
+        both(&f, &r, "CREATE TABLE v(id INTEGER PRIMARY KEY, v INTEGER, b TEXT);").await;
+        // v: MAX at 1, +1 at 2, -1 at 3, zeros after; `b` spills onto
+        // overflow pages, longer on every row.
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 3000) \
+             INSERT INTO v SELECT i, CASE i WHEN 1 THEN 9223372036854775807 WHEN 2 THEN 1 \
+               WHEN 3 THEN -1 ELSE 0 END, replace(hex(zeroblob(1500 + i % 1000)), '0', 'é') FROM q;",
+        )
+        .await;
+        both(&f, &r, "ALTER TABLE v ADD COLUMN z INTEGER DEFAULT 7;").await;
+        both(&f, &r, "UPDATE v SET z = id % 5 WHERE id > 2500;").await;
+        // `up` visits 1, then 2 (MAX + 1 overflows) far down the scan;
+        // `down` visits 1, then 3, then 2: the running sum stays in range.
+        for (table, second, third) in [("up", 2, 3), ("down", 3, 2)] {
+            both(&f, &r, &format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, k INTEGER);")).await;
+            both(
+                &f,
+                &r,
+                &format!(
+                    "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 60000) \
+                     INSERT INTO {table} SELECT i, CASE i WHEN 1 THEN 1 WHEN 40000 THEN {second} \
+                       WHEN 40001 THEN {third} ELSE 4 + i % 2900 END FROM q;"
+                ),
+            )
+            .await;
+        }
+        for sql in [
+            "SELECT sum(v.v) FROM up JOIN v ON v.id = up.k;",
+            "SELECT count(*), sum(v.v) FROM down JOIN v ON v.id = down.k;",
+            "SELECT count(*), sum(length(v.b)), max(length(v.b)), sum(v.z), min(v.z) \
+             FROM up JOIN v ON v.id = up.k;",
+            "SELECT count(v.z), max(v.z), sum(v.z) FROM down JOIN v ON v.id = down.k;",
+        ] {
+            let threads = same_at_every_worker_count(&f, &r, sql).await;
+            assert!(took_parallel_path(threads), "`{sql}` did not run in parallel: {threads:?}");
+        }
+        // The negative case itself: stock raises on `up`, not on `down`.
+        assert!(stock_result(&r, "SELECT sum(v.v) FROM up JOIN v ON v.id = up.k;").is_err());
+        assert_eq!(
+            stock_result(&r, "SELECT sum(v.v) FROM down JOIN v ON v.id = down.k;").unwrap(),
+            vec![vec!["9223372036854775807".to_owned()]]
+        );
+        // Empty tables on either side.
+        both(&f, &r, "CREATE TABLE e(id INTEGER PRIMARY KEY, k INTEGER);").await;
+        for sql in [
+            "SELECT count(*), sum(v.v), max(v.b) FROM e JOIN v ON v.id = e.k;",
+            "SELECT count(*), sum(e.k) FROM up JOIN e ON e.id = up.k;",
+        ] {
+            same_at_every_worker_count(&f, &r, sql).await;
+        }
+    });
+}
+
+/// `length()` of every storage class, as the builtin the serial loop calls
+/// computes it: a TEXT's characters before its first NUL (not its bytes), a
+/// BLOB's bytes, a number's text (a REAL column's stored integer reads as a
+/// REAL, so 100 is '100.0'), NULL for NULL.
+#[test]
+fn parallel_join_length_reads_every_storage_class_as_the_builtin_does() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "length.db").await;
+        both(&f, &r, "CREATE TABLE w(id INTEGER PRIMARY KEY, v, x REAL);").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 800) \
+             INSERT INTO w SELECT i, CASE i % 8 WHEN 0 THEN x'00ff00' WHEN 1 THEN 12345 \
+               WHEN 2 THEN -7 WHEN 3 THEN 3.25 WHEN 4 THEN 'ab' || char(0) || 'cd' \
+               WHEN 5 THEN NULL WHEN 6 THEN 'héllo' ELSE '' END, \
+               CASE i % 3 WHEN 0 THEN 100 WHEN 1 THEN -0.5 ELSE NULL END FROM q;",
+        )
+        .await;
+        both(&f, &r, "CREATE TABLE o(id INTEGER PRIMARY KEY, k INTEGER);").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 50000) \
+             INSERT INTO o SELECT i, 1 + (i * 13) % 800 FROM q;",
+        )
+        .await;
+        let sql = "SELECT count(*), sum(length(w.v)), max(length(w.v)), min(length(w.v)), \
+                   count(length(w.v)), sum(length(w.x)), max(length(w.x)) FROM o JOIN w ON w.id = o.k;";
+        let threads = same_at_every_worker_count(&f, &r, sql).await;
+        assert!(took_parallel_path(threads), "`{sql}` did not run in parallel: {threads:?}");
+        // The negative case: a byte count would differ from stock on 'héllo'
+        // and on the TEXT with a NUL in it.
+        assert_ne!(
+            stock(&r, "SELECT sum(length(v)) FROM w WHERE typeof(v) = 'text';"),
+            stock(&r, "SELECT sum(length(CAST(v AS BLOB))) FROM w WHERE typeof(v) = 'text';"),
+        );
+    });
+}

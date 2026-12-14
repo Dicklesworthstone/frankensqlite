@@ -94,6 +94,81 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - WIN (bd-w4pr1.13.11.3: an ungrouped aggregate over a join that scans its outer table and looks each row's inner row up by rowid runs on the parallel walk; scorecard rowid_lookups_200k 0.574 -> 0.0575 s, stock 3.54.1 live 0.335 s: x0.17 stock wall at x1.15 stock CPU; join_1M_to_pk_1000 0.270 -> 0.0320 s, stock 0.154 s: x0.21 wall at x1.22 CPU; v1 spent x3.9 stock CPU on the 1M join, removed in v2)
+
+- Target: the two largest read gaps on the user-shape scorecard (sc1213: rowid_lookups_200k +233 ms,
+  join_1M_to_pk_1000 +115 ms against stock). Both compile through `codegen_single_join_lookup_select` to one
+  outer scan with `IsNull` / `MustBeInt` / `SeekRowid` into the inner table and `AggStep`s, on one thread.
+  Touched:
+  - `crates/fsqlite-vdbe/src/codegen.rs`: `parallel_join_aggregate_plan` attaches a
+    `ParallelJoinAggregatePlan` when the outer loop is a full rowid scan, the lookup is by rowid from a plain
+    outer column (not REAL) or the outer rowid, nothing else filters (no WHERE, no ON residual, inner join, no
+    ORDER BY), and every aggregate is `count(*)` or `count` / `sum` / `min` / `max` of a column of either
+    table or of `length()` of one. It refuses a REAL sum, and min/max under a non-BINARY collation.
+  - `crates/fsqlite-vdbe/src/parallel_aggregate.rs`: `run_parallel_join_aggregate`. The threads split the
+    outer table; per outer row a NULL key is no match, an integer key is a rowid descent of the inner table
+    over the same snapshot (binary search of interior and leaf cells), and any other key declines the plan.
+    `MustBeInt` converts '5' and 5.0, so the serial loop answers those. Inner pages sit in a statement-scoped
+    sharded cache bounded by the connection's page-cache budget, and each thread keeps its own map of them.
+    `fold_row` is generic over a `PlanCells` trait so a joined row folds as a scanned row does; `length()`
+    calls the builtin `LengthFunc`.
+  - `engine.rs`: the inner `OpenRead` runs the plan once both tables are open (it checks the outer `OpenRead`,
+    the `Rewind` and the `ResultRow`, UTF-8, no application function, builtin collations). On success it sets
+    the result registers and jumps to the `ResultRow`. `set_parallel_cache_pages`.
+  - `lib.rs` and `connection.rs` plumbing.
+- Arms: release-perf CLIs on thinkstation1, governor performance, 64 cores, load 4.8 -> 4.3, 9 interleaved
+  reps. Every arm built its own database with the scorecard's own BASE_SETUP + BASE_EXTRA, and the rows are
+  the scorecard's own SQL (`/data/tmp/fsq_work/jagg/ab.py`, results in `ab2.json`).
+  - stock: d4b2b9543e3a000b.
+  - base: 98ac28d5d2f829a4, main 6779b3d8e.
+  - cand1 (v1): 1a2e01d25cf8fc95.
+  - cand2 (v2): 2a329008d434dcf0.
+
+  Medians, wall / CPU s:
+
+  | row | stock | base | cand1 | cand2 |
+  |---|---|---|---|---|
+  | rowid_lookups_200k | 0.335 / 0.334 | 0.574 / 0.572 | 0.0674 / 0.448 | 0.0575 / 0.384 |
+  | join_1M_to_pk_1000 | 0.154 / 0.153 | 0.270 / 0.269 | 0.0854 / 0.593 | 0.0320 / 0.187 |
+  | memory_script (its join runs on the `:memory:` snapshot) | 0.146 / 0.145 | 0.209 / 0.223 | — | 0.152 / 0.197 |
+  | scan_filter_agg (control) | — | 0.0139 | — | 0.0124 |
+
+  The same rows forced serial (`PRAGMA fsqlite.parallel_workers = 1`): base 0.581 / 0.272, cand2
+  0.584 / 0.265.
+- v1 -> v2: v1 cloned and dropped the shared `Arc` of the inner page on every lookup. Eight threads bounced
+  its reference count about 2M times on the 1M join: 0.593 CPU-s against stock's 0.153, although callgrind
+  showed the parallel path running fewer instructions than the serial loop. Valgrind runs the threads one at
+  a time, so it cannot see that contention. v2 lends `&[u8]` from the thread's own map (`hashbrown` entry
+  API) and folds the found row while holding the borrow: no atomic on a hit.
+- Kill lines held:
+  - Serial path within +0.5% Ir (callgrind, workers = 1, same fixture): rowid_lookups 2,274.73M ->
+    2,274.73M; join_1M 2,988.57M -> 2,988.19M; scan_filter_agg 1,188.19M -> 1,188.18M.
+  - Not above stock: both rows are well under.
+- Total Ir over all threads at 8 workers: rowid_lookups 483.6M (serial 2,274.7M), join_1M 1,973.5M (serial
+  2,988.6M).
+- Keepers (`crates/fsqlite-core/tests/bd_w4pr1_13_11_parallel_scan_oracle.rs`, against stock, at 1/2/4/8
+  workers):
+  - `parallel_join_aggregates_match_stock_on_the_scorecard_shapes`: file and `:memory:`; NULL, missing and
+    repeated keys; outer rowid; self-join; `length()` over NULL, empty, non-ASCII; a 2-page cache; writes
+    between scans; opcode count proving the plan answered.
+  - `parallel_join_aggregates_decline_keys_must_be_int_converts`: '5', 5.0, 2.5, 'abc', x'05', ' 7' and a
+    MAX-int text key. The serial loop answers, and stock counts the converted keys.
+  - `parallel_join_aggregates_stay_serial_where_they_must`: LEFT JOIN, WHERE, ON residual, rowid floor,
+    avg/total, computed arg, computed key, REAL key, REAL sum, NOCASE min/max, ORDER BY, explicit
+    transaction, application function.
+  - `parallel_join_aggregates_overflow_and_layout_match_stock`: an integer sum that overflows only in
+    outer-scan order and one that only that order keeps in range; inner rows on overflow pages; ALTER TABLE
+    short rows; empty tables.
+  - `parallel_join_length_reads_every_storage_class_as_the_builtin_does`: `length()` of BLOB (with NULs),
+    integers, REAL, TEXT with a NUL in it, multibyte TEXT, empty TEXT, NULL, and a REAL column's stored
+    integer.
+- Mutants caught: a non-integer key skipped instead of declined (fails the key test); the interior search
+  off by one (`<=`), which fails all four; `length()` counting a TEXT's bytes (fails three, the length
+  test included).
+- Not covered: a join whose inner side is reached by an index (`SingleJoinLookupTarget::Index`), multi-table
+  lookup chains (`codegen_multi_join_lookup_select`), and GROUP BY over a join. Each is the same walk with
+  an index descent or a per-group fold: bd-w4pr1.13.11 follow-ups.
+
 ## 2026-12-13 - KEPT, PARTIAL (LANDED 500d41a28; bd-bx48n stays open: a `:memory:` time-travel capture after autocommit writes reads only the pages the memory file wrote since the previous image; a one-row write then CREATE TABLE 2.36 -> 0.69 ms a pair, a write then explicit COMMIT 1.61 -> 0.61 ms, on a 200k-row database; stock 3.54.1 live ~0 ms for both: maintenance, still a loss; the first DDL after a bulk load is unchanged at ~8 ms)
 
 - Target: GH#494 captures a page image at every DDL commit and explicit COMMIT on `:memory:` (default on).

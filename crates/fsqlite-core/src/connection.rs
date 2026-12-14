@@ -88194,6 +88194,15 @@ impl Connection {
             );
             engine.set_stage_write_on_replace_victims(stage_write_on_replace_victims);
             engine.set_parallel_workers(workers);
+            if workers > 1 {
+                // bd-w4pr1.13.11.3: a parallel join keeps up to the page
+                // cache's budget of inner pages for the statement.
+                let pages = fsqlite_vdbe::pragma::cache_pages_from_size(
+                    self.pragma_state.borrow().cache_size,
+                    self.pager.page_size().get(),
+                );
+                engine.set_parallel_cache_pages(usize::try_from(pages).unwrap_or(0));
+            }
         }
         self.sync_engine_temp_store_runtime(&mut engine);
         for (cursor_id, instance) in vtab_instances {
