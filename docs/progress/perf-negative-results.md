@@ -94,6 +94,46 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - KEPT (bd-wbefq: an integral real of a REAL column is stored as an integer, SQLite 3.54.1's rule; UPDATE 1,140M -> 456M instructions, x3.4 -> x1.77 stock time; files byte-compatible, 30.99 -> 28.39 MB against stock's 28.39; bulk insert +0.94%; stock 3.54.1 live)
+
+- Target: SQLite 3.54.1 stores an integral real of a REAL column as an integer (serial types 1-6, so
+  -2^47..2^47-1; -0.0 as 0) whenever its `MakeRecord` applies the affinity itself: on a STRICT table always,
+  on a rowid table when the statement builds no index key and evaluates no CHECK before the record (an
+  UPDATE: only the CHECKs and index keys its changed columns reach). WITHOUT ROWID rows keep their reals.
+  fsqlite wrote 8-byte reals, so its files were 9% larger than stock's and differed byte for byte, and an
+  UPDATE of rows stock had written re-encoded every row (x3.4 stock).
+- Change: codegen keeps a record's REAL columns marked (`E` in the record affinity, or the STRICT
+  `RealOrNull` header slot) only where stock's rule converts, and the record writer stores those values as
+  integers in its layout pass (`ValueLayout`), NaN still as NULL. TEMP tables keep their reals: a `MemTable`
+  holds values, not records (`ProgramBuilder::set_mem_table_roots`, which also carries bd-01uq7's VIRTUAL
+  rule). Reads already turned an integer in a REAL column back into a real (bd-real-affinity-on-read-lsjei).
+- History: v1 substituted values before `MakeRecord`: bulk +4.85%; v2 gathered the converted columns: +6.6%
+  (+284 instructions a row); both killed on the +1% line. v3 converts in the writer's layout pass: +1.63%,
+  attributed by callgrind to the layout closure staying out of line in the per-column loop (+97 a row). v3.1
+  makes the layout a trait whose two implementations are always inlined: +0.94%.
+- Measured (`wbefq_ab.sh`, thinkstation1, Threadripper PRO 5975WX, governor performance, load 22-24 from other
+  sessions, 5 interleaved reps, perf stat user instructions and task-clock): base 39550e5db (CLI
+  83b4fce9d181d76f, with an A/A arm of the same ELF), v3.1 = base + the change (CLI 0b01c8922da4b8a9), stock
+  3.54.1 (d4b2b9543e3a000b). Log: `/data/tmp/fsq_work/pt/wbefq_ab31.log`.
+
+  | row | stock | base | v3.1 |
+  |---|---|---|---|
+  | bulk insert 1M (instructions) | 3,611M | 4,961M (A/A 4,962M) | 5,008M (+0.94%) |
+  | bulk insert ms (mean) | 377 | 568 | 565 |
+  | UPDATE (instructions) | 237M | 1,140M | 456M (-60%) |
+  | UPDATE ms (mean) | 45 | 153 (x3.4) | 79.6 (x1.77) |
+  | DELETE (instructions) | 106M | 299.87M | 299.89M |
+  | file bytes / table leaves | 28,389,376 / 6,912 | 30,990,336 / 7,547 | 28,385,280 / 6,912 |
+
+- Correctness: per-case stored serial types identical to stock in all 36 probe cases (`aff_probe.sh`); stock's
+  and fsqlite's integrity_check pass on each other's files, also after index deletes and updates of
+  integer-stored keys (`ic_probe.sh`, `idx_del_probe.sh`). Keeper `bd_real_affinity_stock_file_oracle`
+  (3 tests: stock-written file read back, every table-row writer's records compared with stock's serial type
+  by serial type and read both ways, TEMP tables). Gate on the change: clippy -D warnings (types, ast, vdbe,
+  core, planner, all targets), fsqlite-types, fsqlite-vdbe and fsqlite-core lib tests, 80 fsqlite-core
+  integration targets, all passing.
+- Follow-ups: bd-lfprw (VACUUM's rebuild still writes the rowid alias and 8-byte reals), bd-j4e7a.
+
 ## 2026-12-14 - KEPT, not wired (bd-gpcbs: PGO trained on a generic SQL mix disjoint from every benchmark; glibc CLI: median gain 11.7% / 10.4% / 11.1% in three runs, adoption bar met; shipped musl CLI: median 9.2%, bar missed on one row, scan_filter_agg +7.0% CPU; bulk_insert_1M x1.45 -> x1.03 (glibc), x1.60 -> x1.20 (musl) stock; stock 3.54.1 live)
 
 - Target: the whole CLI. Profiles of the bulk-insert setup showed IPC 2.5 against stock's 2.97 and 2.7M L1
