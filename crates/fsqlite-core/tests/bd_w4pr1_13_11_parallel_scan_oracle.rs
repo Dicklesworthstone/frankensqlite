@@ -34,7 +34,7 @@ use fsqlite_btree::snapshot_walk::{
 };
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
-use fsqlite_vdbe::engine::{set_vdbe_metrics_thread_override, vdbe_metrics_snapshot};
+use fsqlite_vdbe::engine::{set_vdbe_metrics_thread_override, vdbe_thread_opcodes_executed};
 
 const WORKERS: [usize; 4] = [1, 2, 4, 8];
 
@@ -650,12 +650,14 @@ fn parallel_aggregates_match_stock_on_the_scorecard_shape() {
     });
 }
 
-/// The answer to `sql` and the opcodes it executed on this thread.
+/// The answer to `sql` and the opcodes it executed on this thread. The
+/// process-wide total would also count a sibling test's serial loop running
+/// on another thread at the same time.
 async fn frank_with_opcodes(f: &Connection, sql: &str) -> (Vec<Vec<String>>, u64) {
     set_vdbe_metrics_thread_override(Some(true));
-    let before = vdbe_metrics_snapshot().opcodes_executed_total;
+    let before = vdbe_thread_opcodes_executed();
     let rows = frank(f, sql).await;
-    let opcodes = vdbe_metrics_snapshot().opcodes_executed_total - before;
+    let opcodes = vdbe_thread_opcodes_executed() - before;
     set_vdbe_metrics_thread_override(None);
     (rows, opcodes)
 }
