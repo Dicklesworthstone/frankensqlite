@@ -2,6 +2,7 @@ use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::env;
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,10 @@ struct FileStorage {
     /// Bumped by every change to `data` through any handle, so a
     /// [`MemoryFileReader`] can refuse bytes newer than its snapshot.
     write_generation: u64,
+    /// The `write_generation` that last changed each [`STAMP_BLOCK_BYTES`]
+    /// block of `data`, one entry per block it holds, so a reader can name
+    /// the pages written after a generation it recorded (bd-bx48n).
+    block_stamps: Vec<u64>,
     /// `MemoryFile` handles on this storage that have not been dropped,
     /// counted under the VFS lock that opens take.
     open_handles: usize,
@@ -49,6 +54,7 @@ impl FileStorage {
         Ok(Self {
             data,
             write_generation: 0,
+            block_stamps: Vec::new(),
             open_handles: 0,
             identity_id: next_memory_identity_id(),
             wal_header_readers: 0,
@@ -57,10 +63,30 @@ impl FileStorage {
         })
     }
 
-    fn note_write(&mut self) {
+    /// Record a change to `data`, which now holds its new bytes: the next
+    /// generation stamps every block a range of `changed` touches and every
+    /// block `data` grew by. A byte past the old end that the change filled
+    /// must be in `changed`, since it shares its block with older bytes.
+    fn note_write(&mut self, changed: impl IntoIterator<Item = Range<usize>>) {
         self.write_generation = self.write_generation.wrapping_add(1);
+        let generation = self.write_generation;
+        let len = self.data.len();
+        self.block_stamps
+            .resize(len.div_ceil(STAMP_BLOCK_BYTES), generation);
+        for range in changed {
+            let end = range.end.min(len);
+            if range.start < end {
+                let blocks = range.start / STAMP_BLOCK_BYTES..=(end - 1) / STAMP_BLOCK_BYTES;
+                self.block_stamps[blocks].fill(generation);
+            }
+        }
     }
 }
+
+/// The granularity of [`FileStorage::block_stamps`]: a page of any size
+/// spans whole blocks or shares one block with its neighbours, so a page
+/// counts as changed when a block it touches does.
+const STAMP_BLOCK_BYTES: usize = 4096;
 
 /// A reader of one memory file's bytes that other threads can share.
 ///
@@ -75,6 +101,8 @@ impl FileStorage {
 #[derive(Debug, Clone)]
 pub struct MemoryFileReader {
     storage: Arc<Mutex<FileStorage>>,
+    /// The storage's `identity_id`, which never changes.
+    identity: u64,
     generation: u64,
 }
 
@@ -105,6 +133,61 @@ impl MemoryFileReader {
         buf[..copied].copy_from_slice(&storage.data[start..start + copied]);
         Ok(copied)
     }
+
+    /// The file and the state of its bytes this reader reads.
+    #[must_use]
+    pub const fn version(&self) -> MemoryFileVersion {
+        MemoryFileVersion {
+            identity: self.identity,
+            generation: self.generation,
+        }
+    }
+
+    /// The pages of `page_size` bytes, numbered from 1 and ascending, that
+    /// hold a byte this file changed after `since`, or that it does not hold
+    /// in full. Pages wholly past its end are not listed.
+    ///
+    /// `None` when `since` is a version of another file, when `page_size` is
+    /// 0, or when the file has changed since this reader was made: the answer
+    /// always describes the bytes the reader reads. Stamps only grow, so a
+    /// version is compared by generation within its file.
+    #[must_use]
+    pub fn pages_changed_since(
+        &self,
+        since: MemoryFileVersion,
+        page_size: usize,
+    ) -> Option<Vec<u32>> {
+        let storage = self.storage.lock().ok()?;
+        // A version of this file newer than the reader's means the file
+        // changed since the reader was made, refused here as well.
+        let file_changed = storage.write_generation != self.generation;
+        if page_size == 0 || since.identity != self.identity || file_changed {
+            return None;
+        }
+        let len = storage.data.len();
+        let mut changed = Vec::new();
+        for (index, start) in (0..len).step_by(page_size).enumerate() {
+            let end = start.saturating_add(page_size);
+            let blocks = start / STAMP_BLOCK_BYTES..=(end.min(len) - 1) / STAMP_BLOCK_BYTES;
+            if end > len
+                || storage.block_stamps[blocks]
+                    .iter()
+                    .any(|&stamp| stamp > since.generation)
+            {
+                changed.push(u32::try_from(index + 1).ok()?);
+            }
+        }
+        Some(changed)
+    }
+}
+
+/// One memory file at one write generation, as a [`MemoryFileReader`] names
+/// it ([`MemoryFileReader::version`]), for asking later which of its pages
+/// have changed since ([`MemoryFileReader::pages_changed_since`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryFileVersion {
+    identity: u64,
+    generation: u64,
 }
 
 /// Configuration for heap growth inside [`MemoryVfs`].
@@ -767,7 +850,8 @@ impl MemoryFile {
 
             storage.data[offset..end].copy_from_slice(buf);
         }
-        storage.note_write();
+        // A write past the end also zero-filled the gap from the old end.
+        storage.note_write(std::iter::once(offset.min(old_len)..end));
 
         inner.usage.apply_file_change(
             old_len,
@@ -1129,6 +1213,7 @@ impl VfsFile for MemoryFile {
         let storage = self.storage.lock().ok()?;
         (storage.open_handles == 1).then(|| MemoryFileReader {
             storage: Arc::clone(&self.storage),
+            identity: storage.identity_id,
             generation: storage.write_generation,
         })
     }
@@ -1256,7 +1341,7 @@ impl VfsFile for MemoryFile {
             storage.data.resize(required_len, 0);
         }
 
-        for (offset, data) in normalized_writes {
+        for &(offset, data) in &normalized_writes {
             let end = offset + data.len();
             if end == storage.data.len() && offset == storage.data.len() - data.len() {
                 storage.data[offset..].copy_from_slice(data);
@@ -1264,7 +1349,13 @@ impl VfsFile for MemoryFile {
                 storage.data[offset..end].copy_from_slice(data);
             }
         }
-        storage.note_write();
+        // Growth zero-filled everything from the old end that no write covered.
+        storage.note_write(
+            normalized_writes
+                .iter()
+                .map(|&(offset, data)| offset..offset + data.len())
+                .chain(std::iter::once(old_len..required_len)),
+        );
         inner.usage.apply_file_change(
             old_len,
             old_reserved,
@@ -1288,7 +1379,9 @@ impl VfsFile for MemoryFile {
         }
         if new_len < old_len {
             storage.data.truncate(new_len);
-            storage.note_write();
+            // No byte left changed. A page the cut leaves partial is one the
+            // file no longer holds in full, which a reader reports anyway.
+            storage.note_write([]);
 
             // Opportunistically shrink allocation if we've truncated significantly.
             if storage.data.capacity() > 1024 && new_len < storage.data.capacity() / 2 {
@@ -1906,6 +1999,77 @@ mod tests {
         file.sync(&cx, SyncFlags::NORMAL).unwrap();
         let _ = file.read(&cx, &mut buf, 0).unwrap();
         assert!(reader.read_at(&mut buf, 0).is_ok());
+    }
+
+    /// bd-bx48n: a reader names the pages that changed after an earlier
+    /// version of its file: the pages a write, a batch write or the zero
+    /// fill of growth touched, at block granularity (a 1 KiB page shares
+    /// its 4 KiB block with three others), plus a page a truncate left
+    /// partial. It refuses another file's version, a version newer than its
+    /// own, and any question once its file has changed.
+    #[test]
+    fn memory_reader_names_pages_changed_since_a_version() {
+        const P: usize = 4096;
+        let cx = Cx::new();
+        let vfs = make_vfs();
+        let flags = VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+        let (mut file, _) = vfs.open(&cx, Some(Path::new("stamps.db")), flags).unwrap();
+        file.write(&cx, &[1; 3 * P], 0).unwrap();
+        let v1 = file.memory_reader().unwrap().version();
+        let changed = |file: &MemoryFile, since, page_size| {
+            file.memory_reader()
+                .unwrap()
+                .pages_changed_since(since, page_size)
+                .unwrap()
+        };
+        assert_eq!(changed(&file, v1, P), Vec::<u32>::new());
+
+        // One byte of page 2.
+        file.write(&cx, &[2], (P + 7) as u64).unwrap();
+        assert_eq!(changed(&file, v1, P), [2]);
+        // As 1 KiB pages: page 2's block holds pages 5..=8.
+        assert_eq!(changed(&file, v1, 1024), [5, 6, 7, 8]);
+        let v2 = file.memory_reader().unwrap().version();
+        assert_eq!(changed(&file, v2, P), Vec::<u32>::new());
+
+        // Writing page 6 past the end zero-fills pages 4 and 5.
+        file.write(&cx, &[6; P], (5 * P) as u64).unwrap();
+        assert_eq!(changed(&file, v2, P), [4, 5, 6]);
+        assert_eq!(changed(&file, v1, P), [2, 4, 5, 6]);
+        let v3 = file.memory_reader().unwrap().version();
+
+        // A batch: page 1, and page 8 past the end, which zero-fills page 7.
+        file.write_page_batch(&cx, &[(0, &[9; 16]), ((7 * P) as u64, &[8; P])])
+            .unwrap();
+        assert_eq!(changed(&file, v3, P), [1, 7, 8]);
+        let v4 = file.memory_reader().unwrap().version();
+
+        // Cutting into page 3 leaves it partial; pages 1 and 2 are intact.
+        file.truncate(&cx, (2 * P + 100) as u64).unwrap();
+        assert_eq!(changed(&file, v4, P), [3]);
+        // Growing back by truncate is a zero fill of the cut tail.
+        let v5 = file.memory_reader().unwrap().version();
+        file.truncate(&cx, (4 * P) as u64).unwrap();
+        assert_eq!(changed(&file, v5, P), [3, 4]);
+
+        // Refusals.
+        let reader = file.memory_reader().unwrap();
+        assert_eq!(reader.pages_changed_since(v1, 0), None, "page size 0");
+        let (other, _) = vfs.open(&cx, Some(Path::new("other.db")), flags).unwrap();
+        other.write(&cx, &[1; P], 0).unwrap();
+        let foreign = other.memory_reader().unwrap().version();
+        assert_eq!(reader.pages_changed_since(foreign, P), None, "another file");
+        let early = file.memory_reader().unwrap();
+        file.write(&cx, &[3], 0).unwrap();
+        let later = file.memory_reader().unwrap().version();
+        assert_eq!(early.pages_changed_since(v1, P), None, "file changed since");
+        let newest = file.memory_reader().unwrap();
+        assert_eq!(newest.pages_changed_since(later, P), Some(Vec::new()));
+        assert_eq!(
+            reader.pages_changed_since(later, P),
+            None,
+            "a version newer than the reader"
+        );
     }
 
     #[test]

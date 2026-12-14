@@ -308,7 +308,9 @@ use fsqlite_vfs::UnixVfs;
 use fsqlite_vfs::traits::{Vfs, VfsFile};
 #[cfg(all(feature = "native", target_os = "linux"))]
 use fsqlite_vfs::uring::IoUringRuntimeStatus;
-use fsqlite_vfs::{FileIdentity, MemoryVfs, MemoryVfsConfig, MemoryVfsUsageSnapshot};
+use fsqlite_vfs::{
+    FileIdentity, MemoryFileVersion, MemoryVfs, MemoryVfsConfig, MemoryVfsUsageSnapshot,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use fsqlite_wal::{
     WalFecRepairEvidenceCard, WalFecRepairEvidenceQuery, WalFecRepairSeverityBucket,
@@ -16872,6 +16874,10 @@ struct TimeTravelImage {
     /// The pager commit sequence the image was read at, which a later
     /// capture checks before reusing it (see [`TimeTravelCommitDelta`]).
     pager_sequence: Option<CommitSeq>,
+    /// The version of the memory file the pages were read from, when that
+    /// file held exactly the image: a later capture with no commit delta
+    /// asks the file which pages it wrote since (bd-bx48n).
+    file_version: Option<MemoryFileVersion>,
     /// Pages the capture read from the pager; the rest it shared.
     pages_read: usize,
     /// The mirror with every pager-backed table emptied. What remains is the
@@ -34829,10 +34835,19 @@ impl Connection {
         };
         let page_size = txn.page_size();
         let pager_sequence = txn.published_visible_commit_seq_hint();
+        // A `:memory:` database's file holds exactly this snapshot when the
+        // transaction is offered a reader of it (no flush deferred, no commit
+        // since it began).
+        let file_reader = txn
+            .snapshot_page_reader()
+            .filter(fsqlite_pager::SnapshotPageReader::reads_memory_image);
+        let file_version = file_reader
+            .as_ref()
+            .and_then(fsqlite_pager::SnapshotPageReader::memory_version);
         // The commit's page set is everything that changed since the previous
         // image only if that image was read at the commit's base sequence and
         // this read sees the sequence the commit produced.
-        let changed = delta
+        let delta_pages = delta
             .as_ref()
             .filter(|delta| {
                 pager_sequence == Some(delta.to)
@@ -34841,8 +34856,21 @@ impl Connection {
                     })
             })
             .map(|delta| delta.pages.as_slice());
+        // bd-bx48n: otherwise (autocommit writes record no delta) the file
+        // names the pages written since the version the previous image was
+        // read at. Both versions held their images exactly, so every page it
+        // does not name is the previous image's page.
+        let written: Option<Vec<PageNumber>> = match (delta_pages, &file_reader, &previous) {
+            (None, Some(reader), Some(image)) if image.page_size == page_size => image
+                .file_version
+                .and_then(|since| reader.memory_pages_changed_since(since))
+                .map(|pages| pages.into_iter().filter_map(PageNumber::new).collect()),
+            _ => None,
+        };
+        let changed = delta_pages.or(written.as_deref());
         let pages =
             Self::read_time_travel_pages(&cx, &txn, db_size, previous.as_deref(), changed).await;
+        drop(file_reader);
         let _ = txn.rollback(&cx).await;
         let (pages, pages_read) = pages?;
 
@@ -34909,6 +34937,7 @@ impl Connection {
             db_size,
             page_size,
             pager_sequence,
+            file_version,
             pages_read,
             base,
             pager_tables,
@@ -324213,13 +324242,6 @@ mod pager_routing_tests {
                     "UPDATE hot SET v = 12 WHERE id = 1;",
                 ],
             ];
-            let image_bytes = |image: &TimeTravelImage| -> Vec<(u32, Vec<u8>)> {
-                image
-                    .pages
-                    .iter()
-                    .map(|(page_no, page)| (page_no, page.as_bytes().to_vec()))
-                    .collect()
-            };
             for statements in steps {
                 conn.execute("BEGIN;").await.unwrap();
                 for sql in *statements {
@@ -324228,19 +324250,17 @@ mod pager_routing_tests {
                 conn.execute("COMMIT;").await.unwrap();
                 let captured =
                     Arc::clone(&conn.time_travel_snapshots.borrow().last().unwrap().image);
-                // No delta is pending now, so this reads every page.
-                let full = conn.capture_time_travel_image().await.unwrap();
-                assert_eq!(full.pages_read, full.db_size as usize, "{statements:?}");
+                let (full_size, full_bytes) = time_travel_full_read(&conn).await;
                 assert!(
-                    captured.pages_read < full.pages_read,
+                    captured.pages_read < full_size as usize,
                     "{statements:?}: the commit capture read {} of {} pages",
                     captured.pages_read,
-                    full.db_size
+                    full_size
                 );
-                assert_eq!(captured.db_size, full.db_size, "{statements:?}");
+                assert_eq!(captured.db_size, full_size, "{statements:?}");
                 assert_eq!(
-                    image_bytes(&captured),
-                    image_bytes(&full),
+                    time_travel_image_bytes(&captured),
+                    full_bytes,
                     "{statements:?}: commit capture differs from a full read"
                 );
             }
@@ -324251,6 +324271,97 @@ mod pager_routing_tests {
                 "a one-row UPDATE read {} pages",
                 single_row.pages_read
             );
+        });
+    }
+
+    /// The committed pages `1..=db_size` read from scratch, with no previous
+    /// image to share or trust, as `(db_size, [(page, bytes)])`.
+    async fn time_travel_full_read(conn: &Connection) -> (u32, Vec<(u32, Vec<u8>)>) {
+        let cx = conn.op_cx().unwrap();
+        let mut txn = conn
+            .begin_reload_txn_repairing_empty_page_one(&cx)
+            .await
+            .unwrap();
+        let db_size = match txn.snapshot_db_size() {
+            0 => conn.pager.published_snapshot().db_size,
+            size => size,
+        };
+        let read = Connection::read_time_travel_pages(&cx, &txn, db_size, None, None).await;
+        let _ = txn.rollback(&cx).await;
+        let (pages, pages_read) = read.unwrap();
+        assert_eq!(pages_read, db_size as usize, "a full read reads every page");
+        let bytes = pages
+            .iter()
+            .map(|(page_no, page)| (page_no, page.as_bytes().to_vec()))
+            .collect();
+        (db_size, bytes)
+    }
+
+    fn time_travel_image_bytes(image: &TimeTravelImage) -> Vec<(u32, Vec<u8>)> {
+        image
+            .pages
+            .iter()
+            .map(|(page_no, page)| (page_no, page.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// bd-bx48n: autocommit writes record no commit delta, so the capture at
+    /// the next DDL asks the memory file which pages it wrote since the
+    /// previous image's version. It reads those (and page 1 and any growth)
+    /// and still yields exactly the image a full read would: after a one-row
+    /// write, growth, a delete across most leaves, and a VACUUM. With nothing
+    /// written since the last image, a capture reads page 1 alone.
+    #[test]
+    fn time_travel_capture_after_autocommit_writes_reads_the_written_pages() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            for sql in [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, note TEXT);",
+                "INSERT INTO t SELECT value, value % 97, printf('row-%06d', value) \
+                 FROM generate_series(1, 20000);",
+                "CREATE INDEX t_v ON t(v);",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            // (statement, at most this many pages read by the capture after it)
+            let steps: &[(&str, Option<usize>)] = &[
+                ("UPDATE t SET v = v + 1 WHERE id = 7;", Some(8)),
+                ("INSERT INTO t VALUES (20001, 5, 'one more');", Some(8)),
+                (
+                    "INSERT INTO t SELECT value, 1, 'grown' FROM generate_series(20002, 24000);",
+                    None,
+                ),
+                ("DELETE FROM t WHERE id % 5 = 0;", None),
+                ("VACUUM;", None),
+            ];
+            for (n, &(sql, most)) in steps.iter().enumerate() {
+                conn.execute(sql).await.unwrap();
+                conn.execute(&format!("CREATE TABLE ddl_{n} (x);"))
+                    .await
+                    .unwrap();
+                let captured =
+                    Arc::clone(&conn.time_travel_snapshots.borrow().last().unwrap().image);
+                let (full_size, full_bytes) = time_travel_full_read(&conn).await;
+                assert_eq!(captured.db_size, full_size, "{sql}");
+                assert_eq!(
+                    time_travel_image_bytes(&captured),
+                    full_bytes,
+                    "{sql}: the capture differs from a full read"
+                );
+                if let Some(most) = most {
+                    assert!(
+                        captured.pages_read <= most,
+                        "{sql}: the capture read {} of {} pages",
+                        captured.pages_read,
+                        full_size
+                    );
+                }
+            }
+            let again = conn.capture_time_travel_image().await.unwrap();
+            assert_eq!(again.pages_read, 1, "nothing was written since the last image");
+            let (full_size, full_bytes) = time_travel_full_read(&conn).await;
+            assert_eq!(again.db_size, full_size);
+            assert_eq!(time_travel_image_bytes(&again), full_bytes);
         });
     }
 

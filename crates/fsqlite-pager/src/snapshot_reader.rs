@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard};
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::PageNumber;
-use fsqlite_vfs::{MemoryFileReader, ReadOnlyMmapView};
+use fsqlite_vfs::{MemoryFileReader, MemoryFileVersion, ReadOnlyMmapView};
 use fsqlite_wal::checksum::{
     WAL_HEADER_SIZE, WalFrameHeader, WalHeader, compute_wal_frame_checksum, wal_header_checksum,
 };
@@ -308,6 +308,29 @@ impl SnapshotPageReader {
     #[must_use]
     pub fn reads_memory_image(&self) -> bool {
         matches!(self.inner.db, DbImage::Memory(_))
+    }
+
+    /// For an in-memory database: the version of its file this snapshot
+    /// reads, which a later snapshot's reader can be asked about
+    /// ([`Self::memory_pages_changed_since`]; bd-bx48n).
+    #[must_use]
+    pub fn memory_version(&self) -> Option<MemoryFileVersion> {
+        match &self.inner.db {
+            DbImage::Memory(db) => Some(db.version()),
+            DbImage::File { .. } => None,
+        }
+    }
+
+    /// For an in-memory database: the pages, numbered from 1, that differ
+    /// between the file at `since` and this snapshot, as
+    /// [`MemoryFileReader::pages_changed_since`] names them. `None` when it
+    /// cannot tell; a caller then treats every page as changed.
+    #[must_use]
+    pub fn memory_pages_changed_since(&self, since: MemoryFileVersion) -> Option<Vec<u32>> {
+        match &self.inner.db {
+            DbImage::Memory(db) => db.pages_changed_since(since, self.inner.page_size),
+            DbImage::File { .. } => None,
+        }
     }
 
     /// Page size of the database in bytes.
