@@ -94,6 +94,34 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - KEPT (bd-yjhjb: parallel top-N reuses the evicted row's buffer; the shipped musl CLI's order_by_text_limit10 x13 -> x0.75 stock, glibc unchanged at x0.54; 0c8b2f65f)
+
+- **Target:** user-shape `order_by_text_limit10` (`ORDER BY b DESC LIMIT 10` over 1M rows whose
+  `b` rises with the rowid, the "latest N" shape) on the shipped static musl Linux CLI, where it ran
+  x13 stock and 23x the glibc build.
+- **Cause:** under a reverse-order scan nearly every row replaces the parallel top-N heap's root;
+  `offer_row` allocated a value Vec per replacement and dropped the root's. musl's allocator has one
+  global lock, so the walk's workers serialized on it (270k futex calls).
+- **Change:** `crates/fsqlite-vdbe/src/parallel_aggregate.rs` `offer_row`: the row that replaces the
+  root takes over the root's buffer (clear and refill). Commit 0c8b2f65f.
+- **Evidence** (2026-12-14, this host, governor performance; stock 3.54.1 sha d4b2b9543e3a000b live
+  in the same runs; scratch `/data/tmp/fsq_work/pt/topn_ab.log`, `scorecard_topn.md`):
+  - 30 interleaved runs per arm: musl base ea26a2030684536d 762 ms (median) -> musl fix
+    ddf6ff6e36704f52 46 ms; stock 61 ms; glibc 33 -> 32 ms; futex calls 270,072 -> 40; every arm
+    returns the same rows.
+  - Scorecard, 3 reps ABBA: musl 0.751 s (x13.0) -> 0.043 s (x0.75 of stock); glibc 0.032 s (x0.55)
+    -> 0.031 s (x0.54).
+  - The literal kill line ("a glibc row worse than -2% beyond its A/A") tripped once:
+    `bulk_insert_1M_one_txn` +3.0% wall with A/A 0.2%. Attributed to code layout between two
+    separately built binaries: `perf stat` instructions 4.9632e9-4.9643e9 on both (within 0.01%),
+    cycles +3.1%; bulk insert never reaches `offer_row`; the matched musl pair shows +0.9%.
+  - `bd_w4pr1_13_11_parallel_scan_oracle` 30/0; a mutant that skips the buffer's clear fails 7 tests.
+- **Not covered:** a TEXT key longer than 23 bytes still allocates a String per decoded row in
+  `Row::decode`; other musl-over-glibc rows (join_1M_to_pk_1000 x1.5, delete_14pct x1.5,
+  create_index_int x1.4) are libc/codegen cost without futex contention, not this shape.
+- **Retry condition:** n/a (kept). Any new per-row allocation in a parallel walk worker must be
+  measured on a musl build.
+
 ## 2026-12-14 - KEPT, still a LOSS vs stock (bd-0m430: the CLI shell's asupersync runtime starts with small storage, storage_bounds(16, 4, 16, 64), instead of the default 4,096-event trace ring and worker-scaled tables; a one-statement invocation 4.44 -> 3.25 ms, stock 2.13 ms; open x1.45 -> x1.27 stock; 7b4eaa5af)
 
 - Target: process startup, which every CLI invocation and every scorecard row pays. `SELECT 1;` on an existing
