@@ -4349,7 +4349,8 @@ impl ConnectionEnv {
     /// Mark this environment as owned by a dedicated engine OS thread.
     ///
     /// Contexts derived during connection bootstrap and for the resulting
-    /// connection will permit bounded positional I/O inline. Callers must set
+    /// connection will permit positional I/O inline, page-sized or larger
+    /// (a WAL group-commit chunk is 1 MiB). Callers must set
     /// this only when the complete open and operation lifecycle is serialized
     /// on one dedicated thread; ordinary raw opens deliberately remain false.
     pub fn mark_blocking_io_inline_safe(&mut self) {

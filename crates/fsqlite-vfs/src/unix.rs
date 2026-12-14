@@ -219,8 +219,23 @@ fn blocking_io_offset(offset: u64, total: usize, op: &'static str) -> io::Result
 /// handoff to a blocking-pool thread (~14 us round trip, several per
 /// statement), and with no asupersync runtime polling, `spawn_blocking_io`
 /// starts a fresh OS thread per call. Larger transfers — WAL group-commit
-/// consolidated writes can be arbitrarily large — still take the pool.
+/// consolidated writes can be arbitrarily large — still take the pool unless
+/// the caller's thread may block (see [`runs_inline`]).
 pub(crate) const INLINE_IO_MAX_BYTES: usize = 64 * 1024;
+
+/// Whether a positional transfer of `len` bytes runs inline on the calling
+/// thread rather than through a blocking-pool hop.
+///
+/// Page-sized transfers always do ([`INLINE_IO_MAX_BYTES`]). A larger one does
+/// when `cx` carries the `blocking_io_inline_safe` marker, which only a
+/// dedicated engine thread sets (the CLI shell's runtime, an `AsyncConnection`
+/// worker): blocking that thread is its contract (bd-bjm5d). There the hop
+/// bought nothing and cost a copy of the whole buffer plus a wait on a pool
+/// thread for every WAL group-commit chunk (1 MiB): about ten of each for a
+/// 10 MB commit.
+fn runs_inline(cx: &Cx, len: usize) -> bool {
+    len <= INLINE_IO_MAX_BYTES || cx.blocking_io_inline_safe()
+}
 
 #[allow(clippy::needless_pass_by_value)] // owns closure inputs for spawn_blocking_io
 fn read_owned_at(file: Arc<File>, len: usize, offset: u64) -> io::Result<(Vec<u8>, usize)> {
@@ -5173,7 +5188,7 @@ impl VfsFile for UnixFile {
     }
 
     async fn read(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
-        if buf.len() <= INLINE_IO_MAX_BYTES {
+        if runs_inline(cx, buf.len()) {
             return self.read_at_sync(cx, buf, offset);
         }
         if let Some(total) = self.try_read_via_mmap(cx, buf, offset)? {
@@ -5196,7 +5211,7 @@ impl VfsFile for UnixFile {
     }
 
     async fn read_once_regular(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
-        if buf.len() <= INLINE_IO_MAX_BYTES {
+        if runs_inline(cx, buf.len()) {
             return self.read_once_at_sync(cx, buf, offset);
         }
         <Self as VfsFile>::read(self, cx, buf, offset).await
@@ -5208,7 +5223,7 @@ impl VfsFile for UnixFile {
         buf: &mut [u8],
         offset: u64,
     ) -> Option<Result<usize>> {
-        if buf.len() <= INLINE_IO_MAX_BYTES {
+        if runs_inline(cx, buf.len()) {
             Some(self.read_once_at_sync(cx, buf, offset))
         } else {
             None
@@ -5220,7 +5235,7 @@ impl VfsFile for UnixFile {
     }
 
     fn try_write_inline_sync(&self, cx: &Cx, buf: &[u8], offset: u64) -> Option<Result<()>> {
-        if buf.len() <= INLINE_IO_MAX_BYTES {
+        if runs_inline(cx, buf.len()) {
             Some(self.write_at_sync(cx, buf, offset))
         } else {
             None
@@ -5228,7 +5243,7 @@ impl VfsFile for UnixFile {
     }
 
     async fn write(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {
-        if buf.len() <= INLINE_IO_MAX_BYTES {
+        if runs_inline(cx, buf.len()) {
             return self.write_at_sync(cx, buf, offset);
         }
         checkpoint_or_abort(cx)?;
@@ -5253,7 +5268,7 @@ impl VfsFile for UnixFile {
                 .as_ref()
                 .ok_or_else(|| FrankenError::internal("unix file is closed"))?,
         );
-        if buf.len() <= INLINE_IO_MAX_BYTES {
+        if runs_inline(cx, buf.len()) {
             write_full_at(
                 |chunk, off| file.write_at(chunk, off),
                 &buf,
@@ -5289,11 +5304,11 @@ impl VfsFile for UnixFile {
                 return Err(error);
             }
         };
-        // bd-bjm5d: inline the bounded write on a dedicated engine thread.
-        // The completion token resolves at the syscall site, which the
-        // inline arm satisfies trivially (same thread, same frame); the
-        // pre-flight error path above already completed the token.
-        if buf.len() <= INLINE_IO_MAX_BYTES {
+        // bd-bjm5d: inline a bounded write, or any write on a dedicated
+        // engine thread. The completion token resolves at the syscall site,
+        // which the inline arm satisfies trivially (same thread, same frame);
+        // the pre-flight error path above already completed the token.
+        if runs_inline(cx, buf.len()) {
             match write_full_at(|chunk, off| file.write_at(chunk, off), buf, offset, "write") {
                 Ok(()) => {
                     completion.complete_success();
@@ -5334,7 +5349,7 @@ impl VfsFile for UnixFile {
                 return Err(error);
             }
         };
-        if buf.len() <= INLINE_IO_MAX_BYTES {
+        if runs_inline(cx, buf.len()) {
             match write_full_at(
                 |chunk, off| file.write_at(chunk, off),
                 &buf,
@@ -5376,12 +5391,9 @@ impl VfsFile for UnixFile {
                 .as_ref()
                 .ok_or_else(|| FrankenError::internal("unix file is closed"))?,
         );
-        // A batch of bounded writes is pwritten inline — no hop AND no
-        // staging copies at all.
-        if writes
-            .iter()
-            .all(|(_, data)| data.len() <= INLINE_IO_MAX_BYTES)
-        {
+        // A batch of bounded writes, or any batch on a dedicated engine
+        // thread, is pwritten inline — no hop AND no staging copies at all.
+        if writes.iter().all(|(_, data)| runs_inline(cx, data.len())) {
             for (offset, data) in writes {
                 checked_io_range(*offset, data.len(), "write")?;
             }
@@ -15237,21 +15249,68 @@ mod tests {
     }
 
     #[test]
-    fn inline_marker_respects_size_threshold() {
+    fn unmarked_cx_respects_size_threshold() {
         let cx = Cx::new();
-        cx.mark_blocking_io_inline_safe();
         let vfs = UnixVfs::new();
         let (_dir, path) = make_temp_path("inline-big.db");
         let (file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
 
-        // One byte over the bound: must take the pooled path (and still
-        // succeed) — the gate is a perf switch, never a size limit.
+        // One byte over the bound without the marker: must take the pooled
+        // path (and still succeed) — the gate is a perf switch, never a size
+        // limit.
         let big = vec![0x11_u8; INLINE_IO_MAX_BYTES + 1];
         file.write(&cx, &big, 0).unwrap();
         let mut readback = vec![0_u8; INLINE_IO_MAX_BYTES + 1];
         let total = file.read(&cx, &mut readback, 0).unwrap();
         assert_eq!(total, INLINE_IO_MAX_BYTES + 1);
         assert_eq!(readback, big);
+    }
+
+    /// bd-bjm5d: on a thread marked `blocking_io_inline_safe`, a transfer past
+    /// the page-sized bound runs inline too, so a 1 MiB tracked write (one WAL
+    /// group-commit chunk) is done when its future is first polled, with no
+    /// copy of the buffer and no pool thread. Without the marker the same write
+    /// takes the blocking pool and is still pending then.
+    #[test]
+    fn inline_marker_runs_large_tracked_write_inline() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let payload = vec![0x3C_u8; 1024 * 1024];
+        for marked in [true, false] {
+            let cx = Cx::new();
+            if marked {
+                cx.mark_blocking_io_inline_safe();
+            }
+            let vfs = UnixVfs::new();
+            let (_dir, path) = make_temp_path("inline-large-tracked.db");
+            let (file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+            let completion = VfsWriteCompletion::new();
+            let observer = completion.clone();
+            let mut write = std::pin::pin!(<UnixFile as VfsFile>::write_tracked(
+                &file, &cx, &payload, 0, completion
+            ));
+            let first = write.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            if marked {
+                assert!(
+                    matches!(first, Poll::Ready(Ok(()))),
+                    "a marked 1 MiB write must finish inline on its first poll"
+                );
+                assert_eq!(
+                    observer.state(),
+                    crate::traits::VfsWriteCompletionState::Success
+                );
+            } else {
+                assert!(
+                    first.is_pending(),
+                    "an unmarked 1 MiB write must take the blocking pool"
+                );
+                crate::block_on_test_io(&cx, write).unwrap();
+            }
+            let mut readback = vec![0_u8; payload.len()];
+            assert_eq!(file.read(&cx, &mut readback, 0).unwrap(), payload.len());
+            assert_eq!(readback, payload);
+        }
     }
 
     #[test]

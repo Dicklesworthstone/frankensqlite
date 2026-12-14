@@ -1958,8 +1958,9 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
 
     /// Whether this context runs on a dedicated engine OS thread (bd-bjm5d).
     ///
-    /// The VFS backends no longer consult it: page-sized positional I/O runs
-    /// inline for every context.
+    /// Page-sized positional I/O runs inline for every context; the Unix VFS
+    /// consults this marker for larger transfers, which run inline only on a
+    /// marked context and otherwise take the blocking pool.
     #[must_use]
     pub fn blocking_io_inline_safe(&self) -> bool {
         self.inner.blocking_io_inline_safe.load(Ordering::Acquire)
