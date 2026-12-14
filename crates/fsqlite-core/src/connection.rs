@@ -138184,15 +138184,17 @@ impl Connection {
         };
         let mut builder = ProgramBuilder::new();
         builder.set_trigger_program(self.in_trigger_program());
+        let temp_roots = self.temp_storage_roots();
         let ctx = CodegenContext {
             concurrent_mode: self.is_concurrent_transaction(),
             rowid_alias_col_idx,
             text_encoding: self.db_text_encoding.get(),
             ignore_check_constraints: self.pragma_state.borrow().ignore_check_constraints,
             insert_select_function_columns: self.insert_select_function_columns(&insert),
+            insert_transfer: !targets_shadowed_main
+                && self.insert_may_transfer(&insert, &temp_roots),
             ..CodegenContext::default()
         };
-        let temp_roots = self.temp_storage_roots();
         let mut insert = insert;
         let temp_schema = if temp_roots.is_empty() && !targets_shadowed_main {
             None
@@ -138540,6 +138542,95 @@ impl Connection {
                 fsqlite_ast::TriggerTiming::After,
                 &delete_event,
             )
+    }
+
+    /// bd-j4e7a: whether `insert` may copy its source's records as stock's
+    /// transfer optimization does, as far as the connection can tell: an
+    /// `INSERT INTO t SELECT * FROM s` with no column list, upsert, RETURNING
+    /// or WITH, whose two tables are ordinary main-database b-trees (not TEMP,
+    /// not virtual, not shadowed by a TEMP table, not an internal `sqlite_`
+    /// table), where no INSERT trigger watches the target and, with foreign
+    /// keys enforced, no foreign key touches it from either side. Codegen then
+    /// checks that the two schemas are compatible (its `insert_transfer_source`).
+    fn insert_may_transfer(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        temp_roots: &HashSet<i32>,
+    ) -> bool {
+        let fsqlite_ast::InsertSource::Select(select) = &insert.source else {
+            return false;
+        };
+        let SelectCore::Select {
+            from: Some(from), ..
+        } = &select.body.select
+        else {
+            return false;
+        };
+        let fsqlite_ast::TableOrSubquery::Table {
+            name: source_name, ..
+        } = &from.source
+        else {
+            return false;
+        };
+        if !insert.columns.is_empty()
+            || !insert.upsert.is_empty()
+            || !insert.returning.is_empty()
+            || insert.with.is_some()
+            || self.pragma_state.borrow().count_changes
+            || self.targets_shadowed_main(&insert.table)
+            || self.targets_shadowed_main(source_name)
+        {
+            return false;
+        }
+        let in_main = |name: &fsqlite_ast::QualifiedName| {
+            name.schema
+                .as_deref()
+                .is_none_or(|schema| schema.eq_ignore_ascii_case("main"))
+        };
+        if !in_main(&insert.table) || !in_main(source_name) {
+            return false;
+        }
+        let schema = self.schema.borrow();
+        let find = |name: &str| {
+            schema
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(name))
+        };
+        let (Some(target), Some(source)) = (find(&insert.table.name), find(&source_name.name))
+        else {
+            return false;
+        };
+        let ordinary = |table: &TableSchema| {
+            table.root_page > 0
+                && !temp_roots.contains(&table.root_page)
+                && !table
+                    .indexes
+                    .iter()
+                    .any(|index| temp_roots.contains(&index.root_page))
+                && !table.name.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite_"))
+                && !self.has_live_vtab_instance(&table.name)
+        };
+        let insert_event = fsqlite_ast::TriggerEvent::Insert;
+        ordinary(target)
+            && ordinary(source)
+            && !self.has_matching_triggers(
+                &target.name,
+                fsqlite_ast::TriggerTiming::Before,
+                &insert_event,
+            )
+            && !self.has_matching_triggers(
+                &target.name,
+                fsqlite_ast::TriggerTiming::After,
+                &insert_event,
+            )
+            && !self.has_matching_triggers(
+                &target.name,
+                fsqlite_ast::TriggerTiming::InsteadOf,
+                &insert_event,
+            )
+            && (!self.pragma_state.borrow().foreign_keys
+                || (target.foreign_keys.is_empty()
+                    && !self.table_is_foreign_key_parent(&target.name)))
     }
 
     /// Attempt to compile any statement into a `VdbeProgram` for EXPLAIN.

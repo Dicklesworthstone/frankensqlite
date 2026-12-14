@@ -239,6 +239,10 @@ const OPFLAG_IDX_NCHANGE: u16 = 0x40;
 /// after it, so the engine may answer a repeated probe record without seeking
 /// (bd-w4pr1.13.15).
 const OPFLAG_PROBE_MEMBERSHIP_ONLY: u16 = 0x01;
+/// On `RowData`: the next opcode is the `Insert` of its register and nothing
+/// else reads that register, so the engine may hand the record over without
+/// materializing it (bd-j4e7a).
+const OPFLAG_ROWDATA_FEEDS_INSERT: u16 = 0x01;
 /// On `OpenAutoindex`: the ephemeral index is a membership set. The site emits
 /// only `IdxInsert` and `Found` with [`OPFLAG_PROBE_MEMBERSHIP_ONLY`] on the
 /// cursor (and `Close`), so the engine may hold its keys in a hash set
@@ -2931,6 +2935,12 @@ pub struct CodegenContext {
     /// RETURNING, ORDER BY or LIMIT may empty the b-trees with `Clear`, as
     /// stock's truncate optimization does, instead of deleting row by row.
     pub delete_truncate: bool,
+    /// bd-j4e7a: the connection proved that an `INSERT INTO t SELECT * FROM s`
+    /// runs no trigger, no foreign-key work and no RETURNING, and that both
+    /// tables are main-database b-trees, so it may copy each source record as
+    /// stock's transfer optimization does when the two schemas are compatible
+    /// ([`insert_transfer_source`]).
+    pub insert_transfer: bool,
 }
 
 /// Row estimates in `sqlite_stat1`'s shape, keyed by lowercased table and
@@ -36055,6 +36065,23 @@ pub fn codegen_insert(
                 )?;
             }
         }
+        InsertSource::Select(select_stmt)
+            if ctx.insert_transfer
+                && stmt.columns.is_empty()
+                && stmt.upsert.is_empty()
+                && stmt.returning.is_empty()
+                && stmt.with.is_none()
+                && let Some(source) = insert_transfer_source(select_stmt, table, schema, stmt_level) =>
+        {
+            codegen_insert_transfer(
+                b,
+                source,
+                table,
+                table_cursor,
+                effective_rowid_oe(table, stmt_level),
+                ctx,
+            );
+        }
         InsertSource::Select(select_stmt) => {
             let target_mapping = build_insert_target_mapping(&stmt.columns, table)?;
 
@@ -37615,6 +37642,180 @@ fn type_affinity_for_char(ch: char) -> TypeAffinity {
         'E' | 'e' => TypeAffinity::Real,
         _ => TypeAffinity::Blob,
     }
+}
+
+/// The source table of an `INSERT INTO target SELECT * FROM source` whose
+/// records `target` may take as they are (bd-j4e7a), as stock's transfer
+/// optimization (insert.c `xferOptimization`) admits them: `None` sends the
+/// statement down the row-by-row path.
+///
+/// The SELECT must be a bare `SELECT *` of one other table: no WITH, DISTINCT,
+/// WHERE, GROUP BY, HAVING, window, compound, ORDER BY or LIMIT. Both tables
+/// are rowid tables with the same columns in the same order: the same rowid
+/// alias, affinity, collation and DEFAULT (a record written before an
+/// `ALTER TABLE ADD COLUMN` holds fewer values, and reading it supplies the
+/// table's DEFAULT for the rest), a NOT NULL target column only from a NOT
+/// NULL source column, and no generated column on either side. A STRICT
+/// target takes rows only from a STRICT source, and its CHECK constraints
+/// must be the source's. The rowid conflict action is ABORT or ROLLBACK.
+///
+/// This first cut also needs a target with no index, so no index entry has
+/// to be copied and no target row can make the copy fall back (stock tests an
+/// indexed target for emptiness at run time).
+fn insert_transfer_source<'a>(
+    select: &SelectStatement,
+    target: &TableSchema,
+    schema: &'a [TableSchema],
+    stmt_level: Option<ConflictAction>,
+) -> Option<&'a TableSchema> {
+    if select.with.is_some()
+        || !select.body.compounds.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+    {
+        return None;
+    }
+    let SelectCore::Select {
+        distinct: Distinctness::All,
+        columns,
+        from: Some(from),
+        where_clause: None,
+        group_by,
+        having: None,
+        windows,
+    } = &select.body.select
+    else {
+        return None;
+    };
+    if !matches!(columns.as_slice(), [ResultColumn::Star])
+        || !group_by.is_empty()
+        || !windows.is_empty()
+        || !from.joins.is_empty()
+    {
+        return None;
+    }
+    let fsqlite_ast::TableOrSubquery::Table {
+        name,
+        time_travel: None,
+        ..
+    } = &from.source
+    else {
+        return None;
+    };
+    if name
+        .schema
+        .as_deref()
+        .is_some_and(|schema_name| !schema_name.eq_ignore_ascii_case("main"))
+    {
+        return None;
+    }
+    let source = find_table(schema, &name.name).ok()?;
+    if source.root_page <= 0
+        || source.root_page == target.root_page
+        || source.without_rowid
+        || target.without_rowid
+        || (target.strict && !source.strict)
+        || !target.indexes.is_empty()
+        || source.columns.len() != target.columns.len()
+        || !matches!(effective_rowid_oe(target, stmt_level), OE_ABORT | OE_ROLLBACK)
+    {
+        return None;
+    }
+    let same_collation = |lhs: Option<&str>, rhs: Option<&str>| match (lhs, rhs) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => lhs.eq_ignore_ascii_case(rhs),
+        _ => false,
+    };
+    let columns_compatible =
+        target
+            .columns
+            .iter()
+            .zip(&source.columns)
+            .enumerate()
+            .all(|(position, (to, from))| {
+                to.is_ipk == from.is_ipk
+                    && to.affinity == from.affinity
+                    && same_collation(to.collation.as_deref(), from.collation.as_deref())
+                    && (!to.notnull || from.notnull)
+                    && to.generated_expr.is_none()
+                    && from.generated_expr.is_none()
+                    && (position == 0 || to.default_value == from.default_value)
+            });
+    if !columns_compatible {
+        return None;
+    }
+    let same_checks = target.check_constraints.is_empty()
+        || (target.check_constraints.len() == source.check_constraints.len()
+            && target
+                .check_constraints
+                .iter()
+                .zip(&source.check_constraints)
+                .all(|(to, from)| to.expr == from.expr));
+    same_checks.then_some(source)
+}
+
+/// Copy every record of `source` into `target` as it is stored (bd-j4e7a), as
+/// stock's transfer optimization does for a table with no index: each source
+/// cell's record bytes are inserted with no decoding and no re-encoding, so
+/// the target stores exactly the source's bytes. A rowid alias keeps each
+/// row's rowid, and `Insert` raises the rowid's conflict (`rowid_oe`) as the
+/// row-by-row path does; a table without one gets new rowids, as stock gives
+/// it. `write_cursor` is already open on `target`.
+fn codegen_insert_transfer(
+    b: &mut ProgramBuilder,
+    source: &TableSchema,
+    target: &TableSchema,
+    write_cursor: i32,
+    rowid_oe: u16,
+    ctx: &CodegenContext,
+) {
+    debug_assert!(target.indexes.is_empty());
+    let read_cursor = write_cursor + 1;
+    let rowid_reg = b.alloc_reg();
+    let record_reg = b.alloc_reg();
+    let done_label = b.emit_label();
+    b.emit_op(
+        Opcode::OpenRead,
+        read_cursor,
+        source.root_page,
+        0,
+        P4::Table(source.name.clone()),
+        0,
+    );
+    b.emit_jump_to_label(Opcode::Rewind, read_cursor, 0, done_label, P4::None, 0);
+    let loop_body = b.current_addr();
+    if target.columns.iter().any(|column| column.is_ipk) {
+        b.emit_op(Opcode::Rowid, read_cursor, rowid_reg, 0, P4::None, 0);
+    } else {
+        b.emit_op(
+            Opcode::NewRowid,
+            write_cursor,
+            rowid_reg,
+            i32::from(ctx.concurrent_mode),
+            P4::None,
+            0,
+        );
+    }
+    b.emit_op(
+        Opcode::RowData,
+        read_cursor,
+        record_reg,
+        0,
+        P4::None,
+        OPFLAG_ROWDATA_FEEDS_INSERT,
+    );
+    b.emit_op(
+        Opcode::Insert,
+        write_cursor,
+        record_reg,
+        rowid_reg,
+        P4::Table(target.name.clone()),
+        rowid_oe,
+    );
+    #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+    b.emit_op(Opcode::Next, read_cursor, loop_body as i32, 0, P4::None, 0);
+    b.resolve_label(done_label);
+    b.emit_op(Opcode::Close, read_cursor, 0, 0, P4::None, 0);
 }
 
 /// Emit the INSERT loop for `INSERT INTO target SELECT ... FROM source`.

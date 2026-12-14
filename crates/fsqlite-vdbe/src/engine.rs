@@ -451,6 +451,10 @@ const OPFLAG_IDX_NCHANGE: u16 = 0x40;
 /// fills it), and no opcode reads the cursor's position after the probe, so
 /// the engine may answer from the cursor's `MembershipMemo` without seeking.
 const OPFLAG_PROBE_MEMBERSHIP_ONLY: u16 = 0x01;
+/// On `RowData`: the next opcode is the `Insert` of its register and nothing
+/// else reads that register, so the engine may hand the record to the
+/// `Insert` through the `MakeRecord` sideband (bd-j4e7a).
+const OPFLAG_ROWDATA_FEEDS_INSERT: u16 = 0x01;
 /// On `OpenAutoindex`: the ephemeral index is a membership set. The program
 /// only fills it with `IdxInsert` and asks it with `Found` carrying
 /// [`OPFLAG_PROBE_MEMBERSHIP_ONLY`]; no opcode positions the cursor or reads
@@ -8625,7 +8629,12 @@ impl CursorBackend {
     /// The current row's rowid, where its payload lies on the leaf page and
     /// those payload bytes, for a table-leaf cell stored whole on its leaf;
     /// `None` otherwise.
-    #[inline]
+    ///
+    /// Always inlined: the column reads of every scan call it per row, and
+    /// with a second caller (`RowData`, bd-j4e7a) it stayed out of line and
+    /// cost a row-by-row INSERT ... SELECT about 60 instructions a row.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     #[allow(clippy::type_complexity)]
     fn current_local_table_row(&self) -> Result<Option<(i64, std::ops::Range<usize>, &[u8])>> {
         match self {
@@ -27258,7 +27267,8 @@ impl VdbeEngine {
                 | Opcode::SeekGE
                 | Opcode::SeekGT
                 | Opcode::SeekLE
-                | Opcode::SeekLT => {
+                | Opcode::SeekLT
+                | Opcode::RowData => {
                     if let Some(next_pc) = self.execute_index_and_once_hot(op, at)? {
                         at = next_pc;
                     } else {
@@ -27294,6 +27304,9 @@ impl VdbeEngine {
             Opcode::IdxDelete => Ok(self.execute_idx_delete_hot(op)?.then_some(at + 1)),
             Opcode::SeekGE | Opcode::SeekGT | Opcode::SeekLE | Opcode::SeekLT => {
                 self.execute_index_seek_hot(op, at)
+            }
+            Opcode::RowData if (op.p5 & OPFLAG_ROWDATA_FEEDS_INSERT) != 0 => {
+                Ok(self.execute_row_data_hot(op)?.then_some(at + 1))
             }
             _ => Ok(None),
         }
@@ -28431,7 +28444,9 @@ impl VdbeEngine {
         } else if sideband_active {
             &self.make_record_lookaside.buf[..]
         } else {
-            let reg_val = usize::try_from(record_reg.saturating_sub(1))
+            // Registers are indexed by number, as `get_reg` reads them; the
+            // storage-cursor borrow above rules out calling it here.
+            let reg_val = usize::try_from(record_reg)
                 .ok()
                 .and_then(|idx| self.registers.get(idx))
                 .unwrap_or(&SqliteValue::Null);
@@ -29977,6 +29992,48 @@ impl VdbeEngine {
         // number tells Insert which register to intercept.
         self.make_record_lookaside.replace_buf(rec_buf); // keep bytes (don't clear!)
         self.make_record_lookaside.arm_sideband(target);
+    }
+
+    /// `RowData` that codegen marked as feeding the next `Insert`
+    /// ([`OPFLAG_ROWDATA_FEEDS_INSERT`]), for a table cursor whose current
+    /// row's payload is whole on its leaf (bd-j4e7a): the record is copied into
+    /// the `MakeRecord` sideband for `p2`, which `Insert` takes without
+    /// allocating, as it takes a `MakeRecord`'s. An armed register reads as
+    /// NULL until something materializes it, which is why only that `Insert`
+    /// may read it. `false` leaves the opcode to the general arm: an overflow
+    /// payload, EOF, or a pseudo cursor.
+    ///
+    /// Kept out of line, behind the index opcodes' out-of-line dispatch: as an
+    /// arm of its own in `run_hot_opcodes_sync` it cost every other program's
+    /// loop 24 to 140 instructions a row (bd-j4e7a v2-v4).
+    #[inline(never)]
+    fn execute_row_data_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        let target = op.p2;
+        if let Some(armed_reg) = self.make_record_lookaside.armed_register()
+            && armed_reg != target
+        {
+            self.materialize_make_record_sideband(armed_reg);
+        }
+        let Some(cursor) = self.storage_cursors.get(&op.p1) else {
+            return Ok(false);
+        };
+        let mut rec_buf = self.make_record_lookaside.take_buf();
+        let copied = match cursor.cursor.current_local_table_row()? {
+            Some((_, _, payload)) if !payload.is_empty() => {
+                rec_buf.clear();
+                rec_buf.extend_from_slice(payload);
+                true
+            }
+            _ => false,
+        };
+        if !copied {
+            self.make_record_lookaside.replace_cleared_buf(rec_buf);
+            return Ok(false);
+        }
+        self.set_reg(target, SqliteValue::Null);
+        self.make_record_lookaside.replace_buf(rec_buf);
+        self.make_record_lookaside.arm_sideband(target);
+        Ok(true)
     }
 
     #[cold]
