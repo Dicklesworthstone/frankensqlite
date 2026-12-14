@@ -94,6 +94,87 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - KEPT, not wired (bd-gpcbs: PGO trained on a generic SQL mix disjoint from every benchmark; glibc CLI: median gain 11.7% / 10.4% / 11.1% in three runs, adoption bar met; shipped musl CLI: median 9.2%, bar missed on one row, scan_filter_agg +7.0% CPU; bulk_insert_1M x1.45 -> x1.03 (glibc), x1.60 -> x1.20 (musl) stock; stock 3.54.1 live)
+
+- Target: the whole CLI. Profiles of the bulk-insert setup showed IPC 2.5 against stock's 2.97 and 2.7M L1
+  instruction-cache misses against 0.1M (about 9 per row): code layout, which PGO addresses across every row
+  rather than one. The ledger's April entry ("Rust PGO plus full LTO for INSERT: rejected ... roughly 20-25%
+  slower ... unless the profile setup itself changes") trained on comprehensive-bench; the setup here changed
+  as its retry condition asks.
+- The 2026-11-17 decision on bd-gpcbs (coordinator, delegated): one measurement-only sizing run; train on a
+  generic mix written for the purpose, disjoint from the scorecard and every benchmark shape; measure on the
+  user-shape scorecard with stock live; adopt only if the median gain is at least 5%, no row is worse than -2%,
+  and the release flow regenerates the profile from a committed training script with no committed profile.
+- Training (`scripts/pgo_cli_training.py`, committed): its own schema (customers / orders / kv / log / ticks),
+  rows from recursive CTEs (the scorecard uses `generate_series`), row counts no benchmark uses, and joins,
+  windows, upserts, triggers, savepoints, views, JSON and date functions, in WAL, rollback-journal and
+  `:memory:` databases, autocommit and small-transaction mixes, 24 one-statement invocations and four
+  concurrent writer processes; 14 s. `-Cprofile-generate` also instruments build scripts and proc macros
+  (about 44 profiles land while cargo builds), so the pipeline points the training at its own profile directory
+  and merges only those. `scripts/pgo_build.sh` (rewritten; it trained on comprehensive-bench) runs the
+  instrumented build, training, merge and the `-Cprofile-use` build, and optionally the baseline build and the
+  scorecard.
+- Correctness: the training mix's output (2,255 lines over 35 invocations) is byte-identical between the PGO
+  and baseline binaries; against stock 3.54.1 only `.tables` differs (fsqlite keeps the 3.46.1 shell layout,
+  bd-pnrag). No scorecard row returned a different answer from stock.
+- Arms: user_shape_scorecard.py `--reps 3`, arms sqlite354 / base / pgo / pgo_b / base_b / sqlite354_end on
+  thinkstation1 (Threadripper PRO 5975WX, governor performance, load 5-17 from other sessions). ELF SHA-256
+  prefixes were taken by the harness from the files run; stock d4b2b9543e3a000b. glibc runs 1 and 2:
+  release-perf CLIs of 38ae62fa4 (clean tree), base d9d07ff8000049db, PGO 86684b4f048f6fd0. glibc run 3: the
+  committed pipeline on the shipped `release` profile, same commit, base d9d07ff8000049db, PGO
+  364ff6a4d7726a61. Files: `/data/tmp/fsq_work/pgo/scorecard_pgo.json`, `scorecard_pgo2.json`,
+  `run_committed/scorecard.json`.
+
+  glibc: medians of the two arms of each build (6 runs), wall s, run 1; gains of all three runs:
+
+  | row | stock s | base s (x stock) | PGO s (x stock) | PGO gain, runs 1 / 2 / 3 |
+  |---|---|---|---|---|
+  | bulk_insert_1M_one_txn | 0.352 | 0.512 (x1.45) | 0.362 (x1.03) | 29.1% / 30.0% / 27.3% |
+  | open | 0.005 | 0.007 (x1.40) | 0.006 (x1.20) | 14.3% / 7.1% / 0.0% |
+  | scan_filter_agg | 0.049 | 0.013 (x0.27) | 0.013 (x0.27) | 0.0% / 0.0% / 0.0% |
+  | group_by_1000_groups | 0.196 | 0.102 (x0.52) | 0.085 (x0.43) | 16.7% / 18.2% / 17.8% |
+  | rowid_lookups_200k | 0.354 | 0.065 (x0.18) | 0.062 (x0.18) | 3.1% / 2.4% / -7.8% |
+  | join_1M_to_pk_1000 | 0.157 | 0.034 (x0.22) | 0.032 (x0.20) | 7.4% / 6.1% / 3.1% |
+  | order_by_text_limit10 | 0.059 | 0.032 (x0.54) | 0.029 (x0.49) | 9.4% / 6.3% / 9.7% |
+  | window_row_number | 0.608 | 0.449 (x0.74) | 0.396 (x0.65) | 11.7% / 13.5% / 12.0% |
+  | join_no_index_5k_x_5k | 0.008 | 0.010 (x1.25) | 0.009 (x1.12) | 10.0% / 10.0% / 11.1% |
+  | count_star | 0.017 | 0.009 (x0.55) | 0.009 (x0.55) | 0.0% / 10.0% / 0.0% |
+  | create_index_int_300k | 0.076 | 0.057 (x0.74) | 0.051 (x0.67) | 9.7% / 5.4% / 8.4% |
+  | update_10pct_300k | 0.047 | 0.072 (x1.53) | 0.060 (x1.28) | 16.7% / 18.1% / 14.9% |
+  | delete_14pct_300k | 0.036 | 0.070 (x1.93) | 0.057 (x1.58) | 18.0% / 10.4% / 8.5% |
+  | autocommit_5k_inserts | 0.065 | 0.170 (x2.64) | 0.144 (x2.24) | 15.0% / 14.8% / 13.6% |
+  | txn_1000x10_rows | 0.034 | 0.058 (x1.72) | 0.045 (x1.32) | 23.1% / 20.4% / 20.0% |
+  | memory_script_200k | 0.151 | 0.163 (x1.08) | 0.124 (x0.82) | 23.7% / 23.0% / 24.9% |
+  | multiproc_8x500 | 0.075 | 0.241 (x3.21) | 0.223 (x2.97) | 7.5% / 23.3% / 12.4% |
+
+  Rows of 5-20 ms are quantized to 1 ms by the harness, so their gains of 0% or 10% are one tick. CPU time
+  moved with wall time on every row except multiproc_8x500 (29.7% / 11.8%, with A/A spreads of 8-13%). Run 3's
+  rowid_lookups_200k -7.8% did not reproduce in an interleaved rerun of 15 reps per arm (perf stat task-clock,
+  `rowid_ab.sh`): -1.2% for the run-1/2 binary and -0.4% for the run-3 one, inside the bar.
+- Shipped target, static musl (`x86_64-unknown-linux-musl`, `release`, the dsr linux/amd64 artifact): the
+  committed pipeline (`--target x86_64-unknown-linux-musl --measure`) at b4e4b5c2e, base ddf6ff6e36704f52,
+  PGO 9cc76d3a205af2cf, file `/data/tmp/fsq_work/pgo/run_musl3/scorecard.json`. Median gain 9.2% over 17 rows:
+  bulk_insert_1M x1.60 -> x1.20 (25.2%), memory_script_200k x1.35 -> x1.09 (19.6%), txn_1000x10_rows x1.76 ->
+  x1.47, autocommit_5k_inserts x2.66 -> x2.34, update_10pct_300k x1.86 -> x1.67, delete_14pct_300k x2.87 ->
+  x2.65. Two rows fell below -2%: join_1M_to_pk_1000 (-4.9%, 41 -> 43 ms) and scan_filter_agg (-6.2%, one
+  1 ms tick on 16 ms). An interleaved rerun of those two (15 reps per arm, same binaries, `join_ab.sh`,
+  `join_ab.log`) settled them: join_1M -2.9% instructions and median CPU 253 vs 258 ms (no loss);
+  scan_filter_agg +5.4% instructions (485M vs 460M) and median CPU 56.7 vs 53.0 ms (+7.0%), a real loss. An
+  earlier musl run on f31982cfd (before bd-yjhjb) had scan_filter_agg at +3.2% and join_1M +3.1%. The bar is
+  therefore met on glibc and missed on the shipped musl CLI by one row.
+- Attribution (not yet established): scan_filter_agg runs the parallel filtered-aggregate scan over 1M rows;
+  the training mix's largest table is 120,000 orders, so the profile may barely cover the parallel scan
+  workers' loop. v2: give the training mix a generic table large enough to start parallel scans (its own
+  schema and counts, never the scorecard's), rerun the musl pipeline, and rule on the net.
+- Release wiring: not done. dsr builds the linux/amd64 artifact on trj; wiring PGO means trj's dsr build
+  command runs `scripts/pgo_build.sh --target x86_64-unknown-linux-musl --out <dir>` and ships
+  `<dir>/fsqlite`. That is an owner action on trj (this lane does not change trj), and it waits on the v2 ruling
+  for the musl row. Other targets are cross-built on trj and cannot run an instrumented binary there; applying
+  an x86-64 profile to them is unmeasured.
+- Retry / revisit: re-measure after large codegen changes or a toolchain bump (the profile is regenerated per
+  build, so it follows the code). If a row regresses under PGO, look first at whether the training mix covers
+  that path; never add benchmark shapes to the mix.
+
 ## 2026-12-14 - KEPT (bd-yjhjb: parallel top-N reuses the evicted row's buffer; the shipped musl CLI's order_by_text_limit10 x13 -> x0.75 stock, glibc unchanged at x0.54; 0c8b2f65f)
 
 - **Target:** user-shape `order_by_text_limit10` (`ORDER BY b DESC LIMIT 10` over 1M rows whose
