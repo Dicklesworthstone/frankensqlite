@@ -94,6 +94,43 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-13 - KEPT, PARTIAL (LANDED 500d41a28; bd-bx48n stays open: a `:memory:` time-travel capture after autocommit writes reads only the pages the memory file wrote since the previous image; a one-row write then CREATE TABLE 2.36 -> 0.69 ms a pair, a write then explicit COMMIT 1.61 -> 0.61 ms, on a 200k-row database; stock 3.54.1 live ~0 ms for both: maintenance, still a loss; the first DDL after a bulk load is unchanged at ~8 ms)
+
+- Target: GH#494 captures a page image at every DDL commit and explicit COMMIT on `:memory:` (default on).
+  bd-kkid7 gave it a delta (the commit's page set), but autocommit writes record none, so the first capture
+  after any autocommit write read and byte-compared every page: O(database) per DDL or COMMIT, the GH#494
+  scaling cliff in another shape. Touched: `crates/fsqlite-vfs/src/memory.rs` (a write-generation stamp per
+  4 KiB block of every memory file, set by write, batch write and the zero fill of growth;
+  `MemoryFileReader::version` / `pages_changed_since`), `crates/fsqlite-pager/src/snapshot_reader.rs`
+  (`memory_version` / `memory_pages_changed_since` on a memory snapshot reader, which the pager offers only
+  when the file holds exactly the snapshot: no deferred flush, no commit since the transaction began),
+  `crates/fsqlite-core/src/connection.rs` (each image records the file version it was read at; with no
+  matching delta the next capture re-reads the pages written since, plus page 1 and growth).
+- Arms: base 3253263201c11660 (main 6d850234e; f5566d9b5 has the same code), cand 33d867cab1a70882, stock
+  d4b2b9543e3a000b, release-perf CLIs, thinkstation1, governor performance, load 7.8-9.9, 7 interleaved
+  rounds, rows net of the same arm's 200k-row setup. Wall / CPU ms:
+  - 10 x (one-row INSERT, CREATE TABLE): base 23.62 / 24.82, cand 6.89 / 6.23, stock -0.17 / 0.25. With
+    capture switched off (PRAGMA fsqlite_capture_time_travel_snapshots=OFF) a pair costs ~0.6 ms on both
+    binaries: what is left is the DDL itself, not the capture.
+  - 10 x (one-row UPDATE, BEGIN; INSERT; COMMIT): base 16.10 / 16.06, cand 6.09 / 5.55, stock 0.07 / 0.44.
+  - CREATE INDEX after the load: callgrind net 749.19M -> 749.34M Ir (+0.02%; every page is new, both
+    paths read all of them). Wall 102 -> 109 ms in the interleaved run was noise.
+  - mem_script 220.0 -> 220.5 ms, stock 148.6 ms: its CREATE TABLE follows the bulk load, whose ~1400
+    pages are all new to the image and must be copied (8-9 ms, ~5 ms of it system time faulting in the
+    copy).
+  - Kill line (one-row autocommit INSERT within +1% Ir): 5k INSERTs 61.63M -> 61.91M Ir (+0.46%, ~56 Ir
+    an INSERT for the stamps); wall 12.09 -> 11.42 ms, stock 12.03 ms.
+- Keepers: `memory_reader_names_pages_changed_since_a_version` (vfs), and in connection.rs
+  `time_travel_capture_after_autocommit_writes_reads_the_written_pages` (each capture equals a full read
+  after a one-row write, growth, a delete across most leaves and VACUUM; at most 8 pages read after a
+  one-row write; 1 page with nothing written) and the reworked
+  `time_travel_commit_capture_reads_only_the_commits_pages_gh494`, whose reference is now an explicit full
+  read. Mutants caught: growth's zero fill left unstamped; the capture told nothing changed.
+- Prediction missed: CREATE TABLE after the 200k-row load was to drop from 8 ms to under 1 ms. It cannot
+  while the image copies pages: the pages are new. Retry condition: copy-on-write blocks in the memory
+  file, so an image shares the file's blocks and a later write copies only the block it changes; or the
+  owner decides `:memory:` capture is off by default (GH#494 product decision).
+
 ## 2026-12-13 - WIN (LANDED 7cfa3ea6e; bd-y9frs: an unfiltered `count(*), sum(col)` runs as the parallel aggregate; 200k rows :memory: 13.2 -> 1.33 ms, stock 3.54.1 live 7.07 ms: x0.19 stock wall at x0.97 stock CPU; file 15.7 -> 1.19 ms, stock 8.69 ms; v1's REAL-column regression removed in v2)
 
 - Target: `codegen_select_count_star_plus_sum` (the unfiltered `count(*)` plus one `sum`) emitted `Count` and a
