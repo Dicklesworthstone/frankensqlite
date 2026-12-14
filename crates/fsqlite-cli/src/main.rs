@@ -699,7 +699,17 @@ fn shell_runtime_builder() -> asupersync::runtime::RuntimeBuilder {
     // bounded and on-demand (min 0, max 2) so one-shot read invocations avoid
     // eagerly spawning an unused blocking worker thread (bd-w4pr1.13.10), while
     // retaining `blocking_handle().is_some()` for WAL-FEC and awaiting shutdown.
-    asupersync::runtime::RuntimeBuilder::current_thread().blocking_threads(0, 2)
+    let builder = asupersync::runtime::RuntimeBuilder::current_thread().blocking_threads(0, 2);
+    // The shell drives one connection, so its task, region and obligation
+    // tables start small (they grow on demand; these are not caps), and the
+    // diagnostic trace ring, which nothing here reads, keeps 64 events. The
+    // default tables and 4,096-event ring were first-touched on every
+    // invocation, the largest share of the page faults a one-statement run
+    // takes beyond stock's.
+    match asupersync::runtime::config::RuntimeStorageBounds::new(16, 4, 16, 64) {
+        Some(bounds) => builder.storage_bounds(bounds),
+        None => builder,
+    }
 }
 
 #[cfg(test)]
@@ -5663,6 +5673,31 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
             super::SHELL_THREAD_STACK_BYTES
         );
         println!("{CHILD_DONE}");
+    }
+
+    /// The shell's runtime starts with small tables and a 64-event trace
+    /// ring, so a one-statement invocation does not first-touch the default
+    /// 4,096-event ring and tables; the tables still grow past their initial
+    /// sizes, so more concurrent tasks than the 16-slot task table all run.
+    #[test]
+    fn test_shell_runtime_starts_small_and_grows() {
+        let runtime = super::shell_runtime_builder()
+            .build()
+            .expect("shell runtime");
+        assert_eq!(runtime.trace_buffer_capacity(), 64);
+        let handles: Vec<_> = (0..64_u32)
+            .map(|value| {
+                runtime
+                    .handle()
+                    .try_spawn(async move { value * 2 })
+                    .expect("a task beyond the initial table size must spawn")
+            })
+            .collect();
+        let total: u32 = handles
+            .into_iter()
+            .map(|handle| runtime.block_on(handle))
+            .sum();
+        assert_eq!(total, (0..64_u32).map(|value| value * 2).sum::<u32>());
     }
 
     #[test]
