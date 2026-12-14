@@ -795,7 +795,8 @@ impl FrankenError {
     /// - `BusySnapshot` → 517 (SQLITE_BUSY_SNAPSHOT = 5 | (2 << 8))
     pub const fn extended_error_code(&self) -> i32 {
         match self {
-            Self::VirtualTableCorrupt { .. } => 11 | (1 << 8), // SQLITE_CORRUPT_VTAB = 267
+            // SQLITE_CORRUPT_VTAB = 267
+            Self::VirtualTableCorrupt { .. } => 0x0b | (1 << 8),
             Self::Busy => 5,                           // SQLITE_BUSY
             Self::BusyRecovery => 5 | (1 << 8),        // SQLITE_BUSY_RECOVERY = 261
             Self::BusySnapshot { .. } => 5 | (2 << 8), // SQLITE_BUSY_SNAPSHOT = 517
