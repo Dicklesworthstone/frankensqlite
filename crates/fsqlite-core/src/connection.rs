@@ -33494,7 +33494,12 @@ impl Connection {
     /// statement's cursors, a one-thread snapshot count included
     /// (bd-read-miss-path-cost-w8msq).
     fn statement_parallel_workers_for_program(&self, program: &VdbeProgram) -> usize {
-        if self.in_transaction.get() || self.concurrent_txn.get() {
+        // bd-w4pr1.13.11.4: an autocommit schema change runs CONCURRENT,
+        // and its index build may still read its snapshot on threads (see
+        // the engine's `index_build_snapshot_reader`).
+        if self.in_transaction.get()
+            || (self.concurrent_txn.get() && program.parallel_index_build().is_none())
+        {
             0
         } else if let Some(workers) = self.parallel_workers.get() {
             workers
@@ -95058,6 +95063,7 @@ impl Connection {
         } else {
             P4::Str(format!("{sort_orders}|{}", sort_collations.join(",")))
         };
+        let sorter_open_addr = b.current_addr();
         b.emit_op(Opcode::SorterOpen, 2, sort_key_cols as i32, 0, sorter_p4, 0);
 
         // Rewind: position at first row; an empty table goes straight to the
@@ -95137,6 +95143,7 @@ impl Connection {
 
         // Sort; nothing to build when no row qualified.
         b.resolve_label(sort_label);
+        let sort_addr = b.current_addr();
         b.emit_jump_to_label(Opcode::SorterSort, 2, 0, halt_label, P4::None, 0);
 
         // Uniqueness is checked on the key terms only, never the row locator.
@@ -95185,6 +95192,36 @@ impl Connection {
 
         // end_label resolves past-the-end so Init falls through.
         b.resolve_label(end_label);
+
+        // bd-w4pr1.13.11.4: a rowid table's index whose key terms are all
+        // stored columns (the INTEGER PRIMARY KEY read as the rowid) needs
+        // only `Column` and `Rowid` per row, which the engine may run on
+        // several threads over the table's committed snapshot instead.
+        if without_rowid_pk.is_none() && !is_expression_index && where_expr.is_none() {
+            let columns = idx_col_positions
+                .iter()
+                .map(|&col_idx| {
+                    let column = table.columns.get(col_idx)?;
+                    if column.is_ipk {
+                        Some(fsqlite_vdbe::ScanColumn::Rowid)
+                    } else if column.generated_expr.is_none() {
+                        Some(fsqlite_vdbe::ScanColumn::Declared(col_idx))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(columns) = columns.filter(|columns| !columns.is_empty()) {
+                b.set_parallel_index_build(fsqlite_vdbe::ParallelIndexBuildPlan {
+                    table_cursor: 0,
+                    table_root_page: table.root_page,
+                    sorter_cursor: 2,
+                    sorter_open_addr,
+                    sort_addr,
+                    columns,
+                });
+            }
+        }
 
         b.finish()
     }
@@ -270386,6 +270423,95 @@ mod tests {
                 "the commit's CommitIndex entry must carry its own sequence, not the peer's"
             );
             conn.close_without_checkpoint().await.unwrap();
+        });
+    }
+
+    /// bd-w4pr1.13.11.4: a CONCURRENT transaction that has written offers a
+    /// reader of its committed snapshot that refuses page 1 and every page
+    /// it changed, freed or allocated, and serves every other page exactly
+    /// as the transaction reads it. The plain reader declines once it wrote.
+    #[test]
+    fn test_snapshot_reader_refusing_own_writes_serves_only_unchanged_pages() {
+        asupersync::test_utils::run_test(|| async {
+            let _serial = super::fsqlite_core_test_serializer();
+            use fsqlite_pager::{JournalMode, TransactionMode};
+
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("refuse_own_writes.db");
+            let conn = Connection::open(db_path.to_str().unwrap()).await.unwrap();
+            assert_eq!(conn.pager.journal_mode(), JournalMode::Wal);
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);")
+                .await
+                .unwrap();
+            conn.execute(
+                "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 2000) \
+                 INSERT INTO t SELECT x, printf('%080d', x) FROM s;",
+            )
+            .await
+            .unwrap();
+            let cx = conn.op_cx().unwrap();
+            let ps = conn.pager.page_size().as_usize();
+            let mut txn = conn
+                .pager
+                .begin(&cx, TransactionMode::Concurrent)
+                .await
+                .unwrap();
+            let committed: Vec<Vec<u8>> = {
+                let before = txn.snapshot_page_reader().expect("a reader before any write");
+                let mut buf = before.new_buffer();
+                (1..=before.db_size())
+                    .map(|n| {
+                        before
+                            .read_page(PageNumber::new(n).unwrap(), &mut buf)
+                            .unwrap()
+                            .to_vec()
+                    })
+                    .collect()
+            };
+            let db_pages = u32::try_from(committed.len()).unwrap();
+            assert!(db_pages > 10, "{db_pages} pages");
+            let changed = PageNumber::new(4).unwrap();
+            let freed = PageNumber::new(6).unwrap();
+            txn.write_page(&cx, changed, &vec![0xC4; ps]).await.unwrap();
+            txn.free_page(&cx, freed).await.unwrap();
+            let allocated = txn.allocate_page(&cx).await.unwrap();
+            txn.write_page(&cx, allocated, &vec![0xA1; ps])
+                .await
+                .unwrap();
+            assert!(txn.snapshot_page_reader().is_none(), "it wrote");
+            let reader = txn
+                .snapshot_page_reader_refusing_own_writes()
+                .expect("a reader refusing its own writes");
+            let mut buf = reader.new_buffer();
+            let refused = |result: &Result<&[u8]>| {
+                matches!(result, Err(FrankenError::BusySnapshot { .. }))
+            };
+            for page in [PageNumber::ONE, changed, freed] {
+                assert!(refused(&reader.read_page(page, &mut buf)), "page {page:?}");
+            }
+            assert!(reader.read_page(allocated, &mut buf).is_err(), "{allocated:?}");
+            let mut served = 0;
+            for n in 2..=db_pages {
+                let page = PageNumber::new(n).unwrap();
+                if page == freed {
+                    continue;
+                }
+                let own = txn.get_page(&cx, page).await.unwrap();
+                let result = reader.read_page(page, &mut buf);
+                if refused(&result) {
+                    // Refused only where the transaction's image is not the
+                    // committed one.
+                    let index = usize::try_from(n).unwrap() - 1;
+                    assert_ne!(own.as_bytes(), &committed[index][..], "page {n}");
+                } else {
+                    assert_eq!(result.unwrap(), own.as_bytes(), "page {n}");
+                    served += 1;
+                }
+            }
+            assert!(served >= db_pages - 4, "served {served} of {db_pages} pages");
+            drop(reader);
+            txn.rollback(&cx).await.unwrap();
+            conn.close().await.unwrap();
         });
     }
 

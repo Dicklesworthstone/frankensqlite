@@ -1901,6 +1901,25 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         None
     }
 
+    /// A reader of this transaction's committed snapshot, offered as well
+    /// once the transaction has written (bd-w4pr1.13.11.4).
+    ///
+    /// It refuses, with `BusySnapshot`, page 1 and every page the
+    /// transaction has changed, freed, allocated or rolled back when the
+    /// reader is made, so each page it does serve is the image the
+    /// transaction itself reads. The refused set is fixed then: the caller
+    /// must finish every read before the transaction changes another page.
+    /// Reads are not recorded for conflict detection, so the caller must
+    /// also know the transaction's commit fails if a peer commits after it
+    /// began (a schema change). Readers expire as
+    /// [`Self::snapshot_page_reader`]'s do. `None`, the default, when the
+    /// transaction cannot tell which pages it changed.
+    fn snapshot_page_reader_refusing_own_writes(
+        &self,
+    ) -> Option<crate::snapshot_reader::SnapshotPageReader> {
+        None
+    }
+
     /// Visible commit sequence bound to this transaction's current snapshot.
     ///
     /// Pager-backed transactions can expose this so upper layers reuse the
@@ -3205,6 +3224,12 @@ impl TransactionHandle for TransactionKind {
 
     fn snapshot_page_reader(&self) -> Option<crate::snapshot_reader::SnapshotPageReader> {
         dispatch_transaction_kind!(self, txn => txn.snapshot_page_reader())
+    }
+
+    fn snapshot_page_reader_refusing_own_writes(
+        &self,
+    ) -> Option<crate::snapshot_reader::SnapshotPageReader> {
+        dispatch_transaction_kind!(self, txn => txn.snapshot_page_reader_refusing_own_writes())
     }
 
     fn published_visible_commit_seq_hint(&self) -> Option<fsqlite_types::CommitSeq> {

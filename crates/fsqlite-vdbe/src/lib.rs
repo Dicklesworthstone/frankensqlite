@@ -42,6 +42,8 @@ pub mod vectorized_ops;
 pub mod vectorized_scan;
 pub mod vectorized_sort;
 
+pub use parallel_aggregate::{ParallelIndexBuildPlan, ScanColumn};
+
 /// P1 bits reserved for [`SchemaEvaluationContext`] on `Function`/`PureFunc`.
 ///
 /// SQLite uses the low P1 bits for its constant-argument mask, so schema
@@ -690,6 +692,9 @@ pub struct ProgramBuilder {
     /// bd-w4pr1.13.11.3: the join aggregate loop the engine may run on
     /// several threads instead (see [`Self::set_parallel_join_aggregate`]).
     parallel_join_aggregate: Option<parallel_aggregate::ParallelJoinAggregatePlan>,
+    /// bd-w4pr1.13.11.4: the index backfill scan the engine may run on
+    /// several threads instead (see [`Self::set_parallel_index_build`]).
+    parallel_index_build: Option<ParallelIndexBuildPlan>,
     /// The top-level SELECT's remaining OFFSET, excluding nested subqueries.
     result_offset_register: Option<i32>,
     /// Where a `RAISE(...)` this program codes stands.
@@ -739,6 +744,7 @@ impl ProgramBuilder {
             parallel_aggregate: None,
             parallel_top_n: None,
             parallel_join_aggregate: None,
+            parallel_index_build: None,
             result_offset_register: None,
             raise_scope: RaiseScope::OutsideTrigger,
         }
@@ -851,6 +857,14 @@ impl ProgramBuilder {
         plan: parallel_aggregate::ParallelJoinAggregatePlan,
     ) {
         self.parallel_join_aggregate = Some(plan);
+    }
+
+    /// bd-w4pr1.13.11.4: record that the index backfill scan feeding the
+    /// sorter `plan`'s `SorterOpen` opens may instead run on several threads,
+    /// which leave the sorter holding the records the scan would have
+    /// inserted. The program's instructions do not change.
+    pub fn set_parallel_index_build(&mut self, plan: ParallelIndexBuildPlan) {
+        self.parallel_index_build = Some(plan);
     }
 
     /// A register holding `literal` for the whole run of the program, loaded
@@ -1272,6 +1286,7 @@ impl ProgramBuilder {
             parallel_aggregate: self.parallel_aggregate.map(Arc::new),
             parallel_top_n: self.parallel_top_n.map(Arc::new),
             parallel_join_aggregate: self.parallel_join_aggregate.map(Arc::new),
+            parallel_index_build: self.parallel_index_build.map(Arc::new),
             result_offset_register: self.result_offset_register,
         };
         program.verify_control_flow_targets()?;
@@ -1740,6 +1755,9 @@ pub struct VdbeProgram {
     /// bd-w4pr1.13.11.3: a join aggregate loop the engine may run on several
     /// threads instead, continuing at its `ResultRow`.
     parallel_join_aggregate: Option<Arc<parallel_aggregate::ParallelJoinAggregatePlan>>,
+    /// bd-w4pr1.13.11.4: an index backfill scan the engine may run on
+    /// several threads instead, continuing at its `SorterSort`.
+    parallel_index_build: Option<Arc<ParallelIndexBuildPlan>>,
     /// The top-level SELECT's remaining OFFSET, excluding nested subqueries.
     result_offset_register: Option<i32>,
 }
@@ -2149,17 +2167,25 @@ impl VdbeProgram {
         self.parallel_join_aggregate.as_deref()
     }
 
+    /// bd-w4pr1.13.11.4: the index backfill scan the engine may run on
+    /// several threads instead, if codegen proved one.
+    #[must_use]
+    pub fn parallel_index_build(&self) -> Option<&ParallelIndexBuildPlan> {
+        self.parallel_index_build.as_deref()
+    }
+
     /// Whether executing this program can make use of `parallel_workers > 1`
-    /// (a proven parallel aggregate, top-N or join aggregate plan, or an `Opcode::Count`
-    /// B-tree count). Programs that return `false` never inspect a worker
-    /// count above 1, letting `Connection` defer Linux cgroup
-    /// `available_parallelism()` probes on short-lived opens
-    /// (`bd-w4pr1.13.10`).
+    /// (a proven parallel aggregate, top-N, join aggregate or index build
+    /// plan, or an `Opcode::Count` B-tree count). Programs that return
+    /// `false` never inspect a worker count above 1, letting `Connection`
+    /// defer Linux cgroup `available_parallelism()` probes on short-lived
+    /// opens (`bd-w4pr1.13.10`).
     #[must_use]
     pub fn may_use_parallel_workers(&self) -> bool {
         self.parallel_aggregate.is_some()
             || self.parallel_top_n.is_some()
             || self.parallel_join_aggregate.is_some()
+            || self.parallel_index_build.is_some()
             || self.ops.iter().any(|op| op.opcode == Opcode::Count)
     }
 

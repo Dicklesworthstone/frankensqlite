@@ -1782,3 +1782,382 @@ fn parallel_join_length_reads_every_storage_class_as_the_builtin_does() {
         );
     });
 }
+
+/// The table the index-build tests index (bd-w4pr1.13.11.4), `rows` rows:
+/// - `a` repeats each value about every thousand rows, so equal keys are
+///   spread over every run of subtrees, with a NULL every 97th row;
+/// - `b` is text in three letter cases;
+/// - `c` is a REAL column that stores half its values as integers;
+/// - `d` is text, every thousandth value too long for an index cell, so it
+///   spills onto overflow pages;
+/// - `e` and `g` came from ALTER TABLE ADD COLUMN, so most rows are short
+///   and read their defaults.
+async fn index_table(f: &Connection, r: &rusqlite::Connection, rows: i64) {
+    both(f, r, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL, d TEXT);").await;
+    both(
+        f,
+        r,
+        &format!(
+            "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < {rows}) \
+             INSERT INTO t SELECT x, CASE WHEN x % 97 = 0 THEN NULL ELSE (x * 7919) % 1000 END, \
+               CASE x % 3 WHEN 0 THEN 'Row-' WHEN 1 THEN 'row-' ELSE 'ROW-' END || (x % 5000), \
+               CASE WHEN x % 2 = 0 THEN x / 2 ELSE x * 1.5 END, \
+               CASE WHEN x % 1000 = 0 THEN replace(hex(zeroblob(1500)), '00', 'zy') || x \
+                 ELSE 'k' || x END FROM s;"
+        ),
+    )
+    .await;
+    both(f, r, "ALTER TABLE t ADD COLUMN e TEXT DEFAULT 'dflt';").await;
+    both(f, r, "ALTER TABLE t ADD COLUMN g INTEGER DEFAULT 42;").await;
+    both(f, r, "UPDATE t SET e = 'v' || (id % 7), g = id % 3 WHERE id % 5 = 0;").await;
+}
+
+/// The indexes the index-build tests create over [`index_table`], each a
+/// shape the parallel build takes, and the queries that read each through
+/// its index.
+const PARALLEL_INDEXES: [(&str, &str, &str); 10] = [
+    ("i_a", "CREATE INDEX i_a ON t(a);", "SELECT count(*), sum(id) FROM t WHERE a = 7;"),
+    (
+        "i_a_desc",
+        "CREATE INDEX i_a_desc ON t(a DESC);",
+        "SELECT count(*), max(id) FROM t WHERE a > 990;",
+    ),
+    (
+        "i_b",
+        "CREATE INDEX i_b ON t(b COLLATE NOCASE);",
+        "SELECT count(*), min(id) FROM t WHERE b = 'ROW-17' COLLATE NOCASE;",
+    ),
+    (
+        "i_ab",
+        "CREATE INDEX i_ab ON t(a, b DESC);",
+        "SELECT id FROM t WHERE a = 3 ORDER BY b DESC;",
+    ),
+    ("i_c", "CREATE INDEX i_c ON t(c);", "SELECT id, c FROM t WHERE c BETWEEN 100 AND 104;"),
+    (
+        "i_d",
+        "CREATE INDEX i_d ON t(d);",
+        "SELECT id, length(d) FROM t WHERE d > 'zy' ORDER BY d LIMIT 5;",
+    ),
+    (
+        "i_eg",
+        "CREATE INDEX i_eg ON t(e, g);",
+        "SELECT count(*), sum(id) FROM t WHERE e = 'dflt' AND g = 42;",
+    ),
+    ("i_id", "CREATE INDEX i_id ON t(id);", "SELECT count(*) FROM t WHERE id > 59000;"),
+    (
+        "u_ida",
+        "CREATE UNIQUE INDEX u_ida ON t(id, a);",
+        "SELECT count(*) FROM t WHERE id = 97 AND a IS NULL;",
+    ),
+    ("u_d", "CREATE UNIQUE INDEX u_d ON t(d);", "SELECT id FROM t WHERE d = 'k12345';"),
+];
+
+/// Run `create` on fsqlite, which must build its index on several threads
+/// with the sorted records loaded page by page: the program then runs a
+/// handful of opcodes in all. A naive build whose records were not in index
+/// order still leaves a correct index (the bulk load declines and the
+/// per-record `IdxInsert` loop runs, several opcodes a row), so the count is
+/// what tells the two apart. Sibling tests can hold the helper budget: the
+/// index is dropped and built again until a walk runs.
+async fn index_built_in_parallel(f: &Connection, name: &str, create: &str) {
+    for _ in 0..200 {
+        let _ = take_last_parallel_walk();
+        let (_, opcodes) = frank_with_opcodes(f, create).await;
+        match take_last_parallel_walk() {
+            Some(WalkRecord::Ran { .. }) => {
+                assert!(opcodes < 100, "`{create}`: a walk ran, then {opcodes} opcodes");
+                return;
+            }
+            Some(WalkRecord::Serial(SerialReason::BudgetExhausted)) => {
+                frank(f, &format!("DROP INDEX {name};")).await;
+            }
+            other => panic!("`{create}`: {other:?}"),
+        }
+    }
+    panic!("`{create}`: the helper budget never had a thread");
+}
+
+/// bd-w4pr1.13.11.4: CREATE INDEX on a rowid table whose key terms are
+/// stored columns builds its records on several threads and loads them in
+/// index order. Stock 3.54.1 is the oracle twice over: the queries read
+/// each index as stock reads its own, and stock's integrity_check on
+/// fsqlite's file checks every entry of every index against its row and
+/// the order of each b-tree. The negative cases:
+/// - equal keys must stay in rowid order across the threads' runs, or the
+///   bulk load declines (the opcode count catches it) or a b-tree is out
+///   of order (stock's check catches it);
+/// - a REAL column's stored integers are REAL keys;
+/// - a short row's key is its column's default;
+/// - a duplicate under a UNIQUE index fails as stock fails, and leaves no
+///   index behind.
+///
+/// The file one worker builds must be byte for byte the file eight workers
+/// build.
+#[test]
+fn parallel_index_builds_match_stock_and_the_serial_build() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut files = Vec::new();
+        for workers in [1, 8] {
+            let name = format!("index_build_{workers}.db");
+            let path = dir.path().join(&name);
+            let f = Connection::open(path.to_str().unwrap()).await.unwrap();
+            f.execute("PRAGMA journal_mode = WAL;").await.unwrap();
+            let r = &rusqlite::Connection::open_in_memory().unwrap();
+            index_table(&f, r, 60_000).await;
+            set_workers(&f, workers).await;
+            for (index, create, query) in PARALLEL_INDEXES {
+                if workers == 1 {
+                    let _ = take_last_parallel_walk();
+                    let (_, opcodes) = frank_with_opcodes(&f, create).await;
+                    assert_eq!(take_last_parallel_walk(), None, "`{create}` walked at 1 worker");
+                    assert!(opcodes >= 60_000, "`{create}`: the serial scan ran {opcodes} opcodes");
+                } else {
+                    index_built_in_parallel(&f, index, create).await;
+                }
+                r.execute_batch(create).unwrap();
+                assert_eq!(frank_result(&f, query).await, stock_result(r, query), "`{query}`");
+            }
+            // REINDEX rebuilds every index of the table with the same
+            // program; the queries below read what it built.
+            let _ = take_last_parallel_walk();
+            frank(&f, "REINDEX t;").await;
+            r.execute_batch("REINDEX t;").unwrap();
+            if workers == 8 {
+                assert!(took_parallel_path(take_last_parallel_walk()), "REINDEX was serial");
+            }
+            // A UNIQUE index over a repeated key fails as stock fails and
+            // leaves nothing behind.
+            let create = "CREATE UNIQUE INDEX u_a ON t(a);";
+            let _ = take_last_parallel_walk();
+            let failed = frank_result(&f, create).await;
+            assert_eq!(failed, stock_result(r, create), "`{create}`");
+            assert!(failed.is_err(), "`{create}` succeeded");
+            if workers == 8 {
+                assert!(took_parallel_path(take_last_parallel_walk()), "`{create}` was serial");
+            }
+            let left = "SELECT count(*) FROM sqlite_master WHERE name = 'u_a';";
+            assert_eq!(frank(&f, left).await, vec![vec!["0".to_owned()]]);
+            assert_eq!(frank(&f, "PRAGMA integrity_check;").await, vec![vec!["'ok'".to_owned()]]);
+            f.close().await.unwrap();
+            let stock_reader = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(stock(&stock_reader, "PRAGMA integrity_check;"), vec![vec!["'ok'".to_owned()]]);
+            for (_, _, query) in PARALLEL_INDEXES {
+                assert_eq!(stock(&stock_reader, query), stock(r, query), "stock on fsqlite's file: `{query}`");
+            }
+            drop(stock_reader);
+            let mut file = std::fs::read(&path).unwrap();
+            // Header bytes 76..92 hold the file's random identity
+            // (`db_file_id`), which differs between any two files.
+            file[76..92].fill(0);
+            files.push(file);
+        }
+        let page_size = 4096;
+        let differing: Vec<(usize, Vec<usize>)> = files[0]
+            .chunks(page_size)
+            .zip(files[1].chunks(page_size))
+            .enumerate()
+            .filter(|(_, (serial, parallel))| serial != parallel)
+            .map(|(page, (serial, parallel))| {
+                let offsets = serial
+                    .iter()
+                    .zip(parallel.iter())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(offset, _)| offset)
+                    .take(8)
+                    .collect();
+                (page + 1, offsets)
+            })
+            .collect();
+        assert!(
+            files[0].len() == files[1].len() && differing.is_empty(),
+            "the 8-worker file ({} bytes) differs from the 1-worker file ({} bytes) on pages \
+             (page, first offsets): {differing:?}",
+            files[1].len(),
+            files[0].len(),
+        );
+    });
+}
+
+/// bd-w4pr1.13.11.4: the index builds that stay serial, and stay right:
+/// - an expression index;
+/// - a partial index;
+/// - a key on a VIRTUAL generated column;
+/// - a WITHOUT ROWID table;
+/// - an explicit transaction, whose own uncommitted rows the committed
+///   snapshot the threads read does not hold. The index must hold them.
+#[test]
+fn parallel_index_builds_stay_serial_where_they_must() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = file_pair(&dir, "index_build_serial.db").await;
+        index_table(&f, &r, 40_000).await;
+        both(
+            &f,
+            &r,
+            "CREATE TABLE gen(id INTEGER PRIMARY KEY, a INTEGER, v INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL);",
+        )
+        .await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 40000) \
+             INSERT INTO gen(id, a) SELECT i, i % 777 FROM q;",
+        )
+        .await;
+        both(&f, &r, "CREATE TABLE w(k INTEGER PRIMARY KEY, a INTEGER) WITHOUT ROWID;").await;
+        both(
+            &f,
+            &r,
+            "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 40000) \
+             INSERT INTO w SELECT i, i % 1000 FROM q;",
+        )
+        .await;
+        set_workers(&f, 8).await;
+        for (create, query) in [
+            ("CREATE INDEX x_expr ON t(a + 1);", "SELECT count(*) FROM t WHERE a + 1 = 8;"),
+            ("CREATE INDEX x_part ON t(a) WHERE a > 500;", "SELECT count(*) FROM t WHERE a = 700 AND a > 500;"),
+            ("CREATE INDEX x_gen ON gen(v);", "SELECT count(*), sum(id) FROM gen WHERE v = 20;"),
+            ("CREATE INDEX x_w ON w(a);", "SELECT count(*), sum(k) FROM w WHERE a = 9;"),
+        ] {
+            let _ = take_last_parallel_walk();
+            both(&f, &r, create).await;
+            assert_eq!(take_last_parallel_walk(), None, "`{create}` walked");
+            assert_eq!(frank_result(&f, query).await, stock_result(&r, query), "`{query}`");
+        }
+        both(&f, &r, "BEGIN;").await;
+        both(&f, &r, "UPDATE t SET b = 'mine' WHERE id % 1000 = 1;").await;
+        both(
+            &f,
+            &r,
+            "INSERT INTO t(id, a, b) SELECT id + 100000, a, 'mine' FROM t WHERE id <= 300;",
+        )
+        .await;
+        let _ = take_last_parallel_walk();
+        both(&f, &r, "CREATE INDEX x_txn ON t(b);").await;
+        assert_eq!(take_last_parallel_walk(), None, "the index build inside BEGIN walked");
+        let query = "SELECT count(*), sum(id) FROM t WHERE b = 'mine';";
+        assert_eq!(frank_result(&f, query).await, stock_result(&r, query));
+        both(&f, &r, "COMMIT;").await;
+        assert_eq!(frank_result(&f, query).await, stock_result(&r, query));
+        assert_eq!(frank(&f, "PRAGMA integrity_check;").await, vec![vec!["'ok'".to_owned()]]);
+    });
+}
+
+/// bd-w4pr1.13.11.4: an index built on several threads while a peer commits
+/// rows holds every row the table holds. The threads read the schema
+/// change's begin snapshot without recording their reads for conflict
+/// detection. What keeps a peer's rows in the index is the commit check that
+/// fails a schema change any peer committed after (the build then runs again
+/// on a fresh snapshot) and fails a peer whose schema went stale. An index
+/// built over a stale snapshot that committed anyway would miss the peer's
+/// rows: integrity_check, fsqlite's after every build and stock's on the
+/// final file, reports such a row missing from the index.
+#[test]
+fn parallel_index_builds_hold_every_row_a_concurrent_writer_commits() {
+    const BASE: i64 = 40_000;
+    const BATCH: i64 = 20;
+    const BATCHES: i64 = 400;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("index_race.db").to_str().unwrap().to_owned();
+    asupersync::test_utils::run_test(|| {
+        let path = path.clone();
+        async move {
+            let f = Connection::open(&path).await.unwrap();
+            f.execute("PRAGMA journal_mode = WAL;").await.unwrap();
+            f.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT);")
+                .await
+                .unwrap();
+            f.execute(&fill("t", BASE)).await.unwrap();
+            f.close().await.unwrap();
+        }
+    });
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_path = path.clone();
+    let writer_done = std::sync::Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+        asupersync::test_utils::run_test(|| {
+            let path = writer_path.clone();
+            let done = std::sync::Arc::clone(&writer_done);
+            async move {
+                let w = Connection::open(&path).await.unwrap();
+                for batch in 0..BATCHES {
+                    let first = BASE + batch * BATCH + 1;
+                    let last = first + BATCH - 1;
+                    let insert = format!(
+                        "WITH RECURSIVE c(x) AS (SELECT {first} UNION ALL SELECT x + 1 FROM c \
+                         WHERE x < {last}) INSERT INTO t SELECT x, x % 1000, 'w' FROM c;"
+                    );
+                    // A batch whose schema went stale under it fails whole
+                    // and runs again.
+                    let mut attempts = 0;
+                    while let Err(error) = w.execute(&insert).await {
+                        attempts += 1;
+                        assert!(attempts < 1000, "batch {batch}: {error}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                w.close().await.unwrap();
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    });
+    asupersync::test_utils::run_test(|| {
+        let path = path.clone();
+        let done = std::sync::Arc::clone(&done);
+        async move {
+            let f = Connection::open(&path).await.unwrap();
+            set_workers(&f, 8).await;
+            let mut rounds = 0_usize;
+            let mut parallel_builds_during_writes = 0_usize;
+            loop {
+                let writing = !done.load(std::sync::atomic::Ordering::SeqCst);
+                let mut attempts = 0;
+                loop {
+                    let _ = take_last_parallel_walk();
+                    match f.execute("CREATE INDEX i ON t(a);").await {
+                        Ok(_) => break,
+                        Err(error) => {
+                            attempts += 1;
+                            assert!(attempts < 1000, "round {rounds}: {error}");
+                        }
+                    }
+                }
+                if writing && matches!(take_last_parallel_walk(), Some(WalkRecord::Ran { .. })) {
+                    parallel_builds_during_writes += 1;
+                }
+                assert_eq!(
+                    frank(&f, "PRAGMA integrity_check;").await,
+                    vec![vec!["'ok'".to_owned()]],
+                    "round {rounds}"
+                );
+                rounds += 1;
+                if !writing {
+                    break;
+                }
+                let mut attempts = 0;
+                while let Err(error) = f.execute("DROP INDEX i;").await {
+                    attempts += 1;
+                    assert!(attempts < 1000, "round {rounds}: DROP INDEX: {error}");
+                }
+            }
+            assert!(
+                parallel_builds_during_writes > 0,
+                "no parallel build committed while the writer ran ({rounds} rounds)"
+            );
+            let all = "SELECT count(*) FROM t;";
+            assert_eq!(
+                frank(&f, all).await,
+                vec![vec![(BASE + BATCH * BATCHES).to_string()]]
+            );
+            f.close().await.unwrap();
+        }
+    });
+    writer.join().expect("writer thread");
+    let stock_reader = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        stock(&stock_reader, "PRAGMA integrity_check;"),
+        vec![vec!["'ok'".to_owned()]]
+    );
+}

@@ -45,7 +45,9 @@ use hashbrown::HashMap;
 use hashbrown::hash_map::Entry;
 
 use fsqlite_btree::cell::{self, BtreePageType, CellRef};
-use fsqlite_btree::snapshot_walk::{LeafPage, ParallelWalk, WalkOutcome, split_subtrees};
+use fsqlite_btree::snapshot_walk::{
+    LeafPage, ParallelWalk, WalkOutcome, run_parts, split_subtrees,
+};
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::ScalarFunction;
 use fsqlite_func::builtins::LengthFunc;
@@ -53,7 +55,7 @@ use fsqlite_pager::{SnapshotPageBuf, SnapshotPageReader};
 use fsqlite_types::limits::BTREE_MAX_DEPTH;
 use fsqlite_types::record::{
     ColumnOffset, NumericColumnValue, decode_column_from_offset_with_encoding,
-    decode_numeric_column_from_offset, decode_scalar_value,
+    decode_numeric_column_from_offset, decode_scalar_value, serialize_record_iter_into,
 };
 use fsqlite_types::serial_type::read_varint;
 use fsqlite_types::value::SqliteValue;
@@ -222,6 +224,37 @@ pub struct ParallelJoinAggregatePlan {
     pub inputs: Vec<JoinInput>,
     /// The result columns, in order.
     pub aggregates: Vec<ParallelAggregate>,
+}
+
+/// What codegen proved about the backfill of an index (bd-w4pr1.13.11.4).
+///
+/// The table has rowids and every key term of the index is a stored
+/// column: no expression, no partial-index WHERE, no generated column. The
+/// program scans the table in
+/// rowid order, builds each row's record `(key columns..., rowid)` with
+/// `MakeRecord` and inserts it into the sorter that the `SorterOpen` at
+/// `sorter_open_addr` opens, and the `SorterSort` at `sort_addr` sorts them
+/// on the key columns. The engine checks the program still has this shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParallelIndexBuildPlan {
+    /// Cursor and root page of the table's `OpenRead`.
+    pub table_cursor: i32,
+    pub table_root_page: i32,
+    pub sorter_cursor: i32,
+    pub sorter_open_addr: usize,
+    pub sort_addr: usize,
+    /// The index's key columns, in index order.
+    pub columns: Vec<ScanColumn>,
+}
+
+/// One record a parallel index build made: the sort-key values (the
+/// record's key columns, as `SorterInsert` decodes them), the record
+/// `(key columns..., rowid)` as `MakeRecord` serializes it, and the rowid.
+#[derive(Default)]
+pub struct IndexEntry {
+    pub values: smallvec::SmallVec<[SqliteValue; 1]>,
+    pub blob: smallvec::SmallVec<[u8; 23]>,
+    pub rowid: i64,
 }
 
 /// How the scanned table stores its rows, as the storage cursor knows it.
@@ -858,6 +891,259 @@ pub fn run_parallel_top_n(
     Ok(Some(kept.into_iter().map(|row| row.values).collect()))
 }
 
+/// Build the records of `plan`'s index from the table b-tree rooted at
+/// `root` on `workers` threads, in the order the program's sorter gives the
+/// records the serial scan inserts: by `key_order` on the sort-key values,
+/// then by rowid (the scan inserts in rowid order, and the sorter keeps
+/// equal keys in insertion order). `Ok(Some(parts))`: the records in that
+/// order, each made into the caller's row by `into_row`, in parts that
+/// concatenate to it. Each thread sorts the records of its runs of
+/// subtrees, and the threads then merge one range of the order each
+/// ([`merge_sorted_runs`]). `Ok(None)`: the walk did not run or was
+/// stopped; run the serial scan.
+#[allow(clippy::too_many_arguments)]
+pub fn run_parallel_index_build<T: Send>(
+    plan: &ParallelIndexBuildPlan,
+    shape: &TableShape,
+    reader: &SnapshotPageReader,
+    root: PageNumber,
+    usable_size: u32,
+    workers: usize,
+    key_order: &(dyn Fn(&[SqliteValue], &[SqliteValue]) -> Ordering + Sync),
+    into_row: &(dyn Fn(IndexEntry) -> T + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<Vec<T>>>> {
+    let split = split_subtrees(reader, root, usable_size, workers.saturating_mul(4))?;
+    let walk = ParallelWalk {
+        reader,
+        usable_size,
+        workers,
+        stop,
+    };
+    let sources: Vec<ColumnSource> = plan
+        .columns
+        .iter()
+        .map(|&column| ColumnSource::resolve(column, shape))
+        .collect();
+    let key_count = plan.columns.len();
+    let outcome = walk.run_finishing(
+        &split,
+        || (RowScratch::new(&sources, reader), Vec::<u8>::new()),
+        Vec::<IndexEntry>::new,
+        |(scratch, record), entries, leaf| {
+            for_each_leaf_row(None, shape, reader, usable_size, scratch, leaf, |row| {
+                entries.push(index_entry(row, key_count, record)?);
+                Ok(true)
+            })
+        },
+        |_, entries| {
+            entries.sort_unstable_by(|a, b| entry_order(key_order, a, b));
+            Ok(())
+        },
+    )?;
+    let WalkOutcome::Done(runs) = outcome else {
+        return Ok(None);
+    };
+    let runs = runs.into_iter().map(|(entries, _)| entries).collect();
+    Ok(Some(merge_sorted_runs(
+        runs,
+        workers,
+        &|a, b| entry_order(key_order, a, b),
+        into_row,
+    )))
+}
+
+/// Drop `parts` on up to `threads` threads from the helper budget
+/// ([`run_parts`]), each freeing a group of consecutive parts: freeing
+/// hundreds of thousands of rows and their buffers is serial work on one
+/// thread, and each helper is a thread spawned for the call.
+pub fn drop_parts<T: Send>(parts: Vec<Vec<T>>, threads: usize) {
+    if parts.is_empty() {
+        return;
+    }
+    let per_group = parts.len().div_ceil(threads.clamp(1, parts.len()));
+    let mut parts = parts.into_iter();
+    let mut groups: Vec<Mutex<Vec<Vec<T>>>> = Vec::new();
+    loop {
+        let group: Vec<Vec<T>> = parts.by_ref().take(per_group).collect();
+        if group.is_empty() {
+            break;
+        }
+        groups.push(Mutex::new(group));
+    }
+    run_parts(groups.len(), |k| {
+        drop(std::mem::take(
+            &mut *groups[k]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ));
+    });
+}
+
+/// The order of a parallel index build's records: by `key_order` on the
+/// sort-key values, then by rowid. Rowids are unique, so no two records of
+/// a table compare equal.
+fn entry_order(
+    key_order: &(dyn Fn(&[SqliteValue], &[SqliteValue]) -> Ordering + Sync),
+    a: &IndexEntry,
+    b: &IndexEntry,
+) -> Ordering {
+    key_order(&a.values, &b.values).then(a.rowid.cmp(&b.rowid))
+}
+
+/// The fewest records worth a part of their own in [`merge_sorted_runs`].
+const MERGE_PART_MIN_ENTRIES: usize = 4096;
+
+/// Merge `runs`, each sorted by `order` (no two entries of all the runs
+/// equal under it), into parts that concatenate to one sorted sequence of
+/// rows made by `into_row`, on up to `workers` threads from the helper
+/// budget ([`run_parts`]). The splitters are evenly spaced among entries
+/// sampled evenly from every run. Each run is cut at them by binary search,
+/// and each part merges its slice of every run, moving the entries out. The
+/// emptied runs are dropped on the threads too ([`drop_parts`]).
+fn merge_sorted_runs<T: Send>(
+    mut runs: Vec<Vec<IndexEntry>>,
+    workers: usize,
+    order: &(dyn Fn(&IndexEntry, &IndexEntry) -> Ordering + Sync),
+    into_row: &(dyn Fn(IndexEntry) -> T + Sync),
+) -> Vec<Vec<T>> {
+    runs.retain(|run| !run.is_empty());
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let total: usize = runs.iter().map(Vec::len).sum();
+    let parts = workers.min(total / MERGE_PART_MIN_ENTRIES).max(1);
+    // cuts[r][k]..cuts[r][k + 1]: the slice of run r part k merges.
+    let cuts: Vec<Vec<usize>> = {
+        let per_run = parts * 8;
+        let mut samples: Vec<&IndexEntry> = runs
+            .iter()
+            .flat_map(|run| (0..per_run).map(move |i| &run[i * run.len() / per_run]))
+            .collect();
+        samples.sort_unstable_by(|a, b| order(a, b));
+        let splitters: Vec<&IndexEntry> = (1..parts)
+            .map(|k| samples[k * samples.len() / parts])
+            .collect();
+        runs.iter()
+            .map(|run| {
+                std::iter::once(0)
+                    .chain(
+                        splitters
+                            .iter()
+                            .map(|&splitter| run.partition_point(|e| order(e, splitter).is_lt())),
+                    )
+                    .chain(std::iter::once(run.len()))
+                    .collect()
+            })
+            .collect()
+    };
+    let mut inputs: Vec<Vec<&mut [IndexEntry]>> =
+        (0..parts).map(|_| Vec::with_capacity(runs.len())).collect();
+    for (run, cut) in runs.iter_mut().zip(&cuts) {
+        let mut rest = run.as_mut_slice();
+        for (k, input) in inputs.iter_mut().enumerate() {
+            let (slice, tail) = std::mem::take(&mut rest).split_at_mut(cut[k + 1] - cut[k]);
+            input.push(slice);
+            rest = tail;
+        }
+    }
+    let inputs: Vec<Mutex<Vec<&mut [IndexEntry]>>> = inputs.into_iter().map(Mutex::new).collect();
+    let merged = run_parts(parts, |k| {
+        let slices = std::mem::take(
+            &mut *inputs[k]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        merge_slices(slices, order, into_row)
+    });
+    drop(inputs);
+    drop_parts(runs, parts);
+    merged
+}
+
+/// Merge sorted `slices` (no two entries equal under `order`) into one
+/// sorted sequence of rows made by `into_row`, moving their entries out: a
+/// binary min-heap holds the slices by their next entry.
+fn merge_slices<T>(
+    mut slices: Vec<&mut [IndexEntry]>,
+    order: &(dyn Fn(&IndexEntry, &IndexEntry) -> Ordering + Sync),
+    into_row: &(dyn Fn(IndexEntry) -> T + Sync),
+) -> Vec<T> {
+    slices.retain(|slice| !slice.is_empty());
+    let mut out = Vec::with_capacity(slices.iter().map(|slice| slice.len()).sum());
+    let mut next = vec![0_usize; slices.len()];
+    let mut heap: Vec<usize> = (0..slices.len()).collect();
+    let before = |slices: &[&mut [IndexEntry]], next: &[usize], a: usize, b: usize| {
+        order(&slices[a][next[a]], &slices[b][next[b]]).is_lt()
+    };
+    for at in (0..heap.len() / 2).rev() {
+        sift_down(&mut heap, at, &|a, b| before(&slices, &next, a, b));
+    }
+    while let Some(&top) = heap.first() {
+        out.push(into_row(std::mem::take(&mut slices[top][next[top]])));
+        next[top] += 1;
+        if next[top] == slices[top].len() {
+            let last = heap.pop().expect("the heap holds top");
+            if heap.is_empty() {
+                break;
+            }
+            heap[0] = last;
+        }
+        sift_down(&mut heap, 0, &|a, b| before(&slices, &next, a, b));
+    }
+    out
+}
+
+/// Restore the min-heap order of `heap` below `at`, `before(a, b)` meaning
+/// `a` comes out first.
+fn sift_down(heap: &mut [usize], mut at: usize, before: &dyn Fn(usize, usize) -> bool) {
+    loop {
+        let left = 2 * at + 1;
+        if left >= heap.len() {
+            return;
+        }
+        let right = left + 1;
+        let child = if right < heap.len() && before(heap[right], heap[left]) {
+            right
+        } else {
+            left
+        };
+        if !before(heap[child], heap[at]) {
+            return;
+        }
+        heap.swap(at, child);
+        at = child;
+    }
+}
+
+/// The index record of `row`: its `key_count` plan columns as the serial
+/// `Column` opcode reads them, then its rowid, serialized into `record`
+/// (scratch) as `MakeRecord` serializes them on a UTF-8 database, the only
+/// one the engine builds an index on several threads for.
+#[allow(clippy::disallowed_methods)] // UTF-8 only (see above)
+fn index_entry(row: &mut Row<'_>, key_count: usize, record: &mut Vec<u8>) -> Result<IndexEntry> {
+    let mut values = smallvec::SmallVec::<[SqliteValue; 1]>::new();
+    for column in 0..key_count {
+        let value = match row.cell(column)? {
+            ColumnCell::Null => SqliteValue::Null,
+            ColumnCell::Int(v) => SqliteValue::Integer(v),
+            ColumnCell::Float(v) => SqliteValue::Float(v),
+            // Each plan column is read once per row; its slot is not read
+            // again before the next row resets it.
+            ColumnCell::Wide => std::mem::replace(&mut row.wide[column], SqliteValue::Null),
+        };
+        values.push(value);
+    }
+    let rowid = SqliteValue::Integer(row.rowid);
+    record.clear();
+    serialize_record_iter_into(values.iter().chain(std::iter::once(&rowid)), record);
+    Ok(IndexEntry {
+        values,
+        blob: smallvec::SmallVec::from_slice(record),
+        rowid: row.rowid,
+    })
+}
+
 /// Offer `row` to one run's kept rows, a max-heap (by [`kept_order`]) of at
 /// most `limit` rows whose root is the row a better one replaces. A full
 /// heap compares the root with the row's keys alone, decoding no more of
@@ -1410,4 +1696,95 @@ fn column_bytes<'r>(record: &'r [u8], col: &ColumnOffset, rowid: i64) -> Result<
         .ok_or_else(|| FrankenError::DatabaseCorrupt {
             detail: format!("record of row {rowid} is shorter than its header"),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(entry: &IndexEntry) -> i64 {
+        match entry.values[0] {
+            SqliteValue::Integer(key) => key,
+            _ => unreachable!("the tests' keys are integers"),
+        }
+    }
+
+    fn by_key_then_rowid(a: &IndexEntry, b: &IndexEntry) -> Ordering {
+        key(a).cmp(&key(b)).then(a.rowid.cmp(&b.rowid))
+    }
+
+    /// bd-w4pr1.13.11.4: the parts `merge_sorted_runs` returns concatenate
+    /// to every entry of the runs, each once, in (key, rowid) order, with
+    /// several parts once there are enough entries. The runs hold rowid
+    /// ranges as a walk's runs of subtrees do, and keys repeat across them:
+    /// a merge that cut a run twice at a splitter, dropped the rowid
+    /// tie-break or kept the runs' order for equal keys gives another
+    /// sequence.
+    #[test]
+    fn merged_parts_concatenate_to_key_then_rowid_order() {
+        for (run_count, per_run, keys, workers) in [
+            (1_i64, 10_i64, 3_i64, 8_usize),
+            (3, 5, 2, 8),
+            (5, 9000, 7, 8),
+            (32, 1500, 50, 8),
+            (64, 700, 1000, 4),
+        ] {
+            let runs: Vec<Vec<IndexEntry>> = (0..run_count)
+                .map(|r| {
+                    let mut run: Vec<IndexEntry> = (1..=per_run)
+                        .map(|i| {
+                            let rowid = r * per_run + i;
+                            IndexEntry {
+                                values: smallvec::smallvec![SqliteValue::Integer(
+                                    (rowid * 7919) % keys
+                                )],
+                                blob: smallvec::SmallVec::new(),
+                                rowid,
+                            }
+                        })
+                        .collect();
+                    run.sort_unstable_by(by_key_then_rowid);
+                    run
+                })
+                .collect();
+            let mut expected: Vec<(i64, i64)> = runs
+                .iter()
+                .flatten()
+                .map(|entry| (key(entry), entry.rowid))
+                .collect();
+            expected.sort_unstable();
+            let total = expected.len();
+            let parts = merge_sorted_runs(runs, workers, &by_key_then_rowid, &|entry| entry);
+            if run_count > 1 && total >= 2 * MERGE_PART_MIN_ENTRIES {
+                assert!(parts.len() > 1, "{total} entries in one part");
+            }
+            let merged: Vec<(i64, i64)> = parts
+                .iter()
+                .flatten()
+                .map(|entry| (key(entry), entry.rowid))
+                .collect();
+            assert_eq!(merged, expected, "{run_count} runs of {per_run}");
+        }
+    }
+
+    /// bd-w4pr1.13.11.4: `drop_parts` frees every element of every part
+    /// whatever the counts of parts and threads, including no parts, no
+    /// threads and more threads than parts (grouping by
+    /// `threads.clamp(1, parts)` panics on no parts without its guard).
+    #[test]
+    fn drop_parts_frees_every_part() {
+        for (parts, threads) in [(0_usize, 4_usize), (1, 8), (5, 2), (7, 3), (64, 8), (3, 0)] {
+            let token = Arc::new(());
+            let held: Vec<Vec<Arc<()>>> = (0..parts)
+                .map(|part| (0..=part % 4).map(|_| Arc::clone(&token)).collect())
+                .collect();
+            assert!(parts == 0 || Arc::strong_count(&token) > 1);
+            drop_parts(held, threads);
+            assert_eq!(
+                Arc::strong_count(&token),
+                1,
+                "{parts} parts on {threads} threads"
+            );
+        }
+    }
 }

@@ -94,6 +94,131 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - WIN (bd-w4pr1.13.11.4: CREATE INDEX on a rowid table's plain columns builds, sorts and merges its records on the parallel walk; scorecard create_index_int_300k 0.137 -> 0.056 s, stock 3.54.1 live 0.075 s: x1.82 -> x0.74 stock wall at x2.00 stock CPU, 1.07x the serial path's CPU; v1 reached x1.06 and v2 x1.00 before the main thread's copy and frees of the merged records were removed)
+
+- Target: create_index_int_300k (sc1213, x1.76 stock). Callgrind of `CREATE INDEX m_a ON m(a)` on the
+  scorecard's 300k-row fixture (2026-12-13, stock live): fsqlite 1,171M Ir vs stock 811M Ir. Of that,
+  scan + Column + MakeRecord + SorterInsert ~554M (stock ~230M), sort 141M (370M), merge 237M (108M) and
+  page build 187M (95M). Touched:
+  - `crates/fsqlite-core/src/connection.rs`:
+    - `compile_index_backfill` attaches a `ParallelIndexBuildPlan` when the key terms are plain stored
+      columns of a rowid table (no expression, no partial WHERE, no generated key column).
+    - `statement_parallel_workers_for_program` lends workers to such a program even though autocommit DDL
+      runs CONCURRENT, never inside an explicit transaction.
+  - `crates/fsqlite-pager/src/{traits,pager,snapshot_reader}.rs`:
+    `TransactionHandle::snapshot_page_reader_refusing_own_writes`. By backfill time the schema change has
+    already written its catalog row and the index root, so it is a writer. The new reader serves the
+    committed snapshot and refuses (BusySnapshot) page 1 and every page the transaction changed, freed,
+    allocated or rolled back.
+  - `crates/fsqlite-btree/src/snapshot_walk.rs`:
+    - `ParallelWalk::run_finishing`, a per-thread finish hook;
+    - `run_parts`, which runs parts on helper threads from the process budget and returns results in part
+      order.
+  - `crates/fsqlite-vdbe/src/parallel_aggregate.rs`:
+    - `run_parallel_index_build` decodes each row's key columns as `Column` does and serializes
+      `(keys..., rowid)` as `MakeRecord` does;
+    - each thread sorts its records by (key order, rowid);
+    - `merge_sorted_runs` merges the runs on the helper threads, one splitter-cut range each, writing the
+      sorter's own rows;
+    - `drop_parts` frees the emptied runs on as many threads as the merge used.
+  - `crates/fsqlite-vdbe/src/engine.rs`:
+    - At `SorterOpen`, `try_parallel_index_build` hands the sorter the merged parts
+      (`install_presorted_parts`). It continues at the `IdxBulkLoad` that follows the backfill's
+      `SorterSort`, which is checked.
+    - `IdxBulkLoad` (`execute_idx_bulk_load`) reads the parts where they are, and frees them on the threads
+      after a build. It concatenates them into the sorter's rows only before declining to the per-row loop.
+    - The order check, the UNIQUE checks and the per-row fallback are unchanged.
+    - One part, which is every serial sort, keeps a plain slice iterator.
+    - It declines to the serial scan on:
+      - UTF-16;
+      - a non-builtin or overridden collation;
+      - a hard heap limit;
+      - a non-empty sorter;
+      - a stopped walk;
+      - a read error.
+- Why it is safe on a CONCURRENT schema change: its commit fails if any peer committed after it began
+  (`concurrent_schema_change_snapshot_is_stale`), so the index is only ever committed over the snapshot it
+  was built from. A peer that began before it fails on its stale schema. The keeper
+  `parallel_index_builds_hold_every_row_a_concurrent_writer_commits` fails with that staleness check
+  disabled ("table `t` rowid 40016 is missing from index `i`").
+- Arms: release-perf CLIs on thinkstation1, governor performance, 64 cores, load 6-21 from other sessions'
+  builds, 9 interleaved reps. Every arm built its own database with the scorecard's MUT_SETUP and ran its
+  `create_index_int_300k` SQL (`/data/tmp/fsq_work/pidx/ab.py`, results `ab1.json`..`ab5.json`). ELF
+  SHA-256 prefixes were taken from the files run, by the harness, not self-reported:
+  - stock: d4b2b9543e3a000b.
+  - base: 2a329008d434dcf0, main 4a73b796f.
+  - v1 (the sorter merges the threads' runs): 719ebb8408eb687c.
+  - v2 (the threads merge; the main thread copies the merged records into the sorter): 84cfe95474d4e2c8.
+  - v3 (the sorter holds the merged parts): b21d0e52cd20b96b.
+  - v3.1 (plain iterator for one part): 75415015ef913f30.
+  - v3.2 (frees on the merge's thread count): d30d4660a968dfdf, the landed code.
+
+  Workers requested: the default `parallel_workers`, min(available parallelism, 8) = 8. Observed with
+  perf in one v3.2 CREATE INDEX: 31 thread ids, which are the main thread, 7 walk helpers, 7 merge
+  helpers, 7 run-freeing helpers, 7 part-freeing helpers and the runtime's own. v3.1 showed 83, because
+  freeing the walk's up to 64 runs spawned up to 63 helpers one after another on the main thread
+  (19-28 ms).
+
+  Medians, wall / CPU s:
+
+  | run | stock | base | v1 | v2 | v3 | v3.1 | v3.2 |
+  |---|---|---|---|---|---|---|---|
+  | ab1 (load ~6) | 0.076 / 0.075 | 0.133 / 0.135 | 0.082 / 0.137 | — | — | — | — |
+  | ab2 (load ~9) | 0.075 / 0.074 | 0.134 / 0.136 | 0.080 / 0.137 | 0.075 / 0.158 | — | — | — |
+  | ab3 (load ~16) | 0.074 / 0.073 | 0.133 / 0.135 | — | 0.075 / 0.159 | 0.057 / 0.156 | — | — |
+  | ab4 (load ~9) | 0.075 / 0.074 | 0.134 / 0.136 | — | — | 0.060 / 0.161 | 0.060 / 0.159 | — |
+  | ab5 (load ~18) | 0.075 / 0.074 | 0.137 / 0.139 | — | — | — | 0.062 / 0.162 | 0.056 / 0.149 |
+
+  The statement alone, `.timer on`, 7 reps: CREATE INDEX takes 0.0640 s in stock, 0.1230 s in base and
+  0.0470 s in v3.2.
+- Attribution of v2's gap: perf of a symbolized v2, main thread.
+  - The walk took 3.4-12.3 ms and the merge 13.4-19.7 ms, both on the threads.
+  - Then on the main thread:
+    - freeing the emptied runs, 22-28 ms;
+    - copying the merged records into a fresh 26 MB Vec, 28.5-46.6 ms, mostly page faults;
+    - IdxBulkLoad, 47-60 ms;
+    - commit, the sorter's drop and the checkpoint, 60-87 ms.
+  - v3 removes the copy and both frees from the main thread.
+- Serial path, callgrind at `parallel_workers=1`, base vs candidate:
+  - v2: 1,141.5M vs 1,141.2M;
+  - v3: 1,141.6M vs 1,146.9M (+0.47%, from flattening the parts in IdxBulkLoad's two passes);
+  - v3.1: 1,141.5M vs 1,139.5M (-0.18%);
+  - v3.2: 1,141.5M vs 1,139.7M (-0.16%).
+- Prediction: x0.6-0.9 stock wall; serial Ir within 0.5%. Kill line: wall not below x1.0 stock, or CPU
+  over 2x the serial path. All met by v3.2.
+- What is still serial: IdxBulkLoad's order check and page build (187M Ir vs stock's 95M) and the commit
+  with its autocheckpoint.
+- Oracle: `crates/fsqlite-core/tests/bd_w4pr1_13_11_parallel_scan_oracle.rs`, with every answer compared
+  to stock 3.54.1 live:
+  - ten index shapes, at 1 and 8 workers: int, DESC, NOCASE, multi-column with DESC, REAL with integer
+    values, overflow text, ALTER ADD COLUMN defaults, the IPK, and UNIQUE (success and violation);
+  - REINDEX;
+  - stock's integrity_check on fsqlite's file;
+  - the parallel build's file byte-identical to the serial build's, apart from the file id;
+  - the serial-only shapes: expression, partial, VIRTUAL generated column, WITHOUT ROWID and explicit
+    transaction;
+  - an index built while another connection commits rows.
+
+  Unit tests:
+  - `run_parts_runs_each_part_once_and_keeps_part_order`;
+  - `merged_parts_concatenate_to_key_then_rowid_order`;
+  - `drop_parts_frees_every_part`;
+  - `test_idx_bulk_load_reads_presorted_parts_and_hands_them_to_the_per_row_path`;
+  - `refused_pages_fail_in_the_wal_and_the_database_file`;
+  - `test_snapshot_reader_refusing_own_writes_serves_only_unchanged_pages`.
+- Mutants, each caught:
+  - finish-sort tie-break reversed;
+  - runs reversed;
+  - refused-page check off in the reader;
+  - empty refused list in the pager;
+  - the schema-change staleness check off;
+  - heap sift picking the wrong child;
+  - merge without the rowid tie-break;
+  - no concatenation before the per-row path;
+  - no guard for freeing zero parts.
+- Retry condition: n/a (kept). Next on this row is a cheaper IdxBulkLoad page build, which the serial
+  path shares.
+
 ## 2026-12-14 - WIN (bd-w4pr1.13.11.3: an ungrouped aggregate over a join that scans its outer table and looks each row's inner row up by rowid runs on the parallel walk; scorecard rowid_lookups_200k 0.574 -> 0.0575 s, stock 3.54.1 live 0.335 s: x0.17 stock wall at x1.15 stock CPU; join_1M_to_pk_1000 0.270 -> 0.0320 s, stock 0.154 s: x0.21 wall at x1.22 CPU; v1 spent x3.9 stock CPU on the 1M join, removed in v2)
 
 - Target: the two largest read gaps on the user-shape scorecard (sc1213: rowid_lookups_200k +233 ms,

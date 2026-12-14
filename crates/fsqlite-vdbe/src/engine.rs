@@ -379,8 +379,9 @@ use crate::{
     },
     opcode_register_spans,
     parallel_aggregate::{
-        ParallelAggregatePlan, ParallelJoinAggregatePlan, ParallelTopNPlan, TableShape,
-        run_parallel_aggregate, run_parallel_join_aggregate, run_parallel_top_n,
+        ParallelAggregatePlan, ParallelIndexBuildPlan, ParallelJoinAggregatePlan, ParallelTopNPlan,
+        TableShape, run_parallel_aggregate, run_parallel_index_build, run_parallel_join_aggregate,
+        run_parallel_top_n,
     },
 };
 
@@ -2496,6 +2497,11 @@ struct SorterCursor {
     recorded_memory_only: bool,
     /// Sorted runs that have been spilled to disk.
     spill_runs: Vec<SpillRun>,
+    /// Records a parallel index build sorted on its threads
+    /// (bd-w4pr1.13.11.4), in parts that concatenate to the order `sort`
+    /// gives them, while `rows` is empty. Only `IdxBulkLoad` reads them where
+    /// they are; anything else reads them after `concat_presorted_parts`.
+    presorted_parts: Vec<Vec<SorterRow>>,
     /// Keep only the best N rows during insertion when ORDER BY is paired with
     /// LIMIT. Retained rows form a max-heap whose root is the current worst
     /// row, so candidate admission and replacement are O(log N).
@@ -2641,6 +2647,7 @@ impl SorterCursor {
             cx,
             recorded_memory_only: false,
             spill_runs: Vec::new(),
+            presorted_parts: Vec::new(),
             top_n_limit,
             next_source_sequence: 0,
             rows_sorted_total: 0,
@@ -3679,9 +3686,45 @@ impl SorterCursor {
         Ok(())
     }
 
+    /// Hand an empty sorter records already in the order `sort` gives them,
+    /// in `parts` that concatenate to that order (bd-w4pr1.13.11.4).
+    fn install_presorted_parts(&mut self, mut parts: Vec<Vec<SorterRow>>) {
+        debug_assert!(self.rows.is_empty() && self.spill_runs.is_empty());
+        parts.retain(|part| !part.is_empty());
+        // Rows that are records, as a sorter that never collects runs keeps.
+        self.runs = SorterRuns::Off;
+        self.presorted_parts = parts;
+    }
+
+    /// The sorted records `IdxBulkLoad` reads: the presorted parts, or the
+    /// rows of a sorter that has none.
+    fn sorted_record_parts(&self) -> Vec<&[SorterRow]> {
+        if self.presorted_parts.is_empty() {
+            vec![self.rows.as_slice()]
+        } else {
+            self.presorted_parts.iter().map(Vec::as_slice).collect()
+        }
+    }
+
+    /// Move the presorted parts into `rows`, positioned at the first, for a
+    /// reader other than `IdxBulkLoad`.
+    fn concat_presorted_parts(&mut self) {
+        if self.presorted_parts.is_empty() {
+            return;
+        }
+        let parts = std::mem::take(&mut self.presorted_parts);
+        self.rows = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        for part in parts {
+            self.rows.extend(part);
+        }
+        self.invalidate_output_row_cache();
+        self.position_at_first();
+    }
+
     /// Clear all rows and spill state (for `ResetSorter`).
     fn reset(&mut self) {
         self.rows.clear();
+        self.presorted_parts.clear();
         self.runs = if self.runs_allowed {
             SorterRuns::Undecided
         } else {
@@ -15171,6 +15214,27 @@ impl VdbeEngine {
         io.inner.txn.borrow().snapshot_page_reader()
     }
 
+    /// bd-w4pr1.13.11.4: a reader of the committed snapshot of the schema
+    /// change running this program's parallel index build, which has written
+    /// its catalog row and the index's root by now. The reader refuses every
+    /// page the transaction changed. That the transaction may carry an MVCC
+    /// concurrent context, whose read recording the threads bypass, is safe
+    /// here alone: a schema change's commit fails if any peer committed
+    /// after it began, so the index is only ever committed over the snapshot
+    /// it was built from, and a peer that began before it fails on its stale
+    /// schema. The connection lends workers to such a program only outside
+    /// an explicit transaction.
+    fn index_build_snapshot_reader(&self) -> Option<fsqlite_pager::SnapshotPageReader> {
+        if self.parallel_workers <= 1 {
+            return None;
+        }
+        let io = self.txn_page_io.as_ref()?;
+        io.inner
+            .txn
+            .borrow()
+            .snapshot_page_reader_refusing_own_writes()
+    }
+
     /// bd-w4pr1.13.11: run `plan`, the program's parallel aggregate, for the
     /// table cursor `cursor_id` its `OpenRead` just opened, on the lent
     /// transaction's committed snapshot. `Ok(Some(values))` holds the values
@@ -15430,6 +15494,147 @@ impl VdbeEngine {
             self.execute_sorter_insert(ops, insert)?;
         }
         Ok(true)
+    }
+
+    /// bd-w4pr1.13.11.4: run `plan`, the program's parallel index build, once
+    /// its `SorterOpen` has opened the sorter: build the index's records from
+    /// the lent transaction's committed snapshot and sort them on several
+    /// threads, then hand them to the sorter in that order as presorted
+    /// parts. `Ok(Some(addr))`: continue at `addr`, the `IdxBulkLoad` right
+    /// after the plan's `SorterSort` (which reads the parts where they are,
+    /// and concatenates them into the sorter's rows before it declines to
+    /// the per-row loop), or the `SorterSort` itself when the table has no
+    /// row. `Ok(None)` leaves the serial scan to run: the program (its
+    /// `SorterSort` followed by an `IdxBulkLoad` from the sorter), its table
+    /// cursor or its sorter
+    /// does not have the plan's shape, the transaction offers no snapshot
+    /// reader, a key's collation is not a builtin one or a builtin is
+    /// overridden, a hard heap limit is set (the serial sorter checks it as it
+    /// grows), the walk was stopped, or a page or record failed to read
+    /// (which the serial scan then reports itself).
+    fn try_parallel_index_build(
+        &mut self,
+        program: &VdbeProgram,
+        plan: &ParallelIndexBuildPlan,
+    ) -> Result<Option<usize>> {
+        let ops = program.ops();
+        let at = |addr: usize, opcode: Opcode| ops.get(addr).filter(|op| op.opcode == opcode);
+        let key_count = plan.columns.len();
+        let fits = at(plan.sorter_open_addr, Opcode::SorterOpen).is_some_and(|op| {
+            op.p1 == plan.sorter_cursor
+                && usize::try_from(op.p2).is_ok_and(|n| n == key_count)
+                && op.p3 == 0
+                && op.p5 == 0
+        }) && at(plan.sort_addr, Opcode::SorterSort)
+            .is_some_and(|op| op.p1 == plan.sorter_cursor)
+            && at(plan.sort_addr + 1, Opcode::IdxBulkLoad)
+                .is_some_and(|op| op.p1 != plan.sorter_cursor && op.p3 == plan.sorter_cursor);
+        if !fits
+            || key_count == 0
+            || self.text_encoding != TextEncoding::Utf8
+            || self
+                .temp_store_runtime
+                .hard_heap_limit_bytes()
+                .is_some_and(|limit| limit > 0)
+            || self.builtin_collations_overridden()
+        {
+            return Ok(None);
+        }
+        let Some(sorter) = self.sorters.get(&plan.sorter_cursor) else {
+            return Ok(None);
+        };
+        let builtin = |name: &str| {
+            ["BINARY", "NOCASE", "RTRIM"]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+        };
+        if !sorter.rows.is_empty()
+            || !sorter.spill_runs.is_empty()
+            || !sorter.presorted_parts.is_empty()
+            || sorter.top_n_limit.is_some()
+            || sorter.key_columns != key_count
+            || sorter.text_encoding != TextEncoding::Utf8
+            || sorter
+                .collations
+                .iter()
+                .flatten()
+                .any(|name| !builtin(name))
+        {
+            return Ok(None);
+        }
+        let orders = sorter.sort_key_orders.clone();
+        let collations = sorter.collations.clone();
+        let Some(reader) = self.index_build_snapshot_reader() else {
+            return Ok(None);
+        };
+        let workers = self.parallel_workers;
+        let parts = {
+            let Some((sc, btree, shape)) =
+                self.parallel_scan_table(plan.table_cursor, plan.table_root_page)
+            else {
+                return Ok(None);
+            };
+            if i64::from(btree.root_page().get()) != i64::from(plan.table_root_page) {
+                return Ok(None);
+            }
+            let cx = &sc.cx;
+            let first_descending = matches!(
+                orders.first(),
+                Some(SortKeyOrder::Desc | SortKeyOrder::DescNullsFirst)
+            );
+            // The sorter's order (compare_sorter_rows), comparing a lone
+            // INTEGER key as an integer.
+            let key_order = |lhs: &[SqliteValue], rhs: &[SqliteValue]| {
+                if key_count == 1
+                    && let (Some(SqliteValue::Integer(a)), Some(SqliteValue::Integer(b))) =
+                        (lhs.first(), rhs.first())
+                {
+                    let ord = a.cmp(b);
+                    return if first_descending { ord.reverse() } else { ord };
+                }
+                compare_sorter_rows(
+                    lhs,
+                    rhs,
+                    key_count,
+                    &orders,
+                    &collations,
+                    &BUILTIN_COLLATION_REGISTRY,
+                    TextEncoding::Utf8,
+                )
+            };
+            match run_parallel_index_build(
+                plan,
+                &shape,
+                &reader,
+                btree.root_page(),
+                btree.usable_size(),
+                workers,
+                &key_order,
+                &|entry| SorterRow {
+                    values: entry.values,
+                    blob: entry.blob,
+                    source_sequence: 0,
+                },
+                &|| cx.is_cancel_requested(),
+            ) {
+                Ok(Some(parts)) => parts,
+                Ok(None) | Err(_) => return Ok(None),
+            }
+        };
+        let rows: usize = parts.iter().map(Vec::len).sum();
+        if rows == 0 {
+            // SorterSort finds the sorter empty.
+            return Ok(Some(plan.sort_addr));
+        }
+        if self.collect_vdbe_metrics {
+            FSQLITE_SORT_ROWS_TOTAL.fetch_add(rows as u64, AtomicOrdering::Relaxed);
+        }
+        let Some(sorter) = self.sorters.get_mut(&plan.sorter_cursor) else {
+            return Ok(None);
+        };
+        sorter.install_presorted_parts(parts);
+        // The records are sorted already: past SorterSort to its IdxBulkLoad.
+        Ok(Some(plan.sort_addr + 1))
     }
 
     fn clear_storage_cursor_statement_state(sc: &mut StorageCursor) {
@@ -17024,6 +17229,39 @@ impl VdbeEngine {
         self.index_collations_for_root(root_page)
     }
 
+    /// `IdxBulkLoad` with P3 != P1: build the empty index under cursor P1
+    /// from the sorted rows of sorter P3 ([`Self::bulk_load_index_from_sorter`]).
+    /// `Ok(false)`: continue at P2, which inserts the rows one at a time.
+    ///
+    /// A parallel build's presorted parts (bd-w4pr1.13.11.4) are read where
+    /// they are. Only an index backfill holds them, and it halts after a
+    /// build, so they are freed then, on helper threads. Before the per-row
+    /// path they become the sorter's rows, positioned at the first.
+    async fn execute_idx_bulk_load(&mut self, op: &VdbeOp) -> Result<bool> {
+        let unique_key_columns = usize::from(op.p5);
+        if unique_key_columns > 0 {
+            self.constraint_failure_action = ConstraintFailureAction::from_oe(0);
+        }
+        let columns_label = match &op.p4 {
+            P4::Table(label) => label.as_str(),
+            _ => "",
+        };
+        let built = self
+            .bulk_load_index_from_sorter(op.p1, op.p3, unique_key_columns, columns_label)
+            .await?;
+        if let Some(sorter) = self.sorters.get_mut(&op.p3) {
+            if built {
+                crate::parallel_aggregate::drop_parts(
+                    std::mem::take(&mut sorter.presorted_parts),
+                    self.parallel_workers,
+                );
+            } else {
+                sorter.concat_presorted_parts();
+            }
+        }
+        Ok(built)
+    }
+
     /// `IdxBulkLoad`: build the empty index under `index_cursor_id` from the
     /// sorted rows of `sorter_cursor_id`.
     ///
@@ -17054,17 +17292,76 @@ impl VdbeEngine {
             return Ok(false);
         };
         let key_columns = sorter.key_columns;
+        let parts = sorter.sorted_record_parts();
+        let row_count: usize = parts.iter().map(|part| part.len()).sum();
         // A row standing for a run of records would be stored once; the
         // per-row path emits each record (bd-w4pr1.13.8, lever G3).
         if !sc.writable
             || !sorter.rows_are_records()
-            || sorter.rows.is_empty()
+            || row_count == 0
             || unique_key_columns > key_columns
             || !sc.cursor.index_root_is_empty_leaf(&sc.cx).await?
         {
             return Ok(false);
         }
+        // One part (the rows of every sort but a parallel index build's)
+        // keeps its own slice iterator: flattening costs a few instructions
+        // a row.
+        let built = match parts.as_slice() {
+            [rows] => {
+                Self::bulk_load_sorted_rows(
+                    sc,
+                    rows.iter(),
+                    row_count,
+                    key_columns,
+                    unique_key_columns,
+                    columns_label,
+                )
+                .await?
+            }
+            parts => {
+                Self::bulk_load_sorted_rows(
+                    sc,
+                    parts.iter().flat_map(|part| part.iter()),
+                    row_count,
+                    key_columns,
+                    unique_key_columns,
+                    columns_label,
+                )
+                .await?
+            }
+        };
+        if !built {
+            return Ok(false);
+        }
+        sc.last_rightmost_unique_index_prefix = None;
+        sc.last_rightmost_unique_index_position = None;
+        invalidate_storage_cursor_row_cache_with_reason(
+            sc,
+            collect_vdbe_metrics,
+            DecodeCacheInvalidationReason::WriteMutation,
+        );
+        if self.storage_cursor_memdb_count_shortcuts_safe {
+            self.mark_storage_table_dirty(index_cursor_id);
+        }
+        Ok(true)
+    }
 
+    /// The order check and page build of
+    /// [`Self::bulk_load_index_from_sorter`] over `rows`, `row_count`
+    /// sorter rows in sort order. `Ok(false)`: a row does not sort after its
+    /// predecessor, and nothing was written.
+    async fn bulk_load_sorted_rows<'r, I>(
+        sc: &mut StorageCursor,
+        rows: I,
+        row_count: usize,
+        key_columns: usize,
+        unique_key_columns: usize,
+        columns_label: &str,
+    ) -> Result<bool>
+    where
+        I: Iterator<Item = &'r SorterRow> + Clone,
+    {
         // The field after the sort keys, when it is an integer: the rowid of a
         // rowid table's index record. An integer-only read behind the UTF-8
         // gate above.
@@ -17079,7 +17376,7 @@ impl VdbeEngine {
         let mut previous: Option<&SorterRow> = None;
         // The previous row's rowid, when the pair before this one needed it.
         let mut previous_rowid: Option<i64> = None;
-        for (at, row) in sorter.rows.iter().enumerate() {
+        for (at, row) in rows.clone().enumerate() {
             observe_bulk_execution_cancellation(&sc.cx, at)?;
             if row.values.len() != key_columns {
                 return Ok(false);
@@ -17138,22 +17435,12 @@ impl VdbeEngine {
 
         let stored = sc
             .cursor
-            .index_bulk_load_sorted_keys(&sc.cx, sorter.rows.iter().map(|row| row.blob.as_slice()))
+            .index_bulk_load_sorted_keys(&sc.cx, rows.map(|row| row.blob.as_slice()))
             .await?;
-        if usize::try_from(stored).ok() != Some(sorter.rows.len()) {
+        if usize::try_from(stored).ok() != Some(row_count) {
             return Err(FrankenError::internal(
                 "index bulk load stored a different number of keys than the sorter holds",
             ));
-        }
-        sc.last_rightmost_unique_index_prefix = None;
-        sc.last_rightmost_unique_index_position = None;
-        invalidate_storage_cursor_row_cache_with_reason(
-            sc,
-            collect_vdbe_metrics,
-            DecodeCacheInvalidationReason::WriteMutation,
-        );
-        if self.storage_cursor_memdb_count_shortcuts_safe {
-            self.mark_storage_table_dirty(index_cursor_id);
         }
         Ok(true)
     }
@@ -20810,6 +21097,19 @@ impl VdbeEngine {
                     // A cursor id cannot be both table and sorter cursor.
                     self.cursors.remove(&cursor_id);
                     self.storage_cursors.clear_slot(&cursor_id);
+                    // bd-w4pr1.13.11.4: the index backfill scan that fills
+                    // this sorter, and its sort, may run on several threads
+                    // instead; on success the sorter holds its records
+                    // sorted and the program continues at its IdxBulkLoad.
+                    if self.parallel_workers > 1
+                        && let Some(plan) = program.parallel_index_build()
+                        && plan.sorter_open_addr == pc
+                        && plan.sorter_cursor == cursor_id
+                        && let Some(next) = self.try_parallel_index_build(program, plan)?
+                    {
+                        pc = next;
+                        continue;
+                    }
                     pc += 1;
                 }
 
@@ -24519,23 +24819,7 @@ impl VdbeEngine {
                 }
 
                 Opcode::IdxBulkLoad => {
-                    let unique_key_columns = usize::from(op.p5);
-                    if unique_key_columns > 0 {
-                        self.constraint_failure_action = ConstraintFailureAction::from_oe(0);
-                    }
-                    let columns_label = match &op.p4 {
-                        P4::Table(label) => label.as_str(),
-                        _ => "",
-                    };
-                    if self
-                        .bulk_load_index_from_sorter(
-                            op.p1,
-                            op.p3,
-                            unique_key_columns,
-                            columns_label,
-                        )
-                        .await?
-                    {
+                    if self.execute_idx_bulk_load(op).await? {
                         pc += 1;
                     } else {
                         #[allow(clippy::cast_sign_loss)]
@@ -36211,6 +36495,86 @@ mod tests {
             stored,
             idx_bulk_load_records(&[(None, 1), (None, 3), (Some(3), 2), (Some(4), 4)])
         );
+    }
+
+    /// bd-w4pr1.13.11.4: `IdxBulkLoad` builds the index from a parallel
+    /// build's presorted parts where they are, and frees them. When it
+    /// declines (here the parts are not in index order), the sorter's rows
+    /// become the parts' rows, in their order, positioned at the first, for
+    /// the per-row path; a handler that left them in the parts would hand
+    /// that path an empty sorter.
+    #[test]
+    fn test_idx_bulk_load_reads_presorted_parts_and_hands_them_to_the_per_row_path() {
+        let _guard = VDBE_OBSERVABILITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let in_order = [(10, 6), (30, 2), (30, 5), (50, 1), (90, 4)];
+        let out_of_order = [(50, 1), (30, 2), (90, 4), (10, 6), (30, 5)];
+        for (rows, expect_built) in [(in_order, true), (out_of_order, false)] {
+            let mut engine = VdbeEngine::new(16);
+            let mut db = MemDatabase::new();
+            let index_root = db.allocate_root_page();
+            engine.enable_storage_cursors(true);
+            engine.set_database(db);
+            engine.set_reject_mem_fallback(false);
+            assert!(
+                run_async(engine.open_storage_cursor(0, index_root, true))
+                    .expect("storage cursor open should not error"),
+                "index storage cursor should open"
+            );
+            let records = idx_bulk_load_records(&rows.map(|(key, rowid)| (Some(key), rowid)));
+            let sorter_row = |at: usize| SorterRow {
+                values: smallvec::smallvec![SqliteValue::Integer(i64::from(rows[at].0))],
+                blob: SorterBlob::from_slice(&records[at]),
+                source_sequence: 0,
+            };
+            let mut sorter = SorterCursor::new(1, vec![SortKeyOrder::Asc], Vec::new());
+            sorter.install_presorted_parts(vec![
+                vec![sorter_row(0), sorter_row(1)],
+                Vec::new(),
+                vec![sorter_row(2)],
+                vec![sorter_row(3), sorter_row(4)],
+            ]);
+            engine.sorters.insert(1, sorter);
+            let op = VdbeOp {
+                opcode: Opcode::IdxBulkLoad,
+                p1: 0,
+                p2: 0,
+                p3: 1,
+                p4: P4::None,
+                p5: 0,
+            };
+            let built = run_async(engine.execute_idx_bulk_load(&op)).expect("IdxBulkLoad");
+            assert_eq!(built, expect_built, "{rows:?}");
+
+            let sorter = engine.sorters.get(&1).expect("the sorter stays open");
+            assert!(sorter.presorted_parts.is_empty());
+            let sorter_blobs: Vec<Vec<u8>> =
+                sorter.rows.iter().map(|row| row.blob.to_vec()).collect();
+            let cursor = engine
+                .storage_cursors
+                .get_mut(&0)
+                .expect("index cursor should remain available");
+            let mut stored = Vec::new();
+            if run_async(cursor.cursor.first(&cursor.cx)).expect("index scan should start") {
+                loop {
+                    stored
+                        .push(run_async(cursor.cursor.payload(&cursor.cx)).expect("index payload"));
+                    if !run_async(cursor.cursor.next(&cursor.cx)).expect("index scan advance") {
+                        break;
+                    }
+                }
+            }
+            if expect_built {
+                assert_eq!(stored, records, "the index holds the parts in order");
+                assert!(sorter_blobs.is_empty(), "a build frees the parts");
+            } else {
+                assert!(stored.is_empty(), "a declined build writes nothing");
+                assert_eq!(sorter_blobs, records, "the per-row path reads every row");
+                let sorter = engine.sorters.get(&1).expect("the sorter stays open");
+                assert_eq!(sorter.position, Some(0), "positioned at the first row");
+            }
+        }
     }
 
     #[test]

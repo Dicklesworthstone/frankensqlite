@@ -31836,6 +31836,44 @@ where
         )
     }
 
+    /// The WAL case of [`TransactionHandle::snapshot_page_reader`] and
+    /// [`TransactionHandle::snapshot_page_reader_refusing_own_writes`], for a
+    /// transaction that already passed their checks: the captured snapshot
+    /// has an authoritative page index and the backend still pins exactly
+    /// it. Every lock is tried, never waited for: contention declines.
+    fn wal_snapshot_page_reader(&self) -> Option<crate::snapshot_reader::SnapshotPageReader> {
+        if self.journal_mode != JournalMode::Wal {
+            return None;
+        }
+        let captured = self.wal_conflict_snapshot?;
+        if captured.index_is_partial {
+            return None;
+        }
+        let frames = {
+            let backend = wal_backend_handle(&self.wal_backend).ok()?;
+            let guard = backend.try_read().ok()?;
+            guard.pinned_snapshot_frames()?
+        };
+        if frames.publication != captured {
+            return None;
+        }
+        let (db_file, db_mmap) = {
+            let guard = self.db_file.try_read().ok()?;
+            (guard.positional_reader()?, guard.read_only_mmap_view())
+        };
+        Some(
+            crate::snapshot_reader::SnapshotPageReader::new_with_cipher_and_mmap(
+                db_file,
+                Some(frames),
+                self.pool.page_size(),
+                self.published_db_size.get(),
+                self.page_cipher.clone(),
+                db_mmap,
+            )
+            .with_lifetime(self.shared_snapshot_reader_lifetime()),
+        )
+    }
+
     /// The expiry token every snapshot reader of this transaction shares.
     fn shared_snapshot_reader_lifetime(
         &self,
@@ -42771,36 +42809,49 @@ where
         if self.memory_db_bump_alloc {
             return self.memory_snapshot_page_reader();
         }
-        if self.journal_mode != JournalMode::Wal {
+        self.wal_snapshot_page_reader()
+    }
+
+    /// bd-w4pr1.13.11.4: the reader [`Self::snapshot_page_reader`] offers,
+    /// for a WAL-mode CONCURRENT or DEFERRED transaction that may have
+    /// written, refusing page 1 and every page in the transaction's write,
+    /// free, allocation, lease, reclaim, quarantine and rolled-back sets. Declined
+    /// whenever the transaction's view of an unchanged page could be
+    /// anything but its captured snapshot: a commit or rollback under way, a
+    /// recovery barrier, a truncation, a VACUUM image, or a whole-image
+    /// replacement.
+    fn snapshot_page_reader_refusing_own_writes(
+        &self,
+    ) -> Option<crate::snapshot_reader::SnapshotPageReader> {
+        if !matches!(
+            self.mode,
+            TransactionMode::Concurrent | TransactionMode::Deferred
+        ) || self.finished
+            || self.committed
+            || self.has_pending_recovery_barrier()
+            || self.identity_rollback_recovery_pending()
+            || self.truncated_db_size().is_some()
+            || self.vacuum_override_freelist.is_some()
+            || self.whole_image_replace
+            || self.memory_db_bump_alloc
+        {
             return None;
         }
-        let captured = self.wal_conflict_snapshot?;
-        if captured.index_is_partial {
-            return None;
-        }
-        let frames = {
-            let backend = wal_backend_handle(&self.wal_backend).ok()?;
-            let guard = backend.try_read().ok()?;
-            guard.pinned_snapshot_frames()?
-        };
-        if frames.publication != captured {
-            return None;
-        }
-        let (db_file, db_mmap) = {
-            let guard = self.db_file.try_read().ok()?;
-            (guard.positional_reader()?, guard.read_only_mmap_view())
-        };
-        Some(
-            crate::snapshot_reader::SnapshotPageReader::new_with_cipher_and_mmap(
-                db_file,
-                Some(frames),
-                self.pool.page_size(),
-                self.published_db_size.get(),
-                self.page_cipher.clone(),
-                db_mmap,
+        let refused: Vec<u32> = std::iter::once(1)
+            .chain(self.write_set.keys().map(|page| page.get()))
+            .chain(
+                self.freed_pages
+                    .iter()
+                    .chain(&self.allocated_from_eof)
+                    .chain(&self.allocated_from_freelist)
+                    .chain(&self.page_lease)
+                    .chain(&self.reclaimed_abandoned_reservations)
+                    .chain(&self.savepoint_quarantined_allocations)
+                    .chain(&self.rolled_back_pages)
+                    .map(|page| page.get()),
             )
-            .with_lifetime(self.shared_snapshot_reader_lifetime()),
-        )
+            .collect();
+        Some(self.wal_snapshot_page_reader()?.with_refused_pages(refused))
     }
 
     fn published_visible_commit_seq_hint(&self) -> Option<CommitSeq> {

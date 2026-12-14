@@ -454,6 +454,28 @@ impl ParallelWalk<'_> {
         NS: Fn() -> S + Sync,
         V: Fn(&mut W, &mut S, LeafPage<'_>) -> Result<bool> + Sync,
     {
+        self.run_finishing(split, new_scratch, new_state, visit, |_, _| Ok(()))
+    }
+
+    /// [`Self::run`], then `finish` on each run's state once its last leaf
+    /// is visited, on the thread that walked it (a run's rows sorted there
+    /// are sorted in parallel). An error from `finish` fails the walk as an
+    /// error from `visit` does.
+    pub fn run_finishing<W, S, NW, NS, V, F>(
+        &self,
+        split: &BtreeSplit,
+        new_scratch: NW,
+        new_state: NS,
+        visit: V,
+        finish: F,
+    ) -> Result<WalkOutcome<S>>
+    where
+        S: Send,
+        NW: Fn() -> W + Sync,
+        NS: Fn() -> S + Sync,
+        V: Fn(&mut W, &mut S, LeafPage<'_>) -> Result<bool> + Sync,
+        F: Fn(&mut W, &mut S) -> Result<()> + Sync,
+    {
         let wanted = split.threads_for(self.workers.max(1));
         if wanted <= 1 {
             record_walk(WalkRecord::Serial(SerialReason::SmallTree));
@@ -565,6 +587,13 @@ impl ParallelWalk<'_> {
                         }
                     }
                 }
+                if completed && let Err(error) = finish(&mut scratch, &mut state) {
+                    first_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_or_insert(error);
+                    completed = false;
+                }
                 if !completed {
                     halt.store(true, Ordering::Relaxed);
                     break;
@@ -637,6 +666,55 @@ impl ParallelWalk<'_> {
                 .collect(),
         ))
     }
+}
+
+/// Run `task` for every part `0..parts`; the results come back in part order.
+///
+/// The parts run on this thread and on as many helper threads (at most
+/// `parts - 1`) as the process's helper budget has left, taken without
+/// waiting; with none left, every part runs on this thread.
+pub fn run_parts<T, F>(parts: usize, task: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    if parts <= 1 {
+        return (0..parts).map(task).collect();
+    }
+    let helpers = HelperGrant::take(parts - 1);
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::with_capacity(parts));
+    let work = || {
+        loop {
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            if part >= parts {
+                break;
+            }
+            let result = task(part);
+            done.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((part, result));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers.0 {
+            // A thread the system refuses leaves its parts to the others.
+            if std::thread::Builder::new()
+                .name("fsqlite-parts".to_owned())
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
+    });
+    drop(helpers);
+    let mut done = done
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    done.sort_unstable_by_key(|(part, _)| *part);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Entries of the b-tree rooted at `root`, counted on up to `workers` threads.
@@ -1155,5 +1233,41 @@ mod tests {
         assert_eq!(parallel_helpers_in_use(), before + grant.0);
         drop(grant);
         assert_eq!(parallel_helpers_in_use(), before);
+    }
+
+    /// bd-w4pr1.13.11.4: `run_parts` runs every part exactly once, returns
+    /// the results in part order whichever thread ran each, and gives its
+    /// helpers back.
+    #[test]
+    fn run_parts_runs_each_part_once_and_keeps_part_order() {
+        // The order check bites only when helpers ran parts (later parts
+        // finish first): sibling tests can hold the budget, so try until a
+        // round had helpers.
+        let mut saw_helpers = false;
+        for _ in 0..50 {
+            for parts in [0_usize, 1, 2, 7, 64] {
+                let runs: Vec<AtomicUsize> = (0..parts).map(|_| AtomicUsize::new(0)).collect();
+                let results = run_parts(parts, |part| {
+                    runs[part].fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_micros(
+                        u64::try_from((parts - part) * 50).unwrap(),
+                    ));
+                    (part, std::thread::current().id())
+                });
+                let order: Vec<usize> = results.iter().map(|(part, _)| *part).collect();
+                assert_eq!(order, (0..parts).collect::<Vec<_>>(), "{parts} parts");
+                assert!(runs.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+                let threads: std::collections::HashSet<_> =
+                    results.iter().map(|(_, id)| *id).collect();
+                saw_helpers |= threads.len() > 1;
+            }
+            if saw_helpers {
+                break;
+            }
+        }
+        assert!(
+            saw_helpers || parallel_helper_budget() <= 1,
+            "no part ran on a helper"
+        );
     }
 }

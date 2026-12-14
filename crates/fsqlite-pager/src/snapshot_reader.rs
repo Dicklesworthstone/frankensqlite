@@ -146,6 +146,10 @@ struct SnapshotPages {
     db_size: u32,
     page_cipher: PageCipherSlot,
     lifetime: Option<Arc<SnapshotReaderLifetime>>,
+    /// Pages, sorted, this reader refuses to read: those its transaction
+    /// changed, whose snapshot image is not the one it sees
+    /// (bd-w4pr1.13.11.4). Empty for a transaction that changed nothing.
+    refused: Box<[u32]>,
 }
 
 impl SnapshotPages {
@@ -257,6 +261,7 @@ impl SnapshotPageReader {
                 db_size,
                 page_cipher,
                 lifetime: None,
+                refused: Box::default(),
             }),
         }
     }
@@ -282,6 +287,7 @@ impl SnapshotPageReader {
                 db_size,
                 page_cipher,
                 lifetime: None,
+                refused: Box::default(),
             }),
         }
     }
@@ -291,6 +297,18 @@ impl SnapshotPageReader {
         Arc::get_mut(&mut self.inner)
             .expect("snapshot reader has not been shared before attaching its lifetime")
             .lifetime = Some(lifetime);
+        self
+    }
+
+    /// Refuse every page in `pages`, before sharing: the pages a writing
+    /// transaction changed, whose committed image is not the one it reads
+    /// (bd-w4pr1.13.11.4).
+    pub(crate) fn with_refused_pages(mut self, mut pages: Vec<u32>) -> Self {
+        pages.sort_unstable();
+        pages.dedup();
+        Arc::get_mut(&mut self.inner)
+            .expect("snapshot reader has not been shared before refusing pages")
+            .refused = pages.into_boxed_slice();
         self
     }
 
@@ -390,6 +408,11 @@ impl SnapshotPageReader {
                     "page {pgno} is beyond the snapshot's {} pages",
                     pages.db_size
                 ),
+            });
+        }
+        if pages.refused.binary_search(&pgno).is_ok() {
+            return Err(FrankenError::BusySnapshot {
+                conflicting_pages: format!("page {pgno} was changed by the reading transaction"),
             });
         }
         if let Some(frames) = &pages.wal
@@ -675,6 +698,57 @@ mod tests {
         assert_eq!(page(4, &mut buf).unwrap(), vec![0; WAL_PAGE_SIZE]);
         // Page 5 is past the snapshot.
         assert!(page(5, &mut buf).is_err());
+    }
+
+    /// bd-w4pr1.13.11.4: a refused page fails whether its committed image is
+    /// a WAL frame or the database file, and its clones refuse it too; every
+    /// other page reads as it would without the list.
+    #[test]
+    fn refused_pages_fail_in_the_wal_and_the_database_file() {
+        let db: Vec<u8> = (1_u8..=3).flat_map(|fill| [fill; WAL_PAGE_SIZE]).collect();
+        let wal = wal_file(&[(2, 20)]);
+        let frames = WalSnapshotFrames {
+            publication: publication(Some(0)),
+            file: wal,
+            page_index: Arc::new(std::iter::once((2_u32, 0_usize)).collect::<WalPageIndex>()),
+        };
+        let reader = SnapshotPageReader::new(temp_file(&db), Some(frames), WAL_PAGE_SIZE, 3)
+            .with_refused_pages(vec![3, 2, 3]);
+        let clone = reader.clone();
+        let mut buf = reader.new_buffer();
+        for reader in [&reader, &clone] {
+            let page = |n: u32, buf: &mut SnapshotPageBuf| {
+                reader
+                    .read_page(PageNumber::new(n).unwrap(), buf)
+                    .map(<[u8]>::to_vec)
+            };
+            assert_eq!(page(1, &mut buf).unwrap(), vec![1; WAL_PAGE_SIZE]);
+            for refused in [2, 3] {
+                assert!(
+                    matches!(
+                        page(refused, &mut buf),
+                        Err(FrankenError::BusySnapshot { .. })
+                    ),
+                    "page {refused}"
+                );
+            }
+        }
+        // The control: without the list, both pages read.
+        let frames = WalSnapshotFrames {
+            publication: publication(Some(0)),
+            file: wal_file(&[(2, 20)]),
+            page_index: Arc::new(std::iter::once((2_u32, 0_usize)).collect::<WalPageIndex>()),
+        };
+        let reader = SnapshotPageReader::new(temp_file(&db), Some(frames), WAL_PAGE_SIZE, 3);
+        let mut buf = reader.new_buffer();
+        let two = reader
+            .read_page(PageNumber::new(2).unwrap(), &mut buf)
+            .unwrap();
+        assert_eq!(two, vec![20; WAL_PAGE_SIZE]);
+        let three = reader
+            .read_page(PageNumber::new(3).unwrap(), &mut buf)
+            .unwrap();
+        assert_eq!(three, vec![3; WAL_PAGE_SIZE]);
     }
 
     #[test]
