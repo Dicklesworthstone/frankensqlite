@@ -94,6 +94,34 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - KEPT, still a LOSS vs stock (bd-bjm5d: on a dedicated engine thread a positional transfer over 64 KiB now runs inline, so a 1 MiB WAL commit chunk no longer pays a whole-buffer copy and a blocking-pool hop; delete_14pct_300k x1.83 -> x1.75 stock, update_10pct_300k x1.56 -> x1.46; f31982cfd)
+
+- Target: the DELETE and UPDATE rows' commit. strace of DELETE FROM m WHERE id % 7 = 0 on a 300k-row table
+  showed 8 pwrite64 of 1,046,480 bytes (the WAL group commit's 1 MiB chunks) with a futex wait and a thread
+  start each; a page-fault profile put 7.9% of the statement's faults in UnixFile::write_tracked's `to_vec`.
+  `UnixFile` inlined a transfer only up to INLINE_IO_MAX_BYTES (64 KiB) and sent anything larger through
+  `spawn_blocking_io` with a copy of the buffer, even on a context carrying `blocking_io_inline_safe`, the
+  marker the CLI shell runtime and the AsyncConnection worker set because every operation is serialized on
+  their one thread (the caller waits for the pool thread anyway).
+- Change: `runs_inline(cx, len)` = `len <= 64 KiB || cx.blocking_io_inline_safe()` at the nine I/O dispatch
+  sites (read, write, the tracked and owned variants, the page batch). Unmarked contexts keep the bound and
+  the pooled path unchanged (bd-trfah's async-contract review applies to them).
+- Arms: csd, release-perf CLIs, tmpfs, governor performance, load 4.6-6. Base d9d07ff8000049db (38ae62fa4),
+  candidate 402ea6c7ad203312 (0a3897eff, no code change against 38ae62fa4, plus this change), stock 3.54.1
+  d4b2b9543e3a000b live. user-shape scorecard, ABBA x3 (`/data/tmp/fsq_work/pgo/scorecard_bjm5d.json`):
+  delete 0.065 -> 0.062 s (x1.83 -> x1.75), update 0.071 -> 0.067 s (x1.56 -> x1.46), A/A spreads of both
+  rows at most 3.2%; every other row within its A/A spread. 15 interleaved reps each on fresh copies of one
+  stock-built 300k-row database: delete 59.2 -> 56.0 ms (+5.5%, quartiles 58.3-61.4 vs 55.6-57.6), update
+  127.4 -> 124.4 ms (+2.4%, quartiles separate), autocommit_5k 163.2 -> 164.0 ms (-0.5%, quartiles overlap;
+  its writes are page-sized, unchanged code). The DELETE's syscalls: futex 35 -> 19 calls, clone3 9 -> 8,
+  page faults 6,468 -> 6,053.
+- Tests: inline_marker_runs_large_tracked_write_inline (a 1 MiB write_tracked is Ready with a Success token
+  on its first poll when marked, Pending when not); the hand mutant restoring the bare size check in
+  write_tracked fails it. fsqlite-vfs lib 557 passed / 2 ignored; clippy -D warnings clean.
+- Still owed on bd-bjm5d: the three-arm measurement and the scheduler-latency proof under induced slow I/O.
+- Retry / revisit: not a retry item. If a future change gives a marked thread another job to run while it
+  waits for I/O, the marker's meaning changes and every inline site, this one included, needs review.
+
 ## 2026-12-14 - KEPT, still a LOSS vs stock (bd-w4pr1.13.20.1: the checkpoint copy pass reads a run of consecutive WAL frames with one read and writes the run's consecutive pages with one write; delete_14pct_300k 0.069 / 0.070 -> 0.065 / 0.064 s, x1.96 / x1.95 -> x1.84 / x1.78 stock; update_10pct_300k 0.074 -> 0.070 s, x1.64 -> x1.55; DELETE statement 59.0 -> 56.0 ms vs stock 26.0 ms; stock 3.54.1 live)
 
 - Target: the autocheckpoint that every write row pays. On delete_14pct_300k (2026-12-14, stock live) the
