@@ -60,6 +60,11 @@ pub enum FrankenError {
     #[error("database disk image is malformed: {detail}")]
     DatabaseCorrupt { detail: String },
 
+    /// A virtual table reported corrupt backing storage (`SQLITE_CORRUPT_VTAB`).
+    /// Preserve the module's diagnostic, as SQLite's virtual-table API does.
+    #[error("{detail}")]
+    VirtualTableCorrupt { detail: String },
+
     /// Database file is not a valid SQLite database.
     #[error("file is not a database: '{path}'")]
     NotADatabase { path: PathBuf },
@@ -585,7 +590,9 @@ impl FrankenError {
             Self::DatabaseLocked { .. } | Self::MultiProcessContractViolation { .. } => {
                 ErrorCode::Busy
             }
-            Self::DatabaseCorrupt { .. } | Self::WalCorrupt { .. } => ErrorCode::Corrupt,
+            Self::DatabaseCorrupt { .. }
+            | Self::VirtualTableCorrupt { .. }
+            | Self::WalCorrupt { .. } => ErrorCode::Corrupt,
             Self::NotADatabase { .. } => ErrorCode::NotADb,
             // Refusing to open a newer on-disk format is an open failure
             // (SQLITE_CANTOPEN base); see `SQLITE_OPEN_NEWER_FORMAT` for the
@@ -788,6 +795,7 @@ impl FrankenError {
     /// - `BusySnapshot` → 517 (SQLITE_BUSY_SNAPSHOT = 5 | (2 << 8))
     pub const fn extended_error_code(&self) -> i32 {
         match self {
+            Self::VirtualTableCorrupt { .. } => 11 | (1 << 8), // SQLITE_CORRUPT_VTAB = 267
             Self::Busy => 5,                           // SQLITE_BUSY
             Self::BusyRecovery => 5 | (1 << 8),        // SQLITE_BUSY_RECOVERY = 261
             Self::BusySnapshot { .. } => 5 | (2 << 8), // SQLITE_BUSY_SNAPSHOT = 517
@@ -1067,6 +1075,19 @@ mod tests {
             FrankenError::BusyRecovery.extended_error_code(),
             busy_snapshot.extended_error_code()
         );
+    }
+
+    #[test]
+    fn virtual_table_corruption_preserves_module_diagnostic_and_code() {
+        let detail = "fts5: missing row 2 from content table 'main'.'docs'";
+        let error = FrankenError::VirtualTableCorrupt {
+            detail: detail.to_owned(),
+        };
+        assert_eq!(error.to_string(), detail);
+        assert_eq!(error.error_code(), ErrorCode::Corrupt);
+        assert_eq!(error.extended_error_code(), 267);
+        assert_eq!(error.extended_error_code() & 0xff, 11);
+        assert!(!error.is_transient());
     }
 
     #[test]
