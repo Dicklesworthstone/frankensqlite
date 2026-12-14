@@ -1888,7 +1888,8 @@ async fn index_built_in_parallel(f: &Connection, name: &str, create: &str) {
 /// - equal keys must stay in rowid order across the threads' runs, or the
 ///   bulk load declines (the opcode count catches it) or a b-tree is out
 ///   of order (stock's check catches it);
-/// - a REAL column's stored integers are REAL keys;
+/// - a REAL column's stored integer keys as that integer, as stock's CREATE
+///   INDEX keys it (bd-wbefq), on one thread and on eight;
 /// - a short row's key is its column's default;
 /// - a duplicate under a UNIQUE index fails as stock fails, and leaves no
 ///   index behind.

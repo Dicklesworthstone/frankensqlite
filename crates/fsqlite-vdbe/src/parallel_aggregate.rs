@@ -920,10 +920,16 @@ pub fn run_parallel_index_build<T: Send>(
         workers,
         stop,
     };
+    // A key reads its column as the record stores it, as the serial build's
+    // `ColumnStored` does: stock's CREATE INDEX keys a REAL column's stored
+    // integer as that integer (bd-wbefq).
     let sources: Vec<ColumnSource> = plan
         .columns
         .iter()
-        .map(|&column| ColumnSource::resolve(column, shape))
+        .map(|&column| match ColumnSource::resolve(column, shape) {
+            ColumnSource::Declared { idx, .. } => ColumnSource::Declared { idx, real: false },
+            ColumnSource::Rowid => ColumnSource::Rowid,
+        })
         .collect();
     let key_count = plan.columns.len();
     let outcome = walk.run_finishing(
