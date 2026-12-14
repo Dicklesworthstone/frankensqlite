@@ -44314,6 +44314,81 @@ where
         })
     }
 
+    /// One write for the rest of the run once this pass has written a page
+    /// (bd-w4pr1.13.20.1). Until then each page goes through
+    /// [`Self::write_page`] and its compare (GH #294), as do page 1 and the
+    /// pages of an encrypted database.
+    fn write_pages<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        first_page: PageNumber,
+        page_size: usize,
+        data: &'a [u8],
+    ) -> WalFuture<'a, ()> {
+        Box::pin(async move {
+            let (db_file, file_page_size) = {
+                let inner = self.inner.lock().map_err(|_| {
+                    FrankenError::internal("SimplePagerCheckpointWriter lock poisoned")
+                })?;
+                (Arc::clone(&inner.db_file), inner.page_size.as_usize())
+            };
+            if page_size != file_page_size || !data.len().is_multiple_of(page_size) {
+                return Err(FrankenError::internal(
+                    "checkpoint writes require complete page buffers",
+                ));
+            }
+            let mut page = first_page;
+            let mut rest = data;
+            while !rest.is_empty()
+                && (!self.dirty || page == PageNumber::ONE || self.page_cipher.is_enabled())
+            {
+                let (head, tail) = rest.split_at(page_size);
+                self.write_page(cx, page, head).await?;
+                rest = tail;
+                if !rest.is_empty() {
+                    page = page
+                        .get()
+                        .checked_add(1)
+                        .and_then(PageNumber::new)
+                        .ok_or_else(|| FrankenError::OutOfRange {
+                            what: "checkpoint page number".to_owned(),
+                            value: page.get().to_string(),
+                        })?;
+                }
+            }
+            if rest.is_empty() {
+                return Ok(());
+            }
+            let run = u32::try_from(rest.len() / page_size).map_err(|_| {
+                FrankenError::internal("checkpoint page run exceeds the page-number range")
+            })?;
+            let last = page
+                .get()
+                .checked_add(run - 1)
+                .ok_or_else(|| FrankenError::OutOfRange {
+                    what: "checkpoint page number".to_owned(),
+                    value: page.get().to_string(),
+                })?;
+            {
+                let db_file = shared_db_file_read(&db_file, cx).await?;
+                let offset = u64::from(page.get() - 1) * page_size as u64;
+                db_file.write(cx, rest, offset).await?;
+            }
+            {
+                let mut inner = self.inner.lock().map_err(|_| {
+                    FrankenError::internal("SimplePagerCheckpointWriter lock poisoned")
+                })?;
+                inner.db_size = inner.db_size.max(last);
+            }
+            for evicted in page.get()..=last {
+                if let Some(evicted) = PageNumber::new(evicted) {
+                    self.cache.evict(evicted);
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn truncate<'a>(&'a mut self, cx: &'a Cx, n_pages: u32) -> WalFuture<'a, ()> {
         Box::pin(async move {
             let (db_file, old_db_size, page_size) = {
@@ -59473,6 +59548,10 @@ mod tests {
         /// (bd-w4pr1.13.20, lever N2: the checkpoint read-back reads a run of
         /// pages with one read).
         db_reads: Arc<std::sync::Mutex<Vec<u64>>>,
+        /// Offset and length of every write to the main-DB file, in order
+        /// (bd-w4pr1.13.20.1: the checkpoint copy pass writes a run of pages
+        /// with one write).
+        db_writes: Arc<std::sync::Mutex<Vec<(u64, usize)>>>,
     }
 
     /// Encoding for `last_db_sync_request`: plain `sync` calls record
@@ -59497,6 +59576,7 @@ mod tests {
                 fail_next_sync: Arc::new(AtomicBool::new(false)),
                 last_db_sync_request: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 db_reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+                db_writes: Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
     }
@@ -59508,6 +59588,7 @@ mod tests {
         fail_next_sync: Arc<AtomicBool>,
         last_db_sync_request: Arc<std::sync::atomic::AtomicU8>,
         db_reads: Arc<std::sync::Mutex<Vec<u64>>>,
+        db_writes: Arc<std::sync::Mutex<Vec<(u64, usize)>>>,
     }
 
     impl Vfs for CheckpointFaultVfs {
@@ -59532,6 +59613,7 @@ mod tests {
                     fail_next_sync: Arc::clone(&self.fail_next_sync),
                     last_db_sync_request: Arc::clone(&self.last_db_sync_request),
                     db_reads: Arc::clone(&self.db_reads),
+                    db_writes: Arc::clone(&self.db_writes),
                 },
                 actual_flags,
             ))
@@ -59586,6 +59668,9 @@ mod tests {
                     return Err(FrankenError::internal(
                         "injected checkpoint db write failure",
                     ));
+                }
+                if self.is_main_db {
+                    self.db_writes.lock().unwrap().push((offset, buf.len()));
                 }
                 self.inner.write(cx, buf, offset).await
             }
@@ -59790,6 +59875,70 @@ mod tests {
                     .is_err(),
                 "a buffer that is not whole pages is refused"
             );
+        });
+    }
+
+    /// bd-w4pr1.13.20.1: the checkpoint copy pass hands over a run of pages.
+    /// Until the pass has changed a page, each page is compared first and an
+    /// unchanged one is not written (GH #294); the rest of the run then goes
+    /// out with one write, raises `db_size` and evicts the cached pages.
+    #[test]
+    fn test_checkpoint_write_pages_writes_the_rest_of_a_run_in_one_write() {
+        asupersync::test_utils::run_test(|| async {
+            use crate::traits::CheckpointPageWriter as _;
+            let cx = Cx::new();
+            let vfs = CheckpointFaultVfs::new();
+            let writes = Arc::clone(&vfs.db_writes);
+            let pager = SimplePager::open(vfs, Path::new("/ckpt-write-run.db"), PageSize::DEFAULT)
+                .await
+                .unwrap();
+            let page_size = PageSize::DEFAULT.as_usize();
+            let page = |n: u32| PageNumber::new(n).unwrap();
+            let fill = |n: u32| vec![u8::try_from(n).unwrap(); page_size];
+            let at = |n: u32| u64::from(n - 1) * u64::try_from(page_size).unwrap();
+            pager
+                .checkpoint_writer()
+                .write_page(&cx, page(2), &fill(2))
+                .await
+                .unwrap();
+            for n in [4, 5] {
+                pager.cache.insert_buffer(page(n), pager.pool.acquire().unwrap());
+            }
+            writes.lock().unwrap().clear();
+
+            // A fresh pass: page 2 is already on disk, page 3 is the first
+            // change, pages 4 and 5 follow it in one write.
+            let mut writer = pager.checkpoint_writer();
+            let run: Vec<u8> = (2..=5).flat_map(fill).collect();
+            writer.write_pages(&cx, page(2), page_size, &run).await.unwrap();
+            assert_eq!(
+                *writes.lock().unwrap(),
+                vec![(at(3), page_size), (at(4), 2 * page_size)],
+                "page 2 unchanged, page 3 compared and written, pages 4 and 5 in one write"
+            );
+            assert_eq!(pager.inner.lock().unwrap().db_size, 5);
+            assert!(!pager.cache.contains(page(4)), "page 4 evicted");
+            assert!(!pager.cache.contains(page(5)), "page 5 evicted");
+            let mut back = vec![0_u8; 4 * page_size];
+            assert_eq!(
+                writer
+                    .read_pages_if_supported(&cx, page(2), page_size, &mut back)
+                    .await
+                    .unwrap(),
+                Some(4 * page_size)
+            );
+            assert_eq!(back, run);
+
+            // A buffer that is not whole pages is refused before any write.
+            writes.lock().unwrap().clear();
+            assert!(
+                writer
+                    .write_pages(&cx, page(6), page_size, &run[..=page_size])
+                    .await
+                    .is_err()
+            );
+            assert!(writes.lock().unwrap().is_empty());
+            assert_eq!(pager.inner.lock().unwrap().db_size, 5);
         });
     }
 

@@ -191,12 +191,51 @@ fn checkpoint_integrity_rejects_replaced_generation_and_bad_resume_seed() {
     ));
 }
 
-/// Change the second source frame after the executor has written the first
-/// page. A separate MemoryVfs handle avoids borrowing the executing WalFile.
+/// Change a source frame once the executor has written the first page. A
+/// separate MemoryVfs handle avoids borrowing the executing WalFile. With
+/// `read_back` the target reads back as a real database file does.
 struct CheckpointSourceMutationTarget {
     inner: ReadbackTarget,
     peer: <MemoryVfs as Vfs>::File,
     replacement: Option<(u64, Vec<u8>)>,
+    read_back: bool,
+}
+
+/// `frame` with one payload bit flipped and its checksum recomputed from its
+/// predecessor's, so the changed frame is self-consistent, and its WAL offset.
+fn checkpoint_integrity_changed_frame(
+    wal: &WalFile<impl VfsFile>,
+    cx: &Cx,
+    frame: usize,
+) -> (u64, Vec<u8>) {
+    let start = crate::checksum::WAL_HEADER_SIZE + frame * wal.frame_size();
+    let mut replacement =
+        checkpoint_integrity_wal_bytes(wal, cx)[start..start + wal.frame_size()].to_vec();
+    replacement[crate::checksum::WAL_FRAME_HEADER_SIZE + 123] ^= 0x80;
+    // Even a newly self-consistent frame must not replace the preflight receipt.
+    let seed = wal
+        .read_frame_header(cx, frame - 1)
+        .expect("predecessor")
+        .checksum;
+    crate::checksum::write_wal_frame_checksum(
+        &mut replacement,
+        usize::try_from(PAGE_SIZE).expect("page size"),
+        seed,
+        wal.header().big_endian_checksum(),
+    )
+    .expect("recompute replacement checksum");
+    (u64::try_from(start).expect("offset"), replacement)
+}
+
+/// The database page `page` as `target` holds it.
+fn checkpoint_integrity_db_page(target: &ReadbackTarget, cx: &Cx, page: u32) -> Vec<u8> {
+    let mut bytes = vec![0; usize::try_from(PAGE_SIZE).expect("page size")];
+    let offset = u64::from(page - 1) * u64::from(PAGE_SIZE);
+    assert_eq!(
+        target.file.read(cx, &mut bytes, offset).wait().expect("read page"),
+        bytes.len()
+    );
+    bytes
 }
 
 impl CheckpointTarget for CheckpointSourceMutationTarget {
@@ -223,6 +262,19 @@ impl CheckpointTarget for CheckpointSourceMutationTarget {
         self.inner.sync_db(cx)
     }
 
+    fn read_page_if_supported<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        page: PageNumber,
+        buf: &'a mut [u8],
+    ) -> CheckpointTargetFuture<'a, Option<usize>> {
+        if self.read_back {
+            self.inner.read_page_if_supported(cx, page, buf)
+        } else {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
     fn publish_backfill<'a>(
         &'a mut self,
         cx: &'a Cx,
@@ -233,52 +285,143 @@ impl CheckpointTarget for CheckpointSourceMutationTarget {
     }
 }
 
+/// A WAL whose frames hold `pages` in order, the last frame committing.
+fn checkpoint_integrity_wal_of(
+    vfs: &MemoryVfs,
+    cx: &Cx,
+    pages: &[u32],
+) -> WalFile<<MemoryVfs as Vfs>::File> {
+    let mut wal = WalFile::create(cx, open_wal_file(vfs, cx), PAGE_SIZE, 0, test_salts())
+        .expect("create WAL");
+    for (frame, &page) in pages.iter().enumerate() {
+        let commit = if frame + 1 == pages.len() { pages.len() } else { 0 };
+        wal.append_frame(
+            cx,
+            page,
+            &sample_page(u8::try_from(frame).expect("frame fits u8")),
+            u32::try_from(commit).expect("commit size"),
+        )
+        .expect("append frame");
+    }
+    wal
+}
+
+fn checkpoint_integrity_truncate(
+    wal: &mut WalFile<<MemoryVfs as Vfs>::File>,
+    cx: &Cx,
+    target: &mut CheckpointSourceMutationTarget,
+) -> Result<CheckpointExecutionResult> {
+    let state = CheckpointState {
+        total_frames: u32::try_from(wal.frame_count()).expect("frames"),
+        backfilled_frames: 0,
+        oldest_reader_frame: None,
+    };
+    execute_checkpoint(cx, wal, CheckpointMode::Truncate, state, target).wait()
+}
+
+/// Pages 1 and 2 are copied as one run (bd-w4pr1.13.20.1): both frames are
+/// read and bound to their validated bytes before page 1 is written. Page 2's
+/// source then changes in the WAL. Page 2 is written with the validated bytes,
+/// never the changed ones. A target that reads back, as the database file
+/// does, then refuses publication and keeps the WAL: the read-back finds the
+/// source no longer matching what was validated. A source that changes before
+/// its run is read is refused before any write
+/// (`checkpoint_integrity_copy_pass_binds_a_rewritten_pages_last_frame`).
 #[test]
 fn checkpoint_integrity_copy_pass_is_bound_to_validated_source_bytes() {
+    for read_back in [false, true] {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut wal = checkpoint_integrity_wal_of(&vfs, &cx, &[1, 2]);
+        let mut target = CheckpointSourceMutationTarget {
+            inner: ReadbackTarget::new(&vfs, &cx),
+            peer: open_wal_file(&vfs, &cx),
+            replacement: Some(checkpoint_integrity_changed_frame(&wal, &cx, 1)),
+            read_back,
+        };
+        let result = checkpoint_integrity_truncate(&mut wal, &cx, &mut target);
+        assert_eq!(
+            target.inner.written_pages,
+            [1, 2].map(|page| PageNumber::new(page).expect("page")),
+            "read_back={read_back}"
+        );
+        assert_eq!(
+            checkpoint_integrity_db_page(&target.inner, &cx, 2),
+            sample_page(1),
+            "read_back={read_back}: page 2 must hold the validated bytes"
+        );
+        if read_back {
+            assert!(result.is_err(), "the read-back must refuse a changed source");
+            assert!(target.inner.published_prefixes.is_empty());
+            assert!(target.inner.truncate_to.is_some());
+            assert_eq!(wal.frame_count(), 2);
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+}
+
+/// bd-w4pr1.13.20.1: pages 2, 3 and 4 are copied as one run. Page 3's source
+/// changes after page 1 is written: the run's read finds it changed and none
+/// of the run's pages is written, page 2 included, although its own source is
+/// intact. Copying a run frame by frame would have written page 2 first.
+#[test]
+fn checkpoint_integrity_refuses_a_whole_run_whose_middle_source_changed() {
     let cx = test_cx();
     let vfs = MemoryVfs::new();
-    let mut wal = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
-        .expect("create WAL");
-    populate_wal(&mut wal, &cx, 2);
-    let mut replacement = checkpoint_integrity_wal_bytes(&wal, &cx)
-        [crate::checksum::WAL_HEADER_SIZE + wal.frame_size()..]
-        .to_vec();
-    replacement[crate::checksum::WAL_FRAME_HEADER_SIZE + 123] ^= 0x80;
-    // Even a newly self-consistent frame must not replace the preflight receipt.
-    let seed = wal.read_frame_header(&cx, 0).expect("predecessor").checksum;
-    crate::checksum::write_wal_frame_checksum(
-        &mut replacement,
-        usize::try_from(PAGE_SIZE).expect("page size"),
-        seed,
-        wal.header().big_endian_checksum(),
-    )
-    .expect("recompute replacement checksum");
+    let mut wal = checkpoint_integrity_wal_of(&vfs, &cx, &[1, 2, 2, 3, 4]);
     let mut target = CheckpointSourceMutationTarget {
         inner: ReadbackTarget::new(&vfs, &cx),
         peer: open_wal_file(&vfs, &cx),
-        replacement: Some((
-            u64::try_from(crate::checksum::WAL_HEADER_SIZE + wal.frame_size()).expect("offset"),
-            replacement,
-        )),
+        replacement: Some(checkpoint_integrity_changed_frame(&wal, &cx, 3)),
+        read_back: false,
     };
-    let error = execute_checkpoint(
-        &cx,
-        &mut wal,
-        CheckpointMode::Truncate,
-        CheckpointState {
-            total_frames: 2,
-            backfilled_frames: 0,
-            oldest_reader_frame: None,
-        },
-        &mut target,
-    )
-    .expect_err("copy pass must reject changed source before writing it");
+    let error = checkpoint_integrity_truncate(&mut wal, &cx, &mut target)
+        .expect_err("a run with a changed source must be refused");
     assert!(matches!(error, FrankenError::WalCorrupt { .. }));
     assert_eq!(target.inner.written_pages, vec![PageNumber::ONE]);
     assert!(target.inner.published_prefixes.is_empty());
     assert_eq!(target.inner.sync_count, 0);
-    assert!(target.inner.truncate_to.is_none());
-    assert_eq!(wal.frame_count(), 2);
+    assert_eq!(wal.frame_count(), 5);
+}
+
+/// bd-w4pr1.13.20.1: pages 1, 2 and 3 are copied as one run, read and bound
+/// to their validated bytes before page 1 is written. Page 3's source then
+/// changes in the WAL. Page 3 is written with the validated bytes, never the
+/// changed ones. A target that reads back (as the database file does) then
+/// refuses publication and keeps the WAL, because the read-back finds the
+/// source no longer matching what was validated.
+#[test]
+fn checkpoint_integrity_never_writes_a_source_changed_after_its_run_was_read() {
+    for read_back in [false, true] {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut wal = checkpoint_integrity_wal_of(&vfs, &cx, &[1, 2, 3]);
+        let mut target = CheckpointSourceMutationTarget {
+            inner: ReadbackTarget::new(&vfs, &cx),
+            peer: open_wal_file(&vfs, &cx),
+            replacement: Some(checkpoint_integrity_changed_frame(&wal, &cx, 2)),
+            read_back,
+        };
+        let result = checkpoint_integrity_truncate(&mut wal, &cx, &mut target);
+        assert_eq!(
+            target.inner.written_pages,
+            [1, 2, 3].map(|page| PageNumber::new(page).expect("page")),
+            "read_back={read_back}"
+        );
+        assert_eq!(
+            checkpoint_integrity_db_page(&target.inner, &cx, 3),
+            sample_page(2),
+            "read_back={read_back}: page 3 must hold the validated bytes"
+        );
+        if read_back {
+            assert!(result.is_err(), "the read-back must refuse a changed source");
+            assert!(target.inner.published_prefixes.is_empty());
+            assert_eq!(wal.frame_count(), 3);
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
 }
 
 #[test]
@@ -564,6 +707,7 @@ fn checkpoint_integrity_copy_pass_binds_a_rewritten_pages_last_frame() {
             u64::try_from(crate::checksum::WAL_HEADER_SIZE + 2 * wal.frame_size()).expect("offset"),
             replacement,
         )),
+        read_back: false,
     };
     let error = execute_checkpoint(
         &cx,
@@ -739,6 +883,7 @@ fn bd_ebcr6_frames_spanning_chunk_boundaries_are_verified_in_validation_and_read
                 .expect("offset"),
             replacement,
         )),
+        read_back: false,
     };
     let err = execute_checkpoint(&cx, &mut wal, CheckpointMode::Truncate, state, &mut target)
         .expect_err("mutated WAL frame across chunk boundary must be rejected before write");

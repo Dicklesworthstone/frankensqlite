@@ -2281,6 +2281,29 @@ pub trait CheckpointPageWriter: sealed::Sealed + Send {
         data: &'a [u8],
     ) -> WalFuture<'a, ()>;
 
+    /// Write `data.len() / page_size` consecutive pages starting at
+    /// `first_page`: a checkpoint copies a run of pages whose frames lie one
+    /// after another in the WAL (bd-w4pr1.13.20.1). The default writes page by
+    /// page through [`Self::write_page`].
+    fn write_pages<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        first_page: PageNumber,
+        page_size: usize,
+        data: &'a [u8],
+    ) -> WalFuture<'a, ()> {
+        Box::pin(async move {
+            for (page, chunk) in (first_page.get()..).zip(data.chunks(page_size)) {
+                let page_no = PageNumber::new(page).ok_or_else(|| FrankenError::OutOfRange {
+                    what: "checkpoint page number".to_owned(),
+                    value: page.to_string(),
+                })?;
+                self.write_page(cx, page_no, chunk).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// Truncate the database file to `n_pages` pages.
     fn truncate<'a>(&'a mut self, cx: &'a Cx, n_pages: u32) -> WalFuture<'a, ()>;
 

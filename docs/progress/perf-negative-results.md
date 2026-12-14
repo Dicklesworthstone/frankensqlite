@@ -94,6 +94,89 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - KEPT, still a LOSS vs stock (bd-w4pr1.13.20.1: the checkpoint copy pass reads a run of consecutive WAL frames with one read and writes the run's consecutive pages with one write; delete_14pct_300k 0.069 / 0.070 -> 0.065 / 0.064 s, x1.96 / x1.95 -> x1.84 / x1.78 stock; update_10pct_300k 0.074 -> 0.070 s, x1.64 -> x1.55; DELETE statement 59.0 -> 56.0 ms vs stock 26.0 ms; stock 3.54.1 live)
+
+- Target: the autocheckpoint that every write row pays. On delete_14pct_300k (2026-12-14, stock live) the
+  checkpoint cost fsqlite 13 ms and stock 5.5 ms (`PRAGMA wal_autocheckpoint=0` vs default). Its copy pass
+  made 2,252 `pread64` of one 4,120-byte frame and 2,250 `pwrite64` of one 4,096-byte page. The ledger's
+  bd-ebcr6 entry of 2026-12-05 names "batching consecutive DB `pwrite64` runs in `CheckpointPageWriter`" as
+  its retry condition. Touched:
+  - `crates/fsqlite-wal/src/checkpoint_executor_impl.rs`:
+    - The copy pass takes runs of sorted pages whose page numbers and WAL frame indices are both consecutive
+      (`checkpoint_copy_run`), at most 64 KiB of frames, and reads each run with `read_checkpoint_frame_run`.
+    - It checks every frame of the run (page number, salts, `binding.matches`) before any page of the run is
+      written. It hands the run's payloads to the new `CheckpointTarget::write_pages`, which defaults to
+      `write_page` per page.
+    - An injected mid-checkpoint crash at page k still leaves exactly pages 0..k written
+      (`checkpoint_copy_crash_point`).
+  - `crates/fsqlite-pager/src/{traits,pager}.rs`: `CheckpointPageWriter::write_pages`. The
+    `SimplePagerCheckpointWriter` override goes page by page through `write_page` (and its GH #294 compare)
+    until the pass has changed a page, and always for page 1 and an encrypted database. It then writes the
+    rest of the run with one write, raises `db_size` after the write (GH #194) and evicts each page.
+  - `crates/fsqlite-core/src/wal_adapter.rs`: `CheckpointTargetAdapterRef::write_pages` decrypts and writes
+    page by page under a page cipher and otherwise hands the run to the writer; `CheckpointResetTarget`
+    delegates.
+  - Validation, the durable syncs, the read-back and the reset are unchanged.
+- syscalls of the DELETE process (strace, same bytes in both arms: WAL reads 27.81 MB, db reads 18.46 MB,
+  db writes 9.22 MB):
+
+  | arm | 4,120-byte WAL reads | 4,096-byte db writes | large WAL reads | large db writes |
+  |---|---|---|---|---|
+  | base | 2,252 | 2,250 | 328 | 0 |
+  | candidate | 3 | 0 | 478 | 150 |
+
+- Arms: release-perf CLIs on thinkstation1, governor performance, 64 cores, load 10-13 from other sessions,
+  9 interleaved reps, every arm building its own database with the scorecard's MUT_SETUP
+  (`/data/tmp/fsq_work/pidx/ab.py`, results `ckpt_del_ab1.json`, `ckpt_del_ab2.json`, `ckpt_upd_ab1.json`).
+  ELF SHA-256 prefixes were taken by the harness from the files run, not self-reported: stock
+  d4b2b9543e3a000b; base e64ac03f1fa2cb18 (main 888bb4761, clean tree); candidate 9955c514b5905d02.
+
+  Medians, wall / CPU s, and the setup (300k-row bulk insert in one transaction, then its checkpoint):
+
+  | run | stock | base | candidate | setup stock / base / candidate |
+  |---|---|---|---|---|
+  | delete ab1 | 0.035 / 0.034 | 0.069 / 0.073 | 0.065 / 0.069 | 0.097 / 0.164 / 0.159 |
+  | delete ab2 | 0.036 / 0.035 | 0.070 / 0.074 | 0.064 / 0.069 | 0.097 / 0.162 / 0.161 |
+  | update ab1 | 0.045 / 0.044 | 0.074 / 0.084 | 0.070 / 0.080 | 0.096 / 0.164 / 0.159 |
+
+  The DELETE statement alone, `.timer on`, 9 reps: stock 26.0 ms, base 59.0 ms, candidate 56.0 ms.
+  Callgrind of the delete row's statements: base 322.30M Ir, candidate 319.91M (-0.74%).
+- Prediction: DELETE 4-7 ms less, about 4,000 fewer syscalls, Ir within 1%. Kill line: the DELETE not at
+  least 3% faster replicated, or any checkpoint integrity, durability or crash test failing. Met: 3 ms on
+  the statement (5.1%), 4-6 ms on the whole job twice; 4,349 fewer syscalls.
+- One test's assertion changed. `checkpoint_integrity_copy_pass_is_bound_to_validated_source_bytes` changed
+  frame 2 of a two-frame WAL after page 1 was written. It asserted that only page 1 was written, which
+  pinned a re-read of each frame just before its write. Pages 1 and 2 are now one run, read and bound to
+  their validated bytes before page 1 is written, so the change cannot reach the database. The test now
+  asserts:
+  - page 2 holds the validated bytes;
+  - with a target that reads back, as the database file does, the checkpoint refuses to publish and keeps
+    the WAL.
+
+  A source that changes before its run is read is still refused before any write:
+  `checkpoint_integrity_copy_pass_binds_a_rewritten_pages_last_frame` is unchanged. New tests:
+  - `checkpoint_integrity_refuses_a_whole_run_whose_middle_source_changed`: page 3 changes after page 1's
+    write, and none of the run 2-4 is written, page 2 included;
+  - `checkpoint_integrity_never_writes_a_source_changed_after_its_run_was_read`;
+  - `test_checkpoint_write_pages_writes_the_rest_of_a_run_in_one_write` (pager).
+- Mutants, each caught:
+  - runs ignoring page adjacency (`test_checkpoint_readback_runs_follow_consecutive_pages_and_frames`);
+  - the binding check dropped from the run (three tests);
+  - runs of one frame, that is the old per-frame copy (the three run tests);
+  - an injected crash writing the whole run (`mid_checkpoint_crash_produces_partial_backfill`);
+  - the pager writing a clean pass's run in one write, skipping the GH #294 compare;
+  - no eviction;
+  - no `db_size` raise.
+- Gates: clippy `-D warnings` on fsqlite-wal, fsqlite-pager and fsqlite-core, all targets; fsqlite-wal
+  1224 lib and every integration target; fsqlite-pager lib 1192 and its integration targets; fsqlite-core
+  lib 4312 and 25 WAL, checkpoint, recovery, encryption and crash-image targets.
+- What is left of the row's checkpoint gap: fsqlite reads 27.8 MB of WAL for 8.4 MB of frames (validation,
+  copy and read-back each read every frame) and reads the 8.4 MB of pages back. Stock reads the WAL once.
+  Dropping the read-back's WAL re-read changes what the read-back proves; that is the open
+  tamper-resistance question, not a lever to take alone. The rest of the DELETE gap is the statement
+  itself: about 1.8k Ir per deleted row vs stock's 390, and about 5,800 page faults vs 480.
+- Retry condition: n/a (kept).
+
 ## 2026-12-14 - WIN (bd-w4pr1.13.11.4: CREATE INDEX on a rowid table's plain columns builds, sorts and merges its records on the parallel walk; scorecard create_index_int_300k 0.137 -> 0.056 s, stock 3.54.1 live 0.075 s: x1.82 -> x0.74 stock wall at x2.00 stock CPU, 1.07x the serial path's CPU; v1 reached x1.06 and v2 x1.00 before the main thread's copy and frees of the merged records were removed)
 
 - Target: create_index_int_300k (sc1213, x1.76 stock). Callgrind of `CREATE INDEX m_a ON m(a)` on the

@@ -61,6 +61,31 @@ pub trait CheckpointTarget: Send {
         data: &'a [u8],
     ) -> CheckpointTargetFuture<'a, ()>;
 
+    /// Write `data.len() / page_size` consecutive pages starting at
+    /// `first_page`: the copy pass hands over a run of pages whose frames lie
+    /// one after another in the WAL (bd-w4pr1.13.20.1).
+    ///
+    /// The default writes page by page through [`Self::write_page`]; a target
+    /// over one file overrides it with a single write.
+    fn write_pages<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        first_page: PageNumber,
+        page_size: usize,
+        data: &'a [u8],
+    ) -> CheckpointTargetFuture<'a, ()> {
+        Box::pin(async move {
+            for (page, chunk) in (first_page.get()..).zip(data.chunks(page_size)) {
+                let page_no = PageNumber::new(page).ok_or_else(|| FrankenError::OutOfRange {
+                    what: "checkpoint page number".to_owned(),
+                    value: page.to_string(),
+                })?;
+                self.write_page(cx, page_no, chunk).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// Truncate the database file to exactly `n_pages` pages.
     fn truncate_db<'a>(&'a mut self, cx: &'a Cx, n_pages: u32) -> CheckpointTargetFuture<'a, ()>;
 
@@ -373,66 +398,63 @@ pub(super) async fn execute_checkpoint_with_options<F: VfsFile>(
                 .collect::<Result<Vec<CheckpointBoundExpectation>>>()?;
             sorted_pages.sort_unstable_by_key(|expected| expected.page.get());
 
+            // bd-w4pr1.13.20.1: pages whose frames lie one after another in the
+            // WAL are copied as a run, read with one read and written with one
+            // write, instead of one syscall per frame and one per page.
             let frame_size = wal.frame_size();
+            let page_size = wal.page_size();
             let expected_salts = wal.header().salts;
-            if chunk_buf.len() < frame_size {
-                if chunk_buf.capacity() < frame_size {
-                    chunk_buf.reserve_exact(frame_size - chunk_buf.len());
-                }
-                chunk_buf.resize(frame_size, 0);
-            }
-            let frame_buf = &mut chunk_buf[..frame_size];
-            for (fault_page_idx, expected) in sorted_pages.into_iter().enumerate() {
-                let page_no = expected.page;
-                let frame_idx = expected.frame_index;
-                #[cfg(not(any(test, feature = "fault-injection")))]
-                let _ = fault_page_idx;
+            let max_run = (validation::CHECKPOINT_INLINE_READ_BYTES / frame_size).max(1);
+            grow_checkpoint_scratch(&mut chunk_buf, max_run * frame_size);
+            grow_checkpoint_scratch(&mut readback_buf, max_run * page_size);
+            let mut copied = 0_usize;
+            while copied < sorted_pages.len() {
+                let run = checkpoint_copy_run(&sorted_pages[copied..], max_run);
+                let run_pages = &sorted_pages[copied..copied + run];
                 #[cfg(any(test, feature = "fault-injection"))]
-                {
-                    if fault_page_idx > 0 {
-                        crate::fault_hooks::maybe_inject_crash_at(
-                            crate::fault_hooks::CrashBoundary::MidCheckpoint,
-                            &format!("page_idx={fault_page_idx} page_no={}", page_no.get()),
-                        )?;
+                let (take, injected) = checkpoint_copy_crash_point(copied, run_pages);
+                #[cfg(not(any(test, feature = "fault-injection")))]
+                let (take, injected): (usize, Result<()>) = (run, Ok(()));
+                if take > 0 {
+                    let frames = &mut chunk_buf[..take * frame_size];
+                    read_checkpoint_frame_run(wal, cx, run_pages[0].frame_index, take, frames)
+                        .await?;
+                    let pages = &mut readback_buf[..take * page_size];
+                    // Every frame of the run is bound to the bytes validated in
+                    // pass 1 (its 64-bit WAL checksum and full-frame 128-bit
+                    // digest) before any page of the run is written.
+                    for ((expected, frame), page) in run_pages[..take]
+                        .iter()
+                        .zip(frames.chunks_exact(frame_size))
+                        .zip(pages.chunks_exact_mut(page_size))
+                    {
+                        let header = WalFrameHeader::from_bytes(&frame[..WAL_FRAME_HEADER_SIZE])?;
+                        if header.page_number != expected.page.get()
+                            || header.salts != expected_salts
+                            || !expected.binding.matches(&header, frame)
+                        {
+                            return Err(FrankenError::WalCorrupt {
+                                detail: "checkpoint source changed after validation; database \
+                                         write refused"
+                                    .to_owned(),
+                            });
+                        }
+                        page.copy_from_slice(&frame[WAL_FRAME_HEADER_SIZE..]);
                     }
+                    target
+                        .write_pages(cx, run_pages[0].page, page_size, pages)
+                        .await?;
+                    debug!(
+                        first_frame = run_pages[0].frame_index,
+                        first_page = run_pages[0].page.get(),
+                        pages = take,
+                        "checkpoint: pages backfilled"
+                    );
                 }
-
-                // Read the frame directly into the reused scratch buffer without
-                // `read_frame_into`'s redundant rolling checksum re-computation;
-                // `expected.binding.matches` verifies both the validated 64-bit
-                // WAL checksum and the full-frame 128-bit digest before writing.
-                let bytes_read = wal
-                    .file()
-                    .read_fully(cx, frame_buf, wal.frame_offset(frame_idx))
-                    .await?;
-                if bytes_read < frame_size {
-                    return Err(FrankenError::WalCorrupt {
-                        detail: format!(
-                            "short checkpoint read at frame {frame_idx}: got {bytes_read}, need {frame_size}"
-                        ),
-                    });
-                }
-                let header = WalFrameHeader::from_bytes(&frame_buf[..WAL_FRAME_HEADER_SIZE])?;
-                if header.page_number != page_no.get()
-                    || header.salts != expected_salts
-                    || !expected.binding.matches(&header, frame_buf)
-                {
-                    return Err(FrankenError::WalCorrupt {
-                        detail:
-                            "checkpoint source changed after validation; database write refused"
-                                .to_owned(),
-                    });
-                }
-                let page_data = &frame_buf[WAL_FRAME_HEADER_SIZE..];
-                target.write_page(cx, page_no, page_data).await?;
-                expected_pages.push(expected);
-
-                debug!(
-                    frame_idx,
-                    page_number = page_no.get(),
-                    "checkpoint: page backfilled"
-                );
+                injected?;
+                copied += run;
             }
+            expected_pages = sorted_pages;
 
             // Sync database after all frame writes.
             target.sync_db(cx).await?;
@@ -695,6 +717,61 @@ async fn require_checkpoint_pages_match<F: VfsFile>(
                 ),
             })
         }
+    }
+}
+
+/// How many entries at the head of `pages` the copy pass copies as one run:
+/// their pages follow one another in the database and their source frames
+/// follow one another in the WAL. At most `max` (bd-w4pr1.13.20.1).
+fn checkpoint_copy_run(pages: &[CheckpointBoundExpectation], max: usize) -> usize {
+    let Some(first) = pages.first() else {
+        return 0;
+    };
+    let mut run = 1;
+    while run < max.min(pages.len())
+        && pages[run].frame_index == first.frame_index + run
+        && pages[run]
+            .page
+            .get()
+            .checked_sub(first.page.get())
+            .and_then(|distance| usize::try_from(distance).ok())
+            == Some(run)
+    {
+        run += 1;
+    }
+    run
+}
+
+/// The pages of a copy run, starting at overall page index `copied`, to write
+/// before an injected crash, and that crash: a crash injected at page k leaves
+/// exactly pages 0..k written, as when every page was copied on its own.
+#[cfg(any(test, feature = "fault-injection"))]
+fn checkpoint_copy_crash_point(
+    copied: usize,
+    run_pages: &[CheckpointBoundExpectation],
+) -> (usize, Result<()>) {
+    for (offset, expected) in run_pages.iter().enumerate() {
+        let page_idx = copied + offset;
+        if page_idx > 0
+            && let Err(error) = crate::fault_hooks::maybe_inject_crash_at(
+                crate::fault_hooks::CrashBoundary::MidCheckpoint,
+                &format!("page_idx={page_idx} page_no={}", expected.page.get()),
+            )
+        {
+            return (offset, Err(error));
+        }
+    }
+    (run_pages.len(), Ok(()))
+}
+
+/// Grow a reused checkpoint scratch buffer to at least `len` bytes without
+/// the doubling a plain `resize` may reserve.
+fn grow_checkpoint_scratch(buf: &mut Vec<u8>, len: usize) {
+    if buf.len() < len {
+        if buf.capacity() < len {
+            buf.reserve_exact(len - buf.len());
+        }
+        buf.resize(len, 0);
     }
 }
 

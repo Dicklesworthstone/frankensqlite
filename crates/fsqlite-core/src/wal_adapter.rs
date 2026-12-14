@@ -10040,6 +10040,32 @@ impl CheckpointTarget for CheckpointTargetAdapterRef<'_> {
         })
     }
 
+    /// bd-w4pr1.13.20.1: the writer writes a run of plaintext pages at once;
+    /// an encrypted run is decrypted and written page by page.
+    fn write_pages<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        first_page: PageNumber,
+        page_size: usize,
+        data: &'a [u8],
+    ) -> CheckpointTargetFuture<'a, ()> {
+        if self.page_cipher.is_enabled() {
+            Box::pin(async move {
+                for (page, chunk) in (first_page.get()..).zip(data.chunks(page_size)) {
+                    let page_no =
+                        PageNumber::new(page).ok_or_else(|| FrankenError::OutOfRange {
+                            what: "checkpoint page number".to_owned(),
+                            value: page.to_string(),
+                        })?;
+                    self.write_page(cx, page_no, chunk).await?;
+                }
+                Ok(())
+            })
+        } else {
+            self.writer.write_pages(cx, first_page, page_size, data)
+        }
+    }
+
     fn truncate_db<'a>(&'a mut self, cx: &'a Cx, n_pages: u32) -> CheckpointTargetFuture<'a, ()> {
         Box::pin(async move { self.writer.truncate(cx, n_pages).await })
     }
@@ -10110,6 +10136,9 @@ impl<F: VfsFile> CheckpointTarget for CheckpointResetTarget<'_, '_, F> {
 
     fn write_page<'a>(&'a mut self, cx: &'a Cx, page_no: PageNumber, data: &'a [u8]) -> CheckpointTargetFuture<'a, ()> {
         self.delegate.write_page(cx, page_no, data)
+    }
+    fn write_pages<'a>(&'a mut self, cx: &'a Cx, first_page: PageNumber, page_size: usize, data: &'a [u8]) -> CheckpointTargetFuture<'a, ()> {
+        self.delegate.write_pages(cx, first_page, page_size, data)
     }
     fn truncate_db<'a>(&'a mut self, cx: &'a Cx, pages: u32) -> CheckpointTargetFuture<'a, ()> {
         self.delegate.truncate_db(cx, pages)
