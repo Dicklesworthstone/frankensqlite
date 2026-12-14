@@ -1148,6 +1148,14 @@ fn index_entry(row: &mut Row<'_>, key_count: usize, record: &mut Vec<u8>) -> Res
 /// most `limit` rows whose root is the row a better one replaces. A full
 /// heap compares the root with the row's keys alone, decoding no more of
 /// them than it must, and builds the row's values only to keep it.
+///
+/// A row that replaces the root takes over the root's value buffer instead
+/// of allocating its own. When the scan meets the rows in the sort order's
+/// reverse (`ORDER BY created DESC LIMIT n` over rows inserted oldest
+/// first), nearly every row replaces the root, and an allocation and a free
+/// per row on each worker serialized the workers on the allocator's lock
+/// where it has one global lock (musl's, in the static Linux release
+/// binary: 23x the glibc build on the user-shape top-N row).
 fn offer_row(
     plan: &ParallelTopNPlan,
     limit: usize,
@@ -1169,7 +1177,16 @@ fn offer_row(
             return Ok(true);
         }
     }
-    let mut values = Vec::with_capacity(plan.record.len());
+    let replace_root = heap.len() == limit;
+    let mut values = if replace_root {
+        let mut reused = std::mem::take(&mut heap[0].values);
+        reused.clear();
+        reused
+    } else {
+        Vec::with_capacity(plan.record.len())
+    };
+    // A decode error leaves the root without values; the error ends the
+    // walk, which drops every run's heap.
     for &column in &plan.record {
         let cell = row.cell(column)?;
         values.push(row.with_value(column, cell, SqliteValue::clone));
@@ -1179,7 +1196,7 @@ fn offer_row(
         values,
     };
     let greater = |a: &KeptRow, b: &KeptRow| kept_order(plan.key_count, key_order, a, b) == Ordering::Greater;
-    if heap.len() == limit {
+    if replace_root {
         // Replace the root and sift it down.
         heap[0] = offered;
         let mut at = 0;
