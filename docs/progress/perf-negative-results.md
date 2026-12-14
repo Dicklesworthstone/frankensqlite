@@ -94,6 +94,30 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - KEPT, still a LOSS vs stock (bd-0m430: the CLI shell's asupersync runtime starts with small storage, storage_bounds(16, 4, 16, 64), instead of the default 4,096-event trace ring and worker-scaled tables; a one-statement invocation 4.44 -> 3.25 ms, stock 2.13 ms; open x1.45 -> x1.27 stock; 7b4eaa5af)
+
+- Target: process startup, which every CLI invocation and every scorecard row pays. `SELECT 1;` on an existing
+  file database: fsqlite 4.44 ms, stock 2.13 ms; user instructions 2.21M vs 1.43M, kernel 7.56M vs 3.09M,
+  page faults 663 vs 222. perf record -e page-faults put ~10% of faults in the runtime build
+  (Runtime::with_config_and_platform_snapshot_and_storage, ThreeLaneScheduler::new_with_options_task_table_and_handles);
+  the change saved 75 faults but 2.2M kernel instructions, likely zeroing of huge-page-backed allocations.
+- Change: `shell_runtime_builder` adds `RuntimeStorageBounds::new(16, 4, 16, 64)`. Initial capacities, not caps;
+  the 64-event diagnostic trace ring is read by nothing in fsqlite (no trace_snapshot caller). Every other
+  RuntimeBuilder in the workspace is in tests.
+- Arms: csd, glibc release-perf CLIs, tmpfs, governor performance. Base 402ea6c7ad203312 (f31982cfd^ tree +
+  bd-bjm5d), candidate 83b4fce9d181d76f, stock 3.54.1 d4b2b9543e3a000b live. 200 interleaved runs each:
+  4.442 -> 3.249 ms median (quartiles 4.28-4.66 vs 3.11-3.39), stock 2.127 ms; syscalls 279 -> 277. User-shape
+  scorecard ABBA x3 (`/data/tmp/fsq_work/pgo/scorecard_rtsmall.json`, load 7-8): open x1.45 -> x1.27, rows of
+  5-20 ms about 1 ms faster each (join_no_index +9.1%, count_star +9.5%, txn_1000x10_rows +6.0%), every row
+  within its A/A spread, no wrong answer.
+- Tests: test_shell_runtime_starts_small_and_grows (64-event ring; 64 concurrent tasks on a 16-slot initial
+  table); fsqlite-cli bin 107 passed; clippy clean.
+- Still on bd-0m430: the builtin function registry build (938k Ir, 31% of a one-statement run's user
+  instructions; five parallel HashMaps per scalar, growing by rehash, about 40% of its hashing) and PIE
+  relocation (17,161 relative relocations, 14% of faults; changing it touches hardening or the glibc floor,
+  owner territory).
+- Retry / revisit: if the shell starts running many concurrent tasks, the tables grow once; no retry needed.
+
 ## 2026-12-14 - KEPT, still a LOSS vs stock (bd-bjm5d: on a dedicated engine thread a positional transfer over 64 KiB now runs inline, so a 1 MiB WAL commit chunk no longer pays a whole-buffer copy and a blocking-pool hop; delete_14pct_300k x1.83 -> x1.75 stock, update_10pct_300k x1.56 -> x1.46; f31982cfd)
 
 - Target: the DELETE and UPDATE rows' commit. strace of DELETE FROM m WHERE id % 7 = 0 on a 300k-row table
