@@ -351,7 +351,8 @@ use fsqlite_types::opcode::{
 use fsqlite_types::record::{
     ColumnOffset, PrecomputedSerialTypeKind, RecordProfileScope, enter_record_profile_scope,
     parse_record, parse_record_into_with_encoding, parse_record_with_encoding,
-    record_iter_with_precomputed_header_exact_size,
+    real_affinity_stored_integer, record_iter_with_precomputed_header_exact_size,
+    serialize_record_iter_into_with_real_columns,
     serialize_record_iter_with_precomputed_header_into,
     serialize_record_iter_with_precomputed_header_into_slice, simd_serialize_integer_record,
 };
@@ -21355,6 +21356,24 @@ impl VdbeEngine {
                     pc += 1;
                 }
 
+                Opcode::ColumnStored => {
+                    // `Column` as the record stores the value (bd-wbefq): with
+                    // the cursor's REAL-affinity flags set aside, a REAL
+                    // column's stored integer stays an integer.
+                    let cursor_id = op.p1;
+                    let col_idx = op.p2 as usize;
+                    let real_columns = self
+                        .storage_cursors
+                        .get_mut(&cursor_id)
+                        .and_then(|cursor| cursor.real_columns.take());
+                    let val = lean_future(|| self.cursor_column(cursor_id, col_idx)).await;
+                    if let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) {
+                        cursor.real_columns = real_columns;
+                    }
+                    self.set_reg_fast(op.p3, val?);
+                    pc += 1;
+                }
+
                 Opcode::Rowid => {
                     // Get rowid from cursor p1 into register p2.
                     let cursor_id = op.p1;
@@ -29242,7 +29261,12 @@ impl VdbeEngine {
         values
     }
 
-    fn apply_make_record_null_placeholders(values: &mut [SqliteValue], record_p4: &P4) {
+    /// Turn a compiled simple INSERT's row values into the values its record
+    /// stores, as `MakeRecord` with `record_p4` would: NULL for the rowid
+    /// alias placeholder, and the integer SQLite stores for an integral real
+    /// of a REAL-affinity column (bd-wbefq). The values feed only the record.
+    /// A precomputed header's `RealOrNull` slot stores that integer itself.
+    fn apply_make_record_stored_values(values: &mut [SqliteValue], record_p4: &P4) {
         match record_p4 {
             P4::PrecomputedHeader(header) if header.column_count() == values.len() => {
                 for (value, slot) in values.iter_mut().zip(&header.slots) {
@@ -29255,6 +29279,10 @@ impl VdbeEngine {
                 for (value, affinity) in values.iter_mut().zip(affinity.bytes()) {
                     if affinity == b'X' {
                         *value = SqliteValue::Null;
+                    } else if matches!(affinity, b'E' | b'e')
+                        && let Some(integer) = real_affinity_stored_integer(value)
+                    {
+                        *value = SqliteValue::Integer(integer);
                     }
                 }
             }
@@ -29300,7 +29328,7 @@ impl VdbeEngine {
             collect_vdbe_metrics,
             template.affinity.as_deref(),
         );
-        Self::apply_make_record_null_placeholders(&mut values, &template.record_p4);
+        Self::apply_make_record_stored_values(&mut values, &template.record_p4);
         let concurrent_allocator = self.concurrent_rowid_allocator.clone();
         let concurrent_schema_epoch = self.concurrent_rowid_schema_epoch;
         let concurrent_rowid_session_id = self.concurrent_rowid_session_id;
@@ -29675,9 +29703,24 @@ impl VdbeEngine {
         // used. Route to the cold encoding-aware helper. The UTF-8 hot path
         // (the overwhelming default) is byte-for-byte unchanged.
         if !matches!(self.text_encoding, TextEncoding::Utf8) {
-            self.serialize_record_from_register_range_encoded(first_reg, n_cols, p4, rec_buf);
+            // bd-wbefq: the integers REAL-affinity columns store are gathered
+            // first on this cold path.
+            let stored = self.make_record_real_affinity_integers(first_reg, n_cols, p4);
+            if stored.is_empty() {
+                self.serialize_record_from_register_range_encoded(first_reg, n_cols, p4, rec_buf);
+            } else {
+                self.serialize_record_with_real_affinity_integers(
+                    first_reg, n_cols, p4, &stored, rec_buf,
+                );
+            }
             return;
         }
+        // bd-wbefq: a table row stores an integral real of a REAL-affinity
+        // column (affinity `E`, a STRICT `RealOrNull` slot) as the integer
+        // SQLite stores, while the registers keep their reals. The record
+        // writers lay such a value out with its integer serial type: the
+        // precomputed header's `RealOrNull` slot does so itself, and the
+        // generic writer is told which columns are REAL.
         match p4 {
             P4::PrecomputedHeader(header) if header.column_count() == n_cols => {
                 let null_placeholder = SqliteValue::Null;
@@ -29704,7 +29747,15 @@ impl VdbeEngine {
                         rec_buf,
                     )
                 {
-                    fsqlite_types::record::serialize_record_iter_into(make_iter(), rec_buf);
+                    serialize_record_iter_into_with_real_columns(
+                        make_iter(),
+                        |column| {
+                            header.slots.get(column).is_some_and(|slot| {
+                                slot.kind == PrecomputedSerialTypeKind::RealOrNull
+                            })
+                        },
+                        rec_buf,
+                    );
                 }
             }
             // The opcode's p1..p1+p2-1 register range is the source of truth
@@ -29740,7 +29791,11 @@ impl VdbeEngine {
                 if n_cols >= 4 && simd_serialize_integer_record(make_iter(), rec_buf) {
                     // Integer-only row used the SIMD/scalar fixed-width fast path.
                 } else {
-                    fsqlite_types::record::serialize_record_iter_into(make_iter(), rec_buf);
+                    serialize_record_iter_into_with_real_columns(
+                        make_iter(),
+                        |column| matches!(affinity.get(column), Some(b'E' | b'e')),
+                        rec_buf,
+                    );
                 }
             }
             _ => {
@@ -29756,6 +29811,96 @@ impl VdbeEngine {
                 }
             }
         }
+    }
+
+    /// The columns of a `MakeRecord` over `first_reg..first_reg + n_cols`
+    /// whose record stores an integer in place of the register's real
+    /// (bd-wbefq), in column order: the columns `p4` gives REAL affinity (`E`
+    /// in a table's affinity string, a STRICT REAL slot of a precomputed
+    /// header) whose register holds an integral real SQLite stores as an
+    /// integer ([`real_affinity_stored_integer`]). Every other `MakeRecord`
+    /// (index keys, sorter and ephemeral rows: no affinity string) gets none.
+    #[inline]
+    fn make_record_real_affinity_integers(
+        &self,
+        first_reg: i32,
+        n_cols: usize,
+        p4: &P4,
+    ) -> smallvec::SmallVec<[(usize, SqliteValue); 4]> {
+        let mut stored = smallvec::SmallVec::new();
+        let mut take = |column: usize| {
+            #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+            let reg = first_reg + column as i32;
+            if let Some(integer) = real_affinity_stored_integer(self.get_reg(reg)) {
+                stored.push((column, SqliteValue::Integer(integer)));
+            }
+        };
+        match p4 {
+            // One pass over the affinity string; only a REAL column's
+            // register is read.
+            P4::Affinity(affinity) => {
+                for (column, affinity) in affinity.bytes().take(n_cols).enumerate() {
+                    if matches!(affinity, b'E' | b'e') {
+                        take(column);
+                    }
+                }
+            }
+            P4::PrecomputedHeader(header) if header.column_count() == n_cols => {
+                for (column, slot) in header.slots.iter().enumerate() {
+                    if slot.kind == PrecomputedSerialTypeKind::RealOrNull {
+                        take(column);
+                    }
+                }
+            }
+            _ => {}
+        }
+        stored
+    }
+
+    /// [`Self::serialize_record_from_register_range`] for a record with
+    /// `stored` integers ([`Self::make_record_real_affinity_integers`], in
+    /// column order): the same NULL placeholders (affinity `X`, a precomputed
+    /// `NullPlaceholder` slot), each `stored` column's integer, every other
+    /// register as it is, through the generic serializer in the database's
+    /// text encoding. The values are gathered once, so the serializer's
+    /// passes walk a slice.
+    fn serialize_record_with_real_affinity_integers(
+        &self,
+        first_reg: i32,
+        n_cols: usize,
+        p4: &P4,
+        stored: &[(usize, SqliteValue)],
+        rec_buf: &mut Vec<u8>,
+    ) {
+        let null_placeholder = SqliteValue::Null;
+        let mut next_stored = stored.iter().peekable();
+        let mut values: smallvec::SmallVec<[&SqliteValue; 16]> =
+            smallvec::SmallVec::with_capacity(n_cols);
+        for column in 0..n_cols {
+            if let Some((_, integer)) = next_stored.next_if(|(at, _)| *at == column) {
+                values.push(integer);
+                continue;
+            }
+            let placeholder = match p4 {
+                P4::Affinity(affinity) => affinity.as_bytes().get(column) == Some(&b'X'),
+                P4::PrecomputedHeader(header) => header.slots.get(column).is_some_and(|slot| {
+                    slot.kind == PrecomputedSerialTypeKind::NullPlaceholder
+                }),
+                _ => false,
+            };
+            if placeholder {
+                values.push(&null_placeholder);
+            } else {
+                #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+                let reg = first_reg + column as i32;
+                values.push(self.get_reg(reg));
+            }
+        }
+        fsqlite_types::record::serialize_record_iter_into_with_encoding(
+            values.iter().copied(),
+            self.text_encoding,
+            rec_buf,
+        );
     }
 
     /// UTF-16 (bd-bld9w.7) cold path for
@@ -45292,6 +45437,77 @@ mod tests {
     }
 
     #[test]
+    fn test_make_record_stores_integral_reals_of_real_columns_as_sqlite_does() {
+        // bd-wbefq: with the table's affinity string (`XEEA`,
+        // the last column without REAL affinity) and with a STRICT header,
+        // 3.0 is stored as the integer 3 (serial type 1) and -0.0 as 0 (8);
+        // 2.5 and the real of the non-REAL column stay 8-byte reals (7); the
+        // registers keep their reals; an index-key MakeRecord (no P4) and a
+        // non-integral row change nothing.
+        let strict = fsqlite_types::record::PrecomputedRecordHeader::new(&[
+            fsqlite_types::record::PrecomputedSerialTypeKind::NullPlaceholder,
+            fsqlite_types::record::PrecomputedSerialTypeKind::RealOrNull,
+            fsqlite_types::record::PrecomputedSerialTypeKind::RealOrNull,
+            fsqlite_types::record::PrecomputedSerialTypeKind::AnyOneByteVarintOrNull,
+        ]);
+        let rows = run_program(|b| {
+            let end = b.emit_label();
+            b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+            let first = b.alloc_regs(4);
+            let (table, strict_rec, key, plain) =
+                (b.alloc_reg(), b.alloc_reg(), b.alloc_reg(), b.alloc_reg());
+            b.emit_op(Opcode::Integer, 9, first, 0, P4::None, 0);
+            b.emit_op(Opcode::Real, 0, first + 1, 0, P4::Real(3.0), 0);
+            b.emit_op(Opcode::Real, 0, first + 2, 0, P4::Real(-0.0), 0);
+            b.emit_op(Opcode::Real, 0, first + 3, 0, P4::Real(5.0), 0);
+            let table_affinity = P4::Affinity("XEEA".to_owned());
+            b.emit_op(Opcode::MakeRecord, first, 4, table, table_affinity, 0);
+            let strict_header = P4::PrecomputedHeader(strict);
+            b.emit_op(Opcode::MakeRecord, first, 4, strict_rec, strict_header, 0);
+            b.emit_op(Opcode::MakeRecord, first + 1, 2, key, P4::None, 0);
+            b.emit_op(Opcode::Real, 0, first + 1, 0, P4::Real(2.5), 0);
+            let plain_affinity = P4::Affinity("XE".to_owned());
+            b.emit_op(Opcode::MakeRecord, first, 2, plain, plain_affinity, 0);
+            b.emit_op(Opcode::ResultRow, table, 4, 0, P4::None, 0);
+            b.emit_op(Opcode::ResultRow, first, 4, 0, P4::None, 0);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            b.resolve_label(end);
+        });
+        let blob = |value: &SqliteValue| match value {
+            SqliteValue::Blob(bytes) => bytes.to_vec(),
+            other => panic!("MakeRecord produced {other:?}"),
+        };
+        let table = blob(&rows[0][0]);
+        assert_eq!(&table[..5], &[5, 0, 1, 8, 7], "XEEA record header");
+        assert_eq!(
+            decode_record(&rows[0][0]).expect("table record"),
+            vec![
+                SqliteValue::Null,
+                SqliteValue::Integer(3),
+                SqliteValue::Integer(0),
+                SqliteValue::Float(5.0),
+            ]
+        );
+        assert_eq!(
+            blob(&rows[0][1]),
+            table,
+            "a STRICT REAL slot stores as the affinity string does"
+        );
+        assert_eq!(&blob(&rows[0][2])[..3], &[3, 7, 7], "an index key keeps its reals");
+        assert_eq!(&blob(&rows[0][3])[..3], &[3, 0, 7], "2.5 stays a real");
+        assert_eq!(
+            rows[1],
+            vec![
+                SqliteValue::Integer(9),
+                SqliteValue::Float(2.5),
+                SqliteValue::Float(-0.0),
+                SqliteValue::Float(5.0),
+            ],
+            "the registers keep their reals"
+        );
+    }
+
+    #[test]
     fn test_make_record_negative_source_register_stays_null() {
         let rows = run_program(|b| {
             let end = b.emit_label();
@@ -45481,7 +45697,7 @@ mod tests {
             SqliteValue::Text("kept".into()),
             SqliteValue::Integer(9),
         ];
-        VdbeEngine::apply_make_record_null_placeholders(
+        VdbeEngine::apply_make_record_stored_values(
             &mut affinity_values,
             &P4::Affinity("XBD".to_owned()),
         );
@@ -45500,7 +45716,7 @@ mod tests {
             fsqlite_types::record::PrecomputedSerialTypeKind::IntegerOrNull,
         ]);
         let mut precomputed_values = vec![SqliteValue::Integer(88), SqliteValue::Integer(5)];
-        VdbeEngine::apply_make_record_null_placeholders(
+        VdbeEngine::apply_make_record_stored_values(
             &mut precomputed_values,
             &P4::PrecomputedHeader(precomputed),
         );
@@ -45508,6 +45724,60 @@ mod tests {
             precomputed_values,
             vec![SqliteValue::Null, SqliteValue::Integer(5)],
             "compiled INSERT must preserve MakeRecord precomputed-header IPK placeholders",
+        );
+    }
+
+    #[test]
+    fn test_compiled_simple_insert_stores_integral_reals_of_real_columns_as_integers() {
+        // bd-wbefq: only REAL-affinity columns (`E`, a STRICT
+        // REAL slot) and only integral reals within six bytes change.
+        let mut values = vec![
+            SqliteValue::Integer(1),
+            SqliteValue::Float(3.0),
+            SqliteValue::Float(2.5),
+            SqliteValue::Float(4.0),
+            SqliteValue::Float(-0.0),
+            SqliteValue::Float(140_737_488_355_328.0),
+            SqliteValue::Float(6.0),
+        ];
+        VdbeEngine::apply_make_record_stored_values(
+            &mut values,
+            &P4::Affinity("XEEAEEC".to_owned()),
+        );
+        assert_eq!(
+            values,
+            vec![
+                SqliteValue::Null,
+                SqliteValue::Integer(3),
+                SqliteValue::Float(2.5),
+                SqliteValue::Float(4.0),
+                SqliteValue::Integer(0),
+                SqliteValue::Float(140_737_488_355_328.0),
+                SqliteValue::Float(6.0),
+            ]
+        );
+
+        let strict = fsqlite_types::record::PrecomputedRecordHeader::new(&[
+            fsqlite_types::record::PrecomputedSerialTypeKind::RealOrNull,
+            fsqlite_types::record::PrecomputedSerialTypeKind::AnyOneByteVarintOrNull,
+            fsqlite_types::record::PrecomputedSerialTypeKind::RealOrNull,
+        ]);
+        let mut strict_values = vec![
+            SqliteValue::Float(4.0),
+            SqliteValue::Float(4.0),
+            SqliteValue::Float(0.25),
+        ];
+        VdbeEngine::apply_make_record_stored_values(
+            &mut strict_values,
+            &P4::PrecomputedHeader(strict),
+        );
+        assert_eq!(
+            strict_values,
+            vec![
+                SqliteValue::Integer(4),
+                SqliteValue::Float(4.0),
+                SqliteValue::Float(0.25),
+            ]
         );
     }
 

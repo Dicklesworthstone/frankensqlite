@@ -249,8 +249,9 @@ use fsqlite_types::record::{
     decode_numeric_column_from_offset, encode_batch,
     enter_record_profile_scope, parse_record, parse_record_header_into,
     parse_record_into_with_encoding, parse_record_projected_column_offsets,
-    parse_record_with_encoding, record_profile_enabled, record_profile_snapshot,
-    reset_record_profile, serialize_record_iter_into_with_encoding,
+    parse_record_with_encoding, REAL_AFFINITY_STORED_INTEGERS, real_affinity_stored_integer,
+    record_profile_enabled,
+    record_profile_snapshot, reset_record_profile, serialize_record_iter_into_with_encoding,
     serialize_record_iter_with_precomputed_header_into, serialize_record_with_encoding,
     try_build_runtime_precomputed_record_header,
 };
@@ -46949,7 +46950,15 @@ impl Connection {
             // only take the precomputed fast path when the DB encoding is UTF-8;
             // otherwise serialize through the encoding-aware path (byte-identical
             // for UTF-8, correct for UTF-16 once the write guard lifts).
-            let serialized_with_cached_header = matches!(insert_encoding, TextEncoding::Utf8)
+            //
+            // bd-wbefq: this lane takes no table with an index or a CHECK, so
+            // SQLite's MakeRecord applies the affinity and stores an integral
+            // real of a REAL column as an integer. The row values, which the
+            // MemDatabase mirror takes below, keep their reals.
+            let stored_integers =
+                Self::real_affinity_stored_integers(&direct.columns, mem_row_values.as_slice());
+            let serialized_with_cached_header = stored_integers.is_empty()
+                && matches!(insert_encoding, TextEncoding::Utf8)
                 && cached_record_header.as_ref().is_some_and(|header| {
                     serialize_record_iter_with_precomputed_header_into(
                         mem_row_values.iter(),
@@ -46957,7 +46966,14 @@ impl Connection {
                         &mut record_scratch,
                     )
                 });
-            if !serialized_with_cached_header {
+            if !stored_integers.is_empty() {
+                Self::serialize_record_with_stored_integers(
+                    mem_row_values.as_slice(),
+                    &stored_integers,
+                    insert_encoding,
+                    &mut record_scratch,
+                );
+            } else if !serialized_with_cached_header {
                 serialize_record_iter_into_with_encoding(
                     mem_row_values.iter(),
                     insert_encoding,
@@ -48624,10 +48640,18 @@ impl Connection {
         // Serialize new record into a scratch buffer and replace the row
         // in place: delete at the current cursor position, insert at the
         // same rowid.
+        //
+        // bd-wbefq: this lane takes no table with a CHECK and assigns no
+        // indexed column, so SQLite's MakeRecord applies the affinity to the
+        // whole row: every REAL column's integral real, assigned or not, is
+        // stored as an integer. `new_values` keep their reals.
         let mut record_scratch = self.prepared_direct_insert_record_scratch.borrow_mut();
         record_scratch.clear();
-        serialize_record_iter_into_with_encoding(
-            new_values.iter(),
+        let stored_integers =
+            Self::real_affinity_stored_integers(&direct.columns, new_values.as_slice());
+        Self::serialize_record_with_stored_integers(
+            new_values.as_slice(),
+            &stored_integers,
             self.db_text_encoding.get(),
             &mut record_scratch,
         );
@@ -48655,6 +48679,48 @@ impl Connection {
         );
 
         Ok((1, true))
+    }
+
+    /// The columns of a table row whose record stores an integer in place of
+    /// the row's value (bd-wbefq), in column order: each REAL-affinity column
+    /// holding an integral real that SQLite's `MakeRecord` stores as an integer
+    /// when it applies the table's affinity itself
+    /// ([`real_affinity_stored_integer`]).
+    fn real_affinity_stored_integers(
+        columns: &[ColumnInfo],
+        values: &[SqliteValue],
+    ) -> SmallVec<[(usize, SqliteValue); 4]> {
+        columns
+            .iter()
+            .zip(values)
+            .enumerate()
+            .filter(|(_, (column, _))| matches!(column.affinity, 'E' | 'e'))
+            .filter_map(|(at, (_, value))| {
+                real_affinity_stored_integer(value)
+                    .map(|integer| (at, SqliteValue::Integer(integer)))
+            })
+            .collect()
+    }
+
+    /// Serialize `values` as a record with each of `stored`'s integers in
+    /// place of its column's value ([`Self::real_affinity_stored_integers`]).
+    fn serialize_record_with_stored_integers(
+        values: &[SqliteValue],
+        stored: &[(usize, SqliteValue)],
+        encoding: TextEncoding,
+        out: &mut Vec<u8>,
+    ) {
+        let mut next_stored = stored.iter().peekable();
+        let record_values: SmallVec<[&SqliteValue; 16]> = values
+            .iter()
+            .enumerate()
+            .map(|(at, value)| {
+                next_stored
+                    .next_if(|(stored_at, _)| *stored_at == at)
+                    .map_or(value, |(_, integer)| integer)
+            })
+            .collect();
+        serialize_record_iter_into_with_encoding(record_values.iter().copied(), encoding, out);
     }
 
     fn prepared_direct_simple_update_assignment_value(
@@ -48689,27 +48755,12 @@ impl Connection {
         payload_buf: &mut Vec<u8>,
         cursor: &mut fsqlite_btree::BtCursor<P>,
     ) -> Result<Option<(usize, bool)>> {
-        let Some(patch) = direct.fixed_width_real_assignment else {
-            return Ok(None);
-        };
-        let Some((col_idx, set_value)) = direct.assignments.first() else {
-            return Ok(None);
-        };
-        if *col_idx != patch.column_index {
-            return Ok(None);
-        }
-        let SqliteValue::Float(next_value) = Self::prepared_direct_simple_update_assignment_value(
-            direct,
-            params,
-            patch.column_index,
-            set_value,
-        )?
+        let Some((column_index, next_value)) =
+            Self::prepared_direct_update_leaf_patch_value(direct, params)?
         else {
             return Ok(None);
         };
-        if next_value.is_nan() {
-            return Ok(None);
-        }
+        let patch = PreparedDirectFixedWidthRealAssignment { column_index };
 
         if self.can_defer_prepared_direct_update_leaf_patch_run() {
             let profile_update_leaf_patch_run = hot_path_profile_enabled();
@@ -49514,17 +49565,25 @@ impl Connection {
                 }
                 _ => Some(value),
             },
+            // bd-wbefq: these values feed only the record, and this lane takes
+            // no table with an index or a CHECK, so SQLite's MakeRecord applies
+            // the affinity: an integer or an integral real from -2^47 to
+            // 2^47 - 1 (-0.0 included) is stored as an integer, any other
+            // integer as a real.
             TypeAffinity::Real => match value {
                 PreparedDirectInsertRecordValue::TextBorrowed(_)
                 | PreparedDirectInsertRecordValue::TextScratch { .. } => None,
                 PreparedDirectInsertRecordValue::Integer(integer) => {
-                    Some(PreparedDirectInsertRecordValue::Float(integer as f64))
+                    Some(if REAL_AFFINITY_STORED_INTEGERS.contains(&integer) {
+                        value
+                    } else {
+                        PreparedDirectInsertRecordValue::Float(integer as f64)
+                    })
                 }
-                PreparedDirectInsertRecordValue::Float(float)
-                    if float.to_bits() == (-0.0_f64).to_bits() =>
-                {
-                    Some(PreparedDirectInsertRecordValue::Float(0.0))
-                }
+                PreparedDirectInsertRecordValue::Float(float) => Some(
+                    real_affinity_stored_integer(&SqliteValue::Float(float))
+                        .map_or(value, PreparedDirectInsertRecordValue::Integer),
+                ),
                 _ => Some(value),
             },
         }
@@ -65532,8 +65591,16 @@ impl Connection {
             } else {
                 raw_value.clone()
             };
-            values
-                .push(value.apply_affinity(Self::type_affinity_for_direct_insert(column.affinity)));
+            let value = value.apply_affinity(Self::type_affinity_for_direct_insert(column.affinity));
+            // bd-wbefq: these values feed only the record, which stores an
+            // integral real of a REAL column as SQLite's MakeRecord does (this
+            // lane takes no table with an index or a CHECK).
+            values.push(match real_affinity_stored_integer(&value) {
+                Some(integer) if matches!(column.affinity, 'E' | 'e') => {
+                    SqliteValue::Integer(integer)
+                }
+                _ => value,
+            });
         }
 
         let mut record = self.prepared_direct_insert_record_scratch.borrow_mut();
@@ -66445,13 +66512,19 @@ impl Connection {
         }
         let assigns_all_non_ipk_columns =
             assignments.len() == table.columns.iter().filter(|column| !column.is_ipk).count();
+        // bd-wbefq: rewriting a row stores every REAL column's integral real
+        // as an integer (the general lane's record), so patching one column's
+        // eight bytes in place leaves the same record only when no other
+        // column has REAL affinity.
         let fixed_width_real_assignment = assignments.first().and_then(|(col_idx, _)| {
             (assignments.len() == 1
-                && Self::type_affinity_for_direct_insert(table.columns[*col_idx].affinity)
-                    == TypeAffinity::Real)
-                .then_some(PreparedDirectFixedWidthRealAssignment {
-                    column_index: *col_idx,
-                })
+                && table.columns.iter().enumerate().all(|(column_index, column)| {
+                    (Self::type_affinity_for_direct_insert(column.affinity) == TypeAffinity::Real)
+                        == (column_index == *col_idx)
+                }))
+            .then_some(PreparedDirectFixedWidthRealAssignment {
+                column_index: *col_idx,
+            })
         });
 
         let (cursor_page_size, cursor_reserved_per_page) = self
@@ -83204,7 +83277,11 @@ impl Connection {
         else {
             return Ok(None);
         };
-        if next_value.is_nan() {
+        // bd-wbefq: SQLite stores an integral real of a REAL column as an
+        // integer, which does not fit the eight-byte slot.
+        if next_value.is_nan()
+            || real_affinity_stored_integer(&SqliteValue::Float(next_value)).is_some()
+        {
             return Ok(None);
         }
         Ok(Some((patch.column_index, next_value)))
@@ -108251,6 +108328,49 @@ impl Connection {
         Ok(serialize_record_with_encoding(&key_values, encoding))
     }
 
+    /// The row with every stored value of a REAL column in the other storage
+    /// form an index key may hold (bd-wbefq), or `None` when no value changes.
+    ///
+    /// With `as_reals`, each integer is read as a real, as SQLite's
+    /// `OP_RealAffinity` reads it for an INSERT's or UPDATE's key, an
+    /// expression, a VIRTUAL generated column (recomputed from the reals) or
+    /// a partial index predicate. Otherwise each integral real is stored as
+    /// the integer `MakeRecord` stores, which CREATE INDEX copies from the row.
+    fn integrity_row_values_with_real_column_storage(
+        table: &TableSchema,
+        rowid: i64,
+        rowid_alias_col_idx: Option<usize>,
+        row_values: &[SqliteValue],
+        as_reals: bool,
+    ) -> Result<Option<Vec<SqliteValue>>> {
+        let converted = |value: &SqliteValue| -> Option<SqliteValue> {
+            match *value {
+                #[allow(clippy::cast_precision_loss)]
+                SqliteValue::Integer(i) if as_reals => Some(SqliteValue::Float(i as f64)),
+                SqliteValue::Float(_) if !as_reals => {
+                    real_affinity_stored_integer(value).map(SqliteValue::Integer)
+                }
+                _ => None,
+            }
+        };
+        let mut values: Option<Vec<SqliteValue>> = None;
+        for (index, (value, column)) in row_values.iter().zip(&table.columns).enumerate() {
+            if column.affinity != 'E' || column.is_virtual_generated() {
+                continue;
+            }
+            if let Some(stored) = converted(value) {
+                values.get_or_insert_with(|| row_values.to_vec())[index] = stored;
+            }
+        }
+        if as_reals
+            && let Some(values) = values.as_mut()
+            && table.columns.iter().any(ColumnInfo::is_virtual_generated)
+        {
+            Self::fill_generated_columns(table, rowid, rowid_alias_col_idx, values, false)?;
+        }
+        Ok(values)
+    }
+
     /// The WITHOUT ROWID table B-tree compares only its primary-key prefix.
     /// Read the actual declaration so a table-level COLLATE override is not
     /// lost through the compact TableSchema's column-name-only PK metadata.
@@ -109705,9 +109825,20 @@ impl Connection {
                 // migration). The byte-preserving decode reproduces those. A genuinely
                 // corrupt key matches NEITHER valid recompute, so accepting either
                 // keeps detection power while ending the false verdicts.
+                //
+                // bd-wbefq: up to two more recomputes hold a REAL column's
+                // integral values in the other storage form. A row and its key can
+                // disagree: an INSERT into an indexed table keeps the real in both,
+                // and a later UPDATE of another column re-stores the row with the
+                // integer and leaves the key alone; CREATE INDEX copies a stored
+                // integer into the key, and a later row write may store the real.
+                // Expression keys and partial index predicates read the column as
+                // a real (`OP_RealAffinity`). SQLite's own check compares keys by
+                // value, so it accepts every such pair.
                 struct IntegrityExpectedKey {
                     encoding_canonical: Vec<u8>,
                     byte_preserving: Vec<u8>,
+                    real_column_storage: SmallVec<[Vec<u8>; 2]>,
                 }
 
                 let integrity_eval_collation_context =
@@ -109820,6 +109951,22 @@ impl Connection {
                                 )?,
                                 None => row_values.clone(),
                             };
+                            let row_values_real = Self::integrity_row_values_with_real_column_storage(
+                                table,
+                                rowid,
+                                rowid_alias_col_idx,
+                                &row_values,
+                                true,
+                            )?;
+                            let row_values_stored = Self::integrity_row_values_with_real_column_storage(
+                                table,
+                                rowid,
+                                rowid_alias_col_idx,
+                                &row_values,
+                                false,
+                            )?;
+                            let row_values_for_predicates =
+                                row_values_real.as_deref().unwrap_or(&row_values);
                             table_rowids.insert(rowid);
                             for (index_spec, expected_keys) in
                                 index_specs.iter().zip(expected_index_keys.iter_mut())
@@ -109845,7 +109992,7 @@ impl Connection {
                                             table,
                                             index_spec.predicate.as_ref(),
                                             rowid,
-                                            &row_values,
+                                            row_values_for_predicates,
                                             rowid_alias_col_idx,
                                         )
                                     },
@@ -109896,9 +110043,26 @@ impl Connection {
                                                 rowid_alias_col_idx,
                                                 TextEncoding::Utf8,
                                             )?;
+                                        let real_column_storage = [&row_values_real, &row_values_stored]
+                                            .into_iter()
+                                            .filter_map(Option::as_deref)
+                                            .map(|values| {
+                                                Self::build_expected_index_key_for_integrity(
+                                                    table,
+                                                    &index_spec.index.name,
+                                                    rowid,
+                                                    values,
+                                                    &index_spec.positions,
+                                                    &index_spec.key_expressions,
+                                                    rowid_alias_col_idx,
+                                                    self.db_text_encoding.get(),
+                                                )
+                                            })
+                                            .collect::<Result<SmallVec<[Vec<u8>; 2]>>>()?;
                                         Ok(IntegrityExpectedKey {
                                             encoding_canonical,
                                             byte_preserving,
+                                            real_column_storage,
                                         })
                                     },
                                 )?;
@@ -110039,6 +110203,10 @@ impl Connection {
                             // genuine mismatch.
                             if expected_payload.encoding_canonical.as_slice() != payload.as_slice()
                                 && expected_payload.byte_preserving.as_slice() != payload.as_slice()
+                                && !expected_payload
+                                    .real_column_storage
+                                    .iter()
+                                    .any(|key| key.as_slice() == payload.as_slice())
                             {
                                 return Err(FrankenError::DatabaseCorrupt {
                                     detail: format!(
@@ -138040,7 +138208,7 @@ impl Connection {
         };
         self.with_codegen_function_context(|| {
             if let Some(schema) = &temp_schema {
-                builder.set_materialized_virtual_generated_roots(temp_roots.iter().copied());
+                builder.set_mem_table_roots(temp_roots.iter().copied());
                 codegen_insert(&mut builder, insert.as_ref(), schema, &ctx)
                     .map_err(codegen_error_to_franken)
             } else {
@@ -138205,7 +138373,7 @@ impl Connection {
         let update = &canonical_update;
         self.with_codegen_function_context(|| {
             if let Some(schema) = &temp_schema {
-                builder.set_materialized_virtual_generated_roots(temp_roots.iter().copied());
+                builder.set_mem_table_roots(temp_roots.iter().copied());
                 codegen_update(&mut builder, update, schema, &ctx)
                     .map_err(codegen_error_to_franken)
             } else {
@@ -359627,6 +359795,9 @@ mod pager_routing_tests {
                 .await
                 .unwrap();
             conn.execute("BEGIN;").await.unwrap();
+            // Non-integral reals, before and after: this table stores an
+            // integral real as an integer (bd-wbefq), which no fixed-width
+            // REAL patch can rewrite in place.
             for rowid in 0_i64..100_i64 {
                 let rowid_float = f64::from(i32::try_from(rowid).unwrap());
                 conn.execute_prepared_with_params(
@@ -359634,7 +359805,7 @@ mod pager_routing_tests {
                     &[
                         SqliteValue::Integer(rowid),
                         SqliteValue::Text(format!("user_{rowid}").into()),
-                        SqliteValue::Float(rowid_float * 0.5),
+                        SqliteValue::Float(rowid_float.mul_add(0.5, 0.25)),
                     ],
                 )
                 .await
@@ -359654,7 +359825,7 @@ mod pager_routing_tests {
                     &update,
                     &[
                         SqliteValue::Integer(rowid),
-                        SqliteValue::Float(1000.0 + rowid_float),
+                        SqliteValue::Float(1000.25 + rowid_float),
                     ],
                 )
                 .await
@@ -359694,7 +359865,7 @@ mod pager_routing_tests {
                 .query_row("SELECT value FROM bench WHERE id = 90;")
                 .await
                 .expect("read should flush the pending update leaf patch run");
-            assert_eq!(row.values()[0], SqliteValue::Float(1090.0));
+            assert_eq!(row.values()[0], SqliteValue::Float(1090.25));
             assert!(
                 conn.pending_direct_update_leaf_patch_run.borrow().is_none(),
                 "read boundary should leave no pending update leaf patch run"
@@ -359714,7 +359885,7 @@ mod pager_routing_tests {
                 .query_row("SELECT value FROM bench WHERE id = 0;")
                 .await
                 .expect("committed patched row should remain visible");
-            assert_eq!(row.values()[0], SqliteValue::Float(1000.0));
+            assert_eq!(row.values()[0], SqliteValue::Float(1000.25));
         });
     }
 
@@ -359732,13 +359903,16 @@ mod pager_routing_tests {
                 .await
                 .unwrap();
             conn.execute("BEGIN;").await.unwrap();
+            // Non-integral reals: this table stores an integral real as an
+            // integer (bd-wbefq), which no fixed-width REAL patch can
+            // rewrite in place.
             for rowid in 1_i64..=4_i64 {
                 conn.execute_prepared_with_params(
                     &insert,
                     &[
                         SqliteValue::Integer(rowid),
                         SqliteValue::Text(format!("user_{rowid}").into()),
-                        SqliteValue::Float(f64::from(i32::try_from(rowid).unwrap())),
+                        SqliteValue::Float(f64::from(i32::try_from(rowid).unwrap()) + 0.5),
                     ],
                 )
                 .await
@@ -359816,7 +359990,7 @@ mod pager_routing_tests {
             assert_eq!(rows[0].values()[2], SqliteValue::Float(42.5));
             assert_eq!(rows[1].values()[0], SqliteValue::Integer(2));
             assert_eq!(rows[1].values()[1], SqliteValue::Text("renamed".into()));
-            assert_eq!(rows[1].values()[2], SqliteValue::Float(2.0));
+            assert_eq!(rows[1].values()[2], SqliteValue::Float(2.5));
         });
     }
 

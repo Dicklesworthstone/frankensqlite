@@ -674,14 +674,23 @@ pub enum Opcode {
     /// Make the next group of table P1 current as `HashAggSort` does and jump
     /// to P2; fall through after the last group.
     HashAggNext = 205,
+
+    /// Read column P2 of cursor P1 into register P3 as the record stores it
+    /// (bd-wbefq): `Column` reads a REAL column's stored integer as a real,
+    /// and this leaves it an integer. P4 = `None`, P5 = 0.
+    ///
+    /// Index backfill reads a plain key term with it: SQLite's CREATE INDEX
+    /// drops the `OP_RealAffinity` after such a read, so the key copies the
+    /// row's integer.
+    ColumnStored = 206,
 }
 
 impl Opcode {
     /// Exclusive upper bound on valid opcode discriminants.
     ///
-    /// Discriminants run `1..=205` (there is no zero opcode), so valid bytes
+    /// Discriminants run `1..=206` (there is no zero opcode), so valid bytes
     /// are exactly `1..COUNT` and the number of opcodes defined is `COUNT - 1`.
-    pub const COUNT: usize = 206;
+    pub const COUNT: usize = 207;
 
     /// Get the opcode name as a static string slice.
     #[allow(clippy::too_many_lines)]
@@ -892,6 +901,7 @@ impl Opcode {
             Self::HashAggStep => "HashAggStep",
             Self::HashAggSort => "HashAggSort",
             Self::HashAggNext => "HashAggNext",
+            Self::ColumnStored => "ColumnStored",
         }
     }
 
@@ -1112,6 +1122,7 @@ impl Opcode {
             203 => Some(Self::HashAggStep),
             204 => Some(Self::HashAggSort),
             205 => Some(Self::HashAggNext),
+            206 => Some(Self::ColumnStored),
             _ => None,
         }
     }
@@ -1726,8 +1737,8 @@ mod tests {
     fn opcode_count() {
         // COUNT is the exclusive upper bound on discriminants (1..COUNT), so the
         // number of opcodes actually defined is COUNT - 1.
-        assert_eq!(Opcode::COUNT, 206);
-        assert_eq!(Opcode::COUNT - 1, 205);
+        assert_eq!(Opcode::COUNT, 207);
+        assert_eq!(Opcode::COUNT - 1, 206);
     }
 
     #[test]
@@ -1757,7 +1768,8 @@ mod tests {
         assert_eq!(Opcode::from_byte(201), Some(Opcode::IdxCountBefore));
         assert_eq!(Opcode::from_byte(202), Some(Opcode::HashAggOpen));
         assert_eq!(Opcode::from_byte(205), Some(Opcode::HashAggNext));
-        assert_eq!(Opcode::from_byte(206), None);
+        assert_eq!(Opcode::from_byte(206), Some(Opcode::ColumnStored));
+        assert_eq!(Opcode::from_byte(207), None);
         assert_eq!(Opcode::from_byte(255), None);
     }
 

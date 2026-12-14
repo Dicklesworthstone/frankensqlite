@@ -1221,7 +1221,9 @@ pub enum PrecomputedSerialTypeKind {
     /// integer serial type in the 0/1..=9 range (always a one-byte varint).
     IntegerOrNull,
     /// STRICT REAL column after `TypeCheck`/`Affinity`: either NULL or REAL.
-    /// NaN still normalizes to NULL during serialization.
+    /// NaN still normalizes to NULL during serialization, and an integral
+    /// real is stored as the integer SQLite stores (bd-wbefq,
+    /// [`real_affinity_stored_integer`]); every such serial type is one byte.
     RealOrNull,
 }
 
@@ -1275,6 +1277,9 @@ impl PrecomputedSerialTypeKind {
                 SqliteValue::Float(f) => {
                     if f.is_nan() {
                         Some((0, 0))
+                    } else if let Some(integer) = real_affinity_stored_integer(value) {
+                        let (serial_type, payload_len) = integer_serial_type_and_len(integer);
+                        Some((u8::try_from(serial_type).unwrap_or(0), payload_len))
                     } else {
                         Some((7, 8))
                     }
@@ -1947,8 +1952,14 @@ fn append_serialized_value(value: &SqliteValue, payload_len: usize, buf: &mut Ve
             }
         }
         SqliteValue::Float(f) => {
-            if !f.is_nan() {
+            if payload_len == 8 {
                 buf.extend_from_slice(&f.to_bits().to_be_bytes());
+            } else if payload_len != 0 {
+                // An integral real stored as an integer (bd-wbefq); see
+                // `encode_serialized_value`.
+                #[allow(clippy::cast_possible_truncation)]
+                let bytes = (*f as i64).to_be_bytes();
+                buf.extend_from_slice(&bytes[8 - payload_len..]);
             }
         }
         SqliteValue::Text(s) => {
@@ -2274,32 +2285,153 @@ fn serialized_value_layout(value: &SqliteValue) -> (u64, usize) {
     }
 }
 
+/// The values of a REAL column a record stores as integers (bd-wbefq).
+///
+/// When SQLite's `MakeRecord` applies the column's affinity itself, it stores
+/// -2^47 to 2^47 - 1, the values with a serial type of six bytes or fewer, as
+/// integers: it marks such a value as an integer that is really a real
+/// (`MEM_IntReal`). One that would need eight bytes as an integer is stored
+/// as an eight-byte real instead.
+pub const REAL_AFFINITY_STORED_INTEGERS: std::ops::RangeInclusive<i64> =
+    -140_737_488_355_328..=140_737_488_355_327;
+
+/// The integer a record stores for `value` in a REAL column (bd-wbefq).
+///
+/// As SQLite's `MakeRecord` does when it applies the column's affinity
+/// itself: an integral real within [`REAL_AFFINITY_STORED_INTEGERS`], `-0.0`
+/// included (stored as 0). `None` for every other value, including NaN, the
+/// infinities and every non-real. Reading the column turns the integer back
+/// into a real (bd-real-affinity-on-read-lsjei), so only the stored bytes
+/// change.
+#[must_use]
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::float_cmp
+)]
+pub fn real_affinity_stored_integer(value: &SqliteValue) -> Option<i64> {
+    const LOWEST: f64 = *REAL_AFFINITY_STORED_INTEGERS.start() as f64;
+    const HIGHEST: f64 = *REAL_AFFINITY_STORED_INTEGERS.end() as f64;
+    match value {
+        // Within the range the conversion truncates exactly, so the real is
+        // integral when the integer converts back to it (`-0.0` to 0). This
+        // avoids `f64::fract`, an out-of-line `trunc` call on baseline x86-64.
+        SqliteValue::Float(real) if (LOWEST..=HIGHEST).contains(real) => {
+            let integer = *real as i64;
+            (integer as f64 == *real).then_some(integer)
+        }
+        _ => None,
+    }
+}
+
+/// The serial type and payload length a REAL-affinity column's record stores
+/// for `value` (bd-wbefq): an integral real's integer
+/// ([`real_affinity_stored_integer`]), any other value as it is. Inlined into
+/// the writer's per-column loop ([`ValueLayout`]).
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn real_affinity_value_layout(value: &SqliteValue) -> (u64, usize) {
+    real_affinity_stored_integer(value).map_or_else(
+        || serialized_value_layout(value),
+        integer_serial_type_and_len,
+    )
+}
+
 /// The widest record whose value layouts are cached in an array on the stack
 /// rather than in a [`SmallVec`] (bd-w4pr1.13, bulk-write round 16).
 const FIXED_LAYOUT_VALUES: usize = 16;
+
+/// The serial type and payload length a record writer stores for the value in
+/// a column (its index, then the value). A trait rather than a closure so the
+/// per-column call is always inlined into the writer's loop: as a closure it
+/// stayed out of line and cost a bulk INSERT about 100 instructions a row
+/// (bd-wbefq).
+trait ValueLayout: Copy {
+    fn layout(self, column: usize, value: &SqliteValue) -> (u64, usize);
+}
+
+/// Every value as it is ([`serialized_value_layout`]).
+#[derive(Clone, Copy)]
+struct PlainLayout;
+
+impl ValueLayout for PlainLayout {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn layout(self, _column: usize, value: &SqliteValue) -> (u64, usize) {
+        serialized_value_layout(value)
+    }
+}
+
+/// A real in a column `0` names as a REAL column through
+/// [`real_affinity_value_layout`], every other value as it is.
+#[derive(Clone, Copy)]
+struct RealColumnsLayout<R>(R);
+
+impl<R: Fn(usize) -> bool + Copy> ValueLayout for RealColumnsLayout<R> {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn layout(self, column: usize, value: &SqliteValue) -> (u64, usize) {
+        match value {
+            SqliteValue::Float(_) if (self.0)(column) => real_affinity_value_layout(value),
+            _ => serialized_value_layout(value),
+        }
+    }
+}
 
 fn serialize_record_iter_into_impl<'a, I>(values: I, buf: &mut Vec<u8>)
 where
     I: Iterator<Item = &'a SqliteValue> + Clone,
 {
+    serialize_record_iter_into_impl_with_layout(values, PlainLayout, buf);
+}
+
+/// [`serialize_record_iter_into`] for a table row whose `MakeRecord` applies
+/// REAL affinity (bd-wbefq).
+///
+/// A value in a column `real_column` names that is an integral real within
+/// [`REAL_AFFINITY_STORED_INTEGERS`] is stored as that integer, as SQLite's
+/// `MakeRecord` stores it; every other value is stored as
+/// [`serialize_record_iter_into`] stores it. Reading the column turns the
+/// integer back into a real (bd-real-affinity-on-read-lsjei).
+pub fn serialize_record_iter_into_with_real_columns<'a, I, R>(
+    values: I,
+    real_column: R,
+    buf: &mut Vec<u8>,
+) where
+    I: Iterator<Item = &'a SqliteValue> + Clone,
+    R: Fn(usize) -> bool + Copy,
+{
+    serialize_record_iter_into_impl_with_layout(values, RealColumnsLayout(real_column), buf);
+}
+
+/// The generic record writer: `layout` gives the serial type and payload
+/// length of the value in each column, and [`encode_serialized_value`] writes
+/// each payload to match.
+fn serialize_record_iter_into_impl_with_layout<'a, I, L>(values: I, layout: L, buf: &mut Vec<u8>)
+where
+    I: Iterator<Item = &'a SqliteValue> + Clone,
+    L: ValueLayout,
+{
     match values.size_hint().1 {
-        Some(len) if len <= 2 => serialize_record_iter_into_impl_two_pass(values, buf),
+        Some(len) if len <= 2 => serialize_record_iter_into_impl_two_pass(values, layout, buf),
         Some(len) if len <= FIXED_LAYOUT_VALUES => {
-            serialize_record_iter_into_impl_fixed_layout(values, buf);
+            serialize_record_iter_into_impl_fixed_layout(values, layout, buf);
         }
-        _ => serialize_record_iter_into_impl_cached_layout(values, buf),
+        _ => serialize_record_iter_into_impl_cached_layout(values, layout, buf),
     }
 }
 
-fn serialize_record_iter_into_impl_two_pass<'a, I>(values: I, buf: &mut Vec<u8>)
+fn serialize_record_iter_into_impl_two_pass<'a, I, L>(values: I, layout: L, buf: &mut Vec<u8>)
 where
     I: Iterator<Item = &'a SqliteValue> + Clone,
+    L: ValueLayout,
 {
     let mut header_content_size = 0usize;
     let mut body_size = 0usize;
 
-    for value in values.clone() {
-        let (serial_type, payload_len) = serialized_value_layout(value);
+    for (column, value) in values.clone().enumerate() {
+        let (serial_type, payload_len) = layout.layout(column, value);
         header_content_size += varint_len(serial_type);
         body_size += payload_len;
     }
@@ -2317,8 +2449,8 @@ where
         u64::try_from(header_size).unwrap_or(u64::MAX),
     );
 
-    for value in values {
-        let (serial_type, payload_len) = serialized_value_layout(value);
+    for (column, value) in values.enumerate() {
+        let (serial_type, payload_len) = layout.layout(column, value);
         header_offset += write_varint(&mut buf[header_offset..], serial_type);
         append_serialized_value(value, payload_len, buf);
     }
@@ -2335,9 +2467,10 @@ where
 /// replaces was moved whole (some 400 bytes) twice per record, into its
 /// `IntoIter` and into the out-of-line writer, which then appended each value
 /// through an out-of-line call that grew the vector.
-fn serialize_record_iter_into_impl_fixed_layout<'a, I>(values: I, buf: &mut Vec<u8>)
+fn serialize_record_iter_into_impl_fixed_layout<'a, I, L>(values: I, layout: L, buf: &mut Vec<u8>)
 where
     I: Iterator<Item = &'a SqliteValue> + Clone,
+    L: ValueLayout,
 {
     let mut layouts: [Option<(&'a SqliteValue, u64, usize)>; FIXED_LAYOUT_VALUES] =
         [None; FIXED_LAYOUT_VALUES];
@@ -2348,10 +2481,10 @@ where
     for value in values.clone() {
         let Some(slot) = layouts.get_mut(count) else {
             // More values than the size hint's upper bound promised.
-            serialize_record_iter_into_impl_cached_layout(values, buf);
+            serialize_record_iter_into_impl_cached_layout(values, layout, buf);
             return;
         };
-        let (serial_type, payload_len) = serialized_value_layout(value);
+        let (serial_type, payload_len) = layout.layout(count, value);
         header_content_size += varint_len(serial_type);
         body_size += payload_len;
         *slot = Some((value, serial_type, payload_len));
@@ -2366,16 +2499,17 @@ where
     );
 }
 
-fn serialize_record_iter_into_impl_cached_layout<'a, I>(values: I, buf: &mut Vec<u8>)
+fn serialize_record_iter_into_impl_cached_layout<'a, I, L>(values: I, layout: L, buf: &mut Vec<u8>)
 where
     I: Iterator<Item = &'a SqliteValue>,
+    L: ValueLayout,
 {
     let mut header_content_size = 0usize;
     let mut body_size = 0usize;
     let mut layouts: SmallVec<[(&'a SqliteValue, u64, usize); 16]> = SmallVec::new();
 
-    for value in values {
-        let (serial_type, payload_len) = serialized_value_layout(value);
+    for (column, value) in values.enumerate() {
+        let (serial_type, payload_len) = layout.layout(column, value);
         header_content_size += varint_len(serial_type);
         body_size += payload_len;
         layouts.push((value, serial_type, payload_len));
@@ -3113,26 +3247,18 @@ fn encode_serialized_value(value: &SqliteValue, payload_len: usize, buf: &mut [u
     debug_assert_eq!(buf.len(), payload_len);
     match value {
         SqliteValue::Null => {} // serial type 0: no data
-        SqliteValue::Integer(i) => {
-            let bytes = i.to_be_bytes();
-            // Take the least significant `payload_len` bytes, as fixed-width
-            // copies for the widths an integer serial type has.
-            match payload_len {
-                0 => {}
-                1 => buf[0] = bytes[7],
-                2 => buf[..2].copy_from_slice(&bytes[6..]),
-                3 => buf[..3].copy_from_slice(&bytes[5..]),
-                4 => buf[..4].copy_from_slice(&bytes[4..]),
-                6 => buf[..6].copy_from_slice(&bytes[2..]),
-                _ => buf.copy_from_slice(&bytes[8 - payload_len..]),
-            }
-        }
+        SqliteValue::Integer(i) => encode_integer_payload(*i, payload_len, buf),
         SqliteValue::Float(f) => {
-            if f.is_nan() {
-                return;
+            if payload_len == 8 {
+                buf.copy_from_slice(&f.to_bits().to_be_bytes());
+            } else {
+                // An integral real a REAL column stores as an integer
+                // (bd-wbefq) was laid out with that integer's serial type,
+                // whose payload is at most six bytes; NaN, stored as NULL,
+                // has none.
+                #[allow(clippy::cast_possible_truncation)]
+                encode_integer_payload(*f as i64, payload_len, buf);
             }
-            let bits = f.to_bits();
-            buf.copy_from_slice(&bits.to_be_bytes());
         }
         SqliteValue::Text(s) => {
             buf.copy_from_slice(s.as_bytes_direct());
@@ -3140,6 +3266,23 @@ fn encode_serialized_value(value: &SqliteValue, payload_len: usize, buf: &mut [u
         SqliteValue::Blob(b) => {
             buf.copy_from_slice(b);
         }
+    }
+}
+
+/// Write the least significant `payload_len` bytes of `integer`, big-endian,
+/// as fixed-width copies for the widths an integer serial type has.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn encode_integer_payload(integer: i64, payload_len: usize, buf: &mut [u8]) {
+    let bytes = integer.to_be_bytes();
+    match payload_len {
+        0 => {}
+        1 => buf[0] = bytes[7],
+        2 => buf[..2].copy_from_slice(&bytes[6..]),
+        3 => buf[..3].copy_from_slice(&bytes[5..]),
+        4 => buf[..4].copy_from_slice(&bytes[4..]),
+        6 => buf[..6].copy_from_slice(&bytes[2..]),
+        _ => buf.copy_from_slice(&bytes[8 - payload_len..]),
     }
 }
 
@@ -3165,6 +3308,49 @@ mod tests {
         fn drop(&mut self) {
             set_record_profile_thread_override(self.previous);
         }
+    }
+
+    #[test]
+    fn real_affinity_stores_integral_reals_within_six_bytes_as_integers() {
+        // bd-wbefq: the integers SQLite 3.54.1's MakeRecord stores for these
+        // values of a REAL column; 2^47 and beyond, fractions, NaN and the
+        // infinities stay reals, and only reals convert.
+        let cases: [(f64, Option<i64>); 12] = [
+            (3.0, Some(3)),
+            (-0.0, Some(0)),
+            (0.0, Some(0)),
+            (1.0, Some(1)),
+            (-7.0, Some(-7)),
+            (140_737_488_355_327.0, Some(140_737_488_355_327)),
+            (-140_737_488_355_328.0, Some(-140_737_488_355_328)),
+            (140_737_488_355_328.0, None),
+            (-140_737_488_355_329.0, None),
+            (2.5, None),
+            (1e300, None),
+            (-0.5, None),
+        ];
+        for (real, expected) in cases {
+            assert_eq!(
+                real_affinity_stored_integer(&SqliteValue::Float(real)),
+                expected,
+                "{real:?}"
+            );
+        }
+        for other in [
+            SqliteValue::Float(f64::NAN),
+            SqliteValue::Float(f64::INFINITY),
+            SqliteValue::Float(f64::NEG_INFINITY),
+            SqliteValue::Integer(3),
+            SqliteValue::Text(SmallText::new("3.0")),
+            SqliteValue::Null,
+        ] {
+            assert_eq!(real_affinity_stored_integer(&other), None, "{other:?}");
+        }
+        // The largest stored integer takes serial type 5 (six bytes).
+        assert_eq!(
+            &serialize_record(&[SqliteValue::Integer(140_737_488_355_327)])[..2],
+            &[2, 5]
+        );
     }
 
     #[test]
@@ -5157,9 +5343,17 @@ mod tests {
 
     proptest::prop_compose! {
         fn arb_precomputed_header_case()
-            (kind in 0_u8..3, i in any::<i64>(), f in any::<f64>())
+            (kind in 0_u8..4, i in any::<i64>(), f in any::<f64>())
             -> (PrecomputedSerialTypeKind, SqliteValue, SqliteValue)
         {
+            // A STRICT REAL slot stores an integral real as the integer
+            // SQLite stores (bd-wbefq); kind 3 draws integral reals on both
+            // sides of the +-2^47 limit.
+            #[allow(clippy::cast_precision_loss)]
+            let f = if kind == 3 { (i >> 15) as f64 } else { f };
+            let real_stored = |value: SqliteValue| {
+                real_affinity_stored_integer(&value).map_or(value, SqliteValue::Integer)
+            };
             match kind {
                 0 => (
                     PrecomputedSerialTypeKind::NullPlaceholder,
@@ -5194,12 +5388,129 @@ mod tests {
                         (
                             PrecomputedSerialTypeKind::RealOrNull,
                             value.clone(),
-                            value,
+                            real_stored(value),
                         )
                     }
                 }
             }
         }
+    }
+
+    /// bd-wbefq: a REAL column's integral real is stored as SQLite stores it,
+    /// as an integer, through every layout of the generic writer (two values,
+    /// the fixed array, and the cached layout past 16), and only in the
+    /// columns named REAL.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn real_columns_store_integral_reals_as_integers() {
+        let limit = *REAL_AFFINITY_STORED_INTEGERS.end();
+        let reals = [
+            SqliteValue::Float(3.0),
+            SqliteValue::Float(2.5),
+            SqliteValue::Float(-0.0),
+            SqliteValue::Float(-300.0),
+            SqliteValue::Float(limit as f64),
+            SqliteValue::Float((limit + 1) as f64),
+            SqliteValue::Float(f64::NAN),
+            SqliteValue::Float(f64::INFINITY),
+            SqliteValue::Integer(7),
+            SqliteValue::Text("x".into()),
+            SqliteValue::Null,
+        ];
+        let stored = [
+            SqliteValue::Integer(3),
+            SqliteValue::Float(2.5),
+            SqliteValue::Integer(0),
+            SqliteValue::Integer(-300),
+            SqliteValue::Integer(limit),
+            SqliteValue::Float((limit + 1) as f64),
+            SqliteValue::Null,
+            SqliteValue::Float(f64::INFINITY),
+            SqliteValue::Integer(7),
+            SqliteValue::Text("x".into()),
+            SqliteValue::Null,
+        ];
+        for width in [1, 2, 3, reals.len(), 17, 40] {
+            let values: Vec<SqliteValue> = reals.iter().cycle().take(width).cloned().collect();
+            let expected: Vec<SqliteValue> = stored.iter().cycle().take(width).cloned().collect();
+            let mut record = Vec::new();
+            serialize_record_iter_into_with_real_columns(values.iter(), |_| true, &mut record);
+            assert_eq!(record, serialize_record(&expected), "width {width}");
+            assert_eq!(parse_record(&record), Some(expected), "width {width}");
+
+            // Negative case: with no REAL column every real stays a real.
+            serialize_record_iter_into_with_real_columns(values.iter(), |_| false, &mut record);
+            assert_eq!(
+                record,
+                serialize_record(&values),
+                "width {width}, no REAL column"
+            );
+        }
+
+        // Only the named column converts.
+        let values = [
+            SqliteValue::Float(4.0),
+            SqliteValue::Float(4.0),
+            SqliteValue::Float(4.0),
+        ];
+        let mut record = Vec::new();
+        serialize_record_iter_into_with_real_columns(
+            values.iter(),
+            |column| column == 1,
+            &mut record,
+        );
+        assert_eq!(
+            record,
+            serialize_record(&[
+                SqliteValue::Float(4.0),
+                SqliteValue::Integer(4),
+                SqliteValue::Float(4.0),
+            ])
+        );
+    }
+
+    /// bd-wbefq: a STRICT REAL slot of a precomputed header stores an integral
+    /// real as its integer on the Vec, slice and exact-size paths alike.
+    #[test]
+    fn precomputed_real_slot_stores_integral_reals_as_integers() {
+        let header = PrecomputedRecordHeader::new(&[
+            PrecomputedSerialTypeKind::NullPlaceholder,
+            PrecomputedSerialTypeKind::RealOrNull,
+            PrecomputedSerialTypeKind::RealOrNull,
+            PrecomputedSerialTypeKind::RealOrNull,
+        ]);
+        let values = [
+            SqliteValue::Integer(9),
+            SqliteValue::Float(1.0),
+            SqliteValue::Float(-70_000.0),
+            SqliteValue::Float(0.25),
+        ];
+        let expected = serialize_record(&[
+            SqliteValue::Null,
+            SqliteValue::Integer(1),
+            SqliteValue::Integer(-70_000),
+            SqliteValue::Float(0.25),
+        ]);
+        let mut record = Vec::new();
+        assert!(serialize_record_iter_with_precomputed_header_into(
+            values.iter(),
+            &header,
+            &mut record,
+        ));
+        assert_eq!(record, expected);
+        let size = record_iter_with_precomputed_header_exact_size(values.iter(), &header)
+            .expect("the header accepts these values");
+        assert_eq!(size, expected.len());
+        let mut slot = vec![0_u8; size];
+        assert!(
+            serialize_record_iter_with_precomputed_header_into_slice(
+                values.iter(),
+                &header,
+                &mut slot
+            )
+            .is_ok()
+        );
+        assert_eq!(slot, expected);
     }
 
     proptest::proptest! {

@@ -36174,8 +36174,10 @@ pub fn codegen_insert(
                 stmt_level,
                 row_done,
             );
-            emit_table_row_record(b, table, col_regs, rec_reg, &aff_str, || {
-                make_insert_record_p4(table, &aff_str)
+            let stores_integers = insert_record_stores_integral_reals_as_integers(b, table);
+            let rec_aff = table_record_affinity(&aff_str, stores_integers);
+            emit_table_row_record(b, table, col_regs, rec_reg, &rec_aff, || {
+                make_insert_record_p4(table, &rec_aff, stores_integers)
             });
             b.emit_op(
                 Opcode::Insert,
@@ -36719,8 +36721,13 @@ fn emit_upsert_do_update_apply(
     }
 
     let update_rec = b.alloc_reg();
-    emit_table_row_record(b, table, existing_regs, update_rec, aff_str, || {
-        make_insert_record_p4(table, aff_str)
+    // An UPSERT's DO UPDATE is an UPDATE of the assigned columns for SQLite's
+    // record too (bd-wbefq).
+    let stores_integers = collect_update_assignment_columns(table, assignments)
+        .is_ok_and(|targets| update_record_stores_integral_reals_as_integers(b, table, &targets));
+    let rec_aff = table_record_affinity(aff_str, stores_integers);
+    emit_table_row_record(b, table, existing_regs, update_rec, &rec_aff, || {
+        make_insert_record_p4(table, &rec_aff, stores_integers)
     });
     // bd-sque1: the DO UPDATE apply is semantically an UPDATE, so its re-insert
     // must ABORT — not REPLACE — on a uniqueness conflict. The conflict victim
@@ -37119,7 +37126,12 @@ fn codegen_insert_values(
         let preformatted_record = if matches!(ctx.text_encoding, TextEncoding::Utf8)
             && !not_null_replaces_default
         {
-            try_build_preformatted_insert_record(row_values, table, col_mapping)
+            try_build_preformatted_insert_record(
+                row_values,
+                table,
+                col_mapping,
+                insert_record_stores_integral_reals_as_integers(b, table),
+            )
         } else {
             None
         };
@@ -37300,15 +37312,192 @@ fn emit_table_insert_record(
         // INSERT can consume the baked row image directly from P4.
         P4::Blob(record.to_vec())
     } else {
-        emit_table_row_record(b, table, source_regs, target_reg, affinity, || {
-            make_insert_record_p4(table, affinity)
+        let stores_integers = insert_record_stores_integral_reals_as_integers(b, table);
+        let rec_aff = table_record_affinity(affinity, stores_integers);
+        emit_table_row_record(b, table, source_regs, target_reg, &rec_aff, || {
+            make_insert_record_p4(table, &rec_aff, stores_integers)
         });
         P4::Table(table.name.clone())
     }
 }
 
-fn make_insert_record_p4(table: &TableSchema, affinity: &str) -> P4 {
+/// Whether an INSERT's row record stores an integral real of a REAL column as
+/// an integer, as SQLite 3.54 does (bd-wbefq). SQLite applies the table's
+/// affinity in `MakeRecord`, which stores such a real as an integer, unless
+/// the statement already applied it with `OP_Affinity`, which leaves a plain
+/// real that the record keeps in eight bytes. It does that before the first
+/// CHECK it evaluates (every CHECK on an INSERT, none under
+/// `PRAGMA ignore_check_constraints`) and before the first index key it builds
+/// (every index on an INSERT). A WITHOUT ROWID row is its primary-key index
+/// entry, so it keeps its reals; a STRICT table's `OP_TypeCheck` stores the
+/// integer in every case. Triggers and generated columns change nothing. A
+/// TEMP table's `MemTable` keeps its reals ([`ProgramBuilder::set_mem_table_roots`]).
+fn insert_record_stores_integral_reals_as_integers(b: &ProgramBuilder, table: &TableSchema) -> bool {
+    !b.writes_mem_table(table.root_page)
+        && (table.strict
+            || (!table.without_rowid
+                && table.indexes.is_empty()
+                && (b.ignore_check_constraints() || table.check_constraints.is_empty())))
+}
+
+/// [`insert_record_stores_integral_reals_as_integers`] for an UPDATE, an
+/// UPDATE ... FROM or an UPSERT's DO UPDATE assigning `targets`. SQLite
+/// evaluates only the CHECKs that read a changed column (or the rowid, when
+/// the rowid changes), and builds new keys only for the indexes whose key
+/// terms or partial-index WHERE read a changed column, or for every index
+/// when the rowid changes ([`UpdateChangeSet`]). That is narrower than the
+/// indexes this codegen maintains ([`update_index_maintenance_mask`]), which
+/// decides work, not the stored bytes.
+fn update_record_stores_integral_reals_as_integers(
+    b: &ProgramBuilder,
+    table: &TableSchema,
+    targets: &UpdateAssignmentTargets,
+) -> bool {
+    if b.writes_mem_table(table.root_page) {
+        return false;
+    }
+    if table.strict {
+        return true;
+    }
+    if table.without_rowid {
+        return false;
+    }
+    let changes = UpdateChangeSet::new(table, targets);
+    if changes.rowid && !table.indexes.is_empty() {
+        return false;
+    }
+    if !b.ignore_check_constraints()
+        && table
+            .check_constraints
+            .iter()
+            .any(|check| changes.read_by_sql(table, &check.expr))
+    {
+        return false;
+    }
+    !table.indexes.iter().any(|index| {
+        let key_changes = if index.key_expressions.is_empty() {
+            index.columns.iter().any(|name| changes.names(table, name))
+        } else {
+            index
+                .key_expressions
+                .iter()
+                .any(|sql| changes.read_by_sql(table, sql))
+        };
+        key_changes
+            || index
+                .where_clause
+                .as_deref()
+                .is_some_and(|sql| changes.read_by_sql(table, sql))
+    })
+}
+
+/// The columns an UPDATE changes as SQLite counts them for its constraint
+/// checks and index keys (`sqlite3Update`'s `aXRef` and `chngRowid`): the
+/// assigned columns, the rowid when the INTEGER PRIMARY KEY or a hidden rowid
+/// name is assigned, and every generated column whose expression reads a
+/// changed column, to a fixed point. An expression that does not parse
+/// counts as reading a changed column.
+struct UpdateChangeSet {
+    columns: Vec<bool>,
+    rowid: bool,
+}
+
+impl UpdateChangeSet {
+    fn new(table: &TableSchema, targets: &UpdateAssignmentTargets) -> Self {
+        let mut changes = Self {
+            columns: vec![false; table.columns.len()],
+            rowid: targets.assigns_hidden_rowid,
+        };
+        for &column in &targets.columns {
+            match table.columns.get(column) {
+                Some(info) if info.is_ipk => changes.rowid = true,
+                Some(_) => changes.columns[column] = true,
+                None => {}
+            }
+        }
+        let generated: Vec<(usize, Option<Expr>)> = table
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(column, info)| {
+                let sql = info.generated_expr.as_deref()?;
+                Some((column, parse_table_expr(sql, table)))
+            })
+            .collect();
+        loop {
+            let mut progress = false;
+            for (column, expr) in &generated {
+                if !changes.columns[*column]
+                    && expr
+                        .as_ref()
+                        .is_none_or(|expr| changes.read_by(table, expr))
+                {
+                    changes.columns[*column] = true;
+                    progress = true;
+                }
+            }
+            if !progress {
+                return changes;
+            }
+        }
+    }
+
+    /// Whether the column `name` (an INTEGER PRIMARY KEY or hidden rowid name
+    /// meaning the rowid) changes.
+    fn names(&self, table: &TableSchema, name: &str) -> bool {
+        match table.column_index(name) {
+            Some(column) if table.columns[column].is_ipk => self.rowid,
+            Some(column) => self.columns[column],
+            None => self.rowid && is_hidden_rowid_alias_name(name),
+        }
+    }
+
+    /// Whether a schema expression (a CHECK, a generated column, an index key
+    /// or a partial-index WHERE, none of which holds a subquery) reads a
+    /// changed column.
+    fn read_by(&self, table: &TableSchema, expr: &Expr) -> bool {
+        match expr {
+            Expr::Column(column, _) => self.names(table, &column.column),
+            _ => expr.any_operand(|operand| self.read_by(table, operand)),
+        }
+    }
+
+    fn read_by_sql(&self, table: &TableSchema, sql: &str) -> bool {
+        parse_table_expr(sql, table).is_none_or(|expr| self.read_by(table, &expr))
+    }
+}
+
+/// The affinity string a table row's `MakeRecord` carries: the table's, or,
+/// when SQLite's `MakeRecord` would apply no affinity to the row
+/// (`stores_integral_reals_as_integers` false, see
+/// [`insert_record_stores_integral_reals_as_integers`]), the same string with
+/// BLOB (`A`) for each REAL column, so the record keeps their reals. Only `X`
+/// (the rowid alias placeholder) and `E` change what FrankenSQLite's
+/// `MakeRecord` writes.
+fn table_record_affinity(affinity: &str, stores_integral_reals_as_integers: bool) -> String {
+    if stores_integral_reals_as_integers {
+        affinity.to_owned()
+    } else {
+        affinity
+            .chars()
+            .map(|ch| if matches!(ch, 'E' | 'e') { 'A' } else { ch })
+            .collect()
+    }
+}
+
+/// A table row's `MakeRecord` P4: a STRICT table's precomputed header, or its
+/// record affinity string. A precomputed STRICT REAL slot stores an integral
+/// real as an integer, so a record that keeps its reals (`stores_integers`
+/// false, a TEMP table's) takes the affinity string instead.
+fn make_insert_record_p4(table: &TableSchema, affinity: &str, stores_integers: bool) -> P4 {
     try_build_precomputed_record_header(table)
+        .filter(|header| {
+            stores_integers
+                || header
+                    .slots
+                    .iter()
+                    .all(|slot| slot.kind != PrecomputedSerialTypeKind::RealOrNull)
+        })
         .map(P4::PrecomputedHeader)
         .unwrap_or_else(|| P4::Affinity(affinity.to_owned()))
 }
@@ -37348,6 +37537,7 @@ fn try_build_preformatted_insert_record(
     row_values: &[Expr],
     table: &TableSchema,
     col_mapping: Option<&[Option<usize>]>,
+    stores_integers: bool,
 ) -> Option<Vec<u8>> {
     if table.columns.iter().any(|col| col.generated_expr.is_some()) {
         return None;
@@ -37373,7 +37563,16 @@ fn try_build_preformatted_insert_record(
         } else {
             value
         };
-        stored_values.push(value.apply_affinity(type_affinity_for_char(column.affinity)));
+        let value = value.apply_affinity(type_affinity_for_char(column.affinity));
+        // bd-wbefq: an integral real of a REAL column is stored as the
+        // integer SQLite stores, like MakeRecord's.
+        let value = match fsqlite_types::record::real_affinity_stored_integer(&value) {
+            Some(integer) if matches!(column.affinity, 'E' | 'e') && stores_integers => {
+                SqliteValue::Integer(integer)
+            }
+            _ => value,
+        };
+        stored_values.push(value);
     }
 
     Some(fsqlite_types::record::serialize_record(&stored_values))
@@ -37866,8 +38065,10 @@ fn codegen_insert_select(
     );
 
     // MakeRecord from the read column values.
-    emit_table_row_record(b, target_table, final_regs, rec_reg, &aff_str, || {
-        make_insert_record_p4(target_table, &aff_str)
+    let stores_integers = insert_record_stores_integral_reals_as_integers(b, target_table);
+    let rec_aff = table_record_affinity(&aff_str, stores_integers);
+    emit_table_row_record(b, target_table, final_regs, rec_reg, &rec_aff, || {
+        make_insert_record_p4(target_table, &rec_aff, stores_integers)
     });
 
     // Insert into target table.
@@ -38163,8 +38364,10 @@ fn codegen_insert_select_without_from(
         stmt_level,
         done_label,
     );
-    emit_table_row_record(b, target_table, final_regs, rec_reg, &aff_str, || {
-        make_insert_record_p4(target_table, &aff_str)
+    let stores_integers = insert_record_stores_integral_reals_as_integers(b, target_table);
+    let rec_aff = table_record_affinity(&aff_str, stores_integers);
+    emit_table_row_record(b, target_table, final_regs, rec_reg, &rec_aff, || {
+        make_insert_record_p4(target_table, &rec_aff, stores_integers)
     });
 
     b.emit_op(
@@ -39008,7 +39211,11 @@ pub fn codegen_update(
             0,
         );
     }
-    emit_table_row_record(b, table, col_regs, rec_reg, &aff_str, || P4::Affinity(aff_str.clone()));
+    let rec_aff = table_record_affinity(
+        &aff_str,
+        update_record_stores_integral_reals_as_integers(b, table, &assignment_targets),
+    );
+    emit_table_row_record(b, table, col_regs, rec_reg, &rec_aff, || P4::Affinity(rec_aff.clone()));
 
     // Moving an INTEGER PRIMARY KEY uses that constraint's own algorithm
     // unless the statement overrides it. Other constraints resolve separately.
@@ -40143,7 +40350,11 @@ fn codegen_update_from(
         P4::Affinity(aff_str.clone()),
         0,
     );
-    emit_table_row_record(b, target, col_regs, rec_reg, &aff_str, || P4::Affinity(aff_str.clone()));
+    let rec_aff = table_record_affinity(
+        &aff_str,
+        update_record_stores_integral_reals_as_integers(b, target, &assignment_targets),
+    );
+    emit_table_row_record(b, target, col_regs, rec_reg, &rec_aff, || P4::Affinity(rec_aff.clone()));
 
     // UPDATE FROM resolves a moved rowid like the plain UPDATE lane.
     let oe_flag = effective_rowid_oe(target, stmt.or_conflict);
@@ -41370,7 +41581,7 @@ fn emit_table_row_record(
     declared_p4: impl FnOnce() -> P4,
 ) {
     let n_cols = table.columns.len();
-    let omit_virtual = !b.materializes_virtual_generated(table.root_page);
+    let omit_virtual = !b.writes_mem_table(table.root_page);
     let Some(order) = table.record_column_order(omit_virtual) else {
         b.emit_op(
             Opcode::MakeRecord,
@@ -42045,7 +42256,9 @@ fn emit_without_rowid_update_rewrite(
     // PHASE C: insert NEW. Every conflicting row has been resolved above, so
     // this insert must not itself REPLACE.
     let rec_reg = b.alloc_reg();
-    emit_table_row_record(b, table, new_regs, rec_reg, &aff_str, || P4::Affinity(aff_str.clone()));
+    // A WITHOUT ROWID row keeps its reals unless STRICT (bd-wbefq).
+    let rec_aff = table_record_affinity(&aff_str, table.strict);
+    emit_table_row_record(b, table, new_regs, rec_reg, &rec_aff, || P4::Affinity(rec_aff.clone()));
     b.emit_op(
         Opcode::IdxInsert,
         table_cursor,
@@ -42370,7 +42583,9 @@ fn emit_without_rowid_row_insert(
     }
 
     let rec_reg = b.alloc_reg();
-    emit_table_row_record(b, table, val_regs, rec_reg, &aff_str, || P4::Affinity(aff_str.clone()));
+    // A WITHOUT ROWID row keeps its reals unless STRICT (bd-wbefq).
+    let rec_aff = table_record_affinity(&aff_str, table.strict);
+    emit_table_row_record(b, table, val_regs, rec_reg, &rec_aff, || P4::Affinity(rec_aff.clone()));
     b.emit_op(
         Opcode::IdxInsert,
         table_cursor,
@@ -42647,8 +42862,10 @@ fn emit_without_rowid_upsert_do_update_apply(
         0,
     );
     let rec_reg = b.alloc_reg();
-    emit_table_row_record(b, table, existing_regs, rec_reg, &aff_str, || {
-        P4::Affinity(aff_str.clone())
+    // A WITHOUT ROWID row keeps its reals unless STRICT (bd-wbefq).
+    let rec_aff = table_record_affinity(&aff_str, table.strict);
+    emit_table_row_record(b, table, existing_regs, rec_reg, &rec_aff, || {
+        P4::Affinity(rec_aff.clone())
     });
     b.emit_op(
         Opcode::IdxInsert,
@@ -44379,7 +44596,7 @@ fn emit_stored_generated_columns(b: &mut ProgramBuilder, table: &TableSchema, va
     // Register-context reads of a VIRTUAL column always re-expand its
     // expression, so the order of these writes cannot change any value
     // computed above or below.
-    if b.materializes_virtual_generated(table.root_page) {
+    if b.writes_mem_table(table.root_page) {
         let gen_ctx = ScanCtx {
             cursor: 0,
             table,
@@ -60006,6 +60223,12 @@ pub fn emit_backfill_key_expr(
 /// written by post-creation DML. INTEGER PRIMARY KEY columns read the rowid;
 /// all other columns read the record slot directly, so this is a drop-in
 /// replacement for a raw `Opcode::Column` read.
+///
+/// A stored REAL column is read as the record stores it
+/// (`Opcode::ColumnStored`, bd-wbefq): SQLite's CREATE INDEX drops the
+/// `OP_RealAffinity` after a plain key term's read, so a row that stores an
+/// integral real as an integer keys as that integer.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 pub fn emit_backfill_column_read(
     b: &mut ProgramBuilder,
     col_idx: usize,
@@ -60013,6 +60236,19 @@ pub fn emit_backfill_column_read(
     cursor: i32,
     table: &TableSchema,
 ) {
+    let column = &table.columns[col_idx];
+    // A VIRTUAL generated column has no stored value to copy.
+    if column.affinity == 'E' && !column.is_ipk && column.generated_stored != Some(false) {
+        b.emit_op(
+            Opcode::ColumnStored,
+            cursor,
+            col_idx as i32,
+            target_reg,
+            P4::None,
+            0,
+        );
+        return;
+    }
     emit_table_column_read(b, cursor, table, None, None, col_idx, target_reg);
 }
 
@@ -64192,7 +64428,7 @@ mod tests {
             Expr::Literal(Literal::String("payload".to_owned()), Span::ZERO),
         ];
 
-        let record = try_build_preformatted_insert_record(&row_values, table, None)
+        let record = try_build_preformatted_insert_record(&row_values, table, None, false)
             .expect("literal IPK row should preformat");
         let parsed = fsqlite_types::record::parse_record(&record)
             .expect("preformatted record should decode");
@@ -64224,7 +64460,7 @@ mod tests {
         }];
         let row_values = vec![Expr::Literal(Literal::String("42".to_owned()), Span::ZERO)];
 
-        let record = try_build_preformatted_insert_record(&row_values, &schema[0], None)
+        let record = try_build_preformatted_insert_record(&row_values, &schema[0], None, false)
             .expect("literal row should preformat");
         let parsed = fsqlite_types::record::parse_record(&record)
             .expect("preformatted record should decode");
@@ -64271,7 +64507,8 @@ mod tests {
         let mapping = [Some(0), None];
 
         assert!(
-            try_build_preformatted_insert_record(&row_values, &schema[0], Some(&mapping)).is_none(),
+            try_build_preformatted_insert_record(&row_values, &schema[0], Some(&mapping), false)
+                .is_none(),
             "omitted non-IPK columns must stay on the runtime DEFAULT path"
         );
     }
@@ -64314,8 +64551,9 @@ mod tests {
         let omitted_values = vec![Expr::Literal(Literal::Integer(1), Span::ZERO)];
         let omitted_mapping = [Some(0), None];
 
-        let record = try_build_preformatted_insert_record(&explicit_null_values, &schema[0], None)
-            .expect("explicit NULL is a fully determined stored value");
+        let record =
+            try_build_preformatted_insert_record(&explicit_null_values, &schema[0], None, false)
+                .expect("explicit NULL is a fully determined stored value");
         let parsed = fsqlite_types::record::parse_record(&record)
             .expect("preformatted record should decode");
         assert_eq!(parsed, vec![SqliteValue::Integer(1), SqliteValue::Null]);
@@ -64324,6 +64562,7 @@ mod tests {
                 &omitted_values,
                 &schema[0],
                 Some(&omitted_mapping),
+                false,
             )
             .is_none(),
             "omitted columns must not be treated as explicit NULL literals"
@@ -82540,7 +82779,7 @@ mod tests {
                 };
                 let mut b = ProgramBuilder::new();
                 if temp {
-                    b.set_materialized_virtual_generated_roots([2]);
+                    b.set_mem_table_roots([2]);
                 }
                 let ctx = CodegenContext::default();
                 match statement {

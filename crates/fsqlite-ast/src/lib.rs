@@ -1371,7 +1371,7 @@ pub struct SqlFunctionCallRef<'a> {
 impl Expr {
     /// Whether `test` holds for one of this expression's direct operands,
     /// leaving its subqueries out.
-    fn any_operand(&self, test: fn(&Self) -> bool) -> bool {
+    pub fn any_operand(&self, mut test: impl FnMut(&Self) -> bool) -> bool {
         match self {
             Self::BinaryOp { left, right, .. } => test(left) || test(right),
             Self::UnaryOp { expr, .. }
@@ -1382,7 +1382,7 @@ impl Expr {
                 expr, low, high, ..
             } => test(expr) || test(low) || test(high),
             Self::In { expr, set, .. } => {
-                test(expr) || matches!(set, InSet::List(values) if values.iter().any(test))
+                test(expr) || matches!(set, InSet::List(values) if values.iter().any(&mut test))
             }
             Self::Like {
                 expr,
@@ -1396,7 +1396,7 @@ impl Expr {
                 else_expr,
                 ..
             } => {
-                operand.as_deref().is_some_and(test)
+                operand.as_deref().is_some_and(&mut test)
                     || whens.iter().any(|(when, then)| test(when) || test(then))
                     || else_expr.as_deref().is_some_and(test)
             }
@@ -1406,7 +1406,7 @@ impl Expr {
                 filter,
                 ..
             } => {
-                matches!(args, FunctionArgs::List(exprs) if exprs.iter().any(test))
+                matches!(args, FunctionArgs::List(exprs) if exprs.iter().any(&mut test))
                     || order_by.iter().any(|term| test(&term.expr))
                     || filter.as_deref().is_some_and(test)
             }

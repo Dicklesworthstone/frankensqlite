@@ -316,7 +316,7 @@ pub(crate) fn opcode_register_spans(op: &VdbeOp) -> OpcodeRegisterSpans {
             // liveness standpoint it both reads and writes that single slot.
             (start, len, start, len)
         }
-        Opcode::ColumnSubstrPrefix | Opcode::ColumnOctetLength => {
+        Opcode::ColumnSubstrPrefix | Opcode::ColumnOctetLength | Opcode::ColumnStored => {
             let (write_start, write_len) = register_range(op.p3, 1);
             (-1, 0, write_start, write_len)
         }
@@ -677,9 +677,9 @@ pub struct ProgramBuilder {
     /// bd-hja9y: true when `PRAGMA ignore_check_constraints = ON` is active for
     /// this compilation, suppressing CHECK constraint bytecode emission.
     ignore_check_constraints: bool,
-    /// bd-01uq7: MemDatabase-backed (TEMP) table roots whose written rows carry
-    /// computed VIRTUAL generated values instead of leaving those columns out.
-    materialized_virtual_generated_roots: Vec<i32>,
+    /// MemDatabase-backed (TEMP) table roots this statement writes
+    /// ([`Self::set_mem_table_roots`]).
+    mem_table_roots: Vec<i32>,
     /// bd-w4pr1.13.31: literals loaded once, in the prologue `Init` jumps to,
     /// with the register each one lives in (see [`Self::hoisted_literal`]).
     hoisted_literals: Vec<(HoistedLiteral, i32)>,
@@ -739,7 +739,7 @@ impl ProgramBuilder {
             generated_column_emission: None,
             preserves_rows_on_constraint: false,
             ignore_check_constraints: false,
-            materialized_virtual_generated_roots: Vec::new(),
+            mem_table_roots: Vec::new(),
             hoisted_literals: Vec::new(),
             parallel_aggregate: None,
             parallel_top_n: None,
@@ -895,17 +895,25 @@ impl ProgramBuilder {
         self.preserves_rows_on_constraint = preserves;
     }
 
-    /// bd-01uq7: a `MemTable` enforces UNIQUE over its stored cells and has no
-    /// index B-tree to hold a computed key, so rows written to these roots keep
-    /// every declared column, with the computed value of each VIRTUAL
-    /// generated column. Reads still recompute the column. Every other table's
-    /// record leaves VIRTUAL columns out, as stock does (bd-w4pr1.31).
-    pub fn set_materialized_virtual_generated_roots(&mut self, roots: impl IntoIterator<Item = i32>) {
-        self.materialized_virtual_generated_roots = roots.into_iter().collect();
+    /// The MemDatabase-backed (TEMP) table roots this statement may write. A
+    /// `MemTable` holds row values, not stock's file format, so a row written
+    /// to one of them differs from a main-database record in two ways:
+    ///
+    /// - bd-01uq7: it keeps every declared column, with the computed value of
+    ///   each VIRTUAL generated column, because a `MemTable` enforces UNIQUE
+    ///   over its stored cells and has no index B-tree to hold a computed key.
+    ///   Reads still recompute the column. Every other table's record leaves
+    ///   VIRTUAL columns out, as stock does (bd-w4pr1.31).
+    /// - bd-wbefq: it keeps an integral real of a REAL column as a real. Stock
+    ///   stores one as an integer and turns it back into a real when it reads
+    ///   the column; `MemTable` readers take values as they are stored.
+    pub fn set_mem_table_roots(&mut self, roots: impl IntoIterator<Item = i32>) {
+        self.mem_table_roots = roots.into_iter().collect();
     }
 
-    fn materializes_virtual_generated(&self, root_page: i32) -> bool {
-        self.materialized_virtual_generated_roots.contains(&root_page)
+    /// Whether `root_page` is one of [`Self::set_mem_table_roots`]'s roots.
+    fn writes_mem_table(&self, root_page: i32) -> bool {
+        self.mem_table_roots.contains(&root_page)
     }
 
     /// Reserve a contiguous range of auxiliary cursor identifiers.
@@ -1608,6 +1616,7 @@ fn compute_attached_memdb_requirement_reason(ops: &[VdbeOp]) -> Option<&'static 
             | Opcode::Column
             | Opcode::ColumnSubstrPrefix
             | Opcode::ColumnOctetLength
+            | Opcode::ColumnStored
             | Opcode::Count
             | Opcode::SeekLT
             | Opcode::SeekLE
