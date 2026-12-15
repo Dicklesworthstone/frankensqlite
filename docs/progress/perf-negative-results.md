@@ -94,6 +94,51 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - KEPT (bd-f5922: total / avg / sum of a REAL column fold the snapshot in rowid order on the statement's thread; total(c) x2.26 -> x1.09 stock, avg(c) likewise; the parallel aggregate rows unchanged; stock 3.54.1 live)
+
+- Target: an ungrouped `total`, `avg` or `sum` of a REAL column over a full scan. The parallel aggregate plan
+  (bd-w4pr1.13.11) cannot run them, since a float sum depends on the order of its additions and the threads
+  merge per-run sums, so they ran the serial bytecode loop at about 1,076 instructions a row: x2.5 stock on 1M
+  rows while `sum` of an INTEGER column ran x0.97.
+- Change: codegen attaches an ordered plan (`ParallelAggregatePlan::ordered_sums`): `total` and `avg` ride as
+  sums of their column with the result they finish as, and a `sum` of a REAL column joins them. The engine
+  runs an ordered plan on the statement's thread, even with one worker, from the same snapshot reader the
+  parallel plans use (autocommit reads; none inside a concurrent transaction), visiting every leaf in key
+  order (`snapshot_walk::walk_leaves_on_this_thread`) and adding through fsqlite-func's `SumState`, the serial
+  loop's own accumulator, so its answers are the serial loop's by construction. The hot loop leaves the plan's
+  `OpenRead` to the arm that tries it (it opened synchronously whenever workers <= 1, in both of the engine's
+  entry paths).
+- History: the first cut added an ordered variant to `AggState` and `ParallelAggregate` and cost the parallel
+  rows +8M (sum(a)) to +23M (max(b)) instructions on 1M rows, +3% to +7.6% time. Attributed in four rounds of
+  callgrind: not the accumulator (out of line: no change), not the shared match arm (own fold: no change), not
+  the enum variants (own state type: no change), but `Row::with_value`, which LLVM stopped inlining into the
+  min / max path once the ordered fold instantiated it a second time. Forced inline, the parallel rows are back
+  to base (callgrind at 200k rows: sum(a) 84,054,530 -> 84,052,775, max(b) 255,677,925 -> 255,736,083).
+- Measured (`agg_ab.sh`, thinkstation1, governor performance, load 8-14 from other sessions; stock-written
+  1M-row table t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL); 7 interleaved reps; perf stat user
+  instructions and task-clock, medians): base 973e8a31d (CLI 15d924a361ee463d), candidate (8219eeacbb3665ad),
+  stock 3.54.1 (d4b2b9543e3a000b). Answers equal stock's on every row.
+
+  | query | stock | base | bd-f5922 |
+  |---|---|---|---|
+  | `total(c)` | 472M / 42.3 ms | 1,011M / 95.8 ms (x2.26) | 452M / 46.2 ms (x1.09) |
+  | `sum(a)` | 388M / 39.3 | 398.25M / 38.5 | 398.16M / 38.8 |
+  | `count(*), sum(a)` | 450M / 44.5 | 414.18M / 39.6 | 414.18M / 39.8 |
+  | `count(*), sum(a) WHERE a > 10` | 539M / 53.6 | 501.3M / 44.0 | 504.3M / 43.6 |
+  | `max(b)` | 544M / 45.3 | 1,234.62M / 85.2 | 1,234.62M / 86.9 (+2.0%, same instructions) |
+
+  The bead's probe shapes (`scan_shapes.sh`, best of 3, final CLI 8219eeacbb3665ad): `total(c)` x1.02,
+  `avg(c)` x1.10, `count(*), sum(a), total(c)` x0.84, `sum(a), total(c)` x0.89 (base x2.30, x2.24, x2.07,
+  x2.08). Commit b899115a9.
+- Correctness: keeper `bd_f5922_ordered_aggregate_oracle`: seven queries over 6,000 rows built to defeat a
+  plain or merged float sum (cancelling 1e16 pairs, tenths, integral reals stored as integers, numeric and
+  non-numeric TEXT, NULLs, an integer sum that overflows in rowid order) give, bit for bit, stock's answer and
+  the serial loop's (the same query inside an explicit transaction), at one worker and four, with the walk's
+  record proving the ordered plan ran; a second test pins the compensated sum of 1e17, 2.0, -1e17 x3 at 6.0
+  where a plain sum gives 0.0. The codegen test asserts which shapes get an ordered plan and that the threaded
+  shapes do not.
+- Not done here: `max(b)` (x1.9) and GROUP BY rows still run slower than stock for other reasons.
+
 ## 2026-12-14 - KEPT (bd-j4e7a: INSERT INTO t2 SELECT * FROM t1 copies each record as stock's transfer optimization does; the copy x2.47 -> x1.38 stock, stored bytes now stock's; prediction x1.10 missed; stock 3.54.1 live)
 
 - Target: a bare `INSERT INTO t2 SELECT * FROM t1` (the ALTER-rebuild and archive-copy shape). Stock's
