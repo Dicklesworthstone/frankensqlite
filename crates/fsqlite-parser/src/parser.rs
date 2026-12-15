@@ -296,6 +296,9 @@ pub struct Parser {
     // Older FrankenSQLite files may contain a table constraint followed by
     // a column. Only the stored-schema reader accepts this historical order.
     reading_stored_schema: bool,
+    // SQLite stores view and trigger bodies before resolving their joins.
+    // This also applies to fresh CREATEs, independently of schema reload.
+    pub(crate) defer_join_checks: bool,
     // The source text, kept only where token spelling matters: cache PRAGMAs
     // interpret a number's spelling, virtual table modules receive their
     // argument text, ATTACH retains the case of keyword aliases, a keyword
@@ -342,6 +345,7 @@ impl Parser {
         Self {
             tokens,
             reading_stored_schema: false,
+            defer_join_checks: false,
             source_sql: None,
             pos: 0,
             errors: Vec::new(),
@@ -1382,7 +1386,7 @@ impl Parser {
             if let Some(jt) = self.try_join_type()? {
                 let table = crate::expr::later_from_item(self.parse_table_or_subquery()?);
                 let constraint = self.parse_join_constraint()?;
-                if jt.natural && constraint.is_some() {
+                if jt.natural && constraint.is_some() && !self.defer_join_checks {
                     return Err(self.err_msg("a NATURAL join may not have an ON or USING clause"));
                 }
                 joins.push(JoinClause {
@@ -1921,6 +1925,16 @@ impl Parser {
     // CREATE
     // -----------------------------------------------------------------------
 
+    fn with_deferred_join_checks(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<Statement, ParseError>,
+    ) -> Result<Statement, ParseError> {
+        let previous = std::mem::replace(&mut self.defer_join_checks, true);
+        let result = parse(self);
+        self.defer_join_checks = previous;
+        result
+    }
+
     fn parse_create(&mut self) -> Result<Statement, ParseError> {
         self.expect_kw(&TokenKind::KwCreate)?;
         let temporary = self.eat_kw(&TokenKind::KwTemp) || self.eat_kw(&TokenKind::KwTemporary);
@@ -1942,13 +1956,13 @@ impl Parser {
             if unique {
                 return Err(self.err_expected("INDEX after UNIQUE"));
             }
-            return self.parse_create_view(temporary);
+            return self.with_deferred_join_checks(|parser| parser.parse_create_view(temporary));
         }
         if self.eat_kw(&TokenKind::KwTrigger) {
             if unique {
                 return Err(self.err_expected("INDEX after UNIQUE"));
             }
-            return self.parse_create_trigger(temporary);
+            return self.with_deferred_join_checks(|parser| parser.parse_create_trigger(temporary));
         }
         if self.eat_kw(&TokenKind::KwVirtual) {
             if temporary || unique {
@@ -3243,6 +3257,7 @@ fn parse_statements_with_scratch_inner(
     let mut parser = Parser {
         tokens: std::mem::take(&mut scratch.tokens),
         reading_stored_schema: false,
+        defer_join_checks: false,
         source_sql: None,
         pos: 0,
         errors: std::mem::take(&mut scratch.errors),
@@ -6053,6 +6068,30 @@ mod tests {
         } else {
             unreachable!("expected Select");
         }
+    }
+
+    #[test]
+    fn natural_join_constraint_deferral_is_scoped_to_stored_bodies() {
+        for definition in [
+            "CREATE VIEW v AS SELECT * FROM a NATURAL JOIN b ON 1",
+            "CREATE TRIGGER tr AFTER INSERT ON a BEGIN SELECT * FROM a NATURAL JOIN b USING(x); END",
+        ] {
+            let mut parser = Parser::from_sql(&format!(
+                "{definition}; SELECT * FROM a NATURAL JOIN b USING(x);"
+            ));
+            let (statements, errors) = parser.parse_all();
+            assert_eq!(statements.len(), 1, "{definition}");
+            assert_eq!(errors.len(), 1, "{definition}");
+            assert!(
+                errors[0]
+                    .to_string()
+                    .contains("a NATURAL join may not have an ON or USING clause")
+            );
+            assert!(!parser.defer_join_checks);
+        }
+        let mut malformed = Parser::from_sql("CREATE VIEW v AS SELECT * FROM a NATURAL JOIN b ON");
+        assert!(!malformed.parse_all().1.is_empty());
+        assert!(!malformed.defer_join_checks);
     }
 
     #[test]

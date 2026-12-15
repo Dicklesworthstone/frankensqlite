@@ -37781,6 +37781,13 @@ impl Connection {
             if is_prepared_schema_statement(parsed.as_ref()) {
                 return Box::pin(self.prepare_schema_statement(original_sql, parsed.as_ref())).await;
             }
+            if let Statement::Pragma(pragma) = parsed.as_ref()
+                && (pragma.name.name.eq_ignore_ascii_case("table_info")
+                    || pragma.name.name.eq_ignore_ascii_case("table_xinfo"))
+                && let Some(name) = pragma.value.as_ref().and_then(pragma_identifier_text)
+            {
+                Box::pin(self.validate_prepared_table_info(pragma, name)).await?;
+            }
             // bd-7c6m7: mirror execute_statement_impl_after_background_status:
             // rewrite parenless no-arg pragma TVFs (`SELECT ... FROM pragma_database_list`)
             // into call form BEFORE column binding and validation so prepared
@@ -69733,7 +69740,7 @@ impl Connection {
                 Ok(())
             }
             Statement::Update(update) => {
-                if update_dml_clauses_have_subquery_or_in_table(update) {
+                if update_requires_relation_validation(update) {
                     SelectRelationResolver::new(self).validate_dml_update_relations(update)?;
                 }
                 if let Some(from) = &update.from {
@@ -91535,6 +91542,16 @@ impl Connection {
         let mut dependent_view_sql_updates = Vec::new();
         let mut dependent_trigger_sql_updates = Vec::new();
         let mut renamed_autoindex_master_rows = Vec::new();
+        // A rewrite can break a previously valid reference. Keep the pre-edit
+        // catalog until the new definitions resolve, including in autocommit
+        // where there is no enclosing BEGIN snapshot to restore.
+        let rename_snapshot = (!self.pragma_state.borrow().legacy_alter_table
+            && matches!(
+                alter.action,
+                AlterTableAction::RenameTo(_) | AlterTableAction::RenameColumn { .. }
+            )
+            && (!self.views.borrow().is_empty() || !self.triggers.borrow().is_empty()))
+        .then(|| self.snapshot());
         let new_schema = match &alter.action {
             AlterTableAction::RenameTo(new_name) => {
                 let table_idx = self
@@ -91568,6 +91585,7 @@ impl Connection {
                     self.validate_schema_objects_for_alter_rename(
                         alters_temp_table,
                         &owner_schema,
+                        "",
                     )?;
                 }
                 let mut schema = self.schema.borrow_mut();
@@ -91661,7 +91679,7 @@ impl Connection {
                 // bd-w4pr1.29: SQLite validates every view and trigger in the
                 // altered database (and TEMP for non-TEMP renames) before
                 // committing RENAME COLUMN.
-                self.validate_schema_objects_for_alter_rename(alters_temp_table, &owner_schema)?;
+                self.validate_schema_objects_for_alter_rename(alters_temp_table, &owner_schema, "")?;
                 let mut schema = self.schema.borrow_mut();
                 let table = &schema[table_idx];
                 let mut renamed_table = table.clone();
@@ -92262,7 +92280,7 @@ impl Connection {
                 // resolve, or the drop is refused and the schema left as it
                 // was, even for an object that has nothing to do with this
                 // table.
-                self.validate_schema_objects_for_alter_rename(alters_temp_table, &owner_schema)?;
+                self.validate_schema_objects_for_alter_rename(alters_temp_table, &owner_schema, "")?;
                 let mut schema = self.schema.borrow_mut();
                 let table = schema
                     .iter_mut()
@@ -92496,6 +92514,12 @@ impl Connection {
             ));
         }
 
+        // Check MAIN before changing sqlite_sequence or sqlite_schema. TEMP
+        // has its own name map, updated below before its equivalent check.
+        if !alters_temp_table && let Some(snapshot) = &rename_snapshot {
+            self.validate_rewritten_schema(snapshot, false, &owner_schema, Some(&new_schema))?;
+        }
+
         if let AlterTableAction::RenameTo(new_name) = &alter.action {
             let old_key = old_name.to_ascii_lowercase();
             let new_key = new_name.to_ascii_lowercase();
@@ -92591,6 +92615,9 @@ impl Connection {
             drop(temp_sql);
             self.rebuild_schema_indices();
             self.validate_schema_index();
+            if let Some(snapshot) = &rename_snapshot {
+                self.validate_rewritten_schema(snapshot, true, &owner_schema, None)?;
+            }
             self.note_temp_schema_change();
             return Ok(());
         }
@@ -92726,7 +92753,10 @@ impl Connection {
         {
             return Err(alter_rename_conflict_error(new_name));
         }
-        self.validate_schema_objects_for_alter_rename(false, owner_schema)?;
+        let legacy_alter = self.pragma_state.borrow().legacy_alter_table;
+        if !legacy_alter {
+            self.validate_schema_objects_for_alter_rename(false, owner_schema, "")?;
+        }
 
         // Recover the CREATE VIRTUAL TABLE args from the persisted DDL so the
         // shadow-name derivation matches exactly what CREATE produced (the
@@ -92798,6 +92828,44 @@ impl Connection {
         create_stmt.name.name = new_name.to_owned();
         let new_vtab_sql = create_stmt.to_string();
 
+        // Check the candidate catalog before touching the stored rows or
+        // re-keying the live FTS5 instance. A rejected rename must preserve
+        // both the old virtual table and all its shadow tables.
+        let snapshot = (!legacy_alter
+            && (!self.views.borrow().is_empty() || !self.triggers.borrow().is_empty()))
+        .then(|| self.snapshot());
+        {
+            let mut schema = self.schema.borrow_mut();
+            for table in schema.iter_mut() {
+                if table.name.eq_ignore_ascii_case(old_name) {
+                    new_name.clone_into(&mut table.name);
+                    continue;
+                }
+                if let Some(new_def) = old_shadow_names
+                    .iter()
+                    .zip(new_shadow_defs.iter())
+                    .find(|(old_shadow, _)| table.name.eq_ignore_ascii_case(old_shadow))
+                    .map(|(_, new_def)| new_def)
+                {
+                    table.name = new_def.name.clone();
+                }
+            }
+        }
+        let dependent_view_sql_updates = if legacy_alter {
+            Vec::new()
+        } else {
+            self.rename_dependent_views_for_table_rename(old_name, new_name, false)
+        };
+        let dependent_trigger_sql_updates = self.rename_dependent_triggers_for_table_rename(
+            old_name,
+            new_name,
+            false,
+            legacy_alter,
+        );
+        if let Some(snapshot) = &snapshot {
+            self.validate_rewritten_schema(snapshot, false, owner_schema, None)?;
+        }
+
         // 1) sqlite_master: rename the vtab row (name/tbl_name/sql). The helper
         //    also re-keys the `original_ddl_sql` cache old -> new. Root page
         //    (0 for a vtab) is preserved.
@@ -92823,27 +92891,7 @@ impl Connection {
             .await?;
         }
 
-        // 3) In-memory schema catalog: rename the vtab entry and every shadow
-        //    entry in one borrow pass.
-        {
-            let mut schema = self.schema.borrow_mut();
-            for table in schema.iter_mut() {
-                if table.name.eq_ignore_ascii_case(old_name) {
-                    new_name.clone_into(&mut table.name);
-                    continue;
-                }
-                if let Some(new_def) = old_shadow_names
-                    .iter()
-                    .zip(new_shadow_defs.iter())
-                    .find(|(old_shadow, _)| table.name.eq_ignore_ascii_case(old_shadow))
-                    .map(|(_, new_def)| new_def)
-                {
-                    table.name = new_def.name.clone();
-                }
-            }
-        }
-
-        // 4) Re-key the live virtual-table registry (keyed by UPPERCASE name).
+        // 3) Re-key the live virtual-table registry (keyed by UPPERCASE name).
         //    The Fts5Table instance stores no name, so re-keying is enough.
         let old_key = old_name.to_ascii_uppercase();
         let new_key = new_name.to_ascii_uppercase();
@@ -92862,7 +92910,7 @@ impl Connection {
             }
         }
 
-        // 5) Re-key the shadow tables' rowid-alias / WITHOUT ROWID PK maps
+        // 4) Re-key the shadow tables' rowid-alias / WITHOUT ROWID PK maps
         //    (keyed by lowercase name). `_data`/`_content`/`_docsize` carry an
         //    INTEGER PRIMARY KEY rowid alias; `_idx`/`_config` are WITHOUT
         //    ROWID. The generic rename path re-keys these for ordinary tables;
@@ -92890,20 +92938,7 @@ impl Connection {
             }
         }
 
-        // 6) Follow the rename through any dependent views/triggers, mirroring
-        //    the generic path (usually a no-op for an FTS5 table).
-        let legacy_alter = self.pragma_state.borrow().legacy_alter_table;
-        let dependent_view_sql_updates = if legacy_alter {
-            Vec::new()
-        } else {
-            self.rename_dependent_views_for_table_rename(old_name, new_name, false)
-        };
-        let dependent_trigger_sql_updates = self.rename_dependent_triggers_for_table_rename(
-            old_name,
-            new_name,
-            false,
-            legacy_alter,
-        );
+        // 5) Persist the validated dependent definitions.
         for (view_name, view_sql) in &dependent_view_sql_updates {
             self.update_sqlite_master_typed_sql("view", view_name, view_sql)
                 .await?;
@@ -99492,6 +99527,46 @@ impl Connection {
         Ok(())
     }
 
+    /// bd-otn1a: resolve rewritten definitions in the candidate catalog,
+    /// before publishing it. A renamed MAIN table may take a TEMP name.
+    /// Expose the final shadowing for resolution, then put the table back
+    /// in its slot for the remaining catalog edits and the outer ALTER guard.
+    fn validate_rewritten_schema(
+        &self,
+        snapshot: &DbSnapshot,
+        temp_only: bool,
+        owner: &str,
+        main_table: Option<&TableSchema>,
+    ) -> Result<()> {
+        let parked = main_table.and_then(|renamed| {
+            let key = renamed.name.to_ascii_lowercase();
+            if !self.temp_table_names.borrow().contains(&key) {
+                return None;
+            }
+            let mut schema = self.schema.borrow_mut();
+            let slot = schema.iter().position(|t| t.root_page == renamed.root_page)?;
+            self.shadowed_main_tables
+                .borrow_mut()
+                .insert(key.clone(), schema.remove(slot));
+            Some((slot, key, renamed))
+        });
+        self.rebuild_schema_indices();
+        if let Err(error) = self.validate_schema_objects_for_alter_rename(
+            temp_only,
+            owner,
+            " after rename",
+        ) {
+            self.restore_snapshot_state(snapshot);
+            return Err(error);
+        }
+        if let Some((slot, key, renamed)) = parked {
+            self.shadowed_main_tables.borrow_mut().remove(&key);
+            self.schema.borrow_mut().insert(slot, renamed.clone());
+            self.rebuild_schema_indices();
+        }
+        Ok(())
+    }
+
     /// bd-w4pr1.29: SQLite's `sqlite_rename_table` / `sqlite_rename_column`
     /// resolve every view and trigger in the altered database (and in `temp`
     /// whenever the altered table is not itself in `temp`) before committing a
@@ -99502,13 +99577,14 @@ impl Connection {
         &self,
         alters_temp_table: bool,
         owner_schema: &str,
+        context: &str,
     ) -> Result<()> {
         if !alters_temp_table {
-            self.validate_views_for_alter_rename(false, Some(owner_schema))?;
-            self.validate_triggers_for_alter_rename(false, Some(owner_schema))?;
+            self.validate_views_for_alter_rename(false, Some(owner_schema), context)?;
+            self.validate_triggers_for_alter_rename(false, Some(owner_schema), context)?;
         }
-        self.validate_views_for_alter_rename(true, None)?;
-        self.validate_triggers_for_alter_rename(true, None)?;
+        self.validate_views_for_alter_rename(true, None, context)?;
+        self.validate_triggers_for_alter_rename(true, None, context)?;
         Ok(())
     }
 
@@ -99516,6 +99592,7 @@ impl Connection {
         &self,
         temp_only: bool,
         owner_label: Option<&str>,
+        context: &str,
     ) -> Result<()> {
         let views: Vec<ViewDef> = self
             .views
@@ -99575,7 +99652,7 @@ impl Connection {
             });
             if let Err(err) = validation {
                 return Err(FrankenError::FunctionError(format!(
-                    "error in view {}: {err}",
+                    "error in view {}{context}: {err}",
                     view.name
                 )));
             }
@@ -99587,6 +99664,7 @@ impl Connection {
         &self,
         temp_only: bool,
         owner_label: Option<&str>,
+        context: &str,
     ) -> Result<()> {
         let triggers: Vec<Arc<TriggerDef>> = self
             .triggers
@@ -99598,7 +99676,7 @@ impl Connection {
         for trigger in &triggers {
             if let Err(err) = self.validate_single_trigger_for_alter_rename(trigger, owner_label) {
                 return Err(FrankenError::FunctionError(format!(
-                    "error in trigger {}: {err}",
+                    "error in trigger {}{context}: {err}",
                     trigger.name
                 )));
             }
@@ -110709,6 +110787,47 @@ impl Connection {
             // Even an indexless or FK-free local relation stops the lookup.
             conn.table_exists_for_scope(name, scope) || conn.view_index_for_scope(name, scope).is_some()
         }).await
+    }
+
+    // PRAGMA execution is deferred, but SQLite resolves a view's output
+    // columns while preparing table_info/table_xinfo. Only inspect the
+    // catalog here. A missing object still produces an empty result.
+    async fn validate_prepared_table_info(
+        &self,
+        pragma: &fsqlite_ast::PragmaStatement,
+        name: &str,
+    ) -> Result<()> {
+        let schema = match pragma.name.schema.as_deref() {
+            // Unknown database diagnostics belong to the deferred PRAGMA
+            // dispatch. Never fall back to a same-named local view.
+            Some(schema) if !is_builtin_schema(schema) => {
+                if self.attached_schemas.borrow().find(schema).is_none() {
+                    return Ok(());
+                }
+                Some(attached_schema_key(schema))
+            }
+            Some(_) => None,
+            None => self.resolve_named_pragma_catalog(PragmaCatalogObject::Relation, name).await?,
+        };
+        let validate = |conn: &Self, scope| {
+            if conn.view_index_for_scope(name, scope).is_none() {
+                return Ok(());
+            }
+            conn.with_fallback_function_registry(|| {
+                SelectRelationResolver::new(conn).validate_local_catalog_relation(
+                    name,
+                    scope,
+                    "main",
+                    || name.to_owned(),
+                )
+            })
+        };
+        if let Some(schema) = schema.filter(|schema| !is_builtin_schema(schema)) {
+            return self.with_attached_connection(&schema, |child| {
+                validate(child, PragmaSchemaScope::Main)
+            });
+        }
+        validate(self, pragma_schema_scope(pragma))
     }
 
     async fn execute_pragma_in_attached_catalog(
@@ -168536,8 +168655,10 @@ fn insert_dml_clauses_have_subquery_or_in_table(insert: &fsqlite_ast::InsertStat
         || result_column_exprs(&insert.returning).any(expr_has_subquery_or_in_table)
 }
 
-fn update_dml_clauses_have_subquery_or_in_table(update: &fsqlite_ast::UpdateStatement) -> bool {
-    update.from.as_ref().is_some_and(from_has_derived_source)
+fn update_requires_relation_validation(update: &fsqlite_ast::UpdateStatement) -> bool {
+    // A bare FROM name can expand a view with unresolved joins just as
+    // a derived table can. Resolve both before preparing the write.
+    update.from.is_some()
         || update
             .assignments
             .iter()
@@ -176040,14 +176161,15 @@ fn rename_column_refs_in_select_for_table_with_outer(
 ) -> bool {
     let mut changed = false;
     let scoped_hidden = if let Some(with) = &mut select.with {
-        let (with_changed, hidden) = rename_column_refs_in_with_clause_for_table_with_outer(
+        // SQLite's rename walker processes a CTE definition separately,
+        // without the enclosing SELECT's column bindings. A correlated
+        // reference left dangling is diagnosed by the post-rename check.
+        let (with_changed, hidden) = rename_column_refs_in_with_clause_for_table(
             with,
             table_name,
             old_column,
             new_column,
             hidden_tables,
-            outer_bindings,
-            outer_allow_unqualified,
             source_catalog,
         );
         changed |= with_changed;
@@ -176147,28 +176269,6 @@ fn rename_column_refs_in_with_clause_for_table(
     hidden_tables: &HashSet<String>,
     source_catalog: &ColumnRenameSourceCatalog,
 ) -> (bool, HashSet<String>) {
-    rename_column_refs_in_with_clause_for_table_with_outer(
-        with,
-        table_name,
-        old_column,
-        new_column,
-        hidden_tables,
-        &ColumnRenameBindings::default(),
-        false,
-        source_catalog,
-    )
-}
-
-fn rename_column_refs_in_with_clause_for_table_with_outer(
-    with: &mut fsqlite_ast::WithClause,
-    table_name: &str,
-    old_column: &str,
-    new_column: &str,
-    hidden_tables: &HashSet<String>,
-    outer_bindings: &ColumnRenameBindings,
-    outer_allow_unqualified: bool,
-    source_catalog: &ColumnRenameSourceCatalog,
-) -> (bool, HashSet<String>) {
     let mut changed = false;
     let mut scoped_hidden = hidden_tables.clone();
     for cte in &with.ctes {
@@ -176177,14 +176277,12 @@ fn rename_column_refs_in_with_clause_for_table_with_outer(
     for _ in 0..=with.ctes.len() {
         let mut pass_changed = false;
         for cte in &mut with.ctes {
-            pass_changed |= rename_column_refs_in_select_for_table_with_outer(
+            pass_changed |= rename_column_refs_in_select_for_table_with_hidden(
                 &mut cte.query,
                 table_name,
                 old_column,
                 new_column,
                 &scoped_hidden,
-                outer_bindings,
-                outer_allow_unqualified,
                 source_catalog,
             );
             refresh_hidden_cte_for_column_rename(
@@ -197456,6 +197554,14 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         self.validate_source(&from.source)?;
         for join in &from.joins {
             self.validate_source(&join.table)?;
+            // bd-tltb0: a CREATE VIEW/TRIGGER preserves the constraint.
+            // Check it when resolving the body, before any execution path
+            // can interpret the NATURAL join and ignore the explicit clause.
+            if join.join_type.natural && join.constraint.is_some() {
+                return Err(FrankenError::FunctionError(
+                    "a NATURAL join may not have an ON or USING clause".to_owned(),
+                ));
+            }
         }
         Ok(())
     }

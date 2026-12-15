@@ -219,6 +219,162 @@ fn drop_column_refuses_while_any_view_or_trigger_is_broken_like_stock() {
     });
 }
 
+/// bd-otn1a. All the objects resolve before the edit. The rewritten SQL
+/// must still bind, even when the reference is inside a correlated CTE.
+#[test]
+fn rename_rechecks_views_and_triggers_before_publishing_the_edit() {
+    const CATALOG: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name";
+    let cases = [
+        (
+            "CREATE VIEW j6 AS SELECT (WITH c AS (SELECT t.b AS q) SELECT q FROM c) FROM t",
+            "ALTER TABLE t RENAME TO tn",
+            "error in view j6 after rename: no such column: t.b",
+            "DROP VIEW j6",
+        ),
+        (
+            "CREATE VIEW j6 AS SELECT (WITH c AS (SELECT t.b AS q) SELECT q FROM c) FROM t",
+            "ALTER TABLE t RENAME COLUMN b TO y",
+            "error in view j6 after rename: no such column: t.b",
+            "DROP VIEW j6",
+        ),
+        (
+            "CREATE TRIGGER tr AFTER INSERT ON u BEGIN \
+             SELECT (WITH c AS (SELECT t.b AS q) SELECT q FROM c) FROM t; END",
+            "ALTER TABLE t RENAME TO tn",
+            "error in trigger tr after rename: no such column: t.b",
+            "DROP TRIGGER tr",
+        ),
+        (
+            "CREATE VIEW v AS SELECT a FROM t,u",
+            "ALTER TABLE t RENAME COLUMN a TO x",
+            "error in view v after rename: ambiguous column name: x",
+            "DROP VIEW v",
+        ),
+        (
+            "CREATE TRIGGER tr AFTER INSERT ON u BEGIN SELECT a FROM t,u; END",
+            "ALTER TABLE t RENAME COLUMN a TO x",
+            "error in trigger tr after rename: ambiguous column name: x",
+            "DROP TRIGGER tr",
+        ),
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (object, rename, message, repair)) in cases.into_iter().enumerate() {
+            let file = dir.path().join(format!("rename-{i}.db"));
+            for target in [":memory:", file.to_str().unwrap()] {
+                let frank = Connection::open(target).await.unwrap();
+                let stock = rusqlite::Connection::open_in_memory().unwrap();
+                let setup = format!(
+                    "CREATE TABLE t(a,b); CREATE TABLE u(x); \
+                     CREATE VIEW keep AS SELECT t.a,t.b FROM t; \
+                     CREATE TRIGGER log AFTER INSERT ON t BEGIN INSERT INTO u VALUES(new.a); END; \
+                     {object}; BEGIN; INSERT INTO t VALUES(7,42);"
+                );
+                frank.execute_batch(&setup).await.unwrap();
+                stock.execute_batch(&setup).unwrap();
+                let before = frank_rows(&frank, CATALOG).await;
+                let stock_before = stock_rows(&stock, CATALOG);
+                let version = frank_rows(&frank, "PRAGMA schema_version").await;
+                let error = stock_error_message(stock.execute_batch(rename).expect_err("stock"));
+                assert_eq!(error, message);
+                assert_eq!(
+                    frank.execute(rename).await.expect_err("invalid rewrite").to_string(),
+                    error,
+                    "{target} {object}"
+                );
+                assert_eq!(frank_rows(&frank, CATALOG).await, before);
+                assert_eq!(stock_rows(&stock, CATALOG), stock_before);
+                assert_eq!(frank_rows(&frank, "PRAGMA schema_version").await, version);
+                // The failed statement leaves preceding DML and the live definitions intact.
+                let finish = "INSERT INTO t VALUES(8,43); COMMIT";
+                frank.execute_batch(finish).await.unwrap();
+                stock.execute_batch(finish).unwrap();
+                assert_same_rows(&frank, &stock, "SELECT * FROM keep ORDER BY b").await;
+                assert_same_rows(&frank, &stock, "SELECT x FROM u ORDER BY x").await;
+                let frank = if target == ":memory:" {
+                    frank
+                } else {
+                    frank.close().await.unwrap();
+                    let reopened = Connection::open(target).await.unwrap();
+                    assert_eq!(frank_rows(&reopened, CATALOG).await, before);
+                    reopened
+                };
+                let table = if rename.ends_with("TO tn") { "tn" } else { "t" };
+                let retry = format!("{repair}; {rename}; INSERT INTO {table} VALUES(9,44)");
+                frank.execute_batch(&retry).await.unwrap();
+                stock.execute_batch(&retry).unwrap();
+                assert_same_rows(&frank, &stock, "SELECT * FROM keep ORDER BY 2").await;
+                assert_same_rows(&frank, &stock, "SELECT x FROM u ORDER BY x").await;
+                frank.close().await.unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn main_rename_behind_temp_validates_the_new_main_binding() {
+    asupersync::test_utils::run_test(|| async {
+        let (frank, stock) = open_pair(
+            "CREATE TABLE t(a); INSERT INTO t VALUES(7); \
+             CREATE TEMP TABLE tn(x); INSERT INTO tn VALUES(8); \
+             CREATE VIEW v AS SELECT a FROM t;",
+        ).await;
+        let rename = "ALTER TABLE main.t RENAME TO tn";
+        stock.execute_batch(rename).unwrap();
+        frank.execute(rename).await.unwrap();
+        for sql in ["SELECT * FROM v", "SELECT a FROM main.tn", "SELECT x FROM tn"] {
+            assert_same_rows(&frank, &stock, sql).await;
+        }
+        frank.close().await.unwrap();
+    });
+}
+
+#[test]
+fn rename_rechecks_temp_views_and_respects_legacy_mode() {
+    asupersync::test_utils::run_test(|| async {
+        let (frank, stock) = open_pair(
+            "CREATE TEMP TABLE t(a,b); CREATE TABLE u(x); \
+             INSERT INTO t VALUES (7,42); INSERT INTO u VALUES(7); \
+             CREATE TEMP VIEW v AS SELECT a FROM t,u;",
+        ).await;
+        let rename = "ALTER TABLE temp.t RENAME COLUMN a TO x";
+        let error = stock_error_message(stock.execute_batch(rename).expect_err("stock"));
+        assert_eq!(error, "error in view v after rename: ambiguous column name: x");
+        assert_eq!(frank.execute(rename).await.expect_err("ambiguous").to_string(), error);
+        assert_same_rows(&frank, &stock, "SELECT a FROM v").await;
+        let retry = format!("PRAGMA legacy_alter_table=ON; {rename}");
+        stock.execute_batch(&retry).unwrap();
+        frank.execute_batch(&retry).await.unwrap();
+        assert_same_rows(&frank, &stock, "SELECT x,b FROM temp.t").await;
+        frank.close().await.unwrap();
+    });
+}
+
+#[cfg(feature = "ext-fts5")]
+#[test]
+fn rejected_fts5_rename_leaves_live_index_and_shadows_usable() {
+    asupersync::test_utils::run_test(|| async {
+        let (frank, stock) = open_pair(
+            "CREATE VIRTUAL TABLE t USING fts5(a,b); \
+             INSERT INTO t VALUES('alpha','beta'); \
+             CREATE VIEW j6 AS SELECT (WITH c AS (SELECT t.b AS q) SELECT q FROM c) FROM t;",
+        ).await;
+        let rename = "ALTER TABLE t RENAME TO tn";
+        let catalog = "SELECT name,sql FROM sqlite_schema ORDER BY name";
+        let before = frank_rows(&frank, catalog).await;
+        let error = stock_error_message(stock.execute_batch(rename).expect_err("stock"));
+        assert_eq!(error, "error in view j6 after rename: no such column: t.b");
+        assert_eq!(frank.execute(rename).await.expect_err("invalid rewrite").to_string(), error);
+        assert_eq!(frank_rows(&frank, catalog).await, before);
+        assert_same_rows(&frank, &stock, "SELECT b FROM t WHERE t MATCH 'alpha'").await;
+        let retry = format!("DROP VIEW j6; {rename}");
+        frank.execute_batch(&retry).await.unwrap();
+        stock.execute_batch(&retry).unwrap();
+        assert_same_rows(&frank, &stock, "SELECT b FROM tn WHERE tn MATCH 'alpha'").await;
+        frank.close().await.unwrap();
+    });
+}
+
 #[test]
 fn rename_keeps_dependents_working_like_stock() {
     asupersync::test_utils::run_test(|| async {

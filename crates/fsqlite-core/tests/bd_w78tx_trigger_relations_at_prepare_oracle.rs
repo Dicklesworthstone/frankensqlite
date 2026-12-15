@@ -87,6 +87,111 @@ async fn fsqlite_outcome(conn: &Connection, sql: &str, prepared: bool) -> String
     }
 }
 
+/// bd-tltb0. Both engines must be able to open, use and repair the other
+/// engine's file. An invalid join in a stored body fails at prepare time.
+#[test]
+fn natural_join_constraints_are_checked_when_stored_bodies_are_used() {
+    const SCHEMA: &str = "
+        CREATE TABLE t(a,b); CREATE TABLE u(a,c);
+        INSERT INTO t VALUES (7,42); INSERT INTO u VALUES (7,6);
+        CREATE VIEW good AS SELECT * FROM t NATURAL JOIN u;
+        CREATE VIEW vn AS SELECT * FROM t NATURAL JOIN u ON t.a=u.a;
+        CREATE VIEW nested AS SELECT * FROM vn;
+        CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+          INSERT INTO u SELECT t.a,u.c FROM t NATURAL JOIN u USING (a);
+        END;";
+    const ERROR: &str = "a NATURAL join may not have an ON or USING clause";
+    const INVALID: &[&str] = &[
+        "SELECT * FROM vn",
+        "SELECT count(*) FROM vn WHERE 0",
+        "SELECT a FROM t WHERE a IN (SELECT a FROM vn)",
+        "WITH c AS (SELECT * FROM vn) SELECT a FROM c",
+        "SELECT * FROM t JOIN vn USING (a)",
+        "SELECT * FROM nested",
+        "INSERT INTO u SELECT a,c FROM vn",
+        "UPDATE t SET b=(SELECT c FROM vn)",
+        "UPDATE t SET b=vn.c FROM vn",
+        "DELETE FROM u WHERE a IN (SELECT a FROM vn)",
+        "CREATE TABLE copy AS SELECT * FROM vn",
+        "PRAGMA table_info(vn)",
+        "PRAGMA main.table_xinfo('nested')",
+        "INSERT INTO t VALUES(8,43)",
+    ];
+    const CATALOG: &str = "SELECT type,name FROM sqlite_schema ORDER BY name";
+    const REPAIR: &str = "DROP VIEW nested; DROP VIEW vn; DROP TRIGGER tr; INSERT INTO t VALUES(8,43)";
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        for writer in ["stock", "frank"] {
+            let file = dir.path().join(format!("{writer}.db"));
+            let path = file.to_str().unwrap();
+            if writer == "stock" {
+                rusqlite::Connection::open(path).unwrap().execute_batch(SCHEMA).unwrap();
+            } else {
+                let creator = Connection::open(path).await.unwrap();
+                creator.execute_batch(SCHEMA).await.unwrap();
+                creator.close().await.unwrap();
+            }
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            stock.execute_batch(SCHEMA).unwrap();
+            {
+                let reader = rusqlite::Connection::open(path).unwrap();
+                assert_eq!(stock_outcome(&reader, CATALOG), stock_outcome(&stock, CATALOG));
+                for sql in INVALID {
+                    assert_eq!(stock_outcome(&reader, sql), format!("error: {ERROR}"), "{sql}");
+                }
+            }
+            let frank = Connection::open(path).await.unwrap();
+            for sql in [CATALOG, "SELECT * FROM t", "SELECT * FROM good", "PRAGMA integrity_check"] {
+                assert_eq!(fsqlite_outcome(&frank, sql, false).await, stock_outcome(&stock, sql), "{sql}");
+            }
+            for sql in INVALID {
+                let error = frank.prepare(sql).await.err().map(|err| err.to_string());
+                assert_eq!(error.as_deref(), Some(ERROR), "{writer} prepare {sql}");
+                assert_eq!(fsqlite_outcome(&frank, sql, false).await, format!("error: {ERROR}"), "{writer} {sql}");
+            }
+            // A valid TEMP table shadows the broken view for unqualified
+            // metadata. A missing name still describes zero columns.
+            frank.execute("CREATE TEMP TABLE vn(local)").await.unwrap();
+            for (sql, count) in [
+                ("PRAGMA table_info(vn)", 1),
+                ("PRAGMA table_xinfo(good)", 3),
+                ("PRAGMA table_info(missing)", 0),
+            ] {
+                let stmt = frank.prepare(sql).await.unwrap();
+                assert_eq!(stmt.query().await.unwrap().len(), count, "{sql}");
+            }
+            let pinned = frank.prepare("PRAGMA main.table_info(vn)").await.err();
+            assert_eq!(pinned.map(|e| e.to_string()).as_deref(), Some(ERROR));
+            frank.execute("DROP TABLE temp.vn").await.unwrap();
+            for sql in ["UPDATE t SET b=b+1", "SELECT * FROM t", "SELECT * FROM u", "SELECT * FROM good"] {
+                assert_eq!(fsqlite_outcome(&frank, sql, true).await, stock_outcome(&stock, sql), "{sql}");
+            }
+            frank.execute_batch(REPAIR).await.unwrap();
+            frank.close().await.unwrap();
+            stock.execute_batch(REPAIR).unwrap();
+            let reopened = Connection::open(path).await.unwrap();
+            let reader = rusqlite::Connection::open(path).unwrap();
+            for sql in [CATALOG, "SELECT * FROM t ORDER BY a", "SELECT * FROM good", "PRAGMA integrity_check"] {
+                let expected = stock_outcome(&stock, sql);
+                assert_eq!(stock_outcome(&reader, sql), expected, "{sql}");
+                assert_eq!(fsqlite_outcome(&reopened, sql, false).await, expected, "{sql}");
+            }
+            reopened.close().await.unwrap();
+        }
+        let attached = Connection::open(":memory:").await.unwrap();
+        attached.execute("ATTACH ':memory:' AS aux").await.unwrap();
+        attached.execute_batch(
+            "CREATE TABLE aux.t(a); CREATE TABLE aux.u(a);
+             CREATE VIEW aux.vn AS SELECT * FROM t NATURAL JOIN u USING (a);",
+        ).await.unwrap();
+        for sql in ["PRAGMA aux.table_xinfo(vn)", "PRAGMA table_info(vn)"] {
+            let error = attached.prepare(sql).await.err().map(|e| e.to_string());
+            assert_eq!(error.as_deref(), Some(ERROR), "{sql}");
+        }
+        attached.close().await.unwrap();
+    });
+}
+
 /// Setup statements, then probes, each with the outcome stock must give.
 struct Scenario {
     name: &'static str,

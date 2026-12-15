@@ -3776,7 +3776,7 @@ impl<'a> ParseMachine<'a> {
         table: TableOrSubquery,
         constraint: Option<JoinConstraint>,
     ) -> Result<(), ParseError> {
-        if join_type.natural && constraint.is_some() {
+        if join_type.natural && constraint.is_some() && !self.parser.defer_join_checks {
             // Stock SQLite emits this fixed message verbatim (Part C), not the
             // generic near-X form. bd-parser-syntax-error-format-6w6kp.
             return Err(self
