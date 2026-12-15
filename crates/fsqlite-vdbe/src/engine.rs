@@ -312,7 +312,7 @@ struct SpareStorageCursorPool {
     empty_boxes: Vec<Box<Option<StorageCursor>>>,
 }
 use fsqlite_types::sync_primitives::{Duration, Instant, OwnerCell, SharedOwnerCell};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use fsqlite_btree::cursor::{CursorPositionStamp, FirstIndexKeyIntegerLocalRunSegment};
@@ -4280,6 +4280,37 @@ struct SharedTxnInner {
     txn: OwnerCell<TransactionKind>,
     /// MVCC concurrent context + drain stamp (bd-kivg / bd-fpr5g lever 5 v3).
     state: SharedOwnerCell<SharedTxnState>,
+    /// Whether the lent transaction keeps an auto-vacuum pointer map, which
+    /// refuses the in-place staged-page mutations. Set whenever a transaction
+    /// is lent (`from_parts` and every refill, through [`Self::lend_txn`]):
+    /// a transaction's auto-vacuum mode is fixed while it is lent, and asking
+    /// it per mutation cost a `RefCell` borrow and a dispatch (~25
+    /// instructions) on every row a DML statement changes (bd-fq4jm).
+    uses_pointer_map: AtomicBool,
+}
+
+impl SharedTxnInner {
+    /// Lend `txn` in place of the current transaction, which is returned,
+    /// and record whether it keeps a pointer map.
+    fn lend_txn(&self, txn: TransactionKind) -> TransactionKind {
+        self.uses_pointer_map
+            .store(txn.pointer_map_page_sizes().is_some(), AtomicOrdering::Relaxed);
+        self.txn.replace(txn)
+    }
+
+    /// See [`Self::uses_pointer_map`]. Debug builds check the cached answer
+    /// against the lent transaction's on every use, so every test that
+    /// mutates a staged page checks that a refill kept the flag current.
+    #[inline]
+    fn uses_pointer_map(&self) -> bool {
+        let cached = self.uses_pointer_map.load(AtomicOrdering::Relaxed);
+        debug_assert_eq!(
+            cached,
+            self.txn.borrow().pointer_map_page_sizes().is_some(),
+            "bd-fq4jm: the pointer-map flag must follow the lent transaction"
+        );
+        cached
+    }
 }
 
 /// Shared wrapper around a boxed [`TransactionHandle`] so multiple
@@ -4355,6 +4386,7 @@ impl SharedTxnPageIo {
         concurrent: Option<ConcurrentContext>,
         conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
     ) -> Self {
+        let uses_pointer_map = AtomicBool::new(txn.pointer_map_page_sizes().is_some());
         Self {
             inner: Arc::new(SharedTxnInner {
                 txn: OwnerCell::new(txn),
@@ -4363,6 +4395,7 @@ impl SharedTxnPageIo {
                     retained_concurrent_infra: None,
                     last_drained_stamp: None,
                 }),
+                uses_pointer_map,
             }),
             conflict_topology_domain,
         }
@@ -4451,7 +4484,7 @@ impl SharedTxnPageIo {
             state.concurrent = concurrent;
             state.last_drained_stamp = None;
         }
-        self.inner.txn.replace(txn)
+        self.inner.lend_txn(txn)
     }
 
     /// Serialized/autocommit refill (bd-fpr5g lever 5 v3): returns
@@ -4474,7 +4507,7 @@ impl SharedTxnPageIo {
             was_serialized
                 && txn_write_epoch.is_some_and(|we| drained_stamp == Some((schema_cookie, we)))
         };
-        (self.inner.txn.replace(txn), same_unmodified_txn)
+        (self.inner.lend_txn(txn), same_unmodified_txn)
     }
 
     /// Steady-state concurrent refill by reference (bd-fpr5g lever 5): when the
@@ -4541,7 +4574,7 @@ impl SharedTxnPageIo {
                 false
             }
         };
-        (self.inner.txn.replace(txn), same_unmodified_txn)
+        (self.inner.lend_txn(txn), same_unmodified_txn)
     }
 
     /// bd-perf: Extract the inner transaction without consuming self.
@@ -6041,7 +6074,7 @@ impl SharedTxnPageIo {
         check: Option<&mut dyn FnMut(&[u8]) -> bool>,
         mutate: &mut dyn FnMut(&mut [u8]),
     ) -> Result<bool> {
-        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
+        if self.inner.uses_pointer_map() {
             return Ok(false);
         }
 
@@ -6634,7 +6667,7 @@ impl PageWriter for SharedTxnPageIo {
         page_no: PageNumber,
         mutate: &mut dyn FnMut(&mut [u8]) -> bool,
     ) -> bool {
-        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
+        if self.inner.uses_pointer_map() {
             return false;
         }
         if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
@@ -6661,7 +6694,7 @@ impl PageWriter for SharedTxnPageIo {
         page_no: PageNumber,
         f: &mut dyn FnMut(&mut PageData),
     ) -> bool {
-        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
+        if self.inner.uses_pointer_map() {
             return false;
         }
         if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
@@ -59228,6 +59261,75 @@ mod tests {
             writer.held_locks().contains(&page_no),
             "in-place mutation must preserve the page lock"
         );
+    }
+
+    #[test]
+    fn test_staged_page_mutation_follows_the_pointer_map_of_each_lent_transaction() {
+        // bd-fq4jm: the refusal of in-place staged mutation under an
+        // auto-vacuum pointer map is decided when a transaction is lent, not
+        // per mutation. An engine keeps its `SharedTxnPageIo` across
+        // statements and refills it, so every refill must re-decide: a
+        // transaction that keeps a pointer map lent after one that did not
+        // must be refused, and allowed again once the map is gone.
+        use std::path::PathBuf;
+
+        use fsqlite_pager::{MvccPager as _, SimplePager, TransactionHandle as _, TransactionMode};
+        use fsqlite_types::AutoVacuumMode;
+        use fsqlite_vfs::MemoryVfs;
+
+        let _guard = VDBE_OBSERVABILITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vfs = MemoryVfs::new();
+        let path = PathBuf::from("/staged_page_mutation_follows_the_pointer_map_bd_fq4jm.db");
+        let cx = Cx::new();
+        let pager = run_async(SimplePager::open_with_cx(&cx, vfs, &path, PageSize::MIN)).unwrap();
+        let txn = run_async(pager.begin(&cx, TransactionMode::Immediate)).unwrap();
+        let mut page_io = SharedTxnPageIo::new(txn);
+        let page_no = PageNumber::new(2).expect("page number must be non-zero");
+        run_async(page_io.write_page_data(
+            &cx,
+            page_no,
+            PageData::from_vec(vec![0x11; PageSize::MIN.as_usize()]),
+        ))
+        .expect("staging page 2 should succeed");
+
+        let mutate_first_byte = |page_io: &mut SharedTxnPageIo, value: u8| {
+            let mut called = false;
+            let mutated = page_io.try_mutate_staged_page_data(page_no, &mut |data| {
+                called = true;
+                data.as_bytes_mut()[0] = value;
+            });
+            assert_eq!(mutated, called, "the closure runs exactly when the mutation is reported");
+            mutated
+        };
+
+        assert!(
+            mutate_first_byte(&mut page_io, 0x22),
+            "without a pointer map a staged page is mutated in place"
+        );
+
+        let mut txn = page_io.drain_with_stamp(0);
+        txn.set_auto_vacuum_state(AutoVacuumMode::Full, 1);
+        assert!(txn.pointer_map_page_sizes().is_some());
+        let _ = page_io.refill(txn, None);
+        assert!(
+            !mutate_first_byte(&mut page_io, 0x33),
+            "a refill that lends a pointer-map transaction must refuse in-place mutation"
+        );
+
+        let mut txn = page_io.drain_with_stamp(0);
+        txn.set_auto_vacuum_state(AutoVacuumMode::None, 0);
+        assert!(txn.pointer_map_page_sizes().is_none());
+        let _ = page_io.refill_serialized(txn, 0);
+        assert!(
+            mutate_first_byte(&mut page_io, 0x44),
+            "a refill that lends a transaction without a pointer map allows it again"
+        );
+
+        let read_back = run_async(page_io.read_page_data(&cx, page_no))
+            .expect("read-your-writes should see the last in-place mutation");
+        assert_eq!(read_back.as_bytes()[0], 0x44, "the refused mutation left no trace");
     }
 
     #[test]

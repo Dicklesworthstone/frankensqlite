@@ -13053,7 +13053,7 @@ impl<P: PageWriter> BtCursor<P> {
         let shown_token = entry.page_data.image_token();
         let mut shown = Some(std::mem::replace(
             &mut entry.page_data,
-            PageData::from_vec(Vec::new()),
+            PageData::placeholder(),
         ));
         let mut rewritten = None;
         let mut rewrite_staged = |staged: &mut PageData| {
@@ -14640,12 +14640,12 @@ impl<P: PageWriter> BtCursor<P> {
         let stack_top = self.stack.last_mut().filter(|entry| {
             entry.page_no == page_no && entry.page_data.image_token() == shown_token
         });
-        let mut stack_shown = stack_top
-            .map(|entry| std::mem::replace(&mut entry.page_data, PageData::from_vec(Vec::new())));
+        let mut stack_shown =
+            stack_top.map(|entry| std::mem::replace(&mut entry.page_data, PageData::placeholder()));
         let restore_stack = stack_shown.is_some();
         let mut shown = Some(std::mem::replace(
             &mut cached.page_data,
-            PageData::from_vec(Vec::new()),
+            PageData::placeholder(),
         ));
         let mut header = cached.header;
         let mut outcome = None;

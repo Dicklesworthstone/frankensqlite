@@ -515,6 +515,24 @@ impl PageData {
         }
     }
 
+    /// An empty image that stands in for a page while its bytes are lent
+    /// out, as when a b-tree entry gives up its reference so a staged image
+    /// can be rewritten in place (bd-fq4jm). It allocates nothing and takes
+    /// no image token: token 0 is never given to an image
+    /// (`next_image_token` starts at 1), so a placeholder never compares
+    /// equal to one, and it skips the global counter's atomic increment
+    /// that `from_vec` pays.
+    #[must_use]
+    pub const fn placeholder() -> Self {
+        Self {
+            repr: PageDataRepr::Owned {
+                bytes: Vec::new(),
+                shared: OnceLock::new(),
+            },
+            image_token: 0,
+        }
+    }
+
     /// Create a zero-filled page of the given size.
     pub fn zeroed(size: PageSize) -> Self {
         Self::from_vec(vec![0u8; size.as_usize()])
@@ -3449,6 +3467,25 @@ mod tests {
             page.image_token(),
             "new snapshots observe the latest token"
         );
+    }
+
+    #[test]
+    fn page_data_placeholder_is_empty_and_its_token_is_no_images() {
+        // bd-fq4jm: a b-tree entry lends its image out by swapping in a
+        // placeholder, then compares tokens to learn whether the staged image
+        // is still the one it showed. Token 0 is the placeholder's alone.
+        let placeholder = PageData::placeholder();
+        assert_eq!(placeholder.image_token(), 0);
+        assert!(placeholder.as_bytes().is_empty());
+
+        let mut page = PageData::from_vec(vec![1, 2, 3]);
+        assert_ne!(page.image_token(), placeholder.image_token());
+        page.as_bytes_mut()[0] = 9;
+        assert_ne!(page.image_token(), placeholder.image_token());
+        let mut shared = page.clone_shared();
+        assert_ne!(shared.image_token(), placeholder.image_token());
+        shared.as_bytes_mut()[1] = 8;
+        assert_ne!(shared.image_token(), placeholder.image_token());
     }
 
     #[test]
