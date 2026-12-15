@@ -171,11 +171,12 @@ fn value_preserves_reusable_heap_storage(value: &SqliteValue) -> bool {
 const SMALL_TEXT_INLINE_CAP: usize = 23;
 
 /// Length of the longest `i64` in decimal, `i64::MIN` with its sign.
-const I64_DECIMAL_MAX_LEN: usize = 20;
+pub const I64_DECIMAL_MAX_LEN: usize = 20;
 
 /// `value` in decimal, with a leading `-` when negative: the bytes
 /// `i64::to_string` produces, written at the end of `digits`.
-fn write_i64_decimal(value: i64, digits: &mut [u8; I64_DECIMAL_MAX_LEN]) -> &[u8] {
+#[inline]
+pub fn write_i64_decimal(value: i64, digits: &mut [u8; I64_DECIMAL_MAX_LEN]) -> &[u8] {
     let mut rest = value.unsigned_abs();
     let mut start = I64_DECIMAL_MAX_LEN;
     loop {

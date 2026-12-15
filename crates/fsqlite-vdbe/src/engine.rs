@@ -13266,12 +13266,347 @@ impl ErasedVtabCursor for FuncVtabCursorBridge {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static GENERIC_RECORD_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An expression of an integer input, resolved once per VFilter. Only
+/// constant operands outside the loop's write set are captured. The order
+/// of the steps matters because a single overflow can change the SQL type.
+#[derive(Clone)]
+enum ProjectedField {
+    Rowid,
+    Integer(Vec<(Opcode, i64, bool)>),
+    Real {
+        op: Opcode,
+        constant: f64,
+        constant_first: bool,
+        store_integer: bool,
+    },
+    Concat {
+        text: SmallText,
+        prefix: bool,
+    },
+}
+
+impl ProjectedField {
+    fn with_constant(
+        mut self,
+        op: Opcode,
+        constant: &SqliteValue,
+        constant_first: bool,
+    ) -> Option<Self> {
+        let Self::Integer(ref mut steps) = self else {
+            return None;
+        };
+        match (op, constant) {
+            (
+                Opcode::Add | Opcode::Subtract | Opcode::Multiply | Opcode::Remainder,
+                SqliteValue::Integer(k),
+            ) => {
+                steps.push((op, *k, constant_first));
+                Some(self)
+            }
+            (Opcode::Add | Opcode::Subtract | Opcode::Multiply, SqliteValue::Float(k))
+                if steps.is_empty() && k.is_finite() =>
+            {
+                Some(Self::Real {
+                    op,
+                    constant: *k,
+                    constant_first,
+                    store_integer: false,
+                })
+            }
+            (Opcode::Concat, SqliteValue::Text(text))
+                if steps.is_empty() && text.as_str_checked().is_some() =>
+            {
+                Some(Self::Concat {
+                    text: text.clone(),
+                    prefix: constant_first,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Prove OP_Affinity would do nothing and honor the separate storage
+    /// policy carried by OP_MakeRecord. A REAL affinity can use A storage.
+    fn for_column(self, conversion: u8, storage: u8, key: bool) -> Option<Self> {
+        match (self, conversion, storage, key) {
+            (Self::Integer(steps), b'X', b'X', true) if steps.is_empty() => Some(Self::Rowid),
+            (field @ Self::Integer(_), b'A' | b'C' | b'D', b'A' | b'C' | b'D', false)
+            | (field @ Self::Concat { .. }, b'A' | b'B', b'A' | b'B', false) => Some(field),
+            (mut field @ Self::Real { .. }, b'E', b'E' | b'A', false) => {
+                if let Self::Real { store_integer, .. } = &mut field {
+                    *store_integer = storage == b'E';
+                }
+                Some(field)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn push_integer(buf: &mut Vec<u8>, value: i64) -> u8 {
+        let (serial, len) = fsqlite_types::serial_type::integer_serial_type_and_len(value);
+        buf.extend_from_slice(&value.to_be_bytes()[8 - len..]);
+        // An integer uses one of SQLite's single-byte serial types 1..=6, 8 or 9.
+        #[allow(clippy::cast_possible_truncation)]
+        let byte = serial as u8;
+        byte
+    }
+
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn append(&self, input: i64, buf: &mut Vec<u8>) -> Option<u8> {
+        match self {
+            Self::Rowid => Some(0),
+            Self::Integer(steps) => {
+                let mut result = input;
+                for &(op, k, first) in steps {
+                    let (a, b) = if first { (k, result) } else { (result, k) };
+                    result = match op {
+                        Opcode::Add => a.checked_add(b)?,
+                        Opcode::Subtract => a.checked_sub(b)?,
+                        Opcode::Multiply => a.checked_mul(b)?,
+                        Opcode::Remainder => a.checked_rem(b)?,
+                        _ => return None,
+                    };
+                }
+                Some(Self::push_integer(buf, result))
+            }
+            Self::Real {
+                op,
+                constant,
+                constant_first,
+                store_integer,
+            } => {
+                let (a, b) = if *constant_first {
+                    (*constant, input as f64)
+                } else {
+                    (input as f64, *constant)
+                };
+                let value = match op {
+                    Opcode::Add => a + b,
+                    Opcode::Subtract => a - b,
+                    Opcode::Multiply => a * b,
+                    _ => return None,
+                };
+                if !value.is_finite() || value.to_bits() == (-0.0_f64).to_bits() {
+                    return None;
+                }
+                if *store_integer
+                    && let Some(integer) = real_affinity_stored_integer(&SqliteValue::Float(value))
+                {
+                    return Some(Self::push_integer(buf, integer));
+                }
+                buf.extend_from_slice(&value.to_be_bytes());
+                Some(7)
+            }
+            Self::Concat { text, prefix } => {
+                let mut digits = [0; fsqlite_types::value::I64_DECIMAL_MAX_LEN];
+                let number = fsqlite_types::value::write_i64_decimal(input, &mut digits);
+                let text = text.as_bytes_direct();
+                let len = text.len() + number.len();
+                // Text serial type 13 + 2 * len must fit a one-byte varint.
+                if len > 57 {
+                    return None;
+                }
+                let (a, b) = if *prefix { (text, number) } else { (number, text) };
+                buf.extend_from_slice(a);
+                buf.extend_from_slice(b);
+                Some(13 + 2 * u8::try_from(len).ok()?)
+            }
+        }
+    }
+}
+
+/// A complete VColumn .. Insert body with a single back edge. The record
+/// and its key are the only values consumed by Insert, and the only exit
+/// closes both cursors and halts. No binding or register crosses executions.
+struct VtabRecordProjection {
+    column_pc: usize,
+    advance: usize,
+    key: i32,
+    record: i32,
+    fields: Box<[ProjectedField]>,
+}
+
+impl VtabRecordProjection {
+    /// Recognize the final instruction stream, including the two possible
+    /// rowid paths. Only an integer copied from the source can take this
+    /// shortcut, so IsNull falls through and Goto skips NewRowid.
+    #[inline(never)]
+    fn compile(ops: &[VdbeOp], pc: usize, registers: &[SqliteValue]) -> Option<Self> {
+        let filter = ops.get(pc)?;
+        let column_pc = pc + 1;
+        let close_pc = usize::try_from(filter.p2).ok()?;
+        let body = ops.get(column_pc..close_pc)?;
+        let [column, projection @ .., null, integer, goto, allocate, affinity, make, insert, next] =
+            body
+        else {
+            return None;
+        };
+        let [close_source, close_target, halt, ..] = ops.get(close_pc..)? else {
+            return None;
+        };
+        let (source, target, key, record) = (filter.p1, insert.p1, insert.p3, insert.p2);
+        if filter.opcode != Opcode::VFilter
+            || source == target
+            || column.opcode != Opcode::VColumn
+            || column.p1 != source
+            || next.opcode != Opcode::VNext
+            || next.p1 != source
+            || usize::try_from(next.p2).ok()? != column_pc
+            || close_source.opcode != Opcode::Close
+            || close_source.p1 != source
+            || close_target.opcode != Opcode::Close
+            || close_target.p1 != target
+            || halt.opcode != Opcode::Halt
+            || halt.p1 != 0
+            || halt.p5 != 0
+            || projection.len() > 48
+        {
+            return None;
+        }
+        if null.opcode != Opcode::IsNull
+            || null.p1 != key
+            || usize::try_from(null.p2).ok()? != close_pc - 5
+            || integer.opcode != Opcode::MustBeInt
+            || integer.p1 != key
+            || integer.p2 != 0
+            || goto.opcode != Opcode::Goto
+            || usize::try_from(goto.p2).ok()? != close_pc - 4
+            || allocate.opcode != Opcode::NewRowid
+            || allocate.p1 != target
+            || allocate.p2 != key
+            // P3 selects the allocator for a NULL key. An integer key
+            // skips NewRowid in both modes. NULL always interprets it.
+            || !matches!(allocate.p3, 0 | 1)
+            || affinity.opcode != Opcode::Affinity
+            || affinity.p1 != make.p1
+            || affinity.p2 != make.p2
+            || make.opcode != Opcode::MakeRecord
+            || make.p3 != record
+            || insert.opcode != Opcode::Insert
+            || insert.p5 != 2 // OE_ABORT
+            || !matches!(insert.p4, P4::Table(_))
+            || body[..body.len() - 2].iter().any(|op| op.p5 != 0)
+        {
+            return None;
+        }
+        let (P4::Affinity(conversion), P4::Affinity(storage)) = (&affinity.p4, &make.p4)
+        else {
+            return None;
+        };
+        let width = usize::try_from(make.p2).ok()?;
+        let range = make.p1..make.p1.checked_add(make.p2)?;
+        let valid = |reg| reg > 0 && usize::try_from(reg).is_ok_and(|i| i < registers.len());
+        if !(2..=16).contains(&width)
+            || conversion.len() != width
+            || storage.len() != width
+            || !range.contains(&key)
+            || range.contains(&record)
+            || !valid(record)
+            || !valid(column.p3)
+            || column.p3 == record
+        {
+            return None;
+        }
+
+        let bindings = Self::resolve(projection, column.p3, record, registers)?;
+        let mut fields = Vec::with_capacity(width);
+        for ((register, conversion), storage) in range.zip(conversion.bytes()).zip(storage.bytes()) {
+            let field = bindings.get(&register)?.clone();
+            fields.push(field.for_column(conversion, storage, register == key)?);
+        }
+        Some(Self {
+            column_pc,
+            advance: body.len() - 2,
+            key,
+            record,
+            fields: fields.into_boxed_slice(),
+        })
+    }
+
+    /// Read operands before assigning the destination. An operand that has
+    /// no definition yet must be invariant, even across the *next* row.
+    fn resolve(
+        ops: &[VdbeOp],
+        source: i32,
+        record: i32,
+        registers: &[SqliteValue],
+    ) -> Option<HashMap<i32, ProjectedField>> {
+        let destination = |op: &VdbeOp| match op.opcode {
+            Opcode::Copy | Opcode::SCopy => op.p2,
+            _ => op.p3,
+        };
+        let constant = |reg: i32| {
+            if reg <= 0 || reg == record || ops.iter().any(|op| destination(op) == reg) {
+                return None;
+            }
+            registers.get(usize::try_from(reg).ok()?)
+        };
+        let mut bindings = HashMap::new();
+        bindings.insert(source, ProjectedField::Integer(Vec::new()));
+        for op in ops {
+            let dst = destination(op);
+            if dst <= 0
+                || dst == record
+                || usize::try_from(dst).ok()? >= registers.len()
+                || !matches!(op.p4, P4::None)
+            {
+                return None;
+            }
+            let field = match op.opcode {
+                Opcode::Copy | Opcode::SCopy if op.p3 == 0 => bindings.get(&op.p1)?.clone(),
+                Opcode::Add | Opcode::Subtract | Opcode::Multiply | Opcode::Remainder
+                | Opcode::Concat => {
+                    // SQL operand order is P2 then P1, including Concat.
+                    let (expr, value, first) = match (bindings.get(&op.p2), bindings.get(&op.p1)) {
+                        (Some(left), None) => (left, constant(op.p1)?, false),
+                        (None, Some(right)) => (right, constant(op.p2)?, true),
+                        _ => return None,
+                    };
+                    expr.clone().with_constant(op.opcode, value, first)?
+                }
+                _ => return None,
+            };
+            bindings.insert(dst, field);
+        }
+        Some(bindings)
+    }
+
+    #[inline]
+    fn write(&self, input: i64, buf: &mut Vec<u8>) -> bool {
+        buf.clear();
+        let header_size = self.fields.len() + 1;
+        buf.resize(header_size, 0);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            // At most 16 fields, each with a single-byte serial type.
+            buf[0] = header_size as u8;
+        }
+        for (i, field) in self.fields.iter().enumerate() {
+            let Some(serial) = field.append(input, buf) else {
+                buf.clear();
+                return false;
+            };
+            buf[i + 1] = serial;
+        }
+        true
+    }
+}
+
 /// State for an open virtual table cursor in the VDBE engine.
 struct VtabCursorState {
     /// The type-erased cursor.
     cursor: Box<dyn ErasedVtabCursor>,
     /// Synthetic NULL-row state forced by `OP_NullRow`.
     null_row: bool,
+    /// Valid only for this cursor's most recent nonempty filter.
+    projection: Option<Box<VtabRecordProjection>>,
 }
 
 /// A set of rowids for RowSetAdd/RowSetRead/RowSetTest opcodes.
@@ -14527,16 +14862,26 @@ impl VdbeEngine {
             .and_then(|cold_state| cold_state.vtab_lane_error.take())
     }
 
-    /// `VColumn` on the synchronous lane, with the main arm's semantics: NULL
-    /// for a cursor that is missing, on a NULL row or at EOF; otherwise the
-    /// module's value between the same two requested-cancellation loads. A
-    /// module error is kept for the main arm (`Ok(false)`, `pc` unchanged).
-    fn execute_vcolumn_hot(&mut self, op: &VdbeOp) -> Result<bool> {
-        let column = match self
-            .cold_state
-            .as_deref()
-            .and_then(|cold_state| cold_state.vtab_cursors.get(&op.p1))
+    #[inline(never)]
+    fn prepare_vtab_projection(&mut self, ops: &[VdbeOp], pc: usize) {
+        if self.make_record_lookaside.sideband_register() == 0
+            && let Some(plan) = VtabRecordProjection::compile(ops, pc, &self.registers)
+            && let Some(state) = self
+                .cold_state_mut()
+                .and_then(|cold| cold.vtab_cursors.get_mut(&ops[pc].p1))
         {
+            state.projection = Some(Box::new(plan));
+        }
+    }
+
+    /// Read the module once with the main arm's NULL and cancellation rules.
+    /// Return the distance to advance. A zero leaves the error for the main
+    /// arm at the same pc. A declined projection resumes *after* xColumn.
+    #[inline(never)]
+    fn execute_vcolumn_hot(&mut self, op: &VdbeOp, pc: usize, count: u64) -> Result<usize> {
+        let cold = self.cold_state.as_deref();
+        let state = cold.and_then(|cold| cold.vtab_cursors.get(&op.p1));
+        let column = match state {
             Some(state) if !state.null_row && !state.cursor.eof() => {
                 observe_requested_execution_cancellation(&self.execution_cx)?;
                 let mut ctx = ColumnContext::new();
@@ -14552,13 +14897,34 @@ impl VdbeEngine {
         };
         match column {
             Ok(value) => {
+                let phase = count & (VDBE_EXECUTION_CHECKPOINT_INTERVAL - 1);
+                if let SqliteValue::Integer(input) = value
+                    && let Some(plan) = state.and_then(|s| s.projection.as_deref())
+                    && plan.column_pc == pc
+                    // Leave every checkpoint in its original position. The
+                    // integer path skips one address (NewRowid).
+                    && phase != 0
+                    && phase + (plan.advance as u64 - 2) < VDBE_EXECUTION_CHECKPOINT_INTERVAL
+                    && self.make_record_lookaside.sideband_register() == 0
+                    && cold.is_some_and(|c| {
+                        c.deferred_update_delete.is_none() && c.pending_update_restore.is_none()
+                    })
+                    && plan.write(input, &mut self.make_record_lookaside.buf)
+                {
+                    let (key, record, advance) = (plan.key, plan.record, plan.advance);
+                    self.set_reg_int(op.p3, input);
+                    self.set_reg_int(key, input);
+                    self.set_reg(record, SqliteValue::Null);
+                    self.make_record_lookaside.arm_sideband(record);
+                    return Ok(advance);
+                }
                 self.set_reg(op.p3, value);
-                Ok(true)
+                Ok(1)
             }
             Err(error) => {
                 self.ensure_cold_state_for(StatementColdState::VTAB_LANE_ERROR)
                     .vtab_lane_error = Some(error);
-                Ok(false)
+                Ok(0)
             }
         }
     }
@@ -18466,6 +18832,7 @@ impl VdbeEngine {
                 VtabCursorState {
                     cursor,
                     null_row: false,
+                    projection: None,
                 },
             );
     }
@@ -25186,6 +25553,7 @@ impl VdbeEngine {
                         .and_then(|cold_state| cold_state.vtab_cursors.get_mut(&cursor_id))
                     {
                         observe_execution_cancellation(&cx)?;
+                        state.projection = None;
                         if let Err(e) = state.cursor.filter(&cx, idx_num, idx_str, &args) {
                             break vtab_exec_outcome("VFilter", e)?;
                         }
@@ -25204,6 +25572,9 @@ impl VdbeEngine {
                             pc = jump_if_empty as usize;
                         }
                         continue;
+                    }
+                    if !hot_lane_single_step && self.text_encoding == TextEncoding::Utf8 {
+                        self.prepare_vtab_projection(ops, pc);
                     }
                     pc += 1;
                 }
@@ -27118,11 +27489,15 @@ impl VdbeEngine {
                 // function ~85 instructions each per row. A module error goes to
                 // the main loop's arm, which reports it as before.
                 Opcode::VColumn => {
-                    if self.execute_vcolumn_hot(op)? {
-                        at += 1;
-                    } else {
+                    let advance = self.execute_vcolumn_hot(op, at, count)?;
+                    if advance == 0 {
                         break;
                     }
+                    if advance > 1 {
+                        // The loop tail counts VColumn. Goto bypasses NewRowid.
+                        count += advance as u64 - 2;
+                    }
+                    at += advance;
                 }
                 Opcode::VNext => match self.execute_vnext_hot(op)? {
                     Some(has_next) => {
@@ -29994,6 +30369,8 @@ impl VdbeEngine {
 
     #[inline(always)]
     fn execute_make_record_hot(&mut self, op: &VdbeOp, collect_vdbe_metrics: bool) {
+        #[cfg(test)]
+        GENERIC_RECORD_WRITES.set(GENERIC_RECORD_WRITES.get() + 1);
         let target = op.p3;
         let n_cols = usize::try_from(op.p2).unwrap_or(0);
         if let Some(armed_reg) = self.make_record_lookaside.armed_register()
@@ -57296,6 +57673,251 @@ mod tests {
                 vec![SqliteValue::Integer(20), SqliteValue::Text("b".into())],
             ]
         );
+    }
+
+    fn projected_insert_program(root: i32) -> VdbeProgram {
+        use crate::HoistedLiteral;
+
+        let mut b = ProgramBuilder::new();
+        let end = b.emit_label();
+        let done = b.emit_label();
+        let scan = b.emit_label();
+        let allocate = b.emit_label();
+        let convert = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+        let first = b.alloc_regs(4);
+        let key = first + 1;
+        let rec = b.alloc_reg();
+        let src = b.alloc_reg();
+        let factor = b.hoisted_literal(HoistedLiteral::Integer(-3)).unwrap();
+        let divisor = b.hoisted_literal(HoistedLiteral::Integer(7)).unwrap();
+        let scale = b.hoisted_literal(HoistedLiteral::Real(0.25_f64.to_bits())).unwrap();
+        let suffix = b.hoisted_literal(HoistedLiteral::Text("€".into())).unwrap();
+        // TEMP stores rows in the attached MemDatabase. A main cursor
+        // keeps its authoritative records in storage instead.
+        b.emit_op(Opcode::OpenWrite, 2, root, 1, P4::Table("dst".into()), 0);
+        b.emit_op(Opcode::VOpen, 3, 0, 0, P4::None, 0);
+        emit_vfilter_noargs(&mut b, 3, done);
+        b.resolve_label(scan);
+        b.emit_op(Opcode::VColumn, 3, 0, src, P4::None, 0);
+        b.emit_op(Opcode::Multiply, factor, src, first, P4::None, 0);
+        b.emit_op(Opcode::Remainder, divisor, first, first, P4::None, 0);
+        b.emit_op(Opcode::Copy, src, key, 0, P4::None, 0);
+        b.emit_op(Opcode::Multiply, src, scale, first + 2, P4::None, 0);
+        b.emit_op(Opcode::Concat, suffix, src, first + 3, P4::None, 0);
+        b.emit_jump_to_label(Opcode::IsNull, key, 0, allocate, P4::None, 0);
+        b.emit_op(Opcode::MustBeInt, key, 0, 0, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, convert, P4::None, 0);
+        b.resolve_label(allocate);
+        // The execution compiler sets the concurrent flag on the
+        // NULL-key arm even when every source key is an integer.
+        b.emit_op(Opcode::NewRowid, 2, key, 1, P4::None, 0);
+        b.resolve_label(convert);
+        b.emit_op(Opcode::Affinity, first, 4, 0, P4::Affinity("DXEB".into()), 0);
+        b.emit_op(Opcode::MakeRecord, first, 4, rec, P4::Affinity("DXEB".into()), 0);
+        b.emit_op(Opcode::Insert, 2, rec, key, P4::Table("dst".into()), 2);
+        b.emit_jump_to_label(Opcode::VNext, 3, 0, scan, P4::None, 0);
+        b.resolve_label(done);
+        b.emit_op(Opcode::Close, 3, 0, 0, P4::None, 0);
+        b.emit_op(Opcode::Close, 2, 0, 0, P4::None, 0);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+        b.finish().expect("projected insert")
+    }
+
+    fn run_projected_insert(
+        input: &[SqliteValue],
+        single_step: bool,
+    ) -> (Arc<Vec<MemRow>>, usize, usize) {
+        struct ResetMetrics(Option<bool>);
+        impl Drop for ResetMetrics {
+            fn drop(&mut self) {
+                set_vdbe_metrics_thread_override(self.0);
+            }
+        }
+        let _reset = ResetMetrics(vdbe_metrics_thread_override());
+        set_vdbe_metrics_thread_override(Some(single_step));
+        let mut db = MemDatabase::new();
+        let root = db.create_table(4);
+        let program = projected_insert_program(root);
+        let mut engine = VdbeEngine::new(program.register_count());
+        engine.collect_vdbe_metrics = single_step;
+        // Tests default to opcode tracing, which forces single stepping.
+        // Use the metrics override above to select the interpreter.
+        engine.trace_opcodes = false;
+        engine.set_database(db);
+        let mut cursor = MockVtabCursor::new(input.iter().map(|v| vec![v.clone()]).collect());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        cursor.faults = Some(MockVtabFaults {
+            column_fails_on_row: None,
+            next_fails_on_row: None,
+            calls: Arc::clone(&calls),
+        });
+        engine.register_vtab_instance(3, Box::new(MockVtab::new(cursor)));
+        GENERIC_RECORD_WRITES.set(0);
+        assert_eq!(run_async(engine.execute(&program)).unwrap(), ExecOutcome::Done);
+        let writes = GENERIC_RECORD_WRITES.get();
+        let db = engine.take_database().unwrap();
+        let rows = Arc::clone(&db.get_table(root).unwrap().rows);
+        (rows, calls.load(AtomicOrdering::Relaxed), writes)
+    }
+
+    #[test]
+    fn projected_insert_encodes_once_and_falls_back_after_column() {
+        use SqliteValue::{Integer, Text};
+
+        let input = [Integer(-9), Integer(4), Text("13".into()), Integer(i64::MAX), Integer(15)];
+        let (reference, reads, generic) = run_projected_insert(&input, true);
+        assert_eq!((reference.len(), reads, generic), (5, 10, 5));
+        let (rows, reads, generic) = run_projected_insert(&input, false);
+        assert_eq!(rows, reference);
+        assert_eq!(rows[0].values[3], Text("-9€".into()));
+        assert_eq!(reads, 10, "one column and one step, including fallback rows");
+        assert_eq!(generic, 2, "only text and checked arithmetic overflow fall back");
+    }
+
+    #[test]
+    fn projected_insert_keeps_checkpoint_positions_across_loop_wraps() {
+        let period = usize::try_from(VDBE_EXECUTION_CHECKPOINT_INTERVAL).unwrap();
+        let input: Vec<_> = (1..=period)
+            .map(|i| SqliteValue::Integer(i64::try_from(i).unwrap()))
+            .collect();
+        let (reference, reads, generic) = run_projected_insert(&input, true);
+        assert_eq!((reference.len(), reads, generic), (period, 2 * period, period));
+        let (rows, reads, generic) = run_projected_insert(&input, false);
+        assert_eq!(rows, reference);
+        assert_eq!(reads, 2 * period);
+        // The test loop executes 13 opcodes per integer (NewRowid is
+        // skipped). This visits every phase of the power-of-two period
+        // exactly once. Eleven positions from VColumn through MakeRecord
+        // can meet a checkpoint, so all eleven must use the interpreter.
+        assert_eq!(generic, 11);
+    }
+
+    #[test]
+    fn projected_insert_keeps_record_bytes_and_one_byte_limits() {
+        use SqliteValue::{Float, Integer, Text};
+
+        let mut engine = VdbeEngine::new(8);
+        let two47 = 1_i64 << 47;
+        for (affinity, compact) in [("BXEA", true), ("BXAA", false)] {
+            let mut plan = VtabRecordProjection {
+                column_pc: 1,
+                advance: 8,
+                key: 2,
+                record: 5,
+                fields: Box::new([
+                    ProjectedField::Concat {
+                        text: "λ\0".into(),
+                        prefix: true,
+                    },
+                    ProjectedField::Rowid,
+                    ProjectedField::Real {
+                        op: Opcode::Multiply,
+                        constant: 1.0,
+                        constant_first: false,
+                        store_integer: compact,
+                    },
+                    ProjectedField::Integer(Vec::new()),
+                ]),
+            };
+            let mut encoded = Vec::new();
+            for n in [
+                i64::MIN, -two47 - 1, -two47, -8_388_609, -32769, -129, -128, -1, 0, 1, 127, 128,
+                32767, 32768, 8_388_608, two47 - 1, two47, i64::MAX,
+            ] {
+                let integer = Integer(n);
+                engine.set_reg(1, Text("λ\0".into()).sql_concat(&integer));
+                engine.set_reg(2, integer.clone());
+                engine.set_reg(3, integer.sql_mul(&Float(1.0)));
+                engine.set_reg(4, integer);
+                let mut normal = Vec::new();
+                engine.serialize_record_from_register_range(
+                    1,
+                    4,
+                    &P4::Affinity(affinity.to_owned()),
+                    &mut normal,
+                );
+                assert!(plan.write(n, &mut encoded));
+                assert_eq!(encoded, normal, "input {n}, record affinity {affinity}");
+            }
+            plan.fields[3] = ProjectedField::Concat {
+                text: "é".repeat(28).into(),
+                prefix: false,
+            };
+            assert!(plan.write(9, &mut encoded));
+            assert_eq!(encoded[4], 127);
+            assert!(!plan.write(10, &mut encoded));
+            assert!(encoded.is_empty(), "late miss must discard all fields");
+            assert!(plan.write(1, &mut encoded));
+        }
+    }
+
+    #[test]
+    fn projected_insert_declines_type_changes_and_nonlocal_inputs() {
+        let mut buf = Vec::new();
+        for (input, op, k) in [
+            (i64::MAX, Opcode::Add, 1),
+            (i64::MIN, Opcode::Subtract, 1),
+            (i64::MIN, Opcode::Remainder, -1),
+            (3, Opcode::Remainder, 0),
+        ] {
+            let field = ProjectedField::Integer(vec![(op, k, false)]);
+            assert_eq!(field.append(input, &mut buf), None);
+        }
+        for (input, k) in [(-1, 0.0), (2, f64::MAX)] {
+            let field = ProjectedField::Real {
+                op: Opcode::Multiply,
+                constant: k,
+                constant_first: false,
+                store_integer: true,
+            };
+            assert_eq!(field.append(input, &mut buf), None);
+        }
+        assert!(buf.is_empty());
+        let program = projected_insert_program(2);
+        let ops = program.ops();
+        let address = |opcode| ops.iter().position(|op| op.opcode == opcode).unwrap();
+        let filter = address(Opcode::VFilter);
+        let mut registers = vec![SqliteValue::Null; 64];
+        for op in ops {
+            let value = match &op.p4 {
+                P4::Real(v) => SqliteValue::Float(*v),
+                P4::Str(s) => SqliteValue::Text(s.as_str().into()),
+                P4::None if op.opcode == Opcode::Integer => SqliteValue::Integer(i64::from(op.p1)),
+                _ => continue,
+            };
+            registers[usize::try_from(op.p2).unwrap()] = value;
+        }
+        let compile = |ops: &[VdbeOp]| VtabRecordProjection::compile(ops, filter, &registers);
+        assert!(compile(ops).is_some());
+        let mut changed = ops.to_vec();
+        changed[address(Opcode::NewRowid)].p3 = 0;
+        assert!(compile(&changed).is_some());
+        changed[address(Opcode::NewRowid)].p3 = 2;
+        assert!(compile(&changed).is_none());
+        let mut changed = ops.to_vec();
+        let multiply = address(Opcode::Multiply);
+        // An external operand written by a later opcode is a loop-carried
+        // dependency. The plan must decline even when it currently holds 7.
+        changed[multiply].p1 = ops[address(Opcode::Concat)].p3;
+        registers[usize::try_from(changed[multiply].p1).unwrap()] = SqliteValue::Integer(7);
+        assert!(VtabRecordProjection::compile(&changed, filter, &registers).is_none());
+
+        for (opcode, replacement) in [
+            (Opcode::Copy, Opcode::Move),
+            (Opcode::MustBeInt, Opcode::TypeCheck),
+            (Opcode::Concat, Opcode::Function),
+            (Opcode::VNext, Opcode::IdxInsert),
+            (Opcode::Halt, Opcode::ResultRow),
+        ] {
+            let mut changed = ops.to_vec();
+            changed[address(opcode)].opcode = replacement;
+            assert!(VtabRecordProjection::compile(&changed, filter, &registers).is_none());
+        }
+        let mut changed = ops.to_vec();
+        changed[address(Opcode::Insert)].p5 = 5;
+        assert!(VtabRecordProjection::compile(&changed, filter, &registers).is_none());
     }
 
     /// A module error from a `VColumn` or `VNext` the synchronous lane runs
