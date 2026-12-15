@@ -94,6 +94,52 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-15 - HELD (bd-1qmz4, verifying the latest peer certificate) and WAL recovery fix 1833307c3
+
+The peer-tail candidate 84f57b03a on 7c4f2e685 changed
+`crates/fsqlite-core/src/wal_adapter.rs`. With the path and baseline
+already verified under the append gate, it read the current tail once
+after a peer advanced it. In traced eight-writer single-row trials the
+double stale-probe signature disappeared, from 2,473 to zero for separate
+tables and from 945 to zero for a shared table. Certificate pread64 calls
+fell from 21,423 to 14,288 for 8,000 rows and from 9,610 to 6,904 for
+1,600 rows respectively. Tracing changes scheduling. These counts give
+no throughput or CPU verdict.
+
+The full live-stock grid failed in the shared eight- and sixteen-writer
+cells. BEGIN reported a record of declared length 156 and apparent
+length 65,536. Two writers on the unchanged parent reproduced the same
+error. The last captured file had 2,613 records with matching lengths,
+which cannot tell us its contents during the refusal. Independently,
+after 420 records of 156 bytes a sixteen-byte prefix can look like a
+footer spanning the entire 64 KiB. A deterministic test on 61c3dcdff
+failed at that boundary. In 1833307c3 both read and append now require
+a chain of strictly decoded adjacent records in the existing recovery
+window to disprove the apparent boundary. Damaged or nested records
+still fail closed. The change preserves suffix, generation and authority
+checks. It includes no peer-read shortcut.
+
+On thinkstation1, Linux x86_64, rustc 908501772, SQLite 3.54.1,
+164 targeted tests and 99 integration tests passed. The first stress
+archive lacked independent process and report hashes. A fresh run
+captured those receipts and verified exact row and payload digests
+over 360,000 commits, three runs each of eight and sixteen writers
+with five rounds per run. Three of the six A/A controls missed the
+timing band. These are correctness results only.
+
+Evidence under `/data/projects/frankensqlite__gauntlet_workspace` includes
+`artifacts/bd-c0bsc/proof_pack/p10-{guard7,peer}-all.json`,
+`artifacts/matrix/peer-cert-c`, `artifacts/bd-c0bsc/proof_pack/p10-repro`,
+`logs/wal-chain-{red2,stage,integration2,audit,repeat-audit}.log` and
+`artifacts/bd-c0bsc/proof_pack/wal-chain-repeat`. The latter used the
+committed Beads base file mounted read-only after a local sync updated
+that metadata. The executable and source identities match 1833307c3.
+
+Retry the peer-read change only with recovery fixed in both arms,
+unchanged corruption and replacement checks, a verified reduction in
+reads per row and a repeatable CPU or throughput benefit under peers.
+Keep the single-writer and full grid controls.
+
 ## 2026-12-15 - KEPT (bd-w4pr1.13.21, integer projections, bulk still 1.083 times stock)
 
 On fd1c7a690, serialization, concatenation and affinity consumed 13.77%,
