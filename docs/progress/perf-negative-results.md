@@ -94,6 +94,49 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-15 - KEPT (bd-0z5f0: the parallel plan's min / max of a TEXT column compare each stored text in place; max(b) x1.83 -> x1.09 stock, prediction x0.8 missed; the other parallel rows unchanged; stock 3.54.1 live)
+
+- Target: `SELECT max(b) FROM t` over a TEXT column ran the parallel aggregate plan yet took 1,235M instructions
+  on 1M rows against 398M for `sum(a)`: every row's text went through the general decoder into an owned value
+  (allocation, copy, the previous row's free) only to be compared with the best so far.
+- Change: when a `min` / `max` column's stored serial type is TEXT and the row has not decoded it, the fold
+  compares the record's bytes with the best in place (a UTF-8 database's TEXT orders by its bytes, numbers before
+  text before BLOBs) and builds the value, with the decoder's own `SmallText::from_bytes`, only when it is the new
+  extreme. The column-location step is shared by the decoder and the new path (`Row::stored_column`); the lookup
+  and the replacement stay out of line (`Row::undecoded_text`, `fold_text_extreme`).
+- History: v1 validated UTF-8 per row and replaced the best through the full decode; on this table's rising
+  'row-N' strings almost every row in rowid order is a new maximum, so it gained only 14% (callgrind: `from_utf8`
+  209 instructions a row, the decode, clone and drop still per row). v2 dropped the validation (`from_bytes`
+  keeps invalid UTF-8 byte for byte, and both order by bytes) and built the best from the bytes: max(b) -50%,
+  but with the text path inlined into `fold_row`, which every plan's leaf loop inlines, the other parallel rows
+  lost 1.5-3.8% (over the 2% kill line). v3 keeps both calls out of line: the other rows are back within noise.
+- Measured (`agg_ab.sh`, thinkstation1, governor performance, load 3-5, 7 interleaved reps, medians; base main
+  51444a2e7 CLI 449244905ab83c95, candidate 9d3bcefa4875f689, stock 3.54.1 d4b2b9543e3a000b; answers equal
+  stock's):
+
+  | query | stock | base | bd-0z5f0 |
+  |---|---|---|---|
+  | `max(b)` | 544M / 47.7 ms | 1,234.6M / 87.1 ms (x1.83) | 603.2M / 52.2 ms (x1.09) |
+  | `sum(a)` | 388M / 41.0 | 398.25M / 39.8 | 397.16M / 39.4 |
+  | `count(*), sum(a)` | 450M / 47.2 | 414.18M / 41.0 | 411.17M / 40.3 |
+  | `count(*), sum(a) WHERE a > 10` | 539M / 55.6 | 504.29M / 45.6 | 501.32M / 45.3 |
+  | `total(c)` (ordered plan) | 472M / 44.5 | 452.08M / 46.3 | 454.08M / 46.8 |
+
+  Callgrind at 200k rows (symbolized, same clone): max(b) 255.7M -> 126.4M; sum(a) 84.06M -> 84.83M (+0.9%:
+  `Row::decode` +3 instructions a call through the shared location step).
+- Correctness: keeper `bd_0z5f0_minmax_text_in_place_oracle` (40,000 rows, 1 and 8 workers, against stock, the
+  parallel walk proved to run): multibyte UTF-8 whose byte order differs from code point order, prefixes, the
+  empty string, ties, invalid UTF-8 TEXT, and text beside numbers, BLOBs and NULLs; one column holds a single
+  BLOB maximum and a single integer minimum ahead of texts in the same run of rows, so a text that wrongly beat
+  either ends that run as its extreme (checked: with BLOBs ordered below text the keeper fails, where the first
+  version of the data, BLOBs every ninth row, let the merge hide it). `bd_w4pr1_13_11_parallel_scan_oracle`
+  30/30, `bd_f5922_ordered_aggregate_oracle` 2/2.
+- Why not x0.8: with the text decoding gone, max(b) costs about stock's instructions plus the walk's per-row
+  record layout parse; the threads pay that in parallel, but on this host and load the walk's fixed costs leave
+  it near stock's time. The remaining per-row work is RecordColumnTable::parse (68 instructions a row in the
+  serial profile) and the leaf loop.
+  Commit 680e27f55.
+
 ## 2026-12-14 - KEPT (bd-f5922: total / avg / sum of a REAL column fold the snapshot in rowid order on the statement's thread; total(c) x2.26 -> x1.09 stock, avg(c) likewise; the parallel aggregate rows unchanged; stock 3.54.1 live)
 
 - Target: an ungrouped `total`, `avg` or `sum` of a REAL column over a full scan. The parallel aggregate plan
