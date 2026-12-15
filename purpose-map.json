@@ -33,6 +33,13 @@
     "date": "2026-12-15",
     "build": "Linux x86_64. The ten CLI process tests ran against the normal shell, the signed v0.6.0 shell, isolated product faults based on df4e2e390 and a rebuilt clean shell. Only scoped search failed against the release. B10 and B11 exercised the public Rust package built from source.",
     "release_sha256": "d23841ad0c9c5374b4db296df4a3a70316560cb08eb54ce30c74725671029c91",
+    "packages": {
+      "source": "crates.io 0.6.0 archives from 61085eb83ba37a196638b89e5598b793271b8889. Verified archive checksums and built on Linux x86_64 with each published Cargo.lock and --release.",
+      "fsqlite_sha256": "d7dcd8c64742edfdab1dce714b90f45d4496d643f172ef606fcc4f493461f837",
+      "fsqlite_c_api_sha256": "49f82d6a5799c26af81b941fbe7b8f04f4230317839139ad80e826418a4eace5",
+      "held_statement": "All three bd_w9s20_held_statement_reprepare_oracle cases passed with async-api. The test file is byte-identical to the source checkout.",
+      "shared_library": "The separate Python ctypes client passed against the published C crate's cdylib and stock SQLite. SQLite reopened the file read-only and verified its contents and integrity."
+    },
     "method": "For B1 through B9, two isolated runs observed each listed fault marker in the child process and a failed assertion. Two further runs of all ten default CLI process tests detected each fault. The clean shell passed all ten before and after. B10 and B11 each ran twice through the complete three-test public Rust target, with the marker in the failing test output. All three passed on restoration.",
     "B1": "Dispatch COMMIT as ROLLBACK. SQLite read old values and recovery found no committed frame.",
     "B2": "Acknowledge UPDATE without executing it. Staged reads returned old values and search missed the edited title.",
@@ -44,7 +51,10 @@
     "B8": "Commit before a SELECT in an active transaction. The peer saw 92 instead of 95, recovery saw 0 instead of 77 and SQLite read a cancelled pickup.",
     "B9": "Report success for SQL errors. The conflict and constraint checks saw exit 0.",
     "B10": "Keep stale statement metadata after reprepare. The held query still returned two columns after ALTER added the third.",
-    "B11": "Discard rows on the first query after reprepare. The held query had the right columns and no rows."
+    "B11": "Discard rows on the first query after reprepare. The held query had the right columns and no rows.",
+    "native_client": "B12 and B13 used separate Linux builds of the C library from c60c56f74. The same external client checked each fault in isolation and alongside all 77 unit tests. The restored build passed all 78 cases.",
+    "B12": "Narrow sqlite3_bind_int64 input to 32 bits. The host read rowid 1105033705 for 5400001001. All 77 in-crate tests passed.",
+    "B13": "Return success from sqlite3_clear_bindings without clearing values. The host saw stale TEXT in place of NULL on the third row."
   },
   "flows": [
     {
@@ -109,12 +119,12 @@
       "tests": [
         {
           "id": "crates/fsqlite/tests/bd_w9s20_held_statement_reprepare_oracle.rs::blocking_held_select_star_reprepares_after_cross_and_same_conn_alter",
-          "not_real": ["This test exercises the public Rust library built from source. It has yet to run against the distributed package."],
+          "read_on": "2026-12-15",
           "proof": {"breaks": ["B10", "B11"], "caught": ["B10", "B11"]},
           "accepted": ["crates/fsqlite/tests/bd_w9s20_held_statement_reprepare_oracle.rs: The two file-backed engines compare held statements after both local and cross-connection DDL. An additional same-connection variant uses separate in-memory databases without supplying either file."]
         }
       ],
-      "gap": "Both source faults are caught. The packaged Rust library needs the same client check."
+      "gap": "The oracle covers held SELECTs across local and peer schema changes. It does not establish reprepare behavior for every DDL statement."
     },
     {
       "id": "search",
@@ -174,8 +184,15 @@
       "door": "The distributed C ABI",
       "real_inputs": "Prepare a statement, bind typed values, step and reset",
       "effects": "The host obtains the expected rows and error codes through the linked library.",
-      "tests": [{"id": "crates/fsqlite-c-api/src/lib.rs::tests::test_bind_blob_and_zeroblob", "not_real": ["This case calls the in-crate functions directly without linking a separate native application."]}],
-      "gap": "The source-built shared library passed an external client check. The in-crate case alone cannot certify the packaged library or browser bindings."
+      "tests": [
+        {
+          "id": "crates/fsqlite-c-api/tests/shared_library.rs::native_client_round_trips_bound_values_through_sqlite",
+          "read_on": "2026-12-15",
+          "proof": {"breaks": ["B12", "B13"], "caught": ["B12", "B13"]}
+        },
+        {"id": "crates/fsqlite-c-api/src/lib.rs::tests::test_bind_blob_and_zeroblob", "not_real": ["This case calls the in-crate functions directly without linking a separate native application."]}
+      ],
+      "gap": "The Unix client ran on Linux x86_64. Windows, macOS, browser bindings and other host languages remain unverified."
     }
   ]
 }

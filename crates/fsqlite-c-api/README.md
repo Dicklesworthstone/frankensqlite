@@ -145,6 +145,26 @@ fn main() {
 }
 ```
 
+## Check the shared library
+
+On Unix, the default Cargo tests run a separate Python 3 client using the
+standard `ctypes` and `sqlite3` modules. Run just that test from the workspace
+root with `cargo test --locked -p fsqlite-c-api --test shared_library`.
+The WAL parity script also runs it.
+
+To check an unpacked or installed library, pass its full path to the same
+client. On Linux, for example, run
+
+```sh
+python3 -I crates/fsqlite-c-api/tests/binding_client.py /path/to/libfsqlite_c_api.so
+```
+
+SQLite creates a temporary WAL database. The client loads the supplied
+library, binds 64-bit IDs, UTF-8 text and binary data, recovers from a
+duplicate key, reuses and clears bindings, and rolls back a deletion.
+After the client closes the handle, SQLite independently verifies all rows
+and checks the file's integrity.
+
 ## License
 
 MIT (with OpenAI/Anthropic Rider) -- see workspace root LICENSE file.

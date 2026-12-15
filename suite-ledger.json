@@ -7,6 +7,26 @@
   "scope": "These two pre-existing diagnostics are optional for plain Cargo and mandatory for the WAL parity script. Other ignored tests and release requirements retain their classifications in tests/regression_baseline.json.",
   "entries": [
     {
+      "match": "crates/fsqlite/src/lib.rs::tests::three_connection_serializable_ring",
+      "action": "keep",
+      "reason": "All 24 histories check committed rows through SQLite. A short positive busy timeout bounds waits on peers driven by this same task. A generic lock error no longer counts as cycle detection."
+    },
+    {
+      "match": "crates/fsqlite-e2e/tests/multiprocess_autocommit_busy_timeout_e2e.rs::*",
+      "action": "keep",
+      "reason": "Nine parent workloads launch three child entry points by exact name. The parents require live processes and complete reports. Track stock lock failures separately from replay refusals under bd-ze4zu."
+    },
+    {
+      "match": "crates/fsqlite-c-api/tests/shared_library.rs::native_client_round_trips_bound_values_through_sqlite",
+      "action": "keep",
+      "reason": "A separate host loads the shared library. SQLite verifies the committed values and rollback in a file it created."
+    },
+    {
+      "match": "crates/fsqlite/tests/bd_w9s20_held_statement_reprepare_oracle.rs::*",
+      "action": "keep",
+      "reason": "Checks column metadata, returned rows and statement reuse across schema and pragma changes using public APIs. The WAL script runs all three cases with async-api enabled."
+    },
+    {
       "match": "crates/fsqlite-cli/src/main.rs::tests::test_statement_complete_answers_as_it_did_when_it_kept_every_word",
       "action": "keep",
       "reason": "Checks all 1118480 trigger and statement sequences against the older word-collecting implementation."

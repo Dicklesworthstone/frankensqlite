@@ -36,6 +36,14 @@ const CHILD_ENV: &str = "FSQLITE_MP_BUSY_CHILD";
 static PARENT_TESTS: Mutex<()> = Mutex::new(());
 
 fn one_parent_test_at_a_time() -> MutexGuard<'static, ()> {
+    // Children launch with --exact and never enter a parent test. An
+    // inherited marker used to let every parent return without doing work.
+    for marker in [CHILD_ENV, IMMEDIATE_CHILD_ENV, HOLDER_CHILD_ENV] {
+        assert!(
+            std::env::var_os(marker).is_none(),
+            "unexpected child marker {marker} in the parent test process"
+        );
+    }
     PARENT_TESTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -146,13 +154,17 @@ fn events<'a>(stdout: &'a str, marker: &'a str) -> impl Iterator<Item = &'a str>
         .filter_map(move |line| line.find(marker).map(|at| &line[at + marker.len()..]))
 }
 
-fn parse_report(stdout: &str) -> Option<ChildReport> {
-    let committed = events(stdout, "event=mp_busy_child ")
-        .next()?
-        .split_whitespace()
-        .find_map(|field| field.strip_prefix("committed="))?
-        .parse()
-        .ok()?;
+fn parse_report(stdout: &str, worker: usize) -> Option<ChildReport> {
+    fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+    }
+    let mut summaries = events(stdout, "event=mp_busy_child ");
+    let summary = summaries.next()?;
+    if summaries.next().is_some() || field(summary, "worker=")?.parse::<usize>().ok()? != worker {
+        return None;
+    }
+    let committed = field(summary, "committed=")?.parse().ok()?;
     let committed_seqs = events(stdout, "event=mp_busy_committed_seq ")
         .map(|seq| seq.trim().parse().expect("committed seq"))
         .collect();
@@ -162,20 +174,21 @@ fn parse_report(stdout: &str) -> Option<ChildReport> {
             (seq.parse().expect("lost seq"), how.to_owned())
         })
         .collect();
-    let errors = events(stdout, "event=mp_busy_error ")
-        .map(str::to_owned)
+    let errors: Vec<_> = events(stdout, "event=mp_busy_error ")
+        .map(|error| format!("{error} worker={worker}"))
         .collect();
-    let replays = events(stdout, "event=mp_busy_replays ")
-        .next()
-        .map_or((0, 0), |line| {
-            let field = |name: &str| {
-                line.split_whitespace()
-                    .find_map(|field| field.strip_prefix(name))
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0)
-            };
-            (field("committed="), field("refused="))
-        });
+    if errors.len() != field(summary, "errors=")?.parse::<usize>().ok()? {
+        return None;
+    }
+    let mut counts = events(stdout, "event=mp_busy_replays ");
+    let replay = counts.next()?;
+    if counts.next().is_some() {
+        return None;
+    }
+    let replays = (
+        field(replay, "committed=")?.parse().ok()?,
+        field(replay, "refused=")?.parse().ok()?,
+    );
     let committed_ids = events(stdout, "event=mp_busy_committed_id ")
         .map(|line| {
             let mut fields = line.split_whitespace();
@@ -324,13 +337,15 @@ fn run_shape(backend: &str, workers: usize, rows: usize, busy_timeout_ms: u64) -
             .lines()
             .filter(|line| line.contains(FLOOR_CERTIFIED_MARKER))
             .count();
-        let report = parse_report(&stdout).unwrap_or_else(|| {
-            panic!(
-                "{backend}: writer {worker} produced no report (status {:?}):\n{stdout}\n{}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
+        let report = parse_report(&stdout, worker)
+            .filter(|_| output.status.success())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{backend}: writer {worker} failed or produced an invalid report ({}):\n{stdout}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
         committed += report.committed;
         replayed += report.replays.0;
         replay_refused += report.replays.1;
@@ -596,9 +611,11 @@ fn mp_busy_writer_child() {
             assert!(wait_for(&dir.join("go"), Duration::from_secs(120)), "no go");
             let mut open = OpenTransactionRows::default();
             for seq in 0..rows {
+                let started = Instant::now();
                 let begin = conn.execute_batch("BEGIN");
                 let insert = conn.execute(&explicit_insert_sql(backend, worker, seq), []);
                 let commit = conn.execute_batch("COMMIT");
+                let first_error = errors.len();
                 if let Err(error) = &begin {
                     errors.push(format!("begin: {error}"));
                 }
@@ -611,6 +628,7 @@ fn mp_busy_writer_child() {
                         conn.is_autocommit()
                     ));
                 }
+                annotate_transaction_errors(&mut errors[first_error..], seq, started);
                 let (landed, lost) =
                     open.settle(seq, insert.is_ok(), commit.is_ok(), !conn.is_autocommit());
                 committed += landed.len();
@@ -649,9 +667,11 @@ fn mp_busy_writer_child() {
                     }
                 };
                 for seq in 0..rows {
+                    let started = Instant::now();
                     let begin = run("BEGIN".to_owned()).await;
                     let insert = run(explicit_insert_sql(backend, worker, seq)).await;
                     let commit = run("COMMIT".to_owned()).await;
+                    let first_error = errors.len();
                     if let Err(error) = &begin {
                         errors.push(format!("begin: {error}"));
                     }
@@ -665,6 +685,7 @@ fn mp_busy_writer_child() {
                             !conn.in_transaction()
                         ));
                     }
+                    annotate_transaction_errors(&mut errors[first_error..], seq, started);
                     let (landed, lost) =
                         open.settle(seq, insert.is_ok(), commit.is_ok(), conn.in_transaction());
                     *committed += landed.len();
@@ -864,6 +885,17 @@ fn mp_busy_writer_child() {
     );
 }
 
+// Keep the leading error text intact for assert_explicit_accounting.
+fn annotate_transaction_errors(errors: &mut [String], seq: usize, started: Instant) {
+    use std::fmt::Write;
+    if !errors.is_empty() {
+        let txn_ms = started.elapsed().as_millis();
+        for error in errors {
+            write!(error, " seq={seq} txn_ms={txn_ms}").expect("write to string");
+        }
+    }
+}
+
 fn assert_all_committed(label: &str, result: &ShapeResult, expected: usize) {
     assert_eq!(result.integrity, "ok", "{label}: integrity_check");
     assert_eq!(
@@ -899,8 +931,7 @@ fn stock_oracle_miss(backend: &str, result: &ShapeResult, expected: usize) -> Op
     if result.committed != expected || !result.errors.is_empty() {
         return Some(format!(
             "{} of {expected} committed; errors: {:?}",
-            result.committed,
-            result.errors.iter().take(5).collect::<Vec<_>>()
+            result.committed, result.errors
         ));
     }
     if backend.contains("explicit") && result.durable_rows != result.committed_rows {
@@ -937,9 +968,6 @@ fn stock_oracle(backend: &str, workers: usize, rows: usize) -> ShapeResult {
 
 #[test]
 fn cross_process_autocommit_writers_honor_busy_timeout() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     for (workers, rows) in [(4, 100), (8, 50)] {
         let label = format!("{workers}x{rows}");
@@ -967,9 +995,6 @@ fn cross_process_autocommit_writers_honor_busy_timeout() {
 /// elapsed bar used by `cross_process_autocommit_writers_honor_busy_timeout`.
 #[test]
 fn cross_process_fresh_connection_writers_honor_busy_timeout() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     let stock = stock_oracle("stock-fresh", 4, 100);
     let frank = run_shape("fsqlite-fresh", 4, 100, 5000);
@@ -1152,9 +1177,6 @@ fn assert_explicit_accounting<'a>(
 /// COMMIT.
 #[test]
 fn cross_process_explicit_writers_on_one_table_commit_every_row_as_stock() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     let (workers, rows) = (8, 300);
     stock_oracle("stock-explicit", workers, rows);
@@ -1387,9 +1409,6 @@ fn assert_rowid_accounting(
 /// replay met transactions whose rowid a peer had taken.
 #[test]
 fn cross_process_writers_reading_their_rowid_commit_each_row_once_under_the_id_they_saw() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     let (workers, rows) = (8, 300);
     for (stock_backend, backend) in [
@@ -1433,9 +1452,6 @@ fn cross_process_writers_reading_their_rowid_commit_each_row_once_under_the_id_t
 /// committed-implies-durable stays exact in both directions.
 #[test]
 fn cross_process_explicit_writers_on_own_tables_certify_the_durable_floor() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     let (workers, rows) = (8, 300);
     stock_oracle("stock-explicit-own", workers, rows);
@@ -1483,9 +1499,6 @@ fn cross_process_explicit_writers_on_own_tables_certify_the_durable_floor() {
 /// Non-vacuity: at least one COMMIT returned BUSY, or the run proved nothing.
 #[test]
 fn cross_process_explicit_writers_on_own_tables_account_busy_commits_at_a_short_busy_timeout() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     let (workers, rows) = (8, 300);
     let frank = run_shape("fsqlite-explicit-own", workers, rows, 50);
@@ -1653,13 +1666,15 @@ fn run_immediate(backend: &str) -> [(bool, Duration, String); 2] {
         .map(|(reaper, role)| {
             let output = reaper.join().expect("role reaper").expect("role output");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            parse_immediate(&stdout).unwrap_or_else(|| {
-                panic!(
-                    "{backend}: role {role} produced no report (status {:?}):\n{stdout}\n{}",
-                    output.status.code(),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            })
+            parse_immediate(&stdout)
+                .filter(|_| output.status.success())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{backend}: role {role} failed or produced an invalid report ({}):\n{stdout}\n{}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                })
         })
         .collect();
     let stock = rusqlite::Connection::open(&db).expect("verify open");
@@ -1692,9 +1707,6 @@ fn run_immediate(backend: &str) -> [(bool, Duration, String); 2] {
 
 #[test]
 fn immediate_transaction_commit_survives_a_cross_process_autocommit_writer() {
-    if std::env::var_os(CHILD_ENV).is_some() || std::env::var_os(IMMEDIATE_CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     // Stock: A commits after its 2 s hold, B's insert waits behind it.
     // fsqlite 0.4.12: A's COMMIT failed `database is busy` at ~7 s and its row
@@ -1727,9 +1739,6 @@ fn immediate_transaction_commit_survives_a_cross_process_autocommit_writer() {
 
 #[test]
 fn cross_process_writers_without_busy_timeout_stay_consistent() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     // busy_timeout=0: contention may fail statements (as in stock), but every
     // failure is a busy-family error returned promptly, and what reported
@@ -1832,9 +1841,6 @@ impl Drop for WriteHolder {
 /// the pager's flush ran one clock and the connection's retry a second.
 #[test]
 fn a_refused_write_behind_a_stock_writer_spends_busy_timeout_once() {
-    if std::env::var_os(CHILD_ENV).is_some() || std::env::var_os(HOLDER_CHILD_ENV).is_some() {
-        return;
-    }
     let _one_at_a_time = one_parent_test_at_a_time();
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("held.db");

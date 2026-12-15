@@ -1,4 +1,4 @@
-//! Cross-engine on-disk format DIVERGENCE PROBE (not a keeper): the core
+//! Cross-engine on-disk format checks. The core
 //! clean-room promise is that a database FILE frank writes is byte-compatible
 //! with stock C SQLite. This probe writes each fixture with frank to a real
 //! file, checkpoints + closes it, then opens the SAME file with rusqlite (= C
@@ -15,7 +15,8 @@
 //!
 //! `#[ignore]` by default; run with:
 //!   cargo test -p fsqlite-e2e --test cross_engine_ondisk_format_probe -- --ignored --nocapture
-//! The WAL parity script also runs both probes and requires clean summaries.
+//! Each test reports every divergence before failing. The WAL parity script
+//! also runs both probes and requires clean summaries.
 
 use std::path::Path;
 
@@ -320,7 +321,10 @@ fn cross_engine_ondisk_format_probe() {
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut diverged = 0usize;
-        for (name, page_size, jmode, stmts, verify) in fixtures() {
+        let cases = fixtures();
+        let total = cases.len();
+        assert!(total > 0, "no disk interoperability fixtures");
+        for (name, page_size, jmode, stmts, verify) in cases {
             let frank_db = dir.path().join(format!("{name}_frank.db"));
             let stock_db = dir.path().join(format!("{name}_stock.db"));
 
@@ -385,11 +389,8 @@ fn cross_engine_ondisk_format_probe() {
                 _ => {}
             }
         }
-        println!(
-            "\nPROBE SUMMARY: {} fixtures, {} divergences",
-            fixtures().len(),
-            diverged
-        );
+        println!("\nPROBE SUMMARY: {total} fixtures, {diverged} divergences");
+        assert_eq!(diverged, 0, "disk interoperability failures above");
     });
 }
 
@@ -449,6 +450,7 @@ fn cross_engine_uncheckpointed_wal_probe() {
             ),
         ];
         let mut diverged = 0usize;
+        assert!(!wal_fixtures.is_empty(), "no WAL interoperability fixtures");
         for &(name, stmts, verify) in wal_fixtures {
             let db = dir.path().join(format!("{name}.db"));
             if let Err(e) = frank_write_wal_no_checkpoint(&db, stmts).await {
@@ -509,5 +511,6 @@ fn cross_engine_uncheckpointed_wal_probe() {
             wal_fixtures.len(),
             diverged
         );
+        assert_eq!(diverged, 0, "WAL interoperability failures above");
     });
 }

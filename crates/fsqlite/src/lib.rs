@@ -2087,6 +2087,10 @@ mod tests {
         let mut sessions = Vec::new();
         for _ in 0..3 {
             let conn = Connection::open(db).await.unwrap();
+            // This task drives all three sessions. While it awaits a COMMIT
+            // neither peer can advance. Keep the positive retry budget path
+            // without waiting five seconds for each of the twelve conflicts.
+            conn.execute("PRAGMA busy_timeout=25").await.unwrap();
             if !serializable {
                 conn.execute("PRAGMA fsqlite.serializable=OFF")
                     .await
@@ -2132,7 +2136,11 @@ mod tests {
             match outcome {
                 Ok(_) => committed[i] = true,
                 Err(err) => {
-                    assert!(serializable && err.is_transient(), "{err:?}");
+                    // A lock timeout alone would not demonstrate cycle detection.
+                    assert!(
+                        serializable && matches!(err, FrankenError::BusySnapshot { .. }),
+                        "empty={empty} order={order:?} actor={i} commit={err:?}"
+                    );
                     if sessions[i].in_transaction() {
                         sessions[i].execute("ROLLBACK").await.unwrap();
                     }
