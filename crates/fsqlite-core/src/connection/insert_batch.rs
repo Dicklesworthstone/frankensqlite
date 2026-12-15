@@ -2956,7 +2956,7 @@ impl Connection {
         // UPSERTs row-by-row against the live `MemTable` and real table schema
         // so `ON CONFLICT(...) DO NOTHING / DO UPDATE` resolves every arbiter
         // with SQLite's exact collation rules.
-        if !insert.upsert.is_empty() && self.insert_targets_temp_table(&insert.table) {
+        if !insert.upsert.is_empty() && self.targets_temp_table(&insert.table) {
             return Box::pin(self.execute_temp_table_upsert(insert, params)).await;
         }
 

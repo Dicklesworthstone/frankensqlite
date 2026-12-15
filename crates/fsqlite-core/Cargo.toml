@@ -102,7 +102,7 @@ asupersync = { workspace = true }
 [dev-dependencies]
 asupersync = { workspace = true, features = ["test-internals"] }
 criterion = { workspace = true }
-rusqlite = { workspace = true, features = ["collation"] }
+rusqlite = { workspace = true, features = ["collation", "series"] }
 sha2 = { workspace = true }
 tracing = { workspace = true }
 tempfile = { workspace = true }

@@ -59,6 +59,129 @@ async fn ex(f: &Connection, r: &rusqlite::Connection, sql: &str) {
     let _ = r.execute(sql, []);
 }
 
+/// bd-cfdm9. The named index must drive the read, not just receive index
+/// maintenance writes. Include both a covering scan and DML with a residual.
+#[test]
+fn indexed_by_respects_explicit_main_behind_temp() {
+    const DDL: &str = "
+        CREATE TABLE n(s TEXT);
+        CREATE INDEX n_s ON n(s COLLATE NOCASE);
+        INSERT INTO n VALUES('a'),('Z'),('B');
+        CREATE TABLE dd(k);
+        CREATE INDEX dd_k ON dd(k DESC);
+        INSERT INTO dd VALUES(1),(4),(2);
+        CREATE TABLE re(x INTEGER, v);
+        CREATE INDEX re_x ON re(x);
+        CREATE INDEX re_partial ON re(v) WHERE x >= 2;
+        INSERT INTO re VALUES(1,10),(2,20),(3,30);
+        CREATE TEMP TABLE n(z);
+        CREATE TEMP TABLE dd(z);
+        CREATE TEMP TABLE re(z);
+        INSERT INTO temp.re VALUES(99);
+        CREATE INDEX temp.temp_only ON re(z);";
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shadow.db");
+        for path in [":memory:", file.to_str().unwrap()] {
+            let frank = Connection::open(path).await.unwrap();
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            frank.execute_batch(DDL).await.unwrap();
+            stock.execute_batch(DDL).unwrap();
+            for (sql, index) in [
+                ("SELECT s FROM main.n INDEXED BY n_s ORDER BY s COLLATE NOCASE", "n_s"),
+                ("SELECT s AS a FROM main.n INDEXED BY n_s ORDER BY a COLLATE NOCASE DESC", "n_s"),
+                ("SELECT k FROM main.dd INDEXED BY dd_k ORDER BY k DESC", "dd_k"),
+                ("SELECT x FROM main.re INDEXED BY re_x WHERE x >= 2", "re_x"),
+                ("SELECT x FROM main.re INDEXED BY re_x WHERE x >= 2 ORDER BY x", "re_x"),
+                ("UPDATE main.re INDEXED BY re_x SET v=v+5 WHERE x>=2 AND v=20", "re_x"),
+                ("UPDATE main.re INDEXED BY re_x SET v=v+1 WHERE rowid=1", "re_x"),
+                ("DELETE FROM main.re INDEXED BY re_x WHERE x=3", "re_x"),
+            ] {
+                let plan = format!("EXPLAIN QUERY PLAN {sql}");
+                let reference = rq(&stock, &plan);
+                assert!(
+                    reference.iter().any(|r| r.get(3).is_some_and(|s| s.contains(index))),
+                    "stock {plan} {reference:?}"
+                );
+                let actual = frank.query(&plan).await.unwrap();
+                assert!(
+                    actual.iter().any(|r| tag_f(&r.values()[3]).contains(index)),
+                    "{plan} {actual:?}"
+                );
+                let ops = frank.query(&format!("EXPLAIN {sql}")).await.unwrap();
+                let reader = ops.iter().find(|row| {
+                    row.values()[1] == SqliteValue::from("OpenRead")
+                        && row.values()[5] == SqliteValue::from(index)
+                }).unwrap_or_else(|| panic!("no index reader for {sql}"));
+                assert!(ops.iter().any(|row| {
+                    row.values()[2] == reader.values()[2]
+                        && matches!(&row.values()[1], SqliteValue::Text(op)
+                            if matches!(op.as_ref(), "SeekGE" | "Rewind" | "Last"))
+                }), "no index traversal for {sql}");
+                if sql.starts_with("SELECT") {
+                    let expected = rq(&stock, sql);
+                    assert!(expected.len() >= 2);
+                    assert_eq!(fq(&frank, sql).await, expected, "{sql}");
+                    let stmt = frank.prepare(sql).await.unwrap();
+                    let rows = stmt.query().await.unwrap();
+                    let prepared: Vec<Vec<_>> = rows
+                        .iter()
+                        .map(|row| row.values().iter().map(tag_f).collect())
+                        .collect();
+                    assert_eq!(prepared, expected, "prepared {sql}");
+                } else {
+                    assert_eq!(stock.execute(sql, []).unwrap(), 1);
+                    assert_eq!(frank.execute(sql).await.unwrap(), 1, "{sql}");
+                }
+            }
+            // Both remaining keys move beyond the original end of the index.
+            // An in-place scan could encounter either row twice.
+            let sql = "UPDATE main.re INDEXED BY re_x SET x=x+? WHERE x>=?";
+            assert_eq!(stock.execute(sql, [10, 1]).unwrap(), 2);
+            let moved = frank.prepare(sql).await.unwrap()
+                .execute_with_params(&[SqliteValue::Integer(10), SqliteValue::Integer(1)])
+                .await.unwrap();
+            assert_eq!(moved, 2);
+            let temp_update = "UPDATE temp.re INDEXED BY temp_only SET z=z+1 WHERE z=99";
+            assert_eq!(stock.execute(temp_update, []).unwrap(), 1);
+            assert_eq!(frank.execute(temp_update).await.unwrap(), 1);
+            for sql in [
+                "SELECT s COLLATE NOCASE AS a FROM main.n ORDER BY a COLLATE BINARY",
+                "SELECT * FROM main.re ORDER BY x",
+                "SELECT z FROM temp.re INDEXED BY temp_only",
+                "PRAGMA integrity_check",
+            ] {
+                let expected = rq(&stock, sql);
+                assert_ne!(expected, vec![vec!["ERR"]]);
+                assert_eq!(fq(&frank, sql).await, expected, "{sql}");
+            }
+            for (sql, message) in [
+                ("SELECT * FROM n INDEXED BY n_s", "no such index: n_s"),
+                ("SELECT * FROM main.re INDEXED BY temp_only", "no such index: temp_only"),
+                ("UPDATE re INDEXED BY re_x SET z=1", "no such index: re_x"),
+                ("DELETE FROM temp.re INDEXED BY re_x WHERE z=100", "no such index: re_x"),
+                ("UPDATE main.re INDEXED BY re_partial SET v=0 WHERE x=1", "no query solution"),
+            ] {
+                assert!(stock.prepare(sql).unwrap_err().to_string().contains(message));
+                assert_eq!(frank.query(sql).await.unwrap_err().to_string(), message, "{sql}");
+            }
+            let temp_delete = "DELETE FROM re INDEXED BY temp_only WHERE z=100";
+            assert_eq!(stock.execute(temp_delete, []).unwrap(), 1);
+            assert_eq!(frank.execute(temp_delete).await.unwrap(), 1);
+            // A shadowed MAIN table cannot use the Clear shortcut. Its
+            // partial index may omit rows that must still be deleted.
+            let purge = "DELETE FROM main.re INDEXED BY re_partial";
+            let extra = "INSERT INTO main.re VALUES(0, 41)";
+            stock.execute(extra, []).unwrap();
+            frank.execute(extra).await.unwrap();
+            assert_eq!(stock.execute(purge, []).unwrap(), 3);
+            assert_eq!(frank.prepare(purge).await.unwrap().execute().await.unwrap(), 3);
+            assert_eq!(fq(&frank, "SELECT count(*) FROM main.re").await, vec![vec!["int:0"]]);
+            frank.close().await.unwrap();
+        }
+    });
+}
+
 #[test]
 fn indexed_by_matches_rusqlite_oracle() {
     asupersync::test_utils::run_test(|| async {

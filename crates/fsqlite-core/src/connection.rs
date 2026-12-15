@@ -4214,6 +4214,9 @@ pub struct ConnectionEnv {
     /// Operation context for opening only. Never retained as a connection's
     /// lifetime root or inherited by a later ATTACH.
     bootstrap_cx_override: Option<Cx>,
+    /// Name of this child database in its parent, set before schema load.
+    /// A persistent view or trigger can explicitly name its own database.
+    attached_as: Option<Arc<str>>,
     /// Whether contexts derived while opening this connection are running on
     /// a dedicated engine OS thread where bounded positional I/O may safely
     /// execute inline. Raw connection opens leave this disabled; the
@@ -4251,6 +4254,7 @@ impl ConnectionEnv {
         Self {
             runtime,
             bootstrap_cx_override: None,
+            attached_as: None,
             blocking_io_inline_safe: false,
             page_buffer_max: None,
             memory_vfs_config: None,
@@ -4453,6 +4457,7 @@ impl Default for ConnectionEnv {
         Self {
             runtime: RuntimeContext::global(),
             bootstrap_cx_override: None,
+            attached_as: None,
             blocking_io_inline_safe: false,
             page_buffer_max: None,
             memory_vfs_config: None,
@@ -13432,6 +13437,32 @@ struct TriggerDef {
 }
 
 impl TriggerDef {
+    /// Bind the executable copy only. sqlite_schema retains the owner's
+    /// spelling, including an explicit ON clause, across DETACH and ATTACH.
+    fn bind_attached_owner(&mut self, owner: &str) -> Result<()> {
+        let mut foreign = None;
+        visit_trigger_schema_labels(
+            &mut self.table_schema,
+            &mut self.when_clause,
+            &mut self.body,
+            &mut |label| {
+                if label.eq_ignore_ascii_case(owner) {
+                    "main".clone_into(label);
+                } else if foreign.is_none() {
+                    foreign = Some(label.clone());
+                }
+            },
+        );
+        "main".clone_into(&mut self.bound_table_schema);
+        if let Some(schema) = foreign {
+            return Err(FrankenError::FunctionError(format!(
+                "trigger {} cannot reference objects in database {schema}",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     fn from_create_statement(
         stmt: &fsqlite_ast::CreateTriggerStatement,
         create_sql: String,
@@ -18226,11 +18257,6 @@ pub struct Connection {
     /// written (bd-i95tk). Separate from `pending_ddl_source`, which nested
     /// statements run by DDL handlers reset; taken before any of them run.
     pending_alter_source: RefCell<Option<String>>,
-    /// Schema label (`"main"` or attached alias such as `"aux"`) for an
-    /// `ALTER TABLE` delegated to an attached connection (bd-w4pr1.29), so
-    /// persistent view/trigger validation names the attached database in
-    /// diagnostics (`no such table: aux.nosuch`).
-    pending_alter_owner_schema: RefCell<Option<String>>,
     /// Set of main table names (lowercased) declared as
     /// `INTEGER PRIMARY KEY AUTOINCREMENT`.
     autoincrement_tables: TxnRestorableCell<HashSet<String>>,
@@ -20749,7 +20775,6 @@ impl Connection {
             original_ddl_vtab_cache: Cell::new((u64::MAX, false)),
             pending_ddl_source: RefCell::new(None),
             pending_alter_source: RefCell::new(None),
-            pending_alter_owner_schema: RefCell::new(None),
             autoincrement_tables: TxnRestorableCell::new(HashSet::new()),
             sqlite_sequence_cache: RefCell::new(HashMap::new()),
             temp_sqlite_sequence: RefCell::new(HashMap::new()),
@@ -21568,7 +21593,6 @@ impl Connection {
             original_ddl_vtab_cache: Cell::new((u64::MAX, false)),
             pending_ddl_source: RefCell::new(None),
             pending_alter_source: RefCell::new(None),
-            pending_alter_owner_schema: RefCell::new(None),
             autoincrement_tables: TxnRestorableCell::new(HashSet::new()),
             sqlite_sequence_cache: RefCell::new(HashMap::new()),
             temp_sqlite_sequence: RefCell::new(HashMap::new()),
@@ -26433,15 +26457,12 @@ impl Connection {
     {
         let ddl_source = self.pending_ddl_source.borrow().clone();
         let alter_source = self.pending_alter_source.borrow().clone();
-        let owner_schema = schema.to_owned();
         self.with_attached_connection_async(schema, async move |conn| {
             *conn.pending_ddl_source.borrow_mut() = ddl_source;
             *conn.pending_alter_source.borrow_mut() = alter_source;
-            *conn.pending_alter_owner_schema.borrow_mut() = Some(owner_schema);
             let result = f(conn).await;
             conn.pending_ddl_source.borrow_mut().take();
             conn.pending_alter_source.borrow_mut().take();
-            conn.pending_alter_owner_schema.borrow_mut().take();
             result
         })
         .await
@@ -27190,17 +27211,12 @@ impl Connection {
                     }
                     let mut rewritten = create_view.clone();
                     rewritten.name.schema = None;
-                    // The attached database is the child connection's MAIN.
-                    // Rebase self-qualified body relations (`aux.t`) before
-                    // storing the view so later child-local execution can pin
-                    // the persistent body to its owner catalog.
-                    strip_attached_schema_from_select(&mut rewritten.query, &target_schema);
                     tracing::debug!(
                         schema = %target_schema,
                         view = %create_view.name.name,
                         "delegating attached-schema CREATE VIEW target"
                     );
-                    self.with_attached_connection_async(&target_schema, async |conn| {
+                    self.with_attached_connection_and_source(&target_schema, async |conn| {
                         conn.execute_statement(&Statement::CreateView(rewritten), params)
                             .await
                     })
@@ -29149,13 +29165,9 @@ impl Connection {
         if factory_columns.is_empty() {
             return None;
         }
-        // When the DDL args already declare these column names (e.g. rtree,
-        // whose `USING rtree(id, minx, ...)` args ARE its columns), the normal
-        // DDL-arg parse already recovers the correct schema, so leave the reload
-        // untouched — otherwise this would override rtree/fts5 column affinities
-        // from the factory. Only override when the args are NOT a column list
-        // (e.g. fts5vocab's `'src','type'`), which the DDL parse mis-reads as
-        // columns.
+        // Matching names alone cannot recover R-tree coordinate types. Even
+        // without +aux columns the module supplies INT or REAL on reload.
+        // Keep the DDL fallback for other modules with matching declarations.
         let declared_names: Vec<String> =
             parse_declared_virtual_table_column_infos(&create_stmt.args)
                 .iter()
@@ -29165,10 +29177,11 @@ impl Connection {
             .iter()
             .map(|(name, _)| name.to_ascii_lowercase())
             .collect();
-        if declared_names == factory_names {
+        if declared_names == factory_names && !matches!(module_key.as_str(), "RTREE" | "RTREE_I32") {
             return None;
         }
         Some(resolve_virtual_table_column_infos(
+            &module_key,
             Vec::new(),
             factory_columns,
         ))
@@ -33312,10 +33325,30 @@ impl Connection {
             && select.limit.is_none()
     }
 
+    /// A join lookup can be type-compatible and still require xFilter.
+    /// In particular, an R-tree has integral keys but no B-tree at page 0.
+    fn join_requires_virtual_cursor(&self, select: &SelectStatement) -> bool {
+        let SelectCore::Select { from: Some(from), .. } = &select.body.select else {
+            return false;
+        };
+        if from.joins.is_empty() || self.vtab_instances.borrow().is_empty() {
+            return false;
+        }
+        std::iter::once(&from.source)
+            .chain(from.joins.iter().map(|join| &join.table))
+            .any(|source| {
+                matches!(source, TableOrSubquery::Table { name, .. }
+                    if self.has_live_vtab_instance(&name.name))
+            })
+    }
+
     /// Whether the VDBE join codegen can run `select`, including a lookup
     /// join's LIMIT (bd-9gl3w).
     #[must_use]
     fn select_join_runs_in_vdbe(&self, select: &SelectStatement) -> bool {
+        if self.join_requires_virtual_cursor(select) {
+            return false;
+        }
         select_join_is_vdbe_eligible(select) || {
             let schema = self.schema.borrow();
             select_limited_join_is_vdbe_eligible(select, &schema)
@@ -51197,14 +51230,20 @@ impl Connection {
         create_sql: &str,
         fallback: &SelectStatement,
     ) -> SelectStatement {
-        let Ok(mut parsed) = parse_single_statement(create_sql) else {
-            return fallback.clone();
+        let mut query = match parse_single_statement(create_sql) {
+            Ok(mut parsed) => {
+                self.freeze_stored_schema_values(&mut parsed);
+                match parsed {
+                    Statement::CreateView(view_stmt) => view_stmt.query,
+                    _ => fallback.clone(),
+                }
+            }
+            Err(_) => fallback.clone(),
         };
-        self.freeze_stored_schema_values(&mut parsed);
-        match parsed {
-            Statement::CreateView(view_stmt) => view_stmt.query,
-            _ => fallback.clone(),
+        if let Some(owner) = self.attach_env.attached_as.as_deref() {
+            bind_attached_view(&mut query, owner);
         }
+        query
     }
 
     /// Extract and validate the source text of an unaliased non-column result
@@ -51518,7 +51557,7 @@ impl Connection {
         }
         let table_name = insert.table.name.as_str();
         if is_sqlite_schema_name(table_name)
-            || self.insert_targets_temp_table(&insert.table)
+            || self.targets_temp_table(&insert.table)
             || self.table_name_is_virtual(table_name)
             || !self.prepared_insert_supports_direct_dispatch(insert)
             || self.prepared_insert_post_write_action(table_name)
@@ -57013,7 +57052,8 @@ impl Connection {
                 // was never granted write access to. A writable main opens the
                 // attached database read-write as usual.
                 let cx = self.op_cx()?;
-                let attach_env = self.attach_env.clone().with_bootstrap_cx(cx.clone());
+                let mut attach_env = self.attach_env.clone().with_bootstrap_cx(cx.clone());
+                attach_env.attached_as = Some(Arc::from(attach.schema.as_str()));
                 let attached_connection = if self.pager.is_readonly() {
                     Box::new(
                         boxed_future(|| Self::open_schema_only_with_env(path.clone(), attach_env))
@@ -66328,7 +66368,7 @@ impl Connection {
         // through the dispatcher's `MemTable`-backed conflict path.
         Ok(self.targets_shadowed_main(&insert.table)
             || self.main_target_is_temp_only(&insert.table)
-            || (!insert.upsert.is_empty() && self.insert_targets_temp_table(&insert.table))
+            || (!insert.upsert.is_empty() && self.targets_temp_table(&insert.table))
             || self.view_index_of(&insert.table.name).is_some()
             || fts5_maintenance_insert_command(insert).is_some()
             || self.upsert_has_uncompiled_correlated_subquery(insert)
@@ -66336,9 +66376,9 @@ impl Connection {
             || self.attached_target_schema(&insert.table)?.is_some())
     }
 
-    /// Whether an `INSERT` targets a connection-local `TEMP` table (either via
+    /// Whether a statement targets a connection-local `TEMP` table (either via
     /// explicit `temp.` qualification or an unqualified name shadowed by TEMP).
-    fn insert_targets_temp_table(&self, target: &fsqlite_ast::QualifiedName) -> bool {
+    fn targets_temp_table(&self, target: &fsqlite_ast::QualifiedName) -> bool {
         match target.schema.as_deref() {
             Some(schema) if !schema.eq_ignore_ascii_case("temp") => false,
             _ => self
@@ -67386,6 +67426,7 @@ impl Connection {
         if from.joins.len() != 1
             || columns.len() != 3
             || group_by.len() != 1
+            || self.join_requires_virtual_cursor(select)
             || select.with.is_some()
             || !select.body.compounds.is_empty()
             || where_clause.is_some()
@@ -69988,7 +70029,9 @@ impl Connection {
                         &fsqlite_ast::TriggerEvent::Delete,
                     );
                 if uses_truncate_opt {
-                    Ok(())
+                    // Truncation skips partial coverage, but the named
+                    // index still has to exist on this target.
+                    self.validate_target_index_hint(&delete.table)
                 } else {
                     self.validate_dml_target_partial_index(
                         &delete.table,
@@ -71289,7 +71332,12 @@ impl Connection {
             .zip(decltypes)
             .enumerate()
             .map(|(cid, (name, column_type))| {
-                pragma_catalog_column_row(cid, name, column_type.displayed_declaration(), is_xinfo)
+                pragma_catalog_column_row(
+                    cid,
+                    name,
+                    column_type.displayed_declaration(),
+                    is_xinfo.then_some(false),
+                )
             })
             .collect()
     }
@@ -71886,14 +71934,11 @@ impl Connection {
                     ..
                 } = tos
                 {
-                    if let Some(ti) = self.schema_index_of(&name.name) {
-                        let (index_known, partial_predicate) =
-                            self.resolve_forced_index_partial_predicate(ti, idx);
-                        if !index_known {
-                            return Err(FrankenError::FunctionError(format!(
-                                "no such index: {idx}"
-                            )));
-                        }
+                    if let Some(table) =
+                        self.local_dml_target_table(&name.name, name.schema.as_deref())
+                    {
+                        let partial_predicate =
+                            Self::resolve_forced_index_partial_predicate(&table, idx)?;
                         if let Some(predicate) = &partial_predicate {
                             // The conjuncts the join tree actually exposes to this
                             // source (bd-wlo29 H4): an outer-join right table sees
@@ -71931,7 +71976,7 @@ impl Connection {
                             self.forced_partial_cover_or_err(
                                 predicate,
                                 available,
-                                &self.schema.borrow()[ti],
+                                &table,
                                 alias.as_deref(),
                                 spelling,
                             )?;
@@ -71965,29 +72010,21 @@ impl Connection {
         Ok(())
     }
 
-    /// Resolve a forced `INDEXED BY <idx>` against the table at schema index
-    /// `ti`. Returns `(index_known, partial_predicate)`: `index_known` is false
-    /// when the table has no such index, and `partial_predicate` is `Some` only
-    /// for a partial index whose predicate parsed. The predicate keeps its
-    /// row values as written (bd-wpfqs).
-    fn resolve_forced_index_partial_predicate(&self, ti: usize, idx: &str) -> (bool, Option<Expr>) {
-        let schema = self.schema.borrow();
-        match schema.get(ti).and_then(|t| {
-            t.indexes
-                .iter()
-                .find(|i| i.name.eq_ignore_ascii_case(idx))
-                .map(|forced_index| (t, forced_index))
-        }) {
-            Some((table, forced_index)) => {
-                let predicate = forced_index.where_clause.as_deref().and_then(|sql| {
-                    let mut expr = fsqlite_parser::expr::parse_expr(sql).ok()?;
-                    resolve_table_true_false_columns(&mut expr, table);
-                    Some(expr)
-                });
-                (true, predicate)
-            }
-            None => (false, None),
-        }
+    /// bd-cfdm9. Both index lookup and partial-index coverage must use
+    /// the same resolved table, including a MAIN table hidden behind TEMP.
+    fn resolve_forced_index_partial_predicate(
+        table: &TableSchema,
+        idx: &str,
+    ) -> Result<Option<Expr>> {
+        let index = table.indexes.iter().find(|i| i.name.eq_ignore_ascii_case(idx))
+            .ok_or_else(|| FrankenError::FunctionError(format!("no such index: {idx}")))?;
+        let Some(sql) = index.where_clause.as_deref() else {
+            return Ok(None);
+        };
+        let mut expr = fsqlite_parser::expr::parse_expr(sql)
+            .map_err(|_| FrankenError::FunctionError("no query solution".to_owned()))?;
+        resolve_table_true_false_columns(&mut expr, table);
+        Ok(Some(expr))
     }
 
     /// A forced PARTIAL index is usable only when every conjunct of its partial
@@ -72018,8 +72055,7 @@ impl Connection {
     /// Validate a forced partial `INDEXED BY` on an UPDATE/DELETE target the same
     /// way SELECT sources are validated (bd-wlo29 L10). The target relation is
     /// constrained by the statement's own WHERE clause, so those conjuncts are
-    /// the available cover set. Missing-index *existence* is reported by the
-    /// compile / EXPLAIN paths; this only adds the partial-predicate cover check.
+    /// the available cover set.
     fn validate_dml_target_partial_index(
         &self,
         table: &fsqlite_ast::QualifiedTableRef,
@@ -72029,10 +72065,12 @@ impl Connection {
         let Some(fsqlite_ast::IndexHint::IndexedBy(idx)) = &table.index_hint else {
             return Ok(());
         };
-        let Some(ti) = self.schema_index_of(&table.name.name) else {
+        let Some(target) =
+            self.local_dml_target_table(&table.name.name, table.name.schema.as_deref())
+        else {
             return Ok(());
         };
-        let (_, partial_predicate) = self.resolve_forced_index_partial_predicate(ti, idx);
+        let partial_predicate = Self::resolve_forced_index_partial_predicate(&target, idx)?;
         if let Some(predicate) = &partial_predicate {
             let mut available: Vec<&Expr> = Vec::new();
             if let Some(where_expr) = where_clause {
@@ -72041,7 +72079,7 @@ impl Connection {
             self.forced_partial_cover_or_err(
                 predicate,
                 &available,
-                &self.schema.borrow()[ti],
+                &target,
                 table.alias.as_deref(),
                 spelling,
             )?;
@@ -72052,11 +72090,9 @@ impl Connection {
     /// Validate an `INDEXED BY` hint on an UPDATE/DELETE target relation the
     /// same way [`Self::validate_select_index_hints`] does for SELECT sources.
     ///
-    /// `EXPLAIN [QUERY PLAN]` renders UPDATE/DELETE from a synthetic summary, and
-    /// `try_compile_statement` catches an unknown table but not a missing forced
-    /// index — so the plan surfaces silently described a plan that ignored the
-    /// hint instead of refusing like C SQLite does at prepare time (bd-2ijbe).
-    fn validate_explain_target_index_hint(
+    /// Validate before TEMP index suppression and DELETE truncation so even
+    /// EXPLAIN refuses an unknown index on those paths (bd-2ijbe).
+    fn validate_target_index_hint(
         &self,
         table: &fsqlite_ast::QualifiedTableRef,
     ) -> Result<()> {
@@ -72064,12 +72100,8 @@ impl Connection {
             return Ok(());
         };
         let name = &table.name;
-        if let Some(ti) = self.schema_index_of(&name.name) {
-            let known = self
-                .schema
-                .borrow()
-                .get(ti)
-                .is_some_and(|t| t.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(idx)));
+        if let Some(target) = self.local_dml_target_table(&name.name, name.schema.as_deref()) {
+            let known = target.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(idx));
             if known {
                 Ok(())
             } else {
@@ -89857,7 +89889,8 @@ impl Connection {
             let factory_columns = self.invoke_live_vtab_callback("xColumnInfo", || {
                 Ok(factory.column_info(&full_arg_refs))
             })?;
-            let col_infos = resolve_virtual_table_column_infos(declared_columns, factory_columns);
+            let col_infos =
+                resolve_virtual_table_column_infos(&module_key, declared_columns, factory_columns);
             let instance =
                 self.invoke_live_vtab_callback("xCreate", || factory.create(&cx, &full_arg_refs))?;
             let mut pending_instance =
@@ -91299,11 +91332,7 @@ impl Connection {
         // bd-i95tk: the ADD COLUMN statement's own text, taken before any
         // nested statement this handler runs can reset it.
         let alter_source = self.pending_alter_source.borrow_mut().take();
-        let owner_schema = self
-            .pending_alter_owner_schema
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(|| "main".to_owned());
+        let owner_schema = self.attach_env.attached_as.as_deref().unwrap_or("main");
         let added_column_source = alter_source
             .as_deref()
             .and_then(alter_add_column_definition_source);
@@ -91345,7 +91374,7 @@ impl Connection {
                 && let AlterTableAction::RenameTo(new_name) = &alter.action
             {
                 return self
-                    .execute_alter_table_rename_fts5(table_name, new_name, &owner_schema)
+                    .execute_alter_table_rename_fts5(table_name, new_name, owner_schema)
                     .await;
             }
             return Err(FrankenError::Unsupported);
@@ -91584,7 +91613,7 @@ impl Connection {
                 if !legacy_alter_rename {
                     self.validate_schema_objects_for_alter_rename(
                         alters_temp_table,
-                        &owner_schema,
+                        owner_schema,
                         "",
                     )?;
                 }
@@ -91679,7 +91708,7 @@ impl Connection {
                 // bd-w4pr1.29: SQLite validates every view and trigger in the
                 // altered database (and TEMP for non-TEMP renames) before
                 // committing RENAME COLUMN.
-                self.validate_schema_objects_for_alter_rename(alters_temp_table, &owner_schema, "")?;
+                self.validate_schema_objects_for_alter_rename(alters_temp_table, owner_schema, "")?;
                 let mut schema = self.schema.borrow_mut();
                 let table = &schema[table_idx];
                 let mut renamed_table = table.clone();
@@ -92280,7 +92309,7 @@ impl Connection {
                 // resolve, or the drop is refused and the schema left as it
                 // was, even for an object that has nothing to do with this
                 // table.
-                self.validate_schema_objects_for_alter_rename(alters_temp_table, &owner_schema, "")?;
+                self.validate_schema_objects_for_alter_rename(alters_temp_table, owner_schema, "")?;
                 let mut schema = self.schema.borrow_mut();
                 let table = schema
                     .iter_mut()
@@ -92517,7 +92546,7 @@ impl Connection {
         // Check MAIN before changing sqlite_sequence or sqlite_schema. TEMP
         // has its own name map, updated below before its equivalent check.
         if !alters_temp_table && let Some(snapshot) = &rename_snapshot {
-            self.validate_rewritten_schema(snapshot, false, &owner_schema, Some(&new_schema))?;
+            self.validate_rewritten_schema(snapshot, false, owner_schema, Some(&new_schema))?;
         }
 
         if let AlterTableAction::RenameTo(new_name) = &alter.action {
@@ -92616,7 +92645,7 @@ impl Connection {
             self.rebuild_schema_indices();
             self.validate_schema_index();
             if let Some(snapshot) = &rename_snapshot {
-                self.validate_rewritten_schema(snapshot, true, &owner_schema, None)?;
+                self.validate_rewritten_schema(snapshot, true, owner_schema, None)?;
             }
             self.note_temp_schema_change();
             return Ok(());
@@ -93009,7 +93038,8 @@ impl Connection {
         for view in views.iter_mut().filter(|view| !temp_only || view.temporary) {
             if rename_table_refs_in_select(&mut view.query, &target, new_name) {
                 let stored = self.view_stored_sql(view);
-                let sql = rename.apply(stored.as_deref(), render_create_view_sql(view));
+                let rendered = render_create_view_sql(view, self.attach_env.attached_as.as_deref());
+                let sql = rename.apply(stored.as_deref(), rendered);
                 view.query = self.parse_canonical_view_query(&sql, &view.query);
                 view.dqs_quoted_spans = collect_view_dqs_quoted_spans(&mut view.query, &sql);
                 view.create_sql = Arc::from(sql.as_str());
@@ -93061,7 +93091,7 @@ impl Connection {
             }
             if changed {
                 // bd-bjtl4: the stored text, edited in place as stock does.
-                let rendered = render_create_trigger_sql(trigger);
+                let rendered = render_create_trigger_sql(trigger, self.attach_env.attached_as.as_deref());
                 trigger.create_sql = SchemaTextRename {
                     old: old_name,
                     new: new_name,
@@ -93253,7 +93283,8 @@ impl Connection {
             {
                 continue;
             }
-            let sql = rename.apply(stored.as_deref(), render_create_view_sql(view));
+            let rendered = render_create_view_sql(view, self.attach_env.attached_as.as_deref());
+            let sql = rename.apply(stored.as_deref(), rendered);
             view.query = self.parse_canonical_view_query(&sql, &view.query);
             view.dqs_quoted_spans = collect_view_dqs_quoted_spans(&mut view.query, &sql);
             view.create_sql = Arc::from(sql.as_str());
@@ -93331,7 +93362,7 @@ impl Connection {
                 }
             }
             if changed {
-                let rendered = render_create_trigger_sql(trigger);
+                let rendered = render_create_trigger_sql(trigger, self.attach_env.attached_as.as_deref());
                 trigger.create_sql = rename.apply(Some(trigger.create_sql.as_str()), rendered);
                 if !trigger.temporary {
                     updates.push((
@@ -95679,7 +95710,8 @@ impl Connection {
             )));
         }
         if !target_is_temp {
-            validate_persistent_view_schema_references(&stmt.query, view_name, "main")?;
+            let owner = self.attach_env.attached_as.as_deref().unwrap_or("main");
+            validate_persistent_view_schema_references(&stmt.query, view_name, owner)?;
         }
         Ok(false)
     }
@@ -95953,6 +95985,9 @@ impl Connection {
         let mut trigger_def = TriggerDef::from_create_statement(stmt, create_sql.clone());
         trigger_def.temporary = is_temp_trigger;
         trigger_def.bound_table_schema = bound_table_schema;
+        if !is_temp_trigger && let Some(owner) = self.attach_env.attached_as.as_deref() {
+            trigger_def.bind_attached_owner(owner)?;
+        }
         self.triggers.borrow_mut().push(Arc::new(trigger_def));
         self.rebuild_schema_indices();
 
@@ -113193,7 +113228,12 @@ impl Connection {
                         .into_iter()
                         .enumerate()
                         .map(|(cid, column)| {
-                            pragma_catalog_column_row(cid, column.name, column.type_name, is_xinfo)
+                            pragma_catalog_column_row(
+                                cid,
+                                column.name,
+                                column.type_name,
+                                is_xinfo.then_some(false),
+                            )
                         })
                         .collect());
                 }
@@ -113204,7 +113244,7 @@ impl Connection {
                 match table {
                     Some(t) => {
                         // table_xinfo extends table_info with a trailing `hidden`
-                        // column: 0 normal, 2 VIRTUAL generated, 3 STORED
+                        // column: 0 normal, 1 hidden, 2 VIRTUAL generated, 3 STORED
                         // generated (bd-ewj3w).
                         let pk_positions = self.compute_pk_positions(t);
                         // table_info omits generated columns (they surface only in
@@ -113212,7 +113252,7 @@ impl Connection {
                         // columns; table_xinfo lists every column at its real cid.
                         // (GH #240)
                         let mut next_cid: i64 = 0;
-                        let rows = t
+                        let mut rows: Vec<Row> = t
                             .columns
                             .iter()
                             .enumerate()
@@ -113265,6 +113305,18 @@ impl Connection {
                                 Some(Row { values })
                             })
                             .collect();
+                        // FTS5's two hidden columns are query inputs. They
+                        // do not occupy user column slots in the FTS index.
+                        if is_xinfo && t.root_page == 0 && self.has_live_fts5_instance(&t.name) {
+                            for name in [&*t.name, "rank"] {
+                                rows.push(pragma_catalog_column_row(
+                                    rows.len(),
+                                    name.to_owned(),
+                                    None,
+                                    Some(true),
+                                ));
+                            }
+                        }
                         Ok(rows)
                     }
                     // Not a table — it may be a VIEW. PRAGMA table_info(<view>)
@@ -113288,48 +113340,27 @@ impl Connection {
                                 )?;
                                 Ok(self.build_view_table_info_rows(&view, is_xinfo))
                             }
-                            None => {
-                                if let Some(columns) = pragma_table_function_columns(&table_name) {
-                                    let mut rows: Vec<Row> = columns
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(cid, name)| {
-                                            pragma_catalog_column_row(
-                                                cid,
-                                                (*name).to_owned(),
-                                                None,
-                                                is_xinfo,
-                                            )
-                                        })
-                                        .collect();
-                                    if is_xinfo {
-                                        let base_cid = columns.len();
-                                        for (offset, hidden_name) in
-                                            pragma_table_function_hidden_columns(&table_name)
-                                                .iter()
-                                                .enumerate()
-                                        {
-                                            rows.push(Row {
-                                                values: vec![
-                                                    SqliteValue::Integer(
-                                                        i64::try_from(base_cid + offset)
-                                                            .unwrap_or(0),
-                                                    ),
-                                                    SqliteValue::Text((*hidden_name).into()),
-                                                    SqliteValue::Text(String::new().into()),
-                                                    SqliteValue::Integer(0),
-                                                    SqliteValue::Null,
-                                                    SqliteValue::Integer(0),
-                                                    SqliteValue::Integer(1),
-                                                ],
-                                            });
-                                        }
+                            None if self.is_registered_eponymous_tvf(&table_name) => {
+                                let Some((columns, hidden)) =
+                                    self.table_function_column_metadata(&table_name)
+                                else {
+                                    return Ok(Vec::new());
+                                };
+                                let mut rows = Vec::with_capacity(columns.len());
+                                for name in columns {
+                                    let is_hidden = hidden.contains(&name.to_ascii_lowercase());
+                                    if is_xinfo || !is_hidden {
+                                        rows.push(pragma_catalog_column_row(
+                                            rows.len(),
+                                            name,
+                                            None,
+                                            is_xinfo.then_some(is_hidden),
+                                        ));
                                     }
-                                    Ok(rows)
-                                } else {
-                                    Ok(Vec::new())
                                 }
+                                Ok(rows)
                             }
+                            None => Ok(Vec::new()),
                         }
                     }
                 }
@@ -117160,6 +117191,7 @@ impl Connection {
         // rows), the join must stay on the interpreted path (bd-zjocc).
         let join_rows =
             if select_join_is_vdbe_eligible(&join_select)
+                && !self.join_requires_virtual_cursor(&join_select)
                 && !prefer_memdb_hash_join_dispatch
                 && !self.time_travel_active.get()
             {
@@ -138786,6 +138818,14 @@ impl Connection {
         // so bind slots must follow SQL order before codegen reorders emission.
         // Keep the caller's AST and original SQL intact for public metadata.
         let mut canonical_update = canonicalize_update_placeholders(update)?;
+        self.validate_target_index_hint(&canonical_update.table)?;
+        if canonical_update.table.index_hint.is_some()
+            && self.targets_temp_table(&canonical_update.table.name)
+        {
+            // MemTable has no secondary cursors. This matches the removal
+            // of TEMP indexes from the statement-local schema below.
+            canonical_update.table.index_hint = None;
+        }
         if canonical_update.from.is_none() {
             self.elide_redundant_dml_collations(
                 &canonical_update.table,
@@ -138904,6 +138944,12 @@ impl Connection {
         // DELETE shares UPDATE's index-probe emission order: a later indexed
         // conjunct must retain its own bind slot rather than use the first one.
         let mut canonical_delete = canonicalize_delete_placeholders(delete)?;
+        self.validate_target_index_hint(&canonical_delete.table)?;
+        if canonical_delete.table.index_hint.is_some()
+            && self.targets_temp_table(&canonical_delete.table.name)
+        {
+            canonical_delete.table.index_hint = None;
+        }
         self.elide_redundant_dml_collations(
             &canonical_delete.table,
             canonical_delete.with.is_some(),
@@ -139152,27 +139198,22 @@ impl Connection {
         // when the inner SELECT names a missing `INDEXED BY` index; the plan
         // surfaces must refuse exactly like executing the statement would
         // instead of silently describing a plan that ignores the hint.
-        match stmt {
-            Statement::Select(select) => {
-                self.validate_select_index_hints(select, RowValueSpelling::Expanded)?;
-            }
-            Statement::Update(update) if query_plan => {
-                // EQP renders UPDATE/DELETE from a synthetic summary rather than
-                // the compiled program. try_compile_statement catches an unknown
-                // table but NOT a missing `INDEXED BY` target (bd-2ijbe), so
-                // validate the forced index explicitly first, then compile.
-                self.validate_explain_target_index_hint(&update.table)?;
-                self.try_compile_statement(stmt).await?;
-            }
-            Statement::Delete(delete) if query_plan => {
-                self.validate_explain_target_index_hint(&delete.table)?;
-                self.try_compile_statement(stmt).await?;
-            }
-            _ => {}
+        if let Statement::Select(select) = stmt {
+            self.validate_select_index_hints(select, RowValueSpelling::Expanded)?;
         }
-
         if query_plan {
-            return Ok(self.execute_explain_query_plan(stmt).await);
+            let target = match stmt {
+                Statement::Update(update) => Some(&update.table),
+                Statement::Delete(delete) => Some(&delete.table),
+                _ => None,
+            };
+            let dml_detail = if let Some(target) = target {
+                let program = self.try_compile_statement(stmt).await?;
+                Self::dml_index_eqp_detail(target, &program)
+            } else {
+                None
+            };
+            return Ok(self.execute_explain_query_plan(stmt, dml_detail).await);
         }
 
         let program = self.try_compile_statement(stmt).await?;
@@ -139220,13 +139261,44 @@ impl Connection {
         Ok(rows)
     }
 
+    /// Only report a forced DML index when the rowid collection actually
+    /// reads it. Every maintained index can also have an OpenWrite cursor.
+    fn dml_index_eqp_detail(
+        target: &fsqlite_ast::QualifiedTableRef,
+        program: &VdbeProgram,
+    ) -> Option<String> {
+        let Some(fsqlite_ast::IndexHint::IndexedBy(hint)) = &target.index_hint else {
+            return None;
+        };
+        let ops = program.ops();
+        for (pos, op) in ops.iter().enumerate() {
+            let P4::Index(index) = &op.p4 else { continue };
+            if op.opcode != Opcode::OpenRead || !index.eq_ignore_ascii_case(hint) {
+                continue;
+            }
+            let mut cursor = ops[pos + 1..].iter()
+                .filter(|next| next.p1 == op.p1)
+                .take_while(|next| next.opcode != Opcode::Close);
+            let access = match cursor.next()?.opcode {
+                Opcode::Rewind => "SCAN",
+                Opcode::SeekGE => "SEARCH",
+                _ => continue,
+            };
+            if cursor.any(|next| next.opcode == Opcode::IdxRowid) {
+                let name = target.alias.as_deref().unwrap_or(&target.name.name);
+                return Some(format!("{access} {name} USING INDEX {index}"));
+            }
+        }
+        None
+    }
+
     /// Execute `EXPLAIN QUERY PLAN` by describing the scan strategy of the
     /// inner statement at a high level, including nested `SCALAR SUBQUERY`,
     /// `LIST SUBQUERY`, and `CORRELATED ... SUBQUERY` trees plus fallback
     /// routing annotations when a correlated subquery takes a per-row fallback
     /// (bd-oi8tv). Each row has four columns:
     ///   id | parent | notused | detail
-    async fn execute_explain_query_plan(&self, stmt: &Statement) -> Vec<Row> {
+    async fn execute_explain_query_plan(&self, stmt: &Statement, dml_detail: Option<String>) -> Vec<Row> {
         let mut state = EqpWalkState::new();
         match stmt {
             Statement::Select(select) => {
@@ -139288,7 +139360,7 @@ impl Connection {
                     state.alloc_row_id(),
                     0,
                     0,
-                    format!("SCAN {} (UPDATE)", update.table.name.name),
+                    dml_detail.unwrap_or_else(|| format!("SCAN {} (UPDATE)", update.table.name.name)),
                 )];
                 let mut subqueries = Vec::new();
                 if let Some(where_expr) = &update.where_clause {
@@ -139329,7 +139401,7 @@ impl Connection {
                     state.alloc_row_id(),
                     0,
                     0,
-                    format!("SCAN {} (DELETE)", delete.table.name.name),
+                    dml_detail.unwrap_or_else(|| format!("SCAN {} (DELETE)", delete.table.name.name)),
                 )];
                 let mut subqueries = Vec::new();
                 if let Some(where_expr) = &delete.where_clause {
@@ -139687,6 +139759,21 @@ impl Connection {
     ) -> Vec<Row> {
         let mut emit_row = |detail: String| eqp_row(state.alloc_row_id(), parent_id, 0, detail);
 
+        // Resolve the same table as compile_table_select. A TEMP shadow has
+        // different columns and indexes from the explicitly named main table.
+        // Borrow only during each lookup, never across compilation.
+        let plan_schema = || {
+            if let SelectCore::Select { from: Some(from), .. } = &select.body.select
+                && from.joins.is_empty()
+                && let TableOrSubquery::Table { name, .. } = &from.source
+                && self.targets_shadowed_main(name)
+                && let Some(main) = self.local_dml_target_table(&name.name, name.schema.as_deref())
+            {
+                return std::cell::Ref::map(main, std::slice::from_ref);
+            }
+            std::cell::Ref::map(self.schema.borrow(), Vec::as_slice)
+        };
+
         // bd-jyyae: the planner directive records intent; codegen can
         // decline the access path (`IN (SELECT ...)` compiles to a
         // full scan probing an ephemeral membership index). A seek
@@ -139699,7 +139786,7 @@ impl Connection {
         // program-derived/source fallback, which only emits
         // scan-shaped details.
         let directive = {
-            let schema = self.schema.borrow();
+            let schema = plan_schema();
             Self::planner_select_directive(select, &schema)
         };
         if let Some(directive) = directive {
@@ -139735,7 +139822,7 @@ impl Connection {
                             && let Some(detail) = index_skip_scan_eqp_detail(
                                 select,
                                 &skip_scan,
-                                &self.schema.borrow(),
+                                &plan_schema(),
                             )
                         {
                             let mut rows = vec![emit_row(detail)];
@@ -139746,7 +139833,7 @@ impl Connection {
                             &program,
                             &directive.table_name,
                         ) {
-                            let schema = self.schema.borrow();
+                            let schema = plan_schema();
                             let displayed = single_table_select_source(select, &schema)
                                 .and_then(|(_, alias, _)| alias)
                                 .unwrap_or(directive.table_name.as_str());
@@ -139761,7 +139848,7 @@ impl Connection {
                             &directive.table_name,
                         ) && let Some(detail) = without_rowid_pk_eqp_detail(
                             &directive.table_name,
-                            &self.schema.borrow(),
+                            &plan_schema(),
                         ) {
                             let mut rows = vec![emit_row(detail)];
                             push_temp_btree_eqp_rows(&mut rows, temp_btrees, &mut emit_row);
@@ -139782,7 +139869,7 @@ impl Connection {
                                 &program,
                                 &seek.index_name,
                             ),
-                            &self.schema.borrow(),
+                            &plan_schema(),
                         ) {
                             let mut rows = vec![emit_row(detail)];
                             push_temp_btree_eqp_rows(&mut rows, temp_btrees, &mut emit_row);
@@ -139798,7 +139885,7 @@ impl Connection {
                             &program,
                             &directive.table_name,
                         )) && let Some(detail) =
-                            rowid_range_eqp_detail(select, &self.schema.borrow())
+                            rowid_range_eqp_detail(select, &plan_schema())
                         {
                             let mut rows = vec![emit_row(detail)];
                             push_temp_btree_eqp_rows(&mut rows, temp_btrees, &mut emit_row);
@@ -139811,7 +139898,7 @@ impl Connection {
                         if !has_correlated_exists_fallback
                             && let Some(walk) = crate::explain::program_outer_index_walk(&program)
                             && let Some(detail) =
-                                index_walk_eqp_detail(select, &walk, &self.schema.borrow())
+                                index_walk_eqp_detail(select, &walk, &plan_schema())
                         {
                             let mut rows = vec![emit_row(detail)];
                             push_temp_btree_eqp_rows(&mut rows, temp_btrees, &mut emit_row);
@@ -139867,7 +139954,7 @@ impl Connection {
                                     &program,
                                     &seek.index_name,
                                 ),
-                                &self.schema.borrow(),
+                                &plan_schema(),
                             ) {
                                 let mut rows = vec![emit_row(detail)];
                                 push_temp_btree_eqp_rows(
@@ -139884,7 +139971,7 @@ impl Connection {
                 }
             };
             if verified {
-                let schema = self.schema.borrow();
+                let schema = plan_schema();
                 let source = single_table_select_source(select, &schema);
                 // bd-r39kx / bd-oi8tv: stock names the source by its alias; an
                 // index seek on a rowid table is COVERING iff the emitted
@@ -139985,7 +140072,7 @@ impl Connection {
             if (simple_top_level_select || (plain_single_core && has_direct_subqueries))
                 && let Some(skip_scan) = crate::explain::program_index_skip_scan(&program)
                 && let Some(detail) =
-                    index_skip_scan_eqp_detail(select, &skip_scan, &self.schema.borrow())
+                    index_skip_scan_eqp_detail(select, &skip_scan, &plan_schema())
             {
                 let mut rows = vec![emit_row(detail)];
                 push_temp_btree_eqp_rows(
@@ -140015,7 +140102,7 @@ impl Connection {
                         select,
                         seek,
                         seek_key_columns,
-                        &self.schema.borrow(),
+                        &plan_schema(),
                     )
             });
             if simple_top_level_select
@@ -140024,7 +140111,7 @@ impl Connection {
                     select,
                     &seek,
                     seek_key_columns,
-                    &self.schema.borrow(),
+                    &plan_schema(),
                 )
             {
                 let mut rows = vec![emit_row(detail)];
@@ -140068,7 +140155,7 @@ impl Connection {
                 && let Some(table_name) = single_table_source_name_from_core(&select.body.select)
                 && (crate::explain::program_seeks_rowid_range_on_table(&program, table_name)
                     || crate::explain::program_walks_rowid_up_to_bound(&program, table_name))
-                && let Some(detail) = rowid_range_eqp_detail(select, &self.schema.borrow())
+                && let Some(detail) = rowid_range_eqp_detail(select, &plan_schema())
             {
                 let mut rows = vec![emit_row(detail)];
                 push_temp_btree_eqp_rows(
@@ -140091,7 +140178,7 @@ impl Connection {
                 None
             };
             if let Some(walk) = index_walk
-                && let Some(detail) = index_walk_eqp_detail(select, &walk, &self.schema.borrow())
+                && let Some(detail) = index_walk_eqp_detail(select, &walk, &plan_schema())
             {
                 let mut rows = vec![emit_row(detail)];
                 push_temp_btree_eqp_rows(
@@ -142932,10 +143019,13 @@ impl Connection {
                             ),
                         });
                     }
-                    new_triggers.push(Arc::new(TriggerDef::from_create_statement(
-                        &stmt,
-                        create_sql.to_string(),
-                    )));
+                    let mut trigger = TriggerDef::from_create_statement(&stmt, create_sql.to_string());
+                    if let Some(owner) = self.attach_env.attached_as.as_deref() {
+                        trigger.bind_attached_owner(owner).map_err(|err| FrankenError::DatabaseCorrupt {
+                            detail: format!("malformed database schema ({trigger_name}) - {err}"),
+                        })?;
+                    }
+                    new_triggers.push(Arc::new(trigger));
                     continue;
                 }
 
@@ -143025,7 +143115,14 @@ impl Connection {
                             ),
                         });
                     }
-                    let mut view_query = stmt.query.clone();
+                    let mut view_query = stmt.query;
+                    if let Some(owner) = self.attach_env.attached_as.as_deref() {
+                        validate_persistent_view_schema_references(&view_query, &view_name, owner)
+                            .map_err(|err| FrankenError::DatabaseCorrupt {
+                                detail: format!("malformed database schema ({view_name}) - {err}"),
+                            })?;
+                        bind_attached_view(&mut view_query, owner);
+                    }
                     let dqs_quoted_spans =
                         collect_view_dqs_quoted_spans(&mut view_query, &create_sql);
                     new_views.push(ViewDef {
@@ -151304,6 +151401,71 @@ fn select_references_non_main_schema(select: &SelectStatement) -> bool {
     found
 }
 
+/// bd-g17is. The attached connection sees its own catalog as MAIN. Keep
+/// the qualifier explicit so a same-named CTE cannot capture the relation.
+fn bind_attached_view(select: &mut SelectStatement, owner: &str) {
+    visit_view_schema_labels(select, &mut |schema| {
+        if schema.eq_ignore_ascii_case(owner) {
+            "main".clone_into(schema);
+        }
+    });
+}
+
+fn visit_view_schema_labels(select: &mut SelectStatement, visit: &mut dyn FnMut(&mut String)) {
+    visit_select_qualified_names_mut(select, &mut |name| {
+        if let Some(label) = &mut name.schema {
+            visit(label);
+        }
+    });
+    walk_select_exprs_mut(select, &mut |expr, _| visit_column_schema_label(expr, visit));
+}
+
+fn visit_trigger_schema_labels(
+    table_schema: &mut Option<String>,
+    when: &mut Option<Expr>,
+    body: &mut [Statement],
+    visit: &mut dyn FnMut(&mut String),
+) {
+    if let Some(label) = table_schema {
+        visit(label);
+    }
+    let mut relation = |name: &mut QualifiedName| {
+        if let Some(label) = &mut name.schema {
+            visit(label);
+        }
+    };
+    if let Some(expr) = when {
+        visit_expr_qualified_names_mut(expr, &mut relation);
+    }
+    for step in &mut *body {
+        match step {
+            Statement::Select(select) => visit_select_qualified_names_mut(select, &mut relation),
+            Statement::Insert(insert) => visit_insert_qualified_names_mut(insert, &mut relation),
+            Statement::Update(update) => visit_update_qualified_names_mut(update, &mut relation),
+            Statement::Delete(delete) => visit_delete_qualified_names_mut(delete, &mut relation),
+            _ => {}
+        }
+    }
+    let mut column = |expr: &mut Expr, _| visit_column_schema_label(expr, visit);
+    if let Some(expr) = when {
+        walk_expr_mut(expr, UNPLACED_AGGREGATE_WALK_SITE, true, &mut column);
+    }
+    for step in body {
+        walk_statement_exprs_mut(step, &mut column);
+    }
+}
+
+fn visit_column_schema_label(expr: &mut Expr, visit: &mut dyn FnMut(&mut String)) -> bool {
+    if let Expr::Column(column, _) = expr
+        && let Some(label) = &mut column.schema
+    {
+        let mut name = label.to_string();
+        visit(&mut name);
+        *label = Arc::from(name);
+    }
+    true
+}
+
 fn strip_attached_schema_from_select(select: &mut SelectStatement, target_schema: &str) {
     visit_select_qualified_names_mut(select, &mut |name| {
         if name
@@ -154414,16 +154576,22 @@ fn default_virtual_table_column_info() -> ColumnInfo {
 }
 
 fn resolve_virtual_table_column_infos(
+    module_key: &str,
     declared: Vec<ColumnInfo>,
     factory_columns: Vec<(String, char)>,
 ) -> Vec<ColumnInfo> {
+    let rtree = matches!(module_key, "RTREE" | "RTREE_I32");
     let from_factory = factory_columns
         .into_iter()
         .map(|(name, affinity)| ColumnInfo {
             name,
             affinity,
             is_ipk: false,
-            type_name: None,
+            type_name: match (rtree, affinity) {
+                (true, 'D') => Some("INT".to_owned()),
+                (true, 'E') => Some("REAL".to_owned()),
+                _ => None,
+            },
             notnull: false,
             unique: false,
             default_value: None,
@@ -154618,7 +154786,7 @@ fn pragma_catalog_column_row(
     cid: usize,
     name: String,
     decltype: Option<String>,
-    is_xinfo: bool,
+    hidden: Option<bool>,
 ) -> Row {
     let mut values = vec![
         SqliteValue::Integer(i64::try_from(cid).unwrap_or(0)),
@@ -154628,8 +154796,8 @@ fn pragma_catalog_column_row(
         SqliteValue::Null,
         SqliteValue::Integer(0),
     ];
-    if is_xinfo {
-        values.push(SqliteValue::Integer(0));
+    if let Some(hidden) = hidden {
+        values.push(SqliteValue::Integer(i64::from(hidden)));
     }
     Row { values }
 }
@@ -174746,19 +174914,56 @@ fn alter_target_schema_table_name(schema: Option<&str>, name: &str) -> Option<&'
     }
 }
 
-fn render_create_view_sql(view: &ViewDef) -> String {
-    fsqlite_ast::CreateViewStatement {
+/// ALTER changes identifiers, never the explicit database qualifiers. The
+/// child executes those as MAIN. Restore the original spelling at each AST
+/// site before aligning the renamed tokens with the stored SQL. In particular,
+/// a trigger can use both aux and AUX, and literals containing "main." must
+/// remain untouched.
+fn render_renamed_object(mut stmt: Statement, stored: &str, owner: Option<&str>) -> String {
+    fn visit_labels(stmt: &mut Statement, visit: &mut dyn FnMut(&mut String)) {
+        match stmt {
+            Statement::CreateView(view) => visit_view_schema_labels(&mut view.query, visit),
+            Statement::CreateTrigger(trigger) => visit_trigger_schema_labels(
+                &mut trigger.table_schema,
+                &mut trigger.when,
+                &mut trigger.body,
+                visit,
+            ),
+            _ => {}
+        }
+    }
+    if let Some(owner) = owner {
+        let mut labels = Vec::new();
+        if let Ok(mut original) = parse_single_statement(stored) {
+            visit_labels(&mut original, &mut |label| labels.push(label.clone()));
+        }
+        let mut labels = labels.into_iter();
+        visit_labels(&mut stmt, &mut |label| {
+            let original = labels.next();
+            if label.eq_ignore_ascii_case("main") {
+                original.as_deref()
+                    .filter(|name| name.eq_ignore_ascii_case(owner))
+                    .unwrap_or(owner)
+                    .clone_into(label);
+            }
+        });
+    }
+    stmt.to_string()
+}
+
+fn render_create_view_sql(view: &ViewDef, owner: Option<&str>) -> String {
+    let stmt = fsqlite_ast::CreateViewStatement {
         if_not_exists: false,
         temporary: false,
         name: QualifiedName::bare(view.name.clone()),
         columns: view.columns.clone(),
         query: view.query.clone(),
-    }
-    .to_string()
+    };
+    render_renamed_object(Statement::CreateView(stmt), &view.create_sql, owner)
 }
 
-fn render_create_trigger_sql(trigger: &TriggerDef) -> String {
-    fsqlite_ast::CreateTriggerStatement {
+fn render_create_trigger_sql(trigger: &TriggerDef, owner: Option<&str>) -> String {
+    let stmt = fsqlite_ast::CreateTriggerStatement {
         if_not_exists: false,
         temporary: false,
         name: QualifiedName::bare(trigger.name.clone()),
@@ -174769,8 +174974,8 @@ fn render_create_trigger_sql(trigger: &TriggerDef) -> String {
         for_each_row: trigger.for_each_row,
         when: trigger.when_clause.clone(),
         body: trigger.body.clone(),
-    }
-    .to_string()
+    };
+    render_renamed_object(Statement::CreateTrigger(stmt), &trigger.create_sql, owner)
 }
 
 #[derive(Default)]
@@ -197946,6 +198151,8 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         if let Some(owner_label) = self.persistent_owner_label.clone() {
             if let Some(schema) = name.schema.as_deref()
                 && !schema.eq_ignore_ascii_case(&owner_label)
+                && !(schema.eq_ignore_ascii_case("main")
+                    && self.connection.attach_env.attached_as.is_some())
             {
                 return Err(FrankenError::NoSuchTable {
                     name: relation_error_name,

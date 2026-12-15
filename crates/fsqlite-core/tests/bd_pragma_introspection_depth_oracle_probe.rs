@@ -749,6 +749,113 @@ fn gh512_pragma_table_info_quoted_and_parenthesized_pk_ordinals() {
     });
 }
 
+/// bd-h0csv. Compare declarations, including the actual types of NULLs and
+/// column ids, on a new connection and after loading the persisted schema.
+#[cfg(all(
+    feature = "ext-json",
+    feature = "ext-misc",
+    feature = "ext-fts5",
+    feature = "ext-rtree"
+))]
+#[test]
+fn virtual_table_column_declarations_match_sqlite() {
+    const SETUP: &str = "
+        CREATE TABLE ordinary(k INTEGER PRIMARY KEY, label TEXT DEFAULT 'abc');
+        CREATE VIEW v AS SELECT label FROM ordinary;
+        CREATE VIRTUAL TABLE Docs USING fts5(a, b UNINDEXED);
+        CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1, +aux);
+        CREATE VIRTUAL TABLE plain_rt USING rtree(id, x0, x1);
+        CREATE VIRTUAL TABLE ri USING rtree_i32(id, x0, x1, +aux);";
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("metadata.db");
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        rusqlite::vtab::series::load_module(&stock).unwrap();
+        stock.execute_batch(SETUP).unwrap();
+        let path = file.to_str().unwrap();
+        for (db, create) in [(":memory:", true), (path, true), (path, false)] {
+            let frank = Connection::open(db).await.unwrap();
+            if create {
+                frank.execute_batch(SETUP).await.unwrap();
+            }
+            for (name, visible, hidden) in [
+                ("json_each", 8, 2),
+                ("JSON_TREE", 8, 2),
+                ("generate_series", 1, 3),
+                ("docs", 2, 2),
+                ("rt", 4, 0),
+                ("plain_rt", 3, 0),
+                ("ri", 4, 0),
+                ("ordinary", 2, 0),
+                ("v", 1, 0),
+                ("missing", 0, 0),
+                ("pragma_table_info", 6, 2),
+            ] {
+                for (kind, count) in [("table_info", visible), ("table_xinfo", visible + hidden)] {
+                    for sql in [
+                        format!("PRAGMA {kind}('{name}')"),
+                        format!("SELECT * FROM pragma_{kind}('{name}') ORDER BY cid"),
+                    ] {
+                        let expected = rq(&stock, &sql);
+                        assert_eq!(expected.len(), count, "stock {sql}");
+                        assert!(expected.iter().all(|r| r.len() >= 6), "stock {sql}");
+                        assert_eq!(fq(&frank, &sql).await, expected, "direct {sql} {db} {create}");
+                        let stmt = frank.prepare(&sql).await.unwrap();
+                        let prepared: Vec<Vec<_>> = stmt
+                            .query()
+                            .await
+                            .unwrap()
+                            .iter()
+                            .map(|row| row.values().iter().map(tag_f).collect())
+                            .collect();
+                        assert_eq!(prepared, expected, "prepared {sql} {db} {create}");
+                    }
+                }
+            }
+            frank.close().await.unwrap();
+        }
+    });
+}
+
+/// The INT declaration must not make a virtual source eligible for a
+/// B-tree lookup join. Exercise both join orders and the aggregate path.
+#[cfg(feature = "ext-rtree")]
+#[test]
+fn declared_rtree_keys_still_use_virtual_cursors() {
+    const SETUP: &str = "
+        CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+        INSERT INTO t VALUES(1, 10), (2, 20), (3, 30);
+        CREATE VIRTUAL TABLE r USING rtree(id, lo, hi);
+        INSERT INTO r VALUES(1, 100, 101), (2, 200, 201);";
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("join.db");
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        stock.execute_batch(SETUP).unwrap();
+        for path in [":memory:", file.to_str().unwrap()] {
+            let frank = Connection::open(path).await.unwrap();
+            frank.execute_batch(SETUP).await.unwrap();
+            for sql in [
+                "SELECT t.id, r.lo FROM t, r WHERE t.id = r.id ORDER BY t.id",
+                "SELECT t.id, r.lo FROM r JOIN t ON t.id = r.id ORDER BY t.id",
+                "SELECT t.id, count(*), sum(r.lo) FROM t JOIN r ON t.id = r.id GROUP BY t.id",
+            ] {
+                let expected = rq(&stock, sql);
+                assert_eq!(expected.len(), 2, "{sql}");
+                assert_eq!(fq(&frank, sql).await, expected, "direct {path} {sql}");
+                let stmt = frank.prepare(sql).await.unwrap();
+                let rows = stmt.query().await.unwrap();
+                let prepared: Vec<Vec<_>> = rows
+                    .iter()
+                    .map(|row| row.values().iter().map(tag_f).collect())
+                    .collect();
+                assert_eq!(prepared, expected, "prepared {path} {sql}");
+            }
+            frank.close().await.unwrap();
+        }
+    });
+}
+
 #[test]
 fn bd_c1q6u_json_each_tree_and_pragma_hidden_columns_match_rusqlite_oracle() {
     asupersync::test_utils::run_test(|| async {

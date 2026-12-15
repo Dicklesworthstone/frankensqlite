@@ -38842,8 +38842,9 @@ pub fn codegen_update(
     // The target's alias names its rowid too (`UPDATE t AS u ... WHERE u.rowid
     // = ?`): without it that WHERE took the full scan, and only the second
     // pass's SeekRowid made the plan look like a rowid lookup.
+    let rowid_where = dml_rowid_filter(&stmt.table, stmt.where_clause.as_ref());
     let rowid_target = extract_rowid_target_expr(
-        stmt.where_clause.as_ref(),
+        rowid_where,
         Some(table),
         stmt.table.alias.as_deref(),
     );
@@ -38852,7 +38853,7 @@ pub fn codegen_update(
     // full-scanning; a residual is re-applied per seeked row. After `rowid = const`.
     let rowid_in_list = if rowid_target.is_none() {
         extract_rowid_in_list_residual_target(
-            stmt.where_clause.as_ref(),
+            rowid_where,
             table,
             stmt.table.alias.as_deref(),
         )
@@ -38864,7 +38865,7 @@ pub fn codegen_update(
     // full-scanning with the IN evaluated per row.
     let rowid_in_const_list = if rowid_target.is_none() && rowid_in_list.is_none() {
         extract_rowid_in_const_list_residual_target(
-            stmt.where_clause.as_ref(),
+            rowid_where,
             table,
             stmt.table.alias.as_deref(),
         )
@@ -38879,7 +38880,7 @@ pub fn codegen_update(
         && rowid_in_const_list.is_none()
     {
         extract_rowid_range_target(
-            stmt.where_clause.as_ref(),
+            rowid_where,
             Some(table),
             stmt.table.alias.as_deref(),
         )
@@ -38900,7 +38901,7 @@ pub fn codegen_update(
         && rowid_range.is_none()
     {
         extract_rowid_eq_residual_target(
-            stmt.where_clause.as_ref(),
+            rowid_where,
             table,
             stmt.table.alias.as_deref(),
         )
@@ -38916,11 +38917,7 @@ pub fn codegen_update(
         && rowid_range.is_none()
         && rowid_eq_residual.is_none()
     {
-        index_key_eq_residual_seek_target(
-            stmt.where_clause.as_ref(),
-            table,
-            stmt.table.alias.as_deref(),
-        )
+        dml_index_target(&stmt.table, stmt.where_clause.as_ref(), table)?
     } else {
         None
     };
@@ -39182,7 +39179,7 @@ pub fn codegen_update(
             // residual (if any) number from set_placeholder_count + 1, after the SET placeholders (Pass 2).
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let idx_read_cursor = table_cursor + 1 + table.indexes.len() as i32;
-            emit_index_eq_rowset_collect(
+            emit_index_rowset_collect(
                 b,
                 idx_read_cursor,
                 idx_schema,
@@ -40986,7 +40983,43 @@ fn index_key_eq_residual_seek_target<'a, 't>(
         })
 }
 
-/// DELETE/UPDATE Pass-1 collection for `WHERE <single-col-ASC-integer-indexed> = <value> [AND
+/// A forced secondary index takes precedence even over a rowid equality.
+/// Keep the complete predicate for the subsequent index scan.
+fn dml_rowid_filter<'a>(target: &QualifiedTableRef, filter: Option<&'a Expr>) -> Option<&'a Expr> {
+    filter.filter(|_| !matches!(target.index_hint, Some(fsqlite_ast::IndexHint::IndexedBy(_))))
+}
+
+/// Reuse an equality seek only if it reads the requested index. Otherwise
+/// an empty key means walk the index and evaluate WHERE at each table row.
+/// Collect the rowids before writing so changing an indexed key cannot
+/// revisit a row or skip the next one.
+fn dml_index_target<'a, 't>(
+    target: &QualifiedTableRef,
+    filter: Option<&'a Expr>,
+    table: &'t TableSchema,
+) -> Result<Option<IndexEqSeekTarget<'a, 't>>, CodegenError> {
+    if matches!(target.index_hint, Some(fsqlite_ast::IndexHint::NotIndexed)) {
+        return Ok(None);
+    }
+    let seek = index_key_eq_residual_seek_target(filter, table, target.alias.as_deref());
+    if let Some(fsqlite_ast::IndexHint::IndexedBy(name)) = &target.index_hint
+        && !seek.as_ref().is_some_and(|(idx, _, _)| idx.name.eq_ignore_ascii_case(name))
+    {
+        let index = find_index_named(table, name)
+            .ok_or_else(|| CodegenError::SqlError(format!("no such index: {name}")))?;
+        // A WHERE-less DELETE can be allowed to truncate yet still use
+        // row-by-row removal (e.g. an FK parent with enforcement off).
+        // A partial index omits rows that must also be deleted.
+        if filter.is_none() && index.where_clause.is_some() {
+            return Ok(None);
+        }
+        return Ok(Some((index, Vec::new(), true)));
+    }
+    Ok(seek)
+}
+
+/// DELETE/UPDATE Pass-1 collection for an explicit index walk or
+/// `WHERE <single-col-ASC-integer-indexed> = <value> [AND
 /// <residual>]`: open a FRESH read cursor on the index (distinct from the table cursor and the registered
 /// index-maintenance cursors, so Pass 2 is unaffected), seek `(val, i64::MIN)`, walk the equal-value run
 /// adding each rowid to the RowSet, then close the cursor. The probe is coerced to the column's 'D'
@@ -40997,7 +41030,7 @@ fn index_key_eq_residual_seek_target<'a, 't>(
 /// falls through to `collect_done` (resolved by the caller). bd-delete-index-eq(-residual) /
 /// bd-update-index-eq(-residual).
 #[allow(clippy::too_many_arguments)]
-fn emit_index_eq_rowset_collect(
+fn emit_index_rowset_collect(
     b: &mut ProgramBuilder,
     idx_read_cursor: i32,
     idx_schema: &IndexSchema,
@@ -41038,16 +41071,18 @@ fn emit_index_eq_rowset_collect(
             );
         }
     }
-    b.emit_op(Opcode::Int64, 0, min_rowid_reg, 0, P4::Int64(i64::MIN), 0);
     let probe_record_reg = b.alloc_reg();
-    b.emit_op(
-        Opcode::MakeRecord,
-        probe_key_regs,
-        key_count + 1,
-        probe_record_reg,
-        P4::None,
-        0,
-    );
+    if !targets.is_empty() {
+        b.emit_op(Opcode::Int64, 0, min_rowid_reg, 0, P4::Int64(i64::MIN), 0);
+        b.emit_op(
+            Opcode::MakeRecord,
+            probe_key_regs,
+            key_count + 1,
+            probe_record_reg,
+            P4::None,
+            0,
+        );
+    }
     b.emit_op(
         Opcode::OpenRead,
         idx_read_cursor,
@@ -41057,14 +41092,18 @@ fn emit_index_eq_rowset_collect(
         0,
     );
     let close_label = b.emit_label();
-    b.emit_jump_to_label(
-        Opcode::SeekGE,
-        idx_read_cursor,
-        probe_record_reg,
-        close_label,
-        P4::None,
-        0,
-    );
+    if targets.is_empty() {
+        b.emit_jump_to_label(Opcode::Rewind, idx_read_cursor, 0, close_label, P4::None, 0);
+    } else {
+        b.emit_jump_to_label(
+            Opcode::SeekGE,
+            idx_read_cursor,
+            probe_record_reg,
+            close_label,
+            P4::None,
+            0,
+        );
+    }
     let loop_top = b.current_addr();
     let skip_label = b.emit_label();
     // Stop at the first entry whose key differs from the probe in any column. Key columns after the
@@ -41204,7 +41243,8 @@ pub fn codegen_delete(
     let rowset_reg = b.alloc_reg();
     let rowid_reg = b.alloc_reg();
     let collect_done_label = b.emit_label();
-    let rowid_target = extract_rowid_target_expr(stmt.where_clause.as_ref(), Some(table), None);
+    let rowid_where = dml_rowid_filter(&stmt.table, stmt.where_clause.as_ref());
+    let rowid_target = extract_rowid_target_expr(rowid_where, Some(table), None);
     // `WHERE rowid = <constant>` names at most one row, so it is deleted where
     // its seek lands, as stock does (ONEPASS_SINGLE): there is no second pass to
     // protect, since the constant is evaluated once before the seek. RETURNING
@@ -41222,7 +41262,7 @@ pub fn codegen_delete(
     // residual is present it is re-applied per seeked row before adding to the RowSet. After `rowid = const`.
     let rowid_in_list = if rowid_target.is_none() {
         extract_rowid_in_list_residual_target(
-            stmt.where_clause.as_ref(),
+            rowid_where,
             table,
             stmt.table.alias.as_deref(),
         )
@@ -41234,7 +41274,7 @@ pub fn codegen_delete(
     // with the IN evaluated per row.
     let rowid_in_const_list = if rowid_target.is_none() && rowid_in_list.is_none() {
         extract_rowid_in_const_list_residual_target(
-            stmt.where_clause.as_ref(),
+            rowid_where,
             table,
             stmt.table.alias.as_deref(),
         )
@@ -41250,7 +41290,7 @@ pub fn codegen_delete(
         && rowid_in_const_list.is_none()
     {
         extract_rowid_range_target(
-            stmt.where_clause.as_ref(),
+            rowid_where,
             Some(table),
             stmt.table.alias.as_deref(),
         )
@@ -41270,7 +41310,7 @@ pub fn codegen_delete(
         && rowid_range.is_none()
     {
         extract_rowid_eq_residual_target(
-            stmt.where_clause.as_ref(),
+            rowid_where,
             table,
             stmt.table.alias.as_deref(),
         )
@@ -41286,11 +41326,7 @@ pub fn codegen_delete(
         && rowid_range.is_none()
         && rowid_eq_residual.is_none()
     {
-        index_key_eq_residual_seek_target(
-            stmt.where_clause.as_ref(),
-            table,
-            stmt.table.alias.as_deref(),
-        )
+        dml_index_target(&stmt.table, stmt.where_clause.as_ref(), table)?
     } else {
         None
     };
@@ -41489,7 +41525,7 @@ pub fn codegen_delete(
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let idx_read_cursor = table_cursor + 1 + table.indexes.len() as i32;
         let where_base = b.current_anon_placeholder();
-        emit_index_eq_rowset_collect(
+        emit_index_rowset_collect(
             b,
             idx_read_cursor,
             idx_schema,
@@ -50090,8 +50126,10 @@ fn resolve_order_by_index_plan(
         }
         let term_direction = term.direction.unwrap_or(SortDirection::Asc);
 
-        let resolved_expr = resolve_order_by_output_expr(&term.expr, columns).unwrap_or(&term.expr);
-
+        // Resolve the output alias independently of COLLATE. The outer
+        // ORDER BY collation overrides both the alias and the column.
+        let output = resolve_order_by_output_expr(&term.expr, columns).unwrap_or(&term.expr);
+        let resolved_expr = strip_collate_wrappers(output);
         let Expr::Column(col_ref, _) = resolved_expr else {
             return None;
         };
@@ -50110,7 +50148,9 @@ fn resolve_order_by_index_plan(
         order_columns.push((
             col_ref.column.to_string(),
             term_direction,
-            column_collation(resolved_expr, table, table_alias),
+            extract_collation(&term.expr)
+                .or_else(|| extract_collation(output))
+                .or_else(|| column_collation(resolved_expr, table, table_alias)),
             is_rowid,
         ));
     }
@@ -50169,7 +50209,7 @@ fn resolve_order_by_index_plan(
         // ORDER BY terms that repeat the leading equality-constrained index
         // columns are constants within this query scope.  Consume only the
         // exact leading sequence; this deliberately declines reordered,
-        // duplicate, COLLATE-wrapped, or otherwise non-obvious forms.
+        // duplicate, differently collated, or otherwise non-obvious forms.
         let fixed_order_prefix_len = order_columns
             .iter()
             .zip(index.columns.iter().take(equality_prefix_len))
