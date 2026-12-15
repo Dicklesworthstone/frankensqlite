@@ -1966,6 +1966,37 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
         self.inner.blocking_io_inline_safe.load(Ordering::Acquire)
     }
 
+    /// Whether a dedicated blocking caller without a runtime handle can
+    /// attempt a synchronous WAL operation. A failed native check is never
+    /// proof of absence. In particular, a cleared attachment or a fallback
+    /// context can carry independent cancellation and budget state.
+    ///
+    /// This also runs immediately before the durability mask. Use only the
+    /// atomic success case of `checkpoint` here. When DEBUG may be enabled,
+    /// decline instead of entering a tracing subscriber under pager guards.
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn detached_blocking_wal_ready(&self) -> bool {
+        self.blocking_io_inline_safe()
+            && self.budget.deadline.is_none()
+            && self.budget.poll_quota == u32::MAX
+            && self.budget.cost_quota.is_none()
+            && !self.inner.has_attached_native_cx.load(Ordering::Acquire)
+            && !self
+                .inner
+                .attached_native_cx_overridden
+                .load(Ordering::Acquire)
+            && self.inner.fallback_native_cx.get().is_none()
+            && !self.is_cancel_requested()
+            && self.inner.eprocess_oracle.get().is_none_or(|oracle| {
+                tracing::level_filters::LevelFilter::current()
+                    < tracing::level_filters::LevelFilter::DEBUG
+                    && self.eprocess_stamp_current(oracle)
+            })
+    }
+
     /// Remove the currently attached native context shim.
     #[cfg(not(feature = "native"))]
     pub fn clear_native_cx(&self) {}
@@ -2000,6 +2031,11 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
         let Some(oracle) = self.inner.eprocess_oracle.get() else {
             return true;
         };
+        self.eprocess_stamp_current(oracle) && !Self::eprocess_debug_tracing_enabled()
+    }
+
+    #[inline]
+    fn eprocess_stamp_current(&self, oracle: &EProcessOracle) -> bool {
         let Some(expected_stamp) =
             Self::pack_eprocess_stamp(self.budget.priority, oracle.state_generation())
         else {
@@ -2009,7 +2045,6 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
             .last_eprocess_recorded_stamp
             .load(Ordering::Acquire)
             == expected_stamp
-            && !Self::eprocess_debug_tracing_enabled()
     }
 
     #[must_use]
@@ -5455,6 +5490,42 @@ fn feature_named_like_test() {
 
     #[cfg(feature = "native")]
     #[test]
+    fn detached_blocking_wal_requires_the_checkpoint_fast_path() {
+        let cx = Cx::<FullCaps>::new();
+        assert!(!cx.detached_blocking_wal_ready());
+        cx.mark_blocking_io_inline_safe();
+        assert!(cx.detached_blocking_wal_ready());
+        assert!(!cx.attached_native_cx_allows_uncontended_lock());
+        let child = cx.create_child();
+        assert!(child.detached_blocking_wal_ready());
+        assert!(!cx.create_child_for_spawn().detached_blocking_wal_ready());
+        for budget in [
+            Budget::INFINITE.with_deadline(Duration::from_secs(1)),
+            Budget::INFINITE.with_poll_quota(u32::MAX - 1),
+            Budget::INFINITE.with_cost_quota(u64::MAX),
+        ] {
+            assert!(!cx.scope_with_budget(budget).detached_blocking_wal_ready());
+        }
+        let fallback = cx.create_child();
+        let _ = fallback.effective_native_cx();
+        assert!(!fallback.detached_blocking_wal_ready());
+        let attached = cx.create_child();
+        attached.set_shared_unbounded_native_cx(NativeCx::for_testing());
+        assert!(!attached.detached_blocking_wal_ready());
+        attached.set_native_cx(NativeCx::for_request_with_budget(
+            NativeBudget::INFINITE.with_poll_quota(0),
+        ));
+        assert!(!attached.detached_blocking_wal_ready());
+        assert!(!attached.attached_native_cx_allows_uncontended_lock());
+        attached.clear_native_cx();
+        assert!(!attached.detached_blocking_wal_ready());
+        cx.cancel();
+        assert!(!cx.detached_blocking_wal_ready());
+        assert!(!child.detached_blocking_wal_ready());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
     fn bd_ih8ak_native_checkpoint_fast_path_observes_cancel_and_budget_exhaustion() {
         // 1. Uncancelled unbounded native context permits fast-path checkpoint
         //    and uncontended lock acquisition.
@@ -5517,7 +5588,20 @@ fn feature_named_like_test() {
         cx.set_eprocess_oracle(Arc::clone(&oracle));
 
         // First checkpoint records decision at generation 0.
+        cx.mark_blocking_io_inline_safe();
+        #[cfg(feature = "native")]
+        assert!(!cx.detached_blocking_wal_ready());
         assert!(cx.checkpoint().is_ok());
+        #[cfg(feature = "native")]
+        if tracing::level_filters::LevelFilter::current()
+            < tracing::level_filters::LevelFilter::DEBUG
+        {
+            assert!(cx.detached_blocking_wal_ready());
+            assert!(
+                !cx.scope_with_budget(Budget::INFINITE.with_priority(4))
+                    .detached_blocking_wal_ready()
+            );
+        }
         let d0 = cx
             .last_eprocess_decision()
             .expect("first checkpoint records e-process decision");
@@ -5532,6 +5616,8 @@ fn feature_named_like_test() {
         // A single anomaly observation advances state_generation and updates
         // last_eprocess_decision on the next checkpoint.
         oracle.observe_sample(true);
+        #[cfg(feature = "native")]
+        assert!(!cx.detached_blocking_wal_ready());
         assert!(cx.checkpoint().is_ok());
         let d1 = cx
             .last_eprocess_decision()

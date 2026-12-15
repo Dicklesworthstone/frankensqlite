@@ -21249,7 +21249,9 @@ where
         }
         #[cfg(feature = "native")]
         if cx.mask_depth() == 0
-            && (cx.is_cancel_requested() || !cx.attached_native_cx_allows_uncontended_lock())
+            && (cx.is_cancel_requested()
+                || !(cx.attached_native_cx_allows_uncontended_lock()
+                    || cx.detached_blocking_wal_ready()))
         {
             return None;
         }
@@ -38277,11 +38279,18 @@ where
             }
             let expected_snapshot = self.wal_conflict_snapshot?;
             #[cfg(feature = "native")]
-            if cx.mask_depth() == 0
-                && (cx.is_cancel_requested() || !cx.attached_native_cx_allows_uncontended_lock())
-            {
-                return None;
-            }
+            let detached = if cx.mask_depth() == 0 {
+                if cx.is_cancel_requested() {
+                    return None;
+                }
+                let detached = !cx.attached_native_cx_allows_uncontended_lock();
+                if detached && !cx.detached_blocking_wal_ready() {
+                    return None;
+                }
+                detached
+            } else {
+                false
+            };
             #[cfg(not(feature = "native"))]
             if cx.mask_depth() == 0 && cx.is_cancel_requested() {
                 return None;
@@ -38654,6 +38663,19 @@ where
                     }
                 };
 
+                // A detached caller has no native cancellation handle. Match
+                // the general commit's last unmasked check without running
+                // callbacks under the ordered publication and append guards.
+                // A changed proof returns to that path before any write.
+                #[cfg(feature = "native")]
+                if detached && !cx.detached_blocking_wal_ready() {
+                    drop(sole_pub);
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let restored = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return restored.err().map(Err);
+                }
                 let durability_mask = durability_cx.masked();
                 match wal.try_prepare_certificate_append_sync(&durability_cx) {
                     Some(Ok(())) => {}

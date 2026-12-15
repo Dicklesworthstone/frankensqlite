@@ -128,6 +128,48 @@ fn compare(kind: &str, sql: &str) {
 }
 
 #[test]
+fn fts5vocab_reopens_saved_projections_and_tracks_source_edits() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("persisted.db");
+        let path = path.to_str().unwrap();
+        let vocab = [
+            "CREATE VIRTUAL TABLE v_row USING fts5vocab('ft', 'row')",
+            "CREATE VIRTUAL TABLE v_col USING fts5vocab('ft', 'col')",
+            "CREATE VIRTUAL TABLE v_inst USING fts5vocab('ft', 'instance')",
+        ];
+        let conn = Connection::open(path).await.unwrap();
+        for stmt in CORPUS.iter().chain(&vocab) {
+            conn.execute(stmt).await.expect(stmt);
+        }
+        conn.close().await.unwrap();
+
+        let oracle = oracle_connection();
+        for edit in [None, Some("UPDATE ft SET a='edited edited' WHERE rowid=10")] {
+            let stock = rusqlite::Connection::open(path).unwrap();
+            if let Some(sql) = edit {
+                assert_eq!(stock.execute(sql, []).unwrap(), 1);
+                assert_eq!(oracle.execute(sql, []).unwrap(), 1);
+            }
+            let conn = Connection::open(path).await.unwrap();
+            for sql in [
+                "SELECT term,doc,cnt FROM v_row ORDER BY term",
+                "SELECT * FROM v_col ORDER BY term,col",
+                "SELECT term,doc,col,offset FROM v_inst ORDER BY term,doc,col,offset",
+                "SELECT count(*) FROM v_inst",
+            ] {
+                let want = sqlite_rows(&oracle, sql);
+                assert!(!want.is_empty());
+                assert_eq!(sqlite_rows(&stock, sql), want, "SQLite {edit:?} {sql}");
+                let got = frank_rows(&conn.query(sql).await.expect(sql));
+                assert_eq!(got, want, "FrankenSQLite {edit:?} {sql}");
+            }
+            conn.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn fts5vocab_row_matches_stock() {
     compare("row", "SELECT * FROM v_row ORDER BY term");
 }
