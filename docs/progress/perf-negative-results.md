@@ -94,6 +94,60 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-15 - KEPT (bd-c0bsc, blocking WAL commits, autocommit still 3.91 times stock)
+
+The dedicated blocking poller can run without an attached native context.
+In that case the pager declined even an uncontended synchronous WAL begin
+and commit. Admit the existing attempt for the dedicated thread only while
+its context is unbounded, uncancelled, detached and current for the
+checkpoint oracle. Recheck immediately before the durability mask. Give
+back the guards and the sole-flusher slot on decline. Keep the namespace,
+snapshot, append, certificate, SSI and publication checks. The change lives
+in fsqlite-types/src/cx.rs and fsqlite-pager/src/pager.rs. The blocking
+facade, connection and WAL adapter changes add test coverage.
+
+- On thinkstation1, Linux x86_64, f5e2f4e7d vs diff c56c00af66ce,
+  blocking ELFs fc08c98782e7 and d7f0dbef4297, release-perf ThinLTO
+  with line tables and frame pointers, bundled 3.54.1 live, WAL NORMAL.
+  Seven rounds of insert_autocommit went from 57,684 to 41,315 ns per
+  row, stock 10,421 ns in the latter arm. The paired median was 3.91.
+  Retired instructions fell from 75,530 to 56,291 vs 10,805 stock.
+  Stock A/A ranged from 0.99 to 1.01 in that arm. Ordinary flusher
+  commits in the single-writer stage replay fell from 1,001 to six.
+  This clears the predicted 10% maintenance threshold.
+- Mixed rowid went from 107,750 to 89,554 ns vs 14,484 stock. Mixed
+  index went from 112,110 to 94,184 vs 14,108. The adhoc update dropped
+  from 90,321 to 68,715 vs 14,732, with CV over 5%. It is undecided.
+  Prepared insert in a transaction was flat at 804 and 803 vs 338.
+  Revisit the remaining autocommit cost with evidence for avoidable
+  transaction setup or repeated WAL proofs inside a single valid epoch.
+  A peer commit or a sidecar change must still invalidate such a proof.
+- The diagnostic weighted score across 121 paired scenarios moved from
+  1.4049 to 1.4091 and the geometric mean from 1.2171 to 1.2087. All
+  categories stayed inside their regression limits. All 17 CLI cases
+  and stock readbacks matched in seven rounds. In 11 more trials the
+  one-million-row insert remained slower at 1.570 vs 1.533 times stock
+  with both instruction ratios 1.498. The update slowdown did not
+  repeat (1.503 vs 1.507). Delete and the memory script also saw small
+  losses (1.880 vs 1.835 and 1.159 vs 1.118) at unchanged instruction
+  ratios. A dirty build cannot qualify the writer grid.
+  The separate process run failed A/A and saw a five-second stall.
+- The parent failed the blocking route guard with zero hits. The final
+  test diff 2e717a97fb6a passed 22 focused tests, eight cancellation
+  tests including the pre-mask interrupt, 78 core cases, 45 E2E cases,
+  seven pager recovery cases and twelve core fault cases. The CLI crash
+  probes check the attached path. They cannot certify detached execution
+  on power loss. Workspace all-target check and Clippy with warnings
+  denied and formatting passed. UBS still reports four baseline critical
+  findings across the three eligible files. Warnings rose from 3,354
+  to 3,390.
+- Receipts in `/data/projects/frankensqlite__gauntlet_workspace` include
+  `logs/{blocking-red4-ram,dedicated-v1-*,wal-v1-focus}.log`,
+  `artifacts/source/dedicated-v1{,-t4}`,
+  `artifacts/matrix/{dedicated-v1-b,dedicated-v1-c-stage,wal-v1-a7,wal-v1-focus}`,
+  `artifacts/bd-c0bsc/proof_pack` and
+  `.bench-history/verify-dedicated-vs-verify-parent.json`.
+
 ## 2026-12-15 - KEPT (bd-3jyou, INNER JOIN ON, the scrambled chain now seeks seven times per driver row)
 
 The order search in `fsqlite-vdbe/src/codegen.rs` can now use the conjuncts

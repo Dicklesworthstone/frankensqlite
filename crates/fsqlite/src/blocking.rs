@@ -6752,6 +6752,111 @@ mod tests {
         assert_eq!(rows, 1, "the uncommitted row must not survive the drop");
     }
 
+    // An idle connection and a retained snapshot have different consequences
+    // for sole-writer commits. Cover both plus the single-handle case.
+    #[test]
+    fn blocking_wal_sole_writer_yields_to_a_peer_snapshot()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = temp_path(&dir, "blocking-wal.db");
+        let settings = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
+        {
+            let writer = Connection::open(&path)?;
+            writer.execute_batch(settings)?;
+            writer.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);")?;
+            let conn = writer.as_async();
+            // Exercise the explicit connection route as well as the WAL
+            // pager path used for commits after prepared statements.
+            let write = |id: i64| -> fsqlite_error::Result<()> {
+                block_on(conn.query("BEGIN;"))?;
+                block_on(conn.query(&format!("INSERT INTO t VALUES({id}, {});", id * 7)))?;
+                block_on(conn.query("COMMIT;"))?;
+                Ok(())
+            };
+            for id in 1..=32 {
+                write(id)?;
+            }
+            #[cfg(debug_assertions)]
+            let hits = (
+                conn.sync_explicit_begin_completed_count(),
+                conn.sync_explicit_commit_completed_count(),
+                conn.stmt_microbatch_counters(),
+            );
+
+            let peer = Connection::open(&path)?;
+            peer.execute_batch(settings)?;
+            let count = || peer.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0));
+            peer.execute_batch("BEGIN")?;
+            assert_eq!(count()?, 32);
+            write(33)?;
+            assert_eq!(count()?, 32);
+            #[cfg(debug_assertions)]
+            assert_eq!(conn.sync_explicit_commit_completed_count(), hits.1);
+            peer.execute_batch("ROLLBACK")?;
+            assert_eq!(count()?, 33);
+            let mut insert = writer.prepare("INSERT INTO t VALUES(?1, ?2)")?;
+            writer.execute_batch("BEGIN")?;
+            assert_eq!(insert.execute([34, 999])?, 1);
+            writer.execute_batch("ROLLBACK")?;
+            write(34)?;
+            assert_eq!(count()?, 34);
+            // A limited operation must fall back even after the peer left.
+            #[cfg(debug_assertions)]
+            let before_limited = conn.sync_explicit_commit_completed_count();
+            {
+                let limited = conn.root_cx().cleanup_scope();
+                let _binding = conn.bind_operation_cx(&limited);
+                write(35)?;
+            }
+            #[cfg(debug_assertions)]
+            assert_eq!(conn.sync_explicit_commit_completed_count(), before_limited);
+            // Cancellation is scoped to one operation. The next writer
+            // must be able to reuse this key and the connection.
+            block_on(conn.execute("BEGIN CONCURRENT"))?;
+            assert_eq!(insert.execute([36, 999])?, 1);
+            {
+                let cancelled = conn.root_cx().create_child();
+                cancelled.cancel();
+                let _binding = conn.bind_operation_cx(&cancelled);
+                assert!(block_on(conn.execute("COMMIT")).is_err());
+            }
+            if !writer.is_autocommit() {
+                writer.execute_batch("ROLLBACK")?;
+            }
+            assert_eq!(count()?, 35);
+            write(36)?;
+            assert_eq!(count()?, 36);
+
+            for id in 37..=68 {
+                block_on(conn.execute("BEGIN CONCURRENT"))?;
+                assert_eq!(insert.execute([id, id * 7])?, 1);
+                block_on(conn.execute("COMMIT"))?;
+            }
+            peer.execute_batch("BEGIN")?;
+            assert_eq!(count()?, 68);
+            block_on(conn.execute("BEGIN CONCURRENT"))?;
+            assert_eq!(insert.execute([69, 69 * 7])?, 1);
+            block_on(conn.execute("COMMIT"))?;
+            assert_eq!(count()?, 68);
+            peer.execute_batch("ROLLBACK")?;
+            assert_eq!(count()?, 69);
+            #[cfg(debug_assertions)]
+            assert!(
+                hits.0 >= 24 && hits.1 >= 24,
+                "sync BEGIN, COMMIT and microbatch counters {hits:?}"
+            );
+        }
+        let stock = stock::Connection::open(&path)?;
+        let rows = stock
+            .prepare("SELECT id, v FROM t ORDER BY id")?
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<stock::Result<Vec<_>>>()?;
+        assert_eq!(rows, (1..=69).map(|id| (id, id * 7)).collect::<Vec<_>>());
+        let integrity: String = stock.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        assert_eq!(integrity, "ok");
+        Ok(())
+    }
+
     /// Compile the same nesting and migration-style rollback code against
     /// both APIs, then compare all intermediate rows and transaction states.
     #[test]

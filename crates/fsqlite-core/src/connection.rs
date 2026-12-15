@@ -222664,36 +222664,36 @@ mod tests {
         });
     }
 
+    /// Poll on this thread without installing a runtime or a native context.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    fn poll_to_completion<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        use std::time::{Duration, Instant};
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut future = std::pin::pin!(future);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "future did not complete outside a runtime"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
     /// bd-q8501: a DEFAULT `Connection::open` OUTSIDE any asupersync runtime
     /// must keep working on the detached process-global fallback with no
     /// ambient capture.
     #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
     #[test]
     fn test_default_open_outside_runtime_uses_detached_fallback() {
-        use std::task::{Context, Poll, Waker};
-        use std::time::{Duration, Instant};
-
-        // Minimal busy-poll executor: no asupersync runtime is installed on
-        // this thread, so `Runtime::current_handle()` is `None` throughout.
-        fn poll_to_completion<F: std::future::Future>(future: F) -> F::Output {
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            let mut future = std::pin::pin!(future);
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                match future.as_mut().poll(&mut cx) {
-                    Poll::Ready(output) => return output,
-                    Poll::Pending => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "future did not complete outside a runtime"
-                        );
-                        std::thread::yield_now();
-                    }
-                }
-            }
-        }
-
         assert!(
             asupersync::runtime::Runtime::current_handle().is_none(),
             "test precondition: no ambient runtime on this thread"
@@ -222719,6 +222719,85 @@ mod tests {
             .expect("insert outside runtime");
         let rows = poll_to_completion(conn.query("SELECT a FROM t;")).expect("select");
         assert_eq!(rows.len(), 1);
+    }
+
+    /// Abort the same write before admission and at the last unmasked
+    /// append proof. The third attempt must reach that proof and commit.
+    #[cfg(all(feature = "native", unix, not(feature = "fault-injection")))]
+    #[test]
+    fn detached_blocking_wal_cancellation_before_durability_mask() {
+        use crate::wal_adapter::SOLE_APPEND_PROVED;
+        use std::time::Duration;
+
+        let _serial = super::fsqlite_core_test_serializer();
+        let dir = tempfile::tempdir().expect("database directory");
+        let path = dir.path().join("detached.db");
+        let name = path.to_str().expect("database path");
+        let mut env = ConnectionEnv::default();
+        env.mark_blocking_io_inline_safe();
+        let conn = poll_to_completion(Connection::open_with_env(name, env)).expect("open");
+        let run = |sql: &str| poll_to_completion(conn.execute(sql));
+        run("PRAGMA journal_mode = WAL").expect("WAL");
+        run("PRAGMA synchronous = NORMAL").expect("NORMAL");
+        run("CREATE TABLE t(id INTEGER PRIMARY KEY)").expect("create");
+        for id in 1..=4 {
+            run(&format!("INSERT INTO t VALUES({id})")).expect("warm append");
+        }
+        let image = || {
+            ["-wal", "-wal-cert"].map(|suffix| {
+                let bytes = std::fs::read(format!("{name}{suffix}")).expect("durability sidecar");
+                assert!(!bytes.is_empty(), "missing initial contents of {suffix}");
+                bytes
+            })
+        };
+        let before = image();
+        for (pre_cancel, cancel_at_proof) in [(true, false), (false, true), (false, false)] {
+            run("BEGIN CONCURRENT").expect("begin retry");
+            run("INSERT INTO t VALUES(5)").expect("stage same key");
+            let (op, relay) = conn.root_cx().create_child_with_local_cancel_relay();
+            op.checkpoint().expect("prime the operation's oracle stamp");
+            assert!(op.detached_blocking_wal_ready());
+            if pre_cancel {
+                assert!(relay.cancel_local(CancelReason::UserInterrupt));
+            }
+            SOLE_APPEND_PROVED.set(Some(Box::new(move || {
+                if cancel_at_proof {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    let worker = std::thread::spawn(move || {
+                        tx.send(relay.cancel_local(CancelReason::UserInterrupt))
+                            .expect("signal cancellation");
+                    });
+                    assert!(rx.recv_timeout(Duration::from_secs(5)).expect("relay receipt"));
+                    worker.join().expect("relay thread");
+                }
+            })));
+            let outcome = {
+                let _binding = conn.bind_operation_cx(&op);
+                run("COMMIT")
+            };
+            let reached_proof = SOLE_APPEND_PROVED.take().is_none();
+            assert_eq!(reached_proof, !pre_cancel, "commit result {outcome:?}");
+            if pre_cancel || cancel_at_proof {
+                assert!(matches!(outcome, Err(FrankenError::Abort)), "{outcome:?}");
+                assert_eq!(image(), before, "cancelled writer changed a sidecar");
+                if conn.in_transaction() {
+                    run("ROLLBACK").expect("release cancelled writer");
+                }
+                let row = poll_to_completion(conn.query_row("SELECT count(*) FROM t"))
+                    .expect("reader after abort");
+                assert_eq!(row.get(0), Some(&SqliteValue::Integer(4)));
+            } else {
+                outcome.expect("uncancelled retry");
+                assert!(!conn.in_transaction());
+                assert_ne!(image(), before);
+            }
+        }
+        drop(conn);
+        let stock = rusqlite::Connection::open(path).expect("reopen in stock");
+        let ids: String = stock
+            .query_row("SELECT group_concat(id ORDER BY id) FROM t", [], |r| r.get(0))
+            .expect("read committed keys");
+        assert_eq!(ids, "1,2,3,4,5");
     }
 
     /// Runs `helper_io_uring_engagement_receipt` in a process of its own

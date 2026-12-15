@@ -104,6 +104,14 @@ mod test_support {
 #[cfg(test)]
 use self::test_support::FutureResultTestExt;
 
+#[cfg(all(test, feature = "native", unix, not(feature = "fault-injection")))]
+std::thread_local! {
+    // A one-shot probe after the real append proof. Keep it local to the
+    // polling thread so another test's WAL cannot consume the signal.
+    pub(crate) static SOLE_APPEND_PROVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 // ---------------------------------------------------------------------------
 // WalBackendAdapter: WalFile -> WalBackend
 // ---------------------------------------------------------------------------
@@ -9191,10 +9199,15 @@ where
         let Some(proof) = self.append_gate_proof else {
             return false;
         };
-        proof.path
+        let ready = proof.path
             && self
                 .inner
-                .can_try_append_frames_sync(frames, proof.baseline)
+                .can_try_append_frames_sync(frames, proof.baseline);
+        #[cfg(all(test, feature = "native", unix, not(feature = "fault-injection")))]
+        if ready && let Some(probe) = SOLE_APPEND_PROVED.take() {
+            probe();
+        }
+        ready
     }
 
     fn try_append_frames_tracked_sync(
