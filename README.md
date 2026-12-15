@@ -926,6 +926,21 @@ Types 8 and 9 are an optimization: booleans and small constants consume zero byt
 snapshot behavior; EXCLUSIVE is not a universal guarantee of reader exclusion
 in WAL mode.
 
+If a plain `BEGIN` loses a page conflict at `COMMIT`, FrankenSQLite can
+replay eligible statements on a fresh snapshot. A replay must preserve
+the schema and the values already returned to the caller. For example,
+a peer can take an automatically assigned row ID before you commit.
+If you already read that ID, a replay that would change it must fail.
+A peer adding a trigger or replacing the target table also prevents
+replay, even when the affected row count would stay the same.
+
+Replay shares the remaining `busy_timeout` and any shorter caller wait
+budget. If the conflict stands, `SQLITE_BUSY_SNAPSHOT` (517) ends the
+transaction. Start a new transaction and repeat the reads before retrying
+the writes. A plain `SQLITE_BUSY` (5) at commit can leave the transaction
+open. Check `Connection::in_transaction()` before deciding whether to
+retry that commit or roll back.
+
 ### Applying an ordered event stream
 
 For a file-backed projection, use one writer connection and a separate

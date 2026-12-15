@@ -25,6 +25,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fsqlite::Connection;
+use fsqlite_core::connection::TxnReplayCounts;
 
 const CHILD_ENV: &str = "FSQLITE_MP_BUSY_CHILD";
 
@@ -61,9 +62,7 @@ struct ChildReport {
     /// closed inside it).
     lost_seqs: Vec<(usize, String)>,
     errors: Vec<String>,
-    /// bd-q4o7z: refused COMMITs this fsqlite writer replayed, as
-    /// `(committed, refused after all)`.
-    replays: (u64, u64),
+    replays: TxnReplayCounts,
     /// bd-q4o7z: `(seq, ids)` of every committed transaction of the rowid
     /// shapes, with every id the application received inside it.
     committed_ids: Vec<(usize, Vec<i64>)>,
@@ -90,10 +89,8 @@ struct ShapeResult {
     /// for a non-growing commit (`VNXJD FLOOR-CERTIFIED`, traced with
     /// `DW8OE_TRACE` in the own-table fsqlite shape).
     floor_certified: usize,
-    /// bd-q4o7z: refused COMMITs the fsqlite writers replayed and committed.
-    replayed: u64,
-    /// bd-q4o7z: refused COMMITs whose replay diverged or ran out of time.
-    replay_refused: u64,
+    /// The writers run in separate processes. Sum each process exactly once.
+    replays: TxnReplayCounts,
     /// bd-q4o7z: `(worker, seq, ids)` of every committed transaction of the
     /// rowid shapes, with every id the application received inside it.
     committed_ids: Vec<(i64, i64, Vec<i64>)>,
@@ -185,10 +182,18 @@ fn parse_report(stdout: &str, worker: usize) -> Option<ChildReport> {
     if counts.next().is_some() {
         return None;
     }
-    let replays = (
-        field(replay, "committed=")?.parse().ok()?,
-        field(replay, "refused=")?.parse().ok()?,
-    );
+    let replays = TxnReplayCounts {
+        committed: field(replay, "committed=")?.parse().ok()?,
+        refused: field(replay, "refused=")?.parse().ok()?,
+        diverged: field(replay, "diverged=")?.parse().ok()?,
+        timed_out: field(replay, "timed_out=")?.parse().ok()?,
+        attempts: field(replay, "attempts=")?.parse().ok()?,
+    };
+    if replays.diverged.checked_add(replays.timed_out)? != replays.refused
+        || replays.committed.checked_add(replays.diverged)? > replays.attempts
+    {
+        return None;
+    }
     let committed_ids = events(stdout, "event=mp_busy_committed_id ")
         .map(|line| {
             let mut fields = line.split_whitespace();
@@ -328,7 +333,7 @@ fn run_shape(backend: &str, workers: usize, rows: usize, busy_timeout_ms: u64) -
     let mut lost_rows = Vec::new();
     let mut errors = Vec::new();
     let mut floor_certified = 0;
-    let (mut replayed, mut replay_refused) = (0, 0);
+    let mut replays = TxnReplayCounts::default();
     let mut committed_ids = Vec::new();
     for (worker, drain) in draining {
         let output = drain.join().expect("drain thread").expect("writer output");
@@ -347,8 +352,11 @@ fn run_shape(backend: &str, workers: usize, rows: usize, busy_timeout_ms: u64) -
                 )
             });
         committed += report.committed;
-        replayed += report.replays.0;
-        replay_refused += report.replays.1;
+        replays.committed += report.replays.committed;
+        replays.refused += report.replays.refused;
+        replays.diverged += report.replays.diverged;
+        replays.timed_out += report.replays.timed_out;
+        replays.attempts += report.replays.attempts;
         let worker = i64::try_from(worker).expect("worker");
         committed_rows.extend(
             report
@@ -401,15 +409,15 @@ fn run_shape(backend: &str, workers: usize, rows: usize, busy_timeout_ms: u64) -
         integrity,
         fsqlite_integrity,
         floor_certified,
-        replayed,
-        replay_refused,
+        replays,
         committed_ids,
         tables,
     };
     eprintln!(
         "event=mp_busy_shape backend={backend} workers={workers} rows={rows} busy_timeout_ms={busy_timeout_ms} \
          committed={} errors={} elapsed_ms={} final_rows={} integrity={} fsqlite_integrity={} \
-         floor_certified={} replayed={} replay_refused={} sample_errors={:?}",
+         floor_certified={} replayed={} replay_refused={} replay_diverged={} \
+         replay_timed_out={} replay_attempts={} sample_errors={:?}",
         result.committed,
         result.errors.len(),
         result.elapsed.as_millis(),
@@ -417,8 +425,11 @@ fn run_shape(backend: &str, workers: usize, rows: usize, busy_timeout_ms: u64) -
         result.integrity,
         result.fsqlite_integrity,
         result.floor_certified,
-        result.replayed,
-        result.replay_refused,
+        result.replays.committed,
+        result.replays.refused,
+        result.replays.diverged,
+        result.replays.timed_out,
+        result.replays.attempts,
         result.errors.iter().take(5).collect::<Vec<_>>()
     );
     result
@@ -876,8 +887,8 @@ fn mp_busy_writer_child() {
     }
     let replays = fsqlite_core::connection::txn_replay_counts();
     println!(
-        "event=mp_busy_replays committed={} refused={}",
-        replays.committed, replays.refused
+        "event=mp_busy_replays committed={} refused={} diverged={} timed_out={} attempts={}",
+        replays.committed, replays.refused, replays.diverged, replays.timed_out, replays.attempts
     );
     println!(
         "event=mp_busy_child backend={backend} worker={worker} committed={committed} errors={}",
@@ -1206,7 +1217,7 @@ fn cross_process_explicit_writers_on_one_table_commit_every_row_as_stock() {
             "{backend}: every transaction commits, as in stock"
         );
         assert!(
-            frank.replayed > 0,
+            frank.replays.committed > 0,
             "non-vacuity: {backend}'s fsqlite writers replayed no refused COMMIT, so this run \
              did not exercise the replay"
         );
@@ -1385,7 +1396,7 @@ fn assert_rowid_accounting(
     eprintln!(
         "event=mp_busy_rowid_accounting label={label} committed={} refused={refused} \
          replayed={} replay_refused={}",
-        result.committed, result.replayed, result.replay_refused
+        result.committed, result.replays.committed, result.replays.refused
     );
     refused
 }
@@ -1426,10 +1437,10 @@ fn cross_process_writers_reading_their_rowid_commit_each_row_once_under_the_id_t
         let frank = run_shape(backend, workers, rows, 5000);
         let refused = assert_rowid_accounting(backend, backend, &frank, workers, rows);
         assert!(
-            refused > 0 && frank.replay_refused > 0,
+            refused > 0 && frank.replays.diverged > 0,
             "non-vacuity: {backend} had {refused} refused COMMITs and {} diverged replays, so no \
              replay met a transaction whose rowid a peer had taken",
-            frank.replay_refused
+            frank.replays.diverged
         );
     }
 }

@@ -68,6 +68,7 @@ use std::time::{Duration, Instant};
 
 use fsqlite::Connection;
 use fsqlite_error::FrankenError;
+use fsqlite_types::cx::BusyWaitBudget;
 
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_BUSY_SNAPSHOT: i32 = 517;
@@ -1118,6 +1119,16 @@ fn open_transaction_across_peer_commit(
     steps: &'static [Step],
     app_function: bool,
 ) -> OpenAcrossPeerCommit {
+    run_peer_commit(engine, peer_sql, steps, app_function, None)
+}
+
+fn run_peer_commit(
+    engine: &str,
+    peer_sql: &str,
+    steps: &'static [Step],
+    app_function: bool,
+    commit_budget: Option<BusyWaitBudget>,
+) -> OpenAcrossPeerCommit {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("open.db");
     rusqlite::Connection::open(&db)
@@ -1212,7 +1223,12 @@ fn open_transaction_across_peer_commit(
             std::thread::sleep(Duration::from_millis(1));
         }
         let after = wal_file_state(&db_for_salts);
+        let binding = commit_budget.map(|budget| {
+            let operation = conn.root_cx().clone().with_busy_wait_budget(budget);
+            conn.bind_operation_cx(&operation)
+        });
         let commit = conn.execute("COMMIT").await.map(|_| ());
+        drop(binding);
         let rowid_after_commit = conn.last_insert_rowid();
         let open_after_commit = conn.in_transaction();
         let second_commit = if commit.is_err() {
@@ -1477,6 +1493,72 @@ fn transaction_open_across_a_stock_commit_on_the_same_page_is_replayed_when_noth
     );
     assert_eq!(run.fsqlite_ids, vec![1, 2, 3]);
     assert_eq!(stock_integrity(&run.db), "ok");
+}
+
+#[test]
+fn replay_respects_an_exhausted_caller_budget_after_stock_commit() {
+    for timeout in [Duration::ZERO, Duration::from_nanos(1)] {
+        let budget = BusyWaitBudget::new(timeout);
+        let _ = budget.start();
+        let run = run_peer_commit(
+            "stock",
+            "INSERT INTO t(w, s) VALUES (2, 'stock')",
+            &[Step::Execute("INSERT INTO t(w, s) VALUES (1, 'fsqlite')")],
+            false,
+            Some(budget),
+        );
+        assert_generation_started_in_place(&run);
+        assert_eq!(run.observed, ["1"]);
+        assert_refused_once(
+            "exhausted caller budget",
+            &run,
+            &[(1, "seed"), (2, "stock")],
+        );
+        assert_eq!(run.fsqlite_ids, [1, 2]);
+    }
+}
+
+/// The count stays one even if a replay silently changes the target table
+/// or fires a trigger that did not exist when the INSERT ran.
+#[test]
+fn replay_refuses_a_replacement_table_after_stock_ddl() {
+    let run = open_transaction_across_peer_commit(
+        "stock",
+        "INSERT INTO t(w, s) VALUES (2, 'stock');
+         ALTER TABLE t RENAME TO original;
+         CREATE TABLE t(id INTEGER PRIMARY KEY, w INTEGER NOT NULL, s TEXT NOT NULL)",
+        &[Step::Execute("INSERT INTO t(w, s) VALUES (1, 'fsqlite')")],
+        false,
+    );
+    assert_generation_started_in_place(&run);
+    assert_eq!(run.observed, ["1"]);
+    assert_refused_once("replacement table", &run, &[]);
+    assert!(run.fsqlite_ids.is_empty());
+    let stock = rusqlite::Connection::open(&run.db).expect("stock reopen");
+    let original: String = stock
+        .query_row(
+            "SELECT group_concat(s, ',') FROM (SELECT s FROM original ORDER BY id)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("original table");
+    assert_eq!(original, "seed,stock");
+}
+
+#[test]
+fn replay_refuses_a_new_trigger_after_stock_ddl() {
+    let run = open_transaction_across_peer_commit(
+        "stock",
+        "INSERT INTO t(w, s) VALUES (2, 'stock');
+         CREATE TRIGGER count_inserts AFTER INSERT ON t BEGIN UPDATE h SET v=v+1; END",
+        &[Step::Query("INSERT INTO t(w, s) VALUES (1, 'fsqlite')")],
+        false,
+    );
+    assert_generation_started_in_place(&run);
+    assert_eq!(run.observed, ["[]"]);
+    assert_refused_once("new trigger", &run, &[(1, "seed"), (2, "stock")]);
+    assert_eq!(run.fsqlite_ids, [1, 2]);
+    assert_eq!(stock_h(&run.db), 0, "the new trigger must never run");
 }
 
 const ROWID_THROUGH_API: &[Step] = &[
@@ -1784,6 +1866,13 @@ fn evidence_after(
     let cpu_us = process_cpu_ns().saturating_sub(before.cpu_ns) / 1_000;
     let metrics = fsqlite_observability::metrics::global();
     let counts = fsqlite_core::connection::txn_replay_counts();
+    // This child process runs a single public COMMIT. The open peer can
+    // exhaust the budget, but cannot change the statements' results.
+    assert_eq!(counts.diverged, before.counts.diverged);
+    assert_eq!(
+        counts.timed_out - before.counts.timed_out,
+        u64::from(matches!(&commit, Err(FrankenError::BusySnapshot { .. })))
+    );
     let events = conn.commit_execution_snapshot();
     // Event ids are monotone, so the last one counts the rows this COMMIT
     // added even when the 64-row ring dropped some of them.

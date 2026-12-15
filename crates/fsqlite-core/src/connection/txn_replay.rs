@@ -54,7 +54,8 @@ pub(super) const REPLAY_MAX_ROWS_PER_CALL: usize = 256;
 const REPLAY_MAX_ROWID_READS: usize = 4096;
 
 static TXN_REPLAY_COMMITTED: AtomicU64 = AtomicU64::new(0);
-static TXN_REPLAY_REFUSED: AtomicU64 = AtomicU64::new(0);
+static TXN_REPLAY_DIVERGED: AtomicU64 = AtomicU64::new(0);
+static TXN_REPLAY_TIMED_OUT: AtomicU64 = AtomicU64::new(0);
 static TXN_REPLAY_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide outcomes of refused plain-BEGIN COMMITs that were replayed.
@@ -62,9 +63,12 @@ static TXN_REPLAY_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 pub struct TxnReplayCounts {
     /// A replay committed the transaction.
     pub committed: u64,
-    /// The replay diverged or ran out of `busy_timeout`, so the COMMIT was
-    /// refused after all.
+    /// The COMMIT was refused after all (`diverged + timed_out`).
     pub refused: u64,
+    /// Re-execution could not preserve the original schema or outcome.
+    pub diverged: u64,
+    /// The COMMIT exhausted its busy budget before another replay could start.
+    pub timed_out: u64,
     /// Internal replay attempts over all replays: one public COMMIT can make
     /// many (bd-7dxmt), and reports one outcome.
     pub attempts: u64,
@@ -73,9 +77,13 @@ pub struct TxnReplayCounts {
 /// bd-q4o7z: how many refused COMMITs this process replayed, by outcome.
 #[must_use]
 pub fn txn_replay_counts() -> TxnReplayCounts {
+    let diverged = TXN_REPLAY_DIVERGED.load(AtomicOrdering::Relaxed);
+    let timed_out = TXN_REPLAY_TIMED_OUT.load(AtomicOrdering::Relaxed);
     TxnReplayCounts {
         committed: TXN_REPLAY_COMMITTED.load(AtomicOrdering::Relaxed),
-        refused: TXN_REPLAY_REFUSED.load(AtomicOrdering::Relaxed),
+        refused: diverged.saturating_add(timed_out),
+        diverged,
+        timed_out,
         attempts: TXN_REPLAY_ATTEMPTS.load(AtomicOrdering::Relaxed),
     }
 }
@@ -154,6 +162,7 @@ struct ChangeCounters {
 struct TxnReplayLog {
     active: bool,
     begin_counters: ChangeCounters,
+    schema_cookie: u32,
     schema_generation: u64,
     sql_arena: String,
     entries: Vec<ReplayEntry>,
@@ -182,13 +191,21 @@ impl TxnReplayLog {
         }
     }
 
-    fn start_recording(&mut self, begin_counters: ChangeCounters, schema_generation: u64) {
+    fn start_recording(&mut self, conn: &Connection) {
         self.entries.clear();
         self.sql_arena.clear();
         self.rowid_reads.clear();
-        self.begin_counters = begin_counters;
-        self.schema_generation = schema_generation;
+        self.begin_counters = conn.change_counters();
+        self.schema_cookie = conn.schema_cookie();
+        self.schema_generation = conn.schema_generation();
         self.active = true;
+    }
+
+    fn schema_matches(&self, conn: &Connection) -> bool {
+        // A cookie change can leave the table layout (and hence the local
+        // generation) unchanged, for example when a peer adds a trigger.
+        self.schema_cookie == conn.schema_cookie()
+            && self.schema_generation == conn.schema_generation()
     }
 
     #[inline]
@@ -583,10 +600,7 @@ impl Connection {
         } else if self.func_registry.borrow().has_application_functions() {
             TxnReplayMode::Poisoned
         } else {
-            self.txn_replay
-                .log
-                .borrow_mut()
-                .start_recording(self.change_counters(), self.schema_generation.get());
+            self.txn_replay.log.borrow_mut().start_recording(self);
             TxnReplayMode::Recording
         };
         if mode != TxnReplayMode::Recording {
@@ -926,7 +940,7 @@ impl Connection {
                 let mut log = self.txn_replay.log.borrow_mut();
                 if log.active
                     && log.entries.len() < REPLAY_MAX_ENTRIES
-                    && log.schema_generation == self.schema_generation.get()
+                    && log.schema_matches(self)
                 {
                     let sql_start = log.sql_arena.len();
                     log.sql_arena.push_str(sql);
@@ -1088,8 +1102,10 @@ impl Connection {
                 ReplayAttempt::Diverged
             };
         }
-        if !self.is_concurrent_transaction() {
-            // The connection stopped promoting plain BEGIN.
+        // BEGIN refreshes the catalog from this attempt's bound snapshot.
+        // Checking before BEGIN can miss a peer replacing the target table
+        // or adding a trigger while the old transaction was open.
+        if !self.is_concurrent_transaction() || !log.schema_matches(self) {
             self.replay_rollback(cx).await;
             return ReplayAttempt::Diverged;
         }
@@ -1161,29 +1177,39 @@ impl Connection {
         mut refusal: FrankenError,
         started: Instant,
     ) -> Result<ReplayValue> {
-        let busy_timeout_ms =
-            u64::try_from(self.pragma_state.borrow().busy_timeout_ms.max(0)).unwrap_or(0);
-        let deadline = Duration::from_millis(busy_timeout_ms);
-        if deadline.is_zero() {
-            return Err(refusal);
-        }
-        let refusal_counters = self.change_counters();
         let cx = self.op_cx_after_background_status();
+        // The rejected COMMIT and all reissued calls share one deadline.
+        // A caller may already have spent some or all of its budget. When
+        // the clock starts here, also charge the original COMMIT's elapsed
+        // time, without charging it twice to an earlier caller clock.
+        let budget = self.busy_retry_budget(&cx);
+        let clock = budget.start();
+        let deadline = budget
+            .timeout()
+            .saturating_sub(clock.saturating_duration_since(started));
+        let cx = cx.with_busy_wait_budget(budget.with_timeout(deadline));
+        let _binding = self.bind_operation_cx(&cx);
+        let refusal_counters = self.change_counters();
         self.txn_replay.replaying.set(true);
         let _replaying = ReplayingGuard(self);
         let mut handoff = BeginBusyRetryHandoff::default();
         let mut first_attempt = true;
-        loop {
+        let refusal_counter = loop {
             if first_attempt {
                 first_attempt = false;
             } else {
-                let Some(wait) = handoff.next_wait(started, deadline) else {
-                    break;
+                let Some(wait) = handoff.next_wait(clock, deadline) else {
+                    break &TXN_REPLAY_TIMED_OUT;
                 };
                 if let Err(error) = perform_begin_busy_retry_handoff(&cx, wait).await {
                     self.restore_change_counters(refusal_counters);
                     return Err(error);
                 }
+            }
+            // Check the first admission and recheck after the sleep. Never
+            // discard the result of a COMMIT already admitted for settlement.
+            if clock.elapsed() >= deadline {
+                break &TXN_REPLAY_TIMED_OUT;
             }
             TXN_REPLAY_ATTEMPTS.fetch_add(1, AtomicOrdering::Relaxed);
             self.txn_replay.evidence.borrow_mut().clear();
@@ -1200,14 +1226,14 @@ impl Connection {
                         refusal = error;
                     }
                 }
-                ReplayAttempt::Diverged => break,
+                ReplayAttempt::Diverged => break &TXN_REPLAY_DIVERGED,
                 ReplayAttempt::Failed(error) => {
                     self.settle_commit_evidence(attempt_evidence);
                     return Err(error);
                 }
             }
-        }
-        TXN_REPLAY_REFUSED.fetch_add(1, AtomicOrdering::Relaxed);
+        };
+        refusal_counter.fetch_add(1, AtomicOrdering::Relaxed);
         self.restore_change_counters(refusal_counters);
         // The outermost call's guard records the first attempt's refusal.
         Err(refusal)
