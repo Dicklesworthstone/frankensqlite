@@ -826,6 +826,39 @@ impl Fts5Poslist {
         Self { delete, columns }
     }
 
+    fn encode_for_detail(&self, detail: DetailMode) -> Result<Vec<u8>> {
+        if detail == DetailMode::Column {
+            // SQLite stores one sorted column delta (+2) per membership.
+            // The length and delete bit use the same envelope as a poslist.
+            let mut ids = self
+                .columns
+                .iter()
+                .map(|col| col.column)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut body = Vec::with_capacity(ids.len());
+            let mut previous = 0;
+            for id in ids {
+                fts5_push_varint(&mut body, u64::from(id - previous) + 2);
+                previous = id;
+            }
+            return self.encode_body(&body);
+        }
+        if detail != DetailMode::None {
+            return self.encode();
+        }
+        // In a rowid-only list, a positive delta follows a live posting.
+        // One zero deletes it, two zeros replace an older occurrence.
+        Ok(if !self.delete {
+            Vec::new()
+        } else if self.columns.is_empty() {
+            vec![0]
+        } else {
+            vec![0, 0]
+        })
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut body = Vec::new();
         let mut columns = self.columns.clone();
@@ -843,11 +876,14 @@ impl Fts5Poslist {
                 if offset < previous_offset {
                     return Err(fts5_data_error("poslist offsets are not monotonic"));
                 }
-                fts5_push_varint(&mut body, u64::from(offset - previous_offset + 2));
+                fts5_push_varint(&mut body, u64::from(offset - previous_offset) + 2);
                 previous_offset = offset;
             }
         }
+        self.encode_body(&body)
+    }
 
+    fn encode_body(&self, body: &[u8]) -> Result<Vec<u8>> {
         let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
         let header = body_len
             .checked_mul(2)
@@ -855,11 +891,15 @@ impl Fts5Poslist {
             .ok_or_else(|| fts5_data_error("poslist too large"))?;
         let mut encoded = Vec::with_capacity(body.len() + 9);
         fts5_push_varint(&mut encoded, header);
-        encoded.extend_from_slice(&body);
+        encoded.extend_from_slice(body);
         Ok(encoded)
     }
 
     pub fn decode(block: &[u8], offset: &mut usize) -> Result<Self> {
+        Self::decode_with_detail(block, offset, DetailMode::Full)
+    }
+
+    fn decode_with_detail(block: &[u8], offset: &mut usize, detail: DetailMode) -> Result<Self> {
         let header = fts5_read_varint(block, offset, "poslist size")?;
         let body_len =
             usize::try_from(header >> 1).map_err(|_| fts5_data_error("poslist body too large"))?;
@@ -871,8 +911,29 @@ impl Fts5Poslist {
             return Err(fts5_data_error("truncated poslist body"));
         }
 
+        // A malformed final varint must not consume the following rowid.
+        let block = &block[..end];
         let mut columns = Vec::new();
-        let mut current_column = 0;
+        let mut current_column = 0_u32;
+        if detail == DetailMode::Column {
+            while *offset < end {
+                let delta = fts5_read_varint(block, offset, "column delta")?
+                    .checked_sub(2)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| fts5_data_error("invalid column delta"))?;
+                if delta == 0 && !columns.is_empty() {
+                    return Err(fts5_data_error("duplicate column in column list"));
+                }
+                current_column = current_column
+                    .checked_add(delta)
+                    .ok_or_else(|| fts5_data_error("column list overflow"))?;
+                columns.push(Fts5ColumnPositions::new(current_column, vec![0]));
+            }
+            if columns.is_empty() && !delete {
+                return Err(fts5_data_error("empty live column list"));
+            }
+            return Ok(Self { delete, columns });
+        }
         while *offset < end {
             if block[*offset] == 0x01 {
                 *offset += 1;
@@ -885,12 +946,12 @@ impl Fts5Poslist {
             let mut offsets = Vec::new();
             let mut previous_offset = 0_u32;
             while *offset < end && block[*offset] != 0x01 {
-                let delta = fts5_read_u32(block, offset, "poslist offset delta")?;
-                if delta < 2 {
-                    return Err(fts5_data_error("poslist offset delta below 2"));
-                }
+                let delta = fts5_read_varint(block, offset, "poslist offset delta")?
+                    .checked_sub(2)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| fts5_data_error("invalid poslist offset delta"))?;
                 let offset_value = previous_offset
-                    .checked_add(delta - 2)
+                    .checked_add(delta)
                     .ok_or_else(|| fts5_data_error("poslist offset overflow"))?;
                 offsets.push(offset_value);
                 previous_offset = offset_value;
@@ -915,6 +976,12 @@ pub struct Fts5DoclistEntry {
 }
 
 impl Fts5DoclistEntry {
+    /// SQLite orders SQL rowids as signed integers. Only the on-disk
+    /// varint and the tombstone hash use their unsigned bit pattern.
+    const fn signed_rowid(&self) -> i64 {
+        self.rowid.cast_signed()
+    }
+
     #[must_use]
     pub fn new(rowid: u64, poslist: Fts5Poslist) -> Self {
         Self { rowid, poslist }
@@ -953,46 +1020,31 @@ impl Fts5Doclist {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_for_detail(DetailMode::Full)
+    }
+
+    fn encode_for_detail(&self, detail: DetailMode) -> Result<Vec<u8>> {
         let mut encoded = Vec::new();
-        let mut previous_rowid = 0_u64;
+        let mut previous_rowid = 0_i64;
         for (index, entry) in self.entries.iter().enumerate() {
             if index == 0 {
                 fts5_push_varint(&mut encoded, entry.rowid);
             } else {
-                if entry.rowid <= previous_rowid {
+                if entry.signed_rowid() <= previous_rowid {
                     return Err(fts5_data_error(
                         "doclist rowids must be strictly increasing",
                     ));
                 }
-                fts5_push_varint(&mut encoded, entry.rowid - previous_rowid);
+                fts5_push_varint(&mut encoded, entry.signed_rowid().abs_diff(previous_rowid));
             }
-            encoded.extend_from_slice(&entry.poslist.encode()?);
-            previous_rowid = entry.rowid;
+            encoded.extend_from_slice(&entry.poslist.encode_for_detail(detail)?);
+            previous_rowid = entry.signed_rowid();
         }
         Ok(encoded)
     }
 
     pub fn decode(block: &[u8]) -> Result<Self> {
-        let mut offset = 0;
-        let mut entries = Vec::new();
-        let mut previous_rowid = 0_u64;
-        while offset < block.len() {
-            let raw_rowid = fts5_read_varint(block, &mut offset, "doclist rowid")?;
-            let rowid = if entries.is_empty() {
-                raw_rowid
-            } else {
-                if raw_rowid == 0 {
-                    return Err(fts5_data_error("doclist rowid delta must be positive"));
-                }
-                previous_rowid
-                    .checked_add(raw_rowid)
-                    .ok_or_else(|| fts5_data_error("doclist rowid overflow"))?
-            };
-            let poslist = Fts5Poslist::decode(block, &mut offset)?;
-            entries.push(Fts5DoclistEntry { rowid, poslist });
-            previous_rowid = rowid;
-        }
-        Ok(Self { entries })
+        decode_stitched_doclist(block, &[0], DetailMode::Full)
     }
 }
 
@@ -1028,6 +1080,10 @@ impl Fts5SegmentLeaf {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_for_detail(DetailMode::Full)
+    }
+
+    fn encode_for_detail(&self, detail: DetailMode) -> Result<Vec<u8>> {
         // Header bytes [0..2] (the "first rowid" offset) stay 0: stock FTS5
         // sets them only when a rowid lands on the page BEFORE any term — a
         // doclist-continuation page. This encoder handles whole terms only.
@@ -1064,7 +1120,7 @@ impl Fts5SegmentLeaf {
                 page.extend_from_slice(&entry.term[prefix_len..]);
             }
 
-            page.extend_from_slice(&entry.doclist.encode()?);
+            page.extend_from_slice(&entry.doclist.encode_for_detail(detail)?);
             previous_term = &entry.term;
         }
 
@@ -1084,6 +1140,10 @@ impl Fts5SegmentLeaf {
     }
 
     pub fn decode(page: &[u8]) -> Result<Self> {
+        Self::decode_for_detail(page, DetailMode::Full)
+    }
+
+    fn decode_for_detail(page: &[u8], detail: DetailMode) -> Result<Self> {
         if page.len() < 4 {
             return Err(fts5_data_error("segment leaf missing header"));
         }
@@ -1148,7 +1208,7 @@ impl Fts5SegmentLeaf {
                 term
             };
 
-            let doclist = Fts5Doclist::decode(&page[cursor..entry_end])?;
+            let doclist = decode_stitched_doclist(&page[cursor..entry_end], &[0], detail)?;
             previous_term.clone_from(&term);
             terms.push(Fts5SegmentTerm { term, doclist });
         }
@@ -1276,10 +1336,14 @@ fn parse_leaf_raw(page: &[u8]) -> Result<Fts5LeafRaw> {
 /// Poslist bodies, by contrast, are byte-contiguous across the stitch, so each
 /// poslist decodes normally. `abs_offsets` is ascending and always contains the
 /// buffer start (a term's own first rowid).
-fn decode_stitched_doclist(buffer: &[u8], abs_offsets: &[usize]) -> Result<Fts5Doclist> {
+fn decode_stitched_doclist(
+    buffer: &[u8],
+    abs_offsets: &[usize],
+    detail: DetailMode,
+) -> Result<Fts5Doclist> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
-    let mut previous_rowid = 0u64;
+    let mut previous_rowid = 0_i64;
     let mut abs_index = 0usize;
     while offset < buffer.len() {
         while abs_index < abs_offsets.len() && abs_offsets[abs_index] < offset {
@@ -1289,17 +1353,42 @@ fn decode_stitched_doclist(buffer: &[u8], abs_offsets: &[usize]) -> Result<Fts5D
             offset == 0 || (abs_index < abs_offsets.len() && abs_offsets[abs_index] == offset);
         let raw = fts5_read_varint(buffer, &mut offset, "doclist rowid")?;
         let rowid = if is_absolute {
-            raw
+            let absolute = raw.cast_signed();
+            if !entries.is_empty() && absolute <= previous_rowid {
+                return Err(fts5_data_error("doclist restart rowid is not increasing"));
+            }
+            absolute
         } else {
             if raw == 0 {
                 return Err(fts5_data_error("doclist rowid delta must be positive"));
             }
             previous_rowid
-                .checked_add(raw)
+                .checked_add_unsigned(raw)
                 .ok_or_else(|| fts5_data_error("doclist rowid overflow"))?
         };
-        let poslist = Fts5Poslist::decode(buffer, &mut offset)?;
-        entries.push(Fts5DoclistEntry { rowid, poslist });
+        let poslist = if detail == DetailMode::None {
+            // Never consume an absolute rowid on a subsequent page as
+            // part of the preceding row's deletion marker.
+            let mut zeros = 0;
+            while buffer.get(offset) == Some(&0) && abs_offsets.binary_search(&offset).is_err() {
+                zeros += 1;
+                if zeros > 2 {
+                    return Err(fts5_data_error("invalid rowid-only delete marker"));
+                }
+                offset += 1;
+            }
+            // Mirror the in-memory DetailMode::None membership at (0, 0).
+            // The query parser disallows positional filters in this mode.
+            let columns = if zeros == 1 {
+                Vec::new()
+            } else {
+                vec![Fts5ColumnPositions::new(0, vec![0])]
+            };
+            Fts5Poslist::new(zeros != 0, columns)
+        } else {
+            Fts5Poslist::decode_with_detail(buffer, &mut offset, detail)?
+        };
+        entries.push(Fts5DoclistEntry::new(rowid.cast_unsigned(), poslist));
         previous_rowid = rowid;
     }
     Ok(Fts5Doclist::new(entries))
@@ -1320,21 +1409,28 @@ fn decode_stitched_doclist(buffer: &[u8], abs_offsets: &[usize]) -> Result<Fts5D
 /// ABSOLUTE — so `pending` also records the buffer offsets of those absolute
 /// rowids for [`decode_stitched_doclist`].
 struct Fts5DoclistStitcher {
+    detail: DetailMode,
     /// The last term seen whose doclist may still be spilling:
     /// `(term, doclist bytes so far, absolute-rowid offsets within those bytes)`.
     pending: Option<(Vec<u8>, Vec<u8>, Vec<usize>)>,
 }
 
 impl Fts5DoclistStitcher {
-    fn new() -> Self {
-        Self { pending: None }
+    const fn new(detail: DetailMode) -> Self {
+        Self {
+            detail,
+            pending: None,
+        }
     }
 
-    fn complete(pending: (Vec<u8>, Vec<u8>, Vec<usize>)) -> Result<Fts5SegmentTerm> {
+    fn complete(
+        pending: (Vec<u8>, Vec<u8>, Vec<usize>),
+        detail: DetailMode,
+    ) -> Result<Fts5SegmentTerm> {
         let (term, buffer, abs_offsets) = pending;
         Ok(Fts5SegmentTerm {
             term,
-            doclist: decode_stitched_doclist(&buffer, &abs_offsets)?,
+            doclist: decode_stitched_doclist(&buffer, &abs_offsets, detail)?,
         })
     }
 
@@ -1371,7 +1467,7 @@ impl Fts5DoclistStitcher {
         if !raw.terms.is_empty()
             && let Some(pending) = self.pending.take()
         {
-            completed.push(Self::complete(pending)?);
+            completed.push(Self::complete(pending, self.detail)?);
         }
 
         let term_count = raw.terms.len();
@@ -1392,7 +1488,7 @@ impl Fts5DoclistStitcher {
             } else {
                 completed.push(Fts5SegmentTerm {
                     term,
-                    doclist: decode_stitched_doclist(&bytes, &[0])?,
+                    doclist: decode_stitched_doclist(&bytes, &[0], self.detail)?,
                 });
             }
         }
@@ -1402,7 +1498,7 @@ impl Fts5DoclistStitcher {
     /// Complete the final pending term after the last page has been pushed.
     fn finish(&mut self) -> Result<Option<Fts5SegmentTerm>> {
         match self.pending.take() {
-            Some(pending) => Ok(Some(Self::complete(pending)?)),
+            Some(pending) => Ok(Some(Self::complete(pending, self.detail)?)),
             None => Ok(None),
         }
     }
@@ -1967,6 +2063,27 @@ pub fn encode_merged_segment(
     new_segid: u32,
     leaf_budget: usize,
 ) -> Result<Fts5MergeFlush> {
+    encode_merged_segment_for_detail(
+        term_doclists,
+        merged_segids,
+        existing_structure,
+        source_level,
+        new_segid,
+        leaf_budget,
+        DetailMode::Full,
+    )
+}
+
+/// Encode a merge with the posting format declared by the virtual table.
+pub fn encode_merged_segment_for_detail(
+    term_doclists: Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>,
+    merged_segids: &[u32],
+    existing_structure: &Fts5StructureRecord,
+    source_level: usize,
+    new_segid: u32,
+    leaf_budget: usize,
+    detail: DetailMode,
+) -> Result<Fts5MergeFlush> {
     let mut live_rowids: BTreeSet<u64> = BTreeSet::new();
     // The scheduler merges the oldest run at this level. Higher levels
     // may still contain older copies, even when the run spans this level.
@@ -1978,7 +2095,7 @@ pub fn encode_merged_segment(
     let terms = term_doclists.into_iter().filter_map(|(term, mut entries)| {
         // `Fts5Doclist::encode` requires strictly-increasing rowids; the recency
         // merge yields newest-segment order, so sort + dedup by rowid.
-        entries.sort_by_key(|entry| entry.rowid);
+        entries.sort_by_key(Fts5DoclistEntry::signed_rowid);
         entries.dedup_by_key(|entry| entry.rowid);
         entries.retain_mut(|entry| {
             if entry.is_delete_only() {
@@ -1992,7 +2109,7 @@ pub fn encode_merged_segment(
         });
         (!entries.is_empty()).then(|| Fts5SegmentTerm::new(term, Fts5Doclist::new(entries)))
     });
-    let (leaf_data_rows, leaves) = encode_segment_pages(new_segid, terms, leaf_budget)?;
+    let (leaf_data_rows, leaves) = encode_segment_pages(new_segid, terms, leaf_budget, detail)?;
 
     // Locate the merged segments for their origin span + `_data` delete ids.
     let mut origin_lower = u64::MAX;
@@ -2168,7 +2285,7 @@ impl Fts5PendingDoc {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fts5PendingHash {
-    terms: BTreeMap<Fts5PendingTermKey, BTreeMap<u64, Fts5PendingDoc>>,
+    terms: BTreeMap<Fts5PendingTermKey, BTreeMap<i64, Fts5PendingDoc>>,
     prefix_lengths: Vec<usize>,
     detail: DetailMode,
     tokendata: bool,
@@ -2224,8 +2341,6 @@ impl Fts5PendingHash {
         indexed_columns: &[bool],
         tokenizer: &dyn Fts5Tokenizer,
     ) -> Result<()> {
-        let rowid =
-            u64::try_from(rowid).map_err(|_| fts5_data_error("pending rowid is negative"))?;
         let prefix_lengths = self.prefix_lengths.clone();
         let detail = self.detail;
         let tokendata = self.tokendata;
@@ -2287,7 +2402,7 @@ impl Fts5PendingHash {
         Ok(())
     }
 
-    fn push_occurrence(&mut self, key: Fts5PendingTermKey, rowid: u64, column: u32, position: u32) {
+    fn push_occurrence(&mut self, key: Fts5PendingTermKey, rowid: i64, column: u32, position: u32) {
         self.pending_bytes = self
             .pending_bytes
             .saturating_add(key.as_bytes().len())
@@ -2300,19 +2415,11 @@ impl Fts5PendingHash {
             .push_position(column, position);
     }
 
-    fn push_index_posting(
-        &mut self,
-        index: Fts5PendingIndex,
-        term: &str,
-        posting: &Posting,
-    ) -> Result<()> {
-        let rowid = u64::try_from(posting.docid)
-            .map_err(|_| fts5_data_error("pending rowid is negative"))?;
+    fn push_index_posting(&mut self, index: Fts5PendingIndex, term: &str, posting: &Posting) {
         let key = Fts5PendingTermKey::new(index, term);
         for position in &posting.positions {
-            self.push_occurrence(key.clone(), rowid, posting.column, *position);
+            self.push_occurrence(key.clone(), posting.docid, posting.column, *position);
         }
-        Ok(())
     }
 
     pub fn flush_to_segment(
@@ -2329,12 +2436,14 @@ impl Fts5PendingHash {
                 term.as_bytes().to_vec(),
                 Fts5Doclist::new(
                     docs.iter()
-                        .map(|(rowid, doc)| Fts5DoclistEntry::new(*rowid, doc.to_poslist()))
+                        .map(|(rowid, doc)| {
+                            Fts5DoclistEntry::new(rowid.cast_unsigned(), doc.to_poslist())
+                        })
                         .collect(),
                 ),
             )
         });
-        let (mut data_rows, leaves) = encode_segment_pages(segid, terms, leaf_budget)?;
+        let (mut data_rows, leaves) = encode_segment_pages(segid, terms, leaf_budget, self.detail)?;
         if leaves.is_empty() {
             return Err(fts5_data_error(
                 "pending hash produced no encodable segment leaves",
@@ -2385,6 +2494,7 @@ fn encode_segment_pages(
     segid: u32,
     terms: impl Iterator<Item = Fts5SegmentTerm>,
     leaf_budget: usize,
+    detail: DetailMode,
 ) -> Result<(Vec<Fts5DataRow>, Vec<Fts5SegmentLeaf>)> {
     let mut rows = Vec::new();
     let mut leaves = Vec::new();
@@ -2394,16 +2504,16 @@ fn encode_segment_pages(
     for term in terms {
         // Length and offset varints plus the uncompressed key and doclist.
         // Propagate codec errors before publishing any replacement segment.
-        let bytes = 9 + term.term.len() + term.doclist.encode()?.len() + 3;
+        let bytes = 9 + term.term.len() + term.doclist.encode_for_detail(detail)?.len() + 3;
         if !current.is_empty() && size + bytes > budget {
             let leaf = Fts5SegmentLeaf::new(std::mem::take(&mut current));
-            push_segment_page(segid, &mut rows, leaf.encode()?)?;
+            push_segment_page(segid, &mut rows, leaf.encode_for_detail(detail)?)?;
             leaves.push(leaf);
             size = FTS5_LEAF_HEADER_BYTES;
         }
         if size + bytes > FTS5_SAFE_LEAF_BYTES {
             let first = rows.len();
-            write_spanning_doclist(segid, &mut rows, &term, budget)?;
+            write_spanning_doclist(segid, &mut rows, &term, budget, detail)?;
             leaves.push(Fts5SegmentLeaf::new(vec![term]));
             for row in &rows[first + 1..] {
                 leaves.push(Fts5SegmentLeaf {
@@ -2418,7 +2528,7 @@ fn encode_segment_pages(
     }
     if !current.is_empty() {
         let leaf = Fts5SegmentLeaf::new(current);
-        push_segment_page(segid, &mut rows, leaf.encode()?)?;
+        push_segment_page(segid, &mut rows, leaf.encode_for_detail(detail)?)?;
         leaves.push(leaf);
     }
     Ok((rows, leaves))
@@ -2440,6 +2550,7 @@ fn write_spanning_doclist(
     rows: &mut Vec<Fts5DataRow>,
     term: &Fts5SegmentTerm,
     budget: usize,
+    detail: DetailMode,
 ) -> Result<()> {
     let mut page = vec![0; FTS5_LEAF_HEADER_BYTES];
     fts5_push_varint(&mut page, term.term.len() as u64);
@@ -2454,7 +2565,7 @@ fn write_spanning_doclist(
     let mut first_row = true;
     let mut previous = 0;
     for entry in &term.doclist.entries {
-        let pos = entry.poslist.encode()?;
+        let pos = entry.poslist.encode_for_detail(detail)?;
         let has_payload = !first_row || (!head && page.len() > FTS5_LEAF_HEADER_BYTES);
         if has_payload && page.len() + 9 + pos.len() + usize::from(head) > limit {
             finish_doclist_page(segid, rows, &mut page, head)?;
@@ -2469,10 +2580,11 @@ fn write_spanning_doclist(
         let value = if first_row {
             entry.rowid
         } else {
-            entry.rowid - previous
+            // encode_segment_pages already validated strict signed order.
+            entry.signed_rowid().abs_diff(previous)
         };
         fts5_push_varint(&mut page, value);
-        previous = entry.rowid;
+        previous = entry.signed_rowid();
         first_row = false;
         let mut rest = pos.as_slice();
         while page.len() + rest.len() + usize::from(head) > limit {
@@ -2868,9 +2980,10 @@ impl Fts5LazyPostings {
         self.entries
             .iter()
             .chain(&other.entries)
-            .map(|entry| entry.rowid)
+            .map(Fts5DoclistEntry::signed_rowid)
             .collect::<BTreeSet<_>>()
             .into_iter()
+            .map(i64::cast_unsigned)
             .collect()
     }
 
@@ -2934,6 +3047,7 @@ pub struct Fts5SegmentIntegrityReport {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Fts5SegmentRowSet<'a> {
+    detail: DetailMode,
     data_rows: &'a [Fts5DataRow],
     idx_rows: &'a [Fts5IdxRow],
 }
@@ -2942,14 +3056,22 @@ impl<'a> Fts5SegmentRowSet<'a> {
     #[must_use]
     pub const fn new(data_rows: &'a [Fts5DataRow], idx_rows: &'a [Fts5IdxRow]) -> Self {
         Self {
+            detail: DetailMode::Full,
             data_rows,
             idx_rows,
         }
     }
 
     #[must_use]
+    pub const fn with_detail(mut self, detail: DetailMode) -> Self {
+        self.detail = detail;
+        self
+    }
+
+    #[must_use]
     pub fn reader(&self, segment: &'a Fts5StructureSegment) -> Fts5SegmentReader<'a> {
         Fts5SegmentReader {
+            detail: self.detail,
             segment,
             data_rows: self.data_rows,
             idx_rows: self.idx_rows,
@@ -2973,7 +3095,7 @@ impl<'a> Fts5SegmentRowSet<'a> {
                 }
                 known_segids.insert(segment.segid);
                 let reader = self.reader(segment);
-                let mut stitcher = Fts5DoclistStitcher::new();
+                let mut stitcher = Fts5DoclistStitcher::new(self.detail);
                 for pgno in segment.pgno_first..=segment.pgno_last {
                     let row = reader
                         .data_row(pgno)
@@ -3026,6 +3148,7 @@ impl<'a> Fts5SegmentRowSet<'a> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Fts5SegmentReader<'a> {
+    detail: DetailMode,
     segment: &'a Fts5StructureSegment,
     data_rows: &'a [Fts5DataRow],
     idx_rows: &'a [Fts5IdxRow],
@@ -3042,7 +3165,7 @@ impl<'a> Fts5SegmentReader<'a> {
             return Err(fts5_data_error("segment leaf page outside structure range"));
         }
         self.data_row(pgno)
-            .map(|row| Fts5SegmentLeaf::decode(&row.block))
+            .map(|row| Fts5SegmentLeaf::decode_for_detail(&row.block, self.detail))
             .transpose()
     }
 
@@ -3056,7 +3179,7 @@ impl<'a> Fts5SegmentReader<'a> {
         Fts5SegmentTermCursor {
             reader: *self,
             next_pgno: pgno,
-            stitcher: Fts5DoclistStitcher::new(),
+            stitcher: Fts5DoclistStitcher::new(self.detail),
             ready: std::collections::VecDeque::new(),
             finished: false,
         }
@@ -3244,10 +3367,16 @@ impl Fts5PrecomputedScores {
     // file that stay unfused. Accuracy here means "matches SQLite", not
     // "minimises error".
     #[allow(clippy::suboptimal_flops)]
-    fn bm25(&self, rowid: i64, score_terms: &[Fts5ScoreTerm], weights: &[f64]) -> f64 {
+    fn bm25(
+        &self,
+        rowid: i64,
+        score_terms: &[Fts5ScoreTerm],
+        weights: &[f64],
+        doc_len: u32,
+    ) -> f64 {
         let n = self.total_docs as f64;
         let avgdl = self.avgdl;
-        let dl = f64::from(self.doc_len.get(&rowid).copied().unwrap_or(0));
+        let dl = f64::from(doc_len);
         let mut score = 0.0;
         for term in score_terms {
             let df_int = self.term_df.get(term).copied().unwrap_or(0);
@@ -3300,6 +3429,133 @@ pub struct Fts5ScoreSnapshot {
 }
 
 impl Fts5ScoreSnapshot {
+    /// A reduced-detail posting proves membership but cannot supply the
+    /// frequency of a term in each column. Recover those counts from this
+    /// result row only. Corpus statistics still come from the index.
+    pub fn bm25_for_projected_row(
+        &self,
+        rowid: i64,
+        score_terms: &[Fts5ScoreTerm],
+        weights: &[f64],
+        indexed: &[bool],
+        values: &[&SqliteValue],
+    ) -> std::result::Result<f64, Fts5QueryError> {
+        if self.detail == DetailMode::Full {
+            // With columnsize=0 the postings still carry the true hit
+            // positions but the lazy reader had no _docsize record.
+            if !indexed.is_empty()
+                && let Fts5ScoreSource::Precomputed(scores) = &self.source
+            {
+                let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
+                let mut length = 0_u32;
+                for (value, &enabled) in values.iter().zip(indexed) {
+                    if enabled && !value.is_null() {
+                        tokenizer.visit_tokens(&value.to_text(), &mut |_, _, _, colocated| {
+                            length = length.saturating_add(u32::from(!colocated));
+                        });
+                    }
+                }
+                return Ok(scores.bm25(rowid, score_terms, weights, length));
+            }
+            return self.bm25_score_for_terms_with_weights(rowid, score_terms, weights);
+        }
+        let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
+        let mut row = Fts5PrecomputedScores::default();
+        let mut length = 0_u32;
+        let mut counts = vec![0_u32; score_terms.len()];
+        for (column, (value, enabled)) in values.iter().zip(indexed).enumerate() {
+            if value.is_null() {
+                continue;
+            }
+            counts.fill(0);
+            // SQLite reconstructs reduced-detail instances from all visible
+            // text on a matching row, even UNINDEXED columns. Those columns
+            // never admit a match or contribute to the document length.
+            tokenizer.visit_tokens(&value.to_text(), &mut |token, _, _, colocated| {
+                length = length.saturating_add(u32::from(*enabled && !colocated));
+                for (term, count) in score_terms.iter().zip(&mut counts) {
+                    if match term {
+                        Fts5ScoreTerm::Exact(text) => token == text,
+                        Fts5ScoreTerm::Prefix(text) => token.starts_with(text.as_str()),
+                    } {
+                        *count = count.saturating_add(1);
+                    }
+                }
+            });
+            for (term, &count) in score_terms.iter().zip(&counts) {
+                if count != 0 {
+                    let cols = row
+                        .term_rowid_cols
+                        .entry((term.clone(), rowid))
+                        .or_default();
+                    let col = u32::try_from(column).unwrap_or(u32::MAX);
+                    if cols.last().is_none_or(|&(id, _)| id != col) {
+                        cols.push((col, count));
+                    }
+                }
+            }
+        }
+        if row.term_rowid_cols.is_empty() {
+            return Ok(0.0);
+        }
+        let stored_length = match &self.source {
+            Fts5ScoreSource::Precomputed(scores) => {
+                row.total_docs = scores.total_docs;
+                row.avgdl = scores.avgdl;
+                for term in score_terms {
+                    if let Some(df) = scores.term_df.get(term) {
+                        row.term_df.insert(term.clone(), *df);
+                    }
+                }
+                scores.doc_len.get(&rowid).copied().unwrap_or(0)
+            }
+            Fts5ScoreSource::InMemory(index) => {
+                row.total_docs = index.total_docs();
+                row.avgdl = index.avg_doc_length();
+                for term in score_terms {
+                    let frequency = match term {
+                        Fts5ScoreTerm::Exact(text) => index.doc_frequency(text),
+                        Fts5ScoreTerm::Prefix(text) => {
+                            let docs: HashSet<_> = index
+                                .get_prefix_postings(text)
+                                .iter()
+                                .map(|p| p.docid)
+                                .collect();
+                            u64::try_from(docs.len()).unwrap_or(u64::MAX)
+                        }
+                    };
+                    row.term_df.insert(term.clone(), frequency);
+                }
+                index.doc_length(rowid)
+            }
+            Fts5ScoreSource::Shadow(rows) => {
+                let query =
+                    Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), self.detail)?;
+                row.total_docs = query.total_docs()?;
+                row.avgdl = query.avg_doc_length()?;
+                for term in score_terms {
+                    let frequency = match term {
+                        Fts5ScoreTerm::Exact(text) => query.doc_frequency(text)?,
+                        Fts5ScoreTerm::Prefix(text) => {
+                            let entries = query.prefix_entries(text)?;
+                            let docs: HashSet<_> = entries.iter().map(|e| e.rowid).collect();
+                            u64::try_from(docs.len()).unwrap_or(u64::MAX)
+                        }
+                    };
+                    row.term_df.insert(term.clone(), frequency);
+                }
+                query.doc_length(rowid)?
+            }
+        };
+        // columnsize=0 has no per-document size to read.
+        let doc_len = if stored_length == 0 {
+            length
+        } else {
+            stored_length
+        };
+        Ok(row.bm25(rowid, score_terms, weights, doc_len))
+    }
+
     pub fn query_terms_for_queries(
         &self,
         queries: &[&str],
@@ -3345,7 +3601,12 @@ impl Fts5ScoreSnapshot {
                 Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), self.detail)?
                     .bm25_for_score_terms(rowid, score_terms, weights)
             }
-            Fts5ScoreSource::Precomputed(scores) => Ok(scores.bm25(rowid, score_terms, weights)),
+            Fts5ScoreSource::Precomputed(scores) => Ok(scores.bm25(
+                rowid,
+                score_terms,
+                weights,
+                scores.doc_len.get(&rowid).copied().unwrap_or(0),
+            )),
         }
     }
 
@@ -3401,6 +3662,14 @@ impl Fts5ShadowRows {
     }
 
     pub fn validate_for_open(&self, column_count: usize) -> Result<Fts5ShadowOpenReport> {
+        self.validate_for_open_with_detail(column_count, DetailMode::Full)
+    }
+
+    fn validate_for_open_with_detail(
+        &self,
+        column_count: usize,
+        detail: DetailMode,
+    ) -> Result<Fts5ShadowOpenReport> {
         let metadata = Fts5ConfigMetadata::decode_rows(&self.config)?;
         let data = Fts5DataMetadata::decode_rows(&self.data, column_count)?;
 
@@ -3436,7 +3705,11 @@ impl Fts5ShadowRows {
         let integrity = if let Some(structure) = data.structure.as_ref()
             && structure.segment_count() > 0
         {
-            Some(Fts5SegmentRowSet::new(&self.data, &self.idx).integrity_report(structure)?)
+            Some(
+                Fts5SegmentRowSet::new(&self.data, &self.idx)
+                    .with_detail(detail)
+                    .integrity_report(structure)?,
+            )
         } else {
             None
         };
@@ -3585,6 +3858,7 @@ async fn lazy_segment_exact_postings<R: Fts5OnDiskReader>(
     reader: &mut R,
     segment: &Fts5StructureSegment,
     term: &[u8],
+    detail: DetailMode,
 ) -> Result<Vec<Fts5DoclistEntry>> {
     let start = reader
         .idx_candidate_page(segment.segid, term)
@@ -3602,7 +3876,7 @@ async fn lazy_segment_exact_postings<R: Fts5OnDiskReader>(
             segment.tombstone_page_count
         );
     }
-    let mut stitcher = Fts5DoclistStitcher::new();
+    let mut stitcher = Fts5DoclistStitcher::new(detail);
     let mut pgno = start;
     let mut pages_scanned = 0_u64;
     while pgno <= segment.pgno_last {
@@ -3642,9 +3916,10 @@ async fn lazy_segment_exact_group<R: Fts5OnDiskReader>(
     reader: &mut R,
     segment: &Fts5StructureSegment,
     term: &[u8],
+    detail: DetailMode,
 ) -> Result<Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>> {
     for key in segment_lookup_keys(term) {
-        let entries = lazy_segment_exact_postings(reader, segment, &key).await?;
+        let entries = lazy_segment_exact_postings(reader, segment, &key, detail).await?;
         if !entries.is_empty() {
             return Ok(vec![(key, entries)]);
         }
@@ -3761,8 +4036,9 @@ fn collect_live_term_groups_from_shadow_rows(
     data: &[Fts5DataRow],
     idx: &[Fts5IdxRow],
     structure: &Fts5StructureRecord,
+    detail: DetailMode,
 ) -> Result<Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>> {
-    let row_set = Fts5SegmentRowSet::new(data, idx);
+    let row_set = Fts5SegmentRowSet::new(data, idx).with_detail(detail);
     collect_shadow_postings(&row_set, structure, &segment_lookup_keys(&[]))
 }
 
@@ -3850,11 +4126,22 @@ pub async fn collect_merged_term_groups<R: Fts5OnDiskReader>(
     reader: &mut R,
     sub_structure: &Fts5StructureRecord,
 ) -> Result<Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>> {
+    collect_merged_term_groups_for_detail(reader, sub_structure, DetailMode::Full).await
+}
+
+/// Use the table declaration to distinguish rowid deltas from position lists.
+pub async fn collect_merged_term_groups_for_detail<R: Fts5OnDiskReader>(
+    reader: &mut R,
+    sub_structure: &Fts5StructureRecord,
+    detail: DetailMode,
+) -> Result<Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>> {
     let mut by_term: BTreeMap<Vec<u8>, Vec<Fts5DoclistEntry>> = BTreeMap::new();
     let mut seen: HashSet<(Vec<u8>, u64)> = HashSet::new();
     for level in &sub_structure.levels {
         for segment in level.segments.iter().rev() {
-            for (term, entries) in lazy_segment_prefix_term_groups(reader, segment, &[]).await? {
+            for (term, entries) in
+                lazy_segment_prefix_term_groups(reader, segment, &[], detail).await?
+            {
                 for entry in entries {
                     if !seen.insert((term.clone(), entry.rowid)) {
                         // An older segment's occurrence of this (term, rowid),
@@ -3884,8 +4171,17 @@ pub async fn lazy_exact_doclist_entries<R: Fts5OnDiskReader>(
     structure: &Fts5StructureRecord,
     term: &[u8],
 ) -> Result<Vec<Fts5DoclistEntry>> {
+    lazy_exact_doclist_entries_for_detail(reader, structure, term, DetailMode::Full).await
+}
+
+async fn lazy_exact_doclist_entries_for_detail<R: Fts5OnDiskReader>(
+    reader: &mut R,
+    structure: &Fts5StructureRecord,
+    term: &[u8],
+    detail: DetailMode,
+) -> Result<Vec<Fts5DoclistEntry>> {
     collect_doclist_recency(reader, structure, async |reader, segment| {
-        lazy_segment_exact_group(reader, segment, term).await
+        lazy_segment_exact_group(reader, segment, term, detail).await
     })
     .await
 }
@@ -3899,13 +4195,14 @@ async fn lazy_segment_prefix_term_groups<R: Fts5OnDiskReader>(
     reader: &mut R,
     segment: &Fts5StructureSegment,
     prefix: &[u8],
+    detail: DetailMode,
 ) -> Result<Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>> {
     let start = reader
         .idx_candidate_page(segment.segid, prefix)
         .await?
         .unwrap_or(segment.pgno_first)
         .clamp(segment.pgno_first, segment.pgno_last);
-    let mut stitcher = Fts5DoclistStitcher::new();
+    let mut stitcher = Fts5DoclistStitcher::new(detail);
     let mut groups = Vec::new();
     let mut pgno = start;
     while pgno <= segment.pgno_last {
@@ -3943,9 +4240,10 @@ async fn lazy_segment_prefix_groups<R: Fts5OnDiskReader>(
     reader: &mut R,
     segment: &Fts5StructureSegment,
     prefix: &[u8],
+    detail: DetailMode,
 ) -> Result<Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>> {
     for key in segment_lookup_keys(prefix) {
-        let groups = lazy_segment_prefix_term_groups(reader, segment, &key).await?;
+        let groups = lazy_segment_prefix_term_groups(reader, segment, &key, detail).await?;
         if !groups.is_empty() {
             return Ok(groups);
         }
@@ -3969,8 +4267,17 @@ pub async fn lazy_prefix_doclist_entries<R: Fts5OnDiskReader>(
     structure: &Fts5StructureRecord,
     prefix: &[u8],
 ) -> Result<Vec<Fts5DoclistEntry>> {
+    lazy_prefix_doclist_entries_for_detail(reader, structure, prefix, DetailMode::Full).await
+}
+
+async fn lazy_prefix_doclist_entries_for_detail<R: Fts5OnDiskReader>(
+    reader: &mut R,
+    structure: &Fts5StructureRecord,
+    prefix: &[u8],
+    detail: DetailMode,
+) -> Result<Vec<Fts5DoclistEntry>> {
     collect_doclist_recency(reader, structure, async |reader, segment| {
-        lazy_segment_prefix_groups(reader, segment, prefix).await
+        lazy_segment_prefix_groups(reader, segment, prefix, detail).await
     })
     .await
 }
@@ -6599,6 +6906,10 @@ pub struct InvertedIndex {
     doc_ids: HashSet<i64>,
     /// Total token count per document (for BM25 avgdl)
     doc_lengths: Option<HashMap<i64, u32>>,
+    /// In rowid-only indexes the postings have no column information.
+    /// Preserve the actual per-column sizes separately for _docsize and
+    /// the averages record, including when columnsize=0 omits _docsize.
+    rowid_only_sizes: HashMap<i64, BTreeMap<u32, u32>>,
     /// docid -> the index keys that document contributed to. Maintained on
     /// every insert so `remove_document` is O(terms-in-doc) rather than
     /// O(total-index-size).
@@ -6649,6 +6960,7 @@ impl InvertedIndex {
             tokendata,
             doc_ids: HashSet::new(),
             doc_lengths: track_column_sizes.then(HashMap::new),
+            rowid_only_sizes: HashMap::new(),
             doc_terms: HashMap::new(),
         }
     }
@@ -6701,9 +7013,7 @@ impl InvertedIndex {
             }
             let mut entries = Vec::with_capacity(by_doc.len());
             for (docid, columns) in by_doc {
-                let Ok(rowid) = u64::try_from(docid) else {
-                    continue;
-                };
+                let rowid = docid.cast_unsigned();
                 let poslist_columns = columns
                     .into_iter()
                     .map(|(column, mut offsets)| {
@@ -6828,9 +7138,7 @@ impl InvertedIndex {
 
         #[allow(clippy::cast_possible_truncation)]
         let new_len = tokens.len() as u32;
-        if let Some(doc_lengths) = self.doc_lengths.as_mut() {
-            *doc_lengths.entry(docid).or_insert(0) += new_len;
-        }
+        self.count_column_tokens(docid, column, new_len);
     }
 
     /// Index a raw text value directly from a tokenizer, avoiding a temporary
@@ -6844,8 +7152,18 @@ impl InvertedIndex {
             self.append_position(term, docid, column, position);
         });
 
+        self.count_column_tokens(docid, column, token_count);
+    }
+
+    fn count_column_tokens(&mut self, docid: i64, column: u32, tokens: u32) {
         if let Some(doc_lengths) = self.doc_lengths.as_mut() {
-            *doc_lengths.entry(docid).or_insert(0) += token_count;
+            let total = doc_lengths.entry(docid).or_default();
+            *total = total.saturating_add(tokens);
+        }
+        if self.detail == DetailMode::None && tokens != 0 {
+            let sizes = self.rowid_only_sizes.entry(docid).or_default();
+            let count = sizes.entry(column).or_default();
+            *count = count.saturating_add(tokens);
         }
     }
 
@@ -6888,6 +7206,7 @@ impl InvertedIndex {
             }
         }
         self.doc_ids.remove(&docid);
+        self.rowid_only_sizes.remove(&docid);
         if let Some(doc_lengths) = self.doc_lengths.as_mut() {
             doc_lengths.remove(&docid);
         }
@@ -6904,6 +7223,7 @@ impl InvertedIndex {
         let mut saved = DocumentPostings {
             terms: Vec::new(),
             prefix_terms: Vec::new(),
+            rowid_only_sizes: self.rowid_only_sizes.get(&docid).cloned(),
             doc_length: self
                 .doc_lengths
                 .as_ref()
@@ -6953,6 +7273,9 @@ impl InvertedIndex {
     #[allow(clippy::mutable_key_type)]
     fn restore_document_postings(&mut self, docid: i64, saved: DocumentPostings) {
         self.remove_document(docid);
+        if let Some(sizes) = saved.rowid_only_sizes {
+            self.rowid_only_sizes.insert(docid, sizes);
+        }
         if saved.counted {
             self.doc_ids.insert(docid);
         }
@@ -6996,6 +7319,11 @@ impl InvertedIndex {
     #[allow(clippy::mutable_key_type)]
     fn overlay_document_postings(&mut self, docid: i64, fresh: DocumentPostings) {
         self.doc_ids.insert(docid);
+        if let Some(sizes) = fresh.rowid_only_sizes {
+            self.rowid_only_sizes.insert(docid, sizes);
+        } else {
+            self.rowid_only_sizes.remove(&docid);
+        }
         if let Some(doc_lengths) = self.doc_lengths.as_mut() {
             doc_lengths.insert(docid, fresh.doc_length.unwrap_or(0));
         }
@@ -7116,6 +7444,18 @@ impl InvertedIndex {
     #[must_use]
     pub fn docsize_row(&self, docid: i64, column_count: usize) -> Fts5DocsizeRow {
         let mut counts = vec![0_u32; column_count];
+        if self.detail == DetailMode::None {
+            if let Some(sizes) = self.rowid_only_sizes.get(&docid) {
+                for (&column, &count) in sizes {
+                    if let Ok(column) = usize::try_from(column)
+                        && let Some(slot) = counts.get_mut(column)
+                    {
+                        *slot = count;
+                    }
+                }
+            }
+            return Fts5DocsizeRow::new(docid, counts);
+        }
         for posting in self
             .index
             .values()
@@ -7160,6 +7500,17 @@ impl InvertedIndex {
     where
         I: IntoIterator<Item = i64>,
     {
+        if self.detail == DetailMode::None {
+            return self
+                .doc_ids
+                .iter()
+                .copied()
+                .chain(extra_docids)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|docid| self.docsize_row(docid, column_count))
+                .collect();
+        }
         let mut counts_by_doc: HashMap<i64, Vec<u32>> = HashMap::new();
         for docid in self.doc_ids.iter().copied().chain(extra_docids) {
             counts_by_doc
@@ -7189,6 +7540,16 @@ impl InvertedIndex {
 
     pub fn apply_docsize_row(&mut self, row: &Fts5DocsizeRow) {
         self.doc_ids.insert(row.rowid);
+        if self.detail == DetailMode::None {
+            let sizes = row
+                .column_token_counts
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(i, count)| Some((u32::try_from(i).ok()?, count)))
+                .collect();
+            self.rowid_only_sizes.insert(row.rowid, sizes);
+        }
         if let Some(doc_lengths) = self.doc_lengths.as_mut() {
             doc_lengths.insert(row.rowid, row.total_tokens());
         }
@@ -7206,7 +7567,7 @@ impl InvertedIndex {
 
         for (term, postings) in &self.index {
             for posting in postings {
-                pending.push_index_posting(Fts5PendingIndex::Main, term, posting)?;
+                pending.push_index_posting(Fts5PendingIndex::Main, term, posting);
                 for (ordinal, prefix_length) in
                     normalized_prefix_lengths.iter().copied().enumerate()
                 {
@@ -7220,7 +7581,7 @@ impl InvertedIndex {
                             },
                             prefix,
                             posting,
-                        )?;
+                        );
                     }
                 }
             }
@@ -8377,10 +8738,6 @@ fn shadow_query_storage_error(error: FrankenError) -> Fts5QueryError {
     Fts5QueryError::ShadowStorage(error.to_string())
 }
 
-fn rowid_u64_to_i64(rowid: u64) -> Option<i64> {
-    i64::try_from(rowid).ok()
-}
-
 fn shadow_entry_matches_allowed_columns(
     entry: &Fts5DoclistEntry,
     allowed_columns: Option<&[u32]>,
@@ -8400,7 +8757,7 @@ fn shadow_rowids_from_entries(
     let mut rowids: Vec<i64> = entries
         .iter()
         .filter(|entry| shadow_entry_matches_allowed_columns(entry, allowed_columns))
-        .filter_map(|entry| rowid_u64_to_i64(entry.rowid))
+        .map(Fts5DoclistEntry::signed_rowid)
         .collect();
     rowids.sort_unstable();
     rowids.dedup();
@@ -8416,9 +8773,7 @@ fn shadow_spans_from_entries(
         if entry.poslist.delete {
             continue;
         }
-        let Some(rowid) = rowid_u64_to_i64(entry.rowid) else {
-            continue;
-        };
+        let rowid = entry.signed_rowid();
         for column in &entry.poslist.columns {
             if !posting_matches_allowed_columns(column.column, allowed_columns) {
                 continue;
@@ -8806,7 +9161,7 @@ pub(crate) trait Fts5DoclistProvider {
             .exact_entries(term)?
             .into_iter()
             .filter(|entry| !entry.poslist.delete)
-            .filter_map(|entry| rowid_u64_to_i64(entry.rowid))
+            .map(|entry| entry.signed_rowid())
             .collect::<BTreeSet<_>>()
             .len()
             .try_into()
@@ -8820,7 +9175,7 @@ pub(crate) trait Fts5DoclistProvider {
     ) -> std::result::Result<Vec<(u32, u32)>, Fts5QueryError> {
         let mut frequencies = BTreeMap::new();
         for entry in self.exact_entries(term)? {
-            if rowid_u64_to_i64(entry.rowid) != Some(rowid) || entry.poslist.delete {
+            if entry.signed_rowid() != rowid || entry.poslist.delete {
                 continue;
             }
             for column in entry.poslist.columns {
@@ -8927,9 +9282,7 @@ pub(crate) trait Fts5DoclistProvider {
                 if entry.poslist.delete {
                     continue;
                 }
-                let Some(entry_rowid) = rowid_u64_to_i64(entry.rowid) else {
-                    continue;
-                };
+                let entry_rowid = entry.signed_rowid();
                 distinct_docs.insert(entry_rowid);
                 if entry_rowid != rowid {
                     continue;
@@ -9041,7 +9394,8 @@ impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
             return Ok(Vec::new());
         };
 
-        let row_set = Fts5SegmentRowSet::new(&self.rows.data, &self.rows.idx);
+        let row_set =
+            Fts5SegmentRowSet::new(&self.rows.data, &self.rows.idx).with_detail(self.detail);
         let mut entries = Vec::new();
         for key in segment_lookup_keys(term.as_bytes()) {
             let mut seen = HashSet::new();
@@ -9074,7 +9428,8 @@ impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
             return Ok(Vec::new());
         };
 
-        let row_set = Fts5SegmentRowSet::new(&self.rows.data, &self.rows.idx);
+        let row_set =
+            Fts5SegmentRowSet::new(&self.rows.data, &self.rows.idx).with_detail(self.detail);
         let mut entries = Vec::new();
         for key in segment_lookup_keys(prefix.as_bytes()) {
             let mut seen = BTreeMap::<_, HashSet<u64>>::new();
@@ -9379,9 +9734,7 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
                 if entry.poslist.delete {
                     continue;
                 }
-                let Some(rowid) = rowid_u64_to_i64(entry.rowid) else {
-                    continue;
-                };
+                let rowid = entry.signed_rowid();
                 distinct_docs.insert(rowid);
                 if !matched.contains(&rowid) {
                     continue;
@@ -9502,20 +9855,28 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
             if self.exact_cache.contains_key(&term) {
                 continue;
             }
-            let entries =
-                lazy_exact_doclist_entries(&mut *self.reader, &self.structure, term.as_bytes())
-                    .await
-                    .map_err(shadow_query_storage_error)?;
+            let entries = lazy_exact_doclist_entries_for_detail(
+                &mut *self.reader,
+                &self.structure,
+                term.as_bytes(),
+                self.detail,
+            )
+            .await
+            .map_err(shadow_query_storage_error)?;
             self.exact_cache.insert(term, entries);
         }
         for prefix in prefixes {
             if self.prefix_cache.contains_key(&prefix) {
                 continue;
             }
-            let entries =
-                lazy_prefix_doclist_entries(&mut *self.reader, &self.structure, prefix.as_bytes())
-                    .await
-                    .map_err(shadow_query_storage_error)?;
+            let entries = lazy_prefix_doclist_entries_for_detail(
+                &mut *self.reader,
+                &self.structure,
+                prefix.as_bytes(),
+                self.detail,
+            )
+            .await
+            .map_err(shadow_query_storage_error)?;
             self.prefix_cache.insert(prefix, entries);
         }
         Ok(())
@@ -9668,6 +10029,7 @@ struct DecodedColumnValues {
 struct DocumentPostings {
     terms: Vec<(SmallText, PostingList)>,
     prefix_terms: Vec<(usize, SmallText, PostingList)>,
+    rowid_only_sizes: Option<BTreeMap<u32, u32>>,
     doc_length: Option<u32>,
     counted: bool,
 }
@@ -10147,7 +10509,8 @@ impl Fts5Table {
         rows: &Fts5ShadowRows,
     ) -> Result<Fts5ShadowOpen> {
         let mut table = Self::connect(cx, args)?;
-        let report = rows.validate_for_open(table.columns.len())?;
+        let report =
+            rows.validate_for_open_with_detail(table.columns.len(), table.config.detail_mode())?;
         report.metadata.apply_to_runtime_config(&mut table.config);
         table.config_metadata = report.metadata.clone();
         table.index = InvertedIndex::with_options_and_tokendata(
@@ -10170,7 +10533,8 @@ impl Fts5Table {
     /// table): it preserves the declared options resolved by `connect` and
     /// only layers the shadow-backed query state on top.
     pub fn bind_shadow_rows(&mut self, rows: Fts5ShadowRows) -> Result<Fts5ShadowOpenReport> {
-        let report = rows.validate_for_open(self.columns.len())?;
+        let report =
+            rows.validate_for_open_with_detail(self.columns.len(), self.config.detail_mode())?;
         self.bind_validated_shadow_rows(rows, &report);
         Ok(report)
     }
@@ -10240,7 +10604,12 @@ impl Fts5Table {
         if structure.segment_count() == 0 {
             return Ok(());
         }
-        let groups = collect_live_term_groups_from_shadow_rows(&rows.data, &rows.idx, &structure)?;
+        let groups = collect_live_term_groups_from_shadow_rows(
+            &rows.data,
+            &rows.idx,
+            &structure,
+            self.config.detail_mode(),
+        )?;
         let docsize = rows.docsize.clone();
         // Last use of `rows` (the &self.shadow_rows borrow) — released here so the
         // index/docsize writes below can take `self` mutably.
@@ -10265,9 +10634,7 @@ impl Fts5Table {
             };
             let term = String::from_utf8_lossy(raw);
             for entry in entries {
-                let Ok(docid) = i64::try_from(entry.rowid) else {
-                    continue;
-                };
+                let docid = entry.signed_rowid();
                 index.replay_persisted_entry(&term, docid, &entry.poslist);
             }
         }
@@ -10459,6 +10826,39 @@ impl Fts5Table {
         )
     }
 
+    /// Select matching rowids from a live index or a bound shadow without
+    /// ranking or projecting source text. Lazy tables need an on-disk reader.
+    pub fn matched_rowids_for_queries(
+        &self,
+        queries: &[&str],
+    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
+        if self.is_lazy_on_disk() {
+            return Err(Fts5QueryError::ShadowStorage(
+                "lazy FTS5 match requires an on-disk reader".to_owned(),
+            ));
+        }
+        let tokenizer = self.create_tokenizer_instance();
+        let (mut rowids, _) = if let Some(rows) = self.shadow_rows.as_ref() {
+            Fts5ShadowQuery::new(
+                rows,
+                &self.columns,
+                tokenizer.as_ref(),
+                self.config.detail_mode(),
+            )?
+            .evaluate_queries(queries)?
+        } else {
+            evaluate_query_strings(
+                &self.index,
+                &self.columns,
+                queries,
+                Some(tokenizer.as_ref()),
+            )?
+        };
+        rowids.sort_unstable();
+        rowids.dedup();
+        Ok(rowids)
+    }
+
     pub fn search_rows(
         &self,
         query: &str,
@@ -10554,8 +10954,12 @@ impl Fts5Table {
             let Some(structure) = metadata.structure else {
                 return Ok(Vec::new());
             };
-            let groups =
-                collect_live_term_groups_from_shadow_rows(&rows.data, &rows.idx, &structure)?;
+            let groups = collect_live_term_groups_from_shadow_rows(
+                &rows.data,
+                &rows.idx,
+                &structure,
+                self.config.detail_mode(),
+            )?;
             return Ok(strip_main_marker_term_groups(groups));
         }
         Ok(self.index.vocab_term_groups())
@@ -10990,13 +11394,15 @@ impl Fts5Table {
             .ok_or_else(|| fts5_data_error("missing external index averages"))?;
         // Scan every stored key, including the prefix indexes. Recency
         // order across segments is independent of rowid order on a leaf.
-        let rows = Fts5SegmentRowSet::new(&shadow.data, &shadow.idx);
+        let detail = self.config.detail_mode();
+        let rows = Fts5SegmentRowSet::new(&shadow.data, &shadow.idx).with_detail(detail);
         let groups = collect_shadow_postings(&rows, &structure, &[Vec::new()])?;
         let terms = groups.into_iter().map(|(term, mut entries)| {
-            entries.sort_unstable_by_key(|entry| entry.rowid);
+            entries.sort_unstable_by_key(Fts5DoclistEntry::signed_rowid);
             Fts5SegmentTerm::new(term, Fts5Doclist::new(entries))
         });
-        let (mut data, leaves) = encode_segment_pages(1, terms, self.segment_leaf_budget())?;
+        let (mut data, leaves) =
+            encode_segment_pages(1, terms, self.segment_leaf_budget(), detail)?;
         structure.levels.clear();
         if !leaves.is_empty() {
             let last = u32::try_from(leaves.len())
@@ -11241,7 +11647,8 @@ impl Fts5Table {
     }
 
     pub fn apply_shadow_rows(&mut self, rows: &Fts5ShadowRows) -> Result<Fts5ConfigMetadata> {
-        let report = rows.validate_for_open(self.columns.len())?;
+        let report =
+            rows.validate_for_open_with_detail(self.columns.len(), self.config.detail_mode())?;
         if Self::shadow_rows_have_persisted_segments(&report) {
             self.bind_validated_shadow_rows(rows.clone(), &report);
             return Ok(report.metadata);
@@ -12395,6 +12802,7 @@ pub fn build_fts5vocab_rows(
     vocab_type: Fts5VocabType,
     groups: &[(String, Vec<Fts5DoclistEntry>)],
     source_columns: &[String],
+    detail: DetailMode,
 ) -> Vec<Vec<SqliteValue>> {
     let mut rows: Vec<Vec<SqliteValue>> = Vec::new();
     for (term, entries) in groups {
@@ -12409,7 +12817,21 @@ pub fn build_fts5vocab_rows(
                 rows.push(vec![
                     term_value(),
                     SqliteValue::Integer(doc),
-                    SqliteValue::Integer(cnt),
+                    if detail == DetailMode::Full {
+                        SqliteValue::Integer(cnt)
+                    } else {
+                        SqliteValue::Null
+                    },
+                ]);
+            }
+            Fts5VocabType::Col if detail == DetailMode::None => {
+                // The synthetic membership position is an internal query
+                // representation. There is no stored column or frequency.
+                rows.push(vec![
+                    term_value(),
+                    SqliteValue::Null,
+                    SqliteValue::Integer(i64::try_from(entries.len()).unwrap_or(i64::MAX)),
+                    SqliteValue::Null,
                 ]);
             }
             Fts5VocabType::Col => {
@@ -12430,21 +12852,43 @@ pub fn build_fts5vocab_rows(
                         term_value(),
                         vocab_col_value(source_columns, column),
                         SqliteValue::Integer(doc),
-                        SqliteValue::Integer(cnt),
+                        if detail == DetailMode::Full {
+                            SqliteValue::Integer(cnt)
+                        } else {
+                            SqliteValue::Null
+                        },
                     ]);
                 }
             }
             Fts5VocabType::Instance => {
                 // One row per position, ordered by (rowid, column index, offset).
                 let mut ordered: Vec<&Fts5DoclistEntry> = entries.iter().collect();
-                ordered.sort_by_key(|entry| entry.rowid);
+                ordered.sort_by_key(|entry| entry.signed_rowid());
                 for entry in ordered {
-                    let doc = i64::try_from(entry.rowid).unwrap_or(i64::MAX);
+                    let doc = entry.signed_rowid();
+                    if detail == DetailMode::None {
+                        rows.push(vec![
+                            term_value(),
+                            SqliteValue::Integer(doc),
+                            SqliteValue::Null,
+                            SqliteValue::Null,
+                        ]);
+                        continue;
+                    }
                     let mut columns: Vec<&Fts5ColumnPositions> =
                         entry.poslist.columns.iter().collect();
                     columns.sort_by_key(|column| column.column);
                     for column in columns {
                         let col_value = vocab_col_value(source_columns, column.column);
+                        if detail == DetailMode::Column {
+                            rows.push(vec![
+                                term_value(),
+                                SqliteValue::Integer(doc),
+                                col_value,
+                                SqliteValue::Null,
+                            ]);
+                            continue;
+                        }
                         let mut offsets = column.offsets.clone();
                         offsets.sort_unstable();
                         for offset in offsets {
@@ -13569,6 +14013,48 @@ pub fn register_fts5_scalars(registry: &mut fsqlite_func::FunctionRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unranked_live_and_bound_selection_keeps_query_semantics() {
+        let cx = Cx::new();
+        let args = ["fts5", "main", "d", "a", "b"];
+        let mut live = Fts5Table::connect(&cx, &args).unwrap();
+        for (id, a, b) in [
+            (3, "plain", "other"),
+            (7, "plain plain plain", "very plain"),
+            (9, "plane", "very plain"),
+        ] {
+            live.insert_document(id, &[a.to_owned(), b.to_owned()]);
+        }
+        let mut bound = Fts5Table::connect(&cx, &args).unwrap();
+        bound
+            .bind_shadow_rows(live.encode_shadow_rows().unwrap())
+            .unwrap();
+        assert!(bound.shadow_rows.is_some());
+        for table in [&live, &bound] {
+            for (queries, expected) in [
+                (vec!["pla*"], vec![3, 7, 9]),
+                (vec!["a:plain"], vec![3, 7]),
+                (vec!["a:plain", "b:\"very plain\""], vec![7]),
+                (vec!["b:\"very plain\""], vec![7, 9]),
+                (vec!["nothing"], vec![]),
+            ] {
+                assert_eq!(
+                    table.matched_rowids_for_queries(&queries).unwrap(),
+                    expected
+                );
+            }
+            assert!(
+                table
+                    .matched_rowids_for_queries(&["missing:plain"])
+                    .is_err()
+            );
+            assert!(table.matched_rowids_for_queries(&["\"plain"]).is_err());
+        }
+        let mut lazy = Fts5Table::connect(&cx, &args).unwrap();
+        lazy.mark_lazy_on_disk(3);
+        assert!(lazy.matched_rowids_for_queries(&["plain"]).is_err());
+    }
 
     #[test]
     fn vocabulary_reconnect_only_accepts_an_empty_backing_table() {
@@ -15571,7 +16057,9 @@ mod tests {
             1,
             Fts5Poslist::new(false, replacement.columns),
         )];
-        let groups = collect_live_term_groups_from_shadow_rows(&data, &[], &structure).unwrap();
+        let groups =
+            collect_live_term_groups_from_shadow_rows(&data, &[], &structure, DetailMode::Full)
+                .unwrap();
         assert_eq!(groups, vec![(term, expected.clone())]);
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -15610,6 +16098,147 @@ mod tests {
                 assert_eq!(&leaf.terms[0].doclist.entries, wanted);
             }
         });
+    }
+
+    #[test]
+    fn vocabulary_omits_unrecorded_columns_frequencies_and_offsets() {
+        use SqliteValue::{Integer, Null};
+
+        let entry = |id| {
+            Fts5DoclistEntry::new(
+                id,
+                Fts5Poslist::new(false, vec![Fts5ColumnPositions::new(0, vec![0])]),
+            )
+        };
+        let groups = vec![("alpha".to_owned(), vec![entry(9), entry(7)])];
+        let rows = |kind, detail| build_fts5vocab_rows(kind, &groups, &["a".to_owned()], detail);
+        let term = SqliteValue::Text(SmallText::new("alpha"));
+        let col = SqliteValue::Text(SmallText::new("a"));
+        for mode in [DetailMode::None, DetailMode::Column] {
+            let column = if mode == DetailMode::None {
+                Null
+            } else {
+                col.clone()
+            };
+            assert_eq!(
+                rows(Fts5VocabType::Row, mode),
+                vec![vec![term.clone(), Integer(2), Null]]
+            );
+            assert_eq!(
+                rows(Fts5VocabType::Col, mode),
+                vec![vec![term.clone(), column.clone(), Integer(2), Null]]
+            );
+            assert_eq!(
+                rows(Fts5VocabType::Instance, mode),
+                vec![
+                    vec![term.clone(), Integer(7), column.clone(), Null],
+                    vec![term.clone(), Integer(9), column, Null],
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn doclists_use_signed_order_and_unsigned_distances_across_zero() {
+        let posting = |id: i64| {
+            Fts5DoclistEntry::new(
+                id.cast_unsigned(),
+                Fts5Poslist::new(false, vec![Fts5ColumnPositions::new(0, vec![0])]),
+            )
+        };
+        for mode in [DetailMode::Full, DetailMode::Column, DetailMode::None] {
+            for ids in [vec![i64::MIN, i64::MAX], vec![-5, -1, 0, 1, 10]] {
+                let docs = Fts5Doclist::new(ids.iter().copied().map(posting).collect());
+                let bytes = docs.encode_for_detail(mode).unwrap();
+                assert_eq!(decode_stitched_doclist(&bytes, &[0], mode).unwrap(), docs);
+                assert_eq!(shadow_rowids_from_entries(&docs.entries, None), ids);
+            }
+            assert!(
+                Fts5Doclist::new(vec![posting(1), posting(-1)])
+                    .encode_for_detail(mode)
+                    .is_err()
+            );
+        }
+        // An absolute zero at the start of the second leaf is a rowid,
+        // not a delete marker for -1 at the end of the preceding leaf.
+        let mut crossing = vec![0xff; 9];
+        crossing.push(0);
+        let docs = decode_stitched_doclist(&crossing, &[0, 9], DetailMode::None).unwrap();
+        assert_eq!(docs.entries, [posting(-1), posting(0)]);
+        assert!(decode_stitched_doclist(&[7, 6], &[0, 1], DetailMode::None).is_err());
+        let mut overflow = Vec::new();
+        fts5_push_varint(&mut overflow, i64::MAX.cast_unsigned());
+        overflow.push(1);
+        assert!(decode_stitched_doclist(&overflow, &[0], DetailMode::None).is_err());
+    }
+
+    #[test]
+    fn column_doclists_use_delta_encoded_membership_and_bounded_varints() {
+        let mode = DetailMode::Column;
+        // SQLite's "abc" doclist for rows (7, 'abc abc','abc','ghi','abc')
+        // and (11,'j','k','m','abc'). Repetitions in column 0 count once.
+        let bytes = [7, 6, 2, 3, 4, 4, 2, 5];
+        let docs = decode_stitched_doclist(&bytes, &[0], mode).unwrap();
+        let col = |id| Fts5ColumnPositions::new(id, vec![0]);
+        assert_eq!(docs.entries[0].poslist.columns, [col(0), col(1), col(3)]);
+        assert_eq!(docs.entries[1].rowid, 11);
+        assert_eq!(docs.entries[1].poslist.columns, [col(3)]);
+        assert_eq!(docs.encode_for_detail(mode).unwrap(), bytes);
+        let replacement = Fts5Poslist::new(true, vec![col(128), col(0), col(0)]);
+        assert_eq!(
+            replacement.encode_for_detail(mode).unwrap(),
+            [7, 2, 0x81, 2]
+        );
+        let deleted = Fts5Poslist::new(true, Vec::new());
+        assert_eq!(deleted.encode_for_detail(mode).unwrap(), [1]);
+        for bad in [&[0][..], &[2, 1], &[4, 2, 2], &[2, 0x81, 2]] {
+            assert!(
+                Fts5Poslist::decode_with_detail(bad, &mut 0, mode).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(Fts5Poslist::decode(&[2, 0x81, 2], &mut 0).is_err());
+        let extreme = Fts5Poslist::new(false, vec![Fts5ColumnPositions::new(0, vec![u32::MAX])]);
+        assert_eq!(
+            Fts5Poslist::decode(&extreme.encode().unwrap(), &mut 0).unwrap(),
+            extreme
+        );
+    }
+
+    #[test]
+    fn rowid_only_postings_handle_stock_deletes_replacements_and_page_restarts() {
+        let detail = DetailMode::None;
+        // Stock FTS5 for a replacement at 7, a delete at 10, then 140 and
+        // 141. The two-byte varint is delta 130, not a position length.
+        let bytes = [7, 0, 0, 3, 0, 0x81, 2, 1];
+        let docs = decode_stitched_doclist(&bytes, &[0], detail).unwrap();
+        let live = vec![Fts5ColumnPositions::new(0, vec![0])];
+        assert_eq!(
+            docs.entries,
+            vec![
+                Fts5DoclistEntry::new(7, Fts5Poslist::new(true, live.clone())),
+                Fts5DoclistEntry::new(10, Fts5Poslist::new(true, Vec::new())),
+                Fts5DoclistEntry::new(140, Fts5Poslist::new(false, live.clone())),
+                Fts5DoclistEntry::new(141, Fts5Poslist::new(false, live)),
+            ]
+        );
+        assert_eq!(docs.encode_for_detail(detail).unwrap(), bytes);
+        assert!(decode_stitched_doclist(&[7, 0, 0, 0], &[0], detail).is_err());
+        let pages = [7, 0, 0, 3, 0, 0x81, 12, 1];
+        assert_eq!(
+            decode_stitched_doclist(&pages, &[0, 5], detail).unwrap(),
+            docs
+        );
+        // A full-detail posting at 7 doubles as three rowids. The
+        // declaration is the only reliable discriminator.
+        assert_eq!(Fts5Doclist::decode(&[7, 2, 2]).unwrap().entries.len(), 1);
+        assert_eq!(
+            decode_stitched_doclist(&[7, 2, 2], &[0], detail)
+                .unwrap()
+                .entries
+                .len(),
+            3
+        );
     }
 
     #[test]
@@ -16572,7 +17201,8 @@ mod tests {
             b"0bad".to_vec(),
             Fts5Doclist::new(vec![entry.clone(), entry]),
         );
-        let err = encode_segment_pages(1, std::iter::once(term), 4096).unwrap_err();
+        let err =
+            encode_segment_pages(1, std::iter::once(term), 4096, DetailMode::Full).unwrap_err();
         assert!(err.to_string().contains("strictly increasing"));
     }
 
@@ -20357,6 +20987,26 @@ mod tests {
 
         index.remove_document(1);
         assert!(index.get_prefix_postings("hel").is_empty());
+    }
+
+    #[test]
+    fn rowid_only_docsize_tracks_columns_through_undo_and_rehydration() {
+        let tok = Unicode61Tokenizer::new();
+        for enabled in [true, false] {
+            let mut index = InvertedIndex::with_options(enabled, &[2], DetailMode::None);
+            index.add_text(7, 0, &tok, "anchor anchor");
+            index.add_document(7, 1, &tok.tokenize("anchor"));
+            let sizes = Fts5DocsizeRow::new(7, vec![2, 1, 0]);
+            let saved = index.document_postings(7);
+            index.remove_document(7);
+            index.add_text(7, 1, &tok, "new new");
+            assert_eq!(index.docsize_row(7, 3).column_token_counts, [0, 2, 0]);
+            index.restore_document_postings(7, saved);
+            assert_eq!(index.docsize_row(7, 3), sizes);
+            index.remove_document(7);
+            index.apply_docsize_row(&sizes);
+            assert_eq!(index.accumulate_docsize_rows(3, [7]), [sizes]);
+        }
     }
 
     #[test]

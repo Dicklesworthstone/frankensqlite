@@ -265,6 +265,11 @@ pub struct TransactionFrameBatch {
     /// conflict on them. Their snapshot images are among
     /// `conflict_page_baselines`.
     pub route_watch_pages: TransactionBatchPageNumbers,
+    /// Sorted page reads of a serializable writer, excluding its writes.
+    /// Only checked against newer committed WAL frames when the local SSI
+    /// registry cannot account for the intervening history. Never write
+    /// intent, even when two batches read the same page.
+    pub serializable_reads: TransactionBatchPageNumbers,
     /// Whether the submitting transaction's read cache kept every page it
     /// read. Only then do `route_watch_pages` reach each tree's root, so a
     /// route can be derived again from the top; otherwise a changed watch
@@ -375,6 +380,7 @@ impl TransactionFrameBatch {
             zeroed_freelist_trunks: Vec::new(),
             reserved_per_page: 0,
             route_watch_pages: TransactionBatchPageNumbers::new(),
+            serializable_reads: TransactionBatchPageNumbers::new(),
             route_watch_complete: false,
             explicit_db_size_shrink: None,
             whole_image_replace: false,

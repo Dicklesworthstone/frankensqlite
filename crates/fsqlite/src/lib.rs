@@ -2159,6 +2159,120 @@ mod tests {
         );
     }
 
+    // A reads B, then a foreign process reads C and commits B. A second
+    // local connection reads A and commits C. The latest WAL publisher is
+    // now local, but the intervening foreign edge is absent from local SSI.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn mixed_process_serializable_ring() {
+        const CHILD_DB: &str = "FSQLITE_TEST_RING_CHILD_DB";
+        const TEST_NAME: &str = "tests::mixed_process_serializable_ring";
+        asupersync::test_utils::run_test(|| async {
+            if let Ok(path) = std::env::var(CHILD_DB) {
+                assert!(std::env::args_os().any(|arg| arg == TEST_NAME));
+                let b = Connection::open(&path).await.unwrap();
+                b.execute("BEGIN").await.unwrap();
+                let row = b.query_row("SELECT v FROM c").await.unwrap();
+                assert_eq!(row.get(0), Some(&SqliteValue::Integer(0)));
+                assert_eq!(b.execute("UPDATE b SET v=1").await.unwrap(), 1);
+                b.execute("COMMIT").await.unwrap();
+                return;
+            }
+            for (read, cycle) in [
+                ("SELECT v FROM b WHERE rowid=?1", true),
+                ("SELECT count(*) FROM b WHERE v BETWEEN ?1 AND 3", true),
+                ("SELECT v FROM d WHERE rowid=?1", false),
+            ] {
+                for serializable in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("ring.db");
+                    let db = path.to_str().unwrap();
+                    let a = Connection::open(db).await.unwrap();
+                    a.execute("PRAGMA journal_mode=WAL").await.unwrap();
+                    for table in ["a", "b", "c", "d"] {
+                        a.execute_batch(&format!(
+                            "CREATE TABLE {table}(v INTEGER); INSERT INTO {table} VALUES(0);"
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    if !serializable {
+                        a.execute("PRAGMA fsqlite.serializable=OFF").await.unwrap();
+                    }
+                    a.execute("BEGIN").await.unwrap();
+                    let stmt = a.prepare(read).await.unwrap();
+                    let observed = stmt
+                        .query_row_with_params(&[SqliteValue::Integer(1)])
+                        .await
+                        .unwrap();
+                    assert_eq!(observed.get(0), Some(&SqliteValue::Integer(0)));
+                    // A regression that blocks all writers must fail the
+                    // test instead of hanging the parent on a pipe forever.
+                    let mut child = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", TEST_NAME, "--nocapture"])
+                        .env(CHILD_DB, db)
+                        .spawn()
+                        .unwrap();
+                    let deadline = Instant::now() + CONCURRENT_STRESS_CHILD_TIMEOUT;
+                    loop {
+                        if let Some(status) = child.try_wait().unwrap() {
+                            assert!(status.success(), "ring writer exited with {status}");
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            child.wait().expect("reap stalled ring writer");
+                            panic!("ring writer stalled for {read}, serializable={serializable}");
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    let c = Connection::open(db).await.unwrap();
+                    c.execute("BEGIN").await.unwrap();
+                    let row = c.query_row("SELECT a.v,b.v FROM a,b").await.unwrap();
+                    assert_eq!(
+                        row_values(&row),
+                        [SqliteValue::Integer(0), SqliteValue::Integer(1)]
+                    );
+                    assert_eq!(c.execute("UPDATE c SET v=1").await.unwrap(), 1);
+                    c.execute("COMMIT").await.unwrap();
+                    let observed = stmt
+                        .query_row_with_params(&[SqliteValue::Integer(1)])
+                        .await
+                        .unwrap();
+                    assert_eq!(observed.get(0), Some(&SqliteValue::Integer(0)));
+                    drop(stmt);
+                    assert_eq!(a.execute("UPDATE a SET v=1").await.unwrap(), 1);
+                    let result = a.execute("COMMIT").await;
+                    let reject = serializable && cycle;
+                    eprintln!("{read} serializable={serializable} commit={result:?}");
+                    if reject {
+                        assert!(
+                            matches!(result, Err(FrankenError::BusySnapshot { .. })),
+                            "{result:?}"
+                        );
+                        if a.in_transaction() {
+                            a.execute("ROLLBACK").await.unwrap();
+                        }
+                    } else {
+                        result.unwrap();
+                    }
+                    drop((a, c));
+                    let stock = rusqlite::Connection::open_with_flags(
+                        &path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .unwrap();
+                    let reopened: [i64; 4] = stock
+                        .query_row("SELECT a.v,b.v,c.v,d.v FROM a,b,c,d", [], |row| {
+                            Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+                        })
+                        .unwrap();
+                    assert_eq!(reopened, [i64::from(!reject), 1, 1, 0]);
+                }
+            }
+        });
+    }
+
     #[test]
     fn concurrent_same_row_deposit_commits_must_conflict_or_serialize() {
         asupersync::test_utils::run_test(|| async {

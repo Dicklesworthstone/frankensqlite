@@ -10561,6 +10561,33 @@ struct DurableDbSizeFloor {
     shm_header: fsqlite_wal::wal_index::WalIndexHdr,
     db_size: u32,
     certificate: Option<Arc<ParallelWalCommitCertificate>>,
+    /// Number of frames before the uninterrupted suffix of this process's
+    /// publications. Only usable at this exact header under WAL WRITE.
+    local_base: u64,
+}
+
+impl DurableDbSizeFloor {
+    /// Carry local SSI coverage forward only when this append immediately
+    /// follows the previously vouched header. A gap can hide a foreign write
+    /// even if the most recent publisher is local again.
+    fn next_local_base(previous: Option<&Self>, frames_before: u64) -> u64 {
+        previous
+            .filter(|floor| u64::from(floor.shm_header.mx_frame) == frames_before)
+            .map_or(frames_before, |floor| floor.local_base)
+    }
+
+    fn covers_reads_since(
+        &self,
+        snapshot: TransactionConflictSnapshot,
+        latest: traits::WalPublicationSnapshot,
+    ) -> bool {
+        let begin = snapshot.last_commit_frame.map_or(0, |n| n.saturating_add(1));
+        let end = latest.last_commit_frame.map_or(0, |n| n.saturating_add(1));
+        snapshot.generation == latest.generation
+            && u64::try_from(end) == Ok(u64::from(self.shm_header.mx_frame))
+            && begin <= end
+            && u64::try_from(begin).is_ok_and(|n| n >= self.local_base)
+    }
 }
 
 /// The WAL-index header and `-wal` file of a WAL-mode database as they stand
@@ -10697,6 +10724,8 @@ struct OwnFlushPublication {
     published_header: Option<fsqlite_wal::wal_index::WalIndexHdr>,
     /// The flush's final frame, its commit marker.
     last_frame_written: u64,
+    /// The WAL frame count preceding the uninterrupted local suffix.
+    local_base: u64,
     /// The database size that marker and its certificate carry.
     certified_db_size: u32,
     /// The flush's certificate, when it is known to authorize its interval.
@@ -10799,6 +10828,7 @@ async fn carry_refresh_state_past_own_flush<F: VfsFile>(
             shm_header: header,
             db_size: flush.certified_db_size,
             certificate: flush.seed_certificate,
+            local_base: flush.local_base,
         });
     let shared_floor = inner
         .durable_db_size_floor
@@ -15905,6 +15935,7 @@ async fn conflicting_pages_since_batch_snapshots(
     wal: &mut dyn WalBackend,
     batches: &[TransactionFrameBatch],
     preflighted_native: bool,
+    gate_floor: Option<&DurableDbSizeFloor>,
 ) -> Result<(Vec<u32>, Vec<RouteCheck>)> {
     let mut conflicts = Vec::<u32>::new();
     let mut route_checks = Vec::<RouteCheck>::new();
@@ -15963,13 +15994,26 @@ async fn conflicting_pages_since_batch_snapshots(
                 batch.conflict_pages.len()
             );
         }
-        // Watch pages are interior pages the batch read and does not write.
+        // The local SSI graph can admit a stale read with no cycle. A
+        // foreign writer publishes no read edges into that graph. Unless
+        // the *entire* intervening suffix is local, conservatively reject
+        // an overwritten read before appending any member of this epoch.
+        let validate_reads = !batch.serializable_reads.is_empty()
+            && !preflighted_latest.is_some_and(|latest| {
+                gate_floor.is_some_and(|floor| {
+                    floor.covers_reads_since(snapshot, latest)
+                        && wal.native_header_under_append_gate() == Some(floor.shm_header)
+                })
+            });
         let mut combined_candidates = TransactionBatchPageNumbers::new();
-        let candidates: &[u32] = if batch.route_watch_pages.is_empty() {
+        let candidates: &[u32] = if batch.route_watch_pages.is_empty() && !validate_reads {
             batch.conflict_pages.as_slice()
         } else {
             combined_candidates.extend_from_slice(&batch.conflict_pages);
             combined_candidates.extend_from_slice(&batch.route_watch_pages);
+            if validate_reads {
+                combined_candidates.extend_from_slice(&batch.serializable_reads);
+            }
             combined_candidates.as_slice()
         };
         let batch_conflicts = wal
@@ -15982,6 +16026,11 @@ async fn conflicting_pages_since_batch_snapshots(
             .await?;
         let mut changed_watch_pages = Vec::new();
         for page in batch_conflicts {
+            // A read is neither a re-routable write nor a fresh allocation.
+            // An interior node can be both a routing and a read witness.
+            if validate_reads && batch.serializable_reads.binary_search(&page).is_ok() {
+                return Err(busy_snapshot_on_pages(&[page]));
+            }
             if !batch.conflict_pages.contains(&page)
                 && batch.route_watch_pages.binary_search(&page).is_ok()
             {
@@ -16125,7 +16174,7 @@ async fn release_commit_read_claim_for_write_wait<F: VfsFile + 'static>(
     let (horizon, horizon_generation) = {
         let mut wal_guard = async_rwlock_write(&backend, cx, "commit read claim release").await?;
         let wal = wal_guard.as_mut();
-        match conflicting_pages_since_batch_snapshots(cx, wal, batches, false).await {
+        match conflicting_pages_since_batch_snapshots(cx, wal, batches, false, None).await {
             Ok((conflicts, _)) if !conflicts.is_empty() => {
                 let (non_eof_conflicts, _) = partition_eof_alias_conflicts(batches, &conflicts);
                 if !non_eof_conflicts.is_empty() {
@@ -21083,6 +21132,7 @@ where
             tx.whole_image_replace = false;
             tx.whole_image_reserved_per_page = None;
             tx.wal_conflict_snapshot = state.wal_conflict_snapshot;
+            tx.serializable_reads.clear();
             tx.wal_snapshot_page_index = state.wal_snapshot_page_index;
             tx.snapshot_reader_lifetime.get_mut().take();
             tx.published_visible_commit_seq
@@ -21163,6 +21213,7 @@ where
             whole_image_replace: false,
             whole_image_reserved_per_page: None,
             wal_conflict_snapshot: state.wal_conflict_snapshot,
+            serializable_reads: TransactionBatchPageNumbers::new(),
             wal_snapshot_page_index: state.wal_snapshot_page_index,
             snapshot_reader_lifetime: RefCell::new(None),
             published_visible_commit_seq: Cell::new(state.bound_visible_commit_seq),
@@ -30672,6 +30723,8 @@ where
     /// The backend's shared pinned snapshot can be replaced when a sibling
     /// transaction begins, so commit-time FCW validation must not reread it.
     wal_conflict_snapshot: Option<traits::WalPublicationSnapshot>,
+    /// The concurrent session's read dependencies for the WAL append gate.
+    serializable_reads: TransactionBatchPageNumbers,
     /// bd-ci4kt: the complete page index of the WAL snapshot this transaction
     /// pinned at BEGIN (`None` when it pinned none, or the index is partial).
     /// A page-cache miss on a page it lacks is a pinned-lookup miss, read from
@@ -30976,6 +31029,7 @@ where
             self.path_proof = None;
         }
         self.wal_conflict_snapshot = None;
+        self.serializable_reads = TransactionBatchPageNumbers::new();
         self.wal_snapshot_page_index = None;
         self.page_space_edits = None;
         self.vacuum_override_freelist = None;
@@ -32773,6 +32827,24 @@ where
         pages
     }
 
+    /// Capture the SSI witnesses, not the contents of the bounded read
+    /// cache. The cache may miss reads or include unrelated metadata. A
+    /// Busy retry can replan, so replace rather than accumulate the set.
+    #[cfg(all(feature = "native", any(unix, windows)))]
+    pub(crate) fn set_wal_serializable_reads(&mut self, pages: impl Iterator<Item = PageNumber>) {
+        self.serializable_reads.clear();
+        if self.journal_mode != JournalMode::Wal || self.mode != TransactionMode::Concurrent {
+            return;
+        }
+        self.serializable_reads.extend(
+            pages
+                .filter(|page| !self.write_set.contains_key(page))
+                .map(PageNumber::get),
+        );
+        self.serializable_reads.sort_unstable();
+        self.serializable_reads.dedup();
+    }
+
     /// bd-1epn5, bd-p9wzl: the interior b-tree pages this transaction read
     /// and does not write, sorted; `conflict_pages` (sorted) are left out.
     ///
@@ -32851,7 +32923,7 @@ where
         conflict_pages: &[PageNumber],
         route_watch_pages: &[u32],
     ) -> TransactionBatchConflictBaselines {
-        if route_watch_pages.is_empty() {
+        if route_watch_pages.is_empty() && self.serializable_reads.is_empty() {
             return self.conflict_page_baselines(conflict_pages);
         }
         let txn_read_cache = self.txn_read_cache.borrow();
@@ -32862,6 +32934,11 @@ where
             .iter()
             .copied()
             .chain(route_watch_pages.iter().filter_map(|page| PageNumber::new(*page)))
+            .chain(self.serializable_reads.iter().filter_map(|&page| {
+                (route_watch_pages.binary_search(&page).is_err())
+                    .then(|| PageNumber::new(page))
+                    .flatten()
+            }))
         {
             if let Some(image) = txn_read_cache.get(&page_no) {
                 baselines.push(TransactionConflictPageBaseline {
@@ -34253,6 +34330,7 @@ where
             conflict_snapshot,
             TransactionBatchConflictBaselines::new(),
             TransactionBatchPageNumbers::new(),
+            &[],
             false,
             None,
             false,
@@ -34296,6 +34374,7 @@ where
         // bd-1epn5, bd-p9wzl: the interior pages this commit read and does
         // not write, and whether its read cache kept every page it read.
         route_watch_pages: TransactionBatchPageNumbers,
+        serializable_reads: &[u32],
         route_watch_complete: bool,
         explicit_db_size_shrink: Option<u32>,
         // bd-kvfbb: true when this commit publishes a complete validated
@@ -34429,7 +34508,7 @@ where
             publish_hole_marker_once(queue);
         }
 
-        if !conflict_pages.is_empty() && conflict_snapshot.is_none() {
+        if (!conflict_pages.is_empty() || !serializable_reads.is_empty()) && conflict_snapshot.is_none() {
             // bd-dk9ra / def2ed8c5 reconciliation: the fail-closed refusal
             // protects bd-1fc2c's coherent-snapshot
             // invariant: a commit must never skip page validation because
@@ -34484,6 +34563,7 @@ where
             allocation_base_db_size,
         );
         batch.route_watch_pages = route_watch_pages;
+        batch.serializable_reads.extend_from_slice(serializable_reads);
         batch.route_watch_complete = route_watch_complete;
         // bd-emim5 (b) step 2: the batch's own conditions for renumbering its
         // fresh pages at the flusher. No freelist publication, freed or
@@ -35826,7 +35906,7 @@ where
                                 } else {
                                     let (stale_conflict_pages, route_checks) =
                                         conflicting_pages_since_batch_snapshots(
-                                            cx, wal, &batches, true,
+                                            cx, wal, &batches, true, gate_floor.as_ref(),
                                         )
                                         .await?;
                                     let (mut non_eof_conflicts, eof_alias_conflicts) =
@@ -37018,6 +37098,10 @@ where
                                         own_single_commit,
                                         published_header,
                                         last_frame_written: frames_written_end,
+                                        local_base: DurableDbSizeFloor::next_local_base(
+                                            own_publication,
+                                            frames_written_start.saturating_sub(1),
+                                        ),
                                         certified_db_size: final_db_size,
                                         seed_certificate: (certificate_is_in_sidecar
                                             && appended_frames_are_digested)
@@ -38914,6 +38998,7 @@ where
                             shm_header: header,
                             db_size: wal_current_db_size,
                             certificate: seed_certificate,
+                            local_base: remembered_floor.local_base,
                         });
                     if let Some(previous) = signature_before_publish
                         && visible_commit_seq == previous.commit_seq.next()
@@ -41430,6 +41515,7 @@ where
                     self.wal_conflict_snapshot,
                     cross_process_conflict_page_baselines,
                     route_watch_pages,
+                    &self.serializable_reads,
                     !self.txn_read_cache_incomplete.get(),
                     truncated_db_size,
                     self.whole_image_replace,
@@ -42452,6 +42538,7 @@ where
                         self.wal_conflict_snapshot,
                         cross_process_conflict_page_baselines,
                         route_watch_pages,
+                        &self.serializable_reads,
                         !self.txn_read_cache_incomplete.get(),
                         truncated_db_size,
                         false,
@@ -61831,12 +61918,97 @@ mod tests {
             ];
             for (case, batches, expected) in cases {
                 let (conflicts, route_checks) =
-                    conflicting_pages_since_batch_snapshots(&cx, &mut backend, &batches, false)
+                    conflicting_pages_since_batch_snapshots(&cx, &mut backend, &batches, false, None)
                         .await
                         .unwrap();
                 assert_eq!(conflicts, expected, "{case}");
                 assert!(route_checks.is_empty(), "{case}");
             }
+        });
+    }
+
+    #[test]
+    fn serializable_reads_require_an_unbroken_local_wal_suffix() {
+        let latest = mock_wal_publication_snapshot(&[(3, vec![], 6), (4, vec![], 6)]);
+        let mut header = fsqlite_wal::wal_index::WalIndexHdr::from_bytes(&[0; 48]).unwrap();
+        header.mx_frame = 2;
+        let floor = DurableDbSizeFloor {
+            shm_header: header,
+            db_size: 6,
+            certificate: None,
+            local_base: 1,
+        };
+        let mut snapshot = TransactionConflictSnapshot {
+            generation: latest.generation,
+            last_commit_frame: Some(0),
+            commit_count: 1,
+            snapshot_db_size: 6,
+        };
+        assert!(floor.covers_reads_since(snapshot, latest));
+        snapshot.generation.checkpoint_seq += 1;
+        assert!(!floor.covers_reads_since(snapshot, latest));
+        snapshot.generation = latest.generation;
+        snapshot.last_commit_frame = None;
+        snapshot.commit_count = 0;
+        assert!(!floor.covers_reads_since(snapshot, latest));
+        // A third local frame can carry coverage forward. A gap (or a
+        // header mismatch that discarded the floor) must break the chain.
+        assert_eq!(DurableDbSizeFloor::next_local_base(Some(&floor), 2), 1);
+        assert_eq!(DurableDbSizeFloor::next_local_base(Some(&floor), 3), 3);
+        assert_eq!(DurableDbSizeFloor::next_local_base(None, 2), 2);
+    }
+
+    #[test]
+    fn serializable_reads_in_a_later_batch_reject_stale_pages_without_write_intent() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let (mut backend, frames, _, _, _) = MockWalBackend::new_with_sync_tracking();
+            frames.lock().unwrap().push((2, sample_page(1), 6));
+            let snapshot = mock_wal_publication_snapshot(&frames.lock().unwrap());
+            let member = |page: u32| {
+                let mut batch = attach_group_commit_conflict_metadata(
+                    TransactionFrameBatch::new(vec![FrameSubmission {
+                        page_number: page,
+                        page_data: sample_page(2).into(),
+                        db_size_if_commit: 6,
+                    }]),
+                    &[PageNumber::new(page).unwrap()],
+                    Some(snapshot),
+                    Vec::new(),
+                    6,
+                );
+                batch.serializable_reads.push(3);
+                batch
+            };
+            let mut batches = [member(4), member(5)];
+            assert!(conflicting_pages_across_group_commit_batches(&batches).is_empty());
+            batches[0].serializable_reads.clear();
+            frames.lock().unwrap().push((6, sample_page(3), 6));
+            let (conflicts, checks) =
+                conflicting_pages_since_batch_snapshots(&cx, &mut backend, &batches, false, None)
+                    .await
+                    .unwrap();
+            assert!(conflicts.is_empty() && checks.is_empty());
+            frames.lock().unwrap().push((3, sample_page(4), 6));
+            for also_watches_route in [false, true] {
+                if also_watches_route {
+                    batches[1].route_watch_pages.push(3);
+                }
+                let result =
+                    conflicting_pages_since_batch_snapshots(&cx, &mut backend, &batches, false, None)
+                        .await;
+                assert!(matches!(
+                    result,
+                    Err(FrankenError::BusySnapshot { conflicting_pages }) if conflicting_pages == "3"
+                ));
+            }
+            batches[1].route_watch_pages.clear();
+            batches[1].serializable_reads.clear();
+            let (conflicts, _) =
+                conflicting_pages_since_batch_snapshots(&cx, &mut backend, &batches, false, None)
+                    .await
+                    .unwrap();
+            assert!(conflicts.is_empty());
         });
     }
 

@@ -100,9 +100,11 @@ Compatibility with existing SQLite databases is a core goal of the current runti
 
 `BEGIN CONCURRENT` targets SERIALIZABLE isolation rather than merely Snapshot Isolation. The conservative Cahill/Fekete rule applied at page granularity ("Page-SSI") rejects a transaction that would become a dangerous rw-antidependency pivot. PostgreSQL's SSI results are useful prior art, but they do not establish FrankenSQLite's overhead; that cost remains part of this project's release benchmark matrix. `PRAGMA fsqlite.serializable = OFF` explicitly downgrades to plain SI for benchmarking or applications that tolerate write skew: the setting is snapped at `BEGIN CONCURRENT` and routes that transaction's commit through first-committer-wins validation only, skipping SSI edge validation (GH#390). When two writers touch the same page, FCW detects base drift and the current live path makes the loser retry with `SQLITE_BUSY_SNAPSHOT`; the safe merge ladder remains dormant. Page-lock acquisition waits up to the connection's busy budget for the holder to finish; waiters publish wait-for edges, and a detected cycle fails its youngest member with `SQLITE_BUSY` (see Deadlock Handling below).
 
-**Keep transactions that depend on SSI in one process.** Three separate CLI
-processes can each read a different row, update the row read by a peer and
-all commit a cycle, even with `fsqlite.serializable = ON`. See the
+**Keep transactions that depend on SSI in one process.** In v0.6.0 three
+CLI processes could all commit a cycle with `fsqlite.serializable = ON`.
+The compatibility WAL now checks for intervening writes to pages a
+transaction read. A conflict can require a retry even when there is no
+cycle. Cross-process serializability remains unproven. See the
 [three-writer reproduction](docs/concurrency-contract.md#cross-process-write-skew).
 
 Within a process, the connection pipeline records the read/write
@@ -3246,13 +3248,18 @@ still serves as an authoritative reference.
   a fresh database with explicit `INSERT` column lists. Compare the values
   before switching readers. The 0.4.x shell's `.dump` emits generated values
   that SQLite rejects on import.
-- **FTS5 can return NULL for missing external content.** A MATCH query
-  can still return NULL for projected document columns when a matching
-  content row is missing or its source table has been renamed. Stock
-  SQLite reports an error in those cases. Simple single-table MATCH queries
-  that only select hit rowids or count them can read the index alone, even
-  when the content schema is missing a document column. The remaining
-  projection behavior is tracked in bd-c6jre. [GH#211](https://github.com/Dicklesworthstone/frankensqlite/issues/211)
+- **Keep FTS5 external content synchronized.** A simple single-table MATCH
+  can return hit rowids from the index alone. Reading a missing document's
+  columns now raises an error on that path. A real document containing
+  NULLs still returns those NULLs. Joins can still return NULL for missing
+  content. See bd-c6jre and [GH#211](https://github.com/Dicklesworthstone/frankensqlite/issues/211).
+- **Check reduced-detail indexes written by older builds.** In v0.6.0
+  SQLite could see extra hits from `detail=none` or the wrong columns
+  from `detail=column`. The corrected encoding applies to new postings.
+  Before switching readers, compare hits with the original documents and
+  run FTS5's `integrity-check` command on a copy. Preserve the original
+  data and rebuild affected indexes from a trusted content source.
+  A contentless index alone cannot reproduce the original text.
 - **The workspace is developed on a pinned nightly.** `rust-toolchain.toml`
   names the dated nightly the whole workspace (tests, benches, optional
   features such as `nightly-simd`) is built with. The published library crates

@@ -2842,6 +2842,23 @@ impl std::fmt::Debug for TransactionKind {
 }
 
 impl TransactionKind {
+    /// Supply the concurrent session's BEGIN-policy read set at commit.
+    /// Only file-backed compatibility WAL transactions need this second
+    /// check, since the in-process SSI registry cannot see other processes.
+    pub fn set_wal_serializable_reads(&mut self, pages: impl Iterator<Item = PageNumber>) {
+        match self {
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(txn) => txn.set_wal_serializable_reads(pages),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(txn) => txn.set_wal_serializable_reads(pages),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(txn) => txn.set_wal_serializable_reads(pages),
+            Self::Memory(_) | Self::Native(_) | Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => {
+                let _ = pages;
+            }
+        }
+    }
+
     /// Whether this handle uses native ECS page addresses and durability.
     /// Native tombstones/holes are not a reusable SQLite freelist; consumers
     /// must not infer dense-file integrity or journal policy from the extent.

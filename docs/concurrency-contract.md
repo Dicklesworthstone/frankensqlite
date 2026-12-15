@@ -182,6 +182,22 @@ reported `integrity_check = ok`. Structural integrity cannot detect this
 isolation failure. The replay and shared coordination work are tracked in
 `bd-6hdwo.41` and `bd-zywqc.20`.
 
+In the current compatibility WAL, a concurrent writer with serializable
+isolation passes its read dependencies to the existing append gate.
+The in-process dependency graph can handle a run of local commits. The
+pager relies on that graph only when the WAL header under the gate still
+matches and local publications cover every intervening frame. Otherwise,
+an intervening change to a page read by the writer can return
+`SQLITE_BUSY_SNAPSHOT` before the append. A later local commit cannot
+hide an earlier foreign write.
+
+This check blocks the three-writer example on Linux. It can also abort
+acyclic transactions because the other process's read dependencies are
+unknown. Retry the entire transaction with a new snapshot. The check does
+not establish a shared dependency graph or a general cross-process SSI
+guarantee. The `fsqlite.serializable = OFF` control can still commit the
+cycle.
+
 ### 4. Plan-cache visibility — does the prepared-statement cache participate?
 
 **Yes**, and this is exactly the bug surface that produced the

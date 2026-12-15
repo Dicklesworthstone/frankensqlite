@@ -128,8 +128,9 @@ use fsqlite_ext_fts5::{
     Fts5ScoreSnapshot, Fts5ScoreTerm, Fts5ShadowRows, Fts5SnippetFunc, Fts5StructureLevel,
     Fts5StructureRecord,
     Fts5StructureSegment, Fts5Table, Fts5TombstonePage, Fts5VocabTable, Fts5VocabType, build_expr,
-    build_fts5vocab_rows, collect_merged_term_groups, decode_docsize_blob,
-    encode_contentless_delete_all_flush, encode_incremental_delete_flush, encode_merged_segment,
+    build_fts5vocab_rows, collect_merged_term_groups_for_detail, decode_docsize_blob,
+    encode_contentless_delete_all_flush, encode_incremental_delete_flush,
+    encode_merged_segment_for_detail,
     fts5vocab_module_factory, highlight as fts5_highlight, main_index_term_groups,
     parse_fts5_query, resolve_tombstone_target_segment, snippet as fts5_snippet,
 };
@@ -28785,26 +28786,28 @@ impl Connection {
     ) -> Result<LiveVtabScanPlan> {
         // Flatten the WHERE clause into individual AND-terms and attempt to
         // map each to a vtab constraint candidate.
-        let mut candidates: Vec<LiveVtabConstraintCandidate> = Vec::new();
-        let mut residual_terms: Vec<Expr> = Vec::new();
+        let mut candidates = Vec::new();
+        // Keep each predicate in its original position until xBestIndex
+        // tells us which terms it enforces. Appending unused candidates at
+        // the end can force a document read before a rowid test rejects it.
+        let mut residual_terms = Vec::new();
 
         if let Some(where_expr) = where_clause {
             let mut terms: Vec<&Expr> = Vec::new();
             flatten_and_terms(where_expr, &mut terms);
-            for term in terms {
+            for (index, term) in terms.into_iter().enumerate() {
+                residual_terms.push(Some(term));
                 if let Some(candidate) =
                     extract_live_vtab_constraint_candidate(term, col_map, &src.table_name)
                 {
-                    candidates.push(candidate);
-                } else {
-                    residual_terms.push(term.clone());
+                    candidates.push((index, candidate));
                 }
             }
         }
 
         // Build IndexInfo and call best_index on the vtab instance.
         let constraints: Vec<IndexConstraint> =
-            candidates.iter().map(|c| c.constraint.clone()).collect();
+            candidates.iter().map(|(_, c)| c.constraint.clone()).collect();
         let mut info = IndexInfo::new(constraints, Vec::new());
         let input_constraints = info.constraints.clone();
         let input_order_by = info.order_by.clone();
@@ -28851,7 +28854,7 @@ impl Connection {
         let is_fts5 = false;
 
         let mut indexed_args: Vec<(i32, SqliteValue)> = Vec::new();
-        for (candidate, usage) in candidates.iter().zip(&info.constraint_usage) {
+        for ((index, candidate), usage) in candidates.iter().zip(&info.constraint_usage) {
             if usage.argv_index > 0 {
                 let arg = match candidate.column_name.as_deref() {
                     Some(col) if is_fts5 => {
@@ -28860,11 +28863,9 @@ impl Connection {
                     _ => candidate.value.clone(),
                 };
                 indexed_args.push((usage.argv_index, arg));
-                if !usage.omit {
-                    residual_terms.push(candidate.expr.clone());
+                if usage.omit {
+                    residual_terms[*index] = None;
                 }
-            } else {
-                residual_terms.push(candidate.expr.clone());
             }
         }
         indexed_args.sort_by_key(|(idx, _)| *idx);
@@ -28887,7 +28888,7 @@ impl Connection {
         }
         let args = indexed_args.into_iter().map(|(_, v)| v).collect();
 
-        let residual_where = rebuild_and_terms(residual_terms);
+        let residual_where = rebuild_and_terms(residual_terms.into_iter().flatten().cloned().collect());
 
         Ok(LiveVtabScanPlan {
             idx_num: info.idx_num,
@@ -28904,6 +28905,7 @@ impl Connection {
         src: &JoinTableSource,
         plan: &LiveVtabScanPlan,
         #[cfg(feature = "ext-fts5")] select: &SelectStatement,
+        #[cfg(feature = "ext-fts5")] missing: &mut Option<Arc<Fts5MissingContent>>,
     ) -> Result<Vec<Vec<SqliteValue>>> {
         #[cfg(feature = "ext-fts5")]
         let key = src.table_name.to_ascii_uppercase();
@@ -28958,7 +28960,7 @@ impl Connection {
                 };
                 if let Some(content) = content {
                     return self
-                        .scan_fts5_rows_with_content(src, plan, is_lazy, &content, select)
+                        .scan_fts5_rows_with_content(src, plan, is_lazy, &content, select, missing)
                         .await;
                 }
                 if is_lazy {
@@ -29041,9 +29043,15 @@ impl Connection {
             instances
                 .get(&source_key)
                 .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
-                .map(|fts5| (fts5.columns().to_vec(), fts5.is_lazy_on_disk()))
+                .map(|fts5| {
+                    (
+                        fts5.columns().to_vec(),
+                        fts5.is_lazy_on_disk(),
+                        fts5.config().detail_mode(),
+                    )
+                })
         };
-        let Some((source_columns, is_lazy)) = source_meta else {
+        let Some((source_columns, is_lazy, detail)) = source_meta else {
             return Err(FrankenError::function_error(format!(
                 "no such fts5 table: {source_table}"
             )));
@@ -29055,7 +29063,7 @@ impl Connection {
                     Some(block) => Fts5StructureRecord::decode(&block)?,
                     None => return Ok(Vec::new()),
                 };
-                let raw = collect_merged_term_groups(reader, &structure).await?;
+                let raw = collect_merged_term_groups_for_detail(reader, &structure, detail).await?;
                 Ok(main_index_term_groups(raw))
             })
             .await?
@@ -29070,7 +29078,7 @@ impl Connection {
             fts5.vocab_term_groups()?
         };
 
-        let vocab_rows = build_fts5vocab_rows(vocab_type, &groups, &source_columns);
+        let vocab_rows = build_fts5vocab_rows(vocab_type, &groups, &source_columns, detail);
 
         let num_cols = src.col_names.len();
         Ok(vocab_rows
@@ -30151,6 +30159,7 @@ impl Connection {
         is_lazy: bool,
         content: &Fts5ContentSource,
         select: &SelectStatement,
+        missing: &mut Option<Arc<Fts5MissingContent>>,
     ) -> Result<Vec<Vec<SqliteValue>>> {
         let rows = match plan.idx_num {
             0 => {
@@ -30163,7 +30172,7 @@ impl Connection {
                 self.query_fts5_external_content(&scan, None).await?
             }
             1 => {
-                let rowids: Vec<i64> = if is_lazy {
+                let mut rowids: Vec<i64> = if is_lazy {
                     self.lazy_fts5_match_rows(&src.table_name, plan)
                         .await?
                         .into_iter()
@@ -30180,23 +30189,52 @@ impl Connection {
                                 src.table_name
                             ))
                         })?;
-                    Self::live_fts5_match_rows(fts5, plan)?
-                        .into_iter()
-                        .map(|(rowid, _)| rowid)
-                        .collect()
+                    // The scan only selects content keys. Rank and stored
+                    // values are resolved separately from this rowid set.
+                    if plan.args.is_empty() {
+                        return Err(FrankenError::Internal(
+                            "fts5 MATCH scan missing query argument".to_owned(),
+                        ));
+                    }
+                    let queries: Vec<String> =
+                        plan.args.iter().map(SqliteValue::to_text).collect();
+                    let refs: Vec<&str> = queries.iter().map(String::as_str).collect();
+                    fts5.matched_rowids_for_queries(&refs).map_err(|error| {
+                        FrankenError::function_error(format!("fts5 query failed: {error}"))
+                    })?
                 };
+                if let Some(predicate) = &plan.residual_where
+                    && let SelectCore::Select { from: Some(from), .. } = &select.body.select
+                    && from.joins.is_empty()
+                {
+                    constrain_fts5_external_hits(&mut rowids, src, predicate);
+                }
                 // A MATCH whose residual, projection and sort need only
                 // postings can answer even if the content table lacks a column.
                 let needs_content =
                     plan.residual_where.is_some() || !fts5_match_reads_only_postings(select, src);
-                let mut found = if needs_content && self.fts5_content_source_exists(content) {
+                let exists = needs_content && self.fts5_content_source_exists(content);
+                let mut found = if exists {
                     self.fts5_external_content_rows(content, &rowids).await?
                 } else {
                     HashMap::new()
                 };
-                // Stock fails a hit whose content row is gone ("fts5: missing
-                // row N from content table") when a column of it is read; the
-                // scan cannot tell which columns are, so that hit projects NULL.
+                // Keep holes distinct from real NULLs. The WHERE, ORDER BY
+                // and projection stages consume different subsets of these
+                // hits. In particular an OFFSET can skip an orphan entirely.
+                if needs_content && found.len() < rowids.len()
+                    && src.hidden_rowid_projection.is_some()
+                    && self.fts5_stored_unindexed_columns(&src.table_name).is_empty()
+                    && let SelectCore::Select { from: Some(from), .. } = &select.body.select
+                    && from.joins.is_empty()
+                {
+                    *missing = Some(Arc::new(Fts5MissingContent {
+                        name: content.name.clone(),
+                        label: src.alias.clone().unwrap_or_else(|| src.table_name.clone()),
+                        exists,
+                        ids: rowids.iter().copied().filter(|id| !found.contains_key(id)).collect(),
+                    }));
+                }
                 rowids
                     .into_iter()
                     .map(|rowid| (rowid, found.remove(&rowid).unwrap_or_default()))
@@ -30394,13 +30432,18 @@ impl Connection {
         let key = src.table_name.to_ascii_uppercase();
         let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
 
-        let is_lazy = {
+        let (is_lazy, score_columns) = {
             let instances = self.vtab_instances.borrow();
             match instances
                 .get(&key)
                 .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
             {
-                Some(fts5) => fts5.is_lazy_on_disk(),
+                Some(fts5) => {
+                    let columns = (fts5.config().detail_mode() != fsqlite_ext_fts5::DetailMode::Full
+                        || !fts5.config().columnsize_enabled())
+                        .then(|| fts5.indexed_columns().to_vec());
+                    (fts5.is_lazy_on_disk(), columns)
+                }
                 None => return Ok(None),
             }
         };
@@ -30454,6 +30497,7 @@ impl Connection {
             .map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))?;
         Ok(Some(Fts5AuxTableContext {
             score_snapshot,
+            score_columns,
             query_terms,
             score_terms,
             column_count,
@@ -39189,6 +39233,7 @@ impl Connection {
             let started = registry.acquired_at();
             let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
+                None,
                 &pending_conflict_pages,
                 &freed_pending_pages,
                 false,
@@ -39576,6 +39621,7 @@ impl Connection {
             let begin_seq = registry.get(session_id).map(|handle| handle.snapshot().high);
             let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
+                None,
                 &pending_conflict_pages,
                 &freed_pending_pages,
                 false,
@@ -77472,6 +77518,15 @@ impl Connection {
         leaf_budget: usize,
         reason: &'static str,
     ) -> Result<()> {
+        let detail = self
+            .vtab_instances
+            .borrow()
+            .get(&table_name.to_ascii_uppercase())
+            .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+            .map(|fts5| fts5.config().detail_mode())
+            .ok_or_else(|| {
+                FrankenError::function_error(format!("no such fts5 table: {table_name}"))
+            })?;
         let merged_segids: Vec<u32> = merged.iter().map(|segment| segment.segid).collect();
         // Allocated while the inputs are still in `structure`, so the new
         // segid is never one of `merged_segids`, whose `_data` and `%_idx`
@@ -77487,17 +77542,18 @@ impl Connection {
         // Collect the merged term-groups (lazy — reads only the plan's segments).
         let term_doclists = self
             .with_lazy_fts5_reader(table_name, async |reader| {
-                collect_merged_term_groups(reader, &sub_structure).await
+                collect_merged_term_groups_for_detail(reader, &sub_structure, detail).await
             })
             .await?;
 
-        let flush = encode_merged_segment(
+        let flush = encode_merged_segment_for_detail(
             term_doclists,
             &merged_segids,
             structure,
             level_index,
             new_segid,
             leaf_budget,
+            detail,
         )?;
 
         // Write the merged segment + updated structure, then delete the inputs'
@@ -77867,12 +77923,15 @@ impl Connection {
             return Ok(());
         }
         let key = table_name.to_ascii_uppercase();
-        let column_count = {
+        let (column_count, detail) = {
             let instances = self.vtab_instances.borrow();
             instances
                 .get(&key)
                 .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
-                .map_or(0, |fts5| fts5.columns().len())
+                .map(|fts5| (fts5.columns().len(), fts5.config().detail_mode()))
+                .ok_or_else(|| {
+                    FrankenError::function_error(format!("no such fts5 table: {table_name}"))
+                })?
         };
         self.with_lazy_fts5_reader(table_name, async |reader| {
             let Some(block) = reader.read_data_block(FTS5_STRUCTURE_ROWID).await? else {
@@ -77884,7 +77943,7 @@ impl Connection {
             }
             // Scanning every term of every segment decodes every leaf/doclist
             // (page-boundary-stitched), so a corrupt segment errors here.
-            collect_merged_term_groups(reader, &structure).await?;
+            collect_merged_term_groups_for_detail(reader, &structure, detail).await?;
             Ok(())
         })
         .await
@@ -84526,6 +84585,7 @@ impl Connection {
                         if is_concurrent_txn {
                             match self.plan_concurrent_commit_with_registry(
                                 registry,
+                                Some(&mut txn),
                                 &pending_conflict_pages,
                                 &freed_pending_pages,
                                 schema_change_boundary,
@@ -104702,6 +104762,7 @@ impl Connection {
     fn plan_concurrent_commit_with_registry<'a>(
         &self,
         registry: &mut ConcurrentRegistry,
+        wal_txn: Option<&mut TransactionKind>,
         pending_conflict_pages: &[PageNumber],
         freed_pending_pages: &[PageNumber],
         schema_change_boundary: bool,
@@ -104808,9 +104869,18 @@ impl Connection {
         // preparer directly — it still rejects base drift as `BusySnapshot`
         // and keeps the schema-staleness and conservative-surface checks
         // above — without routing through the LAB_UNSAFE audit gate.
-        let begin_time_serializable = registry
-            .get(session_id)
-            .is_none_or(|handle| handle.serializable());
+        // A process with no local contenders can elide its prepared read
+        // summary. Carry the live witnesses to WAL validation before that
+        // decision. The two synchronous probes only accept an unchanged
+        // WAL under WRITE and re-plan here with a transaction on fallback.
+        let begin_time_serializable = registry.get(session_id).is_none_or(|handle| {
+            if handle.serializable()
+                && let Some(txn) = wal_txn
+            {
+                txn.set_wal_serializable_reads(handle.read_set().iter().copied());
+            }
+            handle.serializable()
+        });
         let audit_hash = session_id ^ planned_commit_seq.get();
         let gate_skipped_ssi =
             begin_time_serializable && self.should_skip_ssi_validation(audit_hash);
@@ -105503,6 +105573,7 @@ impl Connection {
             {
                 let plan_ref = self.plan_concurrent_commit_with_registry(
                     registry,
+                    self.active_txn.borrow_mut().as_mut(),
                     &pending_conflict_pages,
                     &freed_pending_pages,
                     schema_cookie_to_publish.is_some(),
@@ -105622,6 +105693,7 @@ impl Connection {
                             if is_concurrent_txn {
                                 let plan_ref = self.plan_concurrent_commit_with_registry(
                                     &mut registry,
+                                    self.active_txn.borrow_mut().as_mut(),
                                     &pending_conflict_pages,
                                     &freed_pending_pages,
                                     schema_cookie_to_publish.is_some(),
@@ -135121,6 +135193,8 @@ impl Connection {
         // `main.t` and `aux.t` alias each other.
         let mut scanned_cache: HashMap<String, Vec<Vec<SqliteValue>>> = HashMap::new();
         let mut table_rows: Vec<Vec<Vec<SqliteValue>>> = Vec::with_capacity(table_sources.len());
+        #[cfg(feature = "ext-fts5")]
+        let mut fts5_aux_context = fts5_aux_context;
         // GH#527: keep only the columns the statement can name.
         let rowid_aliases: Vec<Option<usize>> = table_sources
             .iter()
@@ -135180,6 +135254,8 @@ impl Connection {
                             plan,
                             #[cfg(feature = "ext-fts5")]
                             select,
+                            #[cfg(feature = "ext-fts5")]
+                            &mut fts5_aux_context.missing,
                         )
                     })
                     .await?;
@@ -135282,6 +135358,12 @@ impl Connection {
                 )?);
             }
         }
+        // Direct and whole-row projections bypass the expression evaluator.
+        // Only stale external MATCH scans need to turn those shortcuts off.
+        #[cfg(feature = "ext-fts5")]
+        let has_missing_content = fts5_aux_context.missing.is_some();
+        #[cfg(not(feature = "ext-fts5"))]
+        let has_missing_content = false;
         let _fts5_aux_guard = if fts5_aux_context.is_empty() {
             None
         } else {
@@ -136248,7 +136330,7 @@ impl Connection {
                 ResultColumn::Expr {
                     expr: Expr::Column(col_ref, _),
                     ..
-                } if projection_bindings_guard.is_some()
+                } if !has_missing_content && projection_bindings_guard.is_some()
                     && (col_ref.table.is_some()
                         || current_join_using_column_projection(&col_ref.column).is_none()) =>
                 {
@@ -136296,7 +136378,7 @@ impl Connection {
         // the source row. Checking the first row's width avoids consuming
         // `combined` on narrower prefixes or rows with trailing hidden rowid
         // slots; checking every row keeps ragged inputs safe.
-        if lazy_distinct_state.is_none()
+        if !has_missing_content && lazy_distinct_state.is_none()
             && let Some(move_plan) = plan_join_projection_move(
                 columns,
                 &direct_slots,
@@ -136362,6 +136444,10 @@ impl Connection {
             {
                 match col {
                     ResultColumn::Star => {
+                        #[cfg(feature = "ext-fts5")]
+                        if has_missing_content {
+                            check_fts5_content_row(row, &col_map)?;
+                        }
                         for &i in &star_column_indices {
                             if let Some(v) = row.get(i) {
                                 values.push(join_star_column_value(
@@ -136377,6 +136463,10 @@ impl Connection {
                     // `tbl.*` reads each visible column raw, never the
                     // coalesced USING value (bd-4qvcr; see the expansion above).
                     ResultColumn::TableStar(_) => {
+                        #[cfg(feature = "ext-fts5")]
+                        if has_missing_content {
+                            check_fts5_content_row(row, &col_map)?;
+                        }
                         if let Some(indices) = table_star_indices.as_deref() {
                             for &idx in indices {
                                 values.push(row.get(idx).cloned().unwrap_or(SqliteValue::Null));
@@ -141559,6 +141649,19 @@ impl Connection {
                         })?;
                     fts5.apply_shadow_rows(&rows)
                 })?;
+                reloaded.insert_pending(table_key, &mut pending_instance)?;
+                continue;
+            }
+            // A vocabulary owns no shadow pages. xConnect recovered the
+            // source and projection from its arguments. Keep the instance
+            // so queries resolve the live source instead of opening page 0.
+            if self.invoke_live_vtab_callback("asAny", || {
+                Ok(pending_instance
+                    .instance()
+                    .as_any()
+                    .downcast_ref::<Fts5VocabTable>()
+                    .is_some())
+            })? {
                 reloaded.insert_pending(table_key, &mut pending_instance)?;
                 continue;
             }
@@ -212927,7 +213030,6 @@ fn build_join_scan_sql(source: &JoinTableSource) -> String {
 
 #[derive(Debug, Clone)]
 struct LiveVtabConstraintCandidate {
-    expr: Expr,
     constraint: IndexConstraint,
     value: SqliteValue,
     /// For a live FTS5 column-restricted `<col> MATCH <q>`, the restricted
@@ -212943,6 +213045,140 @@ struct LiveVtabScanPlan {
     idx_str: Option<String>,
     args: Vec<SqliteValue>,
     residual_where: Option<Expr>,
+}
+
+/// Fold only fixed operands. A bound can be evaluated again as a residual,
+/// so functions, the clock and subqueries must stay out of this shortcut.
+#[cfg(feature = "ext-fts5")]
+fn fts5_rowid_constant(expr: &Expr) -> Option<SqliteValue> {
+    match expr {
+        Expr::Literal(..) => try_fold_constant_value(expr),
+        Expr::BoundOuterValue { value, .. } => Some(value.clone()),
+        Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. }
+            if try_fold_constant_value(inner).is_some() => eval_join_expr(expr, &[], &[]).ok(),
+        Expr::BinaryOp {
+            op: BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply,
+            left, right, ..
+        } if try_fold_constant_value(left).is_some() && try_fold_constant_value(right).is_some() => {
+            eval_join_expr(expr, &[], &[]).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Stock FTS5 narrows its posting scan to inclusive integer rowid bounds.
+/// The SQL evaluator still enforces strict inequalities and the remaining
+/// predicates in order. Integer text participates, but real bounds do not.
+/// A declared column named "oid" can shadow the hidden rowid.
+#[cfg(feature = "ext-fts5")]
+fn constrain_fts5_external_hits(ids: &mut Vec<i64>, source: &JoinTableSource, predicate: &Expr) {
+    let bound = |expr: &Expr| match fts5_rowid_constant(expr)? {
+        SqliteValue::Integer(n) => Some(n),
+        SqliteValue::Text(text) => text.trim_ascii().parse::<i64>().ok(),
+        _ => None,
+    };
+    let hidden = |expr: &Expr| {
+        matches!(expr, Expr::Column(col, _) if source.hidden_rowid_projection.is_some()
+            && is_hidden_rowid_alias_name(&col.column)
+            && !source.col_names.iter().any(|name| name.eq_ignore_ascii_case(&col.column)))
+    };
+    let mut terms = Vec::new();
+    flatten_and_terms(predicate, &mut terms);
+    let (mut min, mut max) = (i64::MIN, i64::MAX);
+    for term in terms {
+        match term {
+            Expr::BinaryOp { left, op, right, .. } => {
+                let (op, value) = if hidden(left) {
+                    (direct_vtab_constraint_op(*op), bound(right))
+                } else if hidden(right) {
+                    (reverse_vtab_constraint_op(*op), bound(left))
+                } else {
+                    continue;
+                };
+                if let (Some(op), Some(value)) = (op, value) {
+                    if matches!(op, ConstraintOp::Eq | ConstraintOp::Gt | ConstraintOp::Ge) {
+                        min = min.max(value);
+                    }
+                    if matches!(op, ConstraintOp::Eq | ConstraintOp::Lt | ConstraintOp::Le) {
+                        max = max.min(value);
+                    }
+                }
+            }
+            Expr::Between { expr, low, high, not: false, .. } if hidden(expr) => {
+                if let Some(lower) = bound(low) {
+                    min = min.max(lower);
+                }
+                if let Some(upper) = bound(high) {
+                    max = max.min(upper);
+                }
+            }
+            Expr::In { expr, set: fsqlite_ast::InSet::List(list), not: false, .. } if hidden(expr) => {
+                // IN builds a set with rowid affinity, including integral
+                // reals. A NULL key can never select a row in this WHERE.
+                let keys = list.iter().try_fold(HashSet::new(), |mut keys, key| {
+                    let value = fts5_rowid_constant(key)?;
+                    if !value.is_null() {
+                        keys.insert(sqlite_value_exact_integer_join_key(&value)?);
+                    }
+                    Some(keys)
+                });
+                if let Some(keys) = keys {
+                    ids.retain(|id| keys.contains(id));
+                }
+            }
+            _ => {}
+        }
+    }
+    if min != i64::MIN || max != i64::MAX {
+        ids.retain(|id| (min..=max).contains(id));
+    }
+}
+
+/// A MATCH on a single external table can return hits with no backing row.
+/// Keep their SQL rowids alongside the scan, without changing the values
+/// returned for a real row whose indexed columns all happen to be NULL.
+#[cfg(feature = "ext-fts5")]
+#[derive(Debug)]
+struct Fts5MissingContent {
+    name: String,
+    label: String,
+    exists: bool,
+    ids: HashSet<i64>,
+}
+
+#[cfg(feature = "ext-fts5")]
+impl Fts5MissingContent {
+    fn check(&self, rowid: i64, auxiliary: bool) -> Result<()> {
+        if !self.ids.contains(&rowid) {
+            return Ok(());
+        }
+        if !self.exists {
+            return Err(FrankenError::NoSuchTable { name: format!("main.{}", self.name) });
+        }
+        // Auxiliary functions report the underlying error. A direct column
+        // read includes the first missing rowid and the table name.
+        if auxiliary {
+            return Err(FrankenError::function_error("database disk image is malformed"));
+        }
+        Err(FrankenError::function_error(format!(
+            "fts5: missing row {rowid} from content table 'main'.'{}'",
+            self.name.replace('\'', "''")
+        )))
+    }
+}
+
+/// Check the hit at the point of a column read. A CASE branch, filter or
+/// OFFSET can skip this column even when it occurs in the SELECT list.
+#[cfg(feature = "ext-fts5")]
+fn check_fts5_content_row(row: &[SqliteValue], col_map: &[(String, String, bool)]) -> Result<()> {
+    with_current_fts5_aux_context(|ctx| {
+        if let Some(missing) = ctx.and_then(|ctx| ctx.missing.as_deref())
+            && let Some(rowid) = current_fts5_rowid(&missing.label, row, col_map)
+        {
+            return missing.check(rowid, false);
+        }
+        Ok(())
+    })
 }
 
 /// A single-source MATCH can project and sort literal values and the hidden
@@ -213017,6 +213253,8 @@ fn live_vtab_honors_conflict_replace(instance: &dyn ErasedVtabInstance) -> bool 
 #[derive(Debug, Clone)]
 struct Fts5AuxTableContext {
     score_snapshot: Fts5ScoreSnapshot,
+    /// Reduced-detail or columnsize=0 indexes need the projected row text.
+    score_columns: Option<Vec<bool>>,
     /// The MATCH query's terms as plain strings, for snippet()/highlight()/auto-
     /// column resolution (which match against the projected row text).
     query_terms: Vec<String>,
@@ -213036,6 +213274,7 @@ struct Fts5AuxTableContext {
 #[derive(Debug, Clone, Default)]
 struct Fts5AuxContext {
     tables: HashMap<String, Fts5AuxTableContext>,
+    missing: Option<Arc<Fts5MissingContent>>,
 }
 
 #[cfg(not(feature = "ext-fts5"))]
@@ -213054,7 +213293,7 @@ impl Fts5AuxContext {
     }
 
     fn is_empty(&self) -> bool {
-        self.tables.is_empty()
+        self.tables.is_empty() && self.missing.is_none()
     }
 }
 
@@ -215887,7 +216126,6 @@ fn extract_live_vtab_constraint_candidate(
                 && let Some(constraint_op) = direct_vtab_constraint_op(*op)
             {
                 return Some(LiveVtabConstraintCandidate {
-                    expr: expr.clone(),
                     constraint: IndexConstraint {
                         column,
                         op: constraint_op,
@@ -215903,7 +216141,6 @@ fn extract_live_vtab_constraint_candidate(
                 && let Some(constraint_op) = reverse_vtab_constraint_op(*op)
             {
                 return Some(LiveVtabConstraintCandidate {
-                    expr: expr.clone(),
                     constraint: IndexConstraint {
                         column,
                         op: constraint_op,
@@ -215939,7 +216176,6 @@ fn extract_live_vtab_constraint_candidate(
                 return None;
             };
             Some(LiveVtabConstraintCandidate {
-                expr: expr.clone(),
                 constraint: IndexConstraint {
                     column,
                     op: ConstraintOp::Match,
@@ -216010,6 +216246,14 @@ fn maybe_filter_primary_join_rows(
     };
     if row_limit == Some(0) {
         return Ok(Vec::new());
+    }
+    // A stale single-source MATCH has no join to prune. Leave its filter
+    // to the WHERE truthiness evaluator below the scan. In a WHERE clause,
+    // NULL AND ... cannot pass, so reading a missing document on the right
+    // would raise an error that scalar three-valued evaluation cannot skip.
+    #[cfg(feature = "ext-fts5")]
+    if fts5_aux_context.is_some_and(|context| context.missing.is_some()) {
+        return Ok(row_data);
     }
 
     let mut filtered = Vec::with_capacity(row_limit.map_or(row_data.len(), |cap| row_data.len().min(cap)));
@@ -216438,11 +216682,15 @@ fn fts5_aux_bm25_score(
     table_ctx: &Fts5AuxTableContext,
     rowid: i64,
     weights: &[f64],
+    values: &[&SqliteValue],
 ) -> Result<f64> {
-    table_ctx
-        .score_snapshot
-        .bm25_score_for_terms_with_weights(rowid, &table_ctx.score_terms, weights)
-        .map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))
+    table_ctx.score_snapshot.bm25_for_projected_row(
+        rowid,
+        &table_ctx.score_terms,
+        weights,
+        table_ctx.score_columns.as_deref().unwrap_or_default(),
+        values,
+    ).map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -216492,8 +216740,11 @@ fn try_eval_fts5_rank_column(
             .rank_weights
             .clone()
             .unwrap_or_else(|| vec![1.0; table_ctx.column_count]);
+        let values = table_ctx.score_columns.as_ref().map(|_| {
+            current_fts5_visible_columns(&table_ctx.row_table_label, row, col_map)
+        });
         Ok(Some(SqliteValue::Float(fts5_aux_bm25_score(
-            table_ctx, rowid, &weights,
+            table_ctx, rowid, &weights, values.as_deref().unwrap_or_default(),
         )?)))
     })
 }
@@ -216595,6 +216846,11 @@ fn eval_fts5_aux_function(
                     "unable to use function {name} in the requested context"
                 ))
             })?;
+        if matches!(name, "highlight" | "snippet")
+            && let Some(missing) = &ctx.missing
+        {
+            missing.check(rowid, true)?;
+        }
         let visible_columns =
             current_fts5_visible_columns(&table_ctx.row_table_label, row, col_map);
 
@@ -216614,7 +216870,7 @@ fn eval_fts5_aux_function(
                     weights.push(weight);
                 }
                 Ok(SqliteValue::Float(fts5_aux_bm25_score(
-                    table_ctx, rowid, &weights,
+                    table_ctx, rowid, &weights, &visible_columns,
                 )?))
             }
             "highlight" => {
@@ -217495,6 +217751,10 @@ pub(crate) fn eval_join_expr(
                 return Ok(projection.value(row));
             }
             if let Ok(idx) = resolve_join_expr_column_index(col_ref, col_map) {
+                #[cfg(feature = "ext-fts5")]
+                if row.get(idx).is_some_and(SqliteValue::is_null) {
+                    check_fts5_content_row(row, col_map)?;
+                }
                 return Ok(row.get(idx).cloned().unwrap_or(SqliteValue::Null));
             }
             if let Some(rank) = try_eval_fts5_rank_column(col_ref, row, col_map)? {

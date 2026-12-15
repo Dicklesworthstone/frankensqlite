@@ -104,6 +104,183 @@ fn fts5_create_shadow_layout_uses_final_options() {
 }
 
 #[test]
+fn rowid_only_postings_survive_two_way_edits_and_automatic_merge() {
+    asupersync::test_utils::run_test(|| async {
+        for creator_is_stock in [true, false] {
+            for option in ["", ",prefix='2 3'"] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("membership.db");
+                let path = path.to_str().unwrap();
+                let create = format!("CREATE VIRTUAL TABLE d USING fts5(a,b,detail=none{option})");
+                let seed = "INSERT INTO d(rowid,a,b) VALUES
+                    (7,'anchor anchor','old'),(10,'anchor','side'),
+                    (140,'anchor','side'),(141,'side','anchor')";
+                if creator_is_stock {
+                    let conn = rusqlite::Connection::open(path).unwrap();
+                    conn.execute_batch(&create).unwrap();
+                    conn.execute_batch(seed).unwrap();
+                } else {
+                    let conn = Connection::open(path).await.unwrap();
+                    conn.execute(&create).await.unwrap();
+                    conn.execute(seed).await.unwrap();
+                    conn.close().await.unwrap();
+                }
+                let segments = "SELECT count(DISTINCT segid) FROM d_idx";
+                let stock = rusqlite::Connection::open(path).unwrap();
+                stock
+                    .execute_batch(
+                        "INSERT INTO d(d) VALUES('integrity-check');
+                         UPDATE d SET a='side',b='anchor' WHERE rowid=7;
+                         DELETE FROM d WHERE rowid=10;",
+                    )
+                    .unwrap();
+                assert_eq!(stock_count(&stock, segments), 3);
+                drop(stock);
+                let conn = Connection::open(path).await.unwrap();
+                conn.execute("INSERT INTO d(rowid,a,b) VALUES(400,'anchor','side')")
+                    .await
+                    .unwrap();
+                conn.close().await.unwrap();
+                let stock = rusqlite::Connection::open(path).unwrap();
+                assert_eq!(stock_count(&stock, segments), 1);
+                stock
+                    .execute_batch("INSERT INTO d(d) VALUES('integrity-check')")
+                    .unwrap();
+                let conn = Connection::open(path).await.unwrap();
+                for term in ["anchor", "an*", "anc*", "side", "old"] {
+                    let sql = format!("SELECT rowid FROM d WHERE d MATCH '{term}' ORDER BY rowid DESC");
+                    let expected: &[i64] = if term == "old" { &[] } else { &[400, 141, 140, 7] };
+                    let rows = conn.query(&sql).await.unwrap();
+                    let actual = rows
+                        .iter()
+                        .map(|row| row.values()[0].as_integer().unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, expected, "FrankenSQLite {sql}");
+                    let mut stmt = stock.prepare(&sql).unwrap();
+                    let actual = stmt
+                        .query_map([], |row| row.get::<_, i64>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    assert_eq!(actual, expected, "SQLite {sql}");
+                }
+                conn.close().await.unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn fts5_signed_rowids_survive_stock_reopen_and_compaction() {
+    asupersync::test_utils::run_test(|| async {
+        for detail in ["full", "none"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("signed.db");
+            let path = path.to_str().unwrap();
+            let stock = rusqlite::Connection::open(path).unwrap();
+            stock.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE d USING fts5(body, detail={detail}, prefix=2);
+                 INSERT INTO d(rowid,body) VALUES(-5,'anchor'),(-1,'anchor'),(0,'anchor'),(10,'anchor');"
+            )).unwrap();
+            drop(stock);
+            let conn = Connection::open(path).await.unwrap();
+            let query = "SELECT rowid FROM d WHERE d MATCH 'anchor' ORDER BY rowid";
+            let ids = conn.query(query).await.unwrap();
+            assert_eq!(ids.iter().map(|row| row.values()[0].as_integer().unwrap()).collect::<Vec<_>>(),
+                       [-5, -1, 0, 10]);
+            conn.execute("INSERT INTO d(rowid,body) VALUES(-12,'anchor'),(3,'anchor')")
+                .await.unwrap();
+            conn.execute("INSERT INTO d(d) VALUES('optimize')").await.unwrap();
+            conn.close().await.unwrap();
+            let stock = rusqlite::Connection::open(path).unwrap();
+            stock.execute_batch("INSERT INTO d(d) VALUES('integrity-check')").unwrap();
+            for sql in [query, "SELECT rowid FROM d WHERE d MATCH 'an*' ORDER BY rowid"] {
+                let actual = stock.prepare(sql).unwrap()
+                    .query_map([], |row| row.get::<_, i64>(0)).unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                assert_eq!(actual, [-12, -5, -1, 0, 3, 10], "{detail} {sql}");
+            }
+        }
+    });
+}
+
+#[test]
+fn column_membership_survives_stock_updates_and_franken_compaction() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("column.db");
+        let path = path.to_str().unwrap();
+        let stock = rusqlite::Connection::open(path).unwrap();
+        stock.execute_batch(
+            "CREATE VIRTUAL TABLE d USING fts5(a,b,c UNINDEXED,e,detail=column,prefix=2);
+             INSERT INTO d(rowid,a,b,e) VALUES(-4,'anchor anchor','anchor','ant'),(0,'other','anchor','anchor'),(5,'ant','end','anchor');"
+        ).unwrap();
+        drop(stock);
+        let conn = Connection::open(path).await.unwrap();
+        for (term, expected) in [("a:anchor",vec![-4]), ("b:an*",vec![-4,0]), ("e:anchor",vec![0,5])] {
+            let sql = format!("SELECT rowid FROM d WHERE d MATCH '{term}' ORDER BY rowid");
+            let ids = conn.query(&sql).await.unwrap();
+            assert_eq!(ids.iter().map(|row| row.values()[0].as_integer().unwrap()).collect::<Vec<_>>(),expected,"{term}");
+        }
+        conn.execute("UPDATE d SET a='other', e='anchor anchor' WHERE rowid=-4").await.unwrap();
+        conn.execute("DELETE FROM d WHERE rowid=0").await.unwrap();
+        conn.execute("INSERT INTO d(d) VALUES('optimize')").await.unwrap();
+        conn.close().await.unwrap();
+        let stock = rusqlite::Connection::open(path).unwrap();
+        stock.execute_batch("INSERT INTO d(d) VALUES('integrity-check');
+            CREATE VIRTUAL TABLE v USING fts5vocab(d,'instance');").unwrap();
+        let hits = stock.prepare("SELECT doc,col,offset FROM v WHERE term='anchor' ORDER BY doc,col").unwrap()
+            .query_map([],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(hits, [(-4, "b".to_owned(), None),(-4, "e".to_owned(), None),(5,"e".to_owned(),None)]);
+    });
+}
+
+#[test]
+fn reduced_detail_bm25_uses_indexed_columns_and_real_frequencies_after_reopen() {
+    asupersync::test_utils::run_test(|| async {
+        for options in ["detail=none", "detail=column", "detail=none,columnsize=0", "columnsize=0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scores.db");
+            let path = path.to_str().unwrap();
+            let fixture = format!(
+                "CREATE VIRTUAL TABLE d USING fts5(a,b,c UNINDEXED,{options});
+                 INSERT INTO d(rowid,a,b,c) VALUES
+                  (-4,'one','opal','opal opal'),(7,'opal opal opal','none','opal'),
+                  (10,'other','opal opal','opal'),(12,'other','other','opal');"
+            );
+            let stock = rusqlite::Connection::open(path).unwrap();
+            stock.execute_batch(&fixture).unwrap();
+            let fresh = Connection::open(":memory:").await.unwrap();
+            fresh.execute_batch(&fixture).await.unwrap();
+            let reopened = Connection::open(path).await.unwrap();
+            for term in ["opal", "opa*"] {
+                let sql = format!(
+                    "SELECT rowid, bm25(d,1,3), rank, bm25(d,0,0,1) FROM d WHERE d MATCH '{term}' ORDER BY rank, rowid"
+                );
+                let expected = stock.prepare(&sql).unwrap()
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?, row.get::<_, f64>(3)?)))
+                    .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                assert_eq!(expected.len(), 3);
+                for (source, conn) in [("fresh", &fresh), ("reopened", &reopened)] {
+                    let actual = conn.query(&sql).await.unwrap();
+                    assert_eq!(actual.len(), expected.len());
+                    for (row, &(id, score, rank, unindexed)) in actual.iter().zip(&expected) {
+                        assert_eq!(row.values()[0].as_integer(), Some(id), "{options} {source} {sql}");
+                        for (idx, value) in [(1, score), (2, rank), (3, unindexed)] {
+                            let got = row.values()[idx].as_float().unwrap();
+                            assert!((got-value).abs() < 1e-14, "{options} {source} {sql} row {id} column {idx} got {got} expected {value}");
+                        }
+                    }
+                }
+            }
+            fresh.close().await.unwrap();
+            reopened.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn fts5_shadow_collision_uses_final_columnsize() {
     asupersync::test_utils::run_test(|| async {
         let stock = rusqlite::Connection::open_in_memory().expect("open stock");
