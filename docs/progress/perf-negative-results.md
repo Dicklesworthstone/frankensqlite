@@ -162,6 +162,51 @@ facade, connection and WAL adapter changes add test coverage.
   See `logs/wal-cancel-order-*.log` and `logs/wal-trace-*.log` in the
   same workspace.
 
+## 2026-12-15 - KEPT (bd-c0bsc, explicit prepared INSERT, still 2.08 times stock)
+
+A prepared direct single-row insert in an explicit transaction was building
+a 1,216-byte fallback future for the autocommit retry loop. The blocking
+profile put 5.59% of cycles on the wrapper outside polling and 15.60% on
+dispatch. The test on the old code counted 513 entries on repeated writes.
+In fsqlite-core/src/connection.rs, use the outer poll's statement guard and
+the existing direct insert operation with its continuation. Keep opt-outs,
+statement savepoints, trace events, rollback and the validated schema check.
+A stale handle after CREATE INDEX exposed a separate schema-renewal fault.
+See d2e3c5f80 and 7c4f2e685. Repeated use must either reject the stale
+statement or execute the replacement that writes the new index.
+
+W = /data/projects/frankensqlite__gauntlet_workspace. See logs/p07-red-ext2,
+inline-traced-tests2 (230), inline-guard-joined-api (32), inline-debug-both2
+(both tracing settings), inline-traced-check3, inline-traced-clippy and
+inline-traced-fmt. These are local or RCH runs with Actions disabled.
+The original tracing guard failed under RUST_LOG=debug until the tests
+selected a subscriber inside the runtime and proved both dispatch paths.
+
+In W/artifacts/matrix/inline-joined-b-all, 7c4f2e685 and f70d82438
+ran together with stock 3.54.1 on Linux x86_64. Blocking executables
+fae5e09bbee8 and 7ecd99eaaee7, rustc 908501772, native release-perf
+ThinLTO with line tables and frame pointers. Nine repetitions of seven
+rounds for insert_txn gave p50/p95/p99 ns per row of 764/817/817 and
+652/677/677. Stock was 319/328/328 beside the candidate. Retired user
+instructions per row on separate replays were 7,419, 6,367 and 3,290.
+Parent/candidate A/A ranged 0.97 to 1.00. The earlier inline-joined-b
+had a 1.09 parent control. Indexed insert was 4,035 to 4,028 vs 736,
+rowid point 4,389 to 4,386 and indexed point 4,704 to 4,679. Every gate
+row still lost to stock. In the first isolated run p07-v1-b against
+f5e2f4e7d, insert_txn fell from 754 to 633 ns. Two large-row alarms
+cleared on p07-recheck1.
+
+The 121-case diagnostic verify-guard7 vs verify-inline had primary +0.4%,
+geometric mean -2.5% and p90 +2.1%. Concurrent writers +15.7% triggered
+a repeat. In six rotating runs of 40 samples, inline-recheck-writers gave
+a relative median of 0.955 against a parent twin of 1.049. No writer gain
+claimed. Probe C inline-joined-c had nine medians below stock, ten noisy
+controls and one median at or above stock. All numbers are diagnostic.
+
+Retry on the explicit path only with a new profile showing more avoidable
+per-row dispatch or storage work. Retain the indexed and wide controls.
+Autocommit, point reads and shared writers need their own proofs.
+
 ## 2026-12-15 - KEPT (bd-3jyou, INNER JOIN ON, the scrambled chain now seeks seven times per driver row)
 
 The order search in `fsqlite-vdbe/src/codegen.rs` can now use the conjuncts
