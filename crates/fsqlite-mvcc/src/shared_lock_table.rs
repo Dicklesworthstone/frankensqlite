@@ -2378,12 +2378,25 @@ mod tests {
         assert_eq!(table.try_acquire(7, 11), AcquireResult::Acquired);
 
         let capture_guard = crate::test_support::tracing_capture_guard();
-        let (result, logs) = with_tracing_capture(&capture_guard, || table.try_acquire(7, 22));
+        let (result, logs) = with_tracing_capture(&capture_guard, || {
+            // A peer without a subscriber can reach the conflict log site
+            // first, just as it does when libtest runs these tests in parallel.
+            let peer = std::thread::scope(|scope| {
+                scope.spawn(|| table.try_acquire(7, 33)).join().unwrap()
+            });
+            assert_eq!(peer, AcquireResult::Busy { holder: 11 });
+            table.try_acquire(7, 22)
+        });
         assert_eq!(result, AcquireResult::Busy { holder: 11 });
-        assert!(logs.contains("lock_intent=\"exclusive\""));
-        assert!(logs.contains("requester_txn_id=22"));
-        assert!(logs.contains("holder_txn_id=11"));
-        assert!(logs.contains("page_number=7"));
+        assert!(
+            logs.lines().any(|line| {
+                line.contains("lock_intent=\"exclusive\"")
+                    && line.contains("requester_txn_id=22")
+                    && line.contains("holder_txn_id=11")
+                    && line.contains("page_number=7")
+            }),
+            "missing conflict event for requester 22 and holder 11: {logs}"
+        );
     }
 
     #[test]

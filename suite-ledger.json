@@ -1,0 +1,52 @@
+{
+  "optional_tier": {
+    "command": "cargo test --locked -p fsqlite-e2e --test cross_engine_ondisk_format_probe -- --ignored --show-output --format pretty",
+    "runs_when": "Every Unix run of scripts/verify_wal_journal_parity.sh. Its disk_interop stage also requires both summaries to show nonempty fixtures and zero divergences.",
+    "review_by": "2027-02-01"
+  },
+  "scope": "These two pre-existing diagnostics are optional for plain Cargo and mandatory for the WAL parity script. Other ignored tests and release requirements retain their classifications in tests/regression_baseline.json.",
+  "entries": [
+    {
+      "match": "crates/fsqlite-cli/src/main.rs::tests::test_statement_complete_answers_as_it_did_when_it_kept_every_word",
+      "action": "keep",
+      "reason": "Checks all 1118480 trigger and statement sequences against the older word-collecting implementation."
+    },
+    {
+      "match": "crates/fsqlite-cli/src/main.rs::tests::test_pending_input_scan_calls_a_statement_lone_only_where_the_reader_returns_it_whole",
+      "action": "keep",
+      "reason": "Exercises 813615 input sequences and checks the reader returns the same slice."
+    },
+    {
+      "match": "crates/fsqlite-cli/src/main.rs::tests::test_lone_plain_statement_scan_agrees_with_the_state_scan_wherever_it_answers",
+      "action": "keep",
+      "reason": "Compares the quick and complete scans on 1118480 spaced and 69904 unspaced inputs."
+    },
+    {
+      "match": "crates/fsqlite-cli/tests/gh442_vacuum_into_idle_peer.rs::*",
+      "action": "keep",
+      "reason": "Exercises live readers across process boundaries, including a snapshot older than the copy."
+    },
+    {
+      "match": "crates/fsqlite-cli/tests/gh424_startup.rs::*",
+      "action": "keep",
+      "reason": "Detects process stalls before the shell has finished startup or consumed EOF."
+    },
+    {
+      "match": "crates/fsqlite-cli/tests/transaction_interop.rs::*",
+      "action": "keep",
+      "reason": "Reads the effects of real shell transactions, crash recovery, search and dump through independently opened files."
+    }
+  ],
+  "renamed_tests": [
+    {
+      "before": "crates/fsqlite-mvcc/src/lifecycle.rs::test_snapshot_read_span_and_metrics",
+      "after": "crates/fsqlite-mvcc/src/lifecycle.rs::test_snapshot_read_event_and_metrics",
+      "reason": "Require the actual deferred snapshot event, page contents and metrics. The former span warning appeared even in a single isolated run."
+    },
+    {
+      "before": "crates/fsqlite-harness/tests/bd_2yqp6_2_5_oracle_preflight_doctor.rs::oracle_preflight_doctor_tests_are_unix_only",
+      "after": "crates/fsqlite-harness/tests/bd_2yqp6_2_5_oracle_preflight_doctor.rs::doctor_reports_self_comparison_even_when_the_oracle_is_missing",
+      "reason": "The empty non-Unix body now has portable assertions. The separate missing-binary case also runs on every platform."
+    }
+  ]
+}

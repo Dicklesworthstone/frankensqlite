@@ -1,0 +1,181 @@
+{
+  "purpose": "Let applications share a SQLite database across concurrent Rust writers while retaining SQL results, durability and interoperability with SQLite.",
+  "sources": [
+    "README.md and AGENTS.md",
+    "docs/planning/STATE_OF_THE_CODEBASE_AND_NEXT_STEPS.md and the 2026-12-15 reality check",
+    "Owner review requested 2026-12-15, unconfirmed"
+  ],
+  "accepted": [
+    "crates/fsqlite-core/src/connection.rs: Explicit file paths select a native pager. The separate memory branches, byte import and unit test connections do not supply these files. The pending matches are AST traversal work lists.",
+    "crates/fsqlite-pager/src/pager.rs: The memory shortcut requires both a memory VFS and its special path. The file-backed runs use native I/O. The pending variables hold real outstanding work.",
+    "crates/fsqlite-vdbe/src/codegen.rs: The SQL compiler emits bytecode for the engine. A separate full-file pattern scan found no substitution sites.",
+    "crates/fsqlite-vdbe/src/engine.rs: claim_write_conflict_page matches existing mock and memory transactions in a separate arm. The native file paths here cannot select that arm. The remaining memory matches are error text and tests.",
+    "crates/fsqlite-core/benches/prepared_cache_hot_paths.rs: Standalone benchmark. Its private in-memory connection is never shared with the shell.",
+    "crates/fsqlite-core/benches/rowid_eq_aggregate_bench.rs: Only the separate aggregate benchmark opens this connection.",
+    "crates/fsqlite-core/src/bench_test.rs: Standalone main outside the core library module tree.",
+    "crates/fsqlite-core/tests/deep_scalar_subquery_nesting.rs: Separate integration executable with a private database.",
+    "crates/fsqlite-core/tests/native_stack_main_thread.rs: Separate stack test executable.",
+    "crates/fsqlite-e2e/benches/concurrent_write_bench.rs: Independent benchmark target with its own connection.",
+    "crates/fsqlite-e2e/benches/e2e_bench.rs: These memory databases exist only inside the benchmark executable.",
+    "crates/fsqlite-e2e/benches/large_txn_bench.rs: Standalone Criterion target.",
+    "crates/fsqlite-e2e/benches/mixed_oltp_bench.rs: Separate benchmark executable.",
+    "crates/fsqlite-e2e/benches/operation_baseline_bench.rs: Separate benchmark executable.",
+    "crates/fsqlite-e2e/benches/read_heavy_bench.rs: Separate benchmark executable.",
+    "crates/fsqlite-e2e/benches/write_throughput_bench.rs: Separate benchmark executable.",
+    "crates/fsqlite-e2e/src/bin/bridge_overhead_bench.rs: The flows never launch the bridge benchmark.",
+    "crates/fsqlite-e2e/src/bin/microbatch_bench.rs: Only this benchmark binary creates its private memory database.",
+    "crates/fsqlite-e2e/src/bin/param_tax_controls.rs: Standalone parameter measurement program.",
+    "crates/fsqlite-harness/src/fts5_baseline.rs: The CLI writes its own file-backed index and does not call the harness baseline generator.",
+    "crates/fsqlite-vdbe/benches/pipeline_stages.rs: Independent VM benchmark.",
+    "tests/artifacts/perf/issue-533-20261105/stage-probe/stage_probe.rs: Historical source artifact outside Cargo targets."
+  ],
+  "manual_fault_checks": {
+    "date": "2026-12-15",
+    "build": "Linux x86_64. The ten CLI process tests ran against the normal shell, the signed v0.6.0 shell, isolated product faults based on df4e2e390 and a rebuilt clean shell. Only scoped search failed against the release. B10 and B11 exercised the public Rust package built from source.",
+    "release_sha256": "d23841ad0c9c5374b4db296df4a3a70316560cb08eb54ce30c74725671029c91",
+    "method": "For B1 through B9, two isolated runs observed each listed fault marker in the child process and a failed assertion. Two further runs of all ten default CLI process tests detected each fault. The clean shell passed all ten before and after. B10 and B11 each ran twice through the complete three-test public Rust target, with the marker in the failing test output. All three passed on restoration.",
+    "B1": "Dispatch COMMIT as ROLLBACK. SQLite read old values and recovery found no committed frame.",
+    "B2": "Acknowledge UPDATE without executing it. Staged reads returned old values and search missed the edited title.",
+    "B3": "Acknowledge DELETE without executing it. The search still returned row 11.",
+    "B4": "Omit the final COMMIT from .dump. The SQLite restore left a transaction open.",
+    "B5": "Skip the first row of each dumped table. The restored join was empty.",
+    "B6": "Skip VACUUM INTO. The destination lacked the source table.",
+    "B7": "Suppress the integrity check output. The copy check lacked the expected ok row.",
+    "B8": "Commit before a SELECT in an active transaction. The peer saw 92 instead of 95, recovery saw 0 instead of 77 and SQLite read a cancelled pickup.",
+    "B9": "Report success for SQL errors. The conflict and constraint checks saw exit 0.",
+    "B10": "Keep stale statement metadata after reprepare. The held query still returned two columns after ALTER added the third.",
+    "B11": "Discard rows on the first query after reprepare. The held query had the right columns and no rows."
+  },
+  "flows": [
+    {
+      "id": "writers",
+      "name": "Commit independent writes while a competing transaction is open",
+      "priority": "critical",
+      "door": "Two native connections to one WAL database using plain BEGIN",
+      "real_inputs": "Disjoint updates and competing changes to the same record",
+      "effects": "Independent commits survive reopening, while a conflicting writer cannot overwrite another commit.",
+      "tests": [
+        {
+          "id": "crates/fsqlite-cli/tests/transaction_interop.rs::overlapping_writers_preserve_disjoint_commits_and_reject_stale_commit",
+          "read_on": "2026-12-15",
+          "proof": {"breaks": ["B1", "B2", "B8", "B9"], "caught": ["B1", "B2", "B8", "B9"]}
+        },
+        {"id": "crates/fsqlite-e2e/tests/concurrent_writer_mvcc_oracle_e2e.rs::observed_disjoint_writer_overlap_for_certificate"},
+        {"id": "crates/fsqlite-e2e/tests/concurrent_writer_mvcc_oracle_e2e.rs::overlapping_same_page_writer_conflict_preserves_winner"}
+      ],
+      "gap": "Covers a specific two-process history. Fairness under sustained contention needs separate measurement."
+    },
+    {
+      "id": "recovery",
+      "name": "Recover acknowledged commits after process death",
+      "priority": "critical",
+      "door": "File-backed shell process and a fresh reader",
+      "real_inputs": "A committed transaction followed by unfinished writes in the same process",
+      "effects": "The new reader recovers the committed quantity from the WAL and discards the staged quantity. SQLite sees the same rows and reports clean integrity.",
+      "tests": [
+        {
+          "id": "crates/fsqlite-cli/tests/transaction_interop.rs::killed_writer_recovers_only_the_committed_wal_transaction",
+          "read_on": "2026-12-15",
+          "proof": {"breaks": ["B1", "B2", "B8"], "caught": ["B1", "B2", "B8"]}
+        },
+        {"id": "crates/fsqlite-cli/src/main.rs::tests::test_shell_shutdown_checkpoints_commits_and_rolls_back_open_writes_uo4uk", "not_real": ["Graceful shell shutdown does not exercise process death."]}
+      ],
+      "gap": "Process death with a live WAL covers one crash boundary. Power loss needs separate fault injection."
+    },
+    {
+      "id": "exchange",
+      "name": "Change a SQLite database and return it to SQLite",
+      "priority": "critical",
+      "door": "Stock SQLite, the fsqlite executable and an independent SQLite reader",
+      "real_inputs": "Indexed records, rejected writes and a committed transaction",
+      "effects": "Rows, types, index lookups and integrity agree in both engines.",
+      "tests": [
+        {
+          "id": "crates/fsqlite-cli/tests/transaction_interop.rs::sqlite_reads_indexed_edits_but_no_partial_failed_transaction",
+          "read_on": "2026-12-15",
+          "proof": {"breaks": ["B1", "B2", "B8", "B9"], "caught": ["B1", "B2", "B8", "B9"]}
+        },
+        {"id": "crates/fsqlite-cli/tests/gh424_startup.rs::file_backed_write_then_read_exits_promptly"}
+      ],
+      "gap": "The direct round trip covers the bundled SQLite version and the default page size."
+    },
+    {
+      "id": "prepare",
+      "name": "Reuse a prepared query across a schema change",
+      "priority": "important",
+      "door": "Rust Connection and held Statement",
+      "real_inputs": "An ALTER TABLE performed locally and from a second connection",
+      "effects": "The next execution returns the columns and values observed by SQLite.",
+      "tests": [
+        {
+          "id": "crates/fsqlite/tests/bd_w9s20_held_statement_reprepare_oracle.rs::blocking_held_select_star_reprepares_after_cross_and_same_conn_alter",
+          "not_real": ["This test exercises the public Rust library built from source. It has yet to run against the distributed package."],
+          "proof": {"breaks": ["B10", "B11"], "caught": ["B10", "B11"]},
+          "accepted": ["crates/fsqlite/tests/bd_w9s20_held_statement_reprepare_oracle.rs: The two file-backed engines compare held statements after both local and cross-connection DDL. An additional same-connection variant uses separate in-memory databases without supplying either file."]
+        }
+      ],
+      "gap": "Both source faults are caught. The packaged Rust library needs the same client check."
+    },
+    {
+      "id": "search",
+      "name": "Maintain a searchable document index across edits",
+      "priority": "important",
+      "door": "SQL CREATE VIRTUAL TABLE, MATCH and ranking",
+      "real_inputs": "Multi-column FTS5 documents, replacements and deletions",
+      "effects": "After reopen only matching documents appear in the intended order and columns.",
+      "tests": [
+        {
+          "id": "crates/fsqlite-cli/tests/transaction_interop.rs::scoped_search_after_edits_preserves_ranking_and_markup",
+          "not_real": ["Source and SQLite agree, but the shipped v0.6.0 shell failed the title-only markup check."],
+          "proof": {"breaks": ["B2", "B3"], "caught": ["B2", "B3"]}
+        },
+        {"id": "crates/fsqlite/tests/fts5_update_idx_shadow_repro.rs::frankensqlite_written_fts5_is_canonical_to_stock_sqlite"}
+      ],
+      "gap": "The v0.6.0 Linux release highlights matches outside the selected column. Verify the next packaged shell."
+    },
+    {
+      "id": "copy",
+      "name": "Make a usable online copy while a reader pins the WAL",
+      "priority": "important",
+      "door": "VACUUM INTO on an open database",
+      "real_inputs": "A read snapshot and a commit newer than the snapshot",
+      "effects": "The destination includes the latest commit and passes an integrity check.",
+      "tests": [
+        {
+          "id": "crates/fsqlite-cli/tests/gh442_vacuum_into_idle_peer.rs::vacuum_into_reads_through_a_wal_a_reading_peer_pins",
+          "read_on": "2026-12-15",
+          "proof": {"breaks": ["B6", "B7"], "caught": ["B6", "B7"]}
+        },
+        {"id": "crates/fsqlite-cli/tests/gh442_vacuum_into_idle_peer.rs::gh442_vacuum_into_succeeds_beside_idle_peer_process"}
+      ],
+      "gap": "Checks a pinned reader on Unix. Interrupted copies and disk exhaustion are outside this case."
+    },
+    {
+      "id": "dump",
+      "name": "Transfer data using the shell's SQL dump",
+      "priority": "important",
+      "door": "Pipe .dump output into a new database",
+      "real_inputs": "Text with quotes and embedded control bytes, NULL and binary values",
+      "effects": "Restored bytes and storage classes match the input.",
+      "tests": [
+        {
+          "id": "crates/fsqlite-cli/tests/transaction_interop.rs::dump_restores_typed_delivery_notes_in_sqlite",
+          "read_on": "2026-12-15",
+          "proof": {"breaks": ["B4", "B5"], "caught": ["B4", "B5"]}
+        },
+        {"id": "crates/fsqlite-cli/src/main.rs::tests::test_dump_restores_exact_text_bytes_in_stock_and_fsqlite", "not_real": ["The test calls the shell in process."]}
+      ],
+      "gap": "Covers a complete SQL dump. Filtered dumps and virtual tables need separate cases."
+    },
+    {
+      "id": "bindings",
+      "name": "Attach a native application to the engine",
+      "priority": "important",
+      "door": "The distributed C ABI",
+      "real_inputs": "Prepare a statement, bind typed values, step and reset",
+      "effects": "The host obtains the expected rows and error codes through the linked library.",
+      "tests": [{"id": "crates/fsqlite-c-api/src/lib.rs::tests::test_bind_blob_and_zeroblob", "not_real": ["This case calls the in-crate functions directly without linking a separate native application."]}],
+      "gap": "The source-built shared library passed an external client check. The in-crate case alone cannot certify the packaged library or browser bindings."
+    }
+  ]
+}

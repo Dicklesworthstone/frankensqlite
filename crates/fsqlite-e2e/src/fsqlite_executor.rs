@@ -3585,8 +3585,10 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("execution-lane-fallback.db");
+        // A single-use, unhinted CTE over a table now flattens (bd-3kwf5).
+        // Require the materialization whose denial this case must observe.
         let oplog = execution_lane_test_oplog(
-            "WITH selected AS (SELECT value FROM lane_probe) SELECT value FROM selected;",
+            "WITH selected AS MATERIALIZED (SELECT value FROM lane_probe) SELECT value FROM selected;",
         );
         let config = FsqliteExecConfig {
             max_busy_retries: 2,
@@ -3645,7 +3647,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("execution-lane-allowed-fallback.db");
         let oplog = execution_lane_test_oplog(
-            "WITH selected AS (SELECT value FROM lane_probe) SELECT value FROM selected;",
+            "WITH selected AS MATERIALIZED (SELECT value FROM lane_probe) SELECT value FROM selected;",
         );
         let config = FsqliteExecConfig {
             pragmas: vec!["PRAGMA fsqlite.parity_cert=OFF;".to_owned()],
@@ -3914,15 +3916,11 @@ mod tests {
             "{snapshot:?}"
         );
         assert_eq!(snapshot.prepared_insert_fast_lane_hits, 1, "{snapshot:?}");
-        // The measured window binds the pager publication once, at the
-        // explicit BEGIN. Since 06751f418 (bd-w4pr1.7) the explicit COMMIT,
-        // alone in its window, advances the memdb mirror to its own commit,
-        // so the statement after it (PRAGMA fsqlite.conflict_stats) no longer
-        // reloads the mirror from the pager, which was a second bind. Setup's
-        // two binds (the open's reload and the CREATE TABLE's autocommit
-        // begin) must not leak in either.
+        // As in the core explicit-BEGIN test (bd-w4pr1.7), the WAL transaction
+        // supplies the snapshot. COMMIT advances the mirror itself. Any
+        // connection-level publication refresh here would include setup work.
         assert_eq!(
-            snapshot.pager_publication_refreshes, 1,
+            snapshot.pager_publication_refreshes, 0,
             "setup SQL should not leak into measured connection counters: {snapshot:?}"
         );
     }
@@ -4323,6 +4321,10 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("wal-commit-path-profile.db");
+        // Keep a peer transaction on this file for the whole measurement.
+        // A sole writer can bypass the group committer and its histograms.
+        let peer = open_connection(&db_path).unwrap();
+        crate::block_on(peer.execute("BEGIN")).unwrap();
         let oplog = preset_commutative_inserts_disjoint_keys("wal-commit-path", 29, 1, 8);
         let config = FsqliteExecConfig {
             collect_hot_path_profile: true,
@@ -4331,6 +4333,7 @@ mod tests {
         };
 
         let report = run_oplog_fsqlite(&db_path, &oplog, &config).unwrap();
+        crate::block_on(peer.execute("ROLLBACK")).unwrap();
         let profile = report
             .hot_path_profile
             .expect("collect_hot_path_profile should populate report");

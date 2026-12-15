@@ -20200,10 +20200,9 @@ impl Connection {
     /// Open an existing database read-only, explicitly allowing reconstruction
     /// of its derived WAL index under the native recovery locks.
     ///
-    /// [`Self::open_schema_only`] rebuilds only an existing SHM index that was
-    /// never initialized (GH#528). This may also modify the SHM sidecar when
-    /// its publication is missing, invalid, or belongs to an older WAL
-    /// generation. It does not authorize database/WAL writes, checkpoints,
+    /// A plain [`Self::open_schema_only`] first attacher can also rebuild a
+    /// missing, invalid or stale SHM index when no peer is attached (bd-tv006).
+    /// Recovery does not authorize database/WAL writes, checkpoints,
     /// rollback-journal recovery, or SQL writes. A live conflicting owner
     /// causes a retryable error rather than forced recovery.
     pub async fn open_schema_only_with_wal_index_recovery(path: impl Into<String>) -> Result<Self> {
@@ -20406,9 +20405,9 @@ impl Connection {
         // other connections commit, and a failed attempt has already closed
         // its connection.
         //
-        // A read-only open never performs WAL-index recovery, so its
-        // BusyRecovery for a stale index lasts until some writer or explicit
-        // recovery runs. Waiting out the 30 s bootstrap floor there only
+        // A read-only first attacher can rebuild a stale index. When
+        // recovery is blocked by a peer and the read-only open returns
+        // BusyRecovery, waiting out the 30 s bootstrap floor here only
         // delays the refusal its caller retries on its own budget (cass GH#477
         // strict probes: 0.4.7 took ~30 s per open instead of failing fast).
         if writable {
@@ -267218,7 +267217,8 @@ mod tests {
                         SqliteValue::Text("codex".into()),
                         SqliteValue::Text("/ws/one".into()),
                         SqliteValue::Text("/tmp/a.jsonl".into()),
-                        SqliteValue::Text("100".into()),
+                        // FTS5 UNINDEXED preserves the source storage class.
+                        SqliteValue::Integer(100),
                     ],
                     vec![
                         SqliteValue::Integer(12),
@@ -267227,7 +267227,7 @@ mod tests {
                         SqliteValue::Text("claude".into()),
                         SqliteValue::Text("".into()),
                         SqliteValue::Text("/tmp/b.jsonl".into()),
-                        SqliteValue::Text("200".into()),
+                        SqliteValue::Integer(200),
                     ],
                 ],
             );

@@ -15,6 +15,7 @@
 //!
 //! `#[ignore]` by default; run with:
 //!   cargo test -p fsqlite-e2e --test cross_engine_ondisk_format_probe -- --ignored --nocapture
+//! The WAL parity script also runs both probes and requires clean summaries.
 
 use std::path::Path;
 
@@ -58,7 +59,13 @@ async fn frank_write(
             .map_err(|e| format!("stmt `{s}`: {e}"))?;
     }
     // Fold the WAL back into the main database so a plain reader sees everything.
-    let _ = conn.query("PRAGMA wal_checkpoint(TRUNCATE);").await;
+    let checkpoint = conn
+        .query("PRAGMA wal_checkpoint(TRUNCATE);")
+        .await
+        .map_err(|e| format!("checkpoint: {e}"))?;
+    if checkpoint.first().and_then(|row| row.values().first()) != Some(&SqliteValue::Integer(0)) {
+        return Err("checkpoint did not complete".to_owned());
+    }
     conn.close().await.map_err(|e| format!("close: {e}"))?;
     Ok(())
 }
@@ -79,16 +86,31 @@ fn stock_write(
         conn.execute_batch(s)
             .map_err(|e| format!("stmt `{s}`: {e}"))?;
     }
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .map_err(|e| format!("checkpoint: {e}"))?;
+    if busy != 0 {
+        return Err(format!("checkpoint busy: {busy}"));
+    }
     Ok(())
 }
 
 /// With stock C SQLite: integrity_check string + sorted rows of `verify`.
-fn stock_read(path: &Path, verify: &str) -> (String, Result<Vec<String>, String>) {
-    let conn = match rusqlite::Connection::open(path) {
+fn stock_read(path: &Path, page_size: u32, verify: &str) -> (String, Result<Vec<String>, String>) {
+    let conn = match rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
         Ok(c) => c,
         Err(e) => return (format!("open-err: {e}"), Err(format!("open: {e}"))),
     };
+    let actual = conn.query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0));
+    if !matches!(actual, Ok(size) if size == page_size) {
+        return (
+            "unexpected page size".to_owned(),
+            Err(format!("expected {page_size} bytes, got {actual:?}")),
+        );
+    }
     let integ: String = conn
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap_or_else(|e| format!("integ-err: {e}"));
@@ -151,7 +173,9 @@ async fn frank_read(path: &Path, verify: &str) -> Result<Vec<String>, String> {
         }
         Err(e) => Err(e.to_string()),
     };
-    conn.close_without_checkpoint().await.ok();
+    conn.close_without_checkpoint()
+        .await
+        .map_err(|e| format!("close: {e}"))?;
     out
 }
 
@@ -306,7 +330,12 @@ fn cross_engine_ondisk_format_probe() {
                 diverged += 1;
                 continue;
             }
-            let (st_integ, st_rows) = stock_read(&stock_db, verify);
+            let (st_integ, st_rows) = stock_read(&stock_db, page_size, verify);
+            if st_integ != "ok" || !st_rows.as_ref().is_ok_and(|rows| !rows.is_empty()) {
+                println!("FIXTURE-BROKEN [{name}] integrity={st_integ}, rows={st_rows:?}");
+                diverged += 1;
+                continue;
+            }
 
             // Frank writes the same fixture.
             match frank_write(&frank_db, page_size, jmode, stmts).await {
@@ -319,8 +348,8 @@ fn cross_engine_ondisk_format_probe() {
             }
 
             // (1) Can stock C SQLite read the file frank wrote?
-            let (fr_integ, fr_rows) = stock_read(&frank_db, verify);
-            if !fr_integ.starts_with("ok") {
+            let (fr_integ, fr_rows) = stock_read(&frank_db, page_size, verify);
+            if fr_integ != "ok" {
                 println!(
                     "FRANK-FILE-INTEGRITY [{name}] stock integrity_check on frank file: {fr_integ}"
                 );
@@ -338,10 +367,6 @@ fn cross_engine_ondisk_format_probe() {
                     diverged += 1;
                 }
                 _ => {}
-            }
-            // Sanity: stock baseline integrity must itself be ok (else fixture is broken).
-            if !st_integ.starts_with("ok") {
-                println!("FIXTURE-BROKEN [{name}] stock-own integrity_check: {st_integ}");
             }
 
             // (2) Can frank read the file stock wrote (reverse direction)?
@@ -433,8 +458,10 @@ fn cross_engine_uncheckpointed_wal_probe() {
             }
             let wal = dir.path().join(format!("{name}.db-wal"));
             let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+            let main_only = dir.path().join(format!("{name}-without-wal.db"));
+            std::fs::copy(&db, &main_only).expect("copy main database without sidecars");
             // Stock reads the frank main db + must replay frank's -wal sidecar.
-            let (integ, rows) = stock_read(&db, verify);
+            let (integ, rows) = stock_read(&db, 4096, verify);
             // Baseline: same data written by stock WAL-no-checkpoint, read by a
             // fresh stock reader. Keep the writer connection ALIVE during the read
             // so its -wal is not checkpointed (a fresh reader must replay it).
@@ -448,9 +475,21 @@ fn cross_engine_uncheckpointed_wal_probe() {
             for s in stmts {
                 writer.execute_batch(s).unwrap();
             }
-            let (_st_integ, st_rows) = stock_read(&stock_db, verify);
+            let (st_integ, st_rows) = stock_read(&stock_db, 4096, verify);
             drop(writer);
             println!("[{name}] frank -wal size={wal_len} bytes; stock-on-frank integ={integ}");
+            if st_integ != "ok" || !st_rows.as_ref().is_ok_and(|rows| !rows.is_empty()) {
+                println!("WAL-FIXTURE-BROKEN [{name}] integrity={st_integ}, rows={st_rows:?}");
+                diverged += 1;
+                continue;
+            }
+            // A checkpointed main file could return the expected rows even if
+            // SQLite ignored every WAL frame. Check the independent control.
+            let (_, without_wal) = stock_read(&main_only, 4096, verify);
+            if integ != "ok" || wal_len < 32 + 24 + 4096 || without_wal == st_rows {
+                println!("WAL-REPLAY-UNPROVEN [{name}] main-only rows={without_wal:?}");
+                diverged += 1;
+            }
             match (&rows, &st_rows) {
                 (Ok(a), Ok(b)) if a != b => {
                     println!(

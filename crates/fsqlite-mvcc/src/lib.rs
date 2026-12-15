@@ -81,6 +81,12 @@ mod test_support {
     static TRACING_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 
     pub struct TracingCaptureGuard {
+        // With a single registered dispatch, tracing-core 0.1.36 consults
+        // the registering thread's default subscriber for a new callsite.
+        // An unrelated thread can then cache "never" for our event. Keep
+        // two dispatches alive during capture so both interests are queried.
+        // The silent dispatch is never installed on any thread.
+        _silent: tracing::Dispatch,
         _lock: MutexGuard<'static, ()>,
     }
 
@@ -88,7 +94,10 @@ mod test_support {
         let lock = TRACING_CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        TracingCaptureGuard { _lock: lock }
+        TracingCaptureGuard {
+            _silent: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()),
+            _lock: lock,
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 [inert_contract_pointer]
 schema_version = "fsqlite.inert_contract_pointer.v1"
 canonical_path = "docs/contracts/corpus_manifest.toml"
-canonical_sha256 = "1be2a6be550dbca036f108cd066c1ee93fe44a38ccfd1cdd661c66d25e20d755"
+canonical_sha256 = "166f7911c7bd1cd7756a921895bcdf49ac873dcba026993913d4bae6ddd5d16f"
 disposition = "historical_payload_inert; docs/contracts path is the sole authority"
 legacy_payload = '''
 # Corpus Manifest v1.0.0

@@ -453,13 +453,13 @@ disposition = "Canonical docs/contracts path is live; root duplicate is divergen
 [[contract_authority]]
 logical_name = "corpus_manifest"
 canonical_path = "docs/contracts/corpus_manifest.toml"
-canonical_sha256 = "1be2a6be550dbca036f108cd066c1ee93fe44a38ccfd1cdd661c66d25e20d755"
+canonical_sha256 = "166f7911c7bd1cd7756a921895bcdf49ac873dcba026993913d4bae6ddd5d16f"
 root_duplicate_path = "corpus_manifest.toml"
-root_duplicate_sha256 = "dccfe18d16b6751c8d3c6567c37c1521bd44311f556481897b2dbc2f1cfac58c"
+root_duplicate_sha256 = "dd8efdfda9b6e6af340553577d618b4ed1c21e8015f6bc92399d4bcfc7769f08"
 authority_owner = "crates/fsqlite-harness/src/fixture_root_contract.rs::DEFAULT_FIXTURE_ROOT_MANIFEST_PATH"
 handoff_bead = "bd-turso-test-adaptation-zu081.18"
 live_root_consumers = []
-disposition = "Canonical docs/contracts path is live and has a different fixture content hash; root duplicate must be made inert or removed only with explicit user permission."
+disposition = "The root pointer pins the canonical corpus manifest under docs/contracts. Its historical payload is inert."
 
 [[contract_authority.root_reference]]
 path = "crates/fsqlite-harness/src/feature_coverage_dashboard.rs"

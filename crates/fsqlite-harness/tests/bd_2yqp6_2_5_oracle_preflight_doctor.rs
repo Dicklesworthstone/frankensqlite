@@ -4,7 +4,9 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
 use fsqlite_harness::differential_v2::TARGET_SQLITE_VERSION;
@@ -160,7 +162,6 @@ min_entries = 1
     manifest_path
 }
 
-#[cfg(unix)]
 fn base_config(workspace_root: &Path, sqlite_binary: PathBuf) -> DoctorConfig {
     let mut config = DoctorConfig::new(workspace_root.to_path_buf());
     config.fixture_manifest_path = workspace_root.join("corpus_manifest.toml");
@@ -199,7 +200,6 @@ fn doctor_reports_green_for_ready_configuration() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn doctor_classifies_missing_binary_as_red_with_remediation_command() {
     let workspace = TempDir::new().expect("temp workspace");
@@ -275,8 +275,32 @@ fn doctor_classifies_stale_manifest_as_yellow_non_certifying() {
     );
 }
 
-#[cfg(not(unix))]
+// Neither check needs a shell script or Unix executable permissions. Reporting
+// just the missing binary would conceal an independent wiring error.
 #[test]
-fn oracle_preflight_doctor_tests_are_unix_only() {
-    // The fake sqlite3 script helper uses unix executable permissions.
+fn doctor_reports_self_comparison_even_when_the_oracle_is_missing() {
+    let workspace = TempDir::new().expect("temp workspace");
+    write_fixture(workspace.path());
+    write_manifest(workspace.path());
+    let mut config = base_config(workspace.path(), workspace.path().join("missing-sqlite3"));
+    config
+        .expected_reference_identity
+        .clone_from(&config.expected_subject_identity);
+
+    let report = run_oracle_preflight_doctor(&config);
+    assert_eq!(report.outcome, DoctorOutcome::Red);
+    assert!(!report.certifying);
+    assert!(report.checks.oracle_binary_path.is_none());
+    for class in [
+        RemediationClass::MissingBinary,
+        RemediationClass::SelfCompareRisk,
+    ] {
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.remediation_class == class && finding.outcome == DoctorOutcome::Red
+            }),
+            "missing {class:?} in {:?}",
+            report.findings
+        );
+    }
 }

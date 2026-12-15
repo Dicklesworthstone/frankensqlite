@@ -627,17 +627,17 @@ mod tests {
         assert_eq!(depth(&derived), 301);
         // Measured on a small thread: the walk itself uses a work list.
         let sql = format!("SELECT {};", nested(999, "(SELECT ", "7"));
-        let measured = std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let parsed = std::thread::scope(|scope| {
-                    scope.spawn(|| select(&sql)).join().expect("parse thread")
-                });
-                select_nesting_depth(&parsed)
-            })
-            .expect("spawn")
-            .join()
-            .expect("measure thread");
+        // Keep both parsing and recursive AST destruction on the caller's
+        // stack. Only the depth walk is supposed to fit in 256 KiB.
+        let parsed = select(&sql);
+        let measured = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn_scoped(scope, || select_nesting_depth(&parsed))
+                .expect("spawn")
+                .join()
+                .expect("measure thread")
+        });
         assert_eq!(measured, 1000);
     }
 

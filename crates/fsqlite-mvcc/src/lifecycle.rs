@@ -2999,7 +2999,7 @@ mod tests {
     }
 
     #[test]
-    fn test_snapshot_read_span_and_metrics() {
+    fn test_snapshot_read_event_and_metrics() {
         // Production gates the snapshot-read histogram + active-snapshots
         // gauge off (bc4fa6b5 + this commit); flip both on for this test
         // so `versions_traversed_*` and `fsqlite_mvcc_active_snapshots`
@@ -3017,23 +3017,18 @@ mod tests {
         let capture_guard = crate::test_support::tracing_capture_guard();
         let (read, logs) =
             with_tracing_capture(&capture_guard, || m.read_page(&mut reader, pgno).unwrap());
-        assert!(read.is_some());
+        assert_eq!(read.unwrap().as_bytes(), test_data(0xA5).as_bytes());
 
         let after = crate::observability::mvcc_snapshot_metrics_snapshot();
         assert!(after.versions_traversed_samples > before.versions_traversed_samples);
         assert!(after.versions_traversed_sum > before.versions_traversed_sum);
         assert!(after.fsqlite_mvcc_active_snapshots >= 1);
-        // Tracing span name verification — best-effort under parallel
-        // execution.  Thread-local subscriber dispatch can be interfered
-        // with by concurrent tests, so we treat the tracing assertions as
-        // diagnostic rather than hard-fail.  The metrics assertions above
-        // are the authoritative check that the snapshot_read code path ran.
-        if !logs.contains("snapshot_read") {
-            eprintln!(
-                "[WARN] tracing capture missed 'snapshot_read' span \
-                 (parallel test interference); metrics validation passed"
-            );
-        }
+        assert!(
+            logs.contains("deferred snapshot established on read")
+                && logs.contains("snapshot_high=")
+                && logs.contains("txn_id="),
+            "missing deferred snapshot event: {logs}"
+        );
 
         m.abort(&mut reader);
     }
@@ -7269,21 +7264,12 @@ mod tests {
             assert!(a + b >= 0, "global invariant must hold (a={a}, b={b})");
         });
 
-        // Log assertions guard observability.  The tracing callsite interest
-        // cache is process-global and can race with concurrent tests' calls to
-        // `with_default`, causing specific callsites to be incorrectly cached
-        // as "never interested."  We only assert on log content when the capture
-        // actually received output from the concurrent commit path (indicated by
-        // t1's "concurrent commit succeeded" message reaching the buffer).
-        // The functional assertions above (BusySnapshot return, global invariant)
-        // are the authoritative correctness proof regardless.
-        if logs.contains("concurrent commit succeeded") {
-            assert!(
-                logs.contains("SSI abort: dangerous structure detected"),
-                "expected abort log; logs={logs}"
-            );
-            assert!(logs.contains("conn_id="), "expected conn_id in logs");
-        }
+        assert!(logs.contains("concurrent commit succeeded"), "{logs}");
+        assert!(
+            logs.contains("SSI abort: dangerous structure detected"),
+            "expected abort log: {logs}"
+        );
+        assert!(logs.contains("conn_id="), "expected conn_id in logs");
     }
 
     #[test]
@@ -7327,14 +7313,12 @@ mod tests {
             );
         });
 
-        // Guard log assertions on capture working (see comment in the SSI test).
-        if logs.contains("concurrent commit succeeded") {
-            assert!(
-                logs.contains("PRAGMA fsqlite.serializable changed"),
-                "expected PRAGMA log; logs={logs}"
-            );
-            assert!(logs.contains("conn_id="), "expected conn_id in logs");
-        }
+        assert!(logs.contains("concurrent commit succeeded"), "{logs}");
+        assert!(
+            logs.contains("PRAGMA fsqlite.serializable changed"),
+            "expected PRAGMA log: {logs}"
+        );
+        assert!(logs.contains("conn_id="), "expected conn_id in logs");
     }
 
     #[test]

@@ -6233,6 +6233,39 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
         last_significant == Some(b';') && !in_trigger
     }
 
+    // Visit every nonempty sequence in increasing length, with the last
+    // position varying fastest. Keep one buffer for the millions of inputs.
+    fn visit_sequences(
+        pieces: &[&str],
+        joiner: &str,
+        longest: usize,
+        mut check: impl FnMut(&str, &str),
+    ) {
+        fn extend(
+            text: &mut String,
+            pieces: &[&str],
+            joiner: &str,
+            remaining: usize,
+            check: &mut impl FnMut(&str, &str),
+        ) {
+            let prefix = text.len();
+            for &piece in pieces {
+                text.push_str(piece);
+                if remaining == 1 {
+                    check(text, piece);
+                } else {
+                    text.push_str(joiner);
+                    extend(text, pieces, joiner, remaining - 1, check);
+                }
+                text.truncate(prefix);
+            }
+        }
+        let mut text = String::new();
+        for length in 1..=longest {
+            extend(&mut text, pieces, joiner, length, &mut check);
+        }
+    }
+
     #[test]
     fn test_statement_complete_answers_as_it_did_when_it_kept_every_word() {
         // Every sequence of up to five of these pieces, joined by spaces: the
@@ -6260,34 +6293,14 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
         let mut compared = 0_u32;
         let mut complete = 0_u32;
         let mut open_trigger_with_last_semicolon = 0_u32;
-        let mut indices = Vec::new();
-        for length in 1..=5 {
-            indices.clear();
-            indices.resize(length, 0_usize);
-            loop {
-                let text = indices
-                    .iter()
-                    .map(|&index| PIECES[index])
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let expected = statement_complete_keeping_words(&text);
-                assert_eq!(statement_complete(&text), expected, "{text:?}");
-                compared += 1;
-                complete += u32::from(expected);
-                // What a reader that ignored triggers would have got wrong:
-                // the text ends in a semicolon that counts, inside a trigger.
-                open_trigger_with_last_semicolon +=
-                    u32::from(!expected && indices.last().is_some_and(|&last| PIECES[last] == ";"));
-                let Some(position) = indices.iter().rposition(|&index| index + 1 < PIECES.len())
-                else {
-                    break;
-                };
-                indices[position] += 1;
-                for index in &mut indices[position + 1..] {
-                    *index = 0;
-                }
-            }
-        }
+        visit_sequences(&PIECES, " ", 5, |text, last| {
+            let expected = statement_complete_keeping_words(text);
+            assert_eq!(statement_complete(text), expected, "{text:?}");
+            compared += 1;
+            complete += u32::from(expected);
+            // A reader that ignored triggers would end the statement here.
+            open_trigger_with_last_semicolon += u32::from(!expected && last == ";");
+        });
         assert_eq!(compared, 16 + 16 * 16 + 16 * 16 * 16 + 65_536 + 1_048_576);
         assert!(complete > 50_000, "{complete}");
         assert!(
@@ -6334,40 +6347,25 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
             "'a--b'", "'a''b'", "\"q\"", "-- c\n", "/* c */", "\u{e9}",
         ];
         let mut called_lone = 0_u32;
-        let mut indices = Vec::new();
-        for length in 1..=5 {
-            indices.clear();
-            indices.resize(length, 0_usize);
-            loop {
-                let text = indices
-                    .iter()
-                    .map(|&index| PIECES[index])
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let scan = scan_pending_input(&text);
-                assert_eq!(
-                    scan.complete,
-                    statement_complete_keeping_words(&text),
-                    "{text:?}"
-                );
-                if scan.lone_plain_statement {
-                    // The read loop hands the trimmed text to the engine as
-                    // the statement; the reader must name that same slice.
-                    let trimmed = text.trim();
-                    assert!(!trimmed.contains('"'), "{text:?}");
-                    assert_eq!(lone_plain_statement(trimmed), Some(trimmed), "{text:?}");
-                    called_lone += 1;
-                }
-                let Some(position) = indices.iter().rposition(|&index| index + 1 < PIECES.len())
-                else {
-                    break;
-                };
-                indices[position] += 1;
-                for index in &mut indices[position + 1..] {
-                    *index = 0;
-                }
+        let mut compared = 0_u32;
+        visit_sequences(&PIECES, " ", 5, |text, _| {
+            let scan = scan_pending_input(text);
+            assert_eq!(
+                scan.complete,
+                statement_complete_keeping_words(text),
+                "{text:?}"
+            );
+            compared += 1;
+            if scan.lone_plain_statement {
+                // The read loop hands the trimmed text to the engine as
+                // the statement; the reader must name that same slice.
+                let trimmed = text.trim();
+                assert!(!trimmed.contains('"'), "{text:?}");
+                assert_eq!(lone_plain_statement(trimmed), Some(trimmed), "{text:?}");
+                called_lone += 1;
             }
-        }
+        });
+        assert_eq!(compared, 15 + 225 + 3_375 + 50_625 + 759_375);
         assert!(called_lone > 4_000, "{called_lone}");
 
         for lone in [
@@ -6421,34 +6419,18 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
             "'", "\"q\"", "[a]", "-- c\n", "\u{e9}",
         ];
         let mut answered = 0_u32;
-        let mut indices = Vec::new();
-        for (joiner, longest) in [(" ", 5), ("", 4)] {
-            for length in 1..=longest {
-                indices.clear();
-                indices.resize(length, 0_usize);
-                loop {
-                    let text = indices
-                        .iter()
-                        .map(|&index| PIECES[index])
-                        .collect::<Vec<_>>()
-                        .join(joiner);
-                    let full = scan_pending_input_by_states(&text);
-                    if let Some(quick) = lone_plain_statement_scan(text.as_bytes()) {
-                        assert_eq!(quick, full, "{text:?}");
-                        answered += 1;
-                    }
-                    assert_eq!(scan_pending_input(&text), full, "{text:?}");
-                    let Some(position) =
-                        indices.iter().rposition(|&index| index + 1 < PIECES.len())
-                    else {
-                        break;
-                    };
-                    indices[position] += 1;
-                    for index in &mut indices[position + 1..] {
-                        *index = 0;
-                    }
+        for (joiner, longest, count) in [(" ", 5, 1_118_480), ("", 4, 69_904)] {
+            let mut compared = 0_u32;
+            visit_sequences(&PIECES, joiner, longest, |text, _| {
+                let full = scan_pending_input_by_states(text);
+                if let Some(quick) = lone_plain_statement_scan(text.as_bytes()) {
+                    assert_eq!(quick, full, "{text:?}");
+                    answered += 1;
                 }
-            }
+                assert_eq!(scan_pending_input(text), full, "{text:?}");
+                compared += 1;
+            });
+            assert_eq!(compared, count, "joiner {joiner:?}");
         }
         assert!(answered > 1_000, "{answered}");
 

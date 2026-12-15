@@ -2256,8 +2256,8 @@ impl AsyncConnection {
     /// derived WAL-index recovery under the native recovery locks.
     ///
     /// Database/WAL writes, checkpoints, and rollback-journal recovery remain
-    /// forbidden. The ordinary readonly constructors retain their strict
-    /// refusal behavior when SHM needs recovery.
+    /// forbidden. A plain read-only first attacher can also rebuild a
+    /// stale index when no peer is attached (bd-tv006).
     pub fn open_schema_only_with_wal_index_recovery_sync(
         path: impl Into<String>,
     ) -> Result<Self, FrankenError> {
@@ -7357,46 +7357,72 @@ mod tests {
 
     #[cfg(all(feature = "native", unix))]
     fn owner_stale_generation_fixture(path: &std::path::Path, header_only: bool) {
-        let script = r"
-import pathlib, shutil, sqlite3, sys
-p = sys.argv[1]
-seed = p + '.seed'
-c = sqlite3.connect(seed)
-c.executescript('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(n INTEGER); INSERT INTO t VALUES(10);')
-old = pathlib.Path(seed + '-shm').read_bytes()
-c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
-c.execute('INSERT INTO t VALUES(20)')
-c.commit()
-current = pathlib.Path(seed + '-shm').read_bytes()
-assert old[32:40] != current[32:40]
-if sys.argv[2] == 'header-only':
-    checkpoint = c.execute('PRAGMA wal_checkpoint(FULL)').fetchone()
-    assert checkpoint[0] == 0 and checkpoint[1] == checkpoint[2]
-shutil.copyfile(seed, p)
-wal = pathlib.Path(seed + '-wal').read_bytes()
-pathlib.Path(p + '-wal').write_bytes(wal[:32] if sys.argv[2] == 'header-only' else wal)
-pathlib.Path(p + '-shm').write_bytes(old)
-c.close()
-";
-        let output = std::process::Command::new("python3")
-            .args(["-c", script])
-            .arg(path)
-            .arg(if header_only { "header-only" } else { "frames" })
-            .output()
-            .expect("Python sqlite3 creates two real WAL generations");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        use std::fs;
+
+        let seed = path.with_extension("seed");
+        let writer = rusqlite::Connection::open(&seed).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t(n INTEGER); INSERT INTO t VALUES(10);",
+            )
+            .unwrap();
+        let old = fs::read(path.with_extension("seed-shm")).unwrap();
+        let checkpoint = |sql| {
+            let (busy, frames, copied): (i64, i64, i64) = writer
+                .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap();
+            assert_eq!(busy, 0);
+            assert_eq!(frames, copied);
+        };
+        checkpoint("PRAGMA wal_checkpoint(TRUNCATE)");
+        writer.execute_batch("INSERT INTO t VALUES(20)").unwrap();
+        let current = fs::read(path.with_extension("seed-shm")).unwrap();
+        assert_ne!(old[32..40], current[32..40], "WAL salts must change");
+        if header_only {
+            checkpoint("PRAGMA wal_checkpoint(FULL)");
+        }
+        let main = fs::read(seed).unwrap();
+        let wal = fs::read(path.with_extension("seed-wal")).unwrap();
+        assert!(wal.len() > 32, "missing second generation");
+        let wal = if header_only { &wal[..32] } else { &wal[..] };
+        drop(writer);
+
+        // Give the engines identical copies of the old index and newer WAL.
+        // A read-only first attacher can rebuild SHM without changing the WAL.
+        let reference = path.with_extension("reference");
+        for db in [path, reference.as_path()] {
+            for (suffix, contents) in [("", main.as_slice()), ("-wal", wal), ("-shm", &old)] {
+                let mut file = db.as_os_str().to_owned();
+                file.push(suffix);
+                fs::write(file, contents).unwrap();
+            }
+        }
+        let stock = rusqlite::Connection::open_with_flags(
+            &reference,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let sum: i64 = stock
+            .query_row("SELECT sum(n) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sum, 30);
+        stock.close().unwrap();
+        assert_ne!(fs::read(path.with_extension("reference-shm")).unwrap(), old);
+        assert_eq!(fs::read(reference).unwrap(), main);
+        assert_eq!(fs::read(path.with_extension("reference-wal")).unwrap(), wal);
     }
 
     #[cfg(all(feature = "native", unix))]
     #[test]
     fn cass_gh477_owner_recovers_stale_wal_index_without_primary_writes() {
         let directory = tempfile::tempdir().unwrap();
-        for header_only in [false, true] {
-            let path = directory.path().join(format!("owner-{header_only}.db"));
+        // Give each opener an independent stale index. Opening the ordinary
+        // reader first on the owner's fixture would repair it before the test.
+        for (header_only, owner) in [(false, false), (false, true), (true, false), (true, true)] {
+            let path = directory
+                .path()
+                .join(format!("owner-{header_only}-{owner}.db"));
             owner_stale_generation_fixture(&path, header_only);
             let fingerprint = |suffix: &str| {
                 let mut file = path.as_os_str().to_owned();
@@ -7412,19 +7438,35 @@ c.close()
             let shm_before = fingerprint("-shm");
             if header_only {
                 assert_eq!(wal_before.0.len(), 32);
+            } else if !owner {
+                // A reader explicitly denied SHM writes must see the newer
+                // generation without changing even the derived index.
+                let mut env = ConnectionEnv::default();
+                env.set_readonly_shm(true);
+                let mut private =
+                    AsyncConnection::open_schema_only_with_env_sync(path.to_str().unwrap(), env)
+                        .expect("open with a private WAL index");
+                let rows = private.query_sync("SELECT sum(n) FROM t").unwrap();
+                assert_eq!(
+                    rows.first().and_then(|row| row.get(0)),
+                    Some(&SqliteValue::Integer(30))
+                );
+                private.close_without_checkpoint_sync().unwrap();
+                assert_eq!(fingerprint("-shm"), shm_before);
             }
             let started = std::time::Instant::now();
-            let strict = AsyncConnection::open_with_flags_sync(
-                path.to_str().unwrap(),
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-            );
+            let mut connection = if owner {
+                AsyncConnection::open_schema_only_with_wal_index_recovery_sync(
+                    path.to_str().unwrap(),
+                )
+            } else {
+                AsyncConnection::open_with_flags_sync(
+                    path.to_str().unwrap(),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+            }
+            .unwrap_or_else(|error| panic!("first attacher on {}: {error}", path.display()));
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
-            assert!(matches!(strict, Err(FrankenError::BusyRecovery)));
-            assert_eq!(fingerprint("-shm"), shm_before);
-            let mut connection = AsyncConnection::open_schema_only_with_wal_index_recovery_sync(
-                path.to_str().unwrap(),
-            )
-            .expect("dedicated owner repairs only the derived index");
             let rows = connection.query_sync("SELECT sum(n) FROM t").unwrap();
             assert_eq!(
                 rows.first().and_then(|row| row.get(0)),
