@@ -1,6 +1,6 @@
-//! Miscellaneous extensions: generate_series, decimal, uuid (§14.7).
+//! Miscellaneous extensions: generate_series, decimal, uuid, ieee754 (§14.7).
 //!
-//! Provides three independent extension families:
+//! Provides four independent extension families:
 //!
 //! 1. **generate_series(START \[, STOP [, STEP]])**: virtual table that
 //!    generates a sequence of integers, commonly used in joins and CTEs.
@@ -12,6 +12,8 @@
 //! 3. **UUID generation**: `uuid()` generates random UUID v4 strings;
 //!    `uuid_str` and `uuid_blob` turn a UUID given as text or as a 16-byte
 //!    blob into its string or blob form, and return NULL for anything else.
+//!
+//! 4. **IEEE 754** decomposition, composition and binary64 bit conversions.
 
 mod decimal_ext;
 mod series_scan;
@@ -817,6 +819,168 @@ impl ScalarFunction for UuidBlobFunc {
     }
 }
 
+// ── IEEE 754 binary64 inspection ─────────────────────────────────────
+
+#[derive(Clone, Copy)]
+enum Ieee754 {
+    Describe,
+    Compose,
+    Mantissa,
+    Exponent,
+    ToBlob,
+    FromBlob,
+    ToInt,
+    FromInt,
+    Increment,
+}
+
+fn binary64_blob(value: &SqliteValue) -> Option<f64> {
+    let SqliteValue::Blob(bytes) = value else {
+        return None;
+    };
+    Some(f64::from_be_bytes(bytes.as_ref().try_into().ok()?))
+}
+
+fn sql_binary64(value: f64) -> SqliteValue {
+    if value.is_nan() {
+        SqliteValue::Null
+    } else {
+        SqliteValue::Float(value)
+    }
+}
+
+/// The shell removes powers of two only while the exponent is negative.
+/// In particular 12.0 is represented by (12, 0), not (3, 2).
+fn binary64_parts(value: f64) -> (i64, i64) {
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            (-1, -3071)
+        } else {
+            (0, -1075)
+        };
+    }
+    // An eight-byte input can contain a NaN payload. The inspection functions
+    // see its signed exponent word even though returning NaN as REAL yields NULL.
+    let negative = value < 0.0;
+    let magnitude = if negative { -value } else { value };
+    let bits = i64::from_ne_bytes(magnitude.to_ne_bytes());
+    let encoded = bits >> 52;
+    let mut mantissa = bits & ((1_i64 << 52) - 1);
+    let mut exponent = if encoded == 0 {
+        -1074
+    } else {
+        mantissa |= 1_i64 << 52;
+        encoded - 1075
+    };
+    if exponent < 0 {
+        let shift = i64::from(mantissa.trailing_zeros()).min(-exponent);
+        mantissa >>= shift;
+        exponent += shift;
+    }
+    (if negative { -mantissa } else { mantissa }, exponent)
+}
+
+/// Assemble the exponent and fraction directly. Multiplying by powi would
+/// round wide integers and underflow before scaling subnormal significands.
+fn binary64_compose(mantissa: i64, exponent: i64) -> SqliteValue {
+    let Some(magnitude) = mantissa.checked_abs() else {
+        return SqliteValue::Null;
+    };
+    let sign = if mantissa < 0 { 1_u64 << 63 } else { 0 };
+    let magnitude = magnitude.unsigned_abs();
+    let bits = if magnitude == 0 {
+        // SQLite 3.52 shortcuts zero only for exponents strictly between
+        // -1000 and 1000. Outside this range it encodes the biased exponent.
+        if (-999..=999).contains(&exponent) {
+            0
+        } else {
+            exponent.saturating_add(1075).clamp(0, 2047).unsigned_abs() << 52
+        }
+    } else {
+        let top = magnitude.ilog2();
+        let normalized = if top > 52 {
+            magnitude >> (top - 52)
+        } else {
+            magnitude << (52 - top)
+        };
+        let biased = exponent.saturating_add(i64::from(top) + 1023);
+        if biased <= 0 {
+            normalized >> (1 - biased).min(63)
+        } else {
+            (biased.min(2047).unsigned_abs() << 52) | (normalized & ((1_u64 << 52) - 1))
+        }
+    };
+    sql_binary64(f64::from_bits(sign | bits))
+}
+
+impl ScalarFunction for Ieee754 {
+    fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
+        if i32::try_from(args.len()) != Ok(self.num_args()) {
+            return Err(FrankenError::function_error(format!(
+                "wrong number of arguments to function {}()",
+                self.name()
+            )));
+        }
+        let x = &args[0];
+        Ok(match self {
+            Self::Describe | Self::Mantissa | Self::Exponent => {
+                let (m, e) = binary64_parts(binary64_blob(x).unwrap_or_else(|| x.to_float()));
+                match self {
+                    Self::Mantissa => SqliteValue::Integer(m),
+                    Self::Exponent => SqliteValue::Integer(e),
+                    _ => SqliteValue::Text(SmallText::from_string(format!("ieee754({m},{e})"))),
+                }
+            }
+            Self::Compose => binary64_compose(x.to_integer(), args[1].to_integer()),
+            Self::ToBlob => match x {
+                SqliteValue::Integer(_) | SqliteValue::Float(_) => {
+                    SqliteValue::Blob(Arc::from(x.to_float().to_be_bytes()))
+                }
+                _ => SqliteValue::Null,
+            },
+            Self::FromBlob => binary64_blob(x).map_or(SqliteValue::Null, sql_binary64),
+            Self::ToInt => match x {
+                SqliteValue::Float(f) => SqliteValue::Integer(i64::from_ne_bytes(f.to_ne_bytes())),
+                _ => SqliteValue::Null,
+            },
+            Self::FromInt => match x {
+                SqliteValue::Integer(i) => sql_binary64(f64::from_ne_bytes(i.to_ne_bytes())),
+                _ => SqliteValue::Null,
+            },
+            Self::Increment => sql_binary64(f64::from_bits(
+                x.to_float()
+                    .to_bits()
+                    .wrapping_add_signed(args[1].to_integer()),
+            )),
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Describe | Self::Compose => "ieee754",
+            Self::Mantissa => "ieee754_mantissa",
+            Self::Exponent => "ieee754_exponent",
+            Self::ToBlob => "ieee754_to_blob",
+            Self::FromBlob => "ieee754_from_blob",
+            Self::ToInt => "ieee754_to_int",
+            Self::FromInt => "ieee754_from_int",
+            Self::Increment => "ieee754_inc",
+        }
+    }
+
+    fn num_args(&self) -> i32 {
+        match self {
+            Self::Compose | Self::Increment => 2,
+            _ => 1,
+        }
+    }
+
+    fn is_deterministic(&self) -> bool {
+        // The reference extension excludes these functions from expression indexes.
+        false
+    }
+}
+
 // ══════════════════════════════════════════════════════════════════════
 // Registration
 // ══════════════════════════════════════════════════════════════════════
@@ -833,6 +997,19 @@ pub fn register_misc_scalars(registry: &mut FunctionRegistry) {
     registry.register_scalar(UuidFunc);
     registry.register_scalar(UuidStrFunc);
     registry.register_scalar(UuidBlobFunc);
+    for function in [
+        Ieee754::Describe,
+        Ieee754::Compose,
+        Ieee754::Mantissa,
+        Ieee754::Exponent,
+        Ieee754::ToBlob,
+        Ieee754::FromBlob,
+        Ieee754::ToInt,
+        Ieee754::FromInt,
+        Ieee754::Increment,
+    ] {
+        registry.register_scalar(function);
+    }
 }
 
 /// Register all miscellaneous collation sequences (`decimal`).
@@ -1254,6 +1431,109 @@ mod tests {
     }
 
     // ── registration ─────────────────────────────────────────────────
+
+    #[test]
+    fn ieee754_binary_round_trips_and_extremes() {
+        use SqliteValue::{Float, Integer, Null};
+        let mut registry = FunctionRegistry::new();
+        register_misc_scalars(&mut registry);
+        let sql = |name, args: &[SqliteValue]| {
+            let f = registry
+                .find_scalar(name, i32::try_from(args.len()).unwrap())
+                .unwrap();
+            assert!(!f.is_deterministic());
+            f.invoke(args).unwrap()
+        };
+        for bits in [
+            0,
+            1,
+            2,
+            (1 << 52) - 1,
+            1 << 52,
+            0x3ff0_0000_0000_0001,
+            12.0_f64.to_bits(),
+            f64::MAX.to_bits(),
+            f64::INFINITY.to_bits(),
+        ] {
+            for word in [bits, bits | (1 << 63)] {
+                let number = Float(f64::from_bits(word));
+                let blob = SqliteValue::Blob(Arc::from(word.to_be_bytes()));
+                let int = Integer(i64::from_ne_bytes(word.to_ne_bytes()));
+                let input = std::slice::from_ref(&number);
+                assert_eq!(sql("ieee754_to_blob", input), blob);
+                assert_eq!(sql("ieee754_to_int", input), int);
+                let parts = [
+                    sql("ieee754_mantissa", input),
+                    sql("ieee754_exponent", input),
+                ];
+                for actual in [
+                    sql("ieee754_from_blob", &[blob]),
+                    sql("ieee754_from_int", &[int]),
+                    sql("ieee754", &parts),
+                ] {
+                    assert!(
+                        matches!(actual, Float(value) if value.to_bits() == word),
+                        "{word:x} {parts:?} {actual:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            sql("ieee754", &[Null]),
+            SqliteValue::Text("ieee754(0,-1075)".into())
+        );
+        assert_eq!(
+            sql("ieee754", &[Float(-0.0)]),
+            SqliteValue::Text("ieee754(-1,-3071)".into())
+        );
+        assert_eq!(
+            sql("ieee754", &[Integer(12)]),
+            SqliteValue::Text("ieee754(12,0)".into())
+        );
+        assert_eq!(
+            sql("ieee754", &[Integer(3), Integer(-1075)]),
+            Float(f64::from_bits(1))
+        );
+        assert_eq!(sql("ieee754", &[Integer(1), Integer(i64::MIN)]), Float(0.0));
+        assert_eq!(
+            sql("ieee754", &[Integer(1), Integer(i64::MAX)]),
+            Float(f64::INFINITY)
+        );
+        assert_eq!(sql("ieee754", &[Integer(i64::MIN), Integer(0)]), Null);
+        assert_eq!(
+            sql("ieee754_inc", &[Float(-1.0), Integer(1)]),
+            Float(f64::from_bits((-1_f64).to_bits() + 1))
+        );
+        assert_eq!(sql("ieee754_inc", &[Float(0.0), Integer(-1)]), Null);
+        assert_eq!(sql("ieee754_from_int", &[Float(1.0)]), Null);
+        assert_eq!(sql("ieee754_to_int", &[Integer(1)]), Null);
+        assert_eq!(
+            sql("ieee754_from_blob", &[SqliteValue::Blob(Arc::from([0; 7]))]),
+            Null
+        );
+        assert_eq!(
+            sql(
+                "ieee754_from_blob",
+                &[SqliteValue::Blob(Arc::from(f64::NAN.to_be_bytes()))]
+            ),
+            Null
+        );
+        assert_eq!(
+            sql("ieee754_to_blob", &[SqliteValue::Text("1".into())]),
+            Null
+        );
+        for args in [&[][..], &[Null, Null, Null][..]] {
+            let function = registry
+                .find_scalar("ieee754", i32::try_from(args.len()).unwrap())
+                .unwrap();
+            assert!(matches!(
+                function.invoke(args),
+                Err(FrankenError::FunctionError(message))
+                    if message == "wrong number of arguments to function ieee754()"
+            ));
+        }
+        assert!(Ieee754::Increment.invoke(&[Integer(0)]).is_err());
+    }
 
     #[test]
     fn test_register_misc_scalars() {
