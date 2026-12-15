@@ -141,6 +141,49 @@ scan and LIMIT policies.
   `artifacts/conformance/*-slt`, `.bench-history/on-v1-vs-base.json`, and
   `logs/{red-3jyou2,on-v1-join-ram2,on-v1-clippy-ram,on-v1-fmt-final}.log`.
 
+## 2026-12-15 - KEPT (bd-1qmz4, avoid the maintenance wait when a peer supplies the first WAL header)
+
+In fsqlite-core/src/connection.rs a WAL that appeared empty could already
+contain a peer's commit by the time the opener rechecked its length. The
+opener then requested a maintenance fence. Retry normal admission on a
+header-sized file just as after a racing CREATE. The second observation
+is reason to validate, never proof that the file is safe. Preserve the
+validated prefix, lock order, damaged-file handling and sync policy.
+
+- thinkstation1, Linux x86_64, f5e2f4e7d vs engine patch 71c039d63145,
+  release-perf with ThinLTO, line tables and frame pointers. CLI hashes
+  c511f362d773 and 8fc9703d10ac. The new populated-probe test failed on
+  the parent. All 15 focused tests passed with the fix, including invalid
+  and short headers. The 13 core and two API cases passed. Final test
+  cleanup 11198d4af3e5 passed workspace all-target check, Clippy with
+  warnings denied and fmt. connection.rs exceeds the UBS size limit.
+- On two controlled pauses around the first 4,152-byte WAL publication,
+  the opener took 5.075 and 5.073 seconds on the parent, 0.064 and 0.064
+  seconds with the fix. The adjacent cuts remained fast. All readbacks
+  saw the peer's row and passed stock integrity checks. A separate
+  uninstrumented run saw no two-second stalls in 48 attempts.
+- Nine rounds of eight processes writing 500 rows each failed the
+  duplicate-stock control. In 13 more rounds against SQLite 3.54.1,
+  shared-table p95 fell from 5.430 to 0.572 seconds, separate-table p95
+  from 5.344 to 0.682. Throughput still lost at 0.739 and 0.522 of stock
+  respectively. The shared counted replay rose from 71,592 to 81,455
+  user instructions per row. Twelve further counted replays had medians
+  68,726 and 69,749 (CV 9.2% and 7.6%) vs stock 24,524. Separate tables
+  took 64,436 and 66,408 vs stock 24,834. Investigate repeated admission
+  proofs or publication waits with a changed-file invalidation control
+  before pursuing throughput here.
+- The first 121-pair diagnostic flagged concurrent writers at +11.2%.
+  Eight alternating three-cell repetitions gave +5.0% with a second
+  copy of the same parent at +3.1%. The reverse full run went from
+  4.1820 to 4.1716 in that category and 1.4431 to 1.4049 weighted.
+  Keep the original alert. Dirty writer binaries failed provenance.
+  Neither these diagnostics nor the cut experiment qualify a release.
+- Evidence in `/data/projects/frankensqlite__gauntlet_workspace` includes
+  `artifacts/bd-1qmz4/proof_pack/{f5e-cut-*,opener-v1-cut-*}`,
+  `artifacts/matrix/{opener-v1-d,opener-v1-d13,opener-v1-dcnt2,opener-recheck3}`,
+  `.bench-history/verify-opener*-vs-verify-parent*.json`, and
+  `logs/{open-red-ram,opener-v1-*,wal-v1-a7}.log`.
+
 ## 2026-12-15 - KEPT (bd-0z5f0: the parallel plan's min / max of a TEXT column compare each stored text in place; max(b) x1.83 -> x1.09 stock, prediction x0.8 missed; the other parallel rows unchanged; stock 3.54.1 live)
 
 - Target: `SELECT max(b) FROM t` over a TEXT column ran the parallel aggregate plan yet took 1,235M instructions

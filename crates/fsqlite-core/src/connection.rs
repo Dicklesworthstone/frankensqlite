@@ -7786,6 +7786,13 @@ where
             vfs.open(cx, Some(wal_path), VfsOpenFlags::READWRITE | VfsOpenFlags::WAL)?;
         let len = existing.file_size(cx)?;
         let _ = existing.close(cx);
+        if len >= u64::try_from(fsqlite_wal::WAL_HEADER_SIZE).unwrap_or(32) {
+            // A peer can publish the first frames between the initial
+            // empty probe and this recheck, just as it can race CREATE
+            // below. Revalidate the current file through normal admission.
+            // Its length alone never authorizes adoption or replacement.
+            return open_valid_wal_for_install(pager, vfs, cx, wal_path, true).await;
+        }
         if len != 0 {
             return Ok(None);
         }
@@ -275920,6 +275927,105 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].values()[0], SqliteValue::Integer(1));
             verify.close().await.expect("verify close");
+        });
+    }
+
+    /// bd-1qmz4: an opener can miss the first header on an existing, empty
+    /// WAL. A peer then publishes before the headerless admission recheck.
+    /// Avoid a timing assertion by exercising those two observations directly.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_install_wal_backend_adopts_first_commit_after_empty_probe() {
+        use fsqlite_pager::{JournalMode, MvccPager as _};
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("database directory");
+            let path = dir.path().join("first-frame.db");
+            let name = path.to_str().expect("database path");
+            let wal_path = wal_path_for_db_path(name);
+            let seed = Connection::open(name).await.expect("seed");
+            seed.execute("PRAGMA journal_mode=WAL").await.expect("WAL");
+            seed.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").await.expect("schema");
+            seed.close().await.expect("checkpoint and close");
+
+            let peer = Connection::open(name).await.expect("live peer");
+            let cx = Cx::new();
+            let vfs = UnixVfs::new();
+            let pager = Arc::new(
+                SimplePager::open_with_cx(&cx, vfs, &path, PageSize::DEFAULT)
+                    .await
+                    .expect("second opener"),
+            );
+            assert_eq!(pager.journal_mode(), JournalMode::Wal);
+            assert_eq!(std::fs::metadata(&wal_path).expect("empty WAL").len(), 0);
+            assert!(
+                super::open_valid_wal_for_install(&pager, &vfs, &cx, &wal_path, true)
+                    .await
+                    .expect("first probe")
+                    .is_none()
+            );
+
+            peer.execute("INSERT INTO t VALUES(7)").await.expect("first commit");
+            let published = std::fs::read(&wal_path).expect("published WAL");
+            assert!(published.len() > fsqlite_wal::WAL_HEADER_SIZE);
+            let mut wal = super::open_or_create_headerless_wal_for_install(
+                &pager, &vfs, &cx, &wal_path, PageSize::DEFAULT.get(), true,
+            )
+            .await
+            .expect("recheck existing WAL")
+            .expect("a newly valid generation must not require exclusive initialization");
+            assert!(!wal.is_headerless());
+            assert!(wal.last_commit_frame(&cx).expect("commit marker").is_some());
+            wal.close(&cx).expect("release rechecked handle");
+            assert_eq!(std::fs::read(&wal_path).expect("WAL after recheck"), published);
+            drop(pager);
+            peer.close().await.expect("close peer");
+            let stock = rusqlite::Connection::open(&path).expect("stock");
+            let id: i64 = stock
+                .query_row("SELECT id FROM t", [], |r| r.get(0))
+                .expect("committed row");
+            assert_eq!(id, 7);
+        });
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_install_wal_backend_rejects_invalid_header_after_empty_probe() {
+        use std::io::Write as _;
+
+        asupersync::test_utils::run_test(|| async {
+            for length in [1, fsqlite_wal::WAL_HEADER_SIZE - 1, fsqlite_wal::WAL_HEADER_SIZE] {
+                let dir = tempfile::tempdir().expect("database directory");
+                let path = dir.path().join("invalid-header.db");
+                let name = path.to_str().expect("database path");
+                let seed = Connection::open(name).await.expect("seed");
+                seed.execute("PRAGMA journal_mode=WAL").await.expect("WAL");
+                seed.execute("CREATE TABLE t(v)").await.expect("schema");
+                seed.close().await.expect("clean close");
+                let cx = Cx::new();
+                let vfs = UnixVfs::new();
+                let pager = Arc::new(
+                    SimplePager::open_with_cx(&cx, vfs, &path, PageSize::DEFAULT)
+                        .await
+                        .expect("opener"),
+                );
+                let wal_path = wal_path_for_db_path(name);
+                let bytes = vec![0xa5; length];
+                std::fs::File::create_new(&wal_path)
+                    .expect("private sidecar")
+                    .write_all(&bytes)
+                    .expect("invalid header");
+                assert!(
+                    super::open_or_create_headerless_wal_for_install(
+                        &pager, &vfs, &cx, &wal_path, PageSize::DEFAULT.get(), true,
+                    )
+                    .await
+                    .expect("recheck invalid WAL")
+                    .is_none(),
+                    "length {length} without a WAL index must still require fenced repair"
+                );
+                assert_eq!(std::fs::read(&wal_path).expect("intact WAL"), bytes);
+            }
         });
     }
 
