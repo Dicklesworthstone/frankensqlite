@@ -5041,6 +5041,46 @@ fn durable_certificate_declares_len(bytes: &[u8], expected: usize) -> bool {
     durable_certificate_declared_len(bytes).is_some_and(|actual| actual.cmp(&expected).is_eq())
 }
 
+/// A torn header can end in bytes that look like a length footer spanning
+/// several complete records. Prove that the apparent start lies *inside*
+/// the strictly decoded anchor or a contiguous chain of its predecessors.
+/// A valid record nested in a damaged outer envelope is insufficient.
+///
+/// Stay inside the recovery window already read by the caller. Each step
+/// validates a disjoint record and consumes at least the minimum length.
+/// This only disambiguates boundaries. The caller still validates the torn
+/// suffix and the WAL generation and authorization of the actual anchor.
+fn certificate_chain_covers_offset(
+    tail: &[u8],
+    anchor: std::ops::Range<usize>,
+    candidate: usize,
+) -> bool {
+    if candidate >= anchor.end || anchor.is_empty() || anchor.end > tail.len() {
+        return false;
+    }
+    let mut prefix = &tail[..anchor.start];
+    while candidate < prefix.len() {
+        let Some(&footer) = prefix.last_chunk::<4>() else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(u32::from_le_bytes(footer)) else {
+            return false;
+        };
+        if !(MIN_DURABLE_CERTIFICATE_RECORD_SIZE..=PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
+            .contains(&len)
+            || len > prefix.len()
+        {
+            return false;
+        }
+        let (before, record) = prefix.split_at(prefix.len() - len);
+        if ParallelWalDurableCertificateRecord::from_bytes(record).is_err() {
+            return false;
+        }
+        prefix = before;
+    }
+    true
+}
+
 /// Envelope version declared by a durable-certificate record that begins with
 /// the sidecar magic, when the header is long enough to carry one.
 fn durable_certificate_declared_version(bytes: &[u8]) -> Option<u16> {
@@ -7306,16 +7346,15 @@ where
             }
         }
         if let Some((candidate_start, error)) = eof_decode_failure {
-            // A short suffix can shift a valid length footer into a plausible
-            // EOF length pointing inside that same record. Only a fully
-            // decoded enclosing anchor disproves the apparent EOF boundary.
-            // An earlier anchor, a nested record, or a legacy envelope cannot
-            // excuse corruption in a complete record or authorize truncation.
+            // Never truncate a failed EOF candidate without proving the
+            // conflicting boundary belongs to complete records.
             let relative_start = candidate_start
                 .checked_sub(tail_offset)
                 .and_then(|start| usize::try_from(start).ok());
             if !anchor_end.as_ref().is_some_and(|(start, end, _)| {
-                relative_start.is_some_and(|candidate| *start <= candidate && candidate < *end)
+                relative_start.is_some_and(|candidate| {
+                    certificate_chain_covers_offset(&tail, *start..*end, candidate)
+                })
             }) {
                 return Err(error);
             }
@@ -8178,15 +8217,15 @@ where
             }
 
             if let Some((candidate_start, error)) = eof_decode_failure {
-                // Keep the strict EOF error unless a CRC-valid record proves
-                // that the apparent boundary lies inside its own bytes. In
-                // particular, a valid record embedded inside a damaged EOF
-                // envelope must not hide that envelope's corruption.
+                // Apply the same boundary proof as append repair, including
+                // when a short write imitates a multi-record footer.
                 let relative_start = candidate_start
                     .checked_sub(tail_offset)
                     .and_then(|start| usize::try_from(start).ok());
                 if !anchor.as_ref().is_some_and(|(start, end, _)| {
-                    relative_start.is_some_and(|candidate| *start <= candidate && candidate < *end)
+                    relative_start.is_some_and(|candidate| {
+                        certificate_chain_covers_offset(&tail, *start..*end, candidate)
+                    })
                 }) {
                     return Err(error);
                 }
@@ -12135,6 +12174,74 @@ mod tests {
                     "an orphan append must not authorize any new WAL frames"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn durable_certificate_torn_header_can_name_a_chain_of_complete_records() {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let (mut backend, authorized) = make_authorized_certificate_backend(&vfs, &cx);
+        let one = read_certificate_sidecar(&vfs, &cx);
+        assert_eq!(one.len(), 156);
+        let generation = backend.inner.inner().generation_identity();
+        let orphan = sample_certificate(2, 2, vec![1]);
+        let replacement =
+            ParallelWalDurableCertificateRecord::new(generation, 2, 2, [0_u8; 16], orphan.clone())
+                .unwrap()
+                .to_bytes();
+        let mut next = generation;
+        next.checkpoint_seq = 1;
+        let crossing =
+            ParallelWalDurableCertificateRecord::new(next, 2, 2, [0_u8; 16], orphan.clone())
+                .unwrap()
+                .to_bytes();
+        // A reader sees the first sixteen bytes of a one-lane append.
+        // The high half of the length followed by the low half of
+        // checkpoint_seq looks like a footer for the entire 64 KiB.
+        let partial = &crossing[..16];
+        let apparent = u32::from_le_bytes(partial[12..16].try_into().unwrap());
+        assert_eq!(apparent, 65_536);
+        for count in [420, 4_200] {
+            let mut prefix = one.repeat(count);
+            let mut torn = prefix.clone();
+            torn.extend_from_slice(partial);
+            let start = torn.len() - usize::try_from(apparent).unwrap();
+            assert_eq!(&torn[start..start + one.len()], &one);
+            // A valid newest record alone cannot excuse the mismatch.
+            // An intervening damaged envelope breaks the chain of proof.
+            let mut damaged = torn.clone();
+            damaged[start + 7 * one.len() + 38] ^= 0x10;
+            replace_certificate_sidecar(&vfs, &cx, &damaged);
+            assert_wal_corrupt(
+                backend
+                    .latest_authorized_parallel_wal_commit_certificate(&cx)
+                    .wait(),
+                "read must not accept a gap in the chain",
+            );
+            assert_wal_corrupt(
+                backend
+                    .persist_parallel_wal_commit_certificate(&cx, &orphan, 2, 2)
+                    .wait(),
+                "append must not truncate past a gap in the chain",
+            );
+            assert_eq!(read_certificate_sidecar(&vfs, &cx), damaged);
+
+            replace_certificate_sidecar(&vfs, &cx, &torn);
+            assert_eq!(
+                backend
+                    .latest_authorized_parallel_wal_commit_certificate(&cx)
+                    .wait()
+                    .unwrap(),
+                Some(authorized.clone())
+            );
+            assert_eq!(read_certificate_sidecar(&vfs, &cx), torn);
+            backend
+                .persist_parallel_wal_commit_certificate(&cx, &orphan, 2, 2)
+                .wait()
+                .unwrap();
+            prefix.extend_from_slice(&replacement);
+            assert_eq!(read_certificate_sidecar(&vfs, &cx), prefix);
         }
     }
 
