@@ -94,6 +94,53 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-14 - KEPT (bd-j4e7a: INSERT INTO t2 SELECT * FROM t1 copies each record as stock's transfer optimization does; the copy x2.47 -> x1.38 stock, stored bytes now stock's; prediction x1.10 missed; stock 3.54.1 live)
+
+- Target: a bare `INSERT INTO t2 SELECT * FROM t1` (the ALTER-rebuild and archive-copy shape). Stock's
+  `xferOptimization` copies each source record as it is stored; fsqlite decoded every column, re-applied
+  affinity, rebuilt the record and inserted it: x2.4 stock for the job on 1M rows, and the copy wrote 8-byte
+  reals where the source held stock's integers.
+- Change: a target with no index, a source of the same shape (stock's column, collation, DEFAULT, NOT NULL,
+  generated-column, CHECK, STRICT and conflict rules), no INSERT trigger, foreign keys off or untouched, both
+  ordinary main-database b-trees: codegen emits OpenRead, Rewind, Rowid (or NewRowid for a table without a rowid
+  alias), RowData, Insert, Next. `RowData` marked as feeding the next `Insert` copies the leaf cell into the
+  `MakeRecord` sideband, which the hot `Insert` takes without allocating. Indexed targets stay row by row (phase 2).
+- Bug found on the way: `execute_insert_hot` read a record held in an ordinary register from register
+  `record_reg - 1`, so the hot append stored empty records whenever the record did not come through the
+  `MakeRecord` sideband. No program reached it before; the keeper fails without the fix.
+- History: v1 (plain RowData: two allocations and an async dispatch per row) took the copy to x1.70 for the job;
+  v2 ran RowData in the hot loop through the sideband (-382M instructions) but cost every other hot-loop program
+  138 instructions a row (code layout of `run_hot_opcodes_sync`); v4 (out-of-line helper, inlined cell accessor)
+  left 43 a row; v5 dispatches RowData through the existing out-of-line index-opcode group on a p5 flag, with no
+  measurable cost to other programs (row-by-row copy 6,753.9M -> 6,753.7M instructions).
+- Measured (`xfer_ab.sh`, `xfer_split.sh`; thinkstation1, governor performance, load 9-11 from other sessions;
+  stock-written 1M-row table t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL), fresh copy per run, 5 reps
+  interleaved; perf stat user instructions and task-clock): base f5dfe2a42 + v1 (CLI 65d5ab61bcf597a5), v5 (CLI
+  17c90d8c08e54ce2), stock 3.54.1 (d4b2b9543e3a000b). The job is open, CREATE t2, the copy and
+  `SELECT count(*), sum(a), total(c) FROM t2`; `WHERE 1` makes the same copy row by row in both engines.
+
+  | arm | stock | fsqlite |
+  |---|---|---|
+  | job, transfer shape (instructions / ms) | 3,200M / 301 | 4,542M / 459 (x1.53) |
+  | job, row by row (`WHERE 1`) | 3,560M / 364 | 6,754M / 724 (x1.99; x2.40 against stock's transfer) |
+  | copy alone (instructions / ms) | 2,462M / 237 | 2,863M / 326 (x1.38) |
+  | trailing scan alone | 740M / 67 | 1,684M / 139 (x2.06, bd-f5922) |
+
+  t2's summed record payload equals stock's (22,247,932 bytes; row by row: 24,758,896); stock's integrity_check
+  passes on every fsqlite file.
+- Correctness: keeper `bd_j4e7a_insert_transfer_stock_oracle` (stock writes the file; five transfer shapes,
+  including ALTER-added columns, STRICT with an identical CHECK and a table without a rowid alias, store
+  stock's exact record bytes per `dbstat` and read back equal; a rowid collision fails as stock fails and leaves
+  the target as it was; eight shapes stock does not transfer or this cut leaves row by row compile no RowData
+  and store stock's values). Gate: clippy -D warnings (vdbe, core, fsqlite; all targets), fsqlite-vdbe tests
+  including the golden bytecode snapshots, fsqlite-core lib, 211 fsqlite-core and 4 fsqlite integration targets
+  that run INSERT ... SELECT or INSERT/UPDATE storage checks. Commit a2b902eb4.
+- Prediction x1.10 for the copy missed: x1.38. What remains, per row, in callgrind of the 200k-row copy: the
+  rowid-floor bump that every explicit-rowid insert of an autocommit statement takes on its slow path (~210
+  instructions; bd-i3csr.4's area, concurrency-sensitive), the staged-leaf append (~340), the hot-loop dispatch.
+  Retry or extend: indexed targets (copy index entries as stock does, needs its empty-target test), and the
+  floor bump.
+
 ## 2026-12-14 - KEPT (bd-wbefq: an integral real of a REAL column is stored as an integer, SQLite 3.54.1's rule; UPDATE 1,140M -> 456M instructions, x3.4 -> x1.77 stock time; files byte-compatible, 30.99 -> 28.39 MB against stock's 28.39; bulk insert +0.94%; stock 3.54.1 live)
 
 - Target: SQLite 3.54.1 stores an integral real of a REAL column as an integer (serial types 1-6, so
