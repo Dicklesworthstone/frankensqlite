@@ -100,7 +100,12 @@ Compatibility with existing SQLite databases is a core goal of the current runti
 
 `BEGIN CONCURRENT` targets SERIALIZABLE isolation rather than merely Snapshot Isolation. The conservative Cahill/Fekete rule applied at page granularity ("Page-SSI") rejects a transaction that would become a dangerous rw-antidependency pivot. PostgreSQL's SSI results are useful prior art, but they do not establish FrankenSQLite's overhead; that cost remains part of this project's release benchmark matrix. `PRAGMA fsqlite.serializable = OFF` explicitly downgrades to plain SI for benchmarking or applications that tolerate write skew: the setting is snapped at `BEGIN CONCURRENT` and routes that transaction's commit through first-committer-wins validation only, skipping SSI edge validation (GH#390). When two writers touch the same page, FCW detects base drift and the current live path makes the loser retry with `SQLITE_BUSY_SNAPSHOT`; the safe merge ladder remains dormant. Page-lock acquisition waits up to the connection's busy budget for the holder to finish; waiters publish wait-for edges, and a detected cycle fails its youngest member with `SQLITE_BUSY` (see Deadlock Handling below).
 
-This guarantee belongs to the connection pipeline, which records the read/write
+**Keep transactions that depend on SSI in one process.** Three separate CLI
+processes can each read a different row, update the row read by a peer and
+all commit a cycle, even with `fsqlite.serializable = ON`. See the
+[three-writer reproduction](docs/concurrency-contract.md#cross-process-write-skew).
+
+Within a process, the connection pipeline records the read/write
 dependencies consumed by Page-SSI. The lower-level
 `fsqlite-mvcc::TransactionManager` API does not infer those dependency flags
 from ordinary page reads and writes and can therefore admit classic write-skew
@@ -166,7 +171,7 @@ FrankenSQLite is organized as a 28-member Cargo workspace with layered dependenc
 | | `fsqlite-ext-json` | JSON1 functions (extract, set, each, tree, etc.) |
 | | `fsqlite-ext-session` | Changeset/patchset generation and application |
 | | `fsqlite-ext-icu` | ICU collation and Unicode case folding |
-| | `fsqlite-ext-misc` | generate_series plus misc scalars (uuid, decimal); dbstat/carray/dbpage are not implemented |
+| | `fsqlite-ext-misc` | `generate_series`, UUID, decimal and IEEE 754 functions. The crate lacks dbstat, carray and dbpage. |
 | **Integration** | `fsqlite-core` | Connection/runtime hub: parser dispatch, transaction control, schema management, VDBE bridge |
 | | `fsqlite` | Public API: `Connection::open()`, `execute()`, `query()`, `prepare()` |
 | | `fsqlite-cli` | Small REPL, `-c/--command`, `.read`, and decode-proof verification |
@@ -1284,6 +1289,23 @@ Full JSON manipulation within SQL:
 
 Also supports JSONB (binary JSON), a representation intended to avoid repeated
 text parsing; its performance relative to JSON text is not claimed here.
+
+### Inspect a floating-point value
+
+The default CLI and library builds from source include the `misc` feature.
+Use it to inspect the exact bits of a SQL `REAL`. The signed v0.6.0 CLI
+predates these functions.
+
+```sql
+SELECT ieee754(2.5), ieee754_mantissa(2.5), ieee754_exponent(2.5),
+       hex(ieee754_to_blob(2.5)), ieee754_from_blob(x'4004000000000000');
+-- ieee754(5,-1)|5|-1|4004000000000000|2.5
+```
+
+Here `ieee754(5, -1)` reconstructs 5 × 2⁻¹. The blob stores eight bytes in
+big-endian order. `ieee754_from_blob` returns NULL for a blob of any other
+length. To inspect a signed integer bit pattern, use `ieee754_to_int` on a
+REAL and `ieee754_from_int` on the resulting integer.
 
 ### Session Extension
 

@@ -1633,6 +1633,57 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "misc")]
+    fn ieee754_prepared_rebinding_preserves_binary64() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            let stmt = conn.prepare(
+                "SELECT ieee754(?1), ieee754_mantissa(?1), ieee754_exponent(?1), \
+                 ieee754_to_blob(?1), ieee754_from_blob(?2), ieee754_to_int(?1), \
+                 ieee754_from_int(?3), ieee754_inc(?1,0), ieee754(ieee754_mantissa(?1),ieee754_exponent(?1))"
+            ).await.unwrap();
+            for (value, mantissa, exponent) in [
+                (2.5, 5, -1),
+                (-0.0, -1, -3071),
+                (f64::from_bits(1), 1, -1074),
+                (f64::INFINITY, 1_i64 << 52, 972),
+                (-3.75, -15, -2),
+            ] {
+                let blob = SqliteValue::Blob(Arc::from(value.to_be_bytes()));
+                let bits = SqliteValue::Integer(i64::from_ne_bytes(value.to_ne_bytes()));
+                let rows = stmt
+                    .query_with_params(&[SqliteValue::Float(value), blob.clone(), bits.clone()])
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                let row = rows[0].values();
+                assert_eq!(row.len(), 9);
+                assert_eq!(
+                    row[0],
+                    SqliteValue::Text(format!("ieee754({mantissa},{exponent})").into())
+                );
+                assert_eq!(row[1], SqliteValue::Integer(mantissa));
+                assert_eq!(row[2], SqliteValue::Integer(exponent));
+                assert_eq!(row[3], blob);
+                assert_eq!(row[5], bits);
+                for index in [4, 6, 7, 8] {
+                    assert!(
+                        matches!(row[index], SqliteValue::Float(f) if f.to_bits() == value.to_bits()),
+                        "{index} {value:?} {row:?}"
+                    );
+                }
+            }
+            assert!(conn.query("SELECT ieee754(1,2,3)").await.is_err());
+            conn.execute("CREATE TABLE f(v REAL)").await.unwrap();
+            assert!(
+                conn.execute("CREATE INDEX f_ieee ON f(ieee754(v))")
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
     fn prepared_query_with_params() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
@@ -1990,6 +2041,122 @@ mod tests {
                 "id=2 row must remain unchanged"
             );
         });
+    }
+
+    #[test]
+    fn three_connection_serializable_ring() {
+        // Each transaction reads its successor's row or empty range, then
+        // writes its own. All three seeing zero and committing would require
+        // T0 before T1 before T2 before T0. No particular victim is required.
+        const ORDERS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        asupersync::test_utils::run_test(|| async {
+            for empty in [false, true] {
+                for order in ORDERS {
+                    for serializable in [false, true] {
+                        run_serializable_ring(empty, order, serializable).await;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn run_serializable_ring(empty: bool, order: [usize; 3], serializable: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ring.db");
+        let db = path.to_str().unwrap();
+        let setup = Connection::open(db).await.unwrap();
+        setup.execute("PRAGMA journal_mode=WAL").await.unwrap();
+        let seed = if empty { 7 } else { 1 };
+        for i in 0..3 {
+            setup
+                .execute_batch(&format!(
+                    "CREATE TABLE t{i}(id INTEGER PRIMARY KEY,v INTEGER);
+                     INSERT INTO t{i} VALUES({seed},0);"
+                ))
+                .await
+                .unwrap();
+        }
+        drop(setup);
+        let mut sessions = Vec::new();
+        for _ in 0..3 {
+            let conn = Connection::open(db).await.unwrap();
+            if !serializable {
+                conn.execute("PRAGMA fsqlite.serializable=OFF")
+                    .await
+                    .unwrap();
+            }
+            for (pragma, value) in [
+                ("concurrent_mode", 1),
+                ("serializable", i64::from(serializable)),
+            ] {
+                let flag = conn
+                    .query_row(&format!("PRAGMA fsqlite.{pragma}"))
+                    .await
+                    .unwrap();
+                assert_eq!(flag.get(0), Some(&SqliteValue::Integer(value)));
+            }
+            conn.execute("BEGIN").await.unwrap();
+            sessions.push(conn);
+        }
+        for (i, conn) in sessions.iter().enumerate() {
+            let peer = (i + 1) % 3;
+            let sql = if empty {
+                format!("SELECT count(*) FROM t{peer} WHERE id BETWEEN 2 AND 6")
+            } else {
+                format!("SELECT v FROM t{peer} WHERE id=1")
+            };
+            let row = conn.query_row(&sql).await.unwrap();
+            assert_eq!(row.get(0), Some(&SqliteValue::Integer(0)));
+        }
+        for (i, conn) in sessions.iter().enumerate() {
+            let sql = if empty {
+                format!("INSERT INTO t{i} VALUES(4,1)")
+            } else {
+                format!("UPDATE t{i} SET v=1 WHERE id=1")
+            };
+            assert_eq!(conn.execute(&sql).await.unwrap(), 1);
+        }
+        let mut committed = [false; 3];
+        for i in order {
+            let outcome = sessions[i].execute("COMMIT").await;
+            eprintln!(
+                "empty={empty} serializable={serializable} order={order:?} actor={i} commit={outcome:?}"
+            );
+            match outcome {
+                Ok(_) => committed[i] = true,
+                Err(err) => {
+                    assert!(serializable && err.is_transient(), "{err:?}");
+                    if sessions[i].in_transaction() {
+                        sessions[i].execute("ROLLBACK").await.unwrap();
+                    }
+                }
+            }
+        }
+        drop(sessions);
+        let stock = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        for (i, success) in committed.iter().enumerate() {
+            let value: i64 = stock
+                .query_row(&format!("SELECT sum(v) FROM t{i}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(value, i64::from(*success));
+        }
+        assert!(committed.contains(&true), "all three were rejected");
+        assert_eq!(
+            committed.contains(&false),
+            serializable,
+            "empty={empty} order={order:?} committed={committed:?}"
+        );
     }
 
     #[test]

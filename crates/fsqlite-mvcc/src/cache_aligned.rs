@@ -16,6 +16,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use fsqlite_observability::GLOBAL_TXN_SLOT_METRICS;
+use fsqlite_types::{TxnEpoch, TxnId, TxnToken};
 
 /// Cache line size in bytes.
 ///
@@ -257,7 +258,7 @@ pub const CLAIMING_TIMEOUT_NO_PID_SECS: u64 = 30;
 /// - **Second cache line (bytes 64–127):** Administrative/lifecycle fields —
 ///   process identity, lease management, cleanup coordination.
 ///
-/// All fields are atomic for lock-free cross-process access via shared memory.
+/// Readers use atomic fields. Lifecycle writes are exclusive to a single slot.
 /// A `txn_id` of 0 indicates the slot is free.
 #[repr(C, align(64))]
 pub struct SharedTxnSlot {
@@ -300,8 +301,13 @@ pub struct SharedTxnSlot {
     pub witness_epoch: AtomicU32,
     /// Process ID of the slot owner.
     pub pid: AtomicU32,
-    /// Reserved padding to end of second cache line.
-    _pad1: [u8; 20],
+    /// A recovering cleaner must replay the lock callback before freeing.
+    pub(crate) locks_pending: AtomicBool,
+    _pad1: [u8; 3],
+    // Use the former tail padding. The process publishing or clearing the
+    // fields may be a cleaner, distinct from the transaction's dead owner.
+    editor: AtomicU64,
+    editor_birth: AtomicU64,
 }
 
 impl SharedTxnSlot {
@@ -327,7 +333,10 @@ impl SharedTxnSlot {
             txn_epoch: AtomicU32::new(0),
             witness_epoch: AtomicU32::new(0),
             pid: AtomicU32::new(0),
-            _pad1: [0; 20],
+            locks_pending: AtomicBool::new(false),
+            _pad1: [0; 3],
+            editor: AtomicU64::new(0),
+            editor_birth: AtomicU64::new(0),
         }
     }
 
@@ -454,23 +463,119 @@ pub mod slot_mode {
     pub const CONCURRENT: u8 = 1;
 }
 
+// The low word holds an OS PID (zero while idle). A per-slot version in
+// bits 32..62 changes on every acquisition, including recovery. Bit 63
+// excludes the previous birth marker until the new one is visible.
+const EDIT_STARTING: u64 = 1 << 63;
+const EDIT_VERSION: u64 = 0x7fff_ffff_0000_0000;
+
+fn editor_identity() -> (u32, u64) {
+    #[cfg(any(unix, windows))]
+    let pid = std::process::id();
+    #[cfg(not(any(unix, windows)))]
+    let pid = 1;
+    // Avoid a procfs read per transaction. A fork changes the PID.
+    thread_local! {
+        static IDENTITY: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    IDENTITY.with(|cached| {
+        if cached.get().0 != pid {
+            cached.set((
+                pid,
+                fsqlite_vfs::process::current_process_birth_token().unwrap_or(0),
+            ));
+        }
+        cached.get()
+    })
+}
+
+/// Exclusive permission to change a slot's identity and backing fields.
+/// Held only during a single transition. No file or transaction-wide lock.
+pub(crate) struct SlotEdit<'a> {
+    slot: &'a SharedTxnSlot,
+    version: u64,
+}
+
+impl Drop for SlotEdit<'_> {
+    fn drop(&mut self) {
+        self.slot.editor.store(self.version, Ordering::Release);
+    }
+}
+
+/// Owns the initialization window until publication or abandonment.
+/// A live but descheduled initializer must never race a second generation.
+pub struct SlotClaim<'a> {
+    edit: SlotEdit<'a>,
+    id: TxnId,
+}
+
+/// An initialized claim, ready for the final compare-and-exchange.
+pub struct InitializedSlot<'a> {
+    edit: SlotEdit<'a>,
+    token: TxnToken,
+}
+
 impl SharedTxnSlot {
-    // -------------------------------------------------------------------
-    // Phase 1: CLAIM — CAS txn_id 0 → encode_claiming(real_txn_id)
-    // -------------------------------------------------------------------
+    pub(crate) fn try_edit(&self, expected: u64) -> Option<SlotEdit<'_>> {
+        use fsqlite_vfs::process::{ProcessLiveness, process_alive};
+        let previous = self.editor.load(Ordering::Acquire);
+        // Sample the editor before the state. A stale free observation must
+        // not let a losing allocator seize a published successor's editor.
+        if self.txn_id.load(Ordering::Acquire) != expected {
+            return None;
+        }
+        let owner = previous as u32;
+        let (pid, birth) = editor_identity();
+        if owner != 0 {
+            let marker = if previous & EDIT_STARTING == 0 {
+                self.editor_birth.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            // A timeout on the transaction is never evidence of a dead
+            // editor. Unknown liveness also retains the current editor.
+            if (owner == pid && (marker == 0 || marker == birth))
+                || process_alive(owner, marker) != ProcessLiveness::Dead
+            {
+                return None;
+            }
+        }
+        let version = previous.wrapping_add(1 << 32) & EDIT_VERSION;
+        let active = version | u64::from(pid);
+        self.editor
+            .compare_exchange(
+                previous,
+                active | EDIT_STARTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()?;
+        self.editor_birth.store(birth, Ordering::Release);
+        self.editor.store(active, Ordering::Release);
+        Some(SlotEdit {
+            slot: self,
+            version,
+        })
+    }
 
     /// Attempt Phase 1 of the three-phase acquire protocol.
     ///
     /// CAS `txn_id` from `0` (free) to `encode_claiming(txn_id_raw)`.
-    /// Returns `true` if this slot was successfully claimed, `false` if the
-    /// slot was already occupied (caller should scan to the next slot).
-    pub fn phase1_claim(&self, txn_id_raw: u64) -> bool {
+    /// Returns a claim on success. Scan the next slot on contention.
+    pub fn phase1_claim(&self, txn_id_raw: u64) -> Option<SlotClaim<'_>> {
+        let id = TxnId::new(txn_id_raw)?;
+        let edit = self.try_edit(0)?;
         let claiming_word = encode_claiming(txn_id_raw);
         self.txn_id
             .compare_exchange(0, claiming_word, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .ok()?;
+        self.claiming_timestamp
+            .store(logical_now_epoch_secs(), Ordering::Release);
+        Some(SlotClaim { edit, id })
     }
+}
 
+impl<'a> SlotClaim<'a> {
     // -------------------------------------------------------------------
     // Phase 2: INITIALIZE — write identity + snapshot fields
     // -------------------------------------------------------------------
@@ -492,8 +597,9 @@ impl SharedTxnSlot {
     /// * `mode` — one of `slot_mode::SERIALIZED` or `slot_mode::CONCURRENT`.
     /// * `witness_epoch` — pinned witness epoch for `BEGIN CONCURRENT`.
     #[allow(clippy::too_many_arguments)]
+    #[must_use]
     pub fn phase2_initialize(
-        &self,
+        self,
         pid: u32,
         pid_birth: u64,
         lease_secs: u64,
@@ -501,70 +607,63 @@ impl SharedTxnSlot {
         snapshot_high: u64,
         mode: u8,
         witness_epoch: u32,
-    ) {
+    ) -> InitializedSlot<'a> {
+        let slot = self.edit.slot;
         // 1. Publish process identity FIRST (cleanup safety).
-        self.pid.store(pid, Ordering::Release);
-        self.pid_birth.store(pid_birth, Ordering::Release);
-        self.lease_expiry.store(lease_secs, Ordering::Release);
+        slot.pid.store(pid, Ordering::Release);
+        slot.pid_birth.store(pid_birth, Ordering::Release);
+        slot.lease_expiry.store(lease_secs, Ordering::Release);
 
         // 2. Increment txn_epoch for slot-reuse disambiguation.
-        self.txn_epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch = slot
+            .txn_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
 
         // 3. Snapshot backbone.
-        self.begin_seq.store(begin_seq, Ordering::Release);
-        self.snapshot_high.store(snapshot_high, Ordering::Release);
+        slot.begin_seq.store(begin_seq, Ordering::Release);
+        slot.snapshot_high.store(snapshot_high, Ordering::Release);
 
         // 4. Mode + state + SSI flags.
-        self.mode.store(mode, Ordering::Release);
-        self.state.store(slot_state::ACTIVE, Ordering::Release);
-        self.has_in_rw.store(false, Ordering::Release);
-        self.has_out_rw.store(false, Ordering::Release);
-        self.marked_for_abort.store(false, Ordering::Release);
-        self.witness_epoch.store(witness_epoch, Ordering::Release);
-        self.write_set_pages.store(0, Ordering::Release);
-        self.commit_seq.store(0, Ordering::Release);
-    }
-
-    // -------------------------------------------------------------------
-    // Phase 3: PUBLISH — CAS claiming_word → real_txn_id
-    // -------------------------------------------------------------------
-
-    /// Phase 3: make the slot visible as an active transaction.
-    ///
-    /// CAS `txn_id` from `encode_claiming(txn_id_raw)` to `txn_id_raw`.
-    /// Returns `true` if the publish succeeded. Returns `false` if the
-    /// claiming word was stolen (cleanup reclaimed the slot — ABA prevention).
-    pub fn phase3_publish(&self, txn_id_raw: u64) -> bool {
-        let claiming_word = encode_claiming(txn_id_raw);
-        let ok = self
-            .txn_id
-            .compare_exchange(
-                claiming_word,
-                txn_id_raw,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok();
-        if ok {
-            // Clear the claiming timestamp now that the slot is fully published.
-            self.claiming_timestamp.store(0, Ordering::Release);
+        slot.mode.store(mode, Ordering::Release);
+        slot.state.store(slot_state::ACTIVE, Ordering::Release);
+        slot.has_in_rw.store(false, Ordering::Release);
+        slot.has_out_rw.store(false, Ordering::Release);
+        slot.marked_for_abort.store(false, Ordering::Release);
+        slot.witness_epoch.store(witness_epoch, Ordering::Release);
+        slot.write_set_pages.store(0, Ordering::Release);
+        slot.commit_seq.store(0, Ordering::Release);
+        InitializedSlot {
+            edit: self.edit,
+            token: TxnToken::new(self.id, TxnEpoch::new(epoch)),
         }
-        ok
     }
+}
 
+impl SharedTxnSlot {
     // -------------------------------------------------------------------
     // Slot release (§5.6.2): clear all fields, txn_id=0 LAST
     // -------------------------------------------------------------------
 
-    /// Release this slot, clearing all stale fields with `txn_id=0` as the
-    /// **final** write (Release ordering).
-    ///
-    /// This ensures other processes never observe a free slot with stale
-    /// sequence numbers, SSI flags, or process identity.
-    pub fn release(&self) {
-        let old_tid = self.txn_id.load(Ordering::Acquire);
+    /// Release a published transaction. A delayed caller cannot release a
+    /// successor. On contention the owner can retry with the same token.
+    #[must_use]
+    pub fn release(&self, expected: TxnToken) -> bool {
+        let Some(edit) = self.try_edit(expected.id.get()) else {
+            return false;
+        };
+        if self.txn_id.load(Ordering::Acquire) != expected.id.get()
+            || self.txn_epoch.load(Ordering::Acquire) != expected.epoch.get()
+        {
+            return false;
+        }
         let release_pid = self.pid.load(Ordering::Acquire);
+        edit.clear();
+        GLOBAL_TXN_SLOT_METRICS.record_slot_released(None, release_pid);
+        true
+    }
 
+    fn clear_fields(&self) {
         // Clear all data fields first (any order among these is fine).
         self.begin_seq.store(0, Ordering::Release);
         self.snapshot_high.store(0, Ordering::Release);
@@ -581,13 +680,45 @@ impl SharedTxnSlot {
         self.lease_expiry.store(0, Ordering::Release);
         self.claiming_timestamp.store(0, Ordering::Release);
         self.cleanup_txn_id.store(0, Ordering::Release);
+        self.locks_pending.store(false, Ordering::Release);
 
         // txn_id = 0 MUST be the final write so scanners never see a
         // free slot with stale fields populated.
         self.txn_id.store(0, Ordering::Release);
+    }
+}
 
-        if old_tid != 0 && !is_sentinel(old_tid) {
-            GLOBAL_TXN_SLOT_METRICS.record_slot_released(None, release_pid);
+impl SlotEdit<'_> {
+    /// The editor stays held across every clear, including the final free store.
+    pub(crate) fn clear(self) {
+        self.slot.clear_fields();
+    }
+}
+
+impl InitializedSlot<'_> {
+    /// Publish with one CAS. Losing publication grants no right to release.
+    #[must_use]
+    pub fn phase3_publish(self) -> Option<TxnToken> {
+        let slot = self.edit.slot;
+        let id = self.token.id.get();
+        slot.txn_id
+            .compare_exchange(encode_claiming(id), id, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        slot.claiming_timestamp.store(0, Ordering::Release);
+        Some(self.token)
+    }
+}
+
+impl Drop for InitializedSlot<'_> {
+    fn drop(&mut self) {
+        // Cancellation after installing a live PID would otherwise pin an
+        // unpublished slot indefinitely. On publication (or CAS loss) the
+        // claiming word is gone, so neither path clears the successor.
+        let slot = self.edit.slot;
+        if slot.txn_id.load(Ordering::Acquire) == encode_claiming(self.token.id.get())
+            && slot.txn_epoch.load(Ordering::Acquire) == self.token.epoch.get()
+        {
+            slot.clear_fields();
         }
     }
 }
@@ -653,7 +784,7 @@ impl TxnSlotArray {
     ///
     /// Scans starting from `hint_index`, wrapping around. On the first free
     /// slot where Phase 1 CAS succeeds, runs Phase 2 initialization and
-    /// Phase 3 publish. Returns the slot index on success.
+    /// Phase 3 publish. Returns the slot index and its release token on success.
     ///
     /// # Parameters
     ///
@@ -679,7 +810,7 @@ impl TxnSlotArray {
         snapshot_high: u64,
         mode: u8,
         witness_epoch: u32,
-    ) -> Result<usize, SlotAcquireError> {
+    ) -> Result<(usize, TxnToken), SlotAcquireError> {
         let n = self.slots.len();
         let start = hint_index % n;
 
@@ -688,18 +819,12 @@ impl TxnSlotArray {
             let slot = &self.slots[idx];
 
             // Phase 1: CAS free → claiming.
-            if !slot.phase1_claim(txn_id_raw) {
+            let Some(claim) = slot.phase1_claim(txn_id_raw) else {
                 continue;
-            }
-
-            // Record claiming timestamp for cleanup timeout detection.
-            // Use a deterministic logical epoch-seconds clock (no ambient authority).
-            let now_epoch_secs = logical_now_epoch_secs();
-            slot.claiming_timestamp
-                .store(now_epoch_secs, Ordering::Release);
+            };
 
             // Phase 2: initialize fields.
-            slot.phase2_initialize(
+            let initialized = claim.phase2_initialize(
                 pid,
                 pid_birth,
                 lease_secs,
@@ -710,14 +835,12 @@ impl TxnSlotArray {
             );
 
             // Phase 3: publish — CAS claiming → real tid.
-            if slot.phase3_publish(txn_id_raw) {
+            if let Some(token) = initialized.phase3_publish() {
                 GLOBAL_TXN_SLOT_METRICS.record_slot_allocated(idx, pid);
-                return Ok(idx);
+                return Ok((idx, token));
             }
 
-            // Phase 3 failed — cleanup reclaimed our slot (ABA prevented).
-            // Release our partial initialization and try the next slot.
-            slot.release();
+            // A failed publication never owns the successor's fields.
         }
 
         Err(SlotAcquireError::AllSlotsBusy)
@@ -1239,6 +1362,9 @@ mod tests {
 
     #[test]
     fn test_txn_slot_field_offsets_cache_line_split() {
+        assert_eq!(std::mem::offset_of!(SharedTxnSlot, locks_pending), 108);
+        assert_eq!(std::mem::offset_of!(SharedTxnSlot, editor), 112);
+        assert_eq!(std::mem::offset_of!(SharedTxnSlot, editor_birth), 120);
         // Verify hot-path fields in first cache line, admin fields in second.
         let slot = SharedTxnSlot::new();
         let base = (&raw const slot) as usize;
@@ -1569,11 +1695,11 @@ mod tests {
         let slot = SharedTxnSlot::new();
 
         // First claim succeeds.
-        assert!(slot.phase1_claim(42));
+        let _claim = slot.phase1_claim(42).unwrap();
         assert_eq!(slot.txn_id.load(Ordering::Acquire), encode_claiming(42));
 
         // Second claim (different TxnId) fails — slot is not free.
-        assert!(!slot.phase1_claim(99));
+        assert!(slot.phase1_claim(99).is_none());
         // Original claim is still intact.
         assert_eq!(slot.txn_id.load(Ordering::Acquire), encode_claiming(42));
     }
@@ -1585,7 +1711,7 @@ mod tests {
         slot.txn_id.store(7, Ordering::Release);
 
         assert!(
-            !slot.phase1_claim(42),
+            slot.phase1_claim(42).is_none(),
             "claim must fail when slot is occupied"
         );
         assert_eq!(slot.txn_id.load(Ordering::Acquire), 7);
@@ -1596,9 +1722,9 @@ mod tests {
     #[test]
     fn test_phase2_pid_published_before_snapshot() {
         let slot = SharedTxnSlot::new();
-        assert!(slot.phase1_claim(42));
+        let claim = slot.phase1_claim(42).unwrap();
 
-        slot.phase2_initialize(
+        let _initialized = claim.phase2_initialize(
             1234,  // pid
             99999, // pid_birth
             50000, // lease_secs
@@ -1635,12 +1761,13 @@ mod tests {
     #[test]
     fn test_phase3_cas_claiming_to_real_tid() {
         let slot = SharedTxnSlot::new();
-        assert!(slot.phase1_claim(42));
+        let claim = slot.phase1_claim(42).unwrap();
 
-        slot.phase2_initialize(1234, 99999, 50000, 100, 100, slot_mode::CONCURRENT, 0);
+        let initialized =
+            claim.phase2_initialize(1234, 99999, 50000, 100, 100, slot_mode::CONCURRENT, 0);
 
         // Phase 3 CAS: claiming_word → real tid.
-        assert!(slot.phase3_publish(42));
+        assert!(initialized.phase3_publish().is_some());
         assert_eq!(slot.txn_id.load(Ordering::Acquire), 42);
         assert!(!slot.is_sentinel(Ordering::Acquire));
         assert!(!slot.is_free(Ordering::Acquire));
@@ -1654,26 +1781,220 @@ mod tests {
         let slot = SharedTxnSlot::new();
 
         // Process A claims with TxnId 42.
-        assert!(slot.phase1_claim(42));
+        let claim = slot.phase1_claim(42).unwrap();
+        let initialized = claim.phase2_initialize(1, 2, 3, 4, 5, slot_mode::CONCURRENT, 6);
 
-        // Simulate cleanup: reclaim slot (reset to free), then Process B
-        // claims with TxnId 99.
-        slot.txn_id.store(0, Ordering::Release);
-        assert!(slot.phase1_claim(99));
+        // Inject the successor's claim. The live initialization guard would
+        // otherwise prevent this interleaving entirely.
+        slot.txn_id.store(encode_claiming(99), Ordering::Release);
+        slot.claiming_timestamp.store(123, Ordering::Release);
 
         // Process A tries Phase 3 with its original claiming word — CAS must
         // fail because the slot now holds encode_claiming(99), not encode_claiming(42).
         assert!(
-            !slot.phase3_publish(42),
+            initialized.phase3_publish().is_none(),
             "Phase 3 must fail after cleanup reclaimed and re-claimed the slot"
         );
 
-        // Process B can still successfully publish.
-        assert!(slot.phase3_publish(99));
+        assert_eq!(slot.claiming_timestamp.load(Ordering::Acquire), 123);
+        assert_eq!(slot.txn_id.load(Ordering::Acquire), encode_claiming(99));
+        let successor = SlotClaim {
+            edit: slot.try_edit(encode_claiming(99)).unwrap(),
+            id: TxnId::new(99).unwrap(),
+        };
+        let initialized = successor.phase2_initialize(7, 8, 9, 10, 11, slot_mode::CONCURRENT, 12);
+        assert!(initialized.phase3_publish().is_some());
         assert_eq!(slot.txn_id.load(Ordering::Acquire), 99);
     }
 
     // -- Slot release / freeing discipline --
+
+    fn matches_live_slot(slot: &SharedTxnSlot, token: TxnToken, worker: u32) -> bool {
+        let id = token.id.get();
+        let read = Ordering::Acquire;
+        slot.txn_id.load(read) == id
+            && slot.txn_epoch.load(read) == token.epoch.get()
+            && slot.pid.load(read) == worker
+            && slot.pid_birth.load(read) == id + 10
+            && slot.lease_expiry.load(read) == id + 20
+            && slot.begin_seq.load(read) == id + 30
+            && slot.snapshot_high.load(read) == id + 31
+            && slot.witness_epoch.load(read) == worker + 40
+            && slot.mode.load(read) == slot_mode::CONCURRENT
+            && slot.state.load(read) == slot_state::ACTIVE
+            && slot.write_set_pages.load(read) == worker + 50
+            && slot.commit_seq.load(read) == 0
+            && slot.has_in_rw.load(read)
+            && slot.has_out_rw.load(read)
+            && slot.marked_for_abort.load(read)
+            && !slot.locks_pending.load(read)
+            && slot.cleanup_txn_id.load(read) == 0
+            && slot.claiming_timestamp.load(read) == 0
+    }
+
+    #[test]
+    fn slot_reuse_one_slot_concurrent_generations() {
+        use crate::core_types::{SlotCleanupResult, try_cleanup_orphaned_slot};
+        const WORKERS: u32 = 4;
+        const ROUNDS: u32 = 512;
+        let slots = TxnSlotArray::new(1);
+        let slot = slots.slot(0);
+        let barrier = std::sync::Barrier::new(WORKERS as usize);
+        let seen = AtomicU32::new(0);
+        let run = |worker: u32| {
+            let mut conflicts = 0_usize;
+            barrier.wait();
+            for round in 0..ROUNDS {
+                let id = u64::from(round * WORKERS + worker);
+                let (_, token) = loop {
+                    if let Ok(pair) = slots.acquire(
+                        id,
+                        0,
+                        worker,
+                        id + 10,
+                        id + 20,
+                        id + 30,
+                        id + 31,
+                        slot_mode::CONCURRENT,
+                        worker + 40,
+                    ) {
+                        break pair;
+                    }
+                    conflicts += 1;
+                    assert!(
+                        conflicts < 1_000_000,
+                        "worker={worker} stalled at round={round}"
+                    );
+                    thread::yield_now();
+                };
+                assert_eq!(seen.fetch_add(1, Ordering::AcqRel) + 1, token.epoch.get());
+                slot.write_set_pages.store(worker + 50, Ordering::Release);
+                slot.has_in_rw.store(true, Ordering::Release);
+                slot.has_out_rw.store(true, Ordering::Release);
+                slot.marked_for_abort.store(true, Ordering::Release);
+                assert!(matches_live_slot(slot, token, worker));
+                if round == 0 {
+                    // Negative control: the old cleaner's late store.
+                    slot.snapshot_high.store(0, Ordering::Release);
+                    assert!(!matches_live_slot(slot, token, worker));
+                    slot.snapshot_high.store(id + 31, Ordering::Release);
+                }
+                thread::yield_now();
+                assert!(matches_live_slot(slot, token, worker));
+                if round % 2 == 0 {
+                    assert!(slot.release(token));
+                } else {
+                    let result = try_cleanup_orphaned_slot(
+                        slot,
+                        id + 21,
+                        |_, _| false,
+                        |owner| {
+                            assert_eq!(owner, id);
+                            assert!(slot.is_cleaning(Ordering::Acquire));
+                            thread::yield_now();
+                        },
+                    );
+                    assert!(
+                        matches!(result, SlotCleanupResult::Reclaimed { orphan_txn_id, .. } if orphan_txn_id == id)
+                    );
+                }
+                if round % 64 == 0 || round == ROUNDS - 1 {
+                    eprintln!(
+                        "worker={worker} round={round} id={id} epoch={} transition={} conflicts={conflicts}",
+                        token.epoch.get(),
+                        if round % 2 == 0 { "release" } else { "reclaim" }
+                    );
+                }
+            }
+        };
+        thread::scope(|scope| {
+            for worker in 1..=WORKERS {
+                scope.spawn(move || run(worker));
+            }
+        });
+        assert_eq!(seen.load(Ordering::Acquire), WORKERS * ROUNDS);
+        assert_eq!(slot.txn_epoch.load(Ordering::Acquire), WORKERS * ROUNDS);
+        assert!(slot.is_free(Ordering::Acquire));
+    }
+
+    #[test]
+    fn slot_reuse_fences_initialization_and_rejects_stale_epoch() {
+        use crate::core_types::{SlotCleanupResult, try_cleanup_sentinel_slot};
+        let slots = TxnSlotArray::new(1);
+        let slot = slots.slot(0);
+        assert!(slot.phase1_claim(0).is_none());
+        assert!(slot.phase1_claim(encode_cleaning(5)).is_none());
+        let claim = slot.phase1_claim(7).unwrap();
+        let timeout =
+            slot.claiming_timestamp.load(Ordering::Acquire) + CLAIMING_TIMEOUT_NO_PID_SECS + 1;
+        let reap = || try_cleanup_sentinel_slot(slot, timeout, |_, _| false);
+        assert_eq!(reap(), SlotCleanupResult::CasRaceSkipped);
+        assert!(slot.phase1_claim(8).is_none());
+        let initialized = claim.phase2_initialize(10, 11, 12, 13, 14, slot_mode::CONCURRENT, 15);
+        assert_eq!(reap(), SlotCleanupResult::CasRaceSkipped);
+        let old = initialized.phase3_publish().unwrap();
+        assert!(slot.release(old));
+        let (_, new) = slots
+            .acquire(7, 0, 10, 22, 23, 24, 25, slot_mode::CONCURRENT, 26)
+            .unwrap();
+        assert_ne!(old.epoch, new.epoch);
+        assert!(!slot.release(old));
+        assert_eq!(slot.pid_birth.load(Ordering::Acquire), 22);
+        assert!(slot.release(new));
+
+        let cancelled = slot.phase1_claim(10).unwrap().phase2_initialize(
+            10,
+            11,
+            12,
+            13,
+            14,
+            slot_mode::CONCURRENT,
+            15,
+        );
+        drop(cancelled);
+        assert!(slot.is_free(Ordering::Acquire));
+        assert_eq!(slot.pid.load(Ordering::Acquire), 0);
+        assert_eq!(slot.snapshot_high.load(Ordering::Acquire), 0);
+        assert_eq!(slot.txn_epoch.load(Ordering::Acquire), 3);
+
+        // A dropped claim without a PID is recoverable after timeout.
+        drop(slot.phase1_claim(8).unwrap());
+        assert!(matches!(
+            try_cleanup_sentinel_slot(slot, u64::MAX, |_, _| true),
+            SlotCleanupResult::Reclaimed {
+                orphan_txn_id: 8,
+                was_claiming: true
+            }
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn slot_reuse_after_editor_process_exit_and_pid_recycling() {
+        use crate::core_types::{SlotCleanupResult, try_cleanup_orphaned_slot};
+        let slot = SharedTxnSlot::new();
+        let (pid, birth) = editor_identity();
+        assert_ne!(birth, 0);
+        let reap = || try_cleanup_orphaned_slot(&slot, 100, |_, _| false, |id| assert_eq!(id, 91));
+        for abandoned in [EDIT_STARTING | 0x7fff_fff0, u64::from(pid)] {
+            slot.txn_id.store(encode_cleaning(91), Ordering::Release);
+            slot.claiming_timestamp.store(1, Ordering::Release);
+            slot.editor_birth.store(birth ^ 1, Ordering::Release);
+            // The preceding editor's birth cannot evict a live initializer.
+            slot.editor
+                .store(EDIT_STARTING | u64::from(pid), Ordering::Release);
+            assert_eq!(reap(), SlotCleanupResult::CasRaceSkipped);
+            slot.editor.store(abandoned, Ordering::Release);
+            assert!(matches!(
+                reap(),
+                SlotCleanupResult::Reclaimed {
+                    orphan_txn_id: 91,
+                    ..
+                }
+            ));
+            assert!(slot.is_free(Ordering::Acquire));
+        }
+    }
 
     #[test]
     fn test_slot_free_clears_all_fields_txnid_last() {
@@ -1698,7 +2019,7 @@ mod tests {
         slot.cleanup_txn_id.store(77, Ordering::Release);
 
         // Release the slot.
-        slot.release();
+        assert!(slot.release(TxnToken::new(TxnId::new(42).unwrap(), TxnEpoch::new(0))));
 
         // All fields must be zeroed.
         assert!(slot.is_free(Ordering::Acquire));
@@ -1735,7 +2056,7 @@ mod tests {
     fn test_txn_slot_array_acquire_release() {
         let arr = TxnSlotArray::new(4);
 
-        let idx = arr
+        let (idx, token) = arr
             .acquire(
                 42,
                 0,
@@ -1754,7 +2075,7 @@ mod tests {
         assert_eq!(arr.slot(idx).txn_id.load(Ordering::Acquire), 42);
 
         // Release the slot.
-        arr.slot(idx).release();
+        assert!(arr.slot(idx).release(token));
         assert_eq!(arr.free_count(), 4);
     }
 
@@ -1762,10 +2083,10 @@ mod tests {
     fn test_max_txn_slots_exhaustion_returns_busy() {
         let arr = TxnSlotArray::new(2);
 
-        let idx0 = arr
+        let (idx0, token) = arr
             .acquire(1, 0, 100, 10000, 50000, 1, 1, slot_mode::CONCURRENT, 0)
             .expect("first acquire");
-        let idx1 = arr
+        let (idx1, _) = arr
             .acquire(2, 0, 100, 10000, 50000, 2, 2, slot_mode::CONCURRENT, 0)
             .expect("second acquire");
         assert_ne!(idx0, idx1);
@@ -1777,8 +2098,8 @@ mod tests {
         assert_eq!(err, SlotAcquireError::AllSlotsBusy);
 
         // Release one and re-acquire.
-        arr.slot(idx0).release();
-        let idx_reacquired = arr
+        assert!(arr.slot(idx0).release(token));
+        let (idx_reacquired, _) = arr
             .acquire(3, 0, 100, 10000, 50000, 3, 3, slot_mode::CONCURRENT, 0)
             .expect("acquire should succeed after release");
         assert_eq!(idx_reacquired, idx0);
@@ -1794,13 +2115,13 @@ mod tests {
             .unwrap();
 
         // Hint at slot 0 — should wrap and find slot 1.
-        let idx = arr
+        let (idx, _) = arr
             .acquire(2, 0, 100, 10000, 50000, 2, 2, slot_mode::CONCURRENT, 0)
             .unwrap();
         assert_eq!(idx, 1);
 
         // Hint at slot 3 — should wrap to slot 2 or 3.
-        let idx2 = arr
+        let (idx2, _) = arr
             .acquire(3, 3, 100, 10000, 50000, 3, 3, slot_mode::CONCURRENT, 0)
             .unwrap();
         assert!(idx2 == 2 || idx2 == 3);
@@ -1811,8 +2132,8 @@ mod tests {
         let slot = SharedTxnSlot::new();
 
         // Process A (pid=100, birth=T1) claims slot.
-        assert!(slot.phase1_claim(42));
-        slot.phase2_initialize(
+        let claim = slot.phase1_claim(42).unwrap();
+        let initialized = claim.phase2_initialize(
             100,   // pid
             1000,  // pid_birth T1
             50000, // lease
@@ -1821,7 +2142,7 @@ mod tests {
             slot_mode::CONCURRENT,
             0,
         );
-        assert!(slot.phase3_publish(42));
+        assert!(initialized.phase3_publish().is_some());
 
         // Simulate process death: slot still shows pid=100, birth=1000.
         // Process B (pid=100, birth=2000 — different birth) observes slot.
@@ -1845,14 +2166,15 @@ mod tests {
         assert!(slot.is_free(Ordering::Acquire));
 
         // Phase 1.
-        assert!(slot.phase1_claim(42));
+        let claim = slot.phase1_claim(42).unwrap();
         assert!(slot.is_claiming(Ordering::Acquire));
 
         // Phase 2.
-        slot.phase2_initialize(1234, 99999, 50000, 100, 100, slot_mode::CONCURRENT, 7);
+        let initialized =
+            claim.phase2_initialize(1234, 99999, 50000, 100, 100, slot_mode::CONCURRENT, 7);
 
         // Phase 3.
-        assert!(slot.phase3_publish(42));
+        let token = initialized.phase3_publish().unwrap();
         assert!(!slot.is_sentinel(Ordering::Acquire));
         assert_eq!(slot.txn_id.load(Ordering::Acquire), 42);
 
@@ -1861,7 +2183,7 @@ mod tests {
         slot.state.store(slot_state::COMMITTED, Ordering::Release);
 
         // Release.
-        slot.release();
+        assert!(slot.release(token));
         assert!(slot.is_free(Ordering::Acquire));
     }
 
@@ -1871,8 +2193,8 @@ mod tests {
         let s1 = Arc::clone(&slot);
         let s2 = Arc::clone(&slot);
 
-        let h1 = thread::spawn(move || s1.phase1_claim(42));
-        let h2 = thread::spawn(move || s2.phase1_claim(99));
+        let h1 = thread::spawn(move || s1.phase1_claim(42).is_some());
+        let h2 = thread::spawn(move || s2.phase1_claim(99).is_some());
 
         let r1 = h1.join().unwrap();
         let r2 = h2.join().unwrap();
@@ -1896,7 +2218,7 @@ mod tests {
                 for i in 0_u64..50 {
                     let tid = worker * 100 + i + 1;
                     let hint = usize::try_from(tid % 256).unwrap_or(0);
-                    let idx = a
+                    let (idx, _) = a
                         .acquire(
                             tid,
                             hint,
@@ -1930,18 +2252,22 @@ mod tests {
         assert_eq!(slot.txn_epoch.load(Ordering::Acquire), 0);
 
         // First use.
-        assert!(slot.phase1_claim(1));
-        slot.phase2_initialize(100, 10000, 50000, 1, 1, slot_mode::CONCURRENT, 0);
-        assert!(slot.phase3_publish(1));
+        let claim = slot.phase1_claim(1).unwrap();
+        let token = claim
+            .phase2_initialize(100, 10000, 50000, 1, 1, slot_mode::CONCURRENT, 0)
+            .phase3_publish()
+            .unwrap();
         assert_eq!(slot.txn_epoch.load(Ordering::Acquire), 1);
-        slot.release();
+        assert!(slot.release(token));
 
         // Second use — epoch must be 2.
-        assert!(slot.phase1_claim(2));
-        slot.phase2_initialize(100, 10000, 50000, 2, 2, slot_mode::CONCURRENT, 0);
-        assert!(slot.phase3_publish(2));
+        let claim = slot.phase1_claim(2).unwrap();
+        let token = claim
+            .phase2_initialize(100, 10000, 50000, 2, 2, slot_mode::CONCURRENT, 0)
+            .phase3_publish()
+            .unwrap();
         assert_eq!(slot.txn_epoch.load(Ordering::Acquire), 2);
-        slot.release();
+        assert!(slot.release(token));
     }
 
     // =======================================================================
@@ -2022,15 +2348,17 @@ mod tests {
         let mut rcri = RecentlyCommittedReadersIndex::new(16);
         let slot = SharedTxnSlot::new();
 
-        assert!(slot.phase1_claim(42));
-        slot.phase2_initialize(100, 10000, 50000, 50, 50, slot_mode::CONCURRENT, 0);
-        assert!(slot.phase3_publish(42));
+        let claim = slot.phase1_claim(42).unwrap();
+        let token = claim
+            .phase2_initialize(100, 10000, 50000, 50, 50, slot_mode::CONCURRENT, 0)
+            .phase3_publish()
+            .unwrap();
 
         let entry = RcriEntry::new(42, 100, 50, &[5, 10, 15]);
         rcri.insert(entry, 0).expect("insert before slot free");
         assert_eq!(rcri.len(), 1);
 
-        slot.release();
+        assert!(slot.release(token));
         assert!(slot.is_free(Ordering::Acquire));
 
         let matches: Vec<_> = rcri.query_incoming_edges(10, 200).collect();

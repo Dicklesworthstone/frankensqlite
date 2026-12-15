@@ -3223,41 +3223,37 @@ pub fn try_cleanup_sentinel_slot(
     now_epoch_secs: u64,
     process_alive: impl Fn(u32, u64) -> bool,
 ) -> SlotCleanupResult {
+    cleanup_slot(slot, now_epoch_secs, &process_alive, None)
+}
+
+/// Probe the transaction outside the slot's mutation window. A slow liveness
+/// check cannot block a live owner from releasing, so all inputs to a positive
+/// reclaim decision must still match under exclusive ownership.
+fn cleanup_slot(
+    slot: &SharedTxnSlot,
+    now_epoch_secs: u64,
+    process_alive: &dyn Fn(u32, u64) -> bool,
+    release_locks: Option<&dyn Fn(u64)>,
+) -> SlotCleanupResult {
+    let epoch = slot.txn_epoch.load(Ordering::Acquire);
     let tid = slot.txn_id.load(Ordering::Acquire);
-    if tid == 0 {
+    if tid == 0 || (!is_sentinel(tid) && release_locks.is_none()) {
         return SlotCleanupResult::NotApplicable;
     }
-
     let tag = decode_tag(tid);
-    if tag == 0 {
+    let was_claiming = tag == TAG_CLAIMING;
+    let pid = slot.pid.load(Ordering::Acquire);
+    let birth = slot.pid_birth.load(Ordering::Acquire);
+    let lease = slot.lease_expiry.load(Ordering::Acquire);
+    let claiming_ts = slot.claiming_timestamp.load(Ordering::Acquire);
+    if tag == 0 && lease > now_epoch_secs {
         return SlotCleanupResult::NotApplicable;
     }
-
-    let was_claiming = tag == TAG_CLAIMING;
-    let reclaim_pid = slot.pid.load(Ordering::Acquire);
-    let prior_cleanup_marker = slot.cleanup_txn_id.load(Ordering::Acquire);
-
-    // Seed claiming_timestamp if not yet set (CAS to avoid race).
-    let claiming_ts = slot.claiming_timestamp.load(Ordering::Acquire);
-    if claiming_ts == 0 {
-        let _ = slot.claiming_timestamp.compare_exchange(
-            0,
-            now_epoch_secs,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        return SlotCleanupResult::StillRecent;
+    if (tag == 0 || was_claiming) && pid != 0 && birth != 0 && process_alive(pid, birth) {
+        return SlotCleanupResult::ProcessAlive;
     }
-
-    // For CLAIMING slots: check if the process is alive before reclaiming.
-    if was_claiming {
-        let pid = slot.pid.load(Ordering::Acquire);
-        let birth = slot.pid_birth.load(Ordering::Acquire);
-        if pid != 0 && birth != 0 && process_alive(pid, birth) {
-            return SlotCleanupResult::ProcessAlive;
-        }
-
-        let timeout = if pid == 0 || birth == 0 {
+    if tag != 0 && claiming_ts != 0 {
+        let timeout = if was_claiming && (pid == 0 || birth == 0) {
             CLAIMING_TIMEOUT_NO_PID_SECS
         } else {
             CLAIMING_TIMEOUT_SECS
@@ -3265,81 +3261,62 @@ pub fn try_cleanup_sentinel_slot(
         if now_epoch_secs.saturating_sub(claiming_ts) <= timeout {
             return SlotCleanupResult::StillRecent;
         }
-    } else {
-        // TAG_CLEANING: if stuck longer than timeout, reclaim.
-        if now_epoch_secs.saturating_sub(claiming_ts) <= CLAIMING_TIMEOUT_SECS {
-            return SlotCleanupResult::StillRecent;
-        }
     }
-
-    let orphan_txn_id = decode_payload(tid);
-
-    // For CLAIMING: transition to CLEANING first (preserves identity).
-    if was_claiming {
-        let cleaning_word = encode_cleaning(orphan_txn_id);
-        if slot
-            .txn_id
-            .compare_exchange(tid, cleaning_word, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return SlotCleanupResult::CasRaceSkipped;
-        }
-        // Stamp the transition time for the CLEANING phase.
+    let Some(edit) = slot.try_edit(tid) else {
+        return SlotCleanupResult::CasRaceSkipped;
+    };
+    if slot.txn_id.load(Ordering::Acquire) != tid
+        || slot.txn_epoch.load(Ordering::Acquire) != epoch
+        || slot.pid.load(Ordering::Acquire) != pid
+        || slot.pid_birth.load(Ordering::Acquire) != birth
+        || slot.lease_expiry.load(Ordering::Acquire) != lease
+        || slot.claiming_timestamp.load(Ordering::Acquire) != claiming_ts
+    {
+        return SlotCleanupResult::CasRaceSkipped;
+    }
+    if tag != 0 && claiming_ts == 0 {
         slot.claiming_timestamp
             .store(now_epoch_secs, Ordering::Release);
-        tracing::info!(
-            orphan_txn_id,
-            "transitioned stale CLAIMING slot to CLEANING"
-        );
+        return SlotCleanupResult::StillRecent;
     }
-
-    // Now clear the slot fields and free it.
-    // TAG_CLEANING payload preserves identity for retryable cleanup (bd-22n.13).
+    let orphan_txn_id = decode_payload(tid);
+    let prior_cleanup_marker = slot.cleanup_txn_id.load(Ordering::Acquire);
+    if release_locks.is_none() && slot.locks_pending.load(Ordering::Acquire) {
+        // A horizon scan has no lock table. Leave this to orphan recovery.
+        return SlotCleanupResult::NotApplicable;
+    }
+    if release_locks.is_some() {
+        slot.locks_pending.store(true, Ordering::Release);
+    }
+    // Preserve the lock owner even if the cleaner dies before the mirror
+    // or timestamp store. A retry can repeat the idempotent lock release.
+    slot.txn_id
+        .store(encode_cleaning(orphan_txn_id), Ordering::Release);
     slot.cleanup_txn_id.store(orphan_txn_id, Ordering::Release);
-
+    slot.claiming_timestamp
+        .store(now_epoch_secs, Ordering::Release);
+    if let Some(release) = release_locks
+        && orphan_txn_id != 0
+    {
+        release(orphan_txn_id);
+    }
+    edit.clear();
+    if tag == 0 || (!was_claiming && prior_cleanup_marker != 0) {
+        GLOBAL_TXN_SLOT_METRICS.record_slot_released(None, pid);
+    }
     tracing::info!(
         orphan_txn_id,
         was_claiming,
-        "reclaiming stale sentinel slot"
+        slot_pid = pid,
+        slot_pid_birth = birth,
+        slot_lease_expiry = lease,
+        cleanup_started_at = now_epoch_secs,
+        "reclaimed transaction slot"
     );
-
-    // Safely free the slot by CASing from cleaning_word to 0.
-    // We avoid blindly clearing fields here because multiple cleaners might race
-    // and corrupt the slot if it is quickly re-allocated by a new transaction.
-    let cleaning_word = encode_cleaning(orphan_txn_id);
-    if slot
-        .txn_id
-        .compare_exchange(cleaning_word, 0, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        // Zero all fields as per bead_id=bd-2xns field_order_state.
-        slot.state.store(0, Ordering::Release);
-        slot.mode.store(0, Ordering::Release);
-        slot.commit_seq.store(0, Ordering::Release);
-        slot.begin_seq.store(0, Ordering::Release);
-        slot.snapshot_high.store(0, Ordering::Release);
-        slot.witness_epoch.store(0, Ordering::Release);
-        slot.has_in_rw.store(false, Ordering::Release);
-        slot.has_out_rw.store(false, Ordering::Release);
-        slot.marked_for_abort.store(false, Ordering::Release);
-        slot.write_set_pages.store(0, Ordering::Release);
-        slot.pid.store(0, Ordering::Release);
-        slot.pid_birth.store(0, Ordering::Release);
-        slot.lease_expiry.store(0, Ordering::Release);
-        slot.cleanup_txn_id.store(0, Ordering::Release);
-        slot.claiming_timestamp.store(0, Ordering::Release);
-
-        if !was_claiming && prior_cleanup_marker != 0 {
-            GLOBAL_TXN_SLOT_METRICS.record_slot_released(None, reclaim_pid);
-        }
-
-        return SlotCleanupResult::Reclaimed {
-            orphan_txn_id,
-            was_claiming,
-        };
+    SlotCleanupResult::Reclaimed {
+        orphan_txn_id,
+        was_claiming,
     }
-
-    SlotCleanupResult::CasRaceSkipped
 }
 
 /// Scan all slots, clean up stale sentinels, then compute the new GC horizon.
@@ -3447,212 +3424,13 @@ pub struct OrphanedSlotCleanupStats {
 /// # Returns
 ///
 /// A [`SlotCleanupResult`] indicating what action was taken.
-#[allow(clippy::too_many_lines)]
 pub fn try_cleanup_orphaned_slot(
     slot: &SharedTxnSlot,
     now_epoch_secs: u64,
     process_alive: impl Fn(u32, u64) -> bool,
     release_locks: impl Fn(u64),
 ) -> SlotCleanupResult {
-    // Single-read-per-iteration rule: snapshot txn_id ONCE.
-    let tid = slot.txn_id.load(Ordering::Acquire);
-    if tid == 0 {
-        return SlotCleanupResult::NotApplicable;
-    }
-
-    let tag = decode_tag(tid);
-
-    if tag != 0 {
-        // ===== Sentinel-tagged slot =====
-        let was_claiming = tag == TAG_CLAIMING;
-        let reclaim_pid = slot.pid.load(Ordering::Acquire);
-        let prior_cleanup_marker = slot.cleanup_txn_id.load(Ordering::Acquire);
-
-        // Seed claiming_timestamp if not yet set (CAS to avoid race).
-        let claiming_ts = slot.claiming_timestamp.load(Ordering::Acquire);
-        if claiming_ts == 0 {
-            let _ = slot.claiming_timestamp.compare_exchange(
-                0,
-                now_epoch_secs,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            return SlotCleanupResult::StillRecent;
-        }
-
-        if was_claiming {
-            // TAG_CLAIMING: check process liveness first.
-            let pid = slot.pid.load(Ordering::Acquire);
-            let birth = slot.pid_birth.load(Ordering::Acquire);
-            if pid != 0 && birth != 0 && process_alive(pid, birth) {
-                return SlotCleanupResult::ProcessAlive;
-            }
-
-            let timeout = if pid == 0 || birth == 0 {
-                CLAIMING_TIMEOUT_NO_PID_SECS
-            } else {
-                CLAIMING_TIMEOUT_SECS
-            };
-            if now_epoch_secs.saturating_sub(claiming_ts) <= timeout {
-                return SlotCleanupResult::StillRecent;
-            }
-        } else {
-            // TAG_CLEANING: if stuck longer than timeout, reclaim.
-            if now_epoch_secs.saturating_sub(claiming_ts) <= CLAIMING_TIMEOUT_SECS {
-                return SlotCleanupResult::StillRecent;
-            }
-        }
-
-        let orphan_txn_id = decode_payload(tid);
-        let cleaning_word = encode_cleaning(orphan_txn_id);
-
-        if was_claiming {
-            // Transition CLAIMING → CLEANING (preserves identity).
-            if slot
-                .txn_id
-                .compare_exchange(tid, cleaning_word, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return SlotCleanupResult::CasRaceSkipped;
-            }
-            slot.claiming_timestamp
-                .store(now_epoch_secs, Ordering::Release);
-            tracing::info!(
-                orphan_txn_id,
-                slot_pid = reclaim_pid,
-                slot_pid_birth = slot.pid_birth.load(Ordering::Acquire),
-                slot_lease_expiry = slot.lease_expiry.load(Ordering::Acquire),
-                cleanup_started_at = now_epoch_secs,
-                "transitioned stale CLAIMING slot to CLEANING"
-            );
-        }
-
-        // TAG_CLEANING payload preserves identity for retryable lock release.
-        slot.cleanup_txn_id.store(orphan_txn_id, Ordering::Release);
-
-        // Release page locks (idempotent).
-        if orphan_txn_id != 0 {
-            release_locks(orphan_txn_id);
-        }
-
-        tracing::info!(
-            orphan_txn_id,
-            was_claiming,
-            slot_pid = reclaim_pid,
-            slot_pid_birth = slot.pid_birth.load(Ordering::Acquire),
-            slot_lease_expiry = slot.lease_expiry.load(Ordering::Acquire),
-            cleanup_started_at = now_epoch_secs,
-            "reclaiming stale sentinel slot"
-        );
-
-        if slot
-            .txn_id
-            .compare_exchange(cleaning_word, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // Zero all fields as per bead_id=bd-2xns field_order_state.
-            slot.state.store(0, Ordering::Release);
-            slot.mode.store(0, Ordering::Release);
-            slot.commit_seq.store(0, Ordering::Release);
-            slot.begin_seq.store(0, Ordering::Release);
-            slot.snapshot_high.store(0, Ordering::Release);
-            slot.witness_epoch.store(0, Ordering::Release);
-            slot.has_in_rw.store(false, Ordering::Release);
-            slot.has_out_rw.store(false, Ordering::Release);
-            slot.marked_for_abort.store(false, Ordering::Release);
-            slot.write_set_pages.store(0, Ordering::Release);
-            slot.pid.store(0, Ordering::Release);
-            slot.pid_birth.store(0, Ordering::Release);
-            slot.lease_expiry.store(0, Ordering::Release);
-            slot.cleanup_txn_id.store(0, Ordering::Release);
-            slot.claiming_timestamp.store(0, Ordering::Release);
-
-            if !was_claiming && prior_cleanup_marker != 0 {
-                GLOBAL_TXN_SLOT_METRICS.record_slot_released(None, reclaim_pid);
-            }
-
-            return SlotCleanupResult::Reclaimed {
-                orphan_txn_id,
-                was_claiming,
-            };
-        }
-
-        return SlotCleanupResult::CasRaceSkipped;
-    }
-
-    // ===== Real TxnId (no sentinel tag) =====
-    let lease = slot.lease_expiry.load(Ordering::Acquire);
-    if lease != 0 && lease > now_epoch_secs {
-        // Lease not expired — slot is still valid.
-        return SlotCleanupResult::NotApplicable;
-    }
-
-    let pid = slot.pid.load(Ordering::Acquire);
-    let birth = slot.pid_birth.load(Ordering::Acquire);
-    if pid != 0 && birth != 0 && process_alive(pid, birth) {
-        return SlotCleanupResult::ProcessAlive;
-    }
-
-    // Dead process with expired (or zero) lease — reclaim.
-    let orphan_txn_id = decode_payload(tid);
-
-    // Write cleanup_txn_id BEFORE sentinel overwrite (crash-safety).
-    slot.cleanup_txn_id.store(orphan_txn_id, Ordering::Release);
-
-    // CAS to CLEANING.
-    let cleaning_word = encode_cleaning(orphan_txn_id);
-    if slot
-        .txn_id
-        .compare_exchange(tid, cleaning_word, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return SlotCleanupResult::CasRaceSkipped;
-    }
-    slot.claiming_timestamp
-        .store(now_epoch_secs, Ordering::Release);
-
-    // Release page locks (idempotent).
-    release_locks(orphan_txn_id);
-
-    tracing::info!(
-        orphan_txn_id,
-        slot_pid = pid,
-        slot_pid_birth = birth,
-        slot_lease_expiry = lease,
-        cleanup_started_at = now_epoch_secs,
-        "reclaiming orphaned real TxnId slot"
-    );
-
-    if slot
-        .txn_id
-        .compare_exchange(cleaning_word, 0, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        // Zero all fields as per bead_id=bd-2xns field_order_state.
-        slot.state.store(0, Ordering::Release);
-        slot.mode.store(0, Ordering::Release);
-        slot.commit_seq.store(0, Ordering::Release);
-        slot.begin_seq.store(0, Ordering::Release);
-        slot.snapshot_high.store(0, Ordering::Release);
-        slot.witness_epoch.store(0, Ordering::Release);
-        slot.has_in_rw.store(false, Ordering::Release);
-        slot.has_out_rw.store(false, Ordering::Release);
-        slot.marked_for_abort.store(false, Ordering::Release);
-        slot.write_set_pages.store(0, Ordering::Release);
-        slot.pid.store(0, Ordering::Release);
-        slot.pid_birth.store(0, Ordering::Release);
-        slot.lease_expiry.store(0, Ordering::Release);
-        slot.cleanup_txn_id.store(0, Ordering::Release);
-        slot.claiming_timestamp.store(0, Ordering::Release);
-
-        GLOBAL_TXN_SLOT_METRICS.record_slot_released(None, pid);
-        return SlotCleanupResult::Reclaimed {
-            orphan_txn_id,
-            was_claiming: false,
-        };
-    }
-
-    SlotCleanupResult::CasRaceSkipped
+    cleanup_slot(slot, now_epoch_secs, &process_alive, Some(&release_locks))
 }
 
 /// Scan all slots and clean up orphaned entries (§5.6.2.2).
@@ -6376,6 +6154,69 @@ mod tests {
 
     const BEAD_2XNS: &str = "bd-2xns";
 
+    #[test]
+    fn slot_reuse_after_liveness_probe_cannot_inherit_cleanup_marker() {
+        use crate::cache_aligned::{TxnSlotArray, slot_mode};
+        let slots = TxnSlotArray::new(1);
+        let slot = slots.slot(0);
+        slots
+            .acquire(41, 0, 9, 101, 10, 10, 11, slot_mode::CONCURRENT, 1)
+            .unwrap();
+        let result = try_cleanup_orphaned_slot(
+            slot,
+            100,
+            |pid, birth| {
+                assert_eq!((pid, birth), (9, 101));
+                // A second reaper wins while the first is probing liveness.
+                assert!(matches!(
+                    try_cleanup_orphaned_slot(slot, 100, |_, _| false, |id| assert_eq!(id, 41)),
+                    SlotCleanupResult::Reclaimed { .. }
+                ));
+                slots
+                    .acquire(42, 0, 9, 202, 500, 33, 35, slot_mode::CONCURRENT, 3)
+                    .unwrap();
+                false
+            },
+            |_| panic!("the losing cleaner released locks"),
+        );
+        assert_eq!(result, SlotCleanupResult::CasRaceSkipped);
+        assert_eq!(slot.txn_id.load(Ordering::Acquire), 42);
+        assert_eq!(slot.cleanup_txn_id.load(Ordering::Acquire), 0);
+        assert_eq!(slot.pid_birth.load(Ordering::Acquire), 202);
+        assert_eq!(slot.snapshot_high.load(Ordering::Acquire), 35);
+    }
+
+    #[test]
+    fn slot_reuse_while_lock_release_is_paused_stays_exclusive() {
+        use crate::cache_aligned::{TxnSlotArray, slot_mode};
+        let slots = TxnSlotArray::new(1);
+        let slot = slots.slot(0);
+        slots
+            .acquire(11, 0, 9, 202, 10, 7, 7, slot_mode::CONCURRENT, 3)
+            .unwrap();
+        let result = try_cleanup_orphaned_slot(
+            slot,
+            100,
+            |_, _| false,
+            |id| {
+                assert_eq!(id, 11);
+                let competing = try_cleanup_sentinel_slot(slot, 200, |_, _| false);
+                assert_eq!(competing, SlotCleanupResult::CasRaceSkipped);
+                assert!(
+                    slots
+                        .acquire(12, 0, 9, 303, 500, 17, 17, slot_mode::CONCURRENT, 4)
+                        .is_err()
+                );
+                assert_eq!(slot.txn_id.load(Ordering::Acquire), encode_cleaning(11));
+            },
+        );
+        assert!(matches!(result, SlotCleanupResult::Reclaimed { .. }));
+        slots
+            .acquire(12, 0, 9, 303, 500, 17, 17, slot_mode::CONCURRENT, 4)
+            .unwrap();
+        assert_eq!(slot.txn_epoch.load(Ordering::Acquire), 2);
+    }
+
     /// Helper: create a slot with a real TxnId, lease, and process identity.
     fn make_orphaned_real_slot(
         txn_id_raw: u64,
@@ -6390,6 +6231,97 @@ mod tests {
         slot.pid_birth.store(pid_birth, Ordering::Release);
         slot.begin_seq.store(50, Ordering::Release);
         slot
+    }
+
+    #[test]
+    fn slot_reuse_interrupted_cleanup_preserves_lock_owner_until_replay() {
+        use crate::cache_aligned::{TxnSlotArray, slot_mode};
+        use crate::ebr::{VersionGuard, VersionGuardRegistry};
+        let slots = TxnSlotArray::new(1);
+        let slot = slots.slot(0);
+        let locks = InProcessPageLockTable::new();
+        let page = PageNumber::new(8).unwrap();
+        let (_, old) = slots
+            .acquire(31, 0, 17, 35, 45, 12, 13, slot_mode::CONCURRENT, 2)
+            .unwrap();
+        locks.try_acquire(page, old.id).unwrap();
+        let registry = Arc::new(VersionGuardRegistry::default());
+        let reader = VersionGuard::pin(Arc::clone(&registry));
+        reader.set_pinned_commit_seq(15);
+        let interrupted = std::panic::catch_unwind(|| {
+            try_cleanup_orphaned_slot(
+                slot,
+                50,
+                |_, _| false,
+                |_| panic!("interrupted lock release"),
+            )
+        });
+        assert!(interrupted.is_err());
+        assert_eq!(slot.txn_id.load(Ordering::Acquire), encode_cleaning(31));
+        assert_eq!(
+            try_cleanup_sentinel_slot(slot, 100, |_, _| false),
+            SlotCleanupResult::NotApplicable
+        );
+        assert_eq!(locks.holder(page), Some(old.id));
+        assert_eq!(
+            raise_gc_horizon(slots.slots(), CommitSeq::new(10), CommitSeq::new(99)).new_horizon,
+            CommitSeq::new(10)
+        );
+        assert!(matches!(
+            try_cleanup_orphaned_slot(
+                slot,
+                100,
+                |_, _| false,
+                |id| {
+                    assert_eq!(id, old.id.get());
+                    locks.release_all(old.id);
+                }
+            ),
+            SlotCleanupResult::Reclaimed {
+                orphan_txn_id: 31,
+                ..
+            }
+        ));
+        let (_, successor) = slots
+            .acquire(32, 0, 17, 40, 100, 20, 21, slot_mode::CONCURRENT, 3)
+            .unwrap();
+        locks.try_acquire(page, successor.id).unwrap();
+        assert!(!slot.release(old));
+        assert_eq!(
+            try_cleanup_orphaned_slot(
+                slot,
+                1000,
+                |p, b| (p, b) == (17, 40),
+                |_| panic!("live owner")
+            ),
+            SlotCleanupResult::ProcessAlive
+        );
+        assert_eq!(locks.holder(page), Some(successor.id));
+        let pins = registry
+            .all_reader_pins()
+            .into_iter()
+            .map(|pin| ReaderPinCommitSeq {
+                guard_id: pin.guard_id,
+                pinned_for: pin.pinned_for,
+                pinned_commit_seq: pin.pinned_commit_seq.map(CommitSeq::new),
+            })
+            .collect::<Vec<_>>();
+        let horizon = raise_gc_horizon_with_reader_clamp(
+            slots.slots(),
+            CommitSeq::new(10),
+            CommitSeq::new(99),
+            &pins,
+            1,
+        );
+        assert_eq!(horizon.new_horizon, CommitSeq::new(14));
+        drop(reader);
+        assert!(registry.all_reader_pins().is_empty());
+        assert_eq!(
+            raise_gc_horizon(slots.slots(), CommitSeq::new(14), CommitSeq::new(99)).new_horizon,
+            CommitSeq::new(20)
+        );
+        assert!(locks.release(page, successor.id));
+        assert!(slot.release(successor));
     }
 
     #[test]
@@ -6977,7 +6909,7 @@ mod tests {
                         .expect("bead_id={BEAD_2G5_1} slot count should fit u64"),
             )
             .expect("bead_id={BEAD_2G5_1} hint index should fit usize");
-            let slot_index = slot_array
+            let (slot_index, token) = slot_array
                 .acquire(
                     txn_id_raw,
                     hint_index,
@@ -6990,7 +6922,11 @@ mod tests {
                     1,
                 )
                 .expect("bead_id={BEAD_2G5_1} slot allocation should succeed");
-            slot_array.slot(std::hint::black_box(slot_index)).release();
+            assert!(
+                slot_array
+                    .slot(std::hint::black_box(slot_index))
+                    .release(token)
+            );
         }
 
         let operations = u128::from(TXN_SLOT_LATENCY_ITERATIONS_PER_SAMPLE).saturating_mul(2);
@@ -7206,12 +7142,11 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
-            assert!(
-                writer_slot.phase1_claim(66_606),
-                "bead_id={BEAD_2G5_1} cross-process writer should claim slot",
-            );
+            let claim = writer_slot
+                .phase1_claim(66_606)
+                .expect("writer should claim slot");
             writer_slot.claiming_timestamp.store(123, Ordering::Release);
-            writer_slot.phase2_initialize(
+            let initialized = claim.phase2_initialize(
                 1_234,
                 5_678,
                 10_000,
@@ -7220,17 +7155,16 @@ mod tests {
                 crate::cache_aligned::slot_mode::CONCURRENT,
                 3,
             );
-            assert!(
-                writer_slot.phase3_publish(66_606),
-                "bead_id={BEAD_2G5_1} cross-process writer should publish slot",
-            );
+            let token = initialized
+                .phase3_publish()
+                .expect("writer should publish slot");
             ready_tx
                 .send(())
                 .expect("bead_id={BEAD_2G5_1} ready signal should send");
             release_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("bead_id={BEAD_2G5_1} release signal should arrive");
-            writer_slot.release();
+            assert!(writer_slot.release(token));
         });
         ready_rx
             .recv_timeout(Duration::from_secs(2))

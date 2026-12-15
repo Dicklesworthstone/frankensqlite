@@ -145,6 +145,43 @@ must not produce process-global state leakage.
   remains tracked by #19 (Unix) and #395 (Windows). No nanosecond propagation
   bound is established by the presence of shared-memory types.
 
+#### Cross-process write skew
+
+With the v0.6.0 Linux CLI, three processes can all commit changes that
+violate a constraint spanning different pages. All three commits still
+succeed with `PRAGMA fsqlite.serializable = ON` in every process. Use connections
+in a single process when transactions depend on serializable isolation.
+Retrying busy errors cannot fix a history in which every commit succeeds.
+
+To reproduce on a fresh file, enable WAL and create three tables with
+independent roots. Run this setup once.
+
+```sql
+PRAGMA journal_mode = WAL;
+CREATE TABLE t0(id INTEGER PRIMARY KEY, v INTEGER);
+CREATE TABLE t1(id INTEGER PRIMARY KEY, v INTEGER);
+CREATE TABLE t2(id INTEGER PRIMARY KEY, v INTEGER);
+INSERT INTO t0 VALUES(1,0);
+INSERT INTO t1 VALUES(1,0);
+INSERT INTO t2 VALUES(1,0);
+```
+
+Open that file in three separate `fsqlite` processes. Run each row across
+all three sessions before moving to the next row.
+
+| Step | A | B | C |
+|---|---|---|---|
+| Begin | `BEGIN;` | `BEGIN;` | `BEGIN;` |
+| Read | `SELECT v FROM t1 WHERE id=1;` | `SELECT v FROM t2 WHERE id=1;` | `SELECT v FROM t0 WHERE id=1;` |
+| Write | `UPDATE t0 SET v=1 WHERE id=1;` | `UPDATE t1 SET v=1 WHERE id=1;` | `UPDATE t2 SET v=1 WHERE id=1;` |
+| Finish | `COMMIT;` | `COMMIT;` | `COMMIT;` |
+
+Each reader saw zero, so A would have to run before B, B before C and C
+before A. No serial order works. Stock SQLite reopened all three ones and
+reported `integrity_check = ok`. Structural integrity cannot detect this
+isolation failure. The replay and shared coordination work are tracked in
+`bd-6hdwo.41` and `bd-zywqc.20`.
+
 ### 4. Plan-cache visibility — does the prepared-statement cache participate?
 
 **Yes**, and this is exactly the bug surface that produced the
