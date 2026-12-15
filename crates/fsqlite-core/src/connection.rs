@@ -33247,7 +33247,7 @@ impl Connection {
             let schema = self.schema.borrow();
             select_limited_join_is_vdbe_eligible(select, &schema)
                 || select_where_joined_lookup_is_vdbe_eligible(select, &schema)
-                || select_reordered_comma_join_is_vdbe_eligible(select, &schema)
+                || select_reordered_inner_join_is_vdbe_eligible(select, &schema)
         }
     }
 
@@ -150193,32 +150193,37 @@ fn select_join_shape_is_vdbe_eligible_as(select: &SelectStatement, joined_by_whe
     }
 }
 
-/// bd-9nh8k: a comma join of three or more tables (`FROM a, b, c WHERE ...`)
+/// bd-9nh8k, bd-3jyou: an inner join of three or more tables
 /// whose written order has no all-lookup plan but which the VDBE join codegen
 /// runs as a chain of lookups in another order, as stock would
 /// ([`join_select_reorders_for_lookups`]). The materializing executor joins
 /// the tables pairwise in the written order, so first tables that share no
 /// equality multiply into a cross product (select5.test of the sqllogictest
-/// corpus: a 15-table join stock answers in 4.8 MB grew past 6 GiB). A LIMIT
-/// is taken as for a two-table join joined by its WHERE.
-fn select_reordered_comma_join_is_vdbe_eligible(
+/// corpus: a 15-table join stock answers in 4.8 MB grew past 6 GiB). Only
+/// comma joins keep the existing LIMIT path. Changing which rows are seen
+/// first can change an unordered LIMIT or the choice among ORDER BY ties.
+fn select_reordered_inner_join_is_vdbe_eligible(
     select: &SelectStatement,
     schema: &[TableSchema],
 ) -> bool {
     let Some(from) = select_join_from_is_vdbe_eligible(select) else {
         return false;
     };
-    let SelectCore::Select { where_clause, .. } = &select.body.select else {
-        return false;
-    };
-    where_clause.is_some()
-        && from.joins.len() >= 2
+    from.joins.len() >= 2
         && from.joins.iter().all(|join| {
             join.join_type.kind == fsqlite_ast::JoinKind::Inner
                 && !join.join_type.natural
-                && join.constraint.is_none()
                 && matches!(&join.table, TableOrSubquery::Table { .. })
                 && !table_or_subquery_in_attached_schema(&join.table)
+                && match &join.constraint {
+                    None => true,
+                    Some(fsqlite_ast::JoinConstraint::On(expr)) => {
+                        select.limit.is_none()
+                            && !expr_has_any_subquery(expr)
+                            && join_expr_is_vdbe_eligible(expr)
+                    }
+                    Some(fsqlite_ast::JoinConstraint::Using(_)) => false,
+                }
         })
         && select.limit.as_ref().is_none_or(|clause| {
             (select.order_by.is_empty() || !join_keyset_limit_pushdown_candidate(select))

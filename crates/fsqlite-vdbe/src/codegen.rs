@@ -15260,24 +15260,36 @@ fn codegen_join_aggregate_select(
                 aggregates,
             );
         }
-        // bd-9nh8k: a comma join (no CROSS JOIN, which the loop above takes
-        // as INNER) may have a lookup chain in another order.
+        // The loop above normalizes unconstrained CROSS to INNER. Check the
+        // original kinds before moving a predicate across a join boundary.
         if from
             .joins
             .iter()
-            .all(|join| join.join_type.kind == JoinKind::Inner && join.constraint.is_none())
-            && let Some((driver, driver_alias, reordered)) =
-                reordered_comma_join(left_table, left_alias, &join_tables, where_clause)
-            && let Some(plan) =
-                resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause, true)
+            .all(|join| join.join_type.kind == JoinKind::Inner)
+            && let Some(reordered) =
+                reordered_inner_join(stmt, left_table, left_alias, &join_tables, where_clause)
+            && (!reordered.pooled_on || aggregates.iter().all(|term| {
+                // Pooled ON terms can change visit order. Counts and integer
+                // key extrema are independent of rounding, overflow and ties
+                // between values of different storage classes.
+                match (term.name.as_str(), term.arg) {
+                    ("count", None | Some(Expr::Column(..) | Expr::Literal(..))) => true,
+                    ("min" | "max", Some(Expr::Column(col, _))) => {
+                        resolve_join_column(col.table.as_deref(), &col.column, &tables)
+                            .is_ok_and(|(idx, pos)| tables[idx as usize].0.columns[pos].is_ipk)
+                    }
+                    _ => false,
+                }
+            }))
+            && let Some(plan) = reordered.lookup_plan()
         {
             return codegen_multi_join_lookup_select(
                 b,
                 stmt,
                 columns,
-                driver,
-                driver_alias,
-                &reordered,
+                reordered.driver,
+                reordered.driver_alias,
+                &reordered.joins,
                 &plan,
                 ctx,
                 aggregates,
@@ -16689,7 +16701,7 @@ pub fn join_select_uses_lookup(stmt: &SelectStatement, schema: &[TableSchema]) -
     single_join_lookup_select(stmt, schema).is_some()
 }
 
-/// bd-9nh8k: whether `codegen_join_select` runs a comma join as lookups in
+/// bd-9nh8k, bd-3jyou: whether `codegen_join_select` runs an inner join as lookups in
 /// another order than written.
 ///
 /// That is a join of three or more tables (`FROM a, b, c WHERE ...`) whose
@@ -16725,18 +16737,24 @@ pub fn join_select_reorders_for_lookups(stmt: &SelectStatement, schema: &[TableS
         let Ok(table) = find_table(schema, &name.name) else {
             return false;
         };
-        if join.join_type.natural || join.constraint.is_some() {
+        if join.join_type.natural || join.join_type.kind != fsqlite_ast::JoinKind::Inner {
             return false;
         }
-        join_tables.push((table, alias.clone(), join.join_type.kind, None));
+        let on = match &join.constraint {
+            Some(fsqlite_ast::JoinConstraint::On(expr)) => Some(expr),
+            Some(fsqlite_ast::JoinConstraint::Using(_)) => return false,
+            None => None,
+        };
+        join_tables.push((table, alias.clone(), join.join_type.kind, on));
     }
-    let where_clause = where_clause.as_deref();
-    reordered_comma_join(left_table, left_alias.as_deref(), &join_tables, where_clause).is_some_and(
-        |(driver, driver_alias, reordered)| {
-            resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause, true)
-                .is_some()
-        },
+    reordered_inner_join(
+        stmt,
+        left_table,
+        left_alias.as_deref(),
+        &join_tables,
+        where_clause.as_deref(),
     )
+    .is_some_and(|join| join.lookup_plan().is_some())
 }
 
 /// bd-8c68u: whether `codegen_join_select` seeks the outer table of `stmt`.
@@ -18614,7 +18632,7 @@ fn resolve_multi_join_eq_lookup<'a>(
 ///   chain.** Non-terminal LEFT JOINs stay on the general path.
 ///
 /// With `allow_scans` (a comma join in the order
-/// [`connected_comma_join_order`] found), a constraintless INNER step whose
+/// [`connected_inner_join_order`] found), a constraintless INNER step whose
 /// WHERE offers no lookup scans its table instead (bd-gixsh).
 #[allow(clippy::too_many_lines)]
 fn resolve_multi_join_lookup_plan<'a>(
@@ -18626,7 +18644,7 @@ fn resolve_multi_join_lookup_plan<'a>(
         fsqlite_ast::JoinKind,
         Option<&'a Expr>,
     )],
-    where_clause: Option<&'a Expr>,
+    conditions: impl IntoIterator<Item = &'a Expr>,
     allow_scans: bool,
 ) -> Option<MultiJoinLookupPlan<'a>> {
     use fsqlite_ast::{BinaryOp, JoinKind};
@@ -18644,8 +18662,8 @@ fn resolve_multi_join_lookup_plan<'a>(
     }
 
     let mut where_conjuncts: Vec<&'a Expr> = Vec::new();
-    if let Some(where_expr) = where_clause {
-        collect_conjunctive_terms(where_expr, &mut where_conjuncts);
+    for condition in conditions {
+        collect_conjunctive_terms(condition, &mut where_conjuncts);
     }
     let mut used_where = vec![false; where_conjuncts.len()];
 
@@ -18777,8 +18795,7 @@ type JoinTableEntry<'a> = (
     Option<&'a Expr>,
 );
 
-/// bd-9nh8k: an order of a comma join's tables (`FROM a, b, c WHERE ...`:
-/// every join INNER with no constraint) in which each table after the first
+/// bd-9nh8k, bd-3jyou: an order of an inner join's tables in which each table after the first
 /// is reached by a rowid or indexed equality lookup from the tables before
 /// it. Stock reorders such joins freely (only a CROSS JOIN keeps its place);
 /// run in the written order, a join whose first tables share no equality is a
@@ -18809,23 +18826,18 @@ type JoinTableEntry<'a> = (
 /// order ([`join_star_columns_in_written_order`]): two tables share a
 /// qualifier, or a table has generated columns; and for a WITHOUT ROWID table,
 /// which the lookup plan does not take either.
-fn connected_comma_join_order<'a>(
+fn connected_inner_join_order<'a>(
     left_table: &'a TableSchema,
     left_alias: Option<&'a str>,
     join_tables: &'a [JoinTableEntry<'a>],
-    where_clause: Option<&'a Expr>,
+    conjuncts: &[&'a Expr],
+    pooled_on: bool,
 ) -> Option<Vec<usize>> {
-    use fsqlite_ast::{BinaryOp, JoinKind};
+    use fsqlite_ast::BinaryOp;
 
-    let where_clause = where_clause?;
     // Anonymous `?` are numbered in the order they are emitted, and the
-    // lookups emit their WHERE terms in the new order.
-    if join_tables.len() < 2
-        || join_tables
-            .iter()
-            .any(|(_, _, kind, on)| *kind != JoinKind::Inner || on.is_some())
-        || count_anon_placeholders(where_clause) > 0
-    {
+    // lookups emit their predicates in the new order.
+    if conjuncts.is_empty() || conjuncts.iter().any(|term| count_anon_placeholders(term) > 0) {
         return None;
     }
     let written: Vec<(&'a TableSchema, Option<&'a str>)> =
@@ -18853,9 +18865,17 @@ fn connected_comma_join_order<'a>(
         return None;
     }
 
-    let mut conjuncts = Vec::new();
-    collect_conjunctive_terms(where_clause, &mut conjuncts);
-    // The tables each WHERE conjunct reads.
+    // An unqualified name could look unique against a partial prefix of
+    // the new order. Resolve the pooled terms in their full scope first.
+    if pooled_on {
+        for term in conjuncts {
+            validate_expr_columns_with(term, &|col| {
+                resolve_join_column_ref(col.table.as_deref(), &col.column, &written).map(|_| ())
+            })
+            .ok()?;
+        }
+    }
+    // The tables each conjunct reads.
     let conjunct_tables: Vec<Vec<usize>> = conjuncts
         .iter()
         .map(|term| {
@@ -19013,6 +19033,9 @@ fn connected_comma_join_order<'a>(
             pos = if let Some((lookup_pos, term)) = best_lookup(&placed, &used, &term_unplaced) {
                 used[term] = true;
                 lookup_pos
+            } else if pooled_on {
+                // Keep pairwise hash joins unless every inner step can seek.
+                return None;
             } else {
                 scans += 1;
                 (0..count)
@@ -19051,22 +19074,59 @@ fn connected_comma_join_order<'a>(
     best.map(|(order, _)| order)
 }
 
-/// bd-9nh8k: the comma join `left_table, join_tables` in the order
-/// [`connected_comma_join_order`] finds, as the driver and the joins after it,
-/// for a join whose written order has no all-lookup plan. The caller resolves
-/// the lookup plan over the returned entries.
-fn reordered_comma_join<'a>(
+/// An inner join in execution order. The original ON and WHERE conjuncts
+/// form a single pool, so a lookup can consume a key from any written step.
+/// The plan checks every unconsumed term as a residual exactly once.
+struct ReorderedInnerJoin<'a> {
+    driver: &'a TableSchema,
+    driver_alias: Option<&'a str>,
+    joins: Vec<JoinTableEntry<'a>>,
+    conjuncts: Vec<&'a Expr>,
+    pooled_on: bool,
+}
+
+impl ReorderedInnerJoin<'_> {
+    fn lookup_plan(&self) -> Option<MultiJoinLookupPlan<'_>> {
+        resolve_multi_join_lookup_plan(
+            self.driver,
+            self.driver_alias,
+            &self.joins,
+            self.conjuncts.iter().copied(),
+            !self.pooled_on,
+        )
+    }
+}
+
+/// Find a connected order only when the written order has no all-lookup plan.
+fn reordered_inner_join<'a>(
+    stmt: &SelectStatement,
     left_table: &'a TableSchema,
     left_alias: Option<&'a str>,
     join_tables: &'a [JoinTableEntry<'a>],
     where_clause: Option<&'a Expr>,
-) -> Option<(&'a TableSchema, Option<&'a str>, Vec<JoinTableEntry<'a>>)> {
-    if resolve_multi_join_lookup_plan(left_table, left_alias, join_tables, where_clause, false)
-        .is_some()
+) -> Option<ReorderedInnerJoin<'a>> {
+    if join_tables.len() < 2
+        || join_tables
+            .iter()
+            .any(|(_, _, kind, _)| *kind != fsqlite_ast::JoinKind::Inner)
+        || resolve_multi_join_lookup_plan(left_table, left_alias, join_tables, where_clause, false)
+            .is_some()
     {
         return None;
     }
-    let order = connected_comma_join_order(left_table, left_alias, join_tables, where_clause)?;
+    let mut conjuncts = Vec::new();
+    for on in join_tables.iter().filter_map(|(_, _, _, on)| *on) {
+        collect_conjunctive_terms(on, &mut conjuncts);
+    }
+    let pooled_on = !conjuncts.is_empty();
+    if pooled_on && stmt.limit.is_some() {
+        return None;
+    }
+    if let Some(condition) = where_clause {
+        collect_conjunctive_terms(condition, &mut conjuncts);
+    }
+    let order =
+        connected_inner_join_order(left_table, left_alias, join_tables, &conjuncts, pooled_on)?;
     let entry = |pos: usize| -> (&'a TableSchema, Option<&'a str>) {
         if pos == 0 {
             (left_table, left_alias)
@@ -19088,13 +19148,19 @@ fn reordered_comma_join<'a>(
             )
         })
         .collect();
-    Some((driver, driver_alias, joins))
+    Some(ReorderedInnerJoin {
+        driver,
+        driver_alias,
+        joins,
+        conjuncts,
+        pooled_on,
+    })
 }
 
 /// bd-9nh8k: `columns` with every `*` and `table.*` spelled out as qualified
 /// columns of `written` (the FROM tables in written order), so a join run in
 /// another order still returns its columns in the written order. Each table
-/// is qualified by its alias or name; [`connected_comma_join_order`] admits
+/// is qualified by its alias or name; [`connected_inner_join_order`] admits
 /// only joins where those are distinct and no table has generated columns, so
 /// each column reads exactly what the `*` expansion reads (`Column`, or
 /// `Rowid` for an INTEGER PRIMARY KEY).
@@ -20428,14 +20494,13 @@ fn codegen_join_select(
             &[],
         );
     }
-    // bd-9nh8k: a comma join whose written order has no such plan may have
+    // An inner join whose written order has no such plan may have
     // one in another order, as stock would run it; its columns stay in the
     // written order.
     if !from.joins.iter().any(|join| join.join_type.natural)
-        && let Some((driver, driver_alias, reordered)) =
-            reordered_comma_join(left_table, left_alias, &join_tables, where_clause)
-        && let Some(plan) =
-            resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause, true)
+        && let Some(reordered) =
+            reordered_inner_join(stmt, left_table, left_alias, &join_tables, where_clause)
+        && let Some(plan) = reordered.lookup_plan()
     {
         let written: Vec<(&TableSchema, Option<&str>)> = std::iter::once((left_table, left_alias))
             .chain(join_tables.iter().map(|(t, a, _, _)| (*t, a.as_deref())))
@@ -20445,9 +20510,9 @@ fn codegen_join_select(
             b,
             stmt,
             &columns,
-            driver,
-            driver_alias,
-            &reordered,
+            reordered.driver,
+            reordered.driver_alias,
+            &reordered.joins,
             &plan,
             ctx,
             &[],

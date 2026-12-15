@@ -139,9 +139,24 @@ const PRODUCT_WHERE: &str = "a6=b5 AND a2=5";
 const CHAIN_WHERE: &str = "a2=b6 AND b2=a8 AND a1=b8 AND b1=a4 AND a7=b4 AND b7=a3 AND a5=b3";
 const CHAIN_FROM: &str = "t5,t3,t8,t1,t6,t2,t7,t4";
 
+// bd-3jyou: the same graph, with two filters and no WHERE. The first
+// three tables are only connected once t4 is bound at the very end.
+const CHAIN_ON: &str = "t5 INNER JOIN t3 ON a5=b3 \
+    INNER JOIN t8 ON b8>3 INNER JOIN t1 ON a1=b8 \
+    INNER JOIN t6 ON b6<>4 INNER JOIN t2 ON a2=b6 AND b2=a8 \
+    INNER JOIN t7 ON b7=a3 INNER JOIN t4 ON b1=a4 AND a7=b4";
+
 /// Unordered joins: rows compared as sets, columns in order.
 fn unordered_shapes() -> Vec<String> {
     vec![
+        format!("SELECT t8.*, x5, *, t1.* FROM {CHAIN_ON}"),
+        format!("SELECT a6,x3 FROM {CHAIN_ON} WHERE b5<9 OR a3=2"),
+        // An ON key combined with a WHERE key. Duplicate child rows and a
+        // NULL probe must have the same multiplicities as in SQLite.
+        "SELECT c.w,p.id,x1 FROM t1 JOIN c ON c.pid>0 JOIN p ON p.n=a1 \
+         WHERE c.pid=p.id AND p.id=1"
+            .to_owned(),
+        "SELECT x5,x3,x6 FROM t5 JOIN t3 ON a5=b3 LEFT JOIN t6 ON a3=b6 AND a6<5".to_owned(),
         format!("SELECT x3,x7,x1,x5,a6 FROM {CHAIN_FROM} WHERE {CHAIN_WHERE}"),
         format!("SELECT * FROM {CHAIN_FROM} WHERE {CHAIN_WHERE}"),
         format!("SELECT t8.*, x5, *, t1.* FROM {CHAIN_FROM} WHERE {CHAIN_WHERE}"),
@@ -207,6 +222,9 @@ fn unordered_shapes() -> Vec<String> {
 /// Ordered joins: rows compared in order.
 fn ordered_shapes() -> Vec<String> {
     vec![
+        format!("SELECT * FROM {CHAIN_ON} ORDER BY a6"),
+        format!("SELECT count(*), min(a3), max(a7) FROM {CHAIN_ON}"),
+        format!("SELECT count(*), min(a3), max(a7) FROM {CHAIN_ON} WHERE a3<0"),
         format!("SELECT x3, a6, x5 FROM {CHAIN_FROM} WHERE {CHAIN_WHERE} ORDER BY a6"),
         format!("SELECT * FROM {CHAIN_FROM} WHERE {CHAIN_WHERE} ORDER BY x4 DESC"),
         format!("SELECT a6 AS k, x1 FROM {CHAIN_FROM} WHERE {CHAIN_WHERE} ORDER BY 2 LIMIT 4"),
@@ -349,6 +367,12 @@ fn comma_join_parameters_match_stock() {
             vec![4],
         ),
         (
+            "SELECT a6,x5 FROM t5 JOIN t3 ON a5=b3 AND b5>?2 \
+             JOIN t6 ON a3=b6 WHERE a6<?1"
+                .to_owned(),
+            vec![9, 2],
+        ),
+        (
             "SELECT t1.x1, c.w FROM t1, c, p WHERE c.pid = p.id AND p.n = t1.a1 AND c.id > ?"
                 .to_owned(),
             vec![2],
@@ -405,9 +429,12 @@ async fn eqp(conn: &Connection, sql: &str) -> Vec<String> {
         .await
         .unwrap();
     rows.iter()
-        .map(|row| match row.values().last() {
-            Some(SqliteValue::Text(detail)) => detail.to_string(),
-            other => panic!("EXPLAIN QUERY PLAN detail is not text: {other:?}"),
+        .map(|row| {
+            row.values()
+                .last()
+                .and_then(SqliteValue::as_text)
+                .expect("EXPLAIN QUERY PLAN detail must be text")
+                .to_owned()
         })
         .collect()
 }
@@ -447,6 +474,24 @@ fn comma_join_plan_is_a_lookup_chain_and_cross_join_keeps_its_order() {
                 ],
                 "file_backed={file_backed}"
             );
+
+            for projection in ["*", "count(*), min(a3), max(a7)"] {
+                let on = eqp(&f, &format!("SELECT {projection} FROM {CHAIN_ON}")).await;
+                assert_eq!(on, chain, "file_backed={file_backed}, {projection}");
+            }
+            for sql in [
+                "SELECT x5,x3,x6 FROM t5 JOIN t3 ON a5=b3 LEFT JOIN t6 ON a3=b6",
+                "SELECT x5,x3,x6 FROM t5 CROSS JOIN t3 JOIN t6 ON a3=b6 WHERE a5=b3",
+                "SELECT count(*) FROM t5 CROSS JOIN t3 JOIN t6 ON a3=b6 WHERE a5=b3",
+                "SELECT x5,x3,x6 FROM t5 JOIN t3 ON a5=b3 JOIN t6 ON a3=b6 LIMIT 2",
+            ] {
+                let fenced = eqp(&f, sql).await;
+                assert_eq!(
+                    fenced.first().map(String::as_str),
+                    Some("SCAN t5"),
+                    "file_backed={file_backed}, {sql}: {fenced:?}"
+                );
+            }
 
             let aggregate = eqp(
                 &f,

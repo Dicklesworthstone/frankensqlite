@@ -94,6 +94,53 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-15 - KEPT (bd-3jyou, INNER JOIN ON, the scrambled chain now seeks seven times per driver row)
+
+The order search in `fsqlite-vdbe/src/codegen.rs` can now use the conjuncts
+of ON and WHERE together for an all-inner chain. The connection admits the
+corresponding plan. Keep the written lookup plan when it works. Do not cross
+outer, CROSS, NATURAL or USING joins. Require complete lookup coverage for
+the new route and a valid binding for each pooled column. Preserve star
+order, exclude LIMIT, and restrict reordered ON aggregates to simple counts
+and integer primary key extrema. The existing comma path retains its own
+scan and LIMIT policies.
+
+- On thinkstation1, Linux x86_64, stock 3.54.1 live, baseline 51444a2e7,
+  engine diff c269d8080a25 (same engine files tested on 31a3274f1). Native
+  release-perf with ThinLTO, line tables and frame pointers. ELF prefixes
+  5f289622ac64, 524da4cb860d and d4b2b9543e3a for old, new and stock.
+- The new test in `bd_9nh8k_comma_join_order_oracle` failed on the parent
+  with eight scans. It passes with one scan and seven IPK searches for the
+  star and aggregate. LEFT and CROSS retain their written drivers. The
+  14 core targets ran 66 tests successfully, one ignored timing test. File
+  and memory graph comparisons against stock agreed in 924 cases. All 35
+  saved result streams agreed. SQLLogicTest ran 5,939,879 records before
+  and after, with the identical nine strict signed-zero differences.
+- At 53 rows per table the aggregate dropped from 787.37M to 4.63M user
+  instructions against 2.11M stock. Wall medians across 20 interleaved
+  trials were 175.64, 5.67 and 2.92 ms respectively. The fivefold
+  prediction cleared on instructions. The short new and stock timings
+  varied by more than 10%, so their wall ratios remain diagnostic. The
+  24-row Massif heap peak fell from 13,518,615 to 1,061,229 bytes.
+- The remaining loss is measurable at 4,000 rows per table. In 20
+  interleaved trials of 100 executions each, new took 0.927 s wall /
+  0.926 s CPU, stock 0.405 / 0.405, duplicate stock 0.403 / 0.403.
+  Duplicate ratio 0.995, all wall CVs below 4.2%, new 2.29 times stock
+  wall and 3.06 times its instructions. The old product was not run at
+  this size. `execute_seek_rowid_hot` now has 22% self time. Revisit the
+  remaining cost with a measured reduction in repeated leaf searches or
+  general lookup dispatch, keeping the same witness and snapshot proofs.
+- Full diagnostic comprehensive ratios moved from 1.453 to 1.428
+  weighted, 1.253 to 1.236 geometric mean. Generic blocks are unpaired
+  and ineligible for release. All 17 scorecard results and stock readbacks
+  agreed. The writer harness refused provenance, and multiprocess A/A
+  failed. This establishes the plan repair only.
+- Receipts under `/data/projects/frankensqlite__gauntlet_workspace` include
+  `artifacts/bd-3jyou/proof_pack/{interleaved-v1,sustained4k-v1,graphs-v1}`,
+  both perf profiles and both Massif logs there, `artifacts/source/on-v1*`,
+  `artifacts/conformance/*-slt`, `.bench-history/on-v1-vs-base.json`, and
+  `logs/{red-3jyou2,on-v1-join-ram2,on-v1-clippy-ram,on-v1-fmt-final}.log`.
+
 ## 2026-12-15 - KEPT (bd-0z5f0: the parallel plan's min / max of a TEXT column compare each stored text in place; max(b) x1.83 -> x1.09 stock, prediction x0.8 missed; the other parallel rows unchanged; stock 3.54.1 live)
 
 - Target: `SELECT max(b) FROM t` over a TEXT column ran the parallel aggregate plan yet took 1,235M instructions
