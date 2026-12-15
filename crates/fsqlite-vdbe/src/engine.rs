@@ -12596,12 +12596,16 @@ pub enum StagedReplaceWrite {
     },
 }
 
-/// Inline register storage for the 1-indexed VDBE register file.
+/// Register storage for the 1-indexed VDBE register file.
 ///
-/// The engine keeps `SqliteValue` cells directly in a `SmallVec` so the hot
-/// opcode loop can borrow, materialize, or consume values without going
-/// through an extra container abstraction.
-type RegisterFile = smallvec::SmallVec<[SqliteValue; 32]>;
+/// The engine keeps `SqliteValue` cells directly in a `Vec` so the hot opcode
+/// loop can borrow, materialize, or consume values without going through an
+/// extra container abstraction. Not a `SmallVec`: its every access tests
+/// whether the cells are inline or spilled, about 42 instructions a scanned
+/// row of a DELETE scan (bd-oeh1r). An engine is reset and reused with its
+/// register file, so the heap allocation is made once per engine, not once
+/// per statement.
+type RegisterFile = Vec<SqliteValue>;
 
 /// Bound parameter storage for `?1`, `?2`, ... lookups during execution.
 type BindingStorage = smallvec::SmallVec<[SqliteValue; 8]>;
@@ -14668,7 +14672,7 @@ impl VdbeEngine {
         // +1 because registers are 1-indexed (register 0 unused).
         let count = register_count.max(0) as u32 + 1;
         Self {
-            registers: smallvec::smallvec![SqliteValue::Null; count as usize],
+            registers: vec![SqliteValue::Null; count as usize],
             bindings: smallvec::SmallVec::new(),
             // The caller already supplies a per-execution context; cloning it
             // keeps cancellation/tracing lineage while avoiding another child
