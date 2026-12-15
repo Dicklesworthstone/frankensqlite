@@ -13943,6 +13943,7 @@ fn codegen_select_ordered_scan(
 const AGGREGATE_FUNCTIONS: &[&str] = &[
     "avg",
     "count",
+    "decimal_sum",
     "group_concat",
     "string_agg",
     // JSON1 collection aggregates (fsqlite-ext-json, always registered). They
@@ -14183,7 +14184,7 @@ fn custom_aggregate_overrides_builtin(name: &str, arity: i32) -> bool {
     let builtin_has_exact_arity = (name.eq_ignore_ascii_case("count") && matches!(arity, 0 | 1))
         || (name.eq_ignore_ascii_case("string_agg") && arity == 2)
         || (arity == 1
-            && ["avg", "geopoly_group_bbox", "max", "median", "min", "sum", "total"]
+            && ["avg", "decimal_sum", "geopoly_group_bbox", "max", "median", "min", "sum", "total"]
                 .iter()
                 .any(|builtin| name.eq_ignore_ascii_case(builtin)))
         || (arity == 2

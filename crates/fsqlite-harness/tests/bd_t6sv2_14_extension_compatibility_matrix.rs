@@ -487,6 +487,12 @@ fn connection_runtime_state_tags_document_extension_reachability() {
         "geopoly_overlap() should be tagged as connection-runtime-wired"
     );
 
+    assert!(
+        wired
+            .iter()
+            .any(|entry| entry.name == "decimal_sum()"
+                && entry.kind == SurfaceKind::AggregateFunction)
+    );
     let unwired = matrix.entries_by_tags(&["connection-runtime-unwired"]);
     assert!(
         unwired
@@ -495,8 +501,8 @@ fn connection_runtime_state_tags_document_extension_reachability() {
         "FTS3 virtual table should be tagged as connection-runtime-unwired"
     );
     assert!(
-        unwired.iter().any(|entry| entry.name == "decimal_sum()"),
-        "decimal_sum() should be tagged as connection-runtime-unwired"
+        unwired.iter().all(|entry| entry.name != "decimal_sum()"),
+        "decimal_sum() has a live SQL aggregate and window implementation"
     );
     assert!(
         unwired
@@ -547,6 +553,16 @@ fn connection_runtime_wired_extension_surfaces_dispatch_through_connection_path(
         assert_eq!(series_rows[0].values(), &[SqliteValue::Integer(1)]);
         assert_eq!(series_rows[1].values(), &[SqliteValue::Integer(3)]);
         assert_eq!(series_rows[2].values(), &[SqliteValue::Integer(5)]);
+
+        let sum = conn
+            .query("SELECT decimal_sum(x) FROM (SELECT '1e30' x UNION ALL SELECT 1)")
+            .await
+            .expect("decimal_sum through the public SQL registry");
+        assert_eq!(sum.len(), 1);
+        assert_eq!(
+            sum[0].values(),
+            &[SqliteValue::Text("1000000000000000000000000000001".into())]
+        );
 
         conn.execute("CREATE VIRTUAL TABLE docs USING fts5(title, body)")
             .await
@@ -617,6 +633,7 @@ fn connection_runtime_wired_extension_surfaces_dispatch_through_connection_path(
                 SqliteValue::Integer(1),
             ]
         );
+        conn.close().await.expect("close extension connection");
     });
 }
 

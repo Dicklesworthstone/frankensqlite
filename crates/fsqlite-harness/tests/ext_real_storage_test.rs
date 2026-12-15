@@ -668,6 +668,71 @@ fn misc_decimal_precision_round_trip() {
 }
 
 #[test]
+fn misc_decimal_sum_after_reopen_and_over_sliding_frames() {
+    asupersync::test_utils::run_test(|| async {
+        let (_dir, path) = temp_db();
+        let conn = Connection::open(&path).await.expect("create");
+        conn.execute("CREATE TABLE amounts(id INTEGER PRIMARY KEY, bucket INTEGER, x TEXT)")
+            .await
+            .expect("create amounts");
+        conn.execute(
+            "INSERT INTO amounts VALUES
+             (1,1,'1e30'), (2,1,'1.000'), (3,1,NULL), (4,1,'-1e30'),
+             (5,2,'oops'), (6,2,'.25'), (7,2,'-1.5'), (8,3,NULL)",
+        )
+        .await
+        .expect("insert amounts");
+        conn.close().await.expect("close");
+
+        let conn = Connection::open(&path).await.expect("reopen");
+        let groups = conn
+            .query("SELECT decimal_sum(x) FROM amounts GROUP BY bucket ORDER BY bucket")
+            .await
+            .expect("groups");
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].values(), &[SqliteValue::Text("1".into())]);
+        assert_eq!(groups[1].values(), &[SqliteValue::Null]);
+        assert_eq!(groups[2].values(), &[SqliteValue::Null]);
+        let empty = conn
+            .query_row("SELECT decimal_sum(x) FROM amounts WHERE id < 0")
+            .await
+            .expect("empty input");
+        assert_eq!(empty.values(), &[SqliteValue::Null]);
+        let rows = conn
+            .query(
+                "SELECT decimal_sum(x) OVER (PARTITION BY bucket ORDER BY id
+                 ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM amounts ORDER BY id",
+            )
+            .await
+            .expect("sliding sums");
+        let expected = [
+            Some("1000000000000000000000000000000"),
+            Some("1000000000000000000000000000001"),
+            Some("1"),
+            Some("-1000000000000000000000000000000"),
+            None,
+            None,
+            Some("-1.25"),
+            None,
+        ];
+        assert_eq!(rows.len(), expected.len());
+        for (row, value) in rows.iter().zip(expected) {
+            let wanted = value.map_or(SqliteValue::Null, |v| SqliteValue::Text(v.into()));
+            assert_eq!(row.values(), &[wanted]);
+        }
+        for sql in ["SELECT decimal_sum(1, 2)", "SELECT decimal_sum() OVER ()"] {
+            let error = conn.query(sql).await.expect_err("wrong arity");
+            assert!(
+                matches!(&error, fsqlite::FrankenError::FunctionError(message)
+                    if message == "wrong number of arguments to function decimal_sum()"),
+                "{sql}: {error:?}"
+            );
+        }
+        conn.close().await.expect("close reopened database");
+    });
+}
+
+#[test]
 fn misc_uuid_round_trip() {
     asupersync::test_utils::run_test(|| async {
         let (_dir, path) = temp_db();

@@ -171562,6 +171562,8 @@ fn substitute_excluded_columns_in_select(
 const AGG_NAMES: &[&str] = &[
     "avg",
     "count",
+    #[cfg(feature = "ext-misc")]
+    "decimal_sum",
     "group_concat",
     "string_agg",
     "geopoly_group_bbox",
@@ -171583,6 +171585,8 @@ fn is_agg_fn(name: &str) -> bool {
 
 fn is_registry_backed_builtin_aggregate(name: &str) -> bool {
     [
+        #[cfg(feature = "ext-misc")]
+        "decimal_sum",
         "geopoly_group_bbox",
         "median",
         "percentile",
@@ -171599,6 +171603,7 @@ fn builtin_aggregate_has_exact_arity(name: &str, arity: i32) -> bool {
     // built-in registry entry instead of losing to an exact lookup.
     (name.eq_ignore_ascii_case("count") && matches!(arity, 0 | 1))
         || (name.eq_ignore_ascii_case("string_agg") && arity == 2)
+        || (cfg!(feature = "ext-misc") && arity == 1 && name.eq_ignore_ascii_case("decimal_sum"))
         || (arity == 1
             && ["avg", "geopoly_group_bbox", "max", "median", "min", "sum", "total"]
                 .iter()

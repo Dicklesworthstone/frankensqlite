@@ -1,4 +1,4 @@
-//! Exact decimal input conversion and the additional decimal scalar functions.
+//! Exact decimal input conversion, scalar functions and windowed sums.
 //!
 //! Arithmetic operands retain the extension's text-conversion semantics. Only
 //! decimal() and decimal_exp() expand a REAL (or big-endian binary64 BLOB) into
@@ -7,12 +7,12 @@
 use std::cmp::Ordering;
 
 use fsqlite_error::{FrankenError, Result};
-use fsqlite_func::FunctionRegistry;
 use fsqlite_func::collation::CollationFunction;
 use fsqlite_func::scalar::ScalarFunction;
+use fsqlite_func::{AggregateFunction, FunctionRegistry, WindowFunction};
 use fsqlite_types::value::{SmallText, SqliteValue};
 
-use super::{decimal_normalize, format_decimal};
+use super::{Decimal, decimal_normalize, format_decimal};
 
 // Bound exponent expansion before allocating. A short hostile input such as
 // "1e9223372036854775807" must not request an unbounded allocation.
@@ -423,9 +423,121 @@ impl CollationFunction for DecimalCollation {
     }
 }
 
+/// Match decimal_add's text conversion and NULL on malformed input. Track
+/// invalid rows separately so a sliding frame recovers as they leave it.
+#[derive(Default)]
+struct DecimalSumState {
+    total: Option<Decimal>,
+    valid: u64,
+    invalid: u64,
+}
+
+impl DecimalSumState {
+    fn update(&mut self, args: &[SqliteValue], inverse: bool) -> Result<()> {
+        let [value] = args else {
+            return Err(FrankenError::internal("decimal_sum requires one argument"));
+        };
+        if value.is_null() {
+            return Ok(());
+        }
+        let operand = Decimal::parse(&value.to_text());
+        let count = if operand.is_some() {
+            &mut self.valid
+        } else {
+            &mut self.invalid
+        };
+        *count = if inverse {
+            count.checked_sub(1)
+        } else {
+            count.checked_add(1)
+        }
+        .ok_or_else(|| FrankenError::internal("invalid decimal_sum frame count"))?;
+        if let Some(mut operand) = operand {
+            if self.valid == 0 {
+                self.total = None;
+            } else if let Some(total) = &mut self.total {
+                operand.negative ^= inverse;
+                total.add(&operand);
+            } else {
+                self.total = Some(operand);
+            }
+        }
+        Ok(())
+    }
+
+    fn result(&self) -> SqliteValue {
+        match &self.total {
+            Some(total) if self.invalid == 0 => {
+                SqliteValue::Text(SmallText::from_string(total.canonical()))
+            }
+            _ => SqliteValue::Null,
+        }
+    }
+}
+
+struct DecimalSum;
+
+impl AggregateFunction for DecimalSum {
+    type State = DecimalSumState;
+
+    fn initial_state(&self) -> Self::State {
+        DecimalSumState::default()
+    }
+
+    fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
+        state.update(args, false)
+    }
+
+    fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
+        Ok(state.result())
+    }
+
+    fn num_args(&self) -> i32 {
+        1
+    }
+
+    fn name(&self) -> &'static str {
+        "decimal_sum"
+    }
+}
+
+impl WindowFunction for DecimalSum {
+    type State = DecimalSumState;
+
+    fn initial_state(&self) -> Self::State {
+        DecimalSumState::default()
+    }
+
+    fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
+        state.update(args, false)
+    }
+
+    fn inverse(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
+        state.update(args, true)
+    }
+
+    fn value(&self, state: &Self::State) -> Result<SqliteValue> {
+        Ok(state.result())
+    }
+
+    fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
+        Ok(state.result())
+    }
+
+    fn num_args(&self) -> i32 {
+        1
+    }
+
+    fn name(&self) -> &'static str {
+        "decimal_sum"
+    }
+}
+
 pub fn register(registry: &mut FunctionRegistry) {
     registry.register_scalar(DecimalExpFunc);
     registry.register_scalar(DecimalPow2Func);
+    registry.register_aggregate(DecimalSum);
+    registry.register_window(DecimalSum);
 }
 
 #[cfg(test)]
@@ -435,6 +547,51 @@ mod tests {
 
     fn text(value: &str) -> SqliteValue {
         SqliteValue::Text(value.into())
+    }
+
+    #[test]
+    fn decimal_sum_preserves_low_digits_and_cancellation() {
+        let mut sum = AggregateFunction::initial_state(&DecimalSum);
+        for value in [text("1e30"), SqliteValue::Null, SqliteValue::Integer(1)] {
+            AggregateFunction::step(&DecimalSum, &mut sum, &[value]).unwrap();
+        }
+        let exact = "1000000000000000000000000000001";
+        assert_eq!(sum.result(), text(exact));
+        // Lossy control: the unit disappears at this magnitude.
+        assert_ne!(format!("{:.0}", 1e30_f64 + 1.0), exact);
+        assert_eq!((1e30_f64 + 1.0).to_bits(), 1e30_f64.to_bits());
+        for input in ["-1e30", "-2.500", ".25"] {
+            AggregateFunction::step(&DecimalSum, &mut sum, &[text(input)]).unwrap();
+        }
+        assert_eq!(
+            AggregateFunction::finalize(&DecimalSum, sum).unwrap(),
+            text("-1.25")
+        );
+    }
+
+    #[test]
+    fn decimal_sum_window_recovers_when_invalid_rows_leave() {
+        let mut frame = WindowFunction::initial_state(&DecimalSum);
+        assert_eq!(frame.result(), SqliteValue::Null);
+        WindowFunction::step(&DecimalSum, &mut frame, &[SqliteValue::Null]).unwrap();
+        assert_eq!(frame.result(), SqliteValue::Null);
+        for input in ["bad", "1e1000000", "-.5", "0.50"] {
+            WindowFunction::step(&DecimalSum, &mut frame, &[text(input)]).unwrap();
+        }
+        for input in ["bad", "1e1000000"] {
+            assert_eq!(
+                WindowFunction::value(&DecimalSum, &frame).unwrap(),
+                SqliteValue::Null
+            );
+            WindowFunction::inverse(&DecimalSum, &mut frame, &[text(input)]).unwrap();
+        }
+        assert_eq!(frame.result(), text("0"));
+        WindowFunction::inverse(&DecimalSum, &mut frame, &[text("-.5")]).unwrap();
+        assert_eq!(frame.result(), text("0.5"));
+        WindowFunction::inverse(&DecimalSum, &mut frame, &[text("0.50")]).unwrap();
+        assert_eq!(frame.result(), SqliteValue::Null);
+        assert!(frame.update(&[text("0.50")], true).is_err());
+        assert!(frame.update(&[], false).is_err());
     }
 
     #[test]

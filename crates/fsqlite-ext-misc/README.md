@@ -30,7 +30,21 @@ This crate depends on `fsqlite-types`, `fsqlite-error`, `fsqlite-func` (for scal
 ## Key Functions
 
 - `extension_name()` - Returns `"misc"`
-- `register_misc_scalars(registry)` - Register all miscellaneous scalar functions (decimal and UUID) into a function registry
+- `register_misc_scalars(registry)` registers the scalar functions and both forms of `decimal_sum`.
+
+## Exact sums
+
+`decimal_sum(x)` returns canonical decimal text. Like `decimal_add`, it uses
+each operand's text representation. Store high-precision values as text to
+preserve every digit. NULL inputs are skipped. An empty group, an all-NULL
+group, or a group with malformed decimal text returns NULL. A sliding sum
+recovers when the last malformed value leaves the frame.
+
+```sql
+WITH amounts(id, x) AS (VALUES (1, '1e30'), (2, '1'), (3, '-1e30'))
+SELECT id, decimal_sum(x) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING)
+FROM amounts ORDER BY id;
+```
 
 ## Dependencies
 

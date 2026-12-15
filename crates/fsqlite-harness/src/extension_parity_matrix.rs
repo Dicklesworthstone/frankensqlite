@@ -1232,9 +1232,9 @@ impl ExtensionParityMatrix {
         );
         add(
             ExtensionModule::Misc,
-            SurfaceKind::ScalarFunction,
+            SurfaceKind::AggregateFunction,
             "decimal_sum()",
-            "Arbitrary-precision decimal aggregation",
+            "Exact decimal aggregation and sliding window sums",
             ParityStatus::Partial,
             &[],
             None,
@@ -1515,6 +1515,7 @@ impl ExtensionParityMatrix {
                 "ICU collation registration",
                 "icu_load_collation()",
                 "generate_series()",
+                "decimal_sum()",
                 "uuid()",
                 "uuid_str()",
                 "uuid_blob()",
@@ -1529,11 +1530,7 @@ impl ExtensionParityMatrix {
         );
         tag_named_entries(
             &mut entries,
-            &[
-                "decimal_sum()",
-                "dbstat virtual table",
-                "dbpage virtual table",
-            ],
+            &["dbstat virtual table", "dbpage virtual table"],
             "connection-runtime-unwired",
         );
         tag_module(

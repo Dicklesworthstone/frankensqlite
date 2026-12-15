@@ -7,7 +7,8 @@
 //!
 //! 2. **Decimal arithmetic**: exact string-based decimal operations that avoid
 //!    floating-point precision loss. Functions: `decimal`, `decimal_add`,
-//!    `decimal_sub`, `decimal_mul`, `decimal_cmp`, `decimal_exp`, `decimal_pow2`.
+//!    `decimal_sub`, `decimal_mul`, `decimal_cmp`, `decimal_exp`, `decimal_pow2`,
+//!    and the `decimal_sum` aggregate and window function.
 //!
 //! 3. **UUID generation**: `uuid()` generates random UUID v4 strings;
 //!    `uuid_str` and `uuid_blob` turn a UUID given as text or as a 16-byte
@@ -358,50 +359,46 @@ fn format_decimal(negative: bool, int_digits: &[u8], frac_digits: &[u8]) -> Stri
     }
 }
 
-/// Perform decimal addition: a + b.
-fn decimal_add_impl(a: &str, b: &str) -> Option<String> {
-    let (neg_a, int_a, frac_a) = parse_decimal(a)?;
-    let (neg_b, int_b, frac_b) = parse_decimal(b)?;
+/// Keep intermediate sums as digits. A carry can make a valid sum wider
+/// than the input parser's expansion limit, even when it later cancels.
+struct Decimal {
+    negative: bool,
+    integer: Vec<u8>,
+    fraction: Vec<u8>,
+}
 
-    let result = match (neg_a, neg_b) {
-        (false, false) => {
-            let (ir, fr) = add_unsigned(&int_a, &frac_a, &int_b, &frac_b);
-            format_decimal(false, &ir, &fr)
-        }
-        (true, true) => {
-            let (ir, fr) = add_unsigned(&int_a, &frac_a, &int_b, &frac_b);
-            format_decimal(true, &ir, &fr)
-        }
-        (false, true) => {
-            // a - |b|
-            match cmp_unsigned(&int_a, &frac_a, &int_b, &frac_b) {
-                Ordering::Less => {
-                    let (ir, fr) = sub_unsigned(&int_b, &frac_b, &int_a, &frac_a);
-                    format_decimal(true, &ir, &fr)
-                }
-                Ordering::Equal => "0".to_owned(),
-                Ordering::Greater => {
-                    let (ir, fr) = sub_unsigned(&int_a, &frac_a, &int_b, &frac_b);
-                    format_decimal(false, &ir, &fr)
-                }
-            }
-        }
-        (true, false) => {
-            // -|a| + b = b - |a|
-            match cmp_unsigned(&int_b, &frac_b, &int_a, &frac_a) {
-                Ordering::Less => {
-                    let (ir, fr) = sub_unsigned(&int_a, &frac_a, &int_b, &frac_b);
-                    format_decimal(true, &ir, &fr)
-                }
-                Ordering::Equal => "0".to_owned(),
-                Ordering::Greater => {
-                    let (ir, fr) = sub_unsigned(&int_b, &frac_b, &int_a, &frac_a);
-                    format_decimal(false, &ir, &fr)
-                }
-            }
-        }
-    };
-    Some(result)
+impl Decimal {
+    fn parse(text: &str) -> Option<Self> {
+        let (negative, integer, fraction) = parse_decimal(text)?;
+        Some(Self {
+            negative,
+            integer,
+            fraction,
+        })
+    }
+
+    fn add(&mut self, other: &Self) {
+        let (a, fa) = (&self.integer, &self.fraction);
+        let (b, fb) = (&other.integer, &other.fraction);
+        (self.integer, self.fraction) = if self.negative == other.negative {
+            add_unsigned(a, fa, b, fb)
+        } else if cmp_unsigned(a, fa, b, fb) == Ordering::Less {
+            self.negative = other.negative;
+            sub_unsigned(b, fb, a, fa)
+        } else {
+            sub_unsigned(a, fa, b, fb)
+        };
+    }
+
+    fn canonical(&self) -> String {
+        format_decimal(self.negative, &self.integer, &self.fraction)
+    }
+}
+
+fn decimal_add_impl(a: &str, b: &str) -> Option<String> {
+    let mut total = Decimal::parse(a)?;
+    total.add(&Decimal::parse(b)?);
+    Some(total.canonical())
 }
 
 /// Perform decimal subtraction: a - b.
@@ -985,9 +982,9 @@ impl ScalarFunction for Ieee754 {
 // Registration
 // ══════════════════════════════════════════════════════════════════════
 
-/// Register all miscellaneous scalar functions.
+/// Register miscellaneous scalars and the decimal aggregate and window function.
 pub fn register_misc_scalars(registry: &mut FunctionRegistry) {
-    info!("misc extension: registering scalar functions");
+    info!("misc extension: registering functions");
     registry.register_scalar(DecimalFunc);
     registry.register_scalar(DecimalAddFunc);
     registry.register_scalar(DecimalSubFunc);
