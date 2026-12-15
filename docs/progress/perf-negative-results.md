@@ -94,6 +94,170 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-15 - KEPT (bd-bqwib: plain DELETE no longer reads each deleted row's rowid for a function that ignored it; DELETE -2.73% user instructions; UPDATE +2.7% time from code layout at identical instructions, kept under the no-discard rule; stock 3.54.1 live)
+
+- Target: `execute_plain_delete_hot` read the row's rowid (`CursorBackend::try_table_leaf_rowid`, 102
+  instructions a deleted row) to pass it to `sync_storage_table_delete_into_memdb_mirror`, whose rowid
+  parameter has been unused since bd-g595c made MemDB tracking lazy: it only marks the table dirty.
+- Change: the read is gone from the fast path; the wrapper is gone and its five callers mark the table
+  directly; the main Delete arm marks it inside the block that already handles a deleted storage row (the
+  `Option<rowid>` it kept for the call is gone). A cursor not on a table-leaf cell is still declined (the
+  staged delete checks the same), and a malformed cell still declines to the ordinary delete, which reports it.
+- Measured: release-perf A/B, base = main 9f11ea336 + bd-oeh1r + bd-6xovx + bd-fq4jm (CLI eb2a9703ffd6b21a),
+  candidate = base + this change (b463f7d51d90c5d1), stock 3.54.1 (d4b2b9543e3a000b), thinkstation1,
+  `dml_ab.sh`, user instructions (mean) / task-clock (median). Answers equal stock's.
+
+  | row | stock | base | candidate |
+  |---|---|---|---|
+  | delete_14pct_300k (9 reps) | 106.3M / 32.6 ms | 272.17M / 60.9 ms | 264.73M (-2.73%) / 60.2 ms |
+  | update_10pct_300k (9 reps) | 236.8M / 42.9 ms | 424.76M / 69.9 ms | 424.76M / 71.4 ms |
+  | bulk_insert_1M_one_txn | 3,166.3M / 351.7 ms | 3,209.97M / 364.0 ms | 3,207.25M / 355.1 ms |
+  | autocommit_5k_inserts | 106.2M / 61.2 ms | 210.70M / 168.3 ms | 210.67M / 171.0 ms |
+  | txn_1000x10_rows | 146.9M / 30.0 ms | 108.59M / 52.8 ms | 108.59M / 52.7 ms |
+
+  About 173 instructions per deleted row, more than the read's 102: the error paths of the read left the
+  fast path too. That run had host load 16-20 (a cass index). On a quieter host (load 5-6): delete 9-rep
+  median 59.4 -> 58.7 ms; update 9 reps 67.6 -> 68.5 ms, 15 reps 68.9 -> 70.8 ms (+2.7%, min +3.0%).
+- Update attribution (perf stat, 9 reps, medians): instructions identical (424.76M), cycles 154.6M -> 160.4M
+  (+3.75%), branch misses +0.8%, L1i misses 358.9k -> 381.5k (+6.3%, under 0.5M cycles' worth), iTLB misses
+  -10%. Update runs none of the removed code (its Delete returns in the OPFLAG_ISUPDATE branch before the
+  read); the smaller `execute_plain_delete_hot` moves what follows it in the binary, and update's loop pays a
+  front-end layout cost. No principled v2: any change to engine.rs reshuffles the layout again.
+- Prediction (delete -1% to -2%, others unchanged): beaten on instructions. Kill line (delete under 0.8%, a row
+  worse by 0.5% instructions or 2% CPU): hit by update's CPU at identical instructions. Kept under the
+  owner's no-discard rule (2026-12-01): the gain is removed work, the loss is attributed to layout, and it
+  will move with the next unrelated commit to engine.rs.
+- Keepers: none new (a pure removal); the DML batches and fsqlite-vdbe lib cover the paths.
+- Series scorecard (bd-oeh1r + bd-6xovx + bd-fq4jm + this; `scripts/user_shape_scorecard.py`, ABBA, 3 reps,
+  stock 3.54.1 live at both ends, 2026-12-15 15:42Z, base CLI a7448deae446e77e, series b463f7d51d90c5d1):
+  bulk_insert_1M wall x1.07 / x1.04 -> x0.99 / x0.99 stock (CPU x1.16 / x1.14 -> x1.10 / x1.09), delete x1.60 /
+  x1.63 -> x1.57 / x1.57, update x1.35 / x1.39 -> x1.33 / x1.36, other rows unchanged. The open and
+  join_no_index rows read 10-20% worse, from the binaries' page-cache age, not code: fresh copies of both made
+  at the same moment take 582 vs 583 startup page faults and 2.99 vs 3.06 ms (`open_ab.sh`, 20 reps).
+- Not a win: every row still loses to stock in time.
+
+## 2026-12-15 - KEPT (bd-fq4jm levers 1+2: a staged-page mutation no longer takes a placeholder image token or asks the transaction for its pointer map; bulk INSERT -1.45% user instructions, DELETE -0.77%, UPDATE -0.35%; stock 3.54.1 live)
+
+- Target: the layers around rewriting a leaf the transaction already holds staged, about 430 instructions per
+  mutation around ~190 that change bytes (callgrind of update_10pct_300k and delete_14pct_300k). Two of them:
+  (1) `BtCursor` lends its image out by swapping in `PageData::from_vec(Vec::new())`, which took a fresh token
+  from the global atomic counter (a `lock xadd`) only to be thrown away; (2) every staged mutation asked the
+  lent transaction for `pointer_map_page_sizes()` through a `RefCell` borrow and two dispatch layers, though a
+  transaction's auto-vacuum mode does not change while it is lent.
+- Change: (1) `PageData::placeholder()`: empty, no allocation, token 0, which the counter never issues.
+  (2) `SharedTxnInner::uses_pointer_map` is set by `lend_txn`, the one place a transaction is lent (`from_parts`
+  and the three refills); debug builds compare it to the transaction's own answer on every use.
+- Measured: release-perf A/B, base = main 9f11ea336 + bd-oeh1r + bd-6xovx (CLI 6aa43a628c894bd0), candidate =
+  base + both levers (eb2a9703ffd6b21a), stock 3.54.1 (d4b2b9543e3a000b), thinkstation1, `dml_ab.sh`
+  interleaved reps, user instructions (mean) / task-clock (median). Answers equal stock's.
+
+  | row | stock | base | candidate |
+  |---|---|---|---|
+  | bulk_insert_1M_one_txn (9 reps) | 3,166.3M / 312.2 ms | 3,254.6M / 367.2 ms | 3,207.4M (-1.45%) / 344.4 ms |
+  | delete_14pct_300k (9 reps) | 106.3M / 30.1 ms | 274.28M / 58.6 ms | 272.17M (-0.77%) / 59.1 ms |
+  | update_10pct_300k (9 reps) | 236.8M / 41.4 ms | 426.27M / 68.7 ms | 424.76M (-0.35%) / 68.5 ms |
+  | autocommit_5k_inserts | 106.2M / 60.3 ms | 210.68M / 162.8 ms | 210.67M / 160.8 ms |
+  | txn_1000x10_rows | 146.9M / 29.8 ms | 108.64M / 53.6 ms | 108.59M / 52.4 ms |
+
+  Alone: lever 1 bulk -0.27%, delete -0.07%; lever 2 bulk -1.09%, delete -0.70%, update -0.32%. About 50
+  instructions per deleted or updated row and 45 per inserted row. Bulk task-clock fell 4-6% in two same-run
+  A/Bs, more than 1.45% fewer instructions explains; code layout likely carries part of it. Delete and update
+  time is flat (the 5-rep update median read +2.1%; at 9 reps -0.3%).
+- Prediction (bulk -1% to -3%, delete -1% to -3%, update -0.5% to -2%): bulk met; delete and update missed.
+  Kill line ("less than 1% on bulk and delete together, or any row worse by more than 1% instructions or 2%
+  CPU with stock live"): not hit.
+- Keepers: `test_staged_page_mutation_follows_the_pointer_map_of_each_lent_transaction` lends a transaction
+  without a pointer map, refills one with a map (in-place mutation refused, closure not run) and one without
+  (allowed again); a mutant whose refill leaves the flag stale fails it at the first refill. The auto-vacuum
+  oracles (bd_1q134, bd_6873b) pass, and pass that mutant too: no existing test re-lends a transaction whose
+  pointer-map state differs. `page_data_placeholder_is_empty_and_its_token_is_no_images`.
+- Not done: the rest of the ~430 (the MVCC handle's write-set check under its mutex per mutation, the pager's
+  journal/write-set lookups, the token bump and Arc traffic of `as_bytes_mut`/`clone_shared`). bd-fq4jm stays
+  open for them. Not a win: every row still loses to stock in time.
+
+## 2026-12-15 - REJECTED (bd-fq4jm lever 1b: per-thread blocks of image tokens instead of one global atomic increment per token; bulk +0.15% instructions, task-clock not better)
+
+- Change: `PageData::next_image_token` reserved 65,536 tokens per thread from the global counter and handed
+  them out from a thread-local range, to drop the `lock xadd` per page mutation (lever 1's placeholder had
+  looked worth ~1% of bulk time).
+- Measured (same harness, base = levers 1+2 eb2a9703ffd6b21a, candidate d5ab76c3488236de, stock live): bulk
+  3,208.1M -> 3,212.9M instructions (+0.15%, the thread-local access); 9-rep task-clock median 341.9 -> 347.6 ms,
+  min 337.5 -> 339.0 ms; delete, update, autocommit and txn flat.
+- Keeper written and checked (four threads crossing block boundaries, all tokens distinct; a mutant that does
+  not reserve its block repeats token 1). Reverted with the code.
+- Retry when: an in-process multi-writer benchmark (mt-mvcc-bench, 8+ threads) attributes cycles to the shared
+  counter's cache line. Single-threaded rows do not pay for the atomic.
+
+## 2026-12-15 - KEPT (bd-6xovx: comparison opcodes compare two integers directly under any affinity but TEXT; DELETE -4.2% and UPDATE -2.8% user instructions on top of bd-oeh1r, other rows unchanged; time within noise; stock 3.54.1 live)
+
+- Target: `Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge` of the hot loop (`execute_comparison_jump_hot`). For two integers it
+  loaded the collation-override flag, tested both for NULL, called the out-of-line
+  `fast_compare_same_storage_class` (29 instructions a call, returning `Option<Option<Ordering>>`) and matched
+  the result: about 66 instructions a scanned row of the scorecard's `WHERE id % 7 = 0`.
+- Change: when both registers are `Integer` and the affinity is not TEXT, compare them and jump (or store, for
+  SQLITE_STOREP2) at once. Equivalence: two integers are never NULL; `coerce_for_comparison` leaves integers
+  alone under every non-TEXT affinity; a collation (an overridden BINARY included) applies only to text, and
+  `collate_compare` of non-text values is `partial_cmp`. TEXT affinity compares the integers' text and keeps the
+  general path. That general path now sits out of line (`execute_comparison_jump_general`).
+- v1 kept the general path inline next to the fast path: DELETE -3.8% under callgrind, but the larger
+  `run_hot_opcodes_sync` cost a program without comparisons (bulk INSERT) about 4 instructions a row (+0.13%).
+  v2 moves the general path out of line: bulk +0.01%, DELETE -5.0% (callgrind, symbolized builds of the same
+  commit: 301.19M -> 286.21M; bulk 200k 771.63M -> 771.72M).
+- Measured: release-perf A/B, base = main 9f11ea336 + bd-oeh1r (CLI e4c623de4a725e8e), candidate = base +
+  this change (6aa43a628c894bd0), stock 3.54.1 (d4b2b9543e3a000b), thinkstation1 (governor performance, load
+  8-12), `dml_ab.sh`, 5 interleaved reps, user instructions (mean) / task-clock (median). Answers equal stock's.
+
+  | row | stock | base | candidate |
+  |---|---|---|---|
+  | delete_14pct_300k | 106.3M / 31.8 ms | 286.21M / 57.0 ms | 274.28M (-4.2%) / 56.6 ms |
+  | update_10pct_300k | 236.8M / 40.5 ms | 438.55M / 67.5 ms | 426.26M (-2.8%) / 67.6 ms |
+  | bulk_insert_1M_one_txn | 3,166.3M / 311.8 ms | 3,250.4M / 364.2 ms | 3,252.3M (+0.06%) / 365.4 ms |
+  | autocommit_5k_inserts | 106.2M / 59.7 ms | 210.70M / 161.8 ms | 210.69M / 161.3 ms |
+  | txn_1000x10_rows | 146.9M / 29.9 ms | 108.65M / 51.9 ms | 108.65M / 51.4 ms |
+
+- Prediction (delete and update -3% to -6%, others within 0.5%): delete met, update just under (-2.8%: the same
+  saving per scanned row, on a larger statement). Kill line (delete not 2% lower, a row worse by 1% instructions
+  or 2% CPU, any answer change): not hit.
+- Keeper: `test_integer_comparisons_match_integer_order_except_under_text_affinity` runs all six opcodes over
+  seven integer pairs (i64::MIN/MAX included) under five non-TEXT affinities, with and without a NOCASE P4, in
+  the jump and store forms, plus TEXT affinity's 10 < 9, in the hot lane (opcode metrics off) and on the main
+  loop. Checked against a mutant without the TEXT test: fails at the TEXT case in the hot lane. (The engine's
+  `run_program` helper runs with metrics on, so it never reaches the hot lane; the existing TEXT-affinity test
+  passes that mutant.)
+- Not a win: every row still loses to stock in time.
+
+## 2026-12-15 - KEPT (bd-oeh1r: the VDBE register file is a Vec, not a SmallVec<[SqliteValue; 32]>; DELETE -4.5% and UPDATE -3.8% user instructions, bulk insert -0.8%, single-row shapes unchanged; time within noise; stock 3.54.1 live)
+
+- Target: every register access of the VDBE loop. `RegisterFile` was `SmallVec<[SqliteValue; 32]>`, whose every
+  deref (`len()`, index) tests whether the cells are inline or spilled; `get_reg` paid that twice plus two bounds
+  checks. Callgrind of delete_14pct_300k (the scorecard's `DELETE FROM m WHERE id % 7 = 0`, 300k rows) put
+  smallvec's `triple` at 42 instructions per scanned row inside `run_hot_opcodes_sync`.
+- Change: `type RegisterFile = Vec<SqliteValue>` and its one `smallvec!` constructor. Engines are reset and
+  reused with their register file (`reset_for_reuse_impl` truncates and resizes), so the allocation happens once
+  per engine. Ledger preflight: the March "broad SmallVec register/op sweep" guardrail is about bundled
+  mechanical sweeps; this is one alias, measured alone.
+- Measured: same-commit A/B (base 9f11ea336, candidate = base + the change), thinkstation1 (governor
+  performance, load 15-17 from other sessions), `dml_ab.sh`: each engine writes its own file per rep, 5
+  interleaved reps, perf stat user instructions (mean) and task-clock (median); stock 3.54.1 (d4b2b9543e3a000b),
+  base CLI a7448deae446e77e, candidate e4c623de4a725e8e. Answers equal stock's on every row.
+
+  | row | stock | base | candidate |
+  |---|---|---|---|
+  | delete_14pct_300k | 106.3M / 32.4 ms | 299.69M / 60.9 ms | 286.21M (-4.5%) / 59.4 ms |
+  | update_10pct_300k | 236.8M / 42.6 ms | 455.69M / 70.4 ms | 438.55M (-3.8%) / 71.3 ms |
+  | bulk_insert_1M_one_txn | 3,166.3M / 316.0 ms | 3,276.8M / 377.5 ms | 3,249.2M (-0.8%) / 367.4 ms |
+  | autocommit_5k_inserts | 106.2M / 62.5 ms | 210.69M / 166.1 ms | 210.68M / 167.9 ms |
+  | txn_1000x10_rows | 146.9M / 30.2 ms | 108.65M / 51.0 ms | 108.65M / 52.8 ms |
+
+  The txn and autocommit rows were rerun at 9 reps (identical instructions): 51.6 -> 52.1 ms and 164.6 ->
+  165.5 ms, inside noise. Callgrind, symbolized builds of the same commit: delete 313.85M -> 301.19M (smallvec
+  lines in the loop 13.46M -> 3.56M, bounds checks 12.30M -> 9.90M), update 473.80M -> 458.29M.
+- Prediction (delete and update -2% to -4%, bulk -0.5% to -2%, nothing else moving): met, delete slightly above
+  the range. Kill line (delete not 1.5% lower, or a row worse by 1% instructions / 2% CPU): not hit.
+- Not a win: every row above still loses to stock in time. Gated with bd-6xovx, bd-fq4jm and bd-bqwib as one
+  series (their commit messages list the runs); alone it also passed clippy, fsqlite-vdbe lib 1,338 with its
+  integration targets, fsqlite-core lib 4,321 and 83 of the DML targets.
+
 ## 2026-12-15 - REJECTED (bd-1qmz4, peer certificate reads after recovery fix)
 
 Retested the peer-tail shortcut on 1833307c3, with the same WAL
