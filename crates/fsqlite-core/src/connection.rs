@@ -222736,7 +222736,41 @@ mod tests {
         use crate::wal_adapter::SOLE_APPEND_PROVED;
         use std::time::Duration;
 
-        let _serial = super::fsqlite_core_test_serializer();
+        // The maximum tracing level is process-wide. An earlier runtime
+        // test can raise it even when this thread has no subscriber.
+        const MODE: &str = "FSQLITE_TEST_DETACHED_WAL_PROBE";
+        let debug = match std::env::var(MODE).as_deref() {
+            Ok("quiet") => false,
+            Ok("debug") => true,
+            _ => {
+                for mode in ["quiet", "debug"] {
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "connection::tests::detached_blocking_wal_cancellation_before_durability_mask",
+                            "--nocapture",
+                        ])
+                        .env(MODE, mode)
+                        .output()
+                        .expect("run detached WAL test in a fresh process");
+                    let receipt = format!("detached WAL {mode} verified");
+                    assert!(
+                        output.status.success()
+                            && String::from_utf8_lossy(&output.stderr).contains(&receipt),
+                        "missing {receipt}: {output:?}"
+                    );
+                }
+                return;
+            }
+        };
+        let _trace = debug.then(|| {
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(std::io::sink)
+                    .finish(),
+            )
+        });
         let dir = tempfile::tempdir().expect("database directory");
         let path = dir.path().join("detached.db");
         let name = path.to_str().expect("database path");
@@ -222759,11 +222793,16 @@ mod tests {
         };
         let before = image();
         for (pre_cancel, cancel_at_proof) in [(true, false), (false, true), (false, false)] {
+            // Debug tracing deliberately precludes the synchronous proof.
+            // The quiet process must exercise all three cuts.
+            if debug && cancel_at_proof {
+                continue;
+            }
             run("BEGIN CONCURRENT").expect("begin retry");
             run("INSERT INTO t VALUES(5)").expect("stage same key");
             let (op, relay) = conn.root_cx().create_child_with_local_cancel_relay();
             op.checkpoint().expect("prime the operation's oracle stamp");
-            assert!(op.detached_blocking_wal_ready());
+            assert_eq!(op.detached_blocking_wal_ready(), !debug);
             if pre_cancel {
                 assert!(relay.cancel_local(CancelReason::UserInterrupt));
             }
@@ -222783,7 +222822,7 @@ mod tests {
                 run("COMMIT")
             };
             let reached_proof = SOLE_APPEND_PROVED.take().is_none();
-            assert_eq!(reached_proof, !pre_cancel, "commit result {outcome:?}");
+            assert_eq!(reached_proof, !debug && !pre_cancel, "commit result {outcome:?}");
             if pre_cancel || cancel_at_proof {
                 assert!(matches!(outcome, Err(FrankenError::Abort)), "{outcome:?}");
                 assert_eq!(image(), before, "cancelled writer changed a sidecar");
@@ -222805,6 +222844,8 @@ mod tests {
             .query_row("SELECT group_concat(id ORDER BY id) FROM t", [], |r| r.get(0))
             .expect("read committed keys");
         assert_eq!(ids, "1,2,3,4,5");
+        let mode = if debug { "debug" } else { "quiet" };
+        eprintln!("detached WAL {mode} verified");
     }
 
     /// Runs `helper_io_uring_engagement_receipt` in a process of its own

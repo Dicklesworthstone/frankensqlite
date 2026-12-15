@@ -147,6 +147,20 @@ facade, connection and WAL adapter changes add test coverage.
   `artifacts/matrix/{dedicated-v1-b,dedicated-v1-c-stage,wal-v1-a7,wal-v1-focus}`,
   `artifacts/bd-c0bsc/proof_pack` and
   `.bench-history/verify-dedicated-vs-verify-parent.json`.
+- Integration with bd-1qmz4 exposed two test-order failures. A runtime
+  test could raise the process tracing ceiling, correctly forcing the
+  detached commit to decline. With the same original test executable,
+  the preceding test plus DEBUG failed and WARN and OFF passed. The
+  public blocking test could also see zero hits under DEBUG. Test-only
+  diff d495462d9abf on 7f8834f6c isolates both probes and requires a
+  child receipt after stock readback. The quiet case still requires
+  cancellation at the last pre-mask hook. A second child proves a DEBUG
+  subscriber declines and pre-cancel still aborts. All 48 focused tests
+  passed. Both reproductions passed at all three trace levels. RCH
+  all-target check and strict Clippy passed on hz2 and hz4 respectively.
+  Formatting passed. UBS retained both blocking.rs panic findings.
+  See `logs/wal-cancel-order-*.log` and `logs/wal-trace-*.log` in the
+  same workspace.
 
 ## 2026-12-15 - KEPT (bd-3jyou, INNER JOIN ON, the scrambled chain now seeks seven times per driver row)
 
