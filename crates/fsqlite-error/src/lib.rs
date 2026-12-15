@@ -127,6 +127,13 @@ pub enum FrankenError {
     #[error("SQL error at offset {offset}: {detail}")]
     ParseError { offset: usize, detail: String },
 
+    /// Strict PRAGMA handling rejected an unrecognized setting at execution.
+    #[error("unknown pragma: {name}")]
+    UnknownPragma {
+        /// ASCII-lowercased name, including the qualifier but never the value.
+        name: String,
+    },
+
     /// Query executed successfully but produced no rows.
     #[error("query returned no rows")]
     QueryReturnedNoRows,
@@ -607,6 +614,7 @@ impl FrankenError {
             | Self::CheckpointFailed { .. } => ErrorCode::IoErr,
             Self::SyntaxError { .. }
             | Self::ParseError { .. }
+            | Self::UnknownPragma { .. }
             | Self::QueryReturnedNoRows
             | Self::QueryReturnedMultipleRows
             | Self::NoSuchTable { .. }
@@ -682,6 +690,7 @@ impl FrankenError {
                 | Self::Unsupported
                 | Self::SyntaxError { .. }
                 | Self::ParseError { .. }
+                | Self::UnknownPragma { .. }
                 | Self::QueryReturnedNoRows
                 | Self::QueryReturnedMultipleRows
                 | Self::NoSuchTable { .. }
@@ -992,6 +1001,16 @@ mod tests {
                 .is_some()
         );
         assert!(FrankenError::DatabaseFull.suggestion().is_none());
+    }
+
+    #[test]
+    fn unknown_pragma_is_a_recoverable_sql_error() {
+        let error = FrankenError::UnknownPragma {
+            name: "main.jounral_mode".to_owned(),
+        };
+        assert_eq!(error.to_string(), "unknown pragma: main.jounral_mode");
+        assert_eq!(error.error_code(), ErrorCode::Error);
+        assert!(error.is_user_recoverable());
     }
 
     #[test]

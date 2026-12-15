@@ -229,8 +229,98 @@ mod tests {
         from_id: i64,
         to_id: i64,
         amount: i64,
+        from_balance: i64,
         begin_seq: u64,
         commit_seq: u64,
+    }
+
+    // A missing debit *and* credit conserves the total. Reconstruct every
+    // source read at BEGIN and every account after the last acknowledgement.
+    fn check_transfer_history(
+        mut history: Vec<&ConcurrentStressTransfer>,
+        initial_balance: i64,
+        account_count: i64,
+        durable: &[(i64, i64)],
+    ) -> Result<(), String> {
+        history.sort_by_key(|tx| tx.commit_seq);
+        let mut expected: Vec<_> = (0..account_count).map(|id| (id, initial_balance)).collect();
+        for (i, tx) in history.iter().enumerate() {
+            if tx.commit_seq <= tx.begin_seq
+                || (i > 0 && history[i - 1].commit_seq == tx.commit_seq)
+            {
+                return Err(format!("invalid commit sequence: {tx:?}"));
+            }
+            let mut at_begin = initial_balance;
+            for prior in history[..i]
+                .iter()
+                .take_while(|p| p.commit_seq <= tx.begin_seq)
+            {
+                if prior.from_id == tx.from_id {
+                    at_begin -= prior.amount;
+                }
+                if prior.to_id == tx.from_id {
+                    at_begin += prior.amount;
+                }
+            }
+            if tx.from_balance != at_begin {
+                return Err(format!(
+                    "expected source balance {at_begin} at BEGIN: {tx:?}"
+                ));
+            }
+            let from = usize::try_from(tx.from_id).expect("nonnegative source id");
+            let to = usize::try_from(tx.to_id).expect("nonnegative target id");
+            expected[from].1 -= tx.amount;
+            expected[to].1 += tx.amount;
+        }
+        if expected.len() != durable.len() {
+            return Err(format!(
+                "expected {account_count} accounts, got {}",
+                durable.len()
+            ));
+        }
+        for (want, got) in expected.iter().zip(durable) {
+            if want != got {
+                let touches: Vec<_> = history
+                    .iter()
+                    .filter(|tx| tx.from_id == want.0 || tx.to_id == want.0)
+                    .collect();
+                return Err(format!(
+                    "expected {want:?}, got {got:?}; committed touches: {touches:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_stress_rejects_lost_transfer_even_when_total_is_conserved() {
+        let transfer = ConcurrentStressTransfer {
+            from_id: 0,
+            to_id: 1,
+            amount: 7,
+            from_balance: 100,
+            begin_seq: 1,
+            commit_seq: 2,
+        };
+        check_transfer_history(vec![&transfer], 100, 2, &[(0, 93), (1, 107)]).unwrap();
+        let lost = check_transfer_history(vec![&transfer], 100, 2, &[(0, 100), (1, 100)])
+            .expect_err("missing both sides must fail despite the unchanged sum");
+        assert!(lost.contains("expected (0, 93), got (0, 100)"), "{lost}");
+
+        // The August reproducer returned a duplicate range in place of a
+        // missing range. Looking up the expected balance by the returned id
+        // alone can accept every row in such a scan.
+        let duplicate = check_transfer_history(
+            vec![&transfer],
+            100,
+            4,
+            &[(0, 93), (1, 107), (3, 100), (3, 100)],
+        )
+        .expect_err("every account must appear exactly once");
+        assert!(
+            duplicate.contains("expected (2, 100), got (3, 100)"),
+            "{duplicate}"
+        );
     }
 
     #[derive(Debug)]
@@ -253,6 +343,7 @@ mod tests {
         retries: ConcurrentStressRetryCounts,
         elapsed: Duration,
         failure: Option<String>,
+        attempts_log: Vec<String>,
         committed_transfers: Vec<ConcurrentStressTransfer>,
     }
 
@@ -267,6 +358,7 @@ mod tests {
                 retries: ConcurrentStressRetryCounts::default(),
                 elapsed: Duration::ZERO,
                 failure: Some("worker exited without recording an outcome".to_owned()),
+                attempts_log: Vec::new(),
                 committed_transfers: Vec::new(),
             }
         }
@@ -407,6 +499,9 @@ mod tests {
         phase: &str,
         primary_error: &FrankenError,
     ) -> Result<(), String> {
+        outcome
+            .attempts_log
+            .push(format!("{phase}: {primary_error:?}"));
         if !outcome.retries.record(primary_error) {
             return Err(format!("unexpected {phase} error: {primary_error:?}"));
         }
@@ -415,6 +510,9 @@ mod tests {
         // engine contract that releases page locks and reloads committed state
         // before the next BEGIN binds a fresh publication snapshot.
         if let Err(rollback_error) = conn.execute("ROLLBACK;").await {
+            outcome
+                .attempts_log
+                .push(format!("rollback: {rollback_error:?}"));
             let _ = outcome.retries.record(&rollback_error);
             // Full rollback clears the explicit-transaction state before it
             // reloads the newly committed pager image. A peer may hold the
@@ -7335,6 +7433,7 @@ mod tests {
                         match Connection::open(&path).await {
                             Ok(conn) => break conn,
                             Err(error) if outcome.retries.record(&error) => {
+                                outcome.attempts_log.push(format!("open: {error:?}"));
                                 last_open_error = Some(format!("connection open: {error:?}"));
                                 concurrent_stress_backoff(
                                     open_attempts,
@@ -7414,6 +7513,7 @@ mod tests {
                         let amount = rng.random_range(1..=10_i64);
 
                         if let Err(error) = conn.execute("BEGIN;").await {
+                            outcome.attempts_log.push(format!("attempt {} BEGIN: {error:?}", outcome.attempts));
                             if outcome.retries.record(&error) {
                                 last_transient_error = Some(format!("BEGIN: {error:?}"));
                                 concurrent_stress_backoff(
@@ -7429,6 +7529,10 @@ mod tests {
                         let begin_seq = conn
                             .current_concurrent_snapshot_seq()
                             .expect("successful concurrent BEGIN must bind its snapshot sequence");
+                        outcome.attempts_log.push(format!(
+                            "attempt {} BEGIN {begin_seq}: {from_id} -> {to_id} amount {amount}",
+                            outcome.attempts
+                        ));
 
                         let from_balance = match conn
                             .query(&format!(
@@ -7575,6 +7679,7 @@ mod tests {
                         };
 
                         if from_balance < amount {
+                            outcome.attempts_log.push(format!("insufficient balance: {from_balance}"));
                             if let Err(error) = conn.execute("ROLLBACK;").await {
                                 outcome.failure = Some(format!(
                                     "rollback after insufficient balance failed: {error:?}"
@@ -7680,10 +7785,12 @@ mod tests {
                                 let commit_seq = conn.last_local_commit_seq().expect(
                                     "successful concurrent commit must publish its sequence",
                                 );
+                                outcome.attempts_log.push(format!("COMMIT {commit_seq} acknowledged"));
                                 outcome.committed_transfers.push(ConcurrentStressTransfer {
                                     from_id,
                                     to_id,
                                     amount,
+                                    from_balance,
                                     begin_seq,
                                     commit_seq,
                                 });
@@ -7877,63 +7984,6 @@ mod tests {
         })();
         eprintln!("concurrent stress stock SQLite diagnostic: {stock_diagnostic:#?}");
 
-        if let Ok(ConcurrentStressStockDiagnostic {
-            balances: durable_balances,
-            ..
-        }) = &stock_diagnostic
-        {
-            let account_count =
-                usize::try_from(NUM_ACCOUNTS).expect("concurrent stress account count fits usize");
-            let mut expected_balances = vec![INITIAL_BALANCE; account_count];
-            for transfer in results
-                .iter()
-                .flat_map(|outcome| &outcome.committed_transfers)
-            {
-                assert!(
-                    transfer.commit_seq > transfer.begin_seq,
-                    "committed transfer must advance its BEGIN snapshot: {transfer:?}"
-                );
-                let from_index = usize::try_from(transfer.from_id)
-                    .expect("concurrent stress source account fits usize");
-                let to_index = usize::try_from(transfer.to_id)
-                    .expect("concurrent stress target account fits usize");
-                expected_balances[from_index] -= transfer.amount;
-                expected_balances[to_index] += transfer.amount;
-            }
-            let balance_mismatches = durable_balances
-                .iter()
-                .filter_map(|&(account_id, durable_balance)| {
-                    let account_index = usize::try_from(account_id)
-                        .expect("durable concurrent stress account id fits usize");
-                    let expected_balance = expected_balances[account_index];
-                    (durable_balance != expected_balance).then_some((
-                        account_id,
-                        expected_balance,
-                        durable_balance,
-                        durable_balance - expected_balance,
-                    ))
-                })
-                .collect::<Vec<_>>();
-            eprintln!(
-                "concurrent stress durable balance mismatches (id, expected, durable, delta): \
-                 {balance_mismatches:?}"
-            );
-            for (account_id, _, _, _) in &balance_mismatches {
-                let mut touching_transfers = results
-                    .iter()
-                    .flat_map(|outcome| &outcome.committed_transfers)
-                    .filter(|transfer| {
-                        transfer.from_id == *account_id || transfer.to_id == *account_id
-                    })
-                    .collect::<Vec<_>>();
-                touching_transfers.sort_by_key(|transfer| transfer.commit_seq);
-                eprintln!(
-                    "concurrent stress committed touches for account {account_id}: \
-                     {touching_transfers:?}"
-                );
-            }
-        }
-
         let mut total_commits = 0_u64;
         let mut total_retries = 0_u64;
         for (expected_worker_id, outcome) in results.iter().enumerate() {
@@ -7955,6 +8005,12 @@ mod tests {
             assert_eq!(
                 outcome.commits, OPS_PER_WRITER,
                 "worker {} committed the wrong number of transfers",
+                outcome.worker_id
+            );
+            assert_eq!(
+                u64::try_from(outcome.committed_transfers.len()).unwrap(),
+                outcome.commits,
+                "missing acknowledgment for worker {}",
                 outcome.worker_id
             );
             assert!(
@@ -7987,6 +8043,16 @@ mod tests {
         assert_eq!(stock_diagnostic.point_count, 1);
         assert_eq!(stock_diagnostic.scan_count, 1);
         assert_eq!(stock_diagnostic.integrity, ["ok"]);
+        check_transfer_history(
+            results
+                .iter()
+                .flat_map(|outcome| &outcome.committed_transfers)
+                .collect(),
+            INITIAL_BALANCE,
+            NUM_ACCOUNTS,
+            &stock_diagnostic.balances,
+        )
+        .expect("stock SQLite must observe exactly the acknowledged transfer history");
 
         let mut final_invariants = None;
         let mut final_integrity = None;
@@ -8007,6 +8073,18 @@ mod tests {
                 .await
                 .expect("query final account invariants");
             final_invariants = Some(rows.iter().map(row_values).collect::<Vec<_>>());
+            let accounts = conn
+                .query("SELECT id, balance FROM accounts ORDER BY id")
+                .await
+                .expect("read every account after reopen");
+            assert_eq!(accounts.len(), stock_diagnostic.balances.len());
+            for (row, &(id, balance)) in accounts.iter().zip(&stock_diagnostic.balances) {
+                assert_eq!(
+                    row.values(),
+                    &[SqliteValue::Integer(id), SqliteValue::Integer(balance)],
+                    "reopened account {id} differs from durable stock scan"
+                );
+            }
             let integrity = conn
                 .query("PRAGMA integrity_check;")
                 .await
@@ -8041,6 +8119,133 @@ mod tests {
         std::fs::write(&receipt_path, &receipt)
             .expect("supervised child must write its completion receipt file");
         println!("{receipt}");
+    }
+
+    #[test]
+    fn atlas_projector_publishes_whole_batches_to_overlapping_readers() {
+        // GH#545, durable topology from Atlas §20.3. This models the projection
+        // and its cursor, independently of the downstream event format.
+        const SCAN: &str = "SELECT id, restarts FROM services ORDER BY id";
+        const CURSOR: &str = "SELECT applied_seq FROM meta";
+        const UPDATE: &str = "UPDATE services SET restarts = restarts + 1 WHERE id IN (0,50,99)";
+
+        async fn assert_prefix(db: &Connection, seq: i64) {
+            let cursor = db.query_row(CURSOR).await.unwrap();
+            assert_eq!(cursor.values(), &[SqliteValue::Integer(seq)]);
+            let rows = db.query(SCAN).await.unwrap();
+            assert_eq!(rows.len(), 100);
+            for (id, row) in (0_i64..).zip(rows) {
+                let restarts = if matches!(id, 0 | 50 | 99) { seq } else { 0 };
+                assert_eq!(
+                    row.values(),
+                    &[SqliteValue::Integer(id), SqliteValue::Integer(restarts)],
+                    "partial projection at prefix {seq}, service {id}"
+                );
+            }
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("projection.db");
+            let file = path.to_str().unwrap();
+            let writer = Connection::open(file).await.unwrap();
+            assert!(writer.is_concurrent_mode_default());
+            writer
+                .execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
+                .await
+                .unwrap();
+            assert_eq!(
+                writer
+                    .query_row("PRAGMA journal_mode")
+                    .await
+                    .unwrap()
+                    .values(),
+                &[SqliteValue::Text("wal".into())]
+            );
+            assert_eq!(
+                writer
+                    .query_row("PRAGMA synchronous")
+                    .await
+                    .unwrap()
+                    .values(),
+                &[SqliteValue::Integer(2)]
+            );
+            writer
+                .execute(
+                    "BEGIN;
+                     CREATE TABLE meta(applied_seq INTEGER NOT NULL);
+                     INSERT INTO meta VALUES(0);
+                     CREATE TABLE services(id INTEGER PRIMARY KEY, restarts INTEGER, payload BLOB);
+                     WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n<99)
+                     INSERT INTO services SELECT n, 0, zeroblob(512) FROM ids;
+                     COMMIT",
+                )
+                .await
+                .unwrap();
+            let pinned = Connection::open(file).await.unwrap();
+            let rolling = Connection::open(file).await.unwrap();
+            pinned.execute("BEGIN").await.unwrap();
+            assert_prefix(&pinned, 0).await;
+            for seq in 1..=20 {
+                writer.execute("BEGIN").await.unwrap();
+                assert_eq!(writer.execute(UPDATE).await.unwrap(), 3);
+                // Bind a second snapshot with the new data already staged.
+                rolling.execute("BEGIN").await.unwrap();
+                assert_prefix(&rolling, seq - 1).await;
+                if seq == 7 {
+                    writer.execute("ROLLBACK").await.unwrap();
+                    assert_prefix(&writer, seq - 1).await;
+                    eprintln!(
+                        "projection {seq}: rolled back before cursor update, retry whole batch"
+                    );
+                    writer.execute("BEGIN").await.unwrap();
+                    assert_eq!(writer.execute(UPDATE).await.unwrap(), 3);
+                }
+                assert_eq!(
+                    writer
+                        .execute("UPDATE meta SET applied_seq = applied_seq + 1")
+                        .await
+                        .unwrap(),
+                    1
+                );
+                writer.execute("COMMIT").await.unwrap();
+                eprintln!(
+                    "projection {seq}: acknowledged {:?}",
+                    writer.last_local_commit_seq()
+                );
+                assert_prefix(&rolling, seq - 1).await;
+                rolling.execute("COMMIT").await.unwrap();
+                assert_prefix(&rolling, seq).await;
+                assert_prefix(&pinned, 0).await;
+            }
+            pinned.execute("COMMIT").await.unwrap();
+            assert_prefix(&pinned, 20).await;
+            pinned.close().await.unwrap();
+            rolling.close().await.unwrap();
+            writer.close().await.unwrap();
+
+            let reopened = Connection::open(file).await.unwrap();
+            assert_prefix(&reopened, 20).await;
+            reopened.close().await.unwrap();
+            let stock = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(
+                stock
+                    .query_row(CURSOR, [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                20
+            );
+            let mut scan = stock.prepare(SCAN).unwrap();
+            let durable = scan
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut expected: Vec<_> = (0..100).map(|id| (id, 0)).collect();
+            for i in [0, 50, 99] {
+                expected[i].1 = 20;
+            }
+            assert_eq!(durable, expected);
+        });
     }
 
     #[test]

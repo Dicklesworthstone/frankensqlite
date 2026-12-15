@@ -8577,6 +8577,9 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
     if full_name_is("fsqlite.parity_cert_strict") || full_name_is("parity_cert_strict") {
         return &["parity_cert_strict"];
     }
+    if full_name_is("fsqlite.strict_pragmas") {
+        return if has_value { &[] } else { &["strict_pragmas"] };
+    }
 
     #[cfg(feature = "diagnostic-pragmas")]
     {
@@ -18171,6 +18174,8 @@ pub struct Connection {
     /// Connection-scoped PRAGMA state used by the E2E harness for fairness knobs
     /// (journal_mode, synchronous, cache_size, page_size).
     pragma_state: RefCell<fsqlite_vdbe::pragma::ConnectionPragmaState>,
+    /// Opt in to refusing unknown names at the end of PRAGMA dispatch.
+    strict_pragmas: Cell<bool>,
     /// Pending `PRAGMA auto_vacuum` mode transition (`NONE <-> FULL/INCREMENTAL`)
     /// requested on a non-empty database; takes effect on the next `VACUUM`.
     pending_auto_vacuum: Cell<Option<fsqlite_types::AutoVacuumMode>>,
@@ -18509,9 +18514,12 @@ pub struct Connection {
     /// connection-local MemDatabase row mirror for exact counts and scan-based
     /// aggregation shortcuts.
     memdb_storage_count_shortcuts_safe: Cell<bool>,
-    /// Last commit sequence assigned to a successful local COMMIT executed
-    /// through this connection.
+    /// Visibility floor after a local commit. File-backed group publication
+    /// can put this ahead of the individual transaction's sequence.
     last_local_commit_seq: RefCell<Option<CommitSeq>>,
+    /// The file pager's receipt for our own write, before recycling the
+    /// transaction. Kept separate from the floor used to refresh mirrors.
+    last_pager_commit_seq: Cell<Option<CommitSeq>>,
     /// bd-pragma-data-version-approximation-b3dpn: count of write commits made
     /// by THIS connection. `PRAGMA data_version` returns
     /// `data_version_global - data_version_own_commits`: an own write commit
@@ -20729,6 +20737,7 @@ impl Connection {
             fused_entry_control_mode: Cell::new(FusedEntryControlMode::Auto),
             vectorized_makerecord_enabled: Cell::new(true),
             pragma_state: RefCell::new(fsqlite_vdbe::pragma::ConnectionPragmaState::default()),
+            strict_pragmas: Cell::new(false),
             pending_auto_vacuum: Cell::new(None),
             empty_db_page_size_mutable: Cell::new(false),
             pending_page_size: Cell::new(None),
@@ -20809,6 +20818,7 @@ impl Connection {
             memdb_row_hydration_count: Cell::new(0),
             memdb_storage_count_shortcuts_safe: Cell::new(false),
             last_local_commit_seq: RefCell::new(None),
+            last_pager_commit_seq: Cell::new(None),
             data_version_own_commits: Cell::new(0),
             pending_local_live_vtab_preservation: RefCell::new(None),
             #[cfg(feature = "ext-fts5")]
@@ -21546,6 +21556,7 @@ impl Connection {
             fused_entry_control_mode: Cell::new(FusedEntryControlMode::Auto),
             vectorized_makerecord_enabled: Cell::new(true),
             pragma_state: RefCell::new(fsqlite_vdbe::pragma::ConnectionPragmaState::default()),
+            strict_pragmas: Cell::new(false),
             pending_auto_vacuum: Cell::new(None),
             empty_db_page_size_mutable: Cell::new(false),
             pending_page_size: Cell::new(None),
@@ -21628,6 +21639,7 @@ impl Connection {
             memdb_row_hydration_count: Cell::new(0),
             memdb_storage_count_shortcuts_safe: Cell::new(eager_memdb_rows),
             last_local_commit_seq: RefCell::new(None),
+            last_pager_commit_seq: Cell::new(None),
             data_version_own_commits: Cell::new(0),
             pending_local_live_vtab_preservation: RefCell::new(None),
             #[cfg(feature = "ext-fts5")]
@@ -27615,8 +27627,19 @@ impl Connection {
                                 conn.pragma_state.borrow_mut().cache_size = next_state.cache_size;
                                 return Err(FrankenError::ReadOnly);
                             }
+                            // The attachment is a private child connection. Reapply
+                            // the caller's policy even if it changed after ATTACH.
+                            conn.set_strict_pragmas(self.strict_pragmas.get());
                             conn.execute_statement(&Statement::Pragma(rewritten), params)
                                 .await
+                                .map_err(|error| match error {
+                                    FrankenError::UnknownPragma { name } => {
+                                        FrankenError::UnknownPragma {
+                                            name: format!("{}.{name}", target_schema.to_ascii_lowercase()),
+                                        }
+                                    }
+                                    other => other,
+                                })
                         })
                         .await
                         .map_err(|error| match &integrity_table {
@@ -33342,7 +33365,9 @@ impl Connection {
     }
 
     /// Returns the most recent commit sequence assigned to a successful
-    /// COMMIT on this connection.
+    /// COMMIT on this connection. When the pager numbers individual commits,
+    /// this is the transaction's own sequence even if a peer has since
+    /// published a later one.
     ///
     /// Returns `None` when this connection has not committed yet. A read-only
     /// `BEGIN CONCURRENT` transaction on a file-backed database commits nothing
@@ -33350,7 +33375,10 @@ impl Connection {
     /// ([`Self::current_concurrent_snapshot_seq`] read before COMMIT).
     #[must_use]
     pub fn last_local_commit_seq(&self) -> Option<u64> {
-        (*self.last_local_commit_seq.borrow()).map(CommitSeq::get)
+        self.last_pager_commit_seq
+            .get()
+            .or_else(|| *self.last_local_commit_seq.borrow())
+            .map(CommitSeq::get)
     }
 
     /// Returns the active concurrent transaction snapshot sequence observed at
@@ -36357,6 +36385,7 @@ impl Connection {
                 // normal autocommit finalizer. Publish its visibility floor
                 // before a later close step can fail and return the handle for
                 // retry.
+                self.last_pager_commit_seq.set(retained.committed_commit_seq());
                 self.sync_filebacked_post_commit_visibility_floor();
             }
             // The retained ordinary commit (or a teardown rollback) supersedes
@@ -39274,6 +39303,7 @@ impl Connection {
                     post_snapshot.visible_commit_seq,
                 );
                 let committed_seq = txn.committed_commit_seq().unwrap_or(post_seq);
+                self.last_pager_commit_seq.set(Some(committed_seq));
                 debug_assert!(
                     committed_seq <= post_seq,
                     "a durable commit's own sequence {committed_seq} cannot be past the published sequence {post_seq}"
@@ -39657,6 +39687,7 @@ impl Connection {
                     post_snapshot.visible_commit_seq,
                 );
                 let committed_seq = txn.committed_commit_seq().unwrap_or(post_seq);
+                self.last_pager_commit_seq.set(Some(committed_seq));
                 debug_assert!(
                     committed_seq <= post_seq,
                     "a durable commit's own sequence {committed_seq} cannot be past the published sequence {post_seq}"
@@ -82617,6 +82648,7 @@ impl Connection {
                 self.finish_commit_clock(committed_seq);
                 committed_seq
             } else {
+                self.last_pager_commit_seq.set(txn.committed_commit_seq());
                 self.sync_filebacked_post_commit_visibility_floor()
             };
             self.memdb_storage_count_shortcuts_safe.set(false);
@@ -85134,6 +85166,9 @@ impl Connection {
             )
         };
 
+        if committed_write && !self.pager.is_memory() {
+            self.last_pager_commit_seq.set(txn.committed_commit_seq());
+        }
         // Recycle the cleanly finished transaction shell immediately (releasing
         // path proof, WAL snapshot handles, and read cache before checkpoint or
         // post-commit maintenance runs).
@@ -86127,6 +86162,7 @@ impl Connection {
                                 self.finish_commit_clock(committed_seq);
                                 committed_seq
                             } else {
+                                self.last_pager_commit_seq.set(txn.committed_commit_seq());
                                 let committed_seq =
                                     self.sync_filebacked_post_commit_visibility_floor();
                                 *self.memdb_visible_commit_seq.borrow_mut() = committed_seq;
@@ -106037,6 +106073,9 @@ impl Connection {
         let finalize_post_publish_start = hot_path_profile_enabled().then(Instant::now);
         let commit_handle_finalize_start = hot_path_profile_enabled().then(Instant::now);
         if let Some(txn) = self.active_txn.borrow_mut().take() {
+            if committed_write && !self.pager.is_memory() {
+                self.last_pager_commit_seq.set(txn.committed_commit_seq());
+            }
             self.recycle_finished_txn(txn);
         }
         let (live_vtab_commit_succeeded, invalidated_live_vtabs) =
@@ -110733,6 +110772,7 @@ impl Connection {
     /// Handle PRAGMA statements.
     ///
     /// Currently supported:
+    /// - `PRAGMA fsqlite.strict_pragmas = ON|OFF` controls unknown-name errors.
     /// - `PRAGMA fsqlite.concurrent_mode = ON|OFF|TRUE|FALSE|1|0`
     ///   Enables or disables MVCC concurrent-writer mode for subsequent
     ///   transactions on this connection. When enabled, plain `BEGIN` is
@@ -110777,6 +110817,15 @@ impl Connection {
             .schema
             .as_deref()
             .map(str::to_ascii_lowercase);
+        if pragma_schema.as_deref() == Some("fsqlite") && pragma_name == "strict_pragmas" {
+            if let Some(value) = &pragma.value {
+                self.set_strict_pragmas(parse_pragma_bool(value)?);
+                return Ok(Vec::new());
+            }
+            return Ok(vec![Row {
+                values: vec![SqliteValue::Integer(i64::from(self.strict_pragmas.get()))],
+            }]);
+        }
         if pragma_schema.is_none() && matches!(pragma_name.as_str(), "key" | "hexkey") {
             return self
                 .execute_pragma_key(pragma, pragma_name == "hexkey")
@@ -114105,6 +114154,11 @@ impl Connection {
             "encoding" if pragma.value.is_none() => Ok(vec![Row {
                 values: vec![SqliteValue::Text("UTF-8".into())],
             }]),
+            // Only the final fallthrough is unknown. Supported setters and
+            // introspection queries can legitimately return zero rows.
+            _ if self.strict_pragmas.get() => Err(FrankenError::UnknownPragma {
+                name: full_name.into_owned(),
+            }),
             // Unrecognised pragmas are silently ignored (SQLite compatibility).
             _ => Ok(Vec::new()),
         }?;
@@ -114779,6 +114833,22 @@ impl Connection {
     #[must_use]
     pub fn is_concurrent_mode_default(&self) -> bool {
         *self.concurrent_mode_default.borrow()
+    }
+
+    /// Reject unknown PRAGMA names with [`FrankenError::UnknownPragma`].
+    ///
+    /// Off by default on each new connection. Equivalent to setting
+    /// `PRAGMA fsqlite.strict_pragmas`. The policy is checked at execution,
+    /// including for previously prepared statements and attached databases.
+    /// Read back required settings separately to verify their effective values.
+    pub fn set_strict_pragmas(&self, enabled: bool) {
+        self.strict_pragmas.set(enabled);
+    }
+
+    /// Returns whether unknown PRAGMAs fail on this connection.
+    #[must_use]
+    pub fn strict_pragmas(&self) -> bool {
+        self.strict_pragmas.get()
     }
 
     /// Returns the current commit-path safety regime (`PRAGMA
@@ -271443,6 +271513,10 @@ mod tests {
                 Some(own_commit_seq),
                 "the commit's CommitIndex entry must carry its own sequence, not the peer's"
             );
+            assert_eq!(conn.last_local_commit_seq(), Some(own_commit_seq.get()));
+            assert_eq!(conn.local_execution_visible_commit_seq(), own_commit_seq.next());
+            conn.execute("BEGIN; SELECT * FROM t; COMMIT;").await.unwrap();
+            assert_eq!(conn.last_local_commit_seq(), Some(own_commit_seq.get()));
             conn.close_without_checkpoint().await.unwrap();
         });
     }
@@ -273634,6 +273708,44 @@ mod tests {
             conn.execute("PRAGMA some_unknown_pragma=42;")
                 .await
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_strict_pragmas_check_names_at_execution_on_each_connection() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            let peer = Connection::open(":memory:").await.unwrap();
+            conn.execute("ATTACH ':memory:' AS aux").await.unwrap();
+            let typo = conn.prepare("PRAGMA AuX.Jounral_Mode").await.unwrap();
+            assert!(!conn.strict_pragmas());
+            assert!(typo.query().await.unwrap().is_empty());
+            let mode = conn.prepare("PRAGMA fsqlite.strict_pragmas").await.unwrap();
+            assert_eq!(mode.column_names(), ["strict_pragmas"]);
+            assert_eq!(mode.query_row().await.unwrap().values(), &[SqliteValue::Integer(0)]);
+
+            conn.set_strict_pragmas(true);
+            assert!(matches!(
+                typo.query().await,
+                Err(FrankenError::UnknownPragma { name }) if name == "aux.jounral_mode"
+            ));
+            for (sql, expected) in [
+                ("PRAGMA Jounral_mode('sample')", "jounral_mode"),
+                ("PRAGMA temp.usre_version", "temp.usre_version"),
+                ("PRAGMA fsqlite.strcit_pragmas=OFF", "fsqlite.strcit_pragmas"),
+            ] {
+                let error = conn.query(sql).await.unwrap_err();
+                assert_eq!(error.to_string(), format!("unknown pragma: {expected}"));
+                assert!(peer.query(sql).await.unwrap().is_empty());
+            }
+            assert!(conn.execute("PRAGMA fsqlite.strict_pragmas=2").await.is_err());
+            assert!(conn.strict_pragmas());
+            assert!(conn.query("PRAGMA aux.table_info(missing)").await.unwrap().is_empty());
+            conn.execute("PRAGMA foreign_keys=ON").await.unwrap();
+            assert_eq!(mode.query_row().await.unwrap().values(), &[SqliteValue::Integer(1)]);
+            conn.execute("PRAGMA fsqlite.strict_pragmas(OFF)").await.unwrap();
+            assert!(!conn.strict_pragmas());
+            assert!(typo.query().await.unwrap().is_empty());
         });
     }
 

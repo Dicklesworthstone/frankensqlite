@@ -380,6 +380,33 @@ automatically. Read-only opens never run the pass.
 
 ---
 
+## Catch misspelled PRAGMAs during initialization
+
+SQLite normally ignores unknown PRAGMA names. To catch configuration
+mistakes, call `conn.set_strict_pragmas(true)` on each new
+`fsqlite::Connection` before running initialization SQL. SQL clients can
+enable the same check and read back its value.
+
+```sql
+PRAGMA fsqlite.strict_pragmas = ON;
+PRAGMA fsqlite.strict_pragmas;  -- require one row containing 1
+PRAGMA main.user_version = 31;
+PRAGMA main.user_version;       -- check the effective value
+```
+
+With this setting, `PRAGMA main.usre_version = 42` returns
+`FrankenError::UnknownPragma { name: "main.usre_version".into() }`.
+The check runs at execution, including for statements prepared before the
+setting changed. It covers unqualified names and names qualified by
+`main`, `temp`, an attached database or `fsqlite`. An unknown database
+still produces a database lookup error. A failure stops the batch. Use a
+transaction if earlier writes must also roll back.
+
+Strict mode checks names. A recognized setting can still have no effect
+in a particular transaction or build, so read back required settings.
+Use `PRAGMA fsqlite.strict_pragmas = OFF` to resume the default behavior.
+The option lasts for the connection and resets on reopen.
+
 ## Transaction Lifecycle Introspection (bd-t6sv2.5)
 
 `fsqlite-core::Connection` exposes transaction lifecycle observability through PRAGMA surfaces that are safe to query during active workloads:
@@ -898,6 +925,24 @@ Types 8 and 9 are an optimization: booleans and small constants consume zero byt
 `BEGIN`. It is ON by default. Explicit modes have different admission and
 snapshot behavior; EXCLUSIVE is not a universal guarantee of reader exclusion
 in WAL mode.
+
+### Applying an ordered event stream
+
+For a file-backed projection, use one writer connection and a separate
+connection per reader. In one plain `BEGIN` transaction, apply the batch
+and update its sequence cursor. Acknowledge the batch only after a
+successful `COMMIT`. On a retryable snapshot conflict, roll back any
+remaining transaction, read the committed cursor again and retry the
+whole batch with a bounded retry policy. Treat other errors separately.
+Readers that need a consistent view of the cursor and data should read
+both in one transaction and start a fresh transaction to see later commits.
+
+The `atlas_projector_publishes_whole_batches_to_overlapping_readers`
+test in `crates/fsqlite/src/lib.rs` exercises this pattern with WAL and
+FULL synchronous writes. It covers a projection over a service table
+and a cursor, including a rollback between the two updates. The separate
+`concurrent_writers_stress_conservation` test checks contested transfers
+against their acknowledged history and stock SQLite after reopen.
 
 ### Savepoints
 
