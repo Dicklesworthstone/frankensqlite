@@ -12529,6 +12529,18 @@ impl VirtualTable for Fts5VocabTable {
     fn open(&self) -> Result<Self::Cursor> {
         Ok(Fts5VocabCursor)
     }
+
+    fn restore_materialized_rows(
+        &mut self,
+        cx: &Cx,
+        rows: &[(i64, Vec<SqliteValue>)],
+    ) -> Result<bool> {
+        // A vocabulary is a live projection of the source index. A
+        // FrankenSQLite-created backing table has no rows of its own.
+        // connect() has already recovered both arguments from the DDL.
+        cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        Ok(rows.is_empty())
+    }
 }
 
 /// Cursor for a standalone `fts5vocab` scan.
@@ -13557,6 +13569,18 @@ pub fn register_fts5_scalars(registry: &mut fsqlite_func::FunctionRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vocabulary_reconnect_only_accepts_an_empty_backing_table() {
+        let cx = Cx::new();
+        let mut vocab =
+            Fts5VocabTable::connect(&cx, &["fts5vocab", "main", "v", "d", "'instance'"]).unwrap();
+        assert!(vocab.restore_materialized_rows(&cx, &[]).unwrap());
+        let unexpected = [(1, vec![SqliteValue::Integer(42)])];
+        assert!(!vocab.restore_materialized_rows(&cx, &unexpected).unwrap());
+        assert_eq!(vocab.source_table(), "d");
+        assert_eq!(vocab.vocab_type(), Fts5VocabType::Instance);
+    }
 
     /// bd-i78ry: the averages decode tolerates a column-count off-by-one in
     /// either direction (bd-5915c: a keyword-as-column disagreement of exactly
