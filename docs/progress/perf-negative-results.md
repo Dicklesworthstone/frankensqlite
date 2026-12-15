@@ -94,6 +94,97 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-15 - REJECTED (bd-1qmz4, peer certificate reads after recovery fix)
+
+Retested the peer-tail shortcut on 1833307c3, with the same WAL
+recovery fix in both arms. The only delta was in
+`crates/fsqlite-core/src/wal_adapter.rs` (patch 4d3a90e26cff).
+On thinkstation1, Linux, rustc 908501772, release-perf ThinLTO with
+line tables and frame pointers, 157 unit and 99 integration checks
+passed. No change to the append gate or path-identity policy.
+
+* With eight threads, traced certificate pread64s dropped from 21,402
+  to 14,327 for 8,000 separate-table rows and from 10,246 to 6,725 for
+  1,600 shared-table rows. The two stale reads in succession disappeared
+  in both. With eight processes sharing a table, pread64 plus preadv2
+  instead rose from 7,189 to 7,572 for 4,000 rows.
+* The complete 20-cell throughput grids still lost to live SQLite 3.54.1.
+  Six additional alternating pairs of five rounds at 1,000 commits per
+  writer gave median paired throughput changes of +0.64% separate and
+  +1.64% shared at eight writers. Both went negative when the candidate
+  ran first. CPU changes also switched sign. Seven of 24 stock twin
+  controls missed the 5% band at eight writers. The one-writer separate
+  arm was slower in all six pairs (median -1.69%).
+* Eight processes with 500 commits apiece took 629 to 586 ms separate
+  and 539 to 551 ms shared in nine runs. In eleven runs reversing arm
+  order, 773 to 777 ms separate and 762 to 690 ms shared. The live stock
+  medians were 338 and 314 ms, then 354 and 323 ms. High variation,
+  including a shared stock A/A of 0.948 on the repeat.
+
+The read count mechanism worked on threads. Neither CPU nor elapsed
+time improved repeatably. Retry only with a profile showing certificate
+reads dominating peer work and a way to avoid more reads on the
+shared-process path without relaxing any recovery checks.
+
+See `/data/projects/frankensqlite__gauntlet_workspace` under
+`artifacts/source/p10-recovery`, `artifacts/bd-c0bsc/proof_pack/peer2{H,P}-all.json`,
+`artifacts/matrix/{peer-c2-H,peer-c2-P,p10-ctrl.paired.json,peer-d2,peer-d2-reverse}`
+and `logs/peer2-{tests,integration-local,check-local,clippy-local}.log`.
+
+## 2026-12-15 - REJECTED (bd-c0bsc, allocating a second prepared read future)
+
+On 7c4f2e685 split the retained overlay and read boundary out of
+`query_prepared_with_params_after_background_status` in
+`crates/fsqlite-core/src/connection.rs`. The x86_64 blocking ELF moved
+5,608 instead of 12,400 bytes per clean read. Nine interleaved runs
+on thinkstation1 (rustc 908501772, release-perf ThinLTO, frame pointers,
+line tables) measured rowid reads at 4,500 to 4,264 ns and indexed reads
+at 4,675 to 4,582 ns. Live SQLite 3.54.1 in the candidate arm took 3,465
+and 2,966 ns respectively. Some indexed write A/A controls failed.
+
+The extra allocation cost explicit transactions 22.6% and 21.9% in
+separate eight- and ten-pair tests. Expression queries cost 8.8% and
+11.1% more. These are median paired times on 20 batches of 2,048 reads
+after three warmups. Individual CVs were often high. The explicit
+transaction regressions adjusted by live stock were 20.6% and 20.8%.
+All results and cardinalities matched. Each instrumented dirty run saw
+3,856 overlay hits and zero flushes. The transaction loss alone exceeds
+the 3% control limit set before P13.
+
+See `frankensqlite__gauntlet_workspace/artifacts/source/p13-v1`
+(patch 21f92120844e) and `artifacts/matrix/p13-b-all`,
+`p13-route-pairs`, `p13-route-recheck` in that workspace. Retry only
+if explicit reads, the VM and overlays keep one allocation, with the
+same pager publication and cleanup boundaries.
+
+## 2026-12-15 - REJECTED (bd-w4pr1.13.21, resume staged appends after a split)
+
+On a454a8981 the write-only projection loop already avoids reading
+the inserted row. The candidate in `crates/fsqlite-btree/src/cursor.rs`
+and `crates/fsqlite-vdbe/src/engine.rs` returned to an epoch-checked
+leaf header after a token-checked append to a cached page. It kept the
+ordinary cursor positioned for other programs. In 4,096 inserts, full
+token and image writes fell from 3,936 to 24. Both runs made 48 full
+descents. Fourteen cursor tests, 30 VM tests and 60 file comparisons
+passed.
+
+In the same 20 timed trials after three warmups on thinkstation1,
+Linux x86_64, rustc 908501772, release-perf ThinLTO with frame pointers
+and line tables, the million-row transaction took 408.74 ms before and
+375.60 ms after. Live SQLite 3.54.1 took 367.88 ms and its twin 366.32 ms.
+Five counter trials gave 4,005,520,092 vs 3,851,264,512 instructions
+(stock 3,610,958,984). The 8.1% reduction in time cleared the 4% floor.
+The 3.85% instruction reduction missed the 6% floor in comment 16002.
+Peak RSS rose from 69,104 to 69,600 KiB. No broad run or keep.
+
+See the adjacent `frankensqlite__gauntlet_workspace` under
+`artifacts/source/p09b-v1` (patch 5333548b2b41),
+`logs/leaf-entries-bulk-stage.log`, `logs/bulk-stage-files.log` and
+`artifacts/matrix/bulk-stage-focus`. Retry only with a distinct way to
+remove at least another 90 instructions per row, such as a bounded
+multi-row mutation of a single proved writable leaf. Keep per-row
+interruption, SSI, rollback, split and position checks.
+
 ## 2026-12-15 - HELD (bd-1qmz4, verifying the latest peer certificate) and WAL recovery fix 1833307c3
 
 The peer-tail candidate 84f57b03a on 7c4f2e685 changed
