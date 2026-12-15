@@ -237,6 +237,183 @@ fn column_membership_survives_stock_updates_and_franken_compaction() {
 }
 
 #[test]
+fn column_match_preserves_text_instances_and_bm25_across_reopen() {
+    asupersync::test_utils::run_test(|| async {
+        const CREATE: &str = "CREATE VIRTUAL TABLE d USING fts5(a,b)";
+        const SEED: &str = "INSERT INTO d(rowid,a,b) VALUES
+            (17,'opal','red'),(23,'red','opal'),(29,'opal','opal'),
+            (31,'blue opal blue opal','opal opal opal'),(32,'blue','blue opal'),
+            (34,'blue opal green green opal','opal'),
+            (35,'opal',NULL),(36,'opal',''),(37,'opalescent','opal'),
+            (38,'stone','rock'),(39,'elm','oak'),(40,'rock','stone'),
+            (41,'sun','moon'),(42,'moon','sun'),(43,'clay','sand'),
+            (44,'wood','ash'),(45,'snow','ice'),(46,'peat','bog')";
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("stock.db");
+        let candidate = dir.path().join("candidate.db");
+        let stock = rusqlite::Connection::open(&reference).unwrap();
+        stock.execute_batch(&format!("{CREATE};{SEED}")).unwrap();
+        let predicates = [
+            "a MATCH 'opal'",
+            "d MATCH 'a:opal'",
+            "d MATCH 'opal'",
+            "b MATCH 'opal'",
+            "d MATCH 'a:opa*'",
+            "d MATCH 'a:\"blue opal\"'",
+            "d MATCH '-b:opal'",
+            "d MATCH '{a b}:(a:opal NOT a:blue)'",
+            "d MATCH 'a:opal OR b:opal'",
+            "d MATCH 'a:^opal'",
+            "d MATCH 'a:opal OR a:opal'",
+            "d MATCH '(a:opal AND a:missing) OR b:opal'",
+            "d MATCH '(a:opal NOT a:blue) OR b:opal'",
+            "d MATCH 'a:NEAR(blue opal, 0)'",
+            "d MATCH 'a:opal' AND d MATCH 'b:opal'",
+            "d MATCH 'a:absent'",
+        ];
+        for stage in ["pending", "stock reopen", "candidate reopen"] {
+            let path = if stage == "stock reopen" { &reference } else { &candidate };
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            if stage == "pending" {
+                conn.execute(CREATE).await.unwrap();
+                conn.execute("BEGIN").await.unwrap();
+                conn.execute(SEED).await.unwrap();
+            }
+            for predicate in predicates {
+                let sql = format!(
+                    "SELECT rowid,highlight(d,0,'[',']'),highlight(d,1,'[',']'),
+                     snippet(d,-1,'[',']','...',6),snippet(d,1,'[',']','...',6),
+                     bm25(d),bm25(d,0,3),rank FROM d WHERE {predicate} ORDER BY rank,rowid"
+                );
+                let expected = stock.prepare(&sql).unwrap().query_map([], |row| {
+                    let text = (1..5).map(|i| row.get::<_, Option<String>>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok((row.get::<_, i64>(0)?, text, [row.get::<_, f64>(5)?,
+                        row.get::<_, f64>(6)?, row.get::<_, f64>(7)?]))
+                }).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                let actual = conn.query(&sql).await.unwrap_or_else(|e| panic!("{stage} {sql}: {e}"));
+                assert_eq!(actual.len(), expected.len(), "{stage} {sql}");
+                for (row, (id, text, scores)) in actual.iter().zip(expected) {
+                    let values = row.values();
+                    assert_eq!(values.len(), 8, "{stage} {sql}");
+                    assert_eq!(values[0].as_integer(), Some(id), "{stage} {sql}");
+                    for (value, want) in values[1..5].iter().zip(&text) {
+                        assert_eq!(value.is_null(), want.is_none(), "{stage} {sql} row {id}");
+                        assert_eq!(value.as_text(), want.as_deref(), "{stage} {sql} row {id}");
+                    }
+                    for (value, want) in values[5..].iter().zip(scores) {
+                        let got = value.as_float().unwrap();
+                        assert!((got - want).abs() < 1e-14, "{stage} {sql} row {id}: {got} vs {want}");
+                    }
+                }
+            }
+            if stage == "pending" {
+                conn.execute("COMMIT").await.unwrap();
+            }
+            conn.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn plain_match_scans_by_rowid_and_explicit_rank_still_orders_by_score() {
+    asupersync::test_utils::run_test(|| async {
+        const CREATE: &str = "CREATE VIRTUAL TABLE d USING fts5(a,b)";
+        const INSERT: &str = "INSERT INTO d(rowid,a,b) VALUES
+            (1,'opal blue green','s'),(3,'opal opal',''),(2,'opal','opal'),(4,'yellow','a')";
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        stock.execute_batch(&format!("{CREATE};{INSERT}")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("order.db");
+        for stage in ["pending", "reopen"] {
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            if stage == "pending" {
+                conn.execute(CREATE).await.unwrap();
+                conn.execute("BEGIN").await.unwrap();
+                conn.execute(INSERT).await.unwrap();
+            }
+            for (order, ids) in [("", [1, 2]), ("ORDER BY rank,rowid", [3, 2])] {
+                let sql = format!("SELECT rowid FROM d WHERE a MATCH 'opal' {order} LIMIT 2");
+                let expected = stock.prepare(&sql).unwrap().query_map([], |row| row.get::<_, i64>(0))
+                    .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                assert_eq!(expected, ids, "control must distinguish the two scans");
+                let actual = conn.query(&sql).await.unwrap().iter()
+                    .map(|row| row.values()[0].as_integer().unwrap()).collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{stage} {sql}");
+            }
+            if stage == "pending" {
+                conn.execute("COMMIT").await.unwrap();
+            }
+            conn.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn stored_fts5_rowid_moves_preserve_cells_and_postings() {
+    asupersync::test_utils::run_test(|| async {
+        const SEED: &str = "CREATE VIRTUAL TABLE d USING fts5(a,b);
+            INSERT INTO d(rowid,a,b) VALUES(1,'opal',NULL),(2,'blue',x'4178'),(4,'red',11)";
+        const CELLS: &str = "SELECT rowid,quote(a),typeof(b),quote(b) FROM d ORDER BY rowid";
+        const CONTENT: &str = "SELECT id,quote(c0),typeof(c1),quote(c1) FROM d_content ORDER BY id";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moves.db");
+        let name = path.to_str().unwrap();
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        stock.execute_batch(SEED).unwrap();
+        let seed = rusqlite::Connection::open(&path).unwrap();
+        seed.execute_batch(SEED).unwrap();
+        drop(seed);
+        let conn = Connection::open(name).await.unwrap();
+        for sql in [
+            "UPDATE d SET rowid=3 WHERE rowid=2",
+            "UPDATE d SET rowid=9 WHERE rowid IN (1,4)",
+            "UPDATE OR IGNORE d SET rowid=4 WHERE rowid=3",
+            "SAVEPOINT s",
+            "UPDATE OR REPLACE d SET rowid=4 WHERE rowid=1",
+            "ROLLBACK TO s",
+            "RELEASE s",
+            "UPDATE OR REPLACE d SET _rowid_=4,a='green' WHERE rowid=1",
+        ] {
+            let expected = stock.execute_batch(sql);
+            let actual = conn.execute(sql).await;
+            assert_eq!(actual.is_ok(), expected.is_ok(), "{sql} {actual:?} {expected:?}");
+            for read in [CELLS, CONTENT] {
+                let rows = conn.query(read).await.unwrap();
+                let expected = stock.prepare(read).unwrap().query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                }).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                assert_eq!(rows.len(), expected.len(), "{sql} {read}");
+                for (row, (id, a, ty, b)) in rows.iter().zip(expected) {
+                    let values = row.values();
+                    assert_eq!(values[0].as_integer(), Some(id), "{sql} {read}");
+                    for (value, want) in values[1..].iter().zip([a, ty, b]) {
+                        assert_eq!(value.as_text(), Some(want.as_str()), "{sql} {read}");
+                    }
+                }
+            }
+        }
+        conn.close().await.unwrap();
+        let observer = rusqlite::Connection::open(&path).unwrap();
+        let reopened = Connection::open(name).await.unwrap();
+        for term in ["opal", "blue", "red", "green"] {
+            let q = format!("SELECT rowid FROM d WHERE d MATCH '{term}' ORDER BY rowid");
+            let stock_ids = |db: &rusqlite::Connection| {
+                db.prepare(&q).unwrap().query_map([], |r| r.get::<_, i64>(0))
+                    .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            };
+            let ids = reopened.query(&q).await.unwrap().iter()
+                .map(|row| row.values()[0].as_integer().unwrap()).collect::<Vec<_>>();
+            assert_eq!(stock_ids(&observer), stock_ids(&stock), "{term}");
+            assert_eq!(ids, stock_ids(&stock), "{term}");
+        }
+        let integrity: String = observer.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok");
+        reopened.close().await.unwrap();
+    });
+}
+
+#[test]
 fn reduced_detail_bm25_uses_indexed_columns_and_real_frequencies_after_reopen() {
     asupersync::test_utils::run_test(|| async {
         for options in ["detail=none", "detail=column", "detail=none,columnsize=0", "columnsize=0"] {

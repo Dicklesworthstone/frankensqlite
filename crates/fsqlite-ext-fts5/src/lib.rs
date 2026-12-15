@@ -3323,8 +3323,10 @@ pub struct Fts5ShadowOpen {
 /// O(query_terms) per row for ANY weights (the `rank` directive's or an explicit
 /// `bm25(...)` call's). Building it walks each term's doclist ONCE and buckets by
 /// rowid, so it is O(total hits), not the O(hits^2) of a per-row doclist rescan.
-/// A single BM25 scoring unit from a MATCH query: an exact term or a prefix
-/// operand (`x*`). Prefixes are scored as ONE unit — stock FTS5's document
+/// A single BM25 scoring unit from a MATCH query. A phrase is one unit
+/// even when it consists of several words. The column set is part of
+/// the key so that `a:x OR b:x` has two independent document frequencies.
+/// Prefixes are scored as ONE unit — stock FTS5's document
 /// frequency is the number of docs matching the prefix and the per-doc term
 /// frequency is the total count of prefix-matching token positions — so the
 /// prefix's aggregated doclist, not the literal prefix string, drives scoring.
@@ -3332,15 +3334,82 @@ pub struct Fts5ShadowOpen {
 pub enum Fts5ScoreTerm {
     Exact(String),
     Prefix(String),
+    Phrase {
+        operand: Fts5NearOperand,
+        columns: Option<Vec<u32>>,
+        initial: bool,
+    },
 }
 
 impl Fts5ScoreTerm {
-    /// The underlying token text (without the trailing `*` for a prefix).
+    /// The first token text (without the trailing `*` for a prefix).
     #[must_use]
     pub fn text(&self) -> &str {
         match self {
             Self::Exact(text) | Self::Prefix(text) => text,
+            Self::Phrase { operand, .. } => match operand {
+                Fts5NearOperand::Term(text) | Fts5NearOperand::Prefix(text) => text,
+                Fts5NearOperand::Phrase(words) => words.first().map_or("", String::as_str),
+                Fts5NearOperand::PhrasePrefix(words, prefix) => words.first().unwrap_or(prefix),
+            },
         }
+    }
+
+    // Only singleton terms are legal at reduced detail. Their postings
+    // supply membership and the projected text supplies the true count.
+    fn matches_projected_token(&self, column: usize, token: &str) -> bool {
+        match self {
+            Self::Exact(text) => token == text,
+            Self::Prefix(text) => token.starts_with(text),
+            Self::Phrase {
+                operand, columns, ..
+            } => {
+                u32::try_from(column)
+                    .is_ok_and(|col| posting_matches_allowed_columns(col, columns.as_deref()))
+                    && match operand {
+                        Fts5NearOperand::Term(text) => token == text,
+                        Fts5NearOperand::Prefix(text) => token.starts_with(text),
+                        Fts5NearOperand::Phrase(_) | Fts5NearOperand::PhrasePrefix(..) => false,
+                    }
+            }
+        }
+    }
+}
+
+/// Count documents across the corpus, retaining per-column frequencies
+/// only for the rows being scored. A prefix can reach a row more than once.
+#[derive(Default)]
+struct Fts5HitCounts {
+    docs: HashSet<i64>,
+    columns: HashMap<i64, BTreeMap<u32, u32>>,
+}
+
+impl Fts5HitCounts {
+    fn record(&mut self, rowid: i64, column: u32, count: u32, keep: bool) {
+        self.docs.insert(rowid);
+        if keep {
+            let slot = self
+                .columns
+                .entry(rowid)
+                .or_default()
+                .entry(column)
+                .or_default();
+            *slot = slot.saturating_add(count);
+        }
+    }
+
+    fn from_spans(spans: Vec<Fts5NearSpan>, initial: bool, keep: impl Fn(i64) -> bool) -> Self {
+        let mut counts = Self::default();
+        for span in spans {
+            if !initial || span.start == 0 {
+                counts.record(span.docid, span.column, 1, keep(span.docid));
+            }
+        }
+        counts
+    }
+
+    fn frequency(&self) -> u64 {
+        u64::try_from(self.docs.len()).unwrap_or(u64::MAX)
     }
 }
 
@@ -3429,21 +3498,63 @@ pub struct Fts5ScoreSnapshot {
 }
 
 impl Fts5ScoreSnapshot {
-    /// A reduced-detail posting proves membership but cannot supply the
-    /// frequency of a term in each column. Recover those counts from this
-    /// result row only. Corpus statistics still come from the index.
+    /// Recover missing frequencies or filtered phrase instances from the
+    /// projected row only. Corpus statistics still come from the index.
     pub fn bm25_for_projected_row(
         &self,
         rowid: i64,
-        score_terms: &[Fts5ScoreTerm],
         weights: &[f64],
-        indexed: &[bool],
+        query: &Fts5AuxiliaryQuery,
         values: &[&SqliteValue],
     ) -> std::result::Result<f64, Fts5QueryError> {
+        let score_terms = query.score_terms.as_slice();
+        let indexed = &query.indexed_columns;
+        if query.filter_scoring_instances {
+            // A sibling OR branch can admit a row even though one of its
+            // other branches failed. NEAR can also discard individual hits.
+            // Use the same surviving instances as highlight and snippet.
+            let text: Vec<_> = values
+                .iter()
+                .map(|value| (!value.is_null()).then(|| value.to_text()))
+                .collect();
+            let columns: Vec<_> = text.iter().map(Option::as_deref).collect();
+            let (tokens, hits) = query.row_matches(&columns);
+            let length = tokens
+                .iter()
+                .zip(indexed)
+                .filter(|(_, enabled)| **enabled)
+                .map(|(tokens, _)| {
+                    u32::try_from(tokens.iter().filter(|t| !t.colocated).count())
+                        .unwrap_or(u32::MAX)
+                })
+                .fold(0_u32, u32::saturating_add);
+            let mut counts = vec![BTreeMap::<u32, u32>::new(); score_terms.len()];
+            for hit in hits {
+                let column = u32::try_from(hit.column).unwrap_or(u32::MAX);
+                let count = counts
+                    .get_mut(hit.phrase)
+                    .ok_or(Fts5QueryError::InvalidPhraseSyntax)?
+                    .entry(column)
+                    .or_default();
+                *count = count.saturating_add(1);
+            }
+            let mut row = Fts5PrecomputedScores::default();
+            let doc_len = self.populate_row_stats(rowid, score_terms, length, &mut row)?;
+            // Equal phrases in different branches can have different counts.
+            let mut score = 0.0;
+            for (term, by_col) in score_terms.iter().zip(counts) {
+                if !by_col.is_empty() {
+                    row.term_rowid_cols
+                        .insert((term.clone(), rowid), by_col.into_iter().collect());
+                    score += row.bm25(rowid, std::slice::from_ref(term), weights, doc_len);
+                }
+            }
+            return Ok(score);
+        }
         if self.detail == DetailMode::Full {
             // With columnsize=0 the postings still carry the true hit
             // positions but the lazy reader had no _docsize record.
-            if !indexed.is_empty()
+            if query.needs_score_values
                 && let Fts5ScoreSource::Precomputed(scores) = &self.source
             {
                 let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
@@ -3474,10 +3585,7 @@ impl Fts5ScoreSnapshot {
             tokenizer.visit_tokens(&value.to_text(), &mut |token, _, _, colocated| {
                 length = length.saturating_add(u32::from(*enabled && !colocated));
                 for (term, count) in score_terms.iter().zip(&mut counts) {
-                    if match term {
-                        Fts5ScoreTerm::Exact(text) => token == text,
-                        Fts5ScoreTerm::Prefix(text) => token.starts_with(text.as_str()),
-                    } {
+                    if term.matches_projected_token(column, token) {
                         *count = count.saturating_add(1);
                     }
                 }
@@ -3498,6 +3606,17 @@ impl Fts5ScoreSnapshot {
         if row.term_rowid_cols.is_empty() {
             return Ok(0.0);
         }
+        let doc_len = self.populate_row_stats(rowid, score_terms, length, &mut row)?;
+        Ok(row.bm25(rowid, score_terms, weights, doc_len))
+    }
+
+    fn populate_row_stats(
+        &self,
+        rowid: i64,
+        score_terms: &[Fts5ScoreTerm],
+        length: u32,
+        row: &mut Fts5PrecomputedScores,
+    ) -> std::result::Result<u32, Fts5QueryError> {
         let stored_length = match &self.source {
             Fts5ScoreSource::Precomputed(scores) => {
                 row.total_docs = scores.total_docs;
@@ -3515,6 +3634,16 @@ impl Fts5ScoreSnapshot {
                 for term in score_terms {
                     let frequency = match term {
                         Fts5ScoreTerm::Exact(text) => index.doc_frequency(text),
+                        Fts5ScoreTerm::Phrase {
+                            operand,
+                            columns,
+                            initial,
+                        } => Fts5HitCounts::from_spans(
+                            near_operand_spans(index, operand, columns.as_deref()),
+                            *initial,
+                            |_| false,
+                        )
+                        .frequency(),
                         Fts5ScoreTerm::Prefix(text) => {
                             let docs: HashSet<_> = index
                                 .get_prefix_postings(text)
@@ -3529,6 +3658,7 @@ impl Fts5ScoreSnapshot {
                 index.doc_length(rowid)
             }
             Fts5ScoreSource::Shadow(rows) => {
+                let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
                 let query =
                     Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), self.detail)?;
                 row.total_docs = query.total_docs()?;
@@ -3536,6 +3666,9 @@ impl Fts5ScoreSnapshot {
                 for term in score_terms {
                     let frequency = match term {
                         Fts5ScoreTerm::Exact(text) => query.doc_frequency(text)?,
+                        Fts5ScoreTerm::Phrase { .. } => {
+                            query.score_hits(term, |_| false)?.frequency()
+                        }
                         Fts5ScoreTerm::Prefix(text) => {
                             let entries = query.prefix_entries(text)?;
                             let docs: HashSet<_> = entries.iter().map(|e| e.rowid).collect();
@@ -3553,7 +3686,7 @@ impl Fts5ScoreSnapshot {
         } else {
             stored_length
         };
-        Ok(row.bm25(rowid, score_terms, weights, doc_len))
+        Ok(doc_len)
     }
 
     pub fn query_terms_for_queries(
@@ -6546,7 +6679,7 @@ pub enum Fts5Expr {
 }
 
 /// A phrase-like operand inside an FTS5 NEAR group.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Fts5NearOperand {
     Term(String),
     Prefix(String),
@@ -7744,18 +7877,45 @@ pub fn bm25_score_with_score_terms(
 
     let mut score = 0.0;
     for term in score_terms {
-        let (postings, df_int): (Vec<&Posting>, u64) = match term {
-            Fts5ScoreTerm::Exact(text) => (
-                index.get_postings(text).iter().collect(),
-                index.doc_frequency(text),
-            ),
+        let mut weighted_tf = 0.0;
+        let mut add_hits = |column: u32, count: f64| {
+            let weight = usize::try_from(column)
+                .ok()
+                .and_then(|column| weights.get(column).copied())
+                .unwrap_or(1.0);
+            weighted_tf += weight * count;
+        };
+        let df_int = match term {
+            Fts5ScoreTerm::Exact(text) => {
+                for posting in index.get_postings(text).iter().filter(|p| p.docid == docid) {
+                    add_hits(posting.column, posting.positions.len() as f64);
+                }
+                index.doc_frequency(text)
+            }
             Fts5ScoreTerm::Prefix(text) => {
                 let postings = index.get_prefix_postings(text);
                 let distinct_docs: HashSet<i64> = postings.iter().map(|p| p.docid).collect();
-                (
-                    postings,
-                    u64::try_from(distinct_docs.len()).unwrap_or(u64::MAX),
-                )
+                for posting in postings.iter().filter(|p| p.docid == docid) {
+                    add_hits(posting.column, posting.positions.len() as f64);
+                }
+                u64::try_from(distinct_docs.len()).unwrap_or(u64::MAX)
+            }
+            Fts5ScoreTerm::Phrase {
+                operand,
+                columns,
+                initial,
+            } => {
+                let hits = Fts5HitCounts::from_spans(
+                    near_operand_spans(index, operand, columns.as_deref()),
+                    *initial,
+                    |id| id == docid,
+                );
+                if let Some(counts) = hits.columns.get(&docid) {
+                    for (&column, &count) in counts {
+                        add_hits(column, f64::from(count));
+                    }
+                }
+                hits.frequency()
             }
         };
         if df_int == 0 {
@@ -7764,18 +7924,6 @@ pub fn bm25_score_with_score_terms(
         let df = df_int as f64;
         let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(BM25_IDF_FLOOR);
 
-        let mut weighted_tf = 0.0;
-        for posting in &postings {
-            if posting.docid != docid {
-                continue;
-            }
-            let tf = posting.positions.len() as f64;
-            let col_weight = usize::try_from(posting.column)
-                .ok()
-                .and_then(|column| weights.get(column).copied())
-                .unwrap_or(1.0);
-            weighted_tf += col_weight * tf;
-        }
         if weighted_tf == 0.0 {
             continue;
         }
@@ -8024,7 +8172,7 @@ fn score_terms_for_query_strings(
         let expr = normalize_query_expr_with_tokenizer(build_expr(&tokens)?, tokenizer);
         validate_detail_mode(&expr, detail)?;
         validate_column_filters(&expr, columns)?;
-        score_terms.extend(extract_score_terms(&expr));
+        extract_score_terms(&expr, columns, None, false, &mut score_terms)?;
     }
     Ok(score_terms)
 }
@@ -9269,35 +9417,11 @@ pub(crate) trait Fts5DoclistProvider {
         let mut score = 0.0;
 
         for term in score_terms {
-            let entries = match term {
-                Fts5ScoreTerm::Exact(text) => self.exact_entries(text)?,
-                Fts5ScoreTerm::Prefix(text) => self.prefix_entries(text)?,
-            };
-            // df = distinct live docs matching the unit; per-doc column term
-            // frequency for `rowid` summed across all (expanded-term) entries.
-            let mut distinct_docs: std::collections::BTreeSet<i64> =
-                std::collections::BTreeSet::new();
-            let mut by_col: BTreeMap<u32, u32> = BTreeMap::new();
-            for entry in &entries {
-                if entry.poslist.delete {
-                    continue;
-                }
-                let entry_rowid = entry.signed_rowid();
-                distinct_docs.insert(entry_rowid);
-                if entry_rowid != rowid {
-                    continue;
-                }
-                for column in &entry.poslist.columns {
-                    let count = u32::try_from(column.offsets.len()).unwrap_or(u32::MAX);
-                    let slot = by_col.entry(column.column).or_insert(0);
-                    *slot = slot.saturating_add(count);
-                }
-            }
-            let df_int = distinct_docs.len();
-            if df_int == 0 {
+            let mut hits = self.score_hits(term, |id| id == rowid)?;
+            let Some(by_col) = hits.columns.remove(&rowid) else {
                 continue;
-            }
-            let df = df_int as f64;
+            };
+            let df = hits.frequency() as f64;
             let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(BM25_IDF_FLOOR);
 
             let mut weighted_tf = 0.0;
@@ -9322,6 +9446,41 @@ pub(crate) trait Fts5DoclistProvider {
         }
 
         Ok(-score)
+    }
+
+    fn score_hits(
+        &self,
+        term: &Fts5ScoreTerm,
+        keep: impl Fn(i64) -> bool,
+    ) -> std::result::Result<Fts5HitCounts, Fts5QueryError> {
+        let entries = match term {
+            Fts5ScoreTerm::Exact(text) => self.exact_entries(text)?,
+            Fts5ScoreTerm::Prefix(text) => self.prefix_entries(text)?,
+            Fts5ScoreTerm::Phrase {
+                operand,
+                columns,
+                initial,
+            } => {
+                return Ok(Fts5HitCounts::from_spans(
+                    self.near_operand_spans(operand, columns.as_deref())?,
+                    *initial,
+                    keep,
+                ));
+            }
+        };
+        let mut hits = Fts5HitCounts::default();
+        for entry in entries {
+            if entry.poslist.delete {
+                continue;
+            }
+            let rowid = entry.signed_rowid();
+            let retain = keep(rowid);
+            for column in entry.poslist.columns {
+                let count = u32::try_from(column.offsets.len()).unwrap_or(u32::MAX);
+                hits.record(rowid, column.column, count, retain);
+            }
+        }
+        Ok(hits)
     }
 }
 
@@ -9724,36 +9883,9 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
             // across those entries, and its document frequency counts the doc
             // ONCE. Accumulating per rowid handles both exact (one entry/doc) and
             // prefix (many) uniformly.
-            let entries = match term {
-                Fts5ScoreTerm::Exact(text) => self.exact_entries(text)?,
-                Fts5ScoreTerm::Prefix(text) => self.prefix_entries(text)?,
-            };
-            let mut distinct_docs: HashSet<i64> = HashSet::new();
-            let mut per_rowid_cols: HashMap<i64, BTreeMap<u32, u32>> = HashMap::new();
-            for entry in &entries {
-                if entry.poslist.delete {
-                    continue;
-                }
-                let rowid = entry.signed_rowid();
-                distinct_docs.insert(rowid);
-                if !matched.contains(&rowid) {
-                    continue;
-                }
-                let by_col = per_rowid_cols.entry(rowid).or_default();
-                for column in &entry.poslist.columns {
-                    let count = u32::try_from(column.offsets.len()).unwrap_or(u32::MAX);
-                    let slot = by_col.entry(column.column).or_insert(0);
-                    *slot = slot.saturating_add(count);
-                }
-            }
-            // Exact `doc_frequency` is the authoritative index count; a prefix's
-            // df is the number of DISTINCT docs matching the prefix.
-            let df = match term {
-                Fts5ScoreTerm::Exact(text) => self.doc_frequency(text)?,
-                Fts5ScoreTerm::Prefix(_) => u64::try_from(distinct_docs.len()).unwrap_or(u64::MAX),
-            };
-            term_df.insert(term.clone(), df);
-            for (rowid, by_col) in per_rowid_cols {
+            let hits = self.score_hits(term, |id| matched.contains(&id))?;
+            term_df.insert(term.clone(), hits.frequency());
+            for (rowid, by_col) in hits.columns {
                 term_rowid_cols.insert((term.clone(), rowid), by_col.into_iter().collect());
             }
         }
@@ -9982,6 +10114,9 @@ pub struct Fts5Table {
     index: InvertedIndex,
     /// Stored document content: docid -> (col0, col1, ...).
     documents: HashMap<i64, Vec<String>>,
+    /// Tokenization needs text. SQL projection and %_content also need the
+    /// original storage classes, especially NULL versus the empty string.
+    non_text: HashMap<i64, Vec<(usize, SqliteValue)>>,
     /// Shadow-table rows bound from an existing on-disk FTS5 table.
     shadow_rows: Option<Fts5ShadowRows>,
     /// `content='tbl'`: the documents live in a host table, not in `%_content`,
@@ -10011,6 +10146,7 @@ struct Fts5TableSnapshot {
     indexed_columns: Vec<bool>,
     index: InvertedIndex,
     documents: HashMap<i64, Vec<String>>,
+    non_text: HashMap<i64, Vec<(usize, SqliteValue)>>,
     shadow_rows: Option<Fts5ShadowRows>,
     lazy_on_disk: bool,
     lazy_doc_count: usize,
@@ -10038,6 +10174,7 @@ struct DocumentPostings {
 #[derive(Clone)]
 struct PreviousDocument {
     values: Vec<String>,
+    non_text: Option<Vec<(usize, SqliteValue)>>,
     locales: Vec<(usize, SmallText)>,
     postings: DocumentPostings,
 }
@@ -10196,6 +10333,7 @@ impl Fts5Table {
             prefix_lengths: Vec::new(),
             index: InvertedIndex::with_options(true, &[], DetailMode::Full),
             documents: HashMap::new(),
+            non_text: HashMap::new(),
             shadow_rows: None,
             external_content: false,
             lazy_on_disk: false,
@@ -10215,6 +10353,7 @@ impl Fts5Table {
             indexed_columns: self.indexed_columns.clone(),
             index: self.index.clone(),
             documents: self.documents.clone(),
+            non_text: self.non_text.clone(),
             shadow_rows: self.shadow_rows.clone(),
             lazy_on_disk: self.lazy_on_disk,
             lazy_doc_count: self.lazy_doc_count,
@@ -10231,6 +10370,7 @@ impl Fts5Table {
         self.indexed_columns = snapshot.indexed_columns;
         self.index = snapshot.index;
         self.documents = snapshot.documents;
+        self.non_text = snapshot.non_text;
         self.shadow_rows = snapshot.shadow_rows;
         self.lazy_on_disk = snapshot.lazy_on_disk;
         self.lazy_doc_count = snapshot.lazy_doc_count;
@@ -10275,6 +10415,7 @@ impl Fts5Table {
                 rowid,
                 previous: Box::new(PreviousDocument {
                     values: values.clone(),
+                    non_text: self.non_text.get(&rowid).cloned(),
                     locales: self
                         .row_locales
                         .iter()
@@ -10301,6 +10442,7 @@ impl Fts5Table {
     fn remove_row_state(&mut self, rowid: i64) {
         self.index.remove_document(rowid);
         self.documents.remove(&rowid);
+        self.non_text.remove(&rowid);
         self.row_locales
             .retain(|(existing_rowid, _column), _| *existing_rowid != rowid);
     }
@@ -10314,11 +10456,15 @@ impl Fts5Table {
                 self.remove_row_state(rowid);
                 let PreviousDocument {
                     values,
+                    non_text,
                     locales,
                     postings,
                 } = *previous;
                 self.index.restore_document_postings(rowid, postings);
                 self.documents.insert(rowid, values);
+                if let Some(original) = non_text {
+                    self.non_text.insert(rowid, original);
+                }
                 self.row_locales.extend(
                     locales
                         .into_iter()
@@ -10422,6 +10568,7 @@ impl Fts5Table {
         );
         self.next_rowid = self.next_rowid.max(rowid.saturating_add(1));
         let stored_values = self.content_values_for_storage(column_values);
+        self.non_text.remove(&rowid);
         self.documents.insert(rowid, stored_values);
         self.shadow_rows = None;
     }
@@ -10495,7 +10642,21 @@ impl Fts5Table {
                 Ok(expr)
             })
             .collect::<std::result::Result<Vec<_>, Fts5QueryError>>()?;
+        let mut score_terms = Vec::new();
+        for expr in &queries {
+            extract_score_terms(expr, &self.columns, None, false, &mut score_terms)?;
+        }
+        let filter_scoring_instances = self.owns_content_rows()
+            && self.config.detail_mode() == DetailMode::Full
+            && queries
+                .iter()
+                .any(|expr| needs_instance_filter(expr, false));
         Ok(Fts5AuxiliaryQuery {
+            score_terms,
+            filter_scoring_instances,
+            needs_score_values: filter_scoring_instances
+                || self.config.detail_mode() != DetailMode::Full
+                || !self.config.columnsize_enabled(),
             columns: self.columns.clone(),
             indexed_columns: self.indexed_columns.clone(),
             tokenizer_name: self.tokenizer_name.clone(),
@@ -10550,6 +10711,7 @@ impl Fts5Table {
             self.config.tokendata_enabled(),
         );
         self.documents.clear();
+        self.non_text.clear();
         self.row_locales.clear();
         if let Some(rowid) = report.max_seen_rowid {
             self.next_rowid = rowid.saturating_add(1).max(1);
@@ -10571,7 +10733,9 @@ impl Fts5Table {
             .into_iter()
             .map(|row| (row.rowid, row.values))
             .collect();
+        let non_text = std::mem::take(&mut self.non_text);
         self.rebuild_documents_without_undo(documents);
+        self.non_text = non_text;
         self.apply_docsize_rows(&docsize);
     }
 
@@ -10651,6 +10815,7 @@ impl Fts5Table {
         // to an empty column vector, matching `Fts5ShadowRows::full_scan_rows`
         // (contentless stores no content, so a full scan projects NULLs).
         self.documents = docsize.iter().map(|row| (row.rowid, Vec::new())).collect();
+        self.non_text.clear();
         self.shadow_rows = None;
         Ok(())
     }
@@ -10755,13 +10920,61 @@ impl Fts5Table {
     pub fn delete_document(&mut self, rowid: i64) {
         self.materialize_shadow_rows_for_mutation();
         self.record_row_mutation_for_undo(rowid);
-        self.index.remove_document(rowid);
-        self.documents.remove(&rowid);
+        self.remove_row_state(rowid);
         self.shadow_rows = None;
-        self.row_locales.retain(|(existing_rowid, _column), _| {
-            !matches!(existing_rowid.cmp(&rowid), std::cmp::Ordering::Equal)
-        });
         debug!(rowid, "fts5: removed document");
+    }
+
+    /// Restore the non-text cells of an SQL row after its index text was
+    /// installed. Locale-tagged blobs have already decoded into text.
+    pub fn remember_sql_values(&mut self, rowid: i64, values: &[SqliteValue]) {
+        if !self.owns_content_rows() {
+            return;
+        }
+        let original: Vec<_> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| {
+                value.as_text().is_none()
+                    && value
+                        .as_blob_bytes()
+                        .and_then(decode_fts5_locale_blob)
+                        .is_none()
+            })
+            .map(|(column, value)| (column, value.clone()))
+            .collect();
+        if !original.is_empty() {
+            self.non_text.insert(rowid, original);
+        }
+    }
+
+    /// Reconstruct the stored SQL row without parsing its tokenizable text.
+    #[must_use]
+    pub fn sql_values(&self, rowid: i64, text: Vec<String>) -> Vec<SqliteValue> {
+        let mut values: Vec<_> = text
+            .into_iter()
+            .map(|value| SqliteValue::Text(value.into()))
+            .collect();
+        if let Some(original) = self.non_text.get(&rowid) {
+            for (column, value) in original {
+                if let Some(slot) = values.get_mut(*column) {
+                    *slot = value.clone();
+                }
+            }
+        }
+        values
+    }
+
+    /// Rebuild from the SQL rows of a stored-content table.
+    pub fn rebuild_sql_documents(&mut self, rows: &[(i64, Vec<SqliteValue>)]) {
+        self.rebuild_documents(
+            rows.iter()
+                .map(|(id, row)| (*id, row.iter().map(SqliteValue::to_text).collect()))
+                .collect(),
+        );
+        for (id, row) in rows {
+            self.remember_sql_values(*id, row);
+        }
     }
 
     /// Rebuild the in-memory index and rowid allocator from persisted rows.
@@ -10778,6 +10991,7 @@ impl Fts5Table {
             self.config.tokendata_enabled(),
         );
         self.documents = HashMap::with_capacity(rows.len());
+        self.non_text.clear();
         self.shadow_rows = None;
         self.clear_lazy_on_disk();
         self.row_locales.clear();
@@ -10910,6 +11124,7 @@ impl Fts5Table {
         self.lazy_on_disk = true;
         self.lazy_doc_count = doc_count;
         self.documents.clear();
+        self.non_text.clear();
         self.shadow_rows = None;
         self.index = InvertedIndex::with_options_and_tokendata(
             self.config.columnsize_enabled(),
@@ -10985,6 +11200,7 @@ impl Fts5Table {
         // on-disk reader used by MATCH. Drop the transient postings/content so
         // repeated batches stay O(batch), not O(total corpus).
         self.documents.clear();
+        self.non_text.clear();
         self.shadow_rows = None;
         self.row_locales.clear();
         self.index = InvertedIndex::with_options_and_tokendata(
@@ -11008,6 +11224,7 @@ impl Fts5Table {
         }
         self.lazy_doc_count = self.lazy_doc_count.saturating_sub(rowids.len());
         self.documents.clear();
+        self.non_text.clear();
         self.shadow_rows = None;
         self.row_locales.clear();
         self.index = InvertedIndex::with_options_and_tokendata(
@@ -11202,10 +11419,15 @@ impl Fts5Table {
         self.documents.len()
     }
 
-    /// Get document content for a rowid.
+    /// Get document text from the live table or its bound content shadow.
+    /// A lazy table needs its on-disk reader instead.
     #[must_use]
     pub fn get_document(&self, rowid: i64) -> Option<&[String]> {
-        self.documents.get(&rowid).map(Vec::as_slice)
+        self.documents.get(&rowid).map(Vec::as_slice).or_else(|| {
+            self.shadow_rows
+                .as_ref()
+                .and_then(|rows| shadow_content_for_rowid(rows, rowid))
+        })
     }
 
     /// Get locale metadata decoded from an fts5_locale() column value.
@@ -11735,50 +11957,50 @@ fn extract_query_terms(expr: &Fts5Expr) -> Vec<String> {
     }
 }
 
-/// Like [`extract_query_terms`] but preserves each scoring unit's kind (exact vs
-/// prefix), so BM25 scores a prefix operand from its aggregated prefix doclist
-/// instead of the (empty) literal-prefix exact doclist. A `PhrasePrefix`'s
-/// trailing prefix is a prefix unit; a `Near` prefix operand is treated as exact
-/// (its span logic already governs matching, and stock scores NEAR as a phrase).
-fn extract_score_terms(expr: &Fts5Expr) -> Vec<Fts5ScoreTerm> {
-    fn near_operand_score_terms(operand: &Fts5NearOperand) -> Vec<Fts5ScoreTerm> {
-        match operand {
-            Fts5NearOperand::Term(term) | Fts5NearOperand::Prefix(term) => {
-                vec![Fts5ScoreTerm::Exact(term.clone())]
-            }
-            Fts5NearOperand::Phrase(terms) => {
-                terms.iter().cloned().map(Fts5ScoreTerm::Exact).collect()
-            }
-            Fts5NearOperand::PhrasePrefix(words, prefix) => words
-                .iter()
-                .cloned()
-                .map(Fts5ScoreTerm::Exact)
-                .chain(std::iter::once(Fts5ScoreTerm::Prefix(prefix.clone())))
-                .collect(),
-        }
-    }
-
+/// Resolve each phrase's effective columns once. An empty intersection
+/// matches nothing, which is distinct from an unrestricted operand.
+fn extract_score_terms(
+    expr: &Fts5Expr,
+    columns: &[String],
+    allowed: Option<&[u32]>,
+    initial: bool,
+    terms: &mut Vec<Fts5ScoreTerm>,
+) -> std::result::Result<(), Fts5QueryError> {
+    let mut push = |operand| {
+        let unit = match operand {
+            Fts5NearOperand::Term(t) if allowed.is_none() && !initial => Fts5ScoreTerm::Exact(t),
+            Fts5NearOperand::Prefix(p) if allowed.is_none() && !initial => Fts5ScoreTerm::Prefix(p),
+            operand => Fts5ScoreTerm::Phrase {
+                operand,
+                columns: allowed.map(<[u32]>::to_vec),
+                initial,
+            },
+        };
+        terms.push(unit);
+    };
     match expr {
-        Fts5Expr::Term(t) => vec![Fts5ScoreTerm::Exact(t.clone())],
-        Fts5Expr::Prefix(p) => vec![Fts5ScoreTerm::Prefix(p.clone())],
-        Fts5Expr::Phrase(words) => words.iter().cloned().map(Fts5ScoreTerm::Exact).collect(),
+        Fts5Expr::Term(t) => push(Fts5NearOperand::Term(t.clone())),
+        Fts5Expr::Prefix(p) => push(Fts5NearOperand::Prefix(p.clone())),
+        Fts5Expr::Phrase(words) => push(Fts5NearOperand::Phrase(words.clone())),
         Fts5Expr::PhrasePrefix(words, prefix) => {
-            let mut terms: Vec<Fts5ScoreTerm> =
-                words.iter().cloned().map(Fts5ScoreTerm::Exact).collect();
-            terms.push(Fts5ScoreTerm::Prefix(prefix.clone()));
-            terms
+            push(Fts5NearOperand::PhrasePrefix(words.clone(), prefix.clone()));
         }
         Fts5Expr::And(l, r) | Fts5Expr::Or(l, r) => {
-            let mut terms = extract_score_terms(l);
-            terms.extend(extract_score_terms(r));
-            terms
+            extract_score_terms(l, columns, allowed, initial, terms)?;
+            extract_score_terms(r, columns, allowed, initial, terms)?;
         }
-        Fts5Expr::Not(left, _) => extract_score_terms(left),
-        Fts5Expr::Near(operands, _) => operands.iter().flat_map(near_operand_score_terms).collect(),
-        Fts5Expr::ColumnFilter(_, inner) | Fts5Expr::InitialToken(inner) => {
-            extract_score_terms(inner)
+        Fts5Expr::Not(left, _) => extract_score_terms(left, columns, allowed, initial, terms)?,
+        Fts5Expr::Near(operands, _) => operands.iter().cloned().for_each(push),
+        Fts5Expr::ColumnFilter(filter, inner) => {
+            let resolved = parse_column_filter_spec(filter)
+                .and_then(|spec| resolve_column_filter_columns(columns, &spec))
+                .ok_or_else(|| Fts5QueryError::InvalidColumnFilter(filter.clone()))?;
+            let effective = combine_allowed_columns(allowed, &resolved);
+            extract_score_terms(inner, columns, Some(&effective), initial, terms)?;
         }
+        Fts5Expr::InitialToken(inner) => extract_score_terms(inner, columns, allowed, true, terms)?,
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12216,6 +12438,7 @@ impl VirtualTable for Fts5Table {
             detail: self.config.detail_mode(),
             index: self.index.clone(),
             documents: self.documents.clone(),
+            non_text: self.non_text.clone(),
             shadow_rows: self.shadow_rows.clone(),
             rank_spec: self.config_metadata.rank.clone(),
             rank_state: Fts5CursorRank::Unranked,
@@ -12306,6 +12529,7 @@ impl VirtualTable for Fts5Table {
                     tokenizer.as_ref(),
                 );
             }
+            self.remember_sql_values(rowid, column_args);
             return Ok(Some(rowid));
         }
 
@@ -12350,6 +12574,7 @@ impl VirtualTable for Fts5Table {
             locales,
             tokenizer.as_ref(),
         );
+        self.remember_sql_values(new_rowid, column_args);
         Ok(None)
     }
 
@@ -12510,6 +12735,7 @@ pub struct Fts5Cursor {
     index: InvertedIndex,
     /// Snapshot of stored documents at cursor-open time.
     documents: HashMap<i64, Vec<String>>,
+    non_text: HashMap<i64, Vec<(usize, SqliteValue)>>,
     /// Shadow-table rows copied from an opened stock FTS5 table.
     shadow_rows: Option<Fts5ShadowRows>,
     /// Saved mapping copied with the cursor's index/content snapshot.
@@ -12616,6 +12842,12 @@ impl VirtualTableCursor for Fts5Cursor {
                     return Err(FrankenError::function_error(error.clone()));
                 }
             }
+        } else if let Some((_, value)) = self
+            .non_text
+            .get(rowid)
+            .and_then(|cells| cells.iter().find(|(column, _)| *column == col_idx))
+        {
+            ctx.set_value(value.clone());
         } else if let Some(cols) = self.documents.get(rowid)
             && let Some(val) = cols.get(col_idx)
         {
@@ -12643,6 +12875,7 @@ impl Fts5Cursor {
     pub fn set_results(&mut self, results: Vec<(i64, f64, Vec<String>)>) {
         // The host has already resolved any query-specific rank override.
         self.rank_state = Fts5CursorRank::Scored;
+        self.non_text.clear();
         self.documents = results
             .iter()
             .map(|(rowid, _, columns)| (*rowid, columns.clone()))
@@ -13078,10 +13311,31 @@ pub fn fts5vocab_module_factory() -> impl VtabModuleFactory {
 /// column (for example, repeated `alphabet` substrings instead of `alpha`).
 #[derive(Debug, Clone)]
 pub struct Fts5AuxiliaryQuery {
+    score_terms: Vec<Fts5ScoreTerm>,
+    filter_scoring_instances: bool,
+    needs_score_values: bool,
     columns: Vec<String>,
     indexed_columns: Vec<bool>,
     tokenizer_name: String,
     queries: Vec<Fts5Expr>,
+}
+
+// Plain terms, phrases and top-level conjunctions already have the exact
+// frequencies in the postings. Only NEAR or an optional conjunction or
+// exclusion can discard an otherwise matching positive instance.
+fn needs_instance_filter(expr: &Fts5Expr, optional: bool) -> bool {
+    match expr {
+        Fts5Expr::Near(..) => true,
+        Fts5Expr::Or(l, r) => needs_instance_filter(l, true) || needs_instance_filter(r, true),
+        Fts5Expr::And(l, r) => {
+            optional || needs_instance_filter(l, false) || needs_instance_filter(r, false)
+        }
+        Fts5Expr::Not(l, _) => optional || needs_instance_filter(l, false),
+        Fts5Expr::ColumnFilter(_, inner) | Fts5Expr::InitialToken(inner) => {
+            needs_instance_filter(inner, optional)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -13153,6 +13407,12 @@ impl Fts5AuxiliaryWindow {
 }
 
 impl Fts5AuxiliaryQuery {
+    /// Whether rank needs projected values in addition to posting statistics.
+    #[must_use]
+    pub const fn needs_score_values(&self) -> bool {
+        self.needs_score_values
+    }
+
     fn pattern_matches(
         &self,
         pattern: &Fts5HighlightPattern,
@@ -13228,8 +13488,15 @@ impl Fts5AuxiliaryQuery {
             Fts5Expr::And(left, right) | Fts5Expr::Or(left, right) | Fts5Expr::Not(left, right) => {
                 let mut left_matches =
                     self.expression_matches(left, tokens, allowed, initial, next_phrase);
+                // Negative phrases participate in row admission but have no
+                // score slot. Keep the positive ordinals in extract_score_terms
+                // order, even when a NOT appears before another OR branch.
+                let after_left = *next_phrase;
                 let right_matches =
                     self.expression_matches(right, tokens, allowed, initial, next_phrase);
+                if matches!(expr, Fts5Expr::Not(_, _)) {
+                    *next_phrase = after_left;
+                }
                 match expr {
                     Fts5Expr::And(_, _) if left_matches.is_empty() || right_matches.is_empty() => {
                         Vec::new()
@@ -23172,6 +23439,27 @@ mod tests {
     // -- Highlight/Snippet tests --
 
     #[test]
+    fn scoped_auxiliary_positions_and_phrase_counts() {
+        let table = Fts5Table::connect(&Cx::new(), &["fts5", "main", "d", "a", "b"]).unwrap();
+        let columns = [Some("red opal red opal opal"), Some("opal red opal")];
+        for (query, expected) in [
+            ("a:opal", vec![(0, 1, 2), (0, 3, 4), (0, 4, 5)]),
+            ("-b:\"red opal\"", vec![(0, 0, 2), (0, 2, 4)]),
+            ("{a b}:(b:opa*)", vec![(1, 0, 1), (1, 2, 3)]),
+            ("a:(b:opal)", vec![]),
+        ] {
+            let plan = table.auxiliary_text_query(&[query]).unwrap();
+            let (_, hits) = plan.row_matches(&columns);
+            let spans = hits
+                .iter()
+                .map(|hit| (hit.column, hit.first, hit.last_exclusive))
+                .collect::<Vec<_>>();
+            assert_eq!(spans, expected, "{query}");
+        }
+        assert!(table.auxiliary_text_query(&["absent:opal"]).is_err());
+    }
+
+    #[test]
     fn auxiliary_text_query_matches_stock() {
         // (column declaration, tokenizer, title, body, query, token limit).
         // The live oracle checks token boundaries, phrase instances and window
@@ -23757,6 +24045,37 @@ mod tests {
     /// savepoint records their previous content, locales, postings and
     /// column sizes, and ROLLBACK TO restores all of them exactly — including
     /// the auto-rowid watermark and a row that was updated twice.
+    #[test]
+    fn stored_sql_types_survive_replacements_savepoints_and_bulk_undo() {
+        let cx = Cx::new();
+        let mut table = Fts5Table::connect(&cx, &["fts5", "main", "d", "a", "b"]).unwrap();
+        let id = SqliteValue::Integer(1);
+        let blob = SqliteValue::Blob(b"opal".to_vec().into());
+        let original = [SqliteValue::Null, blob.clone()];
+        let stored =
+            |table: &Fts5Table| table.sql_values(1, table.lookup_content_row(1).unwrap().values);
+        table
+            .update(
+                &cx,
+                &[SqliteValue::Null, id.clone(), SqliteValue::Null, blob],
+            )
+            .unwrap();
+        assert_eq!(stored(&table), original);
+        table.begin(&cx).unwrap();
+        table.savepoint(&cx, 1).unwrap();
+        let text = SqliteValue::Text("".into());
+        table
+            .update(&cx, &[id.clone(), id.clone(), text.clone(), text.clone()])
+            .unwrap();
+        assert_eq!(stored(&table), [text.clone(), text]);
+        table.rollback_to(&cx, 1).unwrap();
+        assert_eq!(stored(&table), original);
+        table.rebuild_sql_documents(&[(1, vec![id.clone(), SqliteValue::Float(1.75)])]);
+        assert_eq!(stored(&table), [id, SqliteValue::Float(1.75)]);
+        table.rollback(&cx).unwrap();
+        assert_eq!(stored(&table), original);
+    }
+
     #[test]
     fn test_fts5_undo_log_rollback_to_restores_replaced_and_deleted_rows()
     -> std::result::Result<(), String> {

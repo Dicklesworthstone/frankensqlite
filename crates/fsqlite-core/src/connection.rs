@@ -123,16 +123,15 @@ use fsqlite_error::{
 };
 #[cfg(feature = "ext-fts5")]
 use fsqlite_ext_fts5::{
-    FTS5_AVERAGES_ROWID, FTS5_STRUCTURE_ROWID, Fts5AveragesRecord, Fts5DataRowid, Fts5DeletedDoc,
+    FTS5_AVERAGES_ROWID, FTS5_STRUCTURE_ROWID, Fts5AuxiliaryQuery, Fts5AveragesRecord, Fts5DataRowid, Fts5DeletedDoc,
     Fts5DocsizeRow, Fts5Expr, Fts5HighlightFunc, Fts5IdxRow, Fts5MergeScheduler, Fts5OnDiskReader,
-    Fts5ScoreSnapshot, Fts5ScoreTerm, Fts5ShadowRows, Fts5SnippetFunc, Fts5StructureLevel,
+    Fts5ScoreSnapshot, Fts5ShadowRows, Fts5SnippetFunc, Fts5StructureLevel,
     Fts5StructureRecord,
     Fts5StructureSegment, Fts5Table, Fts5TombstonePage, Fts5VocabTable, Fts5VocabType, build_expr,
     build_fts5vocab_rows, collect_merged_term_groups_for_detail, decode_docsize_blob,
     encode_contentless_delete_all_flush, encode_incremental_delete_flush,
     encode_merged_segment_for_detail,
-    fts5vocab_module_factory, highlight as fts5_highlight, main_index_term_groups,
-    parse_fts5_query, resolve_tombstone_target_segment, snippet as fts5_snippet,
+    fts5vocab_module_factory, main_index_term_groups, parse_fts5_query, resolve_tombstone_target_segment,
 };
 #[cfg(feature = "ext-json")]
 use fsqlite_ext_json::{JSON_TABLE_COLUMN_NAMES, JsonEachVtab, JsonTreeVtab};
@@ -29501,14 +29500,8 @@ impl Connection {
         Ok(rows
             .into_iter()
             .map(|(rowid, columns)| {
-                let mut row = columns
-                    .into_iter()
-                    .take(src.col_names.len())
-                    .map(|s| SqliteValue::Text(s.into()))
-                    .collect::<Vec<_>>();
-                while row.len() < src.col_names.len() {
-                    row.push(SqliteValue::Null);
-                }
+                let mut row = fts5.sql_values(rowid, columns);
+                row.resize(src.col_names.len(), SqliteValue::Null);
                 if src.hidden_rowid_projection.is_some() {
                     row.push(SqliteValue::Integer(rowid));
                 }
@@ -29530,12 +29523,14 @@ impl Connection {
         }
         let queries: Vec<String> = plan.args.iter().map(SqliteValue::to_text).collect();
         let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
-        let weights: Vec<f64> = fts5.columns().iter().map(|_| 1.0).collect();
+        // As on lazy reopen, walk matching rowids. Ranking here would both
+        // discard the scores and change which rows an unordered LIMIT sees.
+        // Explicit rank and bm25 use the query's auxiliary context.
         Ok(fts5
-            .search_rows_for_queries_with_weights(&query_refs, &weights)
+            .matched_rowids_for_queries(&query_refs)
             .map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))?
             .into_iter()
-            .map(|(rowid, _score, columns)| (rowid, columns))
+            .map(|rowid| (rowid, fts5.get_document(rowid).unwrap_or_default().to_vec()))
             .collect())
     }
 
@@ -29905,15 +29900,8 @@ impl Connection {
         let matched = self.lazy_fts5_match_rows(&src.table_name, plan).await?;
         Ok(matched
             .into_iter()
-            .map(|(rowid, columns)| {
-                let mut row = columns
-                    .into_iter()
-                    .take(src.col_names.len())
-                    .map(|s| SqliteValue::Text(s.into()))
-                    .collect::<Vec<_>>();
-                while row.len() < src.col_names.len() {
-                    row.push(SqliteValue::Null);
-                }
+            .map(|(rowid, mut row)| {
+                row.resize(src.col_names.len(), SqliteValue::Null);
                 if src.hidden_rowid_projection.is_some() {
                     row.push(SqliteValue::Integer(rowid));
                 }
@@ -29929,7 +29917,7 @@ impl Connection {
         &self,
         table_name: &str,
         plan: &LiveVtabScanPlan,
-    ) -> Result<Vec<(i64, Vec<String>)>> {
+    ) -> Result<Vec<(i64, Vec<SqliteValue>)>> {
         if plan.args.is_empty() {
             return Err(FrankenError::Internal(
                 "fts5 MATCH scan missing query argument".to_owned(),
@@ -29954,11 +29942,17 @@ impl Connection {
         // separately through the aux context. Resolve rowids WITHOUT ranking so
         // a plain MATCH does not pay (and discard) the O(hits^2) BM25 rank.
         self.with_lazy_fts5_reader(table_name, async |reader| {
-            fts5.matched_rows_lazy(reader, &query_refs)
-                .await
-                .map_err(|error| {
-                    FrankenError::function_error(format!("fts5 query failed: {error}"))
-                })
+            let tokenizer = fts5.create_tokenizer_instance();
+            let query_error = |error| FrankenError::function_error(format!("fts5 query failed: {error}"));
+            let rowids = fsqlite_ext_fts5::Fts5LazyQuery::new(
+                reader, fts5.columns(), tokenizer.as_ref(), fts5.config().detail_mode(),
+            ).await.map_err(query_error)?.matched_rowids(&query_refs).await.map_err(query_error)?;
+            let mut rows = Vec::with_capacity(rowids.len());
+            for rowid in rowids {
+                let values = reader.content_values(rowid, fts5.columns().len()).await?;
+                rows.push((rowid, values.unwrap_or_default()));
+            }
+            Ok(rows)
         })
         .await
     }
@@ -30328,7 +30322,7 @@ impl Connection {
         // subsequent write, permanently drop the corpus. Content-backed tables still
         // rebuild from their stored `_content`.
         enum LazyPromoteSource {
-            Content(Vec<(i64, Vec<String>)>),
+            Content(Vec<(i64, Vec<SqliteValue>)>),
             Segments(Box<Fts5ShadowRows>),
         }
         let source = self
@@ -30375,7 +30369,7 @@ impl Connection {
                             table_name,
                             &args,
                         )
-                        .await?,
+                        .await?.0,
                     )))
                 } else {
                     Ok(LazyPromoteSource::Content(
@@ -30408,7 +30402,7 @@ impl Connection {
                 ))
             })?;
         match source {
-            LazyPromoteSource::Content(content) => fts5.rebuild_documents(content),
+            LazyPromoteSource::Content(content) => fts5.rebuild_sql_documents(&content),
             LazyPromoteSource::Segments(rows) => {
                 fts5.bind_shadow_rows(*rows)?;
                 fts5.ensure_shadow_rows_materializable_for_mutation()?;
@@ -30432,17 +30426,17 @@ impl Connection {
         let key = src.table_name.to_ascii_uppercase();
         let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
 
-        let (is_lazy, score_columns) = {
+        let (is_lazy, text_query) = {
             let instances = self.vtab_instances.borrow();
             match instances
                 .get(&key)
                 .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
             {
                 Some(fts5) => {
-                    let columns = (fts5.config().detail_mode() != fsqlite_ext_fts5::DetailMode::Full
-                        || !fts5.config().columnsize_enabled())
-                        .then(|| fts5.indexed_columns().to_vec());
-                    (fts5.is_lazy_on_disk(), columns)
+                    let text_query = fts5.auxiliary_text_query(&query_refs).map_err(|error| {
+                        FrankenError::function_error(format!("fts5 query failed: {error}"))
+                    })?;
+                    (fts5.is_lazy_on_disk(), text_query)
                 }
                 None => return Ok(None),
             }
@@ -30451,9 +30445,8 @@ impl Connection {
         // bd-fts5-lazy Fix C: for a lazily-bound on-disk table, score ranked
         // queries (`ORDER BY rank` / `bm25()`) from a PRECOMPUTED snapshot built
         // by point-reading only the matched rows' BM25 inputs — instead of
-        // promoting (rebuilding the whole corpus in memory). snippet()/highlight()
-        // do not consult the score source (they work off the projected row text +
-        // query_terms), so the precomputed source serves every aux consumer.
+        // promoting (rebuilding the whole corpus in memory). Text auxiliaries
+        // evaluate the same parsed restrictions against just the projected row.
         let (score_snapshot, column_count) = if is_lazy {
             // Clone the (empty-index) lazy instance so no vtab borrow is held
             // across the reader await; the clone is cheap for a lazy table.
@@ -30489,17 +30482,9 @@ impl Connection {
             (fts5.auxiliary_score_snapshot(), fts5.columns().len())
         };
 
-        let query_terms = score_snapshot
-            .query_terms_for_queries(&query_refs)
-            .map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))?;
-        let score_terms = score_snapshot
-            .score_terms_for_queries(&query_refs)
-            .map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))?;
         Ok(Some(Fts5AuxTableContext {
             score_snapshot,
-            score_columns,
-            query_terms,
-            score_terms,
+            text_query,
             column_count,
             row_table_label: src.alias.clone().unwrap_or_else(|| src.table_name.clone()),
             rank_weights,
@@ -75692,6 +75677,7 @@ impl Connection {
                                 column_values,
                                 tokenizer.as_ref(),
                             );
+                            fts5.remember_sql_values(rowid, &persisted_values);
                             let record = serialize_record_with_encoding(
                                 &persisted_values,
                                 self.db_text_encoding.get(),
@@ -75739,6 +75725,7 @@ impl Connection {
                             column_values,
                             tokenizer.as_ref(),
                         );
+                        fts5.remember_sql_values(rowid, &persisted_values);
                         let record = serialize_record_with_encoding(
                             &persisted_values,
                             self.db_text_encoding.get(),
@@ -76268,9 +76255,9 @@ impl Connection {
         #[cfg(feature = "ext-fts5")]
         let stored = self.fts5_stored_unindexed_columns(&table_name);
         #[cfg(feature = "ext-fts5")]
-        let moves_rowid = !stored.is_empty() && self.hidden_rowid_update_target(
+        let moves_rowid = self.is_live_fts5_instance(&table_name) && self.hidden_rowid_update_target(
             &table_name, self.targets_shadowed_main(&update.table.name), &update.assignments,
-        ).is_some();
+        ).is_some() && (!stored.is_empty() || self.rootpage_zero_fts5_has_internal_content_shadow(&table_name));
         #[cfg(not(feature = "ext-fts5"))]
         let moves_rowid = false;
         let images = if moves_rowid {
@@ -76299,6 +76286,9 @@ impl Connection {
         // persistence path until it can consume an update delta directly.
         #[cfg(feature = "ext-fts5")]
         if self.is_live_fts5_instance(&table_name) {
+            if moves_rowid && stored.is_empty() {
+                return self.move_stored_fts5_rows(update, &old_rowids, new_rows).await;
+            }
             if update_sparse_only {
                 self.fts5_sparse_content_root(&table_name, &stored)?;
                 self.persist_fts5_sparse_values(&table_name, &stored, &new_rows, &old_rowids).await?;
@@ -76342,6 +76332,72 @@ impl Connection {
         self.persist_materialized_live_vtab_rows(&table_name, &new_rows, &old_rowids, false)
             .await?;
         Ok(old_rowids.len())
+    }
+
+    // Stored FTS5 has a real primary key in %_content. Preserve the destination
+    // projected with the SET expressions and apply xUpdate in scan order.
+    #[cfg(feature = "ext-fts5")]
+    async fn move_stored_fts5_rows(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+        old_rowids: &[i64],
+        rows: Vec<LiveVtabInsertRow>,
+    ) -> Result<usize> {
+        let name = update.table.name.name.as_str();
+        let cx = self.op_cx()?;
+        self.with_active_live_vtab_instance(&cx, name, "xBegin", |instance| {
+            self.begin_live_vtab_transaction_if_needed(name, instance, &cx)
+        })?;
+        self.promote_lazy_fts5_table(name).await?;
+        let assigned = Self::assignment_target_column_names(&update.assignments);
+        let changed = self.with_active_live_vtab_instance(&cx, name, "xUpdate", |instance| {
+            let table = instance.as_any().downcast_ref::<Fts5Table>()
+                .ok_or_else(|| FrankenError::Internal(format!("{name} is not an FTS5 table")))?;
+            // Validate the entire sequence before changing any postings. None
+            // marks a vacated rowid, Some points to a prior replacement.
+            let mut overlay: HashMap<i64, Option<usize>> = HashMap::new();
+            let mut moves: Vec<(i64, i64, Vec<SqliteValue>)> = Vec::with_capacity(rows.len());
+            for (&old, row) in old_rowids.iter().zip(rows) {
+                let Some(SqliteValue::Integer(new)) = row.explicit_rowid else {
+                    return Err(FrankenError::Internal("missing FTS5 rowid destination".into()));
+                };
+                let occupied = new != old && overlay.get(&new)
+                    .map_or_else(|| table.has_document_or_shadow_rowid(new), Option::is_some);
+                if occupied {
+                    match update.or_conflict {
+                        Some(fsqlite_ast::ConflictAction::Ignore) => continue,
+                        Some(fsqlite_ast::ConflictAction::Replace) => {}
+                        _ => return Err(FrankenError::PrimaryKeyViolation { columns: String::new() }),
+                    }
+                }
+                let mut values = row.values;
+                if let Some(Some(prior)) = overlay.get(&old) {
+                    for ((dst, src), col) in values.iter_mut().zip(&moves[*prior].2).zip(table.columns()) {
+                        if !assigned.iter().any(|a| a.eq_ignore_ascii_case(col)) {
+                            dst.clone_from(src);
+                        }
+                    }
+                }
+                overlay.insert(old, None);
+                overlay.insert(new, Some(moves.len()));
+                moves.push((old, new, values));
+            }
+            let count = moves.len();
+            for (old, new, values) in moves {
+                cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+                if old != new && update.or_conflict == Some(fsqlite_ast::ConflictAction::Replace) {
+                    instance.update(&cx, &[SqliteValue::Integer(new)])?;
+                }
+                let mut args = vec![SqliteValue::Integer(old), SqliteValue::Integer(new)];
+                args.extend(values);
+                instance.update(&cx, &args)?;
+            }
+            Ok(count)
+        })?;
+        if changed > 0 {
+            self.persist_rootpage_zero_fts5_shadow_rows(name).await?;
+        }
+        Ok(changed)
     }
 
     async fn execute_live_vtab_delete_rowids(
@@ -76756,13 +76812,10 @@ impl Connection {
                         fts5.rebuild_documents(rows);
                     } else {
                         fts5.ensure_shadow_rows_materializable_for_mutation()?;
-                        let rows = fts5.all_rows();
-                        for (rowid, _) in &rows {
-                            fts5.delete_document(*rowid);
-                        }
-                        for (rowid, columns) in &rows {
-                            fts5.insert_document(*rowid, columns);
-                        }
+                        let rows = fts5.all_rows().into_iter()
+                            .map(|(id, text)| (id, fts5.sql_values(id, text)))
+                            .collect::<Vec<_>>();
+                        fts5.rebuild_sql_documents(&rows);
                     }
                 }
                 drop(instances);
@@ -76897,7 +76950,7 @@ impl Connection {
             return Ok(false);
         }
 
-        let (shadow_rows, live_row_count, config, owns_content, all_unindexed) = {
+        let (shadow_rows, live_row_count, config, owns_content, all_unindexed, content_rows) = {
             let instances = self.vtab_instances.borrow();
             let key = table_name.to_ascii_uppercase();
             let instance = instances.get(&key).ok_or_else(|| {
@@ -76911,12 +76964,17 @@ impl Connection {
                         "rootpage=0 virtual table {table_name} is not an FTS5 instance"
                     ))
                 })?;
+            let mut shadow = fts5.encode_shadow_rows()?;
+            let content_rows = std::mem::take(&mut shadow.content).into_iter()
+                .map(|row| (row.rowid, fts5.sql_values(row.rowid, row.values)))
+                .collect::<Vec<_>>();
             (
-                fts5.encode_shadow_rows()?,
+                shadow,
                 fts5.row_count(),
                 *fts5.config(),
                 fts5_stores_full_content(fts5),
                 fts5.config().contentless_unindexed_enabled() && !fts5.indexed_columns().contains(&true),
+                content_rows,
             )
         };
 
@@ -77038,15 +77096,9 @@ impl Connection {
         if owns_content && self.schema_table_exists(&content_name) {
             self.replace_storage_table_rows(
                 &content_name,
-                shadow_rows.content.into_iter().map(|row| {
-                    let mut values = Vec::with_capacity(row.values.len() + 1);
-                    values.push(SqliteValue::Integer(row.rowid));
-                    values.extend(
-                        row.values
-                            .into_iter()
-                            .map(|value| SqliteValue::Text(value.into())),
-                    );
-                    (row.rowid, values)
+                content_rows.into_iter().map(|(rowid, mut values)| {
+                    values.insert(0, SqliteValue::Integer(rowid));
+                    (rowid, values)
                 }),
             )
             .await?;
@@ -77254,7 +77306,7 @@ impl Connection {
             // documents the `xUpdate` above just stored — the same values (and
             // the same TEXT coercion) the full re-encode would have written for
             // these rowids, but O(new rows) instead of O(table). (GH #406)
-            let mut content_rows: Vec<(i64, Vec<String>)> = Vec::new();
+            let mut content_rows: Vec<(i64, Vec<SqliteValue>)> = Vec::new();
             if has_content_shadow {
                 content_rows.reserve(inserted_rowids.len());
                 for rowid in inserted_rowids.iter().copied() {
@@ -77268,7 +77320,7 @@ impl Connection {
                              segment whose `_content` rows would be missing"
                         ))
                     })?;
-                    content_rows.push((rowid, values.to_vec()));
+                    content_rows.push((rowid, fts5.sql_values(rowid, values.to_vec())));
                 }
             }
             (flush, content_rows, fts5.config().columnsize_enabled())
@@ -77340,11 +77392,9 @@ impl Connection {
         if !content_rows.is_empty() && self.schema_table_exists(&content_name) {
             self.upsert_storage_table_rows(
                 &content_name,
-                content_rows.into_iter().map(|(rowid, values)| {
-                    let mut row = Vec::with_capacity(values.len() + 1);
-                    row.push(SqliteValue::Integer(rowid));
-                    row.extend(values.into_iter().map(|value| SqliteValue::Text(value.into())));
-                    (rowid, row)
+                content_rows.into_iter().map(|(rowid, mut values)| {
+                    values.insert(0, SqliteValue::Integer(rowid));
+                    (rowid, values)
                 }),
             )
             .await?;
@@ -135112,8 +135162,19 @@ impl Connection {
                     } else {
                         residual_where
                     };
-                    let queries =
-                        collect_fts5_match_queries_for_source(match_query_source, &src.table_name);
+                    // xBestIndex already bound and rewrote column MATCH as
+                    // "column : (query)". Use exactly those arguments for
+                    // scoring and markup, including multiple AND constraints.
+                    // Plain primary scans must stay lazy and skip scoring.
+                    let queries = if (needs_projected_fts5_aux_context || src_idx > 0)
+                        && let Some(plan) = live_vtab_scan_plans.get(src_idx).and_then(Option::as_ref)
+                        && plan.idx_num == 1
+                        && self.is_live_fts5_instance(&src.table_name)
+                    {
+                        plan.args.iter().map(SqliteValue::to_text).collect()
+                    } else {
+                        collect_fts5_match_queries_for_source(match_query_source, &src.table_name)
+                    };
                     // bd-pulz6: capture any `rank MATCH '<bm25(...)>'` directive's
                     // column weights so `rank` (in SELECT / ORDER BY) re-ranks with
                     // them instead of the default all-ones weighting.
@@ -141352,7 +141413,7 @@ impl Connection {
         rowid_alias_columns: &HashMap<String, usize>,
         table_name: &str,
         args: &[String],
-    ) -> Result<Vec<(i64, Vec<String>)>> {
+    ) -> Result<Vec<(i64, Vec<SqliteValue>)>> {
         let fts_columns = parse_virtual_table_column_infos(args);
         if virtual_table_option_value(args, "content").is_none() {
             // Regular-stored FTS5: the corpus lives in the FTS5-managed internal
@@ -141391,7 +141452,7 @@ impl Connection {
                         content_values
                             .iter()
                             .take(fts_columns.len())
-                            .map(SqliteValue::to_text)
+                            .cloned()
                             .collect(),
                     )
                 })
@@ -141426,7 +141487,7 @@ impl Connection {
         rowid_alias_columns: &HashMap<String, usize>,
         table_name: &str,
         args: &[String],
-    ) -> Result<Fts5ShadowRows> {
+    ) -> Result<(Fts5ShadowRows, Vec<(i64, Vec<SqliteValue>)>)> {
         let column_count = parse_virtual_table_column_infos(args).len();
         let mut shadow: [Vec<(i64, Vec<SqliteValue>)>; 2] = [Vec::new(), Vec::new()];
         for (slot, suffix) in shadow.iter_mut().zip(["_data", "_docsize"]) {
@@ -141459,7 +141520,7 @@ impl Connection {
             }
         }
         let [data, docsize] = shadow;
-        let content = self
+        let mut content = self
             .read_fts5_rootpage_zero_content_rows_for_reload(
                 cx,
                 txn,
@@ -141470,24 +141531,10 @@ impl Connection {
                 table_name,
                 args,
             )
-            .await?
-            .into_iter()
-            .map(|(rowid, values)| {
-                (
-                    rowid,
-                    values
-                        .into_iter()
-                        .map(|value| SqliteValue::Text(value.into()))
-                        .collect(),
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(Fts5ShadowRows::from_storage_rows(
-            &data,
-            &docsize,
-            &content,
-            column_count,
-        ))
+            .await?;
+        let rows = Fts5ShadowRows::from_storage_rows(&data, &docsize, &content, column_count);
+        content.retain(|(_, values)| values.iter().any(|v| v.as_text().is_none()));
+        Ok((rows, content))
     }
 
     #[cfg(feature = "ext-fts5")]
@@ -141620,7 +141667,7 @@ impl Connection {
                     continue;
                 }
 
-                let rows = self
+                let (rows, non_text) = self
                     .read_fts5_shadow_rows_for_reload(
                         cx,
                         txn,
@@ -141650,7 +141697,11 @@ impl Connection {
                                 "virtual table {table_name} changed type during schema reload"
                             ))
                         })?;
-                    fts5.apply_shadow_rows(&rows)
+                    fts5.apply_shadow_rows(&rows)?;
+                    for (id, values) in &non_text {
+                        fts5.remember_sql_values(*id, values);
+                    }
+                    Ok(())
                 })?;
                 reloaded.insert_pending(table_key, &mut pending_instance)?;
                 continue;
@@ -142027,20 +142078,13 @@ impl Connection {
                 if is_fts5 {
                     self.fts5_reload_rebuild_count
                         .set(self.fts5_reload_rebuild_count.get().saturating_add(1));
-                    let documents = rows
-                        .iter()
-                        .map(|(rowid, values)| {
-                            let columns = values.iter().map(SqliteValue::to_text).collect();
-                            (*rowid, columns)
-                        })
-                        .collect::<Vec<_>>();
                     // GH#408: this is the O(corpus) re-tokenize. Count the
                     // documents (not the calls) so a keeper can separate "the
                     // reload re-derived the whole index" from "the reload
                     // rebound or preserved it".
                     if hot_path_profile_enabled() {
                         FSQLITE_FTS5_RELOAD_DOCUMENTS_RETOKENIZED
-                            .fetch_add(documents.len() as u64, AtomicOrdering::Relaxed);
+                            .fetch_add(rows.len() as u64, AtomicOrdering::Relaxed);
                     }
                     self.invoke_live_vtab_callback("asAnyMut", || {
                         let fts5 = pending_instance
@@ -142052,7 +142096,7 @@ impl Connection {
                                     "virtual table {table_name} changed type during schema reload"
                                 ))
                             })?;
-                        fts5.rebuild_documents(documents);
+                        fts5.rebuild_sql_documents(&rows);
                         Ok(())
                     })?;
                     reloaded.insert_pending(table_key.clone(), &mut pending_instance)?;
@@ -206283,6 +206327,21 @@ impl<'a> Fts5LiveShadowReader<'a> {
         Ok(Some(values))
     }
 
+    /// Return stored cells without coercing NULL or binary data to text.
+    async fn content_values(
+        &mut self,
+        rowid: i64,
+        column_count: usize,
+    ) -> Result<Option<Vec<SqliteValue>>> {
+        let Some(root) = self.content_root else { return Ok(None) };
+        let Some(mut values) = self.read_table_record(root, rowid).await? else {
+            return Ok(None);
+        };
+        // Skip the id placeholder, if present.
+        values.drain(..values.len().saturating_sub(column_count));
+        Ok(Some(values))
+    }
+
     /// The `origin` column of a `contentless_delete` `_docsize` row for `rowid`
     /// — the segment the row was inserted into — or `None` when it is
     /// absent/NULL (a legacy 2-column docsize, or a row written by the full
@@ -206355,19 +206414,8 @@ impl Fts5OnDiskReader for Fts5LiveShadowReader<'_> {
         rowid: i64,
         column_count: usize,
     ) -> Result<Option<Vec<String>>> {
-        let Some(root) = self.content_root else {
-            return Ok(None);
-        };
-        let Some(values) = self.read_table_record(root, rowid).await? else {
-            return Ok(None);
-        };
-        // `_content(id INTEGER PRIMARY KEY, c0, c1, ...)`: the trailing
-        // `column_count` values are the column texts (skip any rowid-alias
-        // placeholder the record decoder may surface as a leading element).
-        let start = values.len().saturating_sub(column_count);
-        Ok(Some(
-            values[start..].iter().map(SqliteValue::to_text).collect(),
-        ))
+        Ok(self.content_values(rowid, column_count).await?
+            .map(|row| row.iter().map(SqliteValue::to_text).collect()))
     }
 
     #[allow(clippy::disallowed_methods)] // `%_idx` keys: integer segid, BLOB term
@@ -213264,14 +213312,8 @@ fn live_vtab_honors_conflict_replace(instance: &dyn ErasedVtabInstance) -> bool 
 #[derive(Debug, Clone)]
 struct Fts5AuxTableContext {
     score_snapshot: Fts5ScoreSnapshot,
-    /// Reduced-detail or columnsize=0 indexes need the projected row text.
-    score_columns: Option<Vec<bool>>,
-    /// The MATCH query's terms as plain strings, for snippet()/highlight()/auto-
-    /// column resolution (which match against the projected row text).
-    query_terms: Vec<String>,
-    /// The MATCH query's scoring units, preserving exact-vs-prefix kind, for
-    /// bm25/rank so a prefix operand scores from its aggregated prefix doclist.
-    score_terms: Vec<Fts5ScoreTerm>,
+    /// The same parsed MATCH expressions drive markup, bm25 and rank.
+    text_query: Fts5AuxiliaryQuery,
     column_count: usize,
     row_table_label: String,
     /// Per-column bm25 weights from a `rank MATCH '<bm25(...)>'` directive, if
@@ -216697,9 +216739,8 @@ fn fts5_aux_bm25_score(
 ) -> Result<f64> {
     table_ctx.score_snapshot.bm25_for_projected_row(
         rowid,
-        &table_ctx.score_terms,
         weights,
-        table_ctx.score_columns.as_deref().unwrap_or_default(),
+        &table_ctx.text_query,
         values,
     ).map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))
 }
@@ -216751,7 +216792,7 @@ fn try_eval_fts5_rank_column(
             .rank_weights
             .clone()
             .unwrap_or_else(|| vec![1.0; table_ctx.column_count]);
-        let values = table_ctx.score_columns.as_ref().map(|_| {
+        let values = table_ctx.text_query.needs_score_values().then(|| {
             current_fts5_visible_columns(&table_ctx.row_table_label, row, col_map)
         });
         Ok(Some(SqliteValue::Float(fts5_aux_bm25_score(
@@ -216791,25 +216832,8 @@ fn resolve_fts5_row_table_label(
 }
 
 #[cfg(feature = "ext-fts5")]
-fn auto_fts5_column_index(query_terms: &[String], columns: &[&SqliteValue]) -> Option<usize> {
-    if columns.is_empty() {
-        return None;
-    }
-
-    let mut best_index = 0usize;
-    let mut best_hits = 0usize;
-    for (idx, value) in columns.iter().enumerate() {
-        let lower = sqlite_value_to_text(value).to_ascii_lowercase();
-        let hits = query_terms
-            .iter()
-            .map(|term| lower.matches(term.as_str()).count())
-            .sum();
-        if hits > best_hits {
-            best_hits = hits;
-            best_index = idx;
-        }
-    }
-    Some(best_index)
+fn fts5_text_columns(columns: &[&SqliteValue]) -> Vec<Option<String>> {
+    columns.iter().map(|value| (!value.is_null()).then(|| value.to_text())).collect()
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -216905,21 +216929,14 @@ fn eval_fts5_aux_function(
                 let column_index = usize::try_from(column_index).map_err(|_| {
                     FrankenError::function_error("highlight column index out of range")
                 })?;
-                let text = visible_columns.get(column_index).ok_or_else(|| {
-                    FrankenError::function_error("highlight column index out of range")
-                })?;
-                if text.is_null() {
-                    return Ok(SqliteValue::Null);
+                if column_index >= table_ctx.column_count {
+                    return Err(FrankenError::function_error("highlight column index out of range"));
                 }
-                Ok(SqliteValue::Text(
-                    fts5_highlight(
-                        &sqlite_value_to_text(text),
-                        &table_ctx.query_terms,
-                        &open_value.to_text(),
-                        &close_value.to_text(),
-                    )
-                    .into(),
-                ))
+                let text = fts5_text_columns(&visible_columns);
+                let columns = text.iter().map(Option::as_deref).collect::<Vec<_>>();
+                Ok(table_ctx.text_query.highlight(
+                    &columns, column_index, &open_value.to_text(), &close_value.to_text(),
+                ).map_or(SqliteValue::Null, |value| SqliteValue::Text(value.into())))
             }
             "snippet" => {
                 if arguments.len() != 6 {
@@ -216948,29 +216965,16 @@ fn eval_fts5_aux_function(
                         "snippet token limit must be between 1 and 64",
                     ));
                 }
-                let column_index = if col_value.to_integer() < 0 {
-                    auto_fts5_column_index(&table_ctx.query_terms, &visible_columns)
-                } else {
-                    usize::try_from(col_value.to_integer()).ok()
+                let column_index = usize::try_from(col_value.to_integer()).ok();
+                if column_index.is_some_and(|index| index >= table_ctx.column_count) {
+                    return Err(FrankenError::function_error("snippet column index out of range"));
                 }
-                .ok_or_else(|| FrankenError::function_error("snippet column index out of range"))?;
-                let text = visible_columns.get(column_index).ok_or_else(|| {
-                    FrankenError::function_error("snippet column index out of range")
-                })?;
-                if text.is_null() {
-                    return Ok(SqliteValue::Null);
-                }
-                Ok(SqliteValue::Text(
-                    fts5_snippet(
-                        &sqlite_value_to_text(text),
-                        &table_ctx.query_terms,
-                        &open_value.to_text(),
-                        &close_value.to_text(),
-                        &ellipsis_value.to_text(),
-                        max_tokens,
-                    )
-                    .into(),
-                ))
+                let text = fts5_text_columns(&visible_columns);
+                let columns = text.iter().map(Option::as_deref).collect::<Vec<_>>();
+                Ok(table_ctx.text_query.snippet(
+                    &columns, column_index, &open_value.to_text(), &close_value.to_text(),
+                    &ellipsis_value.to_text(), max_tokens,
+                ).map_or(SqliteValue::Null, |value| SqliteValue::Text(value.into())))
             }
             _ => Err(FrankenError::function_error(format!(
                 "unable to use function {name} in the requested context",
