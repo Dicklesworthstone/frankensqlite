@@ -58,6 +58,18 @@ def self_test():
     require(not valid(SYNC, a, b, a), "durable tail missing")
     require(not valid("unknown", a, [], a), "invalid point")
     require(not valid(PHASES[-1], a, [], a + ["rolled back"]), "rollback leaked")
+    # A magic prefix, a duplicate index, and an unrelated group's symbol
+    # must never qualify the damaged transaction as protected.
+    oti, group = bytes(range(22)), bytes(range(16))
+    meta = bytes(44) + oti + group
+    symbol = b"FSEC\x01" + group + oti + struct.pack("<II", 2, 512) + bytes(512 + 25)
+    check_symbol(symbol, meta, 2, 512)
+    for body, index in ((symbol[:4], 2), (symbol, 3), (symbol[:5] + bytes(16) + symbol[21:], 2)):
+        try:
+            check_symbol(body, meta, index, 512)
+        except RuntimeError:
+            continue
+        raise RuntimeError("invalid repair symbol accepted")
 
 
 def digest(path):
@@ -185,6 +197,17 @@ def scenario(exe, stock, directory, log, phase, count, width, peer, repair):
     return len(recovered[0])
 
 
+def check_symbol(payload, meta, esi, size):
+    """Check the v1 SymbolRecord envelope against its WalFecGroupMeta."""
+    # 51-byte header, one page, then flags, checksum and tag (25 bytes).
+    require(len(payload) == 51 + size + 25 and payload[:5] == b"FSEC\x01",
+            "invalid repair symbol envelope")
+    require(payload[5:21] == meta[66:82] and payload[21:43] == meta[44:66],
+            "repair symbol belongs to another group")
+    require(struct.unpack_from("<II", payload, 43) == (esi, size),
+            "wrong repair symbol index or size")
+
+
 def covered_group(db, budget):
     """Wait for complete repair records for the last commit of a small WAL."""
     wal = Path(str(db) + "-wal").read_bytes()
@@ -194,11 +217,20 @@ def covered_group(db, budget):
             "missing commit frame")
     until = time.monotonic() + 10
     while time.monotonic() < until:
-        data = Path(str(db) + "-wal-fec").read_bytes()
-        require(data[:8] == b"FSQLWFCP", "missing sidecar header")
+        # A committed WAL can precede creation of the asynchronous sidecar.
+        try:
+            data = Path(str(db) + "-wal-fec").read_bytes()
+        except FileNotFoundError:
+            data = b""
+        if len(data) < 24:
+            time.sleep(0.02)
+            continue
+        require(struct.unpack_from("<8sIB", data) == (b"FSQLWFCP", 1, budget),
+                "wrong sidecar header or repair budget")
         cursor = 24
         remaining = 0
-        last = None
+        last = 0
+        meta = None
         while cursor + 4 <= len(data):
             length, = struct.unpack_from("<I", data, cursor)
             cursor += 4
@@ -207,13 +239,27 @@ def covered_group(db, budget):
             if len(payload) != length:
                 break
             if remaining:
-                require(payload.startswith(b"FSEC"), "invalid repair symbol")
+                check_symbol(payload, meta, count + budget - remaining, size)
                 remaining -= 1
                 continue
-            require(payload.startswith(b"FSQLWFEC"), "invalid group")
-            version, a, b, first, last, _, page, count, remaining = struct.unpack_from("<9I", payload, 8)
+            # Only a fresh WAL with contiguous, fully protected transactions
+            # is a valid input to this damage matrix.
+            require(len(payload) >= 90 and payload.startswith(b"FSQLWFEC"), "invalid group")
+            expected_first = last + 1
+            version, a, b, first, last, pages, page, count, remaining = struct.unpack_from("<9I", payload, 8)
             require((version, a, b, page, count, remaining) ==
                     (1, salt1, salt2, size, last - first + 1, budget), "wrong WAL generation or group")
+            require(first == expected_first and first <= last <= frames and pages > 0
+                    and len(payload) == 90 + 20 * count,
+                    "incomplete WAL repair group")
+            # The page-number vector starts at byte 82. Verify against the
+            # actual frame headers, including the final commit size.
+            for i in range(count):
+                frame = 32 + (first - 1 + i) * (size + 24)
+                number, = struct.unpack_from("<I", payload, 82 + 4 * i)
+                require(struct.unpack_from(">II", wal, frame) ==
+                        (number, pages if i + 1 == count else 0), "wrong repair frame")
+            meta = payload
         if cursor == len(data) and last == frames and remaining == 0:
             return data, first, last, size
         time.sleep(0.02)
