@@ -2033,12 +2033,38 @@ pub fn encode_merged_segment(
         ));
     }
 
-    // Structure surgery: drop the merged inputs from `source_level`.
+    // A paused SQLite merge keeps the consumed prefix of the index in
+    // the last segment of the next level. A whole-level optimize writes
+    // the remaining suffix separately and combines both on its next
+    // pass in the same transaction. Retire the consumed input count now,
+    // or the next pass would see more active inputs than segments.
     let mut structure = existing_structure.clone();
-    if let Some(level) = structure.levels.get_mut(source_level) {
-        level
-            .segments
-            .retain(|segment| !merged_segids.contains(&segment.segid));
+    if source_level > 0
+        && structure
+            .levels
+            .get(source_level - 1)
+            .is_some_and(|level| level.merge_inputs != 0)
+    {
+        return Err(fts5_data_error("cannot replace an active merge output"));
+    }
+    let level = structure
+        .levels
+        .get_mut(source_level)
+        .ok_or_else(|| fts5_data_error("missing merge source level"))?;
+    if level.merge_inputs != 0 {
+        if level.segments.len() != merged_segids.len()
+            || usize::try_from(level.merge_inputs).unwrap_or(usize::MAX) > level.segments.len()
+        {
+            return Err(fts5_data_error("cannot split active merge inputs"));
+        }
+        level.merge_inputs = 0;
+    }
+    let before = level.segments.len();
+    level
+        .segments
+        .retain(|segment| !merged_segids.contains(&segment.segid));
+    if before - level.segments.len() != merged_segids.len() {
+        return Err(fts5_data_error("merge input outside source level"));
     }
 
     // Append the new segment unless the merge dropped every row.
@@ -2767,9 +2793,16 @@ impl Fts5MergeScheduler {
 
     #[must_use]
     pub fn next_plan(&self, structure: &Fts5StructureRecord) -> Option<Fts5MergePlan> {
+        // An incremental SQLite merge owns both the input run and the
+        // output at the next level. A one-shot append cannot resume it.
+        // Other levels remain eligible, including new levels above it.
+        let available = |level: usize| {
+            structure.levels[level].merge_inputs == 0
+                && (level == 0 || structure.levels[level - 1].merge_inputs == 0)
+        };
         for (level, level_record) in structure.levels.iter().enumerate() {
             let segment_count = level_record.segments.len();
-            if self.crisismerge > 0 && segment_count >= self.crisismerge {
+            if self.crisismerge > 0 && segment_count >= self.crisismerge && available(level) {
                 return Some(Fts5MergePlan {
                     kind: Fts5MergeKind::Crisis,
                     level,
@@ -2781,7 +2814,7 @@ impl Fts5MergeScheduler {
 
         for (level, level_record) in structure.levels.iter().enumerate() {
             let segment_count = level_record.segments.len();
-            if self.automerge > 0 && segment_count >= self.automerge {
+            if self.automerge > 0 && segment_count >= self.automerge && available(level) {
                 return Some(Fts5MergePlan {
                     kind: Fts5MergeKind::Auto,
                     level,
@@ -3730,16 +3763,24 @@ fn collect_live_term_groups_from_shadow_rows(
     structure: &Fts5StructureRecord,
 ) -> Result<Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>> {
     let row_set = Fts5SegmentRowSet::new(data, idx);
+    collect_shadow_postings(&row_set, structure, &segment_lookup_keys(&[]))
+}
+
+fn collect_shadow_postings(
+    row_set: &Fts5SegmentRowSet<'_>,
+    structure: &Fts5StructureRecord,
+    keys: &[Vec<u8>],
+) -> Result<Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>> {
     let mut by_term: BTreeMap<Vec<u8>, Vec<Fts5DoclistEntry>> = BTreeMap::new();
     let mut seen: HashSet<(Vec<u8>, u64)> = HashSet::new();
 
     for level in &structure.levels {
         for segment in level.segments.iter().rev() {
             let mut groups = Vec::new();
-            for key in segment_lookup_keys(&[]) {
+            for key in keys {
                 groups = row_set
                     .reader(segment)
-                    .prefix_matches(&key)?
+                    .prefix_matches(key)?
                     .into_iter()
                     .map(|term_match| (term_match.term, term_match.postings.entries))
                     .collect();
@@ -3767,7 +3808,9 @@ fn collect_live_term_groups_from_shadow_rows(
                             hash_pgno,
                         }
                         .encode()?;
-                        data.iter()
+                        row_set
+                            .data_rows
+                            .iter()
                             .find(|row| row.id == id)
                             .map(|row| {
                                 Fts5TombstonePage::decode(&row.block).map(|page| {
@@ -10930,6 +10973,46 @@ impl Fts5Table {
     /// the previous `if let Ok(..)` fall-through silently emitted an *empty*
     /// structure row on failure, so a full re-encode of a populated table
     /// could "succeed" while discarding the entire inverted index.
+    /// A reopened external-content table has no local text, and its
+    /// in-memory index is empty until the first mutation. Optimize and
+    /// merge must compact the bound postings themselves. Re-tokenizing
+    /// the external source would silently turn maintenance into rebuild.
+    fn compact_external_shadow(
+        &self,
+        shadow: &Fts5ShadowRows,
+    ) -> Result<(Vec<Fts5DataRow>, Vec<Fts5IdxRow>)> {
+        let metadata = Fts5DataMetadata::decode_rows(&shadow.data, self.columns.len())?;
+        let mut structure = metadata
+            .structure
+            .ok_or_else(|| fts5_data_error("missing external index structure"))?;
+        let averages = metadata
+            .averages
+            .ok_or_else(|| fts5_data_error("missing external index averages"))?;
+        // Scan every stored key, including the prefix indexes. Recency
+        // order across segments is independent of rowid order on a leaf.
+        let rows = Fts5SegmentRowSet::new(&shadow.data, &shadow.idx);
+        let groups = collect_shadow_postings(&rows, &structure, &[Vec::new()])?;
+        let terms = groups.into_iter().map(|(term, mut entries)| {
+            entries.sort_unstable_by_key(|entry| entry.rowid);
+            Fts5SegmentTerm::new(term, Fts5Doclist::new(entries))
+        });
+        let (mut data, leaves) = encode_segment_pages(1, terms, self.segment_leaf_budget())?;
+        structure.levels.clear();
+        if !leaves.is_empty() {
+            let last = u32::try_from(leaves.len())
+                .map_err(|_| fts5_data_error("external index page count exceeds u32"))?;
+            structure.levels.push(Fts5StructureLevel::new(
+                0,
+                vec![Fts5StructureSegment::new(1, 1, last)],
+            ));
+        }
+        // In particular, columnsize=0 has no docsize rows from which to
+        // reconstruct token totals. Compaction changes neither total.
+        data.push(Fts5DataRow::new(FTS5_AVERAGES_ROWID, averages.encode()));
+        data.push(Fts5DataRow::new(FTS5_STRUCTURE_ROWID, structure.encode()));
+        Ok((data, segment_idx_rows(1, &leaves)))
+    }
+
     /// Encode the **entire** in-memory inverted index into a fresh `_data`
     /// image: a single new segment `segid = 1` atop an empty structure record,
     /// discarding whatever segments existed on disk. This is the **rewrite**
@@ -10948,6 +11031,11 @@ impl Fts5Table {
     /// leaves untouched) and never lands here.
     /// The debug assert pins that contract (bd-fts5-lazy-shadow-reads-itcc4.3).
     pub fn encode_data_rows(&self) -> Result<(Vec<Fts5DataRow>, Vec<Fts5IdxRow>)> {
+        if self.external_content
+            && let Some(shadow) = self.shadow_rows.as_ref()
+        {
+            return self.compact_external_shadow(shadow);
+        }
         debug_assert!(
             !self.is_lazy_on_disk(),
             "encode_data_rows (full index rewrite) must not run on a lazy-on-disk \
@@ -16785,6 +16873,40 @@ mod tests {
             profile.mitigation,
             Fts5ShadowWriteMitigation::AppendOnlyRowsBeforeBatchedHotWrites
         );
+    }
+
+    #[test]
+    fn paused_merge_keeps_its_output_until_the_last_input_is_consumed() {
+        let run = |count, first| {
+            Fts5StructureLevel::new(
+                count,
+                vec![
+                    Fts5StructureSegment::new(first, 1, 1),
+                    Fts5StructureSegment::new(first + 1, 1, 1),
+                ],
+            )
+        };
+        let mut structure = Fts5StructureRecord::empty_legacy(1);
+        structure.levels = vec![run(2, 1), run(0, 3), run(0, 5)];
+        for crisismerge in [2, 16] {
+            let scheduler = Fts5MergeScheduler {
+                automerge: 2,
+                usermerge: 2,
+                crisismerge,
+            };
+            assert_eq!(scheduler.next_plan(&structure).unwrap().level, 2);
+        }
+        let merge =
+            |level, ids: &[u32]| encode_merged_segment(Vec::new(), ids, &structure, level, 7, 256);
+        assert!(merge(0, &[1]).is_err());
+        assert!(merge(0, &[1, 3]).is_err());
+        assert!(merge(1, &[3, 4]).is_err());
+        let flush = merge(0, &[1, 2]).unwrap();
+        let next = Fts5StructureRecord::decode(&flush.structure_data_row.block).unwrap();
+        assert_eq!(next.levels[0], Fts5StructureLevel::new(0, Vec::new()));
+        assert_eq!(next.levels[1..], structure.levels[1..]);
+        structure.levels[0].merge_inputs = 3;
+        assert!(Fts5StructureRecord::decode(&structure.encode()).is_err());
     }
 
     #[test]

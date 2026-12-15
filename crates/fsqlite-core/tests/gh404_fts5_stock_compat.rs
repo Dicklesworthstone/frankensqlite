@@ -246,6 +246,110 @@ async fn build_corpus(conn: &Connection, rows: usize, batch: usize) -> Vec<(Stri
 }
 
 #[test]
+fn optimize_finishes_stock_partial_merge_before_reusing_segments() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("paused.db");
+        let stock = rusqlite::Connection::open(&db).unwrap();
+        stock
+            .execute_batch(
+                "CREATE VIRTUAL TABLE d USING fts5(a,b,content='',contentless_delete=1);
+                 INSERT INTO d(d,rank) VALUES('pgsz',256);
+                 WITH RECURSIVE t(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM t WHERE i<100)
+                 INSERT INTO d(rowid,a,b) SELECT i,'plain','body' FROM t;
+                 INSERT INTO d(rowid,a,b) VALUES(7000,'zulu','second');
+                 INSERT INTO d(d,rank) VALUES('merge',-1);",
+            )
+            .unwrap();
+        let structure: Vec<u8> = stock
+            .query_row("SELECT block FROM d_data WHERE id=10", [], |r| r.get(0))
+            .unwrap();
+        let record = fsqlite_ext_fts5::Fts5StructureRecord::decode(&structure).unwrap();
+        assert_eq!(record.levels[0].merge_inputs, 2);
+        assert_eq!(record.segment_count(), 3);
+        let cases = [
+            ("SELECT count(*) FROM d WHERE d MATCH 'plain'", 100),
+            ("SELECT sum(rowid) FROM d WHERE d MATCH 'body'", 5050),
+            ("SELECT rowid FROM d WHERE d MATCH 'zulu'", 7000),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(stock_count(&stock, sql), expected);
+        }
+        drop(stock);
+        let conn = Connection::open(db.to_str().unwrap()).await.unwrap();
+        conn.execute("INSERT INTO d(d) VALUES('optimize')")
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let stock = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(stock_count(&stock, "SELECT count(DISTINCT segid) FROM d_idx"), 1);
+        for (sql, expected) in cases {
+            assert_eq!(stock_count(&stock, sql), expected);
+        }
+        stock
+            .execute_batch(
+                "DELETE FROM d WHERE rowid=1;
+                 INSERT INTO d(rowid,a,b) VALUES(8000,'more','body');
+                 INSERT INTO d(d) VALUES('integrity-check');",
+            )
+            .unwrap();
+        drop(stock);
+        let conn = Connection::open(db.to_str().unwrap()).await.unwrap();
+        assert_eq!(franken_count(&conn, cases[0].0).await, 99);
+        assert_eq!(franken_count(&conn, cases[1].0).await, 13049);
+        conn.close().await.unwrap();
+    });
+}
+
+#[test]
+fn external_maintenance_preserves_the_bound_index_without_rebuilding_source_text() {
+    asupersync::test_utils::run_test(|| async {
+        for (mode, command) in [
+            (1, "INSERT INTO d(d) VALUES('optimize')"),
+            (0, "INSERT INTO d(d,rank) VALUES('merge',-100)"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("external.db");
+            let stock = rusqlite::Connection::open(&db).unwrap();
+            stock
+                .execute_batch(&format!(
+                    "CREATE TABLE s(id INTEGER PRIMARY KEY,a,b);
+                     INSERT INTO s VALUES(1,'very plain','body'),(2,'plain','zulu');
+                     CREATE VIRTUAL TABLE d USING fts5(a,b,prefix='2 3',content='s',
+                         content_rowid='id',columnsize={mode});
+                     INSERT INTO d(rowid,a,b) SELECT * FROM s WHERE id=1;
+                     INSERT INTO d(rowid,a,b) SELECT * FROM s WHERE id=2;
+                     INSERT INTO d(d,rank) VALUES('integrity-check',1);
+                     UPDATE s SET a='unindexed' WHERE id=1;"
+                ))
+                .unwrap();
+            let segments = "SELECT count(DISTINCT segid) FROM d_idx";
+            assert_eq!(stock_count(&stock, segments), 2);
+            drop(stock);
+            let conn = Connection::open(db.to_str().unwrap()).await.unwrap();
+            conn.execute(command).await.expect(command);
+            conn.close().await.unwrap();
+            let stock = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(stock_count(&stock, segments), 1);
+            for (sql, expected) in [
+                ("SELECT count(*) FROM d WHERE d MATCH 'plain'", 2),
+                ("SELECT sum(rowid) FROM d WHERE d MATCH 'pla*'", 3),
+                ("SELECT rowid FROM d WHERE d MATCH '\"very plain\"'", 1),
+                ("SELECT rowid FROM d WHERE d MATCH 'zulu'", 2),
+                ("SELECT count(*) FROM d WHERE d MATCH 'unindexed'", 0),
+                ("SELECT id FROM s WHERE a='unindexed'", 1),
+            ] {
+                assert_eq!(stock_count(&stock, sql), expected, "{sql}");
+            }
+            let check = "INSERT INTO d(d,rank) VALUES('integrity-check',1)";
+            assert!(stock.execute_batch(check).is_err());
+            stock.execute_batch("UPDATE s SET a='very plain' WHERE id=1").unwrap();
+            stock.execute_batch(check).unwrap();
+        }
+    });
+}
+
+#[test]
 fn stock_update_keeps_replaced_positions_before_and_after_merge() {
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().unwrap();
