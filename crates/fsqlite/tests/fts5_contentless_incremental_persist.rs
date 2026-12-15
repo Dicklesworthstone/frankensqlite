@@ -19,9 +19,10 @@
 //! "Fails on old / passes on new" gate: the maximum allocated segid in the
 //! `_data` shadow. The old full-re-encode path replaced `_data` wholesale and
 //! always rebuilt a single segment with segid 1, regardless of how many
-//! INSERT statements ran. The incremental path allocates `next_segid = max +
-//! 1` per appending statement (and merges allocate still-higher segids for
-//! their outputs), so the maximum segid grows with the number of inserts.
+//! INSERT statements ran. The incremental path appends a segment per
+//! statement and automerge merges them; each new segment takes the smallest
+//! free segid, as stock's does (bd-0lh6x), so the maximum segid exceeds 1 but
+//! no longer grows with the number of inserts.
 //! The raw `_data` ROW count is deliberately not the gate any more: the lazy
 //! automerge (bd-fts5-lazy-shadow-reads-itcc4.3, 654621ac5) exists precisely
 //! to keep that count bounded, which had left the original >= N row gate
@@ -118,11 +119,17 @@ fn contentless_fts_inserts_append_incremental_segments() {
             // segment with segid 1 no matter how many statements ran. (The
             // `_data` ROW count is automerge-bounded by design and is no
             // longer a valid incremental observable.)
+            // A new segment takes the smallest free segid, as stock's does
+            // (bd-0lh6x), so the maximum stays small once automerge frees
+            // segids: it is not N. It is not stock's either (7 against
+            // stock's 17 for these statements: the lazy automerge merges at
+            // other points, bd-216tn). The old full-re-encode path left one
+            // segment at segid 1.
             let max_segid = max_data_segid(&conn).await;
             assert!(
-                max_segid >= N,
-                "expected incremental segid growth (max segid >= {N}), got {max_segid}; \
-             the old full-re-encode path pins the single rebuilt segment at segid 1"
+                max_segid > 1,
+                "only segid {max_segid} after {N} appending statements: the old \
+                 full-re-encode path pins the single rebuilt segment at segid 1"
             );
         }
 
