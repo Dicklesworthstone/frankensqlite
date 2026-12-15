@@ -65,7 +65,7 @@ use fsqlite_types::record::{
     decode_numeric_column_from_offset, decode_scalar_value, serialize_record_iter_into,
 };
 use fsqlite_types::serial_type::read_varint;
-use fsqlite_types::value::SqliteValue;
+use fsqlite_types::value::{SmallText, SqliteValue};
 use fsqlite_types::{PageNumber, TextEncoding};
 
 use crate::engine::{
@@ -1477,6 +1477,10 @@ trait PlanCells {
 
     /// `f` of plan column `column`'s value, `cell` being its cell.
     fn with_value<R>(&self, column: usize, cell: ColumnCell, f: impl FnOnce(&SqliteValue) -> R) -> R;
+
+    /// Plan column `column`'s stored UTF-8 TEXT, when it is not decoded yet
+    /// ([`Row::undecoded_text`]); `None` otherwise.
+    fn undecoded_text(&mut self, column: usize) -> Result<Option<&[u8]>>;
 }
 
 impl PlanCells for Row<'_> {
@@ -1484,6 +1488,11 @@ impl PlanCells for Row<'_> {
     #[inline(always)]
     fn cell(&mut self, column: usize) -> Result<ColumnCell> {
         Row::cell(self, column)
+    }
+
+    #[inline]
+    fn undecoded_text(&mut self, column: usize) -> Result<Option<&[u8]>> {
+        Row::undecoded_text(self, column)
     }
 
     #[allow(clippy::inline_always)]
@@ -1538,6 +1547,37 @@ impl PlanCells for JoinedRow<'_, '_, '_> {
             self.outer.with_value(input.column, cell, f)
         }
     }
+
+    /// A joined row always decodes (the join's min / max are rare enough).
+    fn undecoded_text(&mut self, _column: usize) -> Result<Option<&[u8]>> {
+        Ok(None)
+    }
+}
+
+/// Whether a row's stored TEXT `text` replaces `best` as the `wanted` extreme
+/// (`Greater` for `max`, `Less` for `min`), as `cmp_binary_in` orders a UTF-8
+/// database's values: numbers before text before blobs, two texts by their
+/// bytes (bd-0z5f0). A tie keeps `best`, as the decoding path does.
+#[inline]
+fn text_replaces(best: Option<&SqliteValue>, text: &[u8], wanted: Ordering) -> bool {
+    let order = match best {
+        None => return true,
+        Some(SqliteValue::Text(best)) => text.cmp(best.as_bytes_direct()),
+        Some(SqliteValue::Blob(_)) => Ordering::Less,
+        Some(_) => Ordering::Greater,
+    };
+    order == wanted
+}
+
+/// Fold a row's stored TEXT `text` into a `min` (`wanted` `Less`) or `max`
+/// (`Greater`): when it replaces the best, it becomes a value as the decoder
+/// makes one. Out of line, as [`Row::undecoded_text`] is, so [`fold_row`]
+/// stays small for the aggregates that never reach it.
+#[inline(never)]
+fn fold_text_extreme(best: &mut Option<SqliteValue>, text: &[u8], wanted: Ordering) {
+    if text_replaces(best.as_ref(), text, wanted) {
+        *best = Some(SqliteValue::Text(SmallText::from_bytes(text)));
+    }
 }
 
 /// Fold one row into `states`. `Ok(false)`: a sum met a value it does not
@@ -1579,6 +1619,13 @@ fn fold_row(
                     ColumnCell::Float(_) | ColumnCell::Wide => return Ok(false),
                 },
                 (AggState::Min(best), ParallelAggregate::Min(column)) => {
+                    // bd-0z5f0: stored text is compared where it lies and
+                    // made a value, as the decoder makes it, only when it is
+                    // the new minimum.
+                    if let Some(text) = row.undecoded_text(column)? {
+                        fold_text_extreme(best, text, Ordering::Less);
+                        continue;
+                    }
                     let cell = row.cell(column)?;
                     // Two integers order as cmp_binary_in orders them.
                     if let ColumnCell::Int(v) = cell
@@ -1598,6 +1645,10 @@ fn fold_row(
                     }
                 }
                 (AggState::Max(best), ParallelAggregate::Max(column)) => {
+                    if let Some(text) = row.undecoded_text(column)? {
+                        fold_text_extreme(best, text, Ordering::Greater);
+                        continue;
+                    }
                     let cell = row.cell(column)?;
                     if let ColumnCell::Int(v) = cell
                         && let Some(SqliteValue::Integer(b)) = best
@@ -1721,7 +1772,7 @@ struct Row<'a> {
     includes_rowid_alias: &'a mut Option<bool>,
 }
 
-impl Row<'_> {
+impl<'a> Row<'a> {
     /// Plan column `column`, decoded as the serial `Column` opcode decodes it.
     /// Forced inline so that the cache check runs in each caller: LLVM kept
     /// it a call under `#[inline]`, which cost a call frame per row.
@@ -1771,6 +1822,68 @@ impl Row<'_> {
             ColumnSource::Rowid => return Ok(ColumnCell::Int(self.rowid)),
             ColumnSource::Declared { idx, real } => (idx, real),
         };
+        let Some((payload_idx, col)) = self.stored_column(idx)? else {
+            // Past the record's end: the value ALTER TABLE ADD COLUMN gave it.
+            let value = self.shape.defaults.get(idx).cloned().flatten();
+            return Ok(self.hold(column, value.unwrap_or(SqliteValue::Null)));
+        };
+        // NULL, the reserved serial types and a NaN REAL read as NULL here
+        // as in the general decoder; TEXT and BLOB take the general decoder.
+        Ok(match decode_numeric_column_from_offset(self.record, &col) {
+            Some(NumericColumnValue::Integer(stored)) if real => ColumnCell::Float(stored as f64),
+            Some(NumericColumnValue::Integer(stored)) => ColumnCell::Int(stored),
+            Some(NumericColumnValue::Float(v)) => ColumnCell::Float(v),
+            Some(NumericColumnValue::Null) => ColumnCell::Null,
+            None => {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!("record of row {} is shorter than its header", self.rowid),
+                });
+            }
+            Some(NumericColumnValue::NonNumeric) => {
+                let value = decode_column_from_offset_with_encoding(
+                    self.record,
+                    &col,
+                    TextEncoding::Utf8,
+                    false,
+                )
+                .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                    detail: format!("failed to decode column {payload_idx} of row {}", self.rowid),
+                })?;
+                self.hold(column, value)
+            }
+        })
+    }
+
+    /// The stored bytes of plan column `column` when the record stores it as
+    /// TEXT and it is not decoded yet (bd-0z5f0): what a `min` or `max`
+    /// compares in place. A UTF-8 database's TEXT orders by these bytes, and
+    /// decodes to them (`SmallText::from_bytes` keeps invalid UTF-8 byte for
+    /// byte). `None` for every other column, value or row. Kept out of line
+    /// so [`fold_row`], which every plan's leaf loop inlines, stays as small
+    /// as the aggregates that never reach it need.
+    #[inline(never)]
+    fn undecoded_text(&mut self, column: usize) -> Result<Option<&'a [u8]>> {
+        let ColumnSource::Declared { idx, .. } = self.sources[column] else {
+            return Ok(None);
+        };
+        if self.cells[column].is_some() {
+            return Ok(None);
+        }
+        let Some((_, col)) = self.stored_column(idx)? else {
+            return Ok(None);
+        };
+        if col.serial_type < 13 || col.serial_type % 2 == 0 {
+            return Ok(None);
+        }
+        column_bytes(self.record, &col, self.rowid).map(Some)
+    }
+
+    /// Where declared column `idx` sits in this row's record: its payload
+    /// slot and offsets, or `None` past the end of a record ALTER TABLE ADD
+    /// COLUMN left short.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn stored_column(&mut self, idx: usize) -> Result<Option<(usize, ColumnOffset)>> {
         let shape = self.shape;
         let includes_alias = match shape.ipk_col_idx {
             None => false,
@@ -1804,36 +1917,11 @@ impl Row<'_> {
             includes_alias,
             shape.record_slots.as_deref(),
         );
-        let Some(col) = self.layout.column_offset(payload_idx).copied() else {
-            // Past the record's end: the value ALTER TABLE ADD COLUMN gave it.
-            let value = shape.defaults.get(idx).cloned().flatten();
-            return Ok(self.hold(column, value.unwrap_or(SqliteValue::Null)));
-        };
-        // NULL, the reserved serial types and a NaN REAL read as NULL here
-        // as in the general decoder; TEXT and BLOB take the general decoder.
-        Ok(match decode_numeric_column_from_offset(self.record, &col) {
-            Some(NumericColumnValue::Integer(stored)) if real => ColumnCell::Float(stored as f64),
-            Some(NumericColumnValue::Integer(stored)) => ColumnCell::Int(stored),
-            Some(NumericColumnValue::Float(v)) => ColumnCell::Float(v),
-            Some(NumericColumnValue::Null) => ColumnCell::Null,
-            None => {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: format!("record of row {} is shorter than its header", self.rowid),
-                });
-            }
-            Some(NumericColumnValue::NonNumeric) => {
-                let value = decode_column_from_offset_with_encoding(
-                    self.record,
-                    &col,
-                    TextEncoding::Utf8,
-                    false,
-                )
-                .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                    detail: format!("failed to decode column {payload_idx} of row {}", self.rowid),
-                })?;
-                self.hold(column, value)
-            }
-        })
+        Ok(self
+            .layout
+            .column_offset(payload_idx)
+            .copied()
+            .map(|col| (payload_idx, col)))
     }
 
     /// The WHERE's truth value for this row: `None` is SQL's unknown.
