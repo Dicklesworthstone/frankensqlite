@@ -1404,8 +1404,8 @@ The `fsqlite-cli` binary currently provides a small interactive SQL shell plus o
 
 - Multi-line statement detection with TTY-aware continuation prompts
 - Syntax-highlighted SQL previews in interactive continuation prompts
-- Output modes: `list`, `column`, `csv`, `tabs`, `line`, `quote`, with optional headers
-- REPL and command-mode dot commands: `.help`, `.quit`, `.exit`, `.read FILE`, `.open FILE`, `.tables`, `.schema`, `.dump`, `.mode`, `.headers` / `.header`, `.timer`
+- Output modes include `list`, `column`, `table`, `markdown`, `csv`, `tabs`, `line`, `quote`, `insert` and `json`. Table and Markdown always show headings and preserve the `.headers` setting for other modes.
+- REPL and command-mode dot commands include `.help`, `.quit`, `.exit`, `.read FILE`, `.open FILE`, `.import`, `.tables`, `.schema`, `.dump`, `.mode`, `.headers` / `.header` and `.timer`.
 - Single-command mode: `-c` / `--command`
 - Batch mode for piped stdin plus explicit `-batch` / `--batch`
 - Startup script support via `-init` / `--init`
@@ -1413,6 +1413,23 @@ The `fsqlite-cli` binary currently provides a small interactive SQL shell plus o
 - Ctrl-C clears the current pending statement; EOF exits the shell
 
 Persistent history, full tab completion, and broader sqlite3 dot-command parity are still future work.
+
+Use `.import --csv 'orders today.csv' orders` to create a table with text
+columns named by the first record. For a table that already exists, records
+map to columns in order. Add `--skip 1` to skip a header. Quoted fields may
+span lines. Short records get NULLs, extra fields are ignored, and the shell
+reports the starting line of each such record. Use `--ascii` for unit and
+record separators, or set `.separator` before importing without a format flag.
+
+The shell streams one record at a time. An import inside `BEGIN` stays under
+your control until you commit or roll back. A file read failure rolls back
+the import. Ordinary constraint errors are reported per row so later rows
+can still be imported.
+
+These import rules follow the SQLite 3.46.1 shell, including text columns
+for new tables and a successful exit after ordinary row constraint errors.
+SQLite 3.52.0 uses `ANY` columns and can exit with an error for the same
+input. Check stderr when importing into a table with constraints.
 
 ---
 

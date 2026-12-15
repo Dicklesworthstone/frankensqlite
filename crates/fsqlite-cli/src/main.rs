@@ -121,6 +121,8 @@ enum OutputMode {
     /// `MODE_List`; stock's `tabs` is list mode with a tab separator).
     List,
     Column,
+    Table,
+    Markdown,
     /// `.mode csv`: list layout with RFC 4180 field quoting.
     Csv,
     Line,
@@ -137,7 +139,8 @@ enum OutputMode {
 }
 
 /// The modes `.mode` accepts, for its error messages.
-const OUTPUT_MODE_NAMES: &str = "list, column, csv, tabs, line, quote, insert, json";
+const OUTPUT_MODE_NAMES: &str =
+    "list, column, table, markdown, csv, tabs, line, quote, insert, json";
 
 /// The stock shell keeps the `.separator` and `.nullvalue` strings in 20-byte
 /// buffers (`colSeparator[20]`, `rowSeparator[20]` and `nullValue[20]` in
@@ -208,6 +211,10 @@ impl OutputOptions {
                 }
                 self.row_separator = b"\n".to_vec();
             }
+            // Both grid modes always print a header, without changing the
+            // .headers setting used when switching back to a delimited mode.
+            "table" => self.mode = OutputMode::Table,
+            "markdown" => self.mode = OutputMode::Markdown,
             "list" => {
                 self.mode = OutputMode::List;
                 self.column_separator = b"|".to_vec();
@@ -1867,13 +1874,9 @@ where
         OutputMode::List | OutputMode::Csv | OutputMode::Quote => {
             write_delimited_rows(rows, &resolved_column_names, output_options, out)
         }
-        OutputMode::Column => write_column_rows(
-            rows,
-            &resolved_column_names,
-            output_options.headers,
-            &output_options.null_value,
-            out,
-        ),
+        OutputMode::Column | OutputMode::Table | OutputMode::Markdown => {
+            write_column_rows(rows, &resolved_column_names, output_options, out)
+        }
         OutputMode::Line => write_line_rows(rows, &resolved_column_names, output_options, out),
         OutputMode::Insert => write_insert_rows(rows, &resolved_column_names, output_options, out),
         OutputMode::Json => write_json_rows(rows, &resolved_column_names, out),
@@ -2008,8 +2011,7 @@ where
 fn write_column_rows<W>(
     rows: &[Row],
     column_names: &[String],
-    show_headers: bool,
-    null_value: &[u8],
+    options: &OutputOptions,
     out: &mut W,
 ) -> io::Result<()>
 where
@@ -2040,7 +2042,7 @@ where
                 .iter()
                 .zip(&mut widths)
                 .map(|(value, width)| {
-                    let cell = ColumnCell::new(render_display_or_null(value, null_value));
+                    let cell = ColumnCell::new(render_display_or_null(value, &options.null_value));
                     *width = (*width).max(display_character_count(&cell.first));
                     for line in &cell.continuations {
                         *width = (*width).max(display_character_count(line));
@@ -2054,8 +2056,26 @@ where
         })
         .collect::<Vec<_>>();
 
-    if show_headers && !rendered_names.is_empty() {
-        write_column_line(rendered_names.iter().map(Cow::as_ref), &widths, out)?;
+    let grid = options.mode != OutputMode::Column;
+    let table = options.mode == OutputMode::Table;
+    if table {
+        write_grid_rule(&widths, b'+', out)?;
+    }
+    if grid {
+        write_column_line(
+            rendered_names.iter().map(Cow::as_ref),
+            &widths,
+            ColumnLine::GridHeader,
+            out,
+        )?;
+        write_grid_rule(&widths, if table { b'+' } else { b'|' }, out)?;
+    } else if options.headers && !rendered_names.is_empty() {
+        write_column_line(
+            rendered_names.iter().map(Cow::as_ref),
+            &widths,
+            ColumnLine::Plain,
+            out,
+        )?;
         let underline = widths
             .iter()
             .map(|width| "-".repeat(*width))
@@ -2064,11 +2084,23 @@ where
         writeln!(out, "{underline}")?;
     }
 
+    let style = if grid {
+        ColumnLine::GridValue
+    } else {
+        ColumnLine::Plain
+    };
     for (index, (cells, height)) in rendered_rows.iter().enumerate() {
         for line in 0..*height {
-            write_column_line(cells.iter().map(|cell| cell.line(line)), &widths, out)?;
+            write_column_line(
+                cells.iter().map(|cell| cell.line(line)),
+                &widths,
+                style,
+                out,
+            )?;
         }
-        if has_multiline_row && index + 1 < rendered_rows.len() {
+        if table && (has_multiline_row || index + 1 == rendered_rows.len()) {
+            write_grid_rule(&widths, b'+', out)?;
+        } else if !grid && has_multiline_row && index + 1 < rendered_rows.len() {
             writeln!(out)?;
         }
     }
@@ -2276,18 +2308,54 @@ fn translate_column_line(value: &[u8]) -> (Cow<'_, [u8]>, Option<&[u8]>) {
     (line, (!tail.is_empty()).then_some(tail))
 }
 
+fn write_grid_rule(widths: &[usize], joint: u8, out: &mut impl Write) -> io::Result<()> {
+    out.write_all(&[joint])?;
+    for &width in widths {
+        write!(out, "{:-<width$}", "", width = width + 2)?;
+        out.write_all(&[joint])?;
+    }
+    writeln!(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColumnLine {
+    Plain,
+    GridHeader,
+    GridValue,
+}
+
 fn write_column_line<'a, W: Write>(
     values: impl IntoIterator<Item = &'a [u8]>,
     widths: &[usize],
+    style: ColumnLine,
     out: &mut W,
 ) -> io::Result<()> {
+    let grid = style != ColumnLine::Plain;
     for (index, (value, width)) in values.into_iter().zip(widths).enumerate() {
-        if index > 0 {
+        if grid {
+            out.write_all(b"| ")?;
+        } else if index > 0 {
             out.write_all(COLUMN_MODE_SEPARATOR.as_bytes())?;
         }
-        out.write_all(value)?;
         let padding = width.saturating_sub(display_character_count(value));
-        write!(out, "{:padding$}", "")?;
+        let left = if style == ColumnLine::GridHeader {
+            padding / 2
+        } else {
+            0
+        };
+        if left != 0 {
+            write!(out, "{:left$}", "")?;
+        }
+        out.write_all(value)?;
+        write!(
+            out,
+            "{:right$}",
+            "",
+            right = padding - left + usize::from(grid)
+        )?;
+    }
+    if grid {
+        out.write_all(b"|")?;
     }
     writeln!(out)
 }
@@ -2303,6 +2371,8 @@ fn render_output_header<'a>(name: &'a str, output_options: &OutputOptions) -> Co
         OutputMode::Quote => Cow::Owned(render_sql_text_literal(name.as_bytes())),
         OutputMode::List
         | OutputMode::Column
+        | OutputMode::Table
+        | OutputMode::Markdown
         | OutputMode::Line
         | OutputMode::Insert
         | OutputMode::Json => Cow::Borrowed(name.as_bytes()),
@@ -2326,6 +2396,8 @@ fn render_output_value<'a>(
         OutputMode::List
         | OutputMode::Csv
         | OutputMode::Column
+        | OutputMode::Table
+        | OutputMode::Markdown
         | OutputMode::Line
         | OutputMode::Insert
         | OutputMode::Json => render_display_or_null(value, &output_options.null_value),
@@ -2630,7 +2702,11 @@ const fn output_uses_column_names(output_options: &OutputOptions, is_query_plan:
         return false;
     }
     match output_options.mode {
-        OutputMode::Column | OutputMode::Line | OutputMode::Json => true,
+        OutputMode::Column
+        | OutputMode::Table
+        | OutputMode::Markdown
+        | OutputMode::Line
+        | OutputMode::Json => true,
         OutputMode::List | OutputMode::Csv | OutputMode::Quote | OutputMode::Insert => {
             output_options.headers
         }
@@ -3083,6 +3159,23 @@ where
     W: Write,
     E: Write,
 {
+    if let Some(arg) = dot_command_arg(trimmed, ".import") {
+        let result = match ImportSpec::parse(arg, output_options) {
+            Ok(spec) => match std::fs::File::open(&spec.path) {
+                Ok(file) => {
+                    import_delimited(connection, &spec, io::BufReader::new(file), out, err).await
+                }
+                Err(error) => Err(format!("{}: {error}", spec.path)),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            let _ = writeln!(err, "{error}");
+            *had_error = true;
+        }
+        return DotCommandResult::Continue;
+    }
+
     if let Some(arg) = dot_command_arg(trimmed, ".read") {
         let Some(path) = parse_optional_quoted_arg(arg) else {
             let _ = writeln!(err, "error: .read requires a file path");
@@ -3317,6 +3410,381 @@ where
     } else {
         DotCommandResult::NotHandled
     }
+}
+
+struct ImportSpec {
+    path: String,
+    table: String,
+    schema: Option<String>,
+    skip: usize,
+    separator: u8,
+    terminator: u8,
+    ascii: bool,
+    verbose: bool,
+}
+
+impl ImportSpec {
+    fn parse(arg: &str, options: &OutputOptions) -> Result<Self, String> {
+        const USAGE: &str = "Usage: .import [--csv|--ascii] [--skip N] [--schema S] FILE TABLE";
+        let mut args = split_dot_command_args(arg)
+            .into_iter()
+            .map(|word| String::from_utf8(word).map_err(|_| USAGE.to_owned()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        let mut names = Vec::new();
+        let mut skip = 0;
+        let mut schema = None;
+        let mut verbose = false;
+        let mut format = None;
+        while let Some(word) = args.next() {
+            if word.contains('\0') {
+                return Err(USAGE.to_owned());
+            }
+            match word.as_str() {
+                "--skip" => skip = args.next().ok_or(USAGE)?.parse().map_err(|_| USAGE)?,
+                "--schema" => schema = Some(args.next().ok_or(USAGE)?),
+                "--csv" => format = Some((b',', b'\n', false)),
+                "--ascii" => format = Some((0x1f, 0x1e, true)),
+                "-v" | "--verbose" => verbose = true,
+                _ if word.starts_with('-') => return Err(USAGE.to_owned()),
+                _ => names.push(word),
+            }
+        }
+        let [path, table]: [String; 2] = names.try_into().map_err(|_| USAGE)?;
+        if schema.as_deref().is_some_and(|name| name.contains('\0')) {
+            return Err(USAGE.to_owned());
+        }
+        let (separator, terminator, ascii) = match format {
+            Some(format) => format,
+            None => {
+                let [separator] = options.column_separator.as_slice() else {
+                    return Err(
+                        "Error: multi-character column separators not allowed for import"
+                            .to_owned(),
+                    );
+                };
+                let terminator = match options.row_separator.as_slice() {
+                    b"\r\n" => b'\n',
+                    [single] => *single,
+                    _ => {
+                        return Err(
+                            "Error: multi-character row separators not allowed for import"
+                                .to_owned(),
+                        );
+                    }
+                };
+                (*separator, terminator, false)
+            }
+        };
+        Ok(Self {
+            path,
+            table,
+            schema,
+            skip,
+            separator,
+            terminator,
+            ascii,
+            verbose,
+        })
+    }
+
+    fn target(&self) -> String {
+        let table = quote_identifier(&self.table);
+        if let Some(schema) = &self.schema {
+            format!("{}.{table}", quote_identifier(schema))
+        } else {
+            table
+        }
+    }
+}
+
+/// Consume one logical record. A doubled quote and a CRLF can each span
+/// buffers. Inside a quoted field even CRLF is part of the value. Count
+/// physical lines so a diagnostic following such a record names its start.
+struct ImportReader<'a, R: BufRead> {
+    input: std::iter::Peekable<io::Bytes<R>>,
+    spec: &'a ImportSpec,
+    line: usize,
+}
+
+impl<R: BufRead> ImportReader<'_, R> {
+    fn record(&mut self, err: &mut impl Write) -> io::Result<Option<Vec<Vec<u8>>>> {
+        let mut fields = Vec::new();
+        let mut field = Vec::new();
+        let mut quoted = false;
+        let mut quote_line = 0;
+        let mut length = 0;
+        let spec = self.spec;
+        let path = &spec.path;
+        loop {
+            let Some(byte) = self.input.next().transpose()? else {
+                if quoted {
+                    writeln!(err, "{path}:{quote_line}: unterminated \"-quoted field")?;
+                }
+                if length == 0 {
+                    return Ok(None);
+                }
+                fields.push(field);
+                return Ok(Some(fields));
+            };
+            length += 1;
+            if length > fsqlite_types::limits::MAX_LENGTH {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "import record exceeds SQL limits",
+                ));
+            }
+            if byte == spec.terminator {
+                self.line += 1;
+            }
+            if quoted {
+                if byte == b'"' {
+                    match self.input.peek() {
+                        Some(Ok(b'"')) => {
+                            self.input.next();
+                        }
+                        Some(Ok(b'\r')) if spec.terminator == b'\n' => {
+                            self.input.next();
+                            quoted = false;
+                            continue;
+                        }
+                        None => {
+                            quoted = false;
+                            continue;
+                        }
+                        Some(Ok(b)) if *b == spec.separator || *b == spec.terminator => {
+                            quoted = false;
+                            continue;
+                        }
+                        _ => writeln!(err, "{path}:{}: unescaped \" character", self.line)?,
+                    }
+                }
+                field.push(byte);
+            } else if byte == spec.separator || byte == spec.terminator {
+                if byte == b'\n' && quote_line == 0 && field.last() == Some(&b'\r') {
+                    field.pop();
+                }
+                fields.push(std::mem::take(&mut field));
+                quote_line = 0;
+                if byte == spec.terminator {
+                    return Ok(Some(fields));
+                }
+                // A separator starts another field, even at end of file.
+                if fields.len() >= usize::from(fsqlite_types::limits::MAX_COLUMN) {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "too many import columns",
+                    ));
+                }
+            } else if !spec.ascii && byte == b'"' && field.is_empty() {
+                quoted = true;
+                quote_line = self.line;
+            } else {
+                field.push(byte);
+                if self.line == 1 && length == 3 && field == b"\xef\xbb\xbf" {
+                    field.clear();
+                }
+            }
+        }
+    }
+}
+
+fn import_header(path: &str, fields: &[Vec<u8>], err: &mut impl Write) -> io::Result<Vec<String>> {
+    let mut counts = std::collections::HashMap::new();
+    let mut names = Vec::with_capacity(fields.len());
+    for field in fields {
+        let name =
+            std::str::from_utf8(field).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        if name.contains('\0') {
+            return Err(io::Error::new(ErrorKind::InvalidData, "NUL in column name"));
+        }
+        let name = if name.is_empty() { "?" } else { name };
+        *counts.entry(name.to_ascii_lowercase()).or_insert(0usize) += 1;
+        names.push(name.to_owned());
+    }
+    // Rename *all* occurrences, using the same leading zeros for every
+    // suffix. Only names that stay unchanged can collide with a suffix.
+    let repeated: Vec<_> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| (counts[&name.to_ascii_lowercase()] > 1).then_some(index))
+        .collect();
+    if !repeated.is_empty() {
+        let mut zeros = String::new();
+        while repeated.iter().any(|&i| {
+            let key = format!("{}_{zeros}{}", names[i].to_ascii_lowercase(), i + 1);
+            counts.get(&key) == Some(&1)
+        }) {
+            zeros.push('0');
+        }
+        let mut changes = Vec::new();
+        for i in repeated {
+            let name = &mut names[i];
+            let original = quote_identifier(name);
+            let _ = write!(name, "_{zeros}{}", i + 1);
+            changes.push(format!("{original} to {}", quote_identifier(name)));
+        }
+        writeln!(
+            err,
+            "Columns renamed during .import {path} due to duplicates:\n{}",
+            changes.join(",\n")
+        )?;
+    }
+    Ok(names)
+}
+
+async fn import_records(
+    conn: &Connection,
+    spec: &ImportSpec,
+    input: impl BufRead,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), String> {
+    let mut reader = ImportReader {
+        input: io::Read::bytes(input).peekable(),
+        spec,
+        line: 1,
+    };
+    let path = &spec.path;
+    let target = spec.target();
+    let schema = spec.schema.as_deref().map_or_else(String::new, |schema| {
+        format!("{}.", quote_identifier(schema))
+    });
+    // table_info, unlike table_xinfo, excludes generated and hidden columns.
+    let sql = format!(
+        "PRAGMA {schema}table_info({})",
+        quote_identifier(&spec.table)
+    );
+    let info = conn.query(&sql).await.map_err(|e| e.to_string())?;
+    for _ in 0..spec.skip {
+        if reader
+            .record(err)
+            .map_err(|e| format!("{path}: {e}"))?
+            .is_none()
+        {
+            break;
+        }
+    }
+    let columns = if info.is_empty() {
+        let header = reader
+            .record(err)
+            .map_err(|e| format!("{path}: {e}"))?
+            .ok_or_else(|| format!("{path}: empty file"))?;
+        let names = import_header(path, &header, err).map_err(|e| format!("{path}: {e}"))?;
+        let main = if spec.schema.is_none() {
+            "\"main\"."
+        } else {
+            ""
+        };
+        let mut ddl = format!("CREATE TABLE {main}{target}(\n");
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                ddl.push_str(if index % 4 == 0 { ",\n " } else { ", " });
+            }
+            let _ = write!(ddl, "{} TEXT", quote_identifier(name));
+        }
+        ddl.push(')');
+        if spec.verbose {
+            writeln!(out, "{ddl}").map_err(|e| e.to_string())?;
+        }
+        conn.execute(&ddl).await.map_err(|e| e.to_string())?;
+        names.len()
+    } else {
+        info.len()
+    };
+    let sql = format!(
+        "INSERT INTO {target} VALUES({})",
+        vec!["?"; columns].join(",")
+    );
+    let insert = conn.prepare(&sql).await.map_err(|e| e.to_string())?;
+    let mut added = 0usize;
+    let mut errors = 0usize;
+    loop {
+        let line = reader.line;
+        let Some(fields) = reader
+            .record(err)
+            .map_err(|e| format!("{path}:{line}: {e}"))?
+        else {
+            break;
+        };
+        if fields.len() != columns {
+            let reason = if fields.len() < columns {
+                "filling the rest with NULL"
+            } else {
+                "extras ignored"
+            };
+            writeln!(
+                err,
+                "{path}:{line}: expected {columns} columns but found {} - {reason}",
+                fields.len()
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let mut values: Vec<_> = fields
+            .iter()
+            .take(columns)
+            .map(|field| {
+                // Stock binds imported fields as NUL-terminated text, including
+                // an explicitly empty field. Only *missing* fields become NULL.
+                let bytes = field.split(|&b| b == 0).next().unwrap_or_default();
+                SqliteValue::Text(fsqlite_types::value::SmallText::from_bytes(bytes))
+            })
+            .collect();
+        values.resize(columns, SqliteValue::Null);
+        match insert.execute_with_params(&values).await {
+            Ok(n) => added += n,
+            Err(error) => {
+                let message = format!("{path}:{line}: INSERT failed: {error}");
+                if error.error_code() != fsqlite_error::ErrorCode::Constraint
+                    || !conn.in_transaction()
+                {
+                    return Err(message);
+                }
+                writeln!(err, "{message}").map_err(|e| e.to_string())?;
+                errors += 1;
+            }
+        }
+    }
+    if spec.verbose {
+        writeln!(
+            out,
+            "\nAdded {added} rows with {errors} errors using {} lines of input",
+            reader.line - 1
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// One savepoint owns the schema and rows of this import. A late read or
+/// database failure must not commit a partial file or end an outer BEGIN.
+async fn import_delimited(
+    conn: &Connection,
+    spec: &ImportSpec,
+    input: impl BufRead,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), String> {
+    const RELEASE: &str = "RELEASE fsqlite_shell_import";
+    conn.execute("SAVEPOINT fsqlite_shell_import")
+        .await
+        .map_err(|e| e.to_string())?;
+    let failure = match import_records(conn, spec, input, out, err).await {
+        Ok(()) => match conn.execute(RELEASE).await {
+            Ok(_) => return Ok(()),
+            Err(error) => error.to_string(),
+        },
+        Err(message) => message,
+    };
+    if conn.in_transaction() {
+        conn.execute("ROLLBACK TO fsqlite_shell_import")
+            .await
+            .map_err(|e| format!("{failure} (import rollback failed: {e})"))?;
+        conn.execute(RELEASE)
+            .await
+            .map_err(|e| format!("{failure} (import savepoint release failed: {e})"))?;
+    }
+    Err(failure)
 }
 
 fn dot_command_arg<'a>(trimmed: &'a str, command: &str) -> Option<&'a str> {
@@ -4698,8 +5166,10 @@ where
          .indexes ?PAT List indexes, optionally of tables matching a LIKE pattern\n\
          .schema ?PAT  Show schema SQL, optionally filtered by pattern\n\
          .dump ?PAT    Emit SQL text for schema + table contents\n\
+         .import [--csv|--ascii] [--skip N] [--schema S] FILE TABLE\n\
+         \x20             Load delimited rows, using a header for a new table\n\
          .mode MODE    Set output mode: list, column, csv, tabs, line, quote, json,\n\
-         \x20             or insert ?TABLE?\n\
+         \x20             table, markdown or insert ?TABLE?\n\
          .separator COL ?ROW? Set the column and row separators\n\
          .nullvalue STR Print STR in place of NULL\n\
          .headers on|off Toggle column headers for row output (`.header` alias also works)\n\
@@ -6402,9 +6872,174 @@ SELECT 1 AS one, 'two,three' AS two;\n\
         }
     }
 
+    #[test]
+    fn import_args_and_record_boundaries() {
+        let options = super::OutputOptions::default();
+        for invalid in ["", "a", "a b c", "--csv --skip -1 a t", "--unknown a t"] {
+            assert!(super::ImportSpec::parse(invalid, &options).is_err());
+        }
+        let spec = super::ImportSpec::parse(
+            "--csv --skip 2 --schema main 'some file.csv' 'a\"b'",
+            &options,
+        )
+        .unwrap();
+        assert_eq!(spec.path, "some file.csv");
+        assert_eq!(spec.target(), "\"main\".\"a\"\"b\"");
+        assert_eq!(spec.skip, 2);
+        let bytes = b"\xef\xbb\xbf\"a,b\",\"c\"\"d\r\ne\"\r\n,\n2,\"bad";
+        let mut reader = super::ImportReader {
+            input: io::BufReader::with_capacity(1, bytes.as_slice())
+                .bytes()
+                .peekable(),
+            spec: &spec,
+            line: 1,
+        };
+        let mut err = Vec::new();
+        assert_eq!(
+            reader.record(&mut err).unwrap().unwrap(),
+            [b"a,b".as_slice(), b"c\"d\r\ne"]
+        );
+        assert_eq!(reader.line, 3);
+        assert_eq!(reader.record(&mut err).unwrap().unwrap(), [b"", b""]);
+        assert!(err.is_empty());
+        assert_eq!(
+            reader.record(&mut err).unwrap().unwrap(),
+            [b"2".as_slice(), b"bad"]
+        );
+        assert_eq!(err, b"some file.csv:4: unterminated \"-quoted field\n");
+        assert!(reader.record(&mut err).unwrap().is_none());
+    }
+
+    #[test]
+    fn import_renames_duplicate_headers_together_and_limits_trailing_empty_fields() {
+        let fields = ["x", "X", "x_2", "x_02", "", ""].map(|s| s.as_bytes().to_vec());
+        let mut err = Vec::new();
+        assert_eq!(
+            super::import_header("sample", &fields, &mut err).unwrap(),
+            ["x_001", "X_002", "x_2", "x_02", "?_005", "?_006"]
+        );
+        let spec =
+            super::ImportSpec::parse("--csv file t", &super::OutputOptions::default()).unwrap();
+        let data = vec![b','; usize::from(fsqlite_types::limits::MAX_COLUMN)];
+        for (n, overflow) in [(data.len() - 1, false), (data.len(), true)] {
+            let mut reader = super::ImportReader {
+                input: data[..n].bytes().peekable(),
+                spec: &spec,
+                line: 1,
+            };
+            let result = reader.record(&mut err);
+            if overflow {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            } else {
+                assert_eq!(result.unwrap().unwrap().len(), n + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn import_creates_a_quoted_table_and_preserves_outer_transaction() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("two words.csv");
+            fs::write(
+                &file,
+                "ignore\n\"a\"\"b\",note\n1,\"x\ny\"\n2,\n3\n4,z,extra\n",
+            )
+            .unwrap();
+            let path = file.display();
+            let script = format!(
+                ".import --skip 1 --csv '{path}' 'new rows'\n\
+                 .mode quote\nSELECT * FROM \"new rows\" ORDER BY rowid;\n\
+                 BEGIN;\n.import --csv --skip 2 '{path}' 'new rows'\n\
+                 SELECT count(*) FROM \"new rows\";\nROLLBACK;\nSELECT count(*) FROM \"new rows\";\n"
+            );
+            let (status, out, err) = run_batch_script(script.as_bytes()).await;
+            assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+            assert_eq!(out, b"'1','x\ny'\n'2',''\n'3',NULL\n'4','z'\n8\n4\n");
+            let warnings = format!(
+                "{path}:6: expected 2 columns but found 1 - filling the rest with NULL\n\
+                 {path}:7: expected 2 columns but found 3 - extras ignored\n"
+            );
+            assert_eq!(err, warnings.repeat(2).as_bytes());
+        });
+    }
+
+    #[test]
+    fn import_late_io_error_rolls_back_only_the_import() {
+        struct Failure;
+        impl Read for Failure {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("late read failure"))
+            }
+        }
+        asupersync::test_utils::run_test(|| async {
+            let db = fsqlite::Connection::open(":memory:").await.unwrap();
+            db.execute_batch("CREATE TABLE t(x TEXT); BEGIN; INSERT INTO t VALUES('before');")
+                .await
+                .unwrap();
+            let spec =
+                super::ImportSpec::parse("--csv file t", &super::OutputOptions::default()).unwrap();
+            let input = io::BufReader::new(b"first\nsecond\npartial".as_slice().chain(Failure));
+            let error =
+                super::import_delimited(&db, &spec, input, &mut Vec::new(), &mut Vec::new())
+                    .await
+                    .unwrap_err();
+            assert!(error.contains("late read failure"), "{error}");
+            assert!(db.in_transaction());
+            let rows = db.query("SELECT x FROM t").await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get(0).and_then(fsqlite::SqliteValue::as_text),
+                Some("before")
+            );
+            db.execute("ROLLBACK").await.unwrap();
+            assert!(db.query("SELECT x FROM t").await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn grid_modes_use_stock_headers_borders_and_multiline_cells() {
+        asupersync::test_utils::run_test(|| async {
+            // SQLite 3.46.1 counts UTF-8 leading bytes, prints literal pipes
+            // even in Markdown and honors the original header flag on exit.
+            let query = "SELECT 1 AS a, NULL AS q, X'410042' AS text, '中|é' AS u \
+                         UNION ALL SELECT 42, 'P', 'a'||char(10)||'b', 'm';";
+            let heading = "| a  | q  | text |  u  |\n";
+            let first = "| 1  | NA | A    | 中|é |\n";
+            let second = "| 42 | P  | a    | m   |\n|    |    | b    |     |\n";
+            let rule = "+----+----+------+-----+\n";
+            for (mode, expected) in [
+                (
+                    "table",
+                    format!("{rule}{heading}{rule}{first}{rule}{second}{rule}8\n"),
+                ),
+                (
+                    "markdown",
+                    format!("{heading}|----|----|------|-----|\n{first}{second}8\n"),
+                ),
+            ] {
+                let script = format!(
+                    ".headers off\n.nullvalue NA\n.separator ZZ ZZ\n.mode {mode}\n{query}\n.mode list\nSELECT 8 AS a;\n"
+                );
+                let (exit, out, err) = run_batch_script(script.as_bytes()).await;
+                assert_eq!(exit, 0, "{err:?}");
+                assert!(err.is_empty(), "{err:?}");
+                assert_eq!(out, expected.as_bytes(), "{mode}");
+                if let Some((3, 46, _)) = system_sqlite3_version() {
+                    assert_eq!(system_sqlite3_stdout(script.as_bytes()), out);
+                }
+            }
+            assert_display_script_matches_stock(
+                ".mode table\nSELECT 'abcd' AS x UNION ALL SELECT 'f';\n",
+                b"+------+\n|  x   |\n+------+\n| abcd |\n| f    |\n+------+\n",
+            )
+            .await;
+        });
+    }
+
     /// Every output mode, each by one name `.mode` accepts.
-    const ALL_OUTPUT_MODE_NAMES: [&str; 8] = [
-        "list", "tabs", "csv", "column", "line", "quote", "insert", "json",
+    const ALL_OUTPUT_MODE_NAMES: [&str; 10] = [
+        "list", "tabs", "csv", "column", "line", "quote", "insert", "json", "table", "markdown",
     ];
 
     /// The default options switched to `mode` as `.mode <mode>` switches them.
