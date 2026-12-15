@@ -632,13 +632,14 @@ fn parallel_aggregates_match_stock_on_the_scorecard_shape() {
             let threads = same_at_every_worker_count(&f, &r, sql).await;
             assert!(took_parallel_path(threads), "`{sql}` did not run in parallel: {threads:?}");
         }
-        // A REAL sum depends on addition order, so the threads would give it
-        // back at its first row: no plan is attached and no walk starts.
+        // A REAL sum depends on addition order, so its plan is ordered: it
+        // folds the rows on the statement's own thread (bd-f5922) and no
+        // thread walk starts.
         let sql = "SELECT sum(c) FROM t WHERE a > 500;";
         let threads = same_at_every_worker_count(&f, &r, sql).await;
         assert_eq!(threads, None, "`{sql}` started a walk");
-        // No plan: order-dependent aggregates, and a rowid range, which
-        // seeks instead of scanning.
+        // No thread walk: order-dependent aggregates (ordered plans,
+        // bd-f5922), and a rowid range, which seeks instead of scanning.
         for sql in [
             "SELECT avg(a) FROM t;",
             "SELECT total(a) FROM t;",
@@ -718,9 +719,9 @@ fn unfiltered_count_star_and_sum_run_in_parallel() {
                 );
                 aggregate_answered(&f, sql, 80_000).await;
             }
-            // A REAL sum would be given back at its first row, so it gets no
-            // plan and starts no walk. (On a file the `Count` of
-            // `count(*), sum(c)` walks the tree for its own count.)
+            // A REAL sum gets an ordered plan (bd-f5922) and starts no thread
+            // walk. (On a file the `Count` of `count(*), sum(c)` walks the
+            // tree for its own count.)
             for sql in ["SELECT sum(c) FROM t;", "SELECT count(*), sum(c) FROM t;"] {
                 let threads = same_at_every_worker_count(&f, &r, sql).await;
                 if memory || !sql.contains("count") {
@@ -782,7 +783,8 @@ fn parallel_aggregates_follow_sqlite_type_and_comparison_rules() {
             let threads = same_at_every_worker_count(&f, &r, sql).await;
             assert!(took_parallel_path(threads), "`{sql}` did not run in parallel: {threads:?}");
         }
-        // sum() over mixed classes coerces TEXT and adds REALs: declined.
+        // sum() over mixed classes coerces TEXT and adds REALs: the threads
+        // decline it, and the REAL column's gets an ordered plan (bd-f5922).
         for sql in ["SELECT sum(v) FROM m;", "SELECT sum(n) FROM m WHERE n > 0;", "SELECT sum(x) FROM m;"] {
             same_at_every_worker_count(&f, &r, sql).await;
         }

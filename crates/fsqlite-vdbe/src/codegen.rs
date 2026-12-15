@@ -10768,6 +10768,7 @@ fn codegen_select_count_star(
             out_regs,
             Vec::new(),
             vec![crate::parallel_aggregate::ParallelAggregate::CountStar],
+            vec![None],
         )
     } else {
         None
@@ -11087,10 +11088,16 @@ fn codegen_select_count_star_plus_sum(
         plan.sum_col_idx.map(ScanColumn::Declared)
     };
     let parallel_plan = sum_column.and_then(|column| {
-        let aggregates = if plan.count_out_idx < plan.sum_out_idx {
-            vec![ParallelAggregate::CountStar, ParallelAggregate::Sum(0)]
+        let (aggregates, ordered_sums) = if plan.count_out_idx < plan.sum_out_idx {
+            (
+                vec![ParallelAggregate::CountStar, ParallelAggregate::Sum(0)],
+                vec![None, Some(crate::parallel_aggregate::OrderedSum::Sum)],
+            )
         } else {
-            vec![ParallelAggregate::Sum(0), ParallelAggregate::CountStar]
+            (
+                vec![ParallelAggregate::Sum(0), ParallelAggregate::CountStar],
+                vec![Some(crate::parallel_aggregate::OrderedSum::Sum), None],
+            )
         };
         parallel_scan_plan(
             cursor,
@@ -11102,6 +11109,7 @@ fn codegen_select_count_star_plus_sum(
             out_regs,
             vec![column],
             aggregates,
+            ordered_sums,
         )
     });
     b.emit_op(
@@ -29611,7 +29619,7 @@ fn parallel_aggregate_plan(
     open_addr: usize,
     out_regs: i32,
 ) -> Option<crate::parallel_aggregate::ParallelAggregatePlan> {
-    use crate::parallel_aggregate::{ParallelAggregate, ScanColumn};
+    use crate::parallel_aggregate::{OrderedSum, ParallelAggregate, ScanColumn};
 
     let mut columns: Vec<ScanColumn> = Vec::new();
     let mut slot = |column: ScanColumn| -> usize {
@@ -29621,6 +29629,7 @@ fn parallel_aggregate_plan(
         })
     };
     let mut aggregates = Vec::with_capacity(agg_columns.len());
+    let mut ordered_sums = Vec::with_capacity(agg_columns.len());
     for agg in agg_columns {
         if agg.hidden
             || agg.distinct
@@ -29648,15 +29657,21 @@ fn parallel_aggregate_plan(
             }
             _ => return None,
         };
-        // `parse_aggregate_columns` keeps names upper-cased.
-        aggregates.push(match (agg.name.to_ascii_uppercase().as_str(), column) {
-            ("COUNT", None) => ParallelAggregate::CountStar,
-            ("COUNT", Some(c)) => ParallelAggregate::Count(c),
-            ("SUM", Some(c)) => ParallelAggregate::Sum(c),
-            ("MIN", Some(c)) => ParallelAggregate::Min(c),
-            ("MAX", Some(c)) => ParallelAggregate::Max(c),
+        // `parse_aggregate_columns` keeps names upper-cased. bd-f5922:
+        // `total` and `avg` run only in an ordered plan, as sums of their
+        // column that finish as they do.
+        let (aggregate, ordered_sum) = match (agg.name.to_ascii_uppercase().as_str(), column) {
+            ("COUNT", None) => (ParallelAggregate::CountStar, None),
+            ("COUNT", Some(c)) => (ParallelAggregate::Count(c), None),
+            ("SUM", Some(c)) => (ParallelAggregate::Sum(c), Some(OrderedSum::Sum)),
+            ("MIN", Some(c)) => (ParallelAggregate::Min(c), None),
+            ("MAX", Some(c)) => (ParallelAggregate::Max(c), None),
+            ("TOTAL", Some(c)) => (ParallelAggregate::Sum(c), Some(OrderedSum::Total)),
+            ("AVG", Some(c)) => (ParallelAggregate::Sum(c), Some(OrderedSum::Avg)),
             _ => return None,
-        });
+        };
+        aggregates.push(aggregate);
+        ordered_sums.push(ordered_sum);
     }
     if aggregates.is_empty() {
         return None;
@@ -29671,6 +29686,7 @@ fn parallel_aggregate_plan(
         out_regs,
         columns,
         aggregates,
+        ordered_sums,
     )
 }
 
@@ -29688,22 +29704,32 @@ fn parallel_scan_plan(
     out_regs: i32,
     mut columns: Vec<crate::parallel_aggregate::ScanColumn>,
     aggregates: Vec<crate::parallel_aggregate::ParallelAggregate>,
+    ordered_sums: Vec<Option<crate::parallel_aggregate::OrderedSum>>,
 ) -> Option<crate::parallel_aggregate::ParallelAggregatePlan> {
+    use crate::parallel_aggregate::{OrderedSum, ParallelAggregate, ScanColumn};
+
     if table.without_rowid || table.columns.iter().any(|col| col.generated_expr.is_some()) {
         return None;
     }
-    // A column declared REAL reads every stored number as a float (the
-    // engine's `real_columns` flag is this affinity), and the threads give a
-    // float `sum` back to the serial loop, since its value depends on the
-    // order of the additions. Such a plan would start threads only to decline.
-    if aggregates.iter().any(|aggregate| {
-        matches!(aggregate, crate::parallel_aggregate::ParallelAggregate::Sum(column)
-            if matches!(columns.get(*column),
-                Some(crate::parallel_aggregate::ScanColumn::Declared(idx))
-                    if table.columns.get(*idx).is_some_and(|col| col.affinity == 'E')))
-    }) {
-        return None;
-    }
+    // A float sum depends on the order of its additions, which merged runs
+    // from threads would change. `total` and `avg` add floats whatever their
+    // input, and a column declared REAL reads every stored number as a float
+    // (the engine's `real_columns` flag is this affinity), so a plan holding
+    // either, or a `sum` of such a column, folds its rows in rowid order on
+    // the calling thread (bd-f5922). Any other `sum` declines back to the
+    // serial loop if the threads meet a value it does not add exactly.
+    let ordered = ordered_sums
+        .iter()
+        .zip(&aggregates)
+        .any(|(ordered_sum, aggregate)| match (ordered_sum, aggregate) {
+            (Some(OrderedSum::Total | OrderedSum::Avg), _) => true,
+            (Some(OrderedSum::Sum), ParallelAggregate::Sum(column)) => matches!(
+                columns.get(*column),
+                Some(ScanColumn::Declared(idx))
+                    if table.columns.get(*idx).is_some_and(|col| col.affinity == 'E')
+            ),
+            _ => false,
+        });
     let scan = ScanCtx {
         cursor,
         table,
@@ -29731,6 +29757,7 @@ fn parallel_scan_plan(
         columns,
         aggregates,
         filter,
+        ordered_sums: if ordered { ordered_sums } else { Vec::new() },
     })
 }
 
@@ -73962,11 +73989,24 @@ mod tests {
             let result = &prog.ops()[plan.result_addr];
             assert_eq!(result.opcode, Opcode::ResultRow, "`{sql}`");
             assert_eq!(result.p1, plan.out_reg, "`{sql}`");
+            assert!(!plan.is_ordered(), "`{sql}` may run on threads");
         }
+        // bd-f5922: an aggregate whose value depends on the order of its
+        // additions gets a plan that folds every row in rowid order on one
+        // thread, never runs merged from threads.
         for sql in [
-            // Order-dependent or unsupported aggregates and arguments.
             "SELECT avg(a) FROM t WHERE a > 1",
             "SELECT total(a) FROM t WHERE a > 1",
+            "SELECT count(*), total(a), max(b) FROM t",
+        ] {
+            let prog = program(sql);
+            let plan = prog
+                .parallel_aggregate()
+                .unwrap_or_else(|| panic!("no ordered plan for `{sql}`"));
+            assert!(plan.is_ordered(), "`{sql}` must fold in rowid order");
+        }
+        for sql in [
+            // Unsupported aggregates and arguments.
             "SELECT group_concat(b) FROM t WHERE a > 1",
             "SELECT sum(a + 1) FROM t WHERE a > 1",
             "SELECT count(DISTINCT a) FROM t WHERE a > 1",

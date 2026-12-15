@@ -19,6 +19,12 @@
 //! threads cannot parse (the serial path then reports it), a database whose
 //! text is not UTF-8.
 //!
+//! A plan whose result depends on the order of its additions anyway (`total`,
+//! `avg`, a `sum` of a REAL column) is ordered (bd-f5922): it folds every row
+//! of the snapshot in rowid order on the calling thread, through the serial
+//! loop's own `SumState`, so its answer is the serial loop's while it skips
+//! the bytecode interpreter's per-row work.
+//!
 //! The same walk runs `SELECT cols FROM t [WHERE ...] ORDER BY keys LIMIT n`
 //! (bd-w4pr1.13.11.1) when codegen attaches a [`ParallelTopNPlan`]: each run
 //! of subtrees keeps the `n` rows the program's bounded sorter would keep
@@ -46,10 +52,11 @@ use hashbrown::hash_map::Entry;
 
 use fsqlite_btree::cell::{self, BtreePageType, CellRef};
 use fsqlite_btree::snapshot_walk::{
-    LeafPage, ParallelWalk, WalkOutcome, run_parts, split_subtrees,
+    LeafPage, ParallelWalk, WalkOutcome, run_parts, split_subtrees, walk_leaves_on_this_thread,
 };
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::ScalarFunction;
+use fsqlite_func::agg_builtins::SumState;
 use fsqlite_func::builtins::LengthFunc;
 use fsqlite_pager::{SnapshotPageBuf, SnapshotPageReader};
 use fsqlite_types::limits::BTREE_MAX_DEPTH;
@@ -83,6 +90,15 @@ pub enum ParallelAggregate {
     Sum(usize),
     Min(usize),
     Max(usize),
+}
+
+/// What an ordered plan's `sum` over a column gives
+/// ([`ParallelAggregatePlan::ordered_sums`], bd-f5922).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderedSum {
+    Sum,
+    Total,
+    Avg,
 }
 
 /// A comparison operator of the WHERE.
@@ -144,6 +160,22 @@ pub struct ParallelAggregatePlan {
     /// The result columns, in order.
     pub aggregates: Vec<ParallelAggregate>,
     pub filter: Option<ScanPredicate>,
+    /// Empty, or one entry per aggregate when one of them depends on the
+    /// order of its rows (a `sum` of a REAL column, `total`, `avg`: their
+    /// float additions round). Such a plan is ordered (bd-f5922): it folds
+    /// every row in rowid order on the calling thread instead of merging runs
+    /// from threads, and the `ParallelAggregate::Sum(column)` at an entry
+    /// that names an [`OrderedSum`] gives that result through the serial
+    /// loop's own accumulator.
+    pub ordered_sums: Vec<Option<OrderedSum>>,
+}
+
+impl ParallelAggregatePlan {
+    /// Whether the plan is ordered ([`Self::ordered_sums`]).
+    #[must_use]
+    pub fn is_ordered(&self) -> bool {
+        !self.ordered_sums.is_empty()
+    }
 }
 
 /// What codegen proved about one `SELECT ... FROM t [WHERE ...] ORDER BY ...
@@ -283,6 +315,47 @@ enum AggState {
     },
     Min(Option<SqliteValue>),
     Max(Option<SqliteValue>),
+}
+
+/// Accumulator of one aggregate of an ordered plan (bd-f5922): its `sum`,
+/// `total` or `avg` in the serial loop's own accumulator, fed the same values
+/// in the same order, with how many it counted (`avg`'s divisor); any other
+/// aggregate as an unordered plan keeps it. A type of its own, so the
+/// unordered plans' leaf loop keeps its code: with a variant in [`AggState`]
+/// it cost them 6 to 23 instructions a row.
+#[derive(Debug, Clone)]
+enum OrderedState {
+    Plain(AggState),
+    Sum {
+        kind: OrderedSum,
+        sum: SumState,
+        count: i64,
+    },
+}
+
+impl OrderedState {
+    fn new(agg: ParallelAggregate, ordered_sum: Option<OrderedSum>) -> Self {
+        match ordered_sum {
+            Some(kind) => Self::Sum {
+                kind,
+                sum: SumState::new(),
+                count: 0,
+            },
+            None => Self::Plain(AggState::new(agg)),
+        }
+    }
+
+    /// The value `AggFinal` would have produced for these rows.
+    fn finish(self) -> Result<SqliteValue> {
+        match self {
+            Self::Plain(state) => state.finish(),
+            Self::Sum { kind, sum, count } => Ok(match kind {
+                OrderedSum::Sum => sum.sum_result()?,
+                OrderedSum::Total => sum.total_result(),
+                OrderedSum::Avg => sum.avg_result(count),
+            }),
+        }
+    }
 }
 
 impl AggState {
@@ -440,7 +513,8 @@ impl RowScratch {
     }
 }
 
-/// Run `plan` over the table b-tree rooted at `root` on `workers` threads.
+/// Run `plan` over the table b-tree rooted at `root` on `workers` threads, or,
+/// for an ordered plan, on the calling thread in rowid order.
 /// `Ok(None)`: the plan declined or `stop` stopped it; run the serial loop.
 pub fn run_parallel_aggregate(
     plan: &ParallelAggregatePlan,
@@ -451,6 +525,9 @@ pub fn run_parallel_aggregate(
     workers: usize,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Vec<SqliteValue>>> {
+    if plan.is_ordered() {
+        return run_ordered_aggregate(plan, shape, reader, root, usable_size, stop);
+    }
     let split = split_subtrees(reader, root, usable_size, workers.saturating_mul(4))?;
     let walk = ParallelWalk {
         reader,
@@ -473,6 +550,41 @@ pub fn run_parallel_aggregate(
         return Ok(None);
     };
     finish_runs(runs.into_iter().map(|(states, _)| states))
+}
+
+/// [`run_parallel_aggregate`] for an ordered plan (bd-f5922): every row of
+/// the snapshot in rowid order on the calling thread, one accumulator each.
+fn run_ordered_aggregate(
+    plan: &ParallelAggregatePlan,
+    shape: &TableShape,
+    reader: &SnapshotPageReader,
+    root: PageNumber,
+    usable_size: u32,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<SqliteValue>>> {
+    let sources: Vec<ColumnSource> = plan
+        .columns
+        .iter()
+        .map(|&column| ColumnSource::resolve(column, shape))
+        .collect();
+    let mut scratch = RowScratch::new(&sources, reader);
+    let mut states: Vec<OrderedState> = plan
+        .aggregates
+        .iter()
+        .zip(&plan.ordered_sums)
+        .map(|(&agg, &ordered_sum)| OrderedState::new(agg, ordered_sum))
+        .collect();
+    let walked = walk_leaves_on_this_thread(reader, root, usable_size, stop, &mut |leaf| {
+        scan_leaf_ordered(plan, shape, reader, usable_size, &mut scratch, &mut states, leaf)
+    })?;
+    if !walked {
+        return Ok(None);
+    }
+    states
+        .into_iter()
+        .map(OrderedState::finish)
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
 }
 
 /// The values `AggFinal` would have produced from the runs' accumulators,
@@ -1254,6 +1366,24 @@ fn scan_leaf(
     })
 }
 
+/// [`scan_leaf`] for an ordered plan (bd-f5922). A function of its own, so
+/// [`scan_leaf`] stays small enough to inline into the threads' walk: with
+/// both loops in it, it did not, which cost the unordered plans 6
+/// instructions a row.
+fn scan_leaf_ordered(
+    plan: &ParallelAggregatePlan,
+    shape: &TableShape,
+    reader: &SnapshotPageReader,
+    usable_size: u32,
+    scratch: &mut RowScratch,
+    states: &mut [OrderedState],
+    leaf: LeafPage<'_>,
+) -> Result<bool> {
+    for_each_leaf_row(plan.filter.as_ref(), shape, reader, usable_size, scratch, leaf, |row| {
+        fold_ordered_row(&plan.aggregates, states, row)
+    })
+}
+
 /// Each row of the table leaf `leaf` that `filter` keeps, as a [`Row`] whose
 /// columns decode on first use. `visit` returns `Ok(false)` to decline the
 /// walk, and so does this.
@@ -1491,6 +1621,50 @@ fn fold_row(
     Ok(true)
 }
 
+/// [`fold_row`] for an ordered plan (bd-f5922): each `sum`, `total` and
+/// `avg` adds the value the serial `Column` reads through the serial loop's
+/// own accumulator, the rows arriving in rowid order; `count`, `min` and
+/// `max` fold as [`fold_row`] folds them. A loop of its own, so the
+/// unordered plans' leaf loop keeps its code (folded into it, the ordered
+/// arm cost them 8 instructions a row).
+#[inline]
+fn fold_ordered_row(
+    aggregates: &[ParallelAggregate],
+    states: &mut [OrderedState],
+    row: &mut impl PlanCells,
+) -> Result<bool> {
+    for (state, agg) in states.iter_mut().zip(aggregates) {
+        match (state, *agg) {
+            (OrderedState::Sum { sum, count, .. }, ParallelAggregate::Sum(column)) => {
+                let counted = match row.cell(column)? {
+                    ColumnCell::Null => false,
+                    ColumnCell::Int(v) => sum.add_value(&SqliteValue::Integer(v)),
+                    ColumnCell::Float(v) => sum.add_value(&SqliteValue::Float(v)),
+                    cell @ ColumnCell::Wide => {
+                        row.with_value(column, cell, |value| sum.add_value(value))
+                    }
+                };
+                if counted {
+                    *count += 1;
+                }
+            }
+            (OrderedState::Plain(state), agg) => {
+                if !fold_row(
+                    std::slice::from_ref(&agg),
+                    std::slice::from_mut(state),
+                    row,
+                )? {
+                    return Ok(false);
+                }
+            }
+            (OrderedState::Sum { .. }, _) => {
+                unreachable!("an ordered sum's aggregate is a sum of its column")
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Copy a payload that continues on overflow pages into `payload`.
 fn reassemble_payload(
     reader: &SnapshotPageReader,
@@ -1563,7 +1737,12 @@ impl Row<'_> {
     }
 
     /// `f` of plan column `column`'s value, `cell` being its cell: a scalar's
-    /// value is built here, a wide one's is borrowed from its slot.
+    /// value is built here, a wide one's is borrowed from its slot. Forced
+    /// inline: once the ordered plans' fold (bd-f5922) instantiated it again,
+    /// LLVM kept the min / max instantiation a call, which cost the unordered
+    /// plans' leaf loop 6 to 23 instructions a row.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn with_value<R>(&self, column: usize, cell: ColumnCell, f: impl FnOnce(&SqliteValue) -> R) -> R {
         match cell {
             ColumnCell::Null => f(&SqliteValue::Null),

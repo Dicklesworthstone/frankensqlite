@@ -12863,6 +12863,10 @@ pub struct VdbeEngine {
     /// a scan read that snapshot on that many threads. Set per statement by
     /// the connection.
     parallel_workers: usize,
+    /// The `OpenRead` address of the running program's ordered aggregate
+    /// plan (bd-f5922), which runs at one worker: the hot loop's synchronous
+    /// `OpenRead` leaves that one to the arm that tries the plan.
+    ordered_aggregate_open_addr: Option<usize>,
     /// Inner-table pages the threads of one parallel join aggregate may keep
     /// for the statement (bd-w4pr1.13.11.3): the connection's page-cache
     /// budget. Set with `parallel_workers`.
@@ -14341,6 +14345,7 @@ impl VdbeEngine {
             trace_opcodes: opcode_trace_enabled(),
             collect_vdbe_metrics: false,
             parallel_workers: 0,
+            ordered_aggregate_open_addr: None,
             parallel_cache_pages: 0,
             temp_store_runtime: TempStoreRuntime::default(),
             ephemeral_roots_by_cursor: HashMap::new(),
@@ -14654,6 +14659,16 @@ impl VdbeEngine {
         } else {
             self.insert_rollback_flags &= !Self::INSERT_ROLLBACK_PROGRAM_HAS_IDX_INSERT;
         }
+    }
+
+    /// Note where `program`'s ordered aggregate plan opens its table
+    /// ([`Self::ordered_aggregate_open_addr`]). Both entries that start a
+    /// program, the synchronous attempt and the general loop, call it.
+    fn set_ordered_aggregate_open_addr(&mut self, program: &VdbeProgram) {
+        self.ordered_aggregate_open_addr = program
+            .parallel_aggregate()
+            .filter(|plan| plan.is_ordered())
+            .map(|plan| plan.open_addr);
     }
 
     /// Record provisional insert rollback metadata only when a later opcode
@@ -15274,7 +15289,14 @@ impl VdbeEngine {
         {
             return Ok(None);
         }
-        let Some(reader) = self.parallel_snapshot_reader() else {
+        // An ordered plan reads the snapshot on this thread alone, so one
+        // worker suffices (bd-f5922).
+        let reader = if plan.is_ordered() {
+            self.snapshot_scan_reader()
+        } else {
+            self.parallel_snapshot_reader()
+        };
+        let Some(reader) = reader else {
             return Ok(None);
         };
         let workers = self.parallel_workers;
@@ -19654,6 +19676,7 @@ impl VdbeEngine {
         }
         self.constraint_failure_action = None;
         self.set_program_has_idx_insert(program.has_idx_insert_ops());
+        self.set_ordered_aggregate_open_addr(program);
         self.statement_state_clean = false;
         let shared_table_index_meta = program.shared_table_index_meta();
         if !Arc::ptr_eq(&self.table_index_meta, shared_table_index_meta) {
@@ -19766,6 +19789,7 @@ impl VdbeEngine {
             }
             self.constraint_failure_action = None;
             self.set_program_has_idx_insert(program.has_idx_insert_ops());
+            self.set_ordered_aggregate_open_addr(program);
             self.statement_state_clean = false;
             let shared_table_index_meta = program.shared_table_index_meta();
             if !Arc::ptr_eq(&self.table_index_meta, shared_table_index_meta) {
@@ -20769,10 +20793,13 @@ impl VdbeEngine {
                     self.cursor_root_pages.insert(cursor_id, root_page);
                     self.cursors.remove(&cursor_id);
                     // bd-w4pr1.13.11: the aggregate loop this OpenRead starts
-                    // may run on several threads instead; on success the
-                    // program continues at its ResultRow with the same values.
-                    if self.parallel_workers > 1
-                        && let Some(plan) = program.parallel_aggregate()
+                    // may run on several threads instead, or an ordered one
+                    // on this thread from the snapshot (bd-f5922); on success
+                    // the program continues at its ResultRow with the same
+                    // values.
+                    if let Some(plan) = program.parallel_aggregate()
+                        && (self.parallel_workers > 1
+                            || (plan.is_ordered() && self.parallel_workers > 0))
                         && plan.open_addr == pc
                         && plan.cursor == cursor_id
                         && plan.root_page == root_page
@@ -27216,6 +27243,7 @@ impl VdbeEngine {
                 }
                 Opcode::OpenRead => {
                     if self.parallel_workers <= 1
+                        && self.ordered_aggregate_open_addr != Some(at)
                         && self.try_open_storage_cursor_retained_sync(op, false)
                     {
                         at += 1;

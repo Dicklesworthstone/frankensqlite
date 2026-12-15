@@ -863,6 +863,64 @@ pub fn count_entries_on_this_thread(
     Ok(Some(i64::try_from(total).unwrap_or(i64::MAX)))
 }
 
+/// What the last [`walk_leaves_on_this_thread`] on a thread walked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderedWalkRecord {
+    /// Leaf pages `visit` was given.
+    pub leaves_walked: u64,
+    /// Whether every leaf was visited (`false`: `visit` or `stop` ended it).
+    pub completed: bool,
+}
+
+thread_local! {
+    static LAST_ORDERED_WALK: Cell<Option<OrderedWalkRecord>> = const { Cell::new(None) };
+}
+
+/// Take what the last [`walk_leaves_on_this_thread`] on this thread walked,
+/// leaving `None` (bd-f5922).
+pub fn take_last_ordered_walk() -> Option<OrderedWalkRecord> {
+    LAST_ORDERED_WALK.with(Cell::take)
+}
+
+/// Visit every leaf of the b-tree rooted at `root` in key order on the
+/// calling thread (bd-f5922).
+///
+/// For a fold whose result depends on the order of its rows, such as a float
+/// sum, which a [`ParallelWalk`] would split into runs. Each page is read into
+/// one reused buffer, as [`ParallelWalk`]'s threads read theirs. `Ok(false)`
+/// when `visit` declined or `stop` ended the walk.
+pub fn walk_leaves_on_this_thread(
+    reader: &SnapshotPageReader,
+    root: PageNumber,
+    usable_size: u32,
+    stop: &(dyn Fn() -> bool + Sync),
+    visit: &mut dyn FnMut(LeafPage<'_>) -> Result<bool>,
+) -> Result<bool> {
+    let mut buf = reader.new_buffer();
+    let mut stack = Vec::new();
+    let mut leaves_walked = 0_u64;
+    let walked = walk_subtree(
+        reader,
+        &mut buf,
+        &mut stack,
+        root,
+        usable_size,
+        stop,
+        &mut |leaf| {
+            leaves_walked += 1;
+            visit(leaf)
+        },
+    );
+    let completed = matches!(walked, Ok(Some(_)));
+    LAST_ORDERED_WALK.with(|last| {
+        last.set(Some(OrderedWalkRecord {
+            leaves_walked,
+            completed,
+        }));
+    });
+    walked.map(|walked| walked.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
