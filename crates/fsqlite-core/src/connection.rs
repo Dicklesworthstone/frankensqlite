@@ -269166,6 +269166,10 @@ mod tests {
         use super::PREPARED_DISPATCH_ENTRIES;
 
         asupersync::test_utils::run_test(|| async {
+            // run_test installs its own subscriber based on RUST_LOG.
+            let _quiet =
+                tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+            assert!(!tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG));
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("direct-splits.db");
             let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
@@ -269176,12 +269180,20 @@ mod tests {
             let sql = "INSERT INTO t(k, v) VALUES(?1, ?2)";
             let stmt = conn.prepare(sql).await.unwrap();
             let count = 513_i64;
-            let payload = |n: i64| format!("row {n:04} λ {}", "x".repeat(usize::from(n % 17 == 0) * 512));
+            let payload = |n: i64| {
+                format!(
+                    "row {n:04} λ {}",
+                    "x".repeat(usize::from(n % 17 == 0) * 512)
+                )
+            };
             conn.execute("BEGIN").await.unwrap();
             let (hits, renewals) = conn.stmt_microbatch_counters();
             let entries = PREPARED_DISPATCH_ENTRIES.get();
             for n in 1..=count {
-                let params = [SqliteValue::Integer(n * 13), SqliteValue::Text(payload(n).into())];
+                let params = [
+                    SqliteValue::Integer(n * 13),
+                    SqliteValue::Text(payload(n).into()),
+                ];
                 assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
                 assert_eq!(conn.last_insert_rowid(), n);
                 assert_eq!(conn.last_change_count(), 1);
@@ -269189,7 +269201,10 @@ mod tests {
             let dispatches = PREPARED_DISPATCH_ENTRIES.get() - entries;
             let (after_hits, after_renewals) = conn.stmt_microbatch_counters();
             assert!(after_hits > hits && after_renewals > renewals);
-            assert_eq!(after_hits - hits + after_renewals - renewals, count.cast_unsigned());
+            assert_eq!(
+                after_hits - hits + after_renewals - renewals,
+                count.cast_unsigned()
+            );
             assert_eq!(conn.total_change_count(), usize::try_from(count).unwrap());
             conn.execute("COMMIT").await.unwrap();
 
@@ -269218,9 +269233,55 @@ mod tests {
             assert_eq!(last.get::<_, i64>(1).unwrap(), -1);
             assert_eq!(last.get::<_, Option<String>>(2).unwrap(), None);
             assert!(rows.next().unwrap().is_none());
-            let integrity: String = stock.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(integrity, "ok");
             assert_eq!(dispatches, 0, "re-entered the general prepared dispatcher");
+        });
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_direct_insert_preserves_traced_dispatch() {
+        use super::PREPARED_DISPATCH_ENTRIES;
+
+        asupersync::test_utils::run_test(|| async {
+            let _trace = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(std::io::sink)
+                    .finish(),
+            );
+            assert!(tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("traced-insert.db");
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            conn.execute("PRAGMA journal_mode=WAL").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k, v TEXT)")
+                .await
+                .unwrap();
+            let stmt = conn
+                .prepare("INSERT INTO t(k, v) VALUES(?1, ?2)")
+                .await
+                .unwrap();
+            conn.execute("BEGIN").await.unwrap();
+            let entries = PREPARED_DISPATCH_ENTRIES.get();
+            let params = [SqliteValue::Integer(13), SqliteValue::Text("λ".into())];
+            for _ in 0..2 {
+                assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
+            }
+            assert_eq!(PREPARED_DISPATCH_ENTRIES.get(), entries + 2);
+            conn.execute("COMMIT").await.unwrap();
+            drop(stmt);
+            conn.close().await.unwrap();
+            let stock = rusqlite::Connection::open(path).unwrap();
+            let count: i64 = stock
+                .query_row("SELECT count(*) FROM t WHERE k=13 AND v='λ'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 2);
         });
     }
 
