@@ -185,6 +185,7 @@ blake3 = "1.8"
 crossbeam-epoch = "0.9"
 crossbeam-deque = "0.8"
 sha2 = "0.11"
+signal-hook = "0.4.6"
 nix = { version = "0.32", default-features = false, features = ["fs", "process", "signal", "socket", "uio", "user"] }
 libc = "0.2"
 # Safe wrappers for Windows console calls (the shell's colour prompt, GH#532).

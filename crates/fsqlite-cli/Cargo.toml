@@ -38,6 +38,7 @@ fsqlite-error = { workspace = true }
 fsqlite-core = { workspace = true }
 fsqlite-parser = { workspace = true }
 fsqlite-types = { workspace = true }
+ftui = { workspace = true, features = ["crossterm"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The CLI is the top-level consumer, so it is the component that owns the async
@@ -49,6 +50,7 @@ asupersync = { workspace = true }
 # `.timer on` reports user/sys CPU via getrusage, as the stock shell does;
 # `nix` keeps the FFI outside this workspace, which forbids `unsafe_code`.
 nix = { workspace = true, features = ["resource"] }
+signal-hook = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # GH#532: a Windows console interprets the prompt's ANSI colours only after

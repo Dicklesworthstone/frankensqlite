@@ -26,6 +26,7 @@ use fsqlite_core::decode_proofs::{
 };
 use fsqlite_parser::lexer::Lexer;
 use fsqlite_parser::{Parser, TokenKind};
+use fsqlite_types::cx::{CancelReason, Cx};
 use fsqlite_types::value::format_sqlite_float_g;
 use serde::Deserialize;
 
@@ -71,18 +72,26 @@ struct VerifyProofInput {
     decode_success_slack: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ShellOptions {
-    show_prompts: bool,
+#[derive(Clone, Copy)]
+enum ShellInput<'a> {
+    /// An interactive .read inherits the caller's cancellation scope.
+    Script(Option<&'a Cx>),
+    Prompt,
+    Editor,
+}
+
+#[derive(Clone, Copy)]
+struct ShellOptions<'a> {
+    input: ShellInput<'a>,
     colorize_prompts: bool,
     fail_on_error: bool,
 }
 
-impl ShellOptions {
+impl<'a> ShellOptions<'a> {
     #[cfg(test)]
     const fn interactive() -> Self {
         Self {
-            show_prompts: true,
+            input: ShellInput::Prompt,
             colorize_prompts: false,
             fail_on_error: false,
         }
@@ -90,26 +99,24 @@ impl ShellOptions {
 
     const fn batch() -> Self {
         Self {
-            show_prompts: false,
+            input: ShellInput::Script(None),
             colorize_prompts: false,
             fail_on_error: true,
         }
     }
 
-    #[allow(clippy::unused_self)] // signature parallels nested_script for symmetry
-    const fn forced_batch(self) -> Self {
-        Self {
-            show_prompts: false,
-            colorize_prompts: false,
-            fail_on_error: true,
-        }
-    }
-
-    const fn nested_script(self) -> Self {
-        Self {
-            show_prompts: false,
+    const fn nested_script(self, operation: Option<&Cx>) -> ShellOptions<'_> {
+        ShellOptions {
+            input: ShellInput::Script(operation),
             colorize_prompts: self.colorize_prompts,
             fail_on_error: self.fail_on_error,
+        }
+    }
+
+    const fn script_operation(self) -> Option<&'a Cx> {
+        match self.input {
+            ShellInput::Script(operation) => operation,
+            ShellInput::Editor | ShellInput::Prompt => None,
         }
     }
 }
@@ -603,7 +610,13 @@ fn shell_process() -> i32 {
     let interactive_output = stdout.is_terminal();
     let mut stderr = io::stderr();
     let shell_options = ShellOptions {
-        show_prompts: interactive_input && interactive_output,
+        input: if !interactive_input || !interactive_output {
+            ShellInput::Script(None)
+        } else if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+            ShellInput::Prompt
+        } else {
+            ShellInput::Editor
+        },
         colorize_prompts: ansi_colors_enabled(
             interactive_output,
             std::env::var_os("NO_COLOR").as_deref(),
@@ -735,7 +748,7 @@ async fn run_with_shell_options<I, R, W, E>(
     input: &mut R,
     out: &mut W,
     err: &mut E,
-    shell_options: ShellOptions,
+    shell_options: ShellOptions<'_>,
 ) -> i32
 where
     I: IntoIterator<Item = OsString>,
@@ -777,7 +790,7 @@ where
     }
 
     let shell_options = if options.force_batch {
-        shell_options.forced_batch()
+        ShellOptions::batch()
     } else {
         shell_options
     };
@@ -820,7 +833,7 @@ where
                 &mut output_options,
                 out,
                 err,
-                shell_options.nested_script(),
+                shell_options.nested_script(None),
             )
             .await
             else {
@@ -1208,7 +1221,7 @@ async fn run_repl<R, W, E>(
     input: &mut R,
     out: &mut W,
     err: &mut E,
-    shell_options: ShellOptions,
+    shell_options: ShellOptions<'_>,
 ) -> i32
 where
     R: BufRead,
@@ -1241,7 +1254,7 @@ fn execute_script_file<'a, W, E>(
     output_options: &'a mut OutputOptions,
     out: &'a mut W,
     err: &'a mut E,
-    shell_options: ShellOptions,
+    shell_options: ShellOptions<'a>,
 ) -> Pin<Box<dyn Future<Output = Option<ShellOutcome>> + 'a>>
 where
     W: Write,
@@ -1269,6 +1282,271 @@ where
     })
 }
 
+/// The shell drives SQL on a current-thread runtime. A CPU-bound statement
+/// may not yield to another task on that runtime. One scoped signal listener
+/// can ask the running operation to stop even while it owns the thread.
+#[cfg(unix)]
+struct QueryInterrupt {
+    current: std::sync::Arc<std::sync::Mutex<Option<fsqlite_types::cx::LocalCancelRelay>>>,
+    handle: signal_hook::iterator::Handle,
+    listener: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl QueryInterrupt {
+    fn listen() -> io::Result<Self> {
+        use fsqlite_types::cx::LocalCancelRelay;
+        use std::sync::{Arc, Mutex};
+        let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT])?;
+        let handle = signals.handle();
+        let current = Arc::new(Mutex::new(None::<LocalCancelRelay>));
+        let slot = Arc::clone(&current);
+        let listener = std::thread::Builder::new()
+            .name("fsqlite-shell-interrupt".to_owned())
+            .spawn(move || {
+                for _ in signals.forever() {
+                    let relay = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(relay) = relay {
+                        let _ = relay.cancel_local(CancelReason::UserInterrupt);
+                    }
+                }
+            })?;
+        Ok(Self {
+            current,
+            handle,
+            listener: Some(listener),
+        })
+    }
+
+    fn arm(&self, connection: &Connection) -> Cx {
+        // A weak relay targets just this operation, never the connection root.
+        let (operation, relay) = connection.root_cx().create_child_with_local_cancel_relay();
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(relay);
+        operation
+    }
+}
+
+#[cfg(unix)]
+impl Drop for QueryInterrupt {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+    }
+}
+
+/// History belongs to one interactive REPL. Scripts and batch sessions never
+/// open a terminal or contribute commands to it.
+#[derive(Default)]
+struct LineEditor {
+    history: std::collections::VecDeque<String>,
+}
+
+impl LineEditor {
+    const HISTORY_LIMIT: usize = 200;
+
+    fn remember(&mut self, line: &str) {
+        if line.is_empty()
+            || line.starts_with(char::is_whitespace)
+            || self.history.back().is_some_and(|previous| previous == line)
+        {
+            return;
+        }
+        if self.history.len() == Self::HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(line.to_owned());
+    }
+
+    async fn complete(connection: &Connection, line: &mut String, cursor: &mut usize) {
+        let start = line[..*cursor]
+            .char_indices()
+            .rev()
+            .find(|&(_, ch)| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')))
+            .map_or(0, |(i, ch)| i + ch.len_utf8());
+        let prefix = &line[start..*cursor];
+        if prefix.is_empty() {
+            return;
+        }
+        let matches = |name: &str| {
+            name.get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        };
+        // Only Tab consults the catalog. Re-read after DDL, rollback and
+        // .open without interpolating the typed fragment into a query.
+        let mut choices: Vec<_> = SQLITE_KEYWORDS
+            .iter()
+            .filter(|name| matches(name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        for sql in [
+            "SELECT name FROM sqlite_schema WHERE type IN ('table','view')",
+            "SELECT name FROM sqlite_temp_schema WHERE type IN ('table','view')",
+        ] {
+            if let Ok(rows) = connection.query(sql).await {
+                choices.extend(
+                    rows.iter()
+                        .filter_map(|row| row.get(0).and_then(SqliteValue::as_text))
+                        .filter(|name| matches(name) && !name.contains(char::is_control))
+                        .map(quote_shell_identifier_str),
+                );
+            }
+        }
+        choices.sort_unstable();
+        choices.dedup();
+        if let [choice] = choices.as_slice() {
+            line.replace_range(start..*cursor, choice);
+            *cursor = start + choice.len();
+        }
+    }
+
+    async fn read_line(
+        &mut self,
+        connection: &Connection,
+        line: &mut String,
+        prompt: &str,
+        plain_prompt: &str,
+        color: bool,
+        out: &mut impl Write,
+    ) -> io::Result<usize> {
+        use ftui::{Event, KeyCode, KeyEventKind, Modifiers};
+        // Limit raw mode to input. Drop the session before SQL execution,
+        // nested scripts, EOF, errors and interrupted input.
+        let terminal = ftui::TerminalSession::new(ftui::SessionOptions {
+            bracketed_paste: true,
+            ..ftui::SessionOptions::default()
+        })?;
+        let mut width = usize::from(terminal.size()?.0);
+        let mut cursor = 0;
+        let mut draft = String::new();
+        let mut position = self.history.len();
+        loop {
+            draw_input_line(out, prompt, plain_prompt, line, cursor, width, color)?;
+            let key = match terminal.read_event()? {
+                Some(Event::Key(key)) if key.kind != KeyEventKind::Release => key,
+                Some(Event::Resize { width: cols, .. }) => {
+                    width = usize::from(cols);
+                    continue;
+                }
+                Some(Event::Paste(paste)) => {
+                    let mut text = paste.text.replace("\r\n", "\n").replace('\r', "\n");
+                    text.retain(|c| !c.is_control() || matches!(c, '\t' | '\n'));
+                    line.insert_str(cursor, &text);
+                    cursor += text.len();
+                    continue;
+                }
+                _ => continue,
+            };
+            let ctrl = key.modifiers.contains(Modifiers::CTRL);
+            let previous = || {
+                line[..cursor]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(i, _)| i)
+            };
+            let next = || cursor + line[cursor..].chars().next().map_or(0, char::len_utf8);
+            match key.code {
+                KeyCode::Char('c') if ctrl => return Err(ErrorKind::Interrupted.into()),
+                KeyCode::Char('d') if ctrl && line.is_empty() => {
+                    write!(out, "\r\n")?;
+                    return Ok(0);
+                }
+                KeyCode::Enter => {
+                    write!(out, "\r\n")?;
+                    self.remember(line);
+                    line.push('\n');
+                    return Ok(line.len());
+                }
+                KeyCode::Tab => Self::complete(connection, line, &mut cursor).await,
+                KeyCode::Up | KeyCode::Down => {
+                    if position == self.history.len() {
+                        draft.clone_from(line);
+                    }
+                    position = if key.code == KeyCode::Up {
+                        position.saturating_sub(1)
+                    } else {
+                        (position + 1).min(self.history.len())
+                    };
+                    line.clone_from(self.history.get(position).unwrap_or(&draft));
+                    cursor = line.len();
+                }
+                KeyCode::Home => cursor = 0,
+                KeyCode::End => cursor = line.len(),
+                KeyCode::Left => cursor = previous(),
+                KeyCode::Right => cursor = next(),
+                KeyCode::Backspace => {
+                    let start = previous();
+                    line.replace_range(start..cursor, "");
+                    cursor = start;
+                }
+                KeyCode::Delete => line.replace_range(cursor..next(), ""),
+                KeyCode::Char('d') if ctrl => line.replace_range(cursor..next(), ""),
+                KeyCode::Char('a') if ctrl => cursor = 0,
+                KeyCode::Char('e') if ctrl => cursor = line.len(),
+                KeyCode::Char('u') if ctrl => {
+                    line.replace_range(..cursor, "");
+                    cursor = 0;
+                }
+                KeyCode::Char('k') if ctrl => line.truncate(cursor),
+                KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
+                    line.insert(cursor, ch);
+                    cursor += ch.len_utf8();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Reserve the last cell to avoid autowrap. Keep pasted SQL newlines in
+/// the buffer but display them as spaces while editing one physical line.
+fn draw_input_line(
+    out: &mut impl Write,
+    prompt: &str,
+    plain_prompt: &str,
+    line: &str,
+    cursor: usize,
+    width: usize,
+    color: bool,
+) -> io::Result<()> {
+    use ftui::text::{display_width, grapheme_width, graphemes};
+    let prompt_width = display_width(plain_prompt);
+    let (prompt, prefix) = if prompt_width + 4 < width {
+        (prompt, prompt_width)
+    } else if width > 3 {
+        ("> ", 2)
+    } else {
+        ("", 0)
+    };
+    let room = width.saturating_sub(prefix + 1);
+    let display = line.replace(['\t', '\n'], " ");
+    let mut before = display_width(&display[..cursor]);
+    let mut start = 0;
+    for g in graphemes(&display[..cursor]) {
+        if before <= room {
+            break;
+        }
+        before = before.saturating_sub(grapheme_width(g));
+        start += g.len();
+    }
+    let (visible, _) = ftui::text::truncate_to_width_with_info(&display[start..], room);
+    write!(out, "\r\x1b[2K{prompt}")?;
+    if color {
+        write!(out, "{}", highlight_sql(visible))?;
+    } else {
+        write!(out, "{visible}")?;
+    }
+    write!(out, "\r\x1b[{}G", prefix + before + 1)?;
+    out.flush()
+}
+
 async fn run_shell<R, W, E>(
     connection: &mut Connection,
     current_db_path: &mut String,
@@ -1276,7 +1554,7 @@ async fn run_shell<R, W, E>(
     input: &mut R,
     out: &mut W,
     err: &mut E,
-    shell_options: ShellOptions,
+    shell_options: ShellOptions<'_>,
 ) -> Option<ShellOutcome>
 where
     R: BufRead,
@@ -1286,16 +1564,30 @@ where
     let mut pending_sql = String::new();
     let mut line_buffer = String::new();
     let mut had_error = false;
+    let mut editor = matches!(shell_options.input, ShellInput::Editor).then(LineEditor::default);
+    let script_operation = shell_options.script_operation();
+    #[cfg(unix)]
+    let interrupt = match editor.is_some().then(QueryInterrupt::listen).transpose() {
+        Ok(listener) => listener,
+        Err(error) => {
+            let _ = writeln!(err, "error: cannot listen for interrupts: {error}");
+            return None;
+        }
+    };
 
     loop {
-        if shell_options.show_prompts {
+        if script_operation.and_then(Cx::cancel_reason) == Some(CancelReason::UserInterrupt) {
+            // Never execute the rest of a script after an interrupted query.
+            return None;
+        }
+        if matches!(shell_options.input, ShellInput::Prompt) {
             let prompt = render_prompt(current_db_path, &pending_sql, shell_options);
             if write!(out, "{prompt}").and_then(|()| out.flush()).is_err() {
                 return None;
             }
         }
 
-        if pending_sql.is_empty() {
+        if pending_sql.is_empty() && editor.is_none() && script_operation.is_none() {
             // Zero-copy single-line fast path (`bd-ih8ak` Lever 5 v12): borrow
             // complete `\n`-terminated UTF-8 SQL lines straight from `BufRead`
             // without clearing, copying into, or re-validating `line_buffer`.
@@ -1332,6 +1624,7 @@ where
                                     {
                                         execute_lone_statement(
                                             connection,
+                                            None,
                                             trimmed,
                                             trimmed,
                                             output_options,
@@ -1340,8 +1633,15 @@ where
                                         )
                                         .await
                                     } else {
-                                        execute_sql(connection, trimmed, output_options, out, err)
-                                            .await
+                                        execute_sql(
+                                            connection,
+                                            None,
+                                            trimmed,
+                                            output_options,
+                                            out,
+                                            err,
+                                        )
+                                        .await
                                     };
                                     had_error |= !ran;
                                 } else {
@@ -1373,7 +1673,30 @@ where
         }
 
         line_buffer.clear();
-        let bytes_read = match input.read_line(&mut line_buffer) {
+        let read = if let Some(editor) = &mut editor {
+            let prompt = render_prompt(current_db_path, &pending_sql, shell_options);
+            let plain = render_prompt(
+                current_db_path,
+                &pending_sql,
+                ShellOptions {
+                    colorize_prompts: false,
+                    ..shell_options
+                },
+            );
+            editor
+                .read_line(
+                    connection,
+                    &mut line_buffer,
+                    &prompt,
+                    &plain,
+                    shell_options.colorize_prompts,
+                    out,
+                )
+                .await
+        } else {
+            input.read_line(&mut line_buffer)
+        };
+        let bytes_read = match read {
             Ok(bytes_read) => bytes_read,
             Err(error) if error.kind() == ErrorKind::Interrupted => {
                 // Keep the shell alive on Ctrl-C style interrupts.
@@ -1387,10 +1710,23 @@ where
             }
         };
 
+        #[cfg(unix)]
+        let operation = interrupt.as_ref().map(|listener| listener.arm(connection));
+        #[cfg(not(unix))]
+        let operation: Option<Cx> = None;
+        let operation = operation.as_ref().or(script_operation);
         if bytes_read == 0 {
             if !pending_sql.trim().is_empty() {
-                had_error |=
-                    !execute_sql(connection, pending_sql.trim(), output_options, out, err).await;
+                let _binding = operation.map(|cx| connection.bind_operation_cx(cx));
+                had_error |= !execute_sql(
+                    connection,
+                    operation,
+                    pending_sql.trim(),
+                    output_options,
+                    out,
+                    err,
+                )
+                .await;
             }
             return Some(ShellOutcome {
                 flow: ShellFlow::Continue,
@@ -1426,7 +1762,7 @@ where
                         output_options,
                         out,
                         err,
-                        shell_options,
+                        shell_options.nested_script(operation),
                         &mut had_error,
                     )
                     .await
@@ -1446,6 +1782,7 @@ where
             }
         }
 
+        let _binding = operation.map(|cx| connection.bind_operation_cx(cx));
         if pending_was_empty {
             let pending = scan_pending_input(line);
             if pending.complete {
@@ -1454,10 +1791,18 @@ where
                 let ran = if pending.lone_plain_statement
                     && !output_uses_column_names(output_options, false)
                 {
-                    execute_lone_statement(connection, trimmed, trimmed, output_options, out, err)
-                        .await
+                    execute_lone_statement(
+                        connection,
+                        operation,
+                        trimmed,
+                        trimmed,
+                        output_options,
+                        out,
+                        err,
+                    )
+                    .await
                 } else {
-                    execute_sql(connection, trimmed, output_options, out, err).await
+                    execute_sql(connection, operation, trimmed, output_options, out, err).await
                 };
                 had_error |= !ran;
             } else {
@@ -1476,9 +1821,10 @@ where
             let ran = if pending.lone_plain_statement
                 && !output_uses_column_names(output_options, false)
             {
-                execute_lone_statement(connection, sql, sql, output_options, out, err).await
+                execute_lone_statement(connection, operation, sql, sql, output_options, out, err)
+                    .await
             } else {
-                execute_sql(connection, sql, output_options, out, err).await
+                execute_sql(connection, operation, sql, output_options, out, err).await
             };
             had_error |= !ran;
             pending_sql.clear();
@@ -1486,7 +1832,11 @@ where
     }
 }
 
-fn render_prompt(current_db_path: &str, pending_sql: &str, shell_options: ShellOptions) -> String {
+fn render_prompt(
+    current_db_path: &str,
+    pending_sql: &str,
+    shell_options: ShellOptions<'_>,
+) -> String {
     let primary_prompt = pending_sql.trim().is_empty();
     let is_default_db = current_db_path == DEFAULT_DB_PATH;
     let label = (!is_default_db).then(|| prompt_db_label(current_db_path));
@@ -1536,8 +1886,22 @@ fn prompt_db_label(current_db_path: &str) -> String {
         .to_owned()
 }
 
+/// Some engine checkpoints return SQLITE_ABORT. Only report an interrupt
+/// when this very operation received Ctrl-C. Preserve ordinary callback
+/// aborts, syntax errors and database failures.
+fn shell_query_error(operation: Option<&Cx>, error: FrankenError) -> FrankenError {
+    if matches!(error, FrankenError::Abort)
+        && operation.and_then(Cx::cancel_reason) == Some(CancelReason::UserInterrupt)
+    {
+        FrankenError::Interrupt
+    } else {
+        error
+    }
+}
+
 async fn execute_sql<W, E>(
     connection: &Connection,
+    operation: Option<&Cx>,
     sql: &str,
     output_options: &OutputOptions,
     out: &mut W,
@@ -1561,8 +1925,16 @@ where
         && let Some(statement_sql) =
             lone_txn_control_statement(sql).or_else(|| lone_plain_statement(sql))
     {
-        return execute_lone_statement(connection, sql, statement_sql, output_options, out, err)
-            .await;
+        return execute_lone_statement(
+            connection,
+            operation,
+            sql,
+            statement_sql,
+            output_options,
+            out,
+            err,
+        )
+        .await;
     }
     let mut parser = Parser::from_sql(sql);
     let mut statement_start = 0;
@@ -1619,6 +1991,7 @@ where
             Ok(true) => {}
             Ok(false) => return false,
             Err(error) => {
+                let error = shell_query_error(operation, error);
                 let _ = writeln!(err, "error: {error}");
                 return false;
             }
@@ -1635,6 +2008,7 @@ where
 /// the batch loop of [`execute_sql`] reports them.
 async fn execute_lone_statement<W, E>(
     connection: &Connection,
+    operation: Option<&Cx>,
     sql: &str,
     statement_sql: &str,
     output_options: &OutputOptions,
@@ -1660,7 +2034,7 @@ where
         Err(error) => {
             let error = match Parser::from_sql(sql).parse_next_statement_with_tail() {
                 Err(parse_error) => Connection::parse_error_to_franken_error(sql, parse_error),
-                Ok(_) => error,
+                Ok(_) => shell_query_error(operation, error),
             };
             let _ = writeln!(err, "error: {error}");
             false
@@ -3152,7 +3526,7 @@ async fn try_execute_dot_command<W, E>(
     output_options: &mut OutputOptions,
     out: &mut W,
     err: &mut E,
-    shell_options: ShellOptions,
+    shell_options: ShellOptions<'_>,
     had_error: &mut bool,
 ) -> DotCommandResult
 where
@@ -3163,7 +3537,15 @@ where
         let result = match ImportSpec::parse(arg, output_options) {
             Ok(spec) => match std::fs::File::open(&spec.path) {
                 Ok(file) => {
-                    import_delimited(connection, &spec, io::BufReader::new(file), out, err).await
+                    import_delimited(
+                        connection,
+                        &spec,
+                        io::BufReader::new(file),
+                        out,
+                        err,
+                        shell_options.script_operation(),
+                    )
+                    .await
                 }
                 Err(error) => Err(format!("{}: {error}", spec.path)),
             },
@@ -3190,7 +3572,7 @@ where
             output_options,
             out,
             err,
-            shell_options.nested_script(),
+            shell_options,
         )
         .await
         {
@@ -3498,6 +3880,13 @@ impl ImportSpec {
     }
 }
 
+#[derive(Debug)]
+struct ImportRecord {
+    fields: Vec<Vec<u8>>,
+    /// EOF immediately after a separator differs from an explicit "".
+    trailing_separator_at_eof: bool,
+}
+
 /// Consume one logical record. A doubled quote and a CRLF can each span
 /// buffers. Inside a quoted field even CRLF is part of the value. Count
 /// physical lines so a diagnostic following such a record names its start.
@@ -3508,12 +3897,13 @@ struct ImportReader<'a, R: BufRead> {
 }
 
 impl<R: BufRead> ImportReader<'_, R> {
-    fn record(&mut self, err: &mut impl Write) -> io::Result<Option<Vec<Vec<u8>>>> {
+    fn record(&mut self, err: &mut impl Write) -> io::Result<Option<ImportRecord>> {
         let mut fields = Vec::new();
         let mut field = Vec::new();
         let mut quoted = false;
         let mut quote_line = 0;
         let mut length = 0;
+        let mut preamble = 0;
         let spec = self.spec;
         let path = &spec.path;
         loop {
@@ -3521,11 +3911,16 @@ impl<R: BufRead> ImportReader<'_, R> {
                 if quoted {
                     writeln!(err, "{path}:{quote_line}: unterminated \"-quoted field")?;
                 }
-                if length == 0 {
+                if length == preamble {
                     return Ok(None);
                 }
+                let trailing_separator_at_eof =
+                    !fields.is_empty() && field.is_empty() && quote_line == 0;
                 fields.push(field);
-                return Ok(Some(fields));
+                return Ok(Some(ImportRecord {
+                    fields,
+                    trailing_separator_at_eof,
+                }));
             };
             length += 1;
             if length > fsqlite_types::limits::MAX_LENGTH {
@@ -3539,13 +3934,31 @@ impl<R: BufRead> ImportReader<'_, R> {
             }
             if quoted {
                 if byte == b'"' {
+                    // Count both bytes of a doubled quote or quote-CR pair,
+                    // even when the second came from a new input buffer.
+                    if matches!(self.input.peek(), Some(Ok(b'"' | b'\r')))
+                        && length == fsqlite_types::limits::MAX_LENGTH
+                    {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "import record exceeds SQL limits",
+                        ));
+                    }
                     match self.input.peek() {
                         Some(Ok(b'"')) => {
                             self.input.next();
+                            length += 1;
                         }
-                        Some(Ok(b'\r')) if spec.terminator == b'\n' => {
+                        Some(Ok(b'\r')) if spec.terminator != b'\r' && spec.separator != b'\r' => {
                             self.input.next();
-                            quoted = false;
+                            length += 1;
+                            // CR before the row separator closes this field.
+                            // A bare CR after a quote is data, including at EOF.
+                            if matches!(self.input.peek(), Some(Ok(b)) if *b == spec.terminator) {
+                                quoted = false;
+                            } else {
+                                field.extend_from_slice(b"\"\r");
+                            }
                             continue;
                         }
                         None => {
@@ -3561,13 +3974,20 @@ impl<R: BufRead> ImportReader<'_, R> {
                 }
                 field.push(byte);
             } else if byte == spec.separator || byte == spec.terminator {
-                if byte == b'\n' && quote_line == 0 && field.last() == Some(&b'\r') {
+                if !spec.ascii
+                    && byte == spec.terminator
+                    && quote_line == 0
+                    && field.last() == Some(&b'\r')
+                {
                     field.pop();
                 }
                 fields.push(std::mem::take(&mut field));
                 quote_line = 0;
                 if byte == spec.terminator {
-                    return Ok(Some(fields));
+                    return Ok(Some(ImportRecord {
+                        fields,
+                        trailing_separator_at_eof: false,
+                    }));
                 }
                 // A separator starts another field, even at end of file.
                 if fields.len() >= usize::from(fsqlite_types::limits::MAX_COLUMN) {
@@ -3581,8 +4001,9 @@ impl<R: BufRead> ImportReader<'_, R> {
                 quote_line = self.line;
             } else {
                 field.push(byte);
-                if self.line == 1 && length == 3 && field == b"\xef\xbb\xbf" {
+                if !spec.ascii && self.line == 1 && length == 3 && field == b"\xef\xbb\xbf" {
                     field.clear();
+                    preamble = length;
                 }
             }
         }
@@ -3639,6 +4060,7 @@ async fn import_records(
     input: impl BufRead,
     out: &mut impl Write,
     err: &mut impl Write,
+    operation: Option<&Cx>,
 ) -> Result<(), String> {
     let mut reader = ImportReader {
         input: io::Read::bytes(input).peekable(),
@@ -3657,6 +4079,9 @@ async fn import_records(
     );
     let info = conn.query(&sql).await.map_err(|e| e.to_string())?;
     for _ in 0..spec.skip {
+        if operation.and_then(Cx::cancel_reason) == Some(CancelReason::UserInterrupt) {
+            return Err(format!("{path}: interrupted"));
+        }
         if reader
             .record(err)
             .map_err(|e| format!("{path}: {e}"))?
@@ -3670,7 +4095,7 @@ async fn import_records(
             .record(err)
             .map_err(|e| format!("{path}: {e}"))?
             .ok_or_else(|| format!("{path}: empty file"))?;
-        let names = import_header(path, &header, err).map_err(|e| format!("{path}: {e}"))?;
+        let names = import_header(path, &header.fields, err).map_err(|e| format!("{path}: {e}"))?;
         let main = if spec.schema.is_none() {
             "\"main\"."
         } else {
@@ -3701,7 +4126,13 @@ async fn import_records(
     let mut errors = 0usize;
     loop {
         let line = reader.line;
-        let Some(fields) = reader
+        if operation.and_then(Cx::cancel_reason) == Some(CancelReason::UserInterrupt) {
+            return Err(format!("{path}:{line}: interrupted"));
+        }
+        let Some(ImportRecord {
+            mut fields,
+            trailing_separator_at_eof,
+        }) = reader
             .record(err)
             .map_err(|e| format!("{path}:{line}: {e}"))?
         else {
@@ -3720,6 +4151,11 @@ async fn import_records(
             )
             .map_err(|e| e.to_string())?;
         }
+        // The shell counts this field in diagnostics but binds NULL unless
+        // the CSV separator introduced exactly the last expected column.
+        if trailing_separator_at_eof && (spec.ascii || fields.len() < columns) {
+            fields.pop();
+        }
         let mut values: Vec<_> = fields
             .iter()
             .take(columns)
@@ -3732,7 +4168,9 @@ async fn import_records(
             .collect();
         values.resize(columns, SqliteValue::Null);
         match insert.execute_with_params(&values).await {
-            Ok(n) => added += n,
+            // Like sqlite3 -v, count statements that finished successfully,
+            // including rows deliberately skipped by ON CONFLICT IGNORE.
+            Ok(_) => added += 1,
             Err(error) => {
                 let message = format!("{path}:{line}: INSERT failed: {error}");
                 if error.error_code() != fsqlite_error::ErrorCode::Constraint
@@ -3746,9 +4184,10 @@ async fn import_records(
         }
     }
     if spec.verbose {
+        let separator = if info.is_empty() { "\n" } else { "" };
         writeln!(
             out,
-            "\nAdded {added} rows with {errors} errors using {} lines of input",
+            "{separator}Added {added} rows with {errors} errors using {} lines of input",
             reader.line - 1
         )
         .map_err(|e| e.to_string())?;
@@ -3764,12 +4203,22 @@ async fn import_delimited(
     input: impl BufRead,
     out: &mut impl Write,
     err: &mut impl Write,
+    operation: Option<&Cx>,
 ) -> Result<(), String> {
     const RELEASE: &str = "RELEASE fsqlite_shell_import";
     conn.execute("SAVEPOINT fsqlite_shell_import")
         .await
         .map_err(|e| e.to_string())?;
-    let failure = match import_records(conn, spec, input, out, err).await {
+    // Keep rollback and release outside the cancelled operation. Otherwise
+    // Ctrl-C can prevent the cleanup of the very savepoint it interrupted.
+    let result = {
+        let _binding = operation.map(|cx| conn.bind_operation_cx(cx));
+        import_records(conn, spec, input, out, err, operation).await
+    };
+    let failure = match result {
+        _ if operation.and_then(Cx::cancel_reason) == Some(CancelReason::UserInterrupt) => {
+            format!("{}: interrupted", spec.path)
+        }
         Ok(()) => match conn.execute(RELEASE).await {
             Ok(_) => return Ok(()),
             Err(error) => error.to_string(),
@@ -6873,6 +7322,76 @@ SELECT 1 AS one, 'two,three' AS two;\n\
     }
 
     #[test]
+    fn user_interrupt_is_local_and_preserves_unrelated_errors() {
+        use super::{Cx, FrankenError, shell_query_error};
+        let root = Cx::new();
+        let (child, relay) = root.create_child_with_local_cancel_relay();
+        assert!(relay.cancel_local(super::CancelReason::UserInterrupt));
+        assert!(matches!(
+            shell_query_error(Some(&child), FrankenError::Abort),
+            FrankenError::Interrupt
+        ));
+        assert!(matches!(
+            shell_query_error(Some(&root), FrankenError::Abort),
+            FrankenError::Abort
+        ));
+        assert!(matches!(
+            shell_query_error(None, FrankenError::Abort),
+            FrankenError::Abort
+        ));
+        assert!(matches!(
+            shell_query_error(Some(&child), FrankenError::ForeignKeyViolation),
+            FrankenError::ForeignKeyViolation
+        ));
+    }
+
+    #[test]
+    fn interactive_history_and_cell_width_boundaries() {
+        let mut editor = super::LineEditor::default();
+        editor.remember("");
+        editor.remember(" no recall");
+        assert!(editor.history.is_empty());
+        for i in 0..=super::LineEditor::HISTORY_LIMIT {
+            let line = format!("SELECT {i};");
+            editor.remember(&line);
+            editor.remember(&line);
+        }
+        assert_eq!(editor.history.len(), super::LineEditor::HISTORY_LIMIT);
+        assert_eq!(editor.history.front().unwrap(), "SELECT 1;");
+        let mut out = Vec::new();
+        let line = "ab界cd";
+        super::draw_input_line(&mut out, "> ", "> ", line, line.len(), 7, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "\r\x1b[2K> 界cd\r\x1b[7G");
+    }
+
+    #[test]
+    fn tab_completion_tracks_quoted_names_and_rename_rollback() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = fsqlite::Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE \"zephyr table\"(x)")
+                .await
+                .unwrap();
+            let mut line = String::from("SELECT * FROM zeph;");
+            let mut cursor = line.len() - 1;
+            super::LineEditor::complete(&conn, &mut line, &mut cursor).await;
+            assert_eq!(line, "SELECT * FROM \"zephyr table\";");
+            assert_eq!(cursor, line.len() - 1);
+            conn.execute_batch("BEGIN; ALTER TABLE \"zephyr table\" RENAME TO zebra;")
+                .await
+                .unwrap();
+            let mut line = String::from("SELECT * FROM zeb");
+            let mut cursor = line.len();
+            super::LineEditor::complete(&conn, &mut line, &mut cursor).await;
+            assert_eq!(line, "SELECT * FROM zebra");
+            conn.execute("ROLLBACK").await.unwrap();
+            line.truncate(line.len() - 2);
+            cursor = line.len();
+            super::LineEditor::complete(&conn, &mut line, &mut cursor).await;
+            assert_eq!(line, "SELECT * FROM zeb");
+        });
+    }
+
+    #[test]
     fn import_args_and_record_boundaries() {
         let options = super::OutputOptions::default();
         for invalid in ["", "a", "a b c", "--csv --skip -1 a t", "--unknown a t"] {
@@ -6896,18 +7415,138 @@ SELECT 1 AS one, 'two,three' AS two;\n\
         };
         let mut err = Vec::new();
         assert_eq!(
-            reader.record(&mut err).unwrap().unwrap(),
+            reader.record(&mut err).unwrap().unwrap().fields,
             [b"a,b".as_slice(), b"c\"d\r\ne"]
         );
         assert_eq!(reader.line, 3);
-        assert_eq!(reader.record(&mut err).unwrap().unwrap(), [b"", b""]);
+        assert_eq!(reader.record(&mut err).unwrap().unwrap().fields, [b"", b""]);
         assert!(err.is_empty());
         assert_eq!(
-            reader.record(&mut err).unwrap().unwrap(),
+            reader.record(&mut err).unwrap().unwrap().fields,
             [b"2".as_slice(), b"bad"]
         );
         assert_eq!(err, b"some file.csv:4: unterminated \"-quoted field\n");
         assert!(reader.record(&mut err).unwrap().is_none());
+    }
+
+    #[test]
+    fn import_handles_bare_cr_and_empty_bom_at_buffer_boundaries() {
+        let spec =
+            super::ImportSpec::parse("--csv file t", &super::OutputOptions::default()).unwrap();
+        for (text, expected, diagnostic) in [
+            ("\u{feff}", None, ""),
+            ("\u{feff}\"\"", Some(""), ""),
+            ("\"a\"\rb\"\r\n", Some("a\"\rb"), ""),
+            ("\"a\r\"\r\n", Some("a\r"), ""),
+            (
+                "\"a\"\r",
+                Some("a\"\r"),
+                "file:1: unterminated \"-quoted field\n",
+            ),
+        ] {
+            let mut reader = super::ImportReader {
+                input: io::BufReader::with_capacity(1, text.as_bytes())
+                    .bytes()
+                    .peekable(),
+                spec: &spec,
+                line: 1,
+            };
+            let mut err = Vec::new();
+            let record = reader.record(&mut err).unwrap();
+            assert_eq!(
+                record.map(|r| r.fields),
+                expected.map(|s| vec![s.as_bytes().to_vec()]),
+                "{text:?}"
+            );
+            assert_eq!(err, diagnostic.as_bytes());
+            assert!(reader.record(&mut err).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn import_distinguishes_ascii_bytes_and_csv_empty_fields_at_eof() {
+        asupersync::test_utils::run_test(|| async {
+            let db = fsqlite::Connection::open(":memory:").await.unwrap();
+            db.execute("CREATE TABLE t(a,b)").await.unwrap();
+            for (mode, input) in [
+                ("--ascii", "\u{feff}a\u{1f}"),
+                ("--csv", "b,"),
+                ("--csv", "c,\"\""),
+                ("", "d|\"x;y\"\r;e|z\r;"),
+            ] {
+                let mut spec = super::ImportSpec::parse(
+                    &format!("{mode} file t"),
+                    &super::OutputOptions::default(),
+                )
+                .unwrap();
+                if mode.is_empty() {
+                    spec.terminator = b';';
+                    spec.separator = b'|';
+                }
+                let mut err = Vec::new();
+                let input = io::BufReader::with_capacity(1, input.as_bytes());
+                super::import_delimited(&db, &spec, input, &mut Vec::new(), &mut err, None)
+                    .await
+                    .unwrap();
+                assert!(err.is_empty(), "{mode} {err:?}");
+            }
+            let rows = db.query("SELECT a, b FROM t ORDER BY rowid").await.unwrap();
+            assert_eq!(rows.len(), 5);
+            for (row, (a, b)) in rows.iter().zip([
+                ("\u{feff}a", None),
+                ("b", Some("")),
+                ("c", Some("")),
+                ("d", Some("x;y")),
+                ("e", Some("z")),
+            ]) {
+                assert_eq!(row.values()[0].to_text(), a);
+                assert_eq!(row.values()[1].is_null(), b.is_none());
+                if let Some(text) = b {
+                    assert_eq!(row.values()[1].to_text(), text);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn import_counts_ignored_rows_and_stops_if_the_transaction_was_rolled_back() {
+        asupersync::test_utils::run_test(|| async {
+            let db = fsqlite::Connection::open(":memory:").await.unwrap();
+            let data = b"1,x\n1,y\n3,z\n";
+            for policy in ["IGNORE", "ROLLBACK"] {
+                let table = format!("t_{policy}");
+                db.execute(&format!(
+                    "CREATE TABLE {table}(x INTEGER PRIMARY KEY ON CONFLICT {policy},y TEXT)"
+                ))
+                .await
+                .unwrap();
+                let spec = super::ImportSpec::parse(
+                    &format!("--csv -v file {table}"),
+                    &super::OutputOptions::default(),
+                )
+                .unwrap();
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let result =
+                    super::import_delimited(&db, &spec, data.as_slice(), &mut out, &mut err, None)
+                        .await;
+                let rows = db
+                    .query(&format!("SELECT x FROM {table} ORDER BY x"))
+                    .await
+                    .unwrap();
+                if policy == "IGNORE" {
+                    result.unwrap();
+                    assert_eq!(out, b"Added 3 rows with 0 errors using 3 lines of input\n");
+                    assert!(err.is_empty());
+                    assert_eq!(rows.len(), 2);
+                } else {
+                    assert!(result.unwrap_err().contains("file:2: INSERT failed"));
+                    assert!(out.is_empty());
+                    assert!(rows.is_empty());
+                }
+                assert!(!db.in_transaction());
+            }
+        });
     }
 
     #[test]
@@ -6931,7 +7570,7 @@ SELECT 1 AS one, 'two,three' AS two;\n\
             if overflow {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
             } else {
-                assert_eq!(result.unwrap().unwrap().len(), n + 1);
+                assert_eq!(result.unwrap().unwrap().fields.len(), n + 1);
             }
         }
     }
@@ -6965,6 +7604,47 @@ SELECT 1 AS one, 'two,three' AS two;\n\
     }
 
     #[test]
+    fn import_interrupt_rolls_back_after_insert_and_preserves_outer_transaction() {
+        struct InterruptAtEof(fsqlite_types::cx::LocalCancelRelay);
+        impl Read for InterruptAtEof {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                let _ = self.0.cancel_local(super::CancelReason::UserInterrupt);
+                Ok(0)
+            }
+        }
+        asupersync::test_utils::run_test(|| async {
+            let db = fsqlite::Connection::open(":memory:").await.unwrap();
+            db.execute_batch("CREATE TABLE t(x TEXT); BEGIN; INSERT INTO t VALUES('before');")
+                .await
+                .unwrap();
+            let (operation, relay) = db.root_cx().create_child_with_local_cancel_relay();
+            let spec =
+                super::ImportSpec::parse("--csv file t", &super::OutputOptions::default()).unwrap();
+            let input = io::BufReader::new(b"added\n".as_slice().chain(InterruptAtEof(relay)));
+            let error = super::import_delimited(
+                &db,
+                &spec,
+                input,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                Some(&operation),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, "file: interrupted");
+            assert!(db.in_transaction());
+            let rows = db.query("SELECT x FROM t").await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get(0).and_then(fsqlite::SqliteValue::as_text),
+                Some("before")
+            );
+            db.execute("ROLLBACK").await.unwrap();
+            assert!(db.query("SELECT x FROM t").await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
     fn import_late_io_error_rolls_back_only_the_import() {
         struct Failure;
         impl Read for Failure {
@@ -6981,7 +7661,7 @@ SELECT 1 AS one, 'two,three' AS two;\n\
                 super::ImportSpec::parse("--csv file t", &super::OutputOptions::default()).unwrap();
             let input = io::BufReader::new(b"first\nsecond\npartial".as_slice().chain(Failure));
             let error =
-                super::import_delimited(&db, &spec, input, &mut Vec::new(), &mut Vec::new())
+                super::import_delimited(&db, &spec, input, &mut Vec::new(), &mut Vec::new(), None)
                     .await
                     .unwrap_err();
             assert!(error.contains("late read failure"), "{error}");
@@ -9509,6 +10189,7 @@ SELECT id FROM keep WHERE name = 'k3';\n"
                 let mut err = Vec::new();
                 let ok = super::execute_sql(
                     &connection,
+                    None,
                     script,
                     &OutputOptions::default(),
                     &mut out,
@@ -9627,7 +10308,7 @@ SELECT id FROM keep WHERE name = 'k3';\n"
             "demo.db",
             "SELECT 1 FROM widgets",
             ShellOptions {
-                show_prompts: true,
+                input: super::ShellInput::Prompt,
                 colorize_prompts: false,
                 fail_on_error: false,
             },
@@ -9644,7 +10325,7 @@ SELECT id FROM keep WHERE name = 'k3';\n"
             "demo.db",
             "SELECT 7, 'x'",
             ShellOptions {
-                show_prompts: true,
+                input: super::ShellInput::Prompt,
                 colorize_prompts: true,
                 fail_on_error: false,
             },

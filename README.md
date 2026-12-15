@@ -1412,7 +1412,13 @@ The `fsqlite-cli` binary currently provides a small interactive SQL shell plus o
 - Decode-proof verification mode: `--verify-proof`
 - Ctrl-C clears the current pending statement; EOF exits the shell
 
-Persistent history, full tab completion, and broader sqlite3 dot-command parity are still future work.
+On an interactive terminal, use Left and Right to edit, Up and Down to
+recall lines, and Tab to complete a unique keyword, table or view name.
+Completion checks the current main and temporary schemas. The shell keeps
+up to 200 lines in memory for this session and skips lines that start with
+whitespace. On Unix, Ctrl-C also interrupts a running query in the
+editor or a script started with `.read`. The shell skips the rest of an
+interrupted script. Piped input, `-batch` and `TERM=dumb` bypass the editor.
 
 Use `.import --csv 'orders today.csv' orders` to create a table with text
 columns named by the first record. For a table that already exists, records
@@ -1424,7 +1430,10 @@ record separators, or set `.separator` before importing without a format flag.
 The shell streams one record at a time. An import inside `BEGIN` stays under
 your control until you commit or roll back. A file read failure rolls back
 the import. Ordinary constraint errors are reported per row so later rows
-can still be imported.
+can still be imported. If a constraint rolls back the transaction itself,
+the import stops with an error. Later rows never run in autocommit mode.
+An interrupted batch import can terminate the process. The shell leaves
+no partially committed import in that case.
 
 These import rules follow the SQLite 3.46.1 shell, including text columns
 for new tables and a successful exit after ordinary row constraint errors.
