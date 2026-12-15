@@ -111,8 +111,7 @@ const FTS5_SAFE_LEAF_BYTES: usize = 60_000;
 /// We clamp `pgsz` down to that ceiling so a large or maximum `pgsz` (the max is
 /// 65536, one past the u16 limit) can never breach it, and so a non-positive or
 /// otherwise unrepresentable `pgsz` falls back to the safe ceiling. This budget
-/// governs ONLY the leaf-break decision; the single-term drop decision keeps the
-/// hard ceiling so a tiny `pgsz` never causes data loss.
+/// governs the leaf-break decision. Large doclists continue onto more pages.
 fn effective_leaf_budget(page_size: i64) -> usize {
     usize::try_from(page_size)
         .map(|p| p.min(FTS5_SAFE_LEAF_BYTES))
@@ -920,6 +919,26 @@ impl Fts5DoclistEntry {
     pub fn new(rowid: u64, poslist: Fts5Poslist) -> Self {
         Self { rowid, poslist }
     }
+
+    /// Resolve the newest entry for a (stored term, rowid). An UPDATE may
+    /// delete and reinsert the same term in one segment. The low bit then
+    /// invalidates older positions, while this entry carries the new ones.
+    /// Callers must mark the pair seen even when this returns None.
+    fn into_live(mut self) -> Option<Self> {
+        self.retain_live().then_some(self)
+    }
+
+    fn is_delete_only(&self) -> bool {
+        self.poslist.delete && self.poslist.columns.is_empty()
+    }
+
+    fn retain_live(&mut self) -> bool {
+        if self.is_delete_only() {
+            return false;
+        }
+        self.poslist.delete = false;
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1011,8 +1030,8 @@ impl Fts5SegmentLeaf {
     pub fn encode(&self) -> Result<Vec<u8>> {
         // Header bytes [0..2] (the "first rowid" offset) stay 0: stock FTS5
         // sets them only when a rowid lands on the page BEFORE any term — a
-        // doclist-continuation page — and fsqlite never splits a doclist
-        // across leaves, so every written leaf begins with a term. A nonzero
+        // doclist-continuation page. This encoder handles whole terms only.
+        // The segment writer handles spanning doclists separately. A nonzero
         // value here makes stock's segment iterator misparse every page >= 2
         // as a doclist continuation ("malformed inverted index", GH#404).
         // Stock-written continuation pages are still READ correctly: `decode`
@@ -1938,8 +1957,8 @@ pub struct Fts5MergeFlush {
 /// it. Averages are unchanged (same live docs). The structure surgery removes
 /// the inputs from `source_level` and appends the merged segment at
 /// `source_level + 1` (the strictly-older level — correct recency, since the
-/// merged rows are older than everything still at `source_level`). Leaf-building
-/// mirrors [`Fts5Table::to_segment_leaves`]. (bd-fts5-lazy-shadow-reads-itcc4.3)
+/// merged rows are older than everything still at `source_level`). The same
+/// writer handles both merges and pending-hash flushes.
 pub fn encode_merged_segment(
     term_doclists: Vec<(Vec<u8>, Vec<Fts5DoclistEntry>)>,
     merged_segids: &[u32],
@@ -1948,39 +1967,32 @@ pub fn encode_merged_segment(
     new_segid: u32,
     leaf_budget: usize,
 ) -> Result<Fts5MergeFlush> {
-    // Build the merged segment's leaves (mirrors Fts5Table::to_segment_leaves).
-    let mut leaves: Vec<Fts5SegmentLeaf> = Vec::new();
-    let mut current: Vec<Fts5SegmentTerm> = Vec::new();
-    let mut current_bytes = FTS5_LEAF_HEADER_BYTES;
     let mut live_rowids: BTreeSet<u64> = BTreeSet::new();
-    for (term, mut entries) in term_doclists {
+    // The scheduler merges the oldest run at this level. Higher levels
+    // may still contain older copies, even when the run spans this level.
+    let keep_deletes = existing_structure
+        .levels
+        .iter()
+        .skip(source_level.saturating_add(1))
+        .any(|level| !level.segments.is_empty());
+    let terms = term_doclists.into_iter().filter_map(|(term, mut entries)| {
         // `Fts5Doclist::encode` requires strictly-increasing rowids; the recency
         // merge yields newest-segment order, so sort + dedup by rowid.
         entries.sort_by_key(|entry| entry.rowid);
         entries.dedup_by_key(|entry| entry.rowid);
-        for entry in &entries {
-            if !entry.poslist.delete {
-                live_rowids.insert(entry.rowid);
+        entries.retain_mut(|entry| {
+            if entry.is_delete_only() {
+                return keep_deletes;
             }
-        }
-        let seg_term = Fts5SegmentTerm::new(term, Fts5Doclist::new(entries));
-        let estimate = estimate_leaf_term_bytes(&seg_term);
-        if estimate > FTS5_SAFE_LEAF_BYTES {
-            // A single term's doclist exceeds the leaf u16 offset space (cass#369);
-            // drop it from the leaf image (it stays searchable via the
-            // authoritative index), exactly as `to_segment_leaves` does.
-            continue;
-        }
-        if !current.is_empty() && current_bytes + estimate > leaf_budget {
-            leaves.push(Fts5SegmentLeaf::new(std::mem::take(&mut current)));
-            current_bytes = FTS5_LEAF_HEADER_BYTES;
-        }
-        current_bytes += estimate;
-        current.push(seg_term);
-    }
-    if !current.is_empty() {
-        leaves.push(Fts5SegmentLeaf::new(current));
-    }
+            if !keep_deletes {
+                entry.poslist.delete = false;
+            }
+            live_rowids.insert(entry.rowid);
+            true
+        });
+        (!entries.is_empty()).then(|| Fts5SegmentTerm::new(term, Fts5Doclist::new(entries)))
+    });
+    let (leaf_data_rows, leaves) = encode_segment_pages(new_segid, terms, leaf_budget)?;
 
     // Locate the merged segments for their origin span + `_data` delete ids.
     let mut origin_lower = u64::MAX;
@@ -2029,20 +2041,10 @@ pub fn encode_merged_segment(
             .retain(|segment| !merged_segids.contains(&segment.segid));
     }
 
-    // Encode the merged leaves (normalized via encode/decode) and append the new
-    // segment at the target level — unless the merge dropped every row.
-    let mut leaf_data_rows = Vec::with_capacity(leaves.len());
-    let mut decoded_leaves = Vec::with_capacity(leaves.len());
+    // Append the new segment unless the merge dropped every row.
     if !leaves.is_empty() {
         let pgno_last = u32::try_from(leaves.len())
             .map_err(|_| fts5_data_error("merged segment leaf count exceeds u32"))?;
-        for (index, leaf) in leaves.iter().enumerate() {
-            let pgno = u32::try_from(index + 1)
-                .map_err(|_| fts5_data_error("merged leaf pgno exceeds u32"))?;
-            let decoded = Fts5SegmentLeaf::decode(&leaf.encode()?)?;
-            leaf_data_rows.push(decoded.to_data_row(new_segid, pgno)?);
-            decoded_leaves.push(decoded);
-        }
         // Preserve the structure's tracking mode: only an origin-tracked
         // (contentless_delete) structure gets an origin-stamped merged
         // segment. Stamping a merged segment with a nonzero entry_count into a
@@ -2073,7 +2075,7 @@ pub fn encode_merged_segment(
     }
     structure.write_counter = structure.write_counter.saturating_add(1);
 
-    let idx_rows = segment_idx_rows(new_segid, &decoded_leaves);
+    let idx_rows = segment_idx_rows(new_segid, &leaves);
     Ok(Fts5MergeFlush {
         leaf_data_rows,
         structure_data_row: Fts5DataRow::new(FTS5_STRUCTURE_ROWID, structure.encode()),
@@ -2296,13 +2298,17 @@ impl Fts5PendingHash {
         if self.is_empty() {
             return Err(fts5_data_error("cannot flush an empty pending hash"));
         }
-        // cass#369: partition into one-or-more leaves so a batch whose terms +
-        // doclists exceed the u16 leaf-offset ceiling is written as a multi-leaf
-        // segment (pgno 1..=N) instead of failing `encode()`. The reader
-        // (`lazy_segment_exact_postings`) linear-scans pgno_first..=pgno_last, so
-        // a single segment spanning N leaves needs no idx rows and keeps origin
-        // tracking clean (one segment, entry_count = row_count).
-        let leaves = self.to_segment_leaves(leaf_budget);
+        let terms = self.terms.iter().map(|(term, docs)| {
+            Fts5SegmentTerm::new(
+                term.as_bytes().to_vec(),
+                Fts5Doclist::new(
+                    docs.iter()
+                        .map(|(rowid, doc)| Fts5DoclistEntry::new(*rowid, doc.to_poslist()))
+                        .collect(),
+                ),
+            )
+        });
+        let (mut data_rows, leaves) = encode_segment_pages(segid, terms, leaf_budget)?;
         if leaves.is_empty() {
             return Err(fts5_data_error(
                 "pending hash produced no encodable segment leaves",
@@ -2310,18 +2316,6 @@ impl Fts5PendingHash {
         }
         let pgno_last = u32::try_from(leaves.len())
             .map_err(|_| fts5_data_error("segment leaf count exceeds u32"))?;
-        let mut data_rows = Vec::with_capacity(leaves.len() + 1);
-        let mut decoded_leaves = Vec::with_capacity(leaves.len());
-        for (index, leaf) in leaves.iter().enumerate() {
-            let pgno = u32::try_from(index + 1)
-                .map_err(|_| fts5_data_error("segment leaf pgno exceeds u32"))?;
-            // Round-trip through encode/decode (as the prior single-leaf path
-            // did) so the stored leaf is normalized, then key its `_data` row by
-            // (segid, pgno).
-            let decoded = Fts5SegmentLeaf::decode(&leaf.encode()?)?;
-            data_rows.push(decoded.to_data_row(segid, pgno)?);
-            decoded_leaves.push(decoded);
-        }
         let segment = if structure.uses_origin_tracking() {
             Fts5StructureSegment::new(segid, 1, pgno_last).with_origin_tracking(
                 structure.origin_counter,
@@ -2348,87 +2342,148 @@ impl Fts5PendingHash {
 
         let structure_row = Fts5DataRow::new(FTS5_STRUCTURE_ROWID, structure.encode());
         data_rows.push(structure_row);
-        let idx_rows = segment_idx_rows(segid, &decoded_leaves);
+        let idx_rows = segment_idx_rows(segid, &leaves);
         Ok(Fts5PendingFlush {
             data_rows,
             idx_rows,
-            leaves: decoded_leaves,
+            leaves,
             structure,
             pending_bytes: self.pending_bytes,
         })
     }
-
-    /// cass#369 / bd-3e08r: build the segment's terms (already globally sorted,
-    /// since `self.terms` is a `BTreeMap`) into one-or-more leaves. Each leaf
-    /// holds a contiguous increasing term range and the ranges are globally
-    /// ordered, exactly what the multi-leaf reader expects.
-    ///
-    /// `leaf_budget` is the SOFT leaf-break target derived from `%_config`
-    /// `pgsz` ([`effective_leaf_budget`]): once the accumulated leaf would exceed
-    /// it, the writer starts a new leaf. It is always <= the u16 HARD ceiling
-    /// [`FTS5_SAFE_LEAF_BYTES`], so a leaf accepted by the budget always encodes
-    /// within the 65535-byte u16 offset space.
-    ///
-    /// The single-term drop decision, by contrast, keeps the hard ceiling
-    /// [`FTS5_SAFE_LEAF_BYTES`] — never the (possibly tiny) `pgsz` budget — so a
-    /// small `pgsz` can never drop a term that would otherwise fit a u16 leaf.
-    /// Only a term whose own entry exceeds that hard ceiling (a pathological huge
-    /// doclist) cannot fit any leaf and is skipped with a warning — unqueryable
-    /// in the SQLite shadow but still present in the authoritative Tantivy index
-    /// — mirroring the gh362 overlong-term skip rather than failing the whole
-    /// segment write.
-    fn to_segment_leaves(&self, leaf_budget: usize) -> Vec<Fts5SegmentLeaf> {
-        let mut leaves = Vec::new();
-        let mut current: Vec<Fts5SegmentTerm> = Vec::new();
-        let mut current_bytes = FTS5_LEAF_HEADER_BYTES;
-        for (term, docs) in &self.terms {
-            let seg_term = Fts5SegmentTerm::new(
-                term.as_bytes().to_vec(),
-                Fts5Doclist::new(
-                    docs.iter()
-                        .map(|(rowid, doc)| Fts5DoclistEntry::new(*rowid, doc.to_poslist()))
-                        .collect(),
-                ),
-            );
-            let estimate = estimate_leaf_term_bytes(&seg_term);
-            if estimate > FTS5_SAFE_LEAF_BYTES {
-                tracing::warn!(
-                    term_bytes = seg_term.term.len(),
-                    estimated_entry_bytes = estimate,
-                    safe_leaf_bytes = FTS5_SAFE_LEAF_BYTES,
-                    "fts5: skipping a term whose doclist alone exceeds the segment-leaf u16 offset space (cass#369); it stays searchable via the authoritative Tantivy index"
-                );
-                continue;
-            }
-            if !current.is_empty() && current_bytes + estimate > leaf_budget {
-                leaves.push(Fts5SegmentLeaf::new(std::mem::take(&mut current)));
-                current_bytes = FTS5_LEAF_HEADER_BYTES;
-            }
-            current_bytes += estimate;
-            current.push(seg_term);
-        }
-        if !current.is_empty() {
-            leaves.push(Fts5SegmentLeaf::new(current));
-        }
-        leaves
-    }
 }
 
-/// Upper bound on a term's contribution to an encoded leaf (cass#369): the
-/// term-length varint (<= 9 bytes) + the term bytes + the encoded doclist + a
-/// footer offset varint (<= 3 bytes for an offset <= 65535). Ignores prefix
-/// compression, which only shrinks the real size, so a leaf kept under
-/// [`FTS5_SAFE_LEAF_BYTES`] by this estimate always encodes within the u16
-/// ceiling. A doclist that fails to encode is treated as oversized.
-fn estimate_leaf_term_bytes(term: &Fts5SegmentTerm) -> usize {
-    let doclist_bytes = term
-        .doclist
-        .encode()
-        .map_or(usize::MAX, |bytes| bytes.len());
-    9usize
-        .saturating_add(term.term.len())
-        .saturating_add(doclist_bytes)
-        .saturating_add(3)
+/// Keep whole terms together when possible. A very frequent term gets its
+/// own run of pages. Only the first page owns the term and a seek key.
+fn encode_segment_pages(
+    segid: u32,
+    terms: impl Iterator<Item = Fts5SegmentTerm>,
+    leaf_budget: usize,
+) -> Result<(Vec<Fts5DataRow>, Vec<Fts5SegmentLeaf>)> {
+    let mut rows = Vec::new();
+    let mut leaves = Vec::new();
+    let mut current = Vec::new();
+    let mut size = FTS5_LEAF_HEADER_BYTES;
+    let budget = leaf_budget.min(FTS5_SAFE_LEAF_BYTES);
+    for term in terms {
+        // Length and offset varints plus the uncompressed key and doclist.
+        // Propagate codec errors before publishing any replacement segment.
+        let bytes = 9 + term.term.len() + term.doclist.encode()?.len() + 3;
+        if !current.is_empty() && size + bytes > budget {
+            let leaf = Fts5SegmentLeaf::new(std::mem::take(&mut current));
+            push_segment_page(segid, &mut rows, leaf.encode()?)?;
+            leaves.push(leaf);
+            size = FTS5_LEAF_HEADER_BYTES;
+        }
+        if size + bytes > FTS5_SAFE_LEAF_BYTES {
+            let first = rows.len();
+            write_spanning_doclist(segid, &mut rows, &term, budget)?;
+            leaves.push(Fts5SegmentLeaf::new(vec![term]));
+            for row in &rows[first + 1..] {
+                leaves.push(Fts5SegmentLeaf {
+                    first_rowid_offset: read_be_u16(&row.block[..2]),
+                    terms: Vec::new(),
+                });
+            }
+        } else {
+            size += bytes;
+            current.push(term);
+        }
+    }
+    if !current.is_empty() {
+        let leaf = Fts5SegmentLeaf::new(current);
+        push_segment_page(segid, &mut rows, leaf.encode()?)?;
+        leaves.push(leaf);
+    }
+    Ok((rows, leaves))
+}
+
+fn push_segment_page(segid: u32, rows: &mut Vec<Fts5DataRow>, block: Vec<u8>) -> Result<()> {
+    let pgno = u32::try_from(rows.len() + 1)
+        .map_err(|_| fts5_data_error("segment leaf pgno exceeds u32"))?;
+    let id = Fts5DataRowid::SegmentLeaf { segid, pgno }.encode()?;
+    rows.push(Fts5DataRow::new(id, block));
+    Ok(())
+}
+
+/// Inverse of Fts5DoclistStitcher. The first rowid on each page is
+/// absolute. A continuation page has no footer entries, and its first
+/// header word points past any position tail to the first new rowid.
+fn write_spanning_doclist(
+    segid: u32,
+    rows: &mut Vec<Fts5DataRow>,
+    term: &Fts5SegmentTerm,
+    budget: usize,
+) -> Result<()> {
+    let mut page = vec![0; FTS5_LEAF_HEADER_BYTES];
+    fts5_push_varint(&mut page, term.term.len() as u64);
+    page.extend_from_slice(&term.term);
+    // Allow two 9-byte varints and at least one complete position even
+    // for very small pgsz or long keys. The first page also has a footer.
+    let limit = budget.max(page.len() + 28);
+    if limit > FTS5_SAFE_LEAF_BYTES {
+        return Err(fts5_data_error("segment term too large for leaf header"));
+    }
+    let mut head = true;
+    let mut first_row = true;
+    let mut previous = 0;
+    for entry in &term.doclist.entries {
+        let pos = entry.poslist.encode()?;
+        let has_payload = !first_row || (!head && page.len() > FTS5_LEAF_HEADER_BYTES);
+        if has_payload && page.len() + 9 + pos.len() + usize::from(head) > limit {
+            finish_doclist_page(segid, rows, &mut page, head)?;
+            head = false;
+            first_row = true;
+        }
+        if first_row && !head {
+            let offset = u16::try_from(page.len())
+                .map_err(|_| fts5_data_error("continuation rowid offset exceeds u16"))?;
+            write_be_u16(&mut page[..2], offset);
+        }
+        let value = if first_row {
+            entry.rowid
+        } else {
+            entry.rowid - previous
+        };
+        fts5_push_varint(&mut page, value);
+        previous = entry.rowid;
+        first_row = false;
+        let mut rest = pos.as_slice();
+        while page.len() + rest.len() + usize::from(head) > limit {
+            // Position deltas and column numbers are u32 varints. Keep
+            // each intact so stock can decode the page in either direction.
+            let mut end = limit - page.len() - usize::from(head);
+            while end > 0 && rest[end - 1] & 0x80 != 0 {
+                end -= 1;
+            }
+            page.extend_from_slice(&rest[..end]);
+            rest = &rest[end..];
+            finish_doclist_page(segid, rows, &mut page, head)?;
+            head = false;
+            first_row = true;
+        }
+        page.extend_from_slice(rest);
+    }
+    finish_doclist_page(segid, rows, &mut page, head)
+}
+
+fn finish_doclist_page(
+    segid: u32,
+    rows: &mut Vec<Fts5DataRow>,
+    page: &mut Vec<u8>,
+    head: bool,
+) -> Result<()> {
+    let offset = u16::try_from(page.len())
+        .map_err(|_| fts5_data_error("doclist page footer offset exceeds u16"))?;
+    write_be_u16(&mut page[2..4], offset);
+    if head {
+        fts5_push_varint(page, FTS5_LEAF_HEADER_BYTES as u64);
+    }
+    push_segment_page(
+        segid,
+        rows,
+        std::mem::replace(page, vec![0; FTS5_LEAF_HEADER_BYTES]),
+    )
 }
 
 /// The stock-shaped `%_idx` seek rows for one segment's leaves (GH#404).
@@ -2459,9 +2514,9 @@ pub fn segment_idx_rows(segid: u32, leaves: &[Fts5SegmentLeaf]) -> Vec<Fts5IdxRo
 pub struct Fts5PendingFlush {
     pub data_rows: Vec<Fts5DataRow>,
     pub idx_rows: Vec<Fts5IdxRow>,
-    /// cass#369: the segment's leaves, in page order (pgno_first..=pgno_last).
-    /// Usually one; more when the flush was partitioned to stay under the u16
-    /// leaf-offset ceiling.
+    /// Terms by starting page, in page order. A spanning term carries its
+    /// complete doclist here. Continuations have no terms. Use `data_rows`
+    /// for the physical page images.
     pub leaves: Vec<Fts5SegmentLeaf>,
     pub structure: Fts5StructureRecord,
     pub pending_bytes: usize,
@@ -3640,11 +3695,9 @@ where
                         // shadowed by the newer one already recorded.
                         continue;
                     }
-                    if entry.poslist.delete {
-                        // Delete marker is the newest occurrence: rowid is dead
-                        // for this term (and shadows older live occurrences).
+                    let Some(entry) = entry.into_live() else {
                         continue;
-                    }
+                    };
                     tomb_calls += 1;
                     if dbg && tomb_calls.is_multiple_of(1000) {
                         eprintln!("FTS5_SCANDBG   tombstone-checked {tomb_calls} entries");
@@ -3697,9 +3750,12 @@ fn collect_live_term_groups_from_shadow_rows(
 
             for (term, entries) in groups {
                 for entry in entries {
-                    if !seen.insert((term.clone(), entry.rowid)) || entry.poslist.delete {
+                    if !seen.insert((term.clone(), entry.rowid)) {
                         continue;
                     }
+                    let Some(entry) = entry.into_live() else {
+                        continue;
+                    };
                     let tombstoned = if segment.tombstone_page_count == 0 {
                         false
                     } else {
@@ -3731,8 +3787,10 @@ fn collect_live_term_groups_from_shadow_rows(
     Ok(by_term.into_iter().collect())
 }
 
-/// Collect every LIVE posting across ONLY the segments in `sub_structure`,
-/// grouped by stored term, with the lazy reader's recency + tombstone semantics.
+/// Collect the newest entry per stored term and rowid in `sub_structure`.
+///
+/// Retain delete markers until the writer can see all remaining levels.
+/// Vocabulary consumers project these entries through [`main_index_term_groups`].
 ///
 /// The async, on-disk twin of [`collect_live_term_groups_from_shadow_rows`],
 /// used to feed [`encode_merged_segment`] when merging segments. It enumerates
@@ -3741,7 +3799,7 @@ fn collect_live_term_groups_from_shadow_rows(
 /// wrapper, which returns only the first marker's terms and would silently drop
 /// the prefix-index doclists (a corruption for `prefix='…'` tables). Walks
 /// segments newest-first, keeps the first (newest) occurrence of each
-/// `(term, rowid)`, and drops delete markers + tombstoned rows. Because
+/// `(term, rowid)`, and drops tombstoned rows. Because
 /// `sub_structure` holds only the segments being merged, it reads only their
 /// leaves + touched tombstone pages, never the whole corpus.
 /// (bd-fts5-lazy-shadow-reads-itcc4.3)
@@ -3758,13 +3816,6 @@ pub async fn collect_merged_term_groups<R: Fts5OnDiskReader>(
                     if !seen.insert((term.clone(), entry.rowid)) {
                         // An older segment's occurrence of this (term, rowid),
                         // shadowed by the newer one already recorded.
-                        continue;
-                    }
-                    if entry.poslist.delete {
-                        // Contentless deletes are tombstones, not delete markers,
-                        // so this only fires for imported/UPDATE segments; dropping
-                        // it is safe here because a merge always consumes the
-                        // oldest run at a level (no older live posting to resurrect).
                         continue;
                     }
                     if rowid_tombstoned_in_segment(reader, segment, entry.rowid).await? {
@@ -8950,8 +9001,9 @@ impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
         let row_set = Fts5SegmentRowSet::new(&self.rows.data, &self.rows.idx);
         let mut entries = Vec::new();
         for key in segment_lookup_keys(term.as_bytes()) {
+            let mut seen = HashSet::new();
             for level in &structure.levels {
-                for segment in &level.segments {
+                for segment in level.segments.iter().rev() {
                     if let Some(postings) = row_set
                         .reader(segment)
                         .exact_postings(&key)
@@ -8961,7 +9013,8 @@ impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
                             postings
                                 .entries
                                 .into_iter()
-                                .filter(|entry| !entry.poslist.delete),
+                                .filter(|entry| seen.insert(entry.rowid))
+                                .filter_map(Fts5DoclistEntry::into_live),
                         );
                     }
                 }
@@ -8981,19 +9034,22 @@ impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
         let row_set = Fts5SegmentRowSet::new(&self.rows.data, &self.rows.idx);
         let mut entries = Vec::new();
         for key in segment_lookup_keys(prefix.as_bytes()) {
+            let mut seen = BTreeMap::<_, HashSet<u64>>::new();
             for level in &structure.levels {
-                for segment in &level.segments {
+                for segment in level.segments.iter().rev() {
                     for term_match in row_set
                         .reader(segment)
                         .prefix_matches(&key)
                         .map_err(shadow_query_storage_error)?
                     {
+                        let rowids = seen.entry(term_match.term).or_default();
                         entries.extend(
                             term_match
                                 .postings
                                 .entries
                                 .into_iter()
-                                .filter(|entry| !entry.poslist.delete),
+                                .filter(|entry| rowids.insert(entry.rowid))
+                                .filter_map(Fts5DoclistEntry::into_live),
                         );
                     }
                 }
@@ -12204,11 +12260,10 @@ pub fn main_index_term_groups(
 ) -> Vec<(String, Vec<Fts5DoclistEntry>)> {
     groups
         .into_iter()
-        .filter_map(|(term, entries)| match term.split_first() {
-            Some((&FTS5_MAIN_PREFIX_BYTE, rest)) => {
-                Some((String::from_utf8_lossy(rest).into_owned(), entries))
-            }
-            _ => None,
+        .filter_map(|(term, mut entries)| {
+            let token = term.strip_prefix(&[FTS5_MAIN_PREFIX_BYTE])?;
+            entries.retain_mut(Fts5DoclistEntry::retain_live);
+            (!entries.is_empty()).then(|| (String::from_utf8_lossy(token).into_owned(), entries))
         })
         .collect()
 }
@@ -15373,6 +15428,79 @@ mod tests {
     }
 
     #[test]
+    fn replacement_positions_shadow_older_entries_but_pure_deletes_stay_dead() {
+        let term = b"0plain".to_vec();
+        let original = Fts5Poslist::new(false, vec![Fts5ColumnPositions::new(0, vec![0])]);
+        let replacement = Fts5Poslist::new(true, vec![Fts5ColumnPositions::new(1, vec![3, 6])]);
+        let leaf = |first, second| {
+            Fts5SegmentLeaf::new(vec![Fts5SegmentTerm::new(
+                term.clone(),
+                Fts5Doclist::new(vec![
+                    Fts5DoclistEntry::new(1, first),
+                    Fts5DoclistEntry::new(2, second),
+                ]),
+            )])
+        };
+        let data = vec![
+            leaf(original.clone(), original).to_data_row(1, 1).unwrap(),
+            leaf(replacement.clone(), Fts5Poslist::new(true, Vec::new()))
+                .to_data_row(2, 1)
+                .unwrap(),
+        ];
+        let mut structure = Fts5StructureRecord::empty_legacy(0);
+        structure.levels = vec![Fts5StructureLevel::new(
+            0,
+            vec![
+                Fts5StructureSegment::new(1, 1, 1),
+                Fts5StructureSegment::new(2, 1, 1),
+            ],
+        )];
+        let expected = vec![Fts5DoclistEntry::new(
+            1,
+            Fts5Poslist::new(false, replacement.columns),
+        )];
+        let groups = collect_live_term_groups_from_shadow_rows(&data, &[], &structure).unwrap();
+        assert_eq!(groups, vec![(term, expected.clone())]);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut reader = SliceOnDiskReader {
+                data,
+                idx: Vec::new(),
+            };
+            assert_eq!(
+                lazy_exact_doclist_entries(&mut reader, &structure, b"plain")
+                    .await
+                    .unwrap(),
+                expected
+            );
+            let raw = collect_merged_term_groups(&mut reader, &structure)
+                .await
+                .unwrap();
+            assert_eq!(raw[0].1.len(), 2);
+            assert!(raw[0].1.iter().all(|entry| entry.poslist.delete));
+            assert_eq!(
+                main_index_term_groups(raw.clone()),
+                vec![("plain".to_owned(), expected.clone())]
+            );
+            for older in [false, true] {
+                let mut all = structure.clone();
+                if older {
+                    all.levels.push(Fts5StructureLevel::new(
+                        0,
+                        vec![Fts5StructureSegment::new(3, 1, 1)],
+                    ));
+                }
+                let flush = encode_merged_segment(raw.clone(), &[1, 2], &all, 0, 4, 4096).unwrap();
+                let leaf = Fts5SegmentLeaf::decode(&flush.leaf_data_rows[0].block).unwrap();
+                let wanted = if older { &raw[0].1 } else { &expected };
+                assert_eq!(&leaf.terms[0].doclist.entries, wanted);
+            }
+        });
+    }
+
+    #[test]
     fn test_collect_merged_term_groups_recency_and_tombstone() {
         fn entry(rowid: u64) -> Fts5DoclistEntry {
             Fts5DoclistEntry::new(rowid, Fts5Poslist::new(false, Vec::new()))
@@ -16260,6 +16388,80 @@ mod tests {
     ],
 }"
         );
+    }
+
+    #[test]
+    fn spanning_doclists_keep_position_tails_rowid_restarts_and_seek_keys() {
+        let mut pending = Fts5PendingHash::new(&[2], DetailMode::Full, false);
+        let body = "plain ".repeat(70_000);
+        pending
+            .add_document(7, &[body], &[true], &AsciiTokenizer)
+            .unwrap();
+        for id in 100_000..115_000 {
+            pending
+                .add_document(
+                    id,
+                    &[String::new(), "plain plain".to_owned()],
+                    &[true, true],
+                    &AsciiTokenizer,
+                )
+                .unwrap();
+        }
+        pending
+            .add_document(125_000, &["zebra".into()], &[true], &AsciiTokenizer)
+            .unwrap();
+        for budget in [4096, FTS5_SAFE_LEAF_BYTES] {
+            let flush = pending
+                .flush_to_segment(7, Fts5StructureRecord::empty_legacy(0), budget)
+                .unwrap();
+            let segment = &flush.structure.levels[0].segments[0];
+            let rows = Fts5SegmentRowSet::new(&flush.data_rows, &flush.idx_rows);
+            let report = rows.integrity_report(&flush.structure).unwrap();
+            assert_eq!(report.term_count, 4);
+            assert_eq!(report.idx_row_count, 4);
+            assert!(report.leaf_page_count > report.term_count);
+            let reader = rows.reader(segment);
+            for key in [b"0plain".as_slice(), b"1pl"] {
+                let hits = reader.exact_postings(key).unwrap().unwrap();
+                assert_eq!(hits.entries.len(), 15_001);
+                assert_eq!(hits.entries[0].rowid, 7);
+                assert_eq!(
+                    hits.entries[0].poslist.columns,
+                    vec![Fts5ColumnPositions::new(0, (0..70_000).collect())]
+                );
+                for (id, hit) in (100_000..115_000).zip(&hits.entries[1..]) {
+                    assert_eq!(hit.rowid, id);
+                    assert_eq!(
+                        hit.poslist.columns,
+                        vec![Fts5ColumnPositions::new(1, vec![0, 1])]
+                    );
+                }
+            }
+            for key in [b"0zebra".as_slice(), b"1ze"] {
+                assert_eq!(
+                    reader.exact_postings(key).unwrap().unwrap().rowids(),
+                    vec![125_000]
+                );
+            }
+            let mut broken = flush.data_rows.clone();
+            broken.remove(1);
+            assert!(
+                Fts5SegmentRowSet::new(&broken, &flush.idx_rows)
+                    .integrity_report(&flush.structure)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn segment_writer_rejects_invalid_doclists_instead_of_omitting_terms() {
+        let entry = Fts5DoclistEntry::new(5, Fts5Poslist::new(false, Vec::new()));
+        let term = Fts5SegmentTerm::new(
+            b"0bad".to_vec(),
+            Fts5Doclist::new(vec![entry.clone(), entry]),
+        );
+        let err = encode_segment_pages(1, std::iter::once(term), 4096).unwrap_err();
+        assert!(err.to_string().contains("strictly increasing"));
     }
 
     #[test]
