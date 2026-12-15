@@ -94,6 +94,50 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-15 - KEPT (bd-w4pr1.13.21, integer projections, bulk still 1.083 times stock)
+
+On fd1c7a690, serialization, concatenation and affinity consumed 13.77%,
+10.94% and 5.17% of the bulk insert profile. In a454a8981, engine.rs in
+fsqlite-vdbe validates a straight-line, single-column virtual cursor loop
+and writes its projections into the existing record buffer in one pass.
+The ordinary Insert still owns allocation, constraints and transaction
+effects. The helper in fsqlite-types/src/value.rs uses the same decimal
+format as the scalar operation. The first prototype compared equal on 60
+file cases yet missed the production path. EXPLAIN supplied a different
+NewRowid flag. A red guard and an instruction trace caught it. The real
+loop now reached VColumn 80 times with zero Concat dispatches. A long-text
+control reached both 80 times.
+
+Linux x86_64, rustc 908501772, release-perf ThinLTO with line tables and
+frame pointers. Under /data/projects/frankensqlite__gauntlet_workspace,
+artifacts/matrix/bulk-v2-focus2 ran the parent e22936364a56, candidate
+34a676fc0bd2 and SQLite 3.54.1 d4b2b9543e3a together. After 3 warmups,
+20 rounds for bulk_insert_1M_one_txn gave wall p50/p95/p99 in ms of
+554.18/574.07/577.50, 384.67/397.45/399.15 and 355.15/362.02/364.10.
+A/A 0.998. Five counts gave 5.410, 4.005 and 3.611 billion instructions.
+CPU medians were 586.09, 416.54 and 354.82 ms with 9, 9 and 1 threads.
+RSS rose from 69,388 to 72,494 KiB against stock 25,212. On
+memory_script_200k the wall ratio fell from 1.139 to 0.934 and the CPU
+ratio from 1.468 to 1.247. Discard bulk-v2-focus with failed perf samples.
+
+The same matrix directory contains bulk-v2-a (seven rounds, 17 rows,
+stock readback, identical ordered hashes across 28 million-row files,
+noisy open and multiprocess controls). See logs/bulk-v2-{suite,e2e,final}
+for 30 VM tests, 50 integration tests and 60 file comparisons. The paired
+verify-fd1c and verify-bulk diagnostic runs covered 121 cases with primary
++0.7%, geometric mean +0.9%, p90 +3.1% and worst category +2.6%.
+The concurrent alarm cleared on bulk-recheck-concurrent. In six rotations
+of bulk-recheck-insert, absolute candidate medians across 31 cases were
+0.950 to 1.006 times the parent. Three stock-normalized ratios rose 3.1
+to 3.4%. GROUP BY was about 3.8% slower on repeat in bulk-v2-group-recheck
+and bulk-v2-group-profile without running the projection. Its shared
+opcode loop warrants a separate layout check. These are maintenance
+results on a shared host. No suite parity or release certification.
+
+Retry bulk storage work only if a current profile still shows a large
+staged-leaf or record overhead. Keep the allocation and cancellation
+proofs. Recheck GROUP BY, peak memory and unrelated writes independently.
+
 ## 2026-12-15 - KEPT (bd-c0bsc, blocking WAL commits, autocommit still 3.91 times stock)
 
 The dedicated blocking poller can run without an attached native context.
@@ -147,6 +191,20 @@ facade, connection and WAL adapter changes add test coverage.
   `artifacts/matrix/{dedicated-v1-b,dedicated-v1-c-stage,wal-v1-a7,wal-v1-focus}`,
   `artifacts/bd-c0bsc/proof_pack` and
   `.bench-history/verify-dedicated-vs-verify-parent.json`.
+- Integration with bd-1qmz4 exposed two test-order failures. A runtime
+  test could raise the process tracing ceiling, correctly forcing the
+  detached commit to decline. With the same original test executable,
+  the preceding test plus DEBUG failed and WARN and OFF passed. The
+  public blocking test could also see zero hits under DEBUG. Test-only
+  diff d495462d9abf on 7f8834f6c isolates both probes and requires a
+  child receipt after stock readback. The quiet case still requires
+  cancellation at the last pre-mask hook. A second child proves a DEBUG
+  subscriber declines and pre-cancel still aborts. All 48 focused tests
+  passed. Both reproductions passed at all three trace levels. RCH
+  all-target check and strict Clippy passed on hz2 and hz4 respectively.
+  Formatting passed. UBS retained both blocking.rs panic findings.
+  See `logs/wal-cancel-order-*.log` and `logs/wal-trace-*.log` in the
+  same workspace.
 
 ## 2026-12-15 - KEPT (bd-3jyou, INNER JOIN ON, the scrambled chain now seeks seven times per driver row)
 
@@ -194,6 +252,49 @@ scan and LIMIT policies.
   both perf profiles and both Massif logs there, `artifacts/source/on-v1*`,
   `artifacts/conformance/*-slt`, `.bench-history/on-v1-vs-base.json`, and
   `logs/{red-3jyou2,on-v1-join-ram2,on-v1-clippy-ram,on-v1-fmt-final}.log`.
+
+## 2026-12-15 - KEPT (bd-1qmz4, avoid the maintenance wait when a peer supplies the first WAL header)
+
+In fsqlite-core/src/connection.rs a WAL that appeared empty could already
+contain a peer's commit by the time the opener rechecked its length. The
+opener then requested a maintenance fence. Retry normal admission on a
+header-sized file just as after a racing CREATE. The second observation
+is reason to validate, never proof that the file is safe. Preserve the
+validated prefix, lock order, damaged-file handling and sync policy.
+
+- thinkstation1, Linux x86_64, f5e2f4e7d vs engine patch 71c039d63145,
+  release-perf with ThinLTO, line tables and frame pointers. CLI hashes
+  c511f362d773 and 8fc9703d10ac. The new populated-probe test failed on
+  the parent. All 15 focused tests passed with the fix, including invalid
+  and short headers. The 13 core and two API cases passed. Final test
+  cleanup 11198d4af3e5 passed workspace all-target check, Clippy with
+  warnings denied and fmt. connection.rs exceeds the UBS size limit.
+- On two controlled pauses around the first 4,152-byte WAL publication,
+  the opener took 5.075 and 5.073 seconds on the parent, 0.064 and 0.064
+  seconds with the fix. The adjacent cuts remained fast. All readbacks
+  saw the peer's row and passed stock integrity checks. A separate
+  uninstrumented run saw no two-second stalls in 48 attempts.
+- Nine rounds of eight processes writing 500 rows each failed the
+  duplicate-stock control. In 13 more rounds against SQLite 3.54.1,
+  shared-table p95 fell from 5.430 to 0.572 seconds, separate-table p95
+  from 5.344 to 0.682. Throughput still lost at 0.739 and 0.522 of stock
+  respectively. The shared counted replay rose from 71,592 to 81,455
+  user instructions per row. Twelve further counted replays had medians
+  68,726 and 69,749 (CV 9.2% and 7.6%) vs stock 24,524. Separate tables
+  took 64,436 and 66,408 vs stock 24,834. Investigate repeated admission
+  proofs or publication waits with a changed-file invalidation control
+  before pursuing throughput here.
+- The first 121-pair diagnostic flagged concurrent writers at +11.2%.
+  Eight alternating three-cell repetitions gave +5.0% with a second
+  copy of the same parent at +3.1%. The reverse full run went from
+  4.1820 to 4.1716 in that category and 1.4431 to 1.4049 weighted.
+  Keep the original alert. Dirty writer binaries failed provenance.
+  Neither these diagnostics nor the cut experiment qualify a release.
+- Evidence in `/data/projects/frankensqlite__gauntlet_workspace` includes
+  `artifacts/bd-1qmz4/proof_pack/{f5e-cut-*,opener-v1-cut-*}`,
+  `artifacts/matrix/{opener-v1-d,opener-v1-d13,opener-v1-dcnt2,opener-recheck3}`,
+  `.bench-history/verify-opener*-vs-verify-parent*.json`, and
+  `logs/{open-red-ram,opener-v1-*,wal-v1-a7}.log`.
 
 ## 2026-12-15 - KEPT (bd-0z5f0: the parallel plan's min / max of a TEXT column compare each stored text in place; max(b) x1.83 -> x1.09 stock, prediction x0.8 missed; the other parallel rows unchanged; stock 3.54.1 live)
 

@@ -593,6 +593,235 @@ fn observed_disjoint_writer_overlap_for_certificate() {
 }
 
 #[test]
+fn writer_ledger_rejects_incomplete_duplicate_phantom_and_wrong_rows() {
+    let good = [(0, 1, 7), (0, 2, 9)];
+    assert!(writer_ledger_matches(&good, &good, &good));
+    assert!(!writer_ledger_matches(&good, &good[..1], &good));
+    assert!(!writer_ledger_matches(&good, &good, &good[..1]));
+    let duplicate = [good[0], good[0]];
+    assert!(!writer_ledger_matches(&good, &duplicate, &duplicate));
+    let phantom = [good[0], good[1], (1, 3, 11)];
+    assert!(!writer_ledger_matches(&good, &good, &phantom));
+    assert!(!writer_ledger_matches(&good, &good, &[good[0], (0, 2, 8)]));
+}
+
+type WriterRow = (i64, i64, i64);
+
+fn writer_ledger_matches(
+    planned: &[WriterRow],
+    acknowledged: &[WriterRow],
+    persisted: &[WriterRow],
+) -> bool {
+    planned == acknowledged
+        && acknowledged == persisted
+        && planned.windows(2).all(|pair| pair[0].1 < pair[1].1)
+}
+
+const WRITERS: i64 = 100;
+const INSERTS: i64 = 100;
+const WRITER_SEED: i64 = 0x6d41;
+
+enum WriterProgress {
+    Began(i64, u64),
+    Dirty(i64, u64),
+    Published(i64, u64, Vec<WriterRow>),
+}
+
+// An issued INSERT only becomes an acknowledgement after the entire
+// transaction commits. No retry can turn a refused overlap into a pass.
+async fn hold_disjoint_writes(
+    path: &str,
+    worker: i64,
+    progress: &mpsc::Sender<WriterProgress>,
+    permission: mpsc::Receiver<()>,
+    deadline: std::time::Instant,
+) {
+    let conn = fsqlite::Connection::open(path).await.expect("open writer");
+    conn.set_reject_mem_fallback(true);
+    conn.set_strict_mem_fallback_rejection(true);
+    assert!(conn.is_concurrent_mode_default());
+    assert!(conn.file_identity().await.unwrap().is_some());
+    assert_eq!(
+        fsqlite_query_sorted(&conn, "PRAGMA journal_mode")
+            .await
+            .unwrap(),
+        vec![vec!["wal".to_owned()]]
+    );
+    conn.reset_fallback_decision_evidence();
+    conn.execute("BEGIN").await.expect("default BEGIN");
+    let snapshot = conn.current_concurrent_snapshot_seq().expect("concurrent");
+    progress
+        .send(WriterProgress::Began(worker, snapshot))
+        .unwrap();
+    permission
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .expect("every worker must have begun");
+    let mut issued = Vec::new();
+    for offset in 1..=INSERTS {
+        let key = worker * INSERTS + offset;
+        let value = key * 17 + WRITER_SEED;
+        let sql = format!("INSERT INTO writer_{worker} VALUES({key},{value})");
+        assert_eq!(conn.execute(&sql).await.expect(&sql), 1);
+        issued.push((worker, key, value));
+    }
+    assert_eq!(conn.current_concurrent_snapshot_seq(), Some(snapshot));
+    progress
+        .send(WriterProgress::Dirty(worker, snapshot))
+        .unwrap();
+    permission
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .expect("every worker must have written");
+    conn.execute("COMMIT").await.expect("disjoint commit");
+    let seq = conn.last_local_commit_seq().expect("published");
+    assert!(seq > snapshot);
+    let fallback = conn.fallback_decision_snapshot();
+    assert!(!fallback.truncated && fallback.decisions.is_empty());
+    conn.close().await.expect("bounded writer close");
+    progress
+        .send(WriterProgress::Published(worker, seq, issued))
+        .unwrap();
+}
+
+/// All 100 transactions are held open after their last successful insert.
+/// Both gates and the shutdown share one absolute deadline. The driver
+/// drops its senders on failure so peers cannot wait at a broken barrier.
+fn drive_disjoint_writers(path: &str, roots: &[u32]) -> Result<Vec<WriterRow>, String> {
+    let start = std::time::Instant::now();
+    let deadline = start + Duration::from_secs(180);
+    let (tx, rx) = mpsc::channel();
+    let mut releases = Vec::new();
+    let mut workers = Vec::new();
+    for worker in 0..WRITERS {
+        let (release, permission) = mpsc::sync_channel(1);
+        releases.push(release);
+        let path = path.to_owned();
+        let progress = tx.clone();
+        workers.push(thread::spawn(move || {
+            asupersync::test_utils::run_test(|| async {
+                hold_disjoint_writes(&path, worker, &progress, permission, deadline).await;
+            });
+        }));
+    }
+    drop(tx);
+    let mut acknowledgements = Vec::new();
+    let mut snapshots = BTreeMap::new();
+    for phase in ["began", "dirty", "published"] {
+        let mut arrivals = BTreeMap::new();
+        for _ in 0..WRITERS {
+            let next =
+                rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+            let (id, seq) = match (phase, next) {
+                ("began", Ok(WriterProgress::Began(id, seq))) => {
+                    snapshots.insert(id, seq);
+                    (id, seq)
+                }
+                ("dirty", Ok(WriterProgress::Dirty(id, seq))) => {
+                    assert_eq!(snapshots.get(&id), Some(&seq));
+                    (id, seq)
+                }
+                ("published", Ok(WriterProgress::Published(id, seq, issued))) => {
+                    acknowledgements.extend(issued);
+                    (id, seq)
+                }
+                _ => {
+                    return Err(format!(
+                        "writer barrier {phase} stopped after {} arrivals",
+                        arrivals.len()
+                    ));
+                }
+            };
+            assert!(arrivals.insert(id, seq).is_none());
+            let root = roots[usize::try_from(id).unwrap()];
+            let first = id * INSERTS + 1;
+            let last = first + INSERTS - 1;
+            let elapsed = start.elapsed().as_millis();
+            println!(
+                "writer={id} phase={phase} root={root} keys={first}..{last} seq={seq} ms={elapsed}"
+            );
+        }
+        if phase != "published" {
+            for sender in &releases {
+                sender.send(()).expect("release live participant");
+            }
+        }
+    }
+    for worker in workers {
+        worker.join().expect("writer exited");
+    }
+    assert!(std::time::Instant::now() <= deadline);
+    acknowledgements.sort_unstable();
+    Ok(acknowledgements)
+}
+
+#[test]
+fn hundred_live_writers_hold_ten_thousand_inserts_before_first_commit() {
+    let database = tempfile::NamedTempFile::new().unwrap();
+    let path = database.path().to_str().unwrap();
+    let stock = rusqlite::Connection::open(path).unwrap();
+    stock
+        .execute_batch("PRAGMA page_size=8192; PRAGMA journal_mode=WAL;")
+        .unwrap();
+    let mut roots = Vec::new();
+    let mut planned = Vec::new();
+    for worker in 0..WRITERS {
+        let table = format!("writer_{worker}");
+        stock
+            .execute_batch(&format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY, v INTEGER);"
+            ))
+            .unwrap();
+        let root: u32 = stock
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name=?1",
+                [&table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(root > 1 && !roots.contains(&root));
+        roots.push(root);
+    }
+    let pages: i64 = stock
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap();
+    drop(stock);
+    for key in 1..=WRITERS * INSERTS {
+        planned.push(((key - 1) / INSERTS, key, key * 17 + WRITER_SEED));
+    }
+    println!("seed={WRITER_SEED} writers={WRITERS} inserts={INSERTS} attempts=1 retries=0");
+    let acknowledged = drive_disjoint_writers(path, &roots).expect("all participants");
+    let stock =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("fresh independent SQLite reopen");
+    let mut actual = Vec::new();
+    for worker in 0..WRITERS {
+        let mut stmt = stock
+            .prepare(&format!("SELECT id,v FROM writer_{worker} ORDER BY id"))
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((worker, r.get(0)?, r.get(1)?)))
+            .unwrap();
+        for row in rows {
+            actual.push(row.unwrap());
+        }
+    }
+    let after: i64 = stock
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after, pages, "preallocated leaves should never split");
+    let check: String = stock
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    assert!(writer_ledger_matches(&planned, &acknowledged, &actual));
+    println!(
+        "sqlite={} acknowledged={} persisted={} integrity={check}",
+        rusqlite::version(),
+        acknowledged.len(),
+        actual.len()
+    );
+}
+
+#[test]
 fn overlapping_same_page_writer_conflict_preserves_winner() {
     asupersync::test_utils::run_test(|| async {
         let database = tempfile::NamedTempFile::new().expect("same-page database");

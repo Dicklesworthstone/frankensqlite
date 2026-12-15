@@ -276,15 +276,29 @@ impl TieredStorage {
     /// Collect all L2 records for one object, deduplicated by ESI.
     #[must_use]
     pub fn l2_records_for_object(&self, object_id: ObjectId) -> Vec<SymbolRecord> {
-        let mut by_esi = BTreeMap::<u32, SymbolRecord>::new();
+        self.l2_symbols_by_esi(object_id)
+            .into_values()
+            .cloned()
+            .collect()
+    }
+
+    fn l2_symbols_by_esi(&self, object_id: ObjectId) -> BTreeMap<u32, &SymbolRecord> {
+        let mut by_esi = BTreeMap::<u32, &SymbolRecord>::new();
         for segment in self.l2_segments.values() {
             for record in segment {
                 if record.object_id == object_id {
-                    merge_symbol_record_by_esi(&mut by_esi, record.clone());
+                    by_esi
+                        .entry(record.esi)
+                        .and_modify(|selected| {
+                            if prefer_symbol_record(selected, record) {
+                                *selected = record;
+                            }
+                        })
+                        .or_insert(record);
                 }
             }
         }
-        by_esi.into_values().collect()
+        by_esi
     }
 
     /// Commit one rotated segment under the configured durability policy.
@@ -354,6 +368,9 @@ impl TieredStorage {
     }
 
     /// Fetch one object through tiered storage (L2 fast path, then L3 fallback).
+    ///
+    /// Cancellation at remote admission returns `Busy`. Cancellation of
+    /// local decoding returns `Abort` and must never trigger a remote retry.
     pub fn fetch_object<Caps, R>(
         &mut self,
         cx: &Cx<Caps>,
@@ -366,7 +383,17 @@ impl TieredStorage {
         Caps: cap::SubsetOf<cap::All>,
         R: RemoteTier,
     {
-        let local_records = self.l2_records_for_object(object_id);
+        let local = self.l2_symbols_by_esi(object_id);
+        // Fewer than K distinct symbols cannot reconstruct the object, even
+        // with repairs. Check remote admission before copying those payloads
+        // or starting a decoder. K or more is only a necessary condition:
+        // the decoder still verifies integrity, layout and recoverability.
+        if let Some((_, first)) = local.first_key_value()
+            && source_symbol_count(first.oti).is_ok_and(|required| local.len() < required)
+        {
+            cx.checkpoint().map_err(|_| FrankenError::Busy)?;
+        }
+        let local_records: Vec<_> = local.into_values().cloned().collect();
         if !local_records.is_empty() {
             match recover_object_hybrid(cx, &local_records) {
                 Ok(local) => {
@@ -1409,6 +1436,46 @@ mod tests {
                 .any(|rejected| rejected.reason == SymbolRejectionReason::HashMismatch)
         );
         assert!(decode_proof_report_ok(&failure.proof));
+    }
+
+    #[test]
+    fn cancelled_shortfall_counts_distinct_symbols_and_allows_a_fresh_retry() {
+        let object_id = object_id_from_u64(0xEC5_0020);
+        let payload = b"four source blocks of eight";
+        let full = make_symbol_records(object_id, payload, 8, 0);
+        assert_eq!(full.len(), 4);
+        let mut storage = TieredStorage::new(DurabilityMode::local());
+        storage.insert_l2_segment(501, full[..3].to_vec());
+        storage.insert_l2_segment(502, vec![full[2].clone()]);
+        let mut remote = MockRemoteTier::default();
+        remote.set_object_symbols(object_id, full);
+        let cancelled = Cx::<cap::All>::new();
+        cancelled.cancel();
+        assert!(matches!(
+            storage.fetch_object(&cancelled, object_id, 1, Some(&mut remote), Some(remote_cap(1))),
+            Err(FrankenError::Busy)
+        ));
+        assert_eq!(remote.fetch_calls(), 0);
+        assert!(storage.take_decode_audit_entries().is_empty());
+        assert!(!storage.l2_segment_exists(storage.write_back_segment_id()));
+
+        let live = Cx::<cap::All>::new();
+        let recovered = storage
+            .fetch_object(&live, object_id, 2, Some(&mut remote), Some(remote_cap(1)))
+            .expect("uncancelled retry must repair the missing symbol");
+        assert_eq!(recovered.bytes, payload);
+        assert_eq!(recovered.write_back_count, 1);
+        assert_eq!(remote.fetch_calls(), 1);
+        assert!(matches!(
+            storage.fetch_object(&cancelled, object_id, 3, Some(&mut remote), Some(remote_cap(1))),
+            Err(FrankenError::Abort)
+        ));
+        let replay = storage
+            .fetch_object(&live, object_id, 4, Option::<&mut MockRemoteTier>::None, None)
+            .expect("repaired object must be locally readable");
+        assert_eq!(replay.bytes, payload);
+        assert!(!replay.remote_used);
+        assert_eq!(remote.fetch_calls(), 1);
     }
 
     #[test]

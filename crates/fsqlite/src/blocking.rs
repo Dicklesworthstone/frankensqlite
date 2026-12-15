@@ -6757,6 +6757,26 @@ mod tests {
     #[test]
     fn blocking_wal_sole_writer_yields_to_a_peer_snapshot()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // A tracing dispatcher in any other test can disable this route
+        // process-wide. Isolate the real blocking connection and require
+        // its readback marker, so an unmatched child filter cannot pass.
+        const CHILD: &str = "FSQLITE_TEST_BLOCKING_WAL_SNAPSHOT";
+        if std::env::var(CHILD).as_deref() != Ok("child") {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "blocking::tests::blocking_wal_sole_writer_yields_to_a_peer_snapshot",
+                    "--nocapture",
+                ])
+                .env(CHILD, "child")
+                .output()?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stderr).contains("blocking WAL verified"),
+                "missing blocking WAL receipt: {output:?}"
+            );
+            return Ok(());
+        }
         let dir = tempfile::tempdir()?;
         let path = temp_path(&dir, "blocking-wal.db");
         let settings = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
@@ -6854,6 +6874,7 @@ mod tests {
         assert_eq!(rows, (1..=69).map(|id| (id, id * 7)).collect::<Vec<_>>());
         let integrity: String = stock.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         assert_eq!(integrity, "ok");
+        eprintln!("blocking WAL verified");
         Ok(())
     }
 

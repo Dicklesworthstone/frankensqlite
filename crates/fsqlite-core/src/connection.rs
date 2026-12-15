@@ -7786,6 +7786,13 @@ where
             vfs.open(cx, Some(wal_path), VfsOpenFlags::READWRITE | VfsOpenFlags::WAL)?;
         let len = existing.file_size(cx)?;
         let _ = existing.close(cx);
+        if len >= u64::try_from(fsqlite_wal::WAL_HEADER_SIZE).unwrap_or(32) {
+            // A peer can publish the first frames between the initial
+            // empty probe and this recheck, just as it can race CREATE
+            // below. Revalidate the current file through normal admission.
+            // Its length alone never authorizes adoption or replacement.
+            return open_valid_wal_for_install(pager, vfs, cx, wal_path, true).await;
+        }
         if len != 0 {
             return Ok(None);
         }
@@ -11950,12 +11957,8 @@ impl PreparedStatement<'_> {
             return Ok(None);
         };
 
-        let schema_identity_carried = self.conn.stmt_microbatch_try_carry(
-            Arc::as_ptr(&self.program) as usize,
-            params.len(),
-            false,
-            None,
-        );
+        let schema_identity_carried =
+            self.conn.stmt_microbatch_try_carry(self, params.len(), false, None);
         if !schema_identity_carried {
             self.ensure_schema_identity_unchanged_after_local_refresh()?;
         }
@@ -26080,7 +26083,8 @@ impl Connection {
     /// ceremony with the previously cached micro-batch epoch. Returns
     /// `true` if the cached state matches the live connection shape *and*
     /// the renewal budgets (`max_r`, `max_us`) still permit reuse. Returns
-    /// `false` and writes fresh state otherwise (a "renewal").
+    /// `false` otherwise. Only a statement matching the current schema
+    /// and function registry can seed a renewal.
     ///
     /// Renewal-amortization note: `Instant::now()` on Linux is ~10–30 ns and
     /// can easily dominate the very schema-validation work we are trying to
@@ -26092,7 +26096,7 @@ impl Connection {
     /// the hit path free of syscalls.
     fn stmt_microbatch_try_carry(
         &self,
-        program_ptr: usize,
+        stmt: &PreparedStatement<'_>,
         binds_arity: usize,
         in_explicit_txn: bool,
         concurrent_session_id: Option<u64>,
@@ -26107,6 +26111,18 @@ impl Connection {
         let schema_cookie = *self.schema_cookie.borrow();
         let schema_generation = self.schema_generation.get();
         let function_registry_generation = self.function_registry_generation.get();
+        // Check the compiled plan before remembering the connection's
+        // current identity. Otherwise a failed validation after DDL can
+        // leave a fresh epoch for a stale program. Its next execution
+        // could write a row without maintaining a newly added index.
+        if stmt.schema_cookie != schema_cookie
+            || stmt.schema_generation != schema_generation
+            || stmt.function_registry_generation != function_registry_generation
+        {
+            self.stmt_microbatch_flush();
+            return false;
+        }
+        let program_ptr = Arc::as_ptr(&stmt.program) as usize;
         // Fast hit-check path: single borrow_mut, no syscalls, no allocations.
         {
             let mut slot = self.stmt_microbatch_state.borrow_mut();
@@ -41987,13 +42003,12 @@ impl Connection {
                     && !stmt.may_observe_change_tracking
                     && self.active_txn.borrow().is_some();
                 let microbatch_hit = if can_use_microbatch_carry {
-                    let program_ptr = Arc::as_ptr(&stmt.program) as usize;
                     let session_id = if self.concurrent_txn.get() {
                         *self.concurrent_session_id.borrow()
                     } else {
                         None
                     };
-                    self.stmt_microbatch_try_carry(program_ptr, params.len(), true, session_id)
+                    self.stmt_microbatch_try_carry(stmt, params.len(), true, session_id)
                 } else {
                     false
                 };
@@ -222729,7 +222744,41 @@ mod tests {
         use crate::wal_adapter::SOLE_APPEND_PROVED;
         use std::time::Duration;
 
-        let _serial = super::fsqlite_core_test_serializer();
+        // The maximum tracing level is process-wide. An earlier runtime
+        // test can raise it even when this thread has no subscriber.
+        const MODE: &str = "FSQLITE_TEST_DETACHED_WAL_PROBE";
+        let debug = match std::env::var(MODE).as_deref() {
+            Ok("quiet") => false,
+            Ok("debug") => true,
+            _ => {
+                for mode in ["quiet", "debug"] {
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "connection::tests::detached_blocking_wal_cancellation_before_durability_mask",
+                            "--nocapture",
+                        ])
+                        .env(MODE, mode)
+                        .output()
+                        .expect("run detached WAL test in a fresh process");
+                    let receipt = format!("detached WAL {mode} verified");
+                    assert!(
+                        output.status.success()
+                            && String::from_utf8_lossy(&output.stderr).contains(&receipt),
+                        "missing {receipt}: {output:?}"
+                    );
+                }
+                return;
+            }
+        };
+        let _trace = debug.then(|| {
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(std::io::sink)
+                    .finish(),
+            )
+        });
         let dir = tempfile::tempdir().expect("database directory");
         let path = dir.path().join("detached.db");
         let name = path.to_str().expect("database path");
@@ -222752,11 +222801,16 @@ mod tests {
         };
         let before = image();
         for (pre_cancel, cancel_at_proof) in [(true, false), (false, true), (false, false)] {
+            // Debug tracing deliberately precludes the synchronous proof.
+            // The quiet process must exercise all three cuts.
+            if debug && cancel_at_proof {
+                continue;
+            }
             run("BEGIN CONCURRENT").expect("begin retry");
             run("INSERT INTO t VALUES(5)").expect("stage same key");
             let (op, relay) = conn.root_cx().create_child_with_local_cancel_relay();
             op.checkpoint().expect("prime the operation's oracle stamp");
-            assert!(op.detached_blocking_wal_ready());
+            assert_eq!(op.detached_blocking_wal_ready(), !debug);
             if pre_cancel {
                 assert!(relay.cancel_local(CancelReason::UserInterrupt));
             }
@@ -222776,7 +222830,7 @@ mod tests {
                 run("COMMIT")
             };
             let reached_proof = SOLE_APPEND_PROVED.take().is_none();
-            assert_eq!(reached_proof, !pre_cancel, "commit result {outcome:?}");
+            assert_eq!(reached_proof, !debug && !pre_cancel, "commit result {outcome:?}");
             if pre_cancel || cancel_at_proof {
                 assert!(matches!(outcome, Err(FrankenError::Abort)), "{outcome:?}");
                 assert_eq!(image(), before, "cancelled writer changed a sidecar");
@@ -222798,6 +222852,8 @@ mod tests {
             .query_row("SELECT group_concat(id ORDER BY id) FROM t", [], |r| r.get(0))
             .expect("read committed keys");
         assert_eq!(ids, "1,2,3,4,5");
+        let mode = if debug { "debug" } else { "quiet" };
+        eprintln!("detached WAL {mode} verified");
     }
 
     /// Runs `helper_io_uring_engagement_receipt` in a process of its own
@@ -268979,6 +269035,107 @@ mod tests {
         });
     }
 
+    /// A failed renewal cannot certify a stale direct plan for its next call.
+    /// The connection API reports `SchemaChanged`. The handle then reparses.
+    #[cfg(feature = "native")]
+    #[test]
+    fn stale_prepared_insert_never_carries_a_failed_schema_check() {
+        async fn verify(indexed: bool, carry: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stale-plan.db");
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k, v TEXT)")
+                .await
+                .unwrap();
+            if !carry {
+                conn.execute("PRAGMA fsqlite.stmt_microbatch = OFF")
+                    .await
+                    .unwrap();
+            }
+            if indexed {
+                conn.execute("CREATE INDEX iv ON t(v)").await.unwrap();
+            }
+            let stmt = conn
+                .prepare("INSERT INTO t(k, v) VALUES(?1, ?2)")
+                .await
+                .unwrap();
+            conn.execute("CREATE INDEX ix ON t(k)").await.unwrap();
+            conn.execute("BEGIN").await.unwrap();
+            let params = [SqliteValue::Integer(13), SqliteValue::Text("value".into())];
+            let first = conn.execute_prepared_with_params(&stmt, &params).await;
+            let second = conn.execute_prepared_with_params(&stmt, &params).await;
+            let retried = stmt.execute_with_params(&params).await;
+            conn.execute("COMMIT").await.unwrap();
+            let reparses = stmt.reprepare_count();
+            drop(stmt);
+            conn.close().await.unwrap();
+
+            let stock = rusqlite::Connection::open(path).unwrap();
+            let count = |access: &str| {
+                let query = format!("SELECT count(*) FROM t {access} WHERE k = 13");
+                stock
+                    .query_row(&query, [], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            let counts = (count("NOT INDEXED"), count("INDEXED BY ix"));
+            assert_eq!(
+                counts,
+                (1, 1),
+                "indexed={indexed} carry={carry} stale calls {first:?}, {second:?}, handle {retried:?}, integrity {integrity}"
+            );
+            assert_eq!(integrity, "ok");
+            assert!(matches!(first, Err(FrankenError::SchemaChanged)));
+            assert!(matches!(second, Err(FrankenError::SchemaChanged)));
+            assert_eq!(retried.unwrap(), 1);
+            assert_eq!(reparses, 1);
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            for indexed in [false, true] {
+                for carry in [true, false] {
+                    verify(indexed, carry).await;
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn stale_prepared_rowid_lookup_cannot_renew_after_column_change() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a)")
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES(1, 17)").await.unwrap();
+            let stmt = conn.prepare("SELECT * FROM t WHERE id=?1").await.unwrap();
+            let params = [SqliteValue::Integer(1)];
+            let before = stmt.query_row_with_params(&params).await.unwrap();
+            assert_eq!(before.values().len(), 2);
+            conn.execute("ALTER TABLE t ADD COLUMN b INTEGER DEFAULT 19")
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                assert!(!conn.stmt_microbatch_try_carry(&stmt, 1, false, None));
+                assert!(conn.stmt_microbatch_state.borrow().is_none());
+            }
+            for _ in 0..2 {
+                let row = stmt.query_row_with_params(&params).await.unwrap();
+                assert_eq!(
+                    row.values(),
+                    &[
+                        SqliteValue::Integer(1),
+                        SqliteValue::Integer(17),
+                        SqliteValue::Integer(19),
+                    ]
+                );
+            }
+            assert_eq!(stmt.reprepare_count(), 1);
+        });
+    }
+
     #[test]
     fn test_stmt_microbatch_coalesces_repeated_inserts() {
         asupersync::test_utils::run_test(|| async {
@@ -275999,6 +276156,105 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].values()[0], SqliteValue::Integer(1));
             verify.close().await.expect("verify close");
+        });
+    }
+
+    /// bd-1qmz4: an opener can miss the first header on an existing, empty
+    /// WAL. A peer then publishes before the headerless admission recheck.
+    /// Avoid a timing assertion by exercising those two observations directly.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_install_wal_backend_adopts_first_commit_after_empty_probe() {
+        use fsqlite_pager::{JournalMode, MvccPager as _};
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("database directory");
+            let path = dir.path().join("first-frame.db");
+            let name = path.to_str().expect("database path");
+            let wal_path = wal_path_for_db_path(name);
+            let seed = Connection::open(name).await.expect("seed");
+            seed.execute("PRAGMA journal_mode=WAL").await.expect("WAL");
+            seed.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").await.expect("schema");
+            seed.close().await.expect("checkpoint and close");
+
+            let peer = Connection::open(name).await.expect("live peer");
+            let cx = Cx::new();
+            let vfs = UnixVfs::new();
+            let pager = Arc::new(
+                SimplePager::open_with_cx(&cx, vfs, &path, PageSize::DEFAULT)
+                    .await
+                    .expect("second opener"),
+            );
+            assert_eq!(pager.journal_mode(), JournalMode::Wal);
+            assert_eq!(std::fs::metadata(&wal_path).expect("empty WAL").len(), 0);
+            assert!(
+                super::open_valid_wal_for_install(&pager, &vfs, &cx, &wal_path, true)
+                    .await
+                    .expect("first probe")
+                    .is_none()
+            );
+
+            peer.execute("INSERT INTO t VALUES(7)").await.expect("first commit");
+            let published = std::fs::read(&wal_path).expect("published WAL");
+            assert!(published.len() > fsqlite_wal::WAL_HEADER_SIZE);
+            let mut wal = super::open_or_create_headerless_wal_for_install(
+                &pager, &vfs, &cx, &wal_path, PageSize::DEFAULT.get(), true,
+            )
+            .await
+            .expect("recheck existing WAL")
+            .expect("a newly valid generation must not require exclusive initialization");
+            assert!(!wal.is_headerless());
+            assert!(wal.last_commit_frame(&cx).expect("commit marker").is_some());
+            wal.close(&cx).expect("release rechecked handle");
+            assert_eq!(std::fs::read(&wal_path).expect("WAL after recheck"), published);
+            drop(pager);
+            peer.close().await.expect("close peer");
+            let stock = rusqlite::Connection::open(&path).expect("stock");
+            let id: i64 = stock
+                .query_row("SELECT id FROM t", [], |r| r.get(0))
+                .expect("committed row");
+            assert_eq!(id, 7);
+        });
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_install_wal_backend_rejects_invalid_header_after_empty_probe() {
+        use std::io::Write as _;
+
+        asupersync::test_utils::run_test(|| async {
+            for length in [1, fsqlite_wal::WAL_HEADER_SIZE - 1, fsqlite_wal::WAL_HEADER_SIZE] {
+                let dir = tempfile::tempdir().expect("database directory");
+                let path = dir.path().join("invalid-header.db");
+                let name = path.to_str().expect("database path");
+                let seed = Connection::open(name).await.expect("seed");
+                seed.execute("PRAGMA journal_mode=WAL").await.expect("WAL");
+                seed.execute("CREATE TABLE t(v)").await.expect("schema");
+                seed.close().await.expect("clean close");
+                let cx = Cx::new();
+                let vfs = UnixVfs::new();
+                let pager = Arc::new(
+                    SimplePager::open_with_cx(&cx, vfs, &path, PageSize::DEFAULT)
+                        .await
+                        .expect("opener"),
+                );
+                let wal_path = wal_path_for_db_path(name);
+                let bytes = vec![0xa5; length];
+                std::fs::File::create_new(&wal_path)
+                    .expect("private sidecar")
+                    .write_all(&bytes)
+                    .expect("invalid header");
+                assert!(
+                    super::open_or_create_headerless_wal_for_install(
+                        &pager, &vfs, &cx, &wal_path, PageSize::DEFAULT.get(), true,
+                    )
+                    .await
+                    .expect("recheck invalid WAL")
+                    .is_none(),
+                    "length {length} without a WAL index must still require fenced repair"
+                );
+                assert_eq!(std::fs::read(&wal_path).expect("intact WAL"), bytes);
+            }
         });
     }
 
