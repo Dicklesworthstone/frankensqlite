@@ -3288,6 +3288,7 @@ impl GroupCommitQueue {
     /// Holds `self.consolidator` once to transition `Flushing -> Complete` (or
     /// promote any pipelined peer batches to `Filling`), advances
     /// `self.completed_epoch`, and wakes epoch waiters whenever peers arrived.
+    #[cfg(not(feature = "fault-injection"))]
     fn complete_sole_sync_flush(&self) -> Result<()> {
         let mut consolidator = self
             .consolidator
@@ -33145,6 +33146,7 @@ where
     /// with zero extra copies; evict any stale pre-WAL image from `self.cache`
     /// instead of copying 4 KiB back into a `PageBuf`. Any `Buffered` pages
     /// retain the existing pool-owned cache admission path.
+    #[cfg(not(feature = "fault-injection"))]
     fn drain_committed_wal_pages_after_publish(&mut self) {
         let single_conn = self.single_connection_fast_path_enabled();
         let max_admit = self.cache.cache_page_budget().min(self.pool.capacity());

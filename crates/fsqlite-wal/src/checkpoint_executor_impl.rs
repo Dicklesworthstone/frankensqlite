@@ -457,6 +457,8 @@ pub(super) async fn execute_checkpoint_with_options<F: VfsFile>(
             expected_pages = sorted_pages;
 
             // Sync database after all frame writes.
+            #[cfg(feature = "fault-injection")]
+            crate::fault_hooks::process_crash_point("checkpoint_after_backfill_before_sync");
             target.sync_db(cx).await?;
 
             // If the checkpoint completed fully, truncate the database to the last
@@ -663,12 +665,16 @@ async fn replace_wal_generation<F: VfsFile>(
             let completion = target
                 .prepare_wal_reset(cx, wal.header(), new_seq, new_salts, truncate)
                 .await?;
+            #[cfg(feature = "fault-injection")]
+            crate::fault_hooks::process_crash_point("checkpoint_before_wal_reset");
             if let Some(completion) = completion {
                 wal.reset_tracked(cx, new_seq, new_salts, truncate, completion)
                     .await?;
             } else {
                 wal.reset(cx, new_seq, new_salts, truncate).await?;
             }
+            #[cfg(feature = "fault-injection")]
+            crate::fault_hooks::process_crash_point("checkpoint_after_wal_reset");
             target.finish_wal_reset(cx).await?;
             info!(
                 new_checkpoint_seq = new_seq,
