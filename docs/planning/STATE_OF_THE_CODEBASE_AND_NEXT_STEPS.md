@@ -1,5 +1,414 @@
 # State Of The Codebase And Next Steps
 
+## Release and main reality check, 2026-12-14 to 2026-12-15
+
+The compatibility engine can exchange real databases with SQLite. Do not
+recommend a general migration yet. A successful statement can remove the wrong
+row, and SQLite can still report integrity `ok`. First protect the affected
+workloads, then prove progress under contention, then judge speed on the same
+work. The September checklist below remains historical.
+
+Of the 35 goals reviewed below, three worked in the tested scope, 18
+worked partially, five lack sufficient evidence, six lack a connected
+production path and three have no identified implementation. They range
+from everyday SQL to optional hardware. Weight the wrong writes more
+heavily than the number of missing features.
+
+### Reproduce the release decision
+
+The GitHub v0.6.0 Linux amd64 release is commit `61085eb83`. Its archive
+matched the release API digest and the epoch-2 minisign signature. The
+executable SHA-256 was
+`d23841ad0c9c5374b4db296df4a3a70316560cb08eb54ce30c74725671029c91`.
+The source audit used `51444a2e7`, 479 commits later. Both say 0.6.0.
+The contract in `docs/contracts/sqlite_version_contract.toml` names 3.52.0.
+Both the target SQLite 3.52.0 (source ID beginning `557aeb4386`) and
+SQLite 3.54.1 (`555e07ef33`) participated. The latter also matches the
+workspace's bundled test oracle. Keep the two denominators separate.
+
+The Linux source CLI used for the probes had SHA-256
+`ec3199392436c640c3a1db7f4b9ffbfb40b8736e5229490adc5448fd8d6b14fb`.
+For build 30153581499777042 on hz3, remote Cargo finished with exit 0.
+RCH returned 1 because this planning file changed during the run. That
+was the sole reported delta. The recovered binary matched its worker
+hash. Treat those observations as candidate behavior. The source
+directory was reclaimed before a full manual recheck there. A second
+CLI build on vmi1152480 (30153581499777044) timed out with exit 124
+without yielding a replacement. The independent SQL runner below
+confirmed the mutation through another entry point.
+
+Run each variant in a fresh file. Close the writer, then query the file with
+an independent SQLite process.
+
+```sql
+CREATE TABLE t(a TEXT, d, b BLOB, n INTEGER);
+INSERT INTO t VALUES ('1',1,1,1);
+DELETE FROM t WHERE a=(SELECT d FROM t);
+SELECT changes(), count(*) FROM t;
+-- Reopen
+SELECT count(*) FROM t;
+PRAGMA integrity_check;
+```
+
+For `d` and `b`, stock keeps the row (`0|1`), while the release deletes it
+(`1|0`). Both return `ok` after reopen. With `+d` or `n` both engines delete
+the row. Keep these controls and test both comparison directions. A column
+with BLOB affinity and an expression without affinity must survive subquery
+folding as distinct cases. `bd-bsajz` owns the comparison logic.
+
+**Scope of the damage.** With 3.52.0 as the independent reader, repeat the
+four variants with operands reversed, then repeat all eight substituting
+`UPDATE t SET a='changed'` for `DELETE FROM t`. The release differs on
+eight of 16 fresh files, four unintended deletions and four unintended
+updates. Every integrity check passes. Require the surviving values and
+change counts before promoting the next binary (`bd-6hdwo.38`).
+
+The same eight cases failed with the source CLI. To test downstream
+effects, SQLite created four-row files with `CREATE INDEX idx_a ON t(a)`
+and an AFTER trigger recording `old.rowid,old.a`. The additional rows were
+`('2',2,2,2)`, `('01',3,3,3)` and four NULLs. Select rowid 1 inside the
+subquery, request `RETURNING rowid,a` and try both `INDEXED BY idx_a` and
+`NOT INDEXED`, both verbs, all four expressions and both transaction
+endings. On each CLI 16 of 32 immediate outcomes differed. Rollback
+restored the original state. Eight commits left the wrong table and
+trigger effects after independent reopen. The presence of an index is
+no workaround. These statements do not establish which physical access
+path the engine selected.
+
+**A search result can identify the right row and still mislead the user.**
+On a fresh database run
+
+```sql
+CREATE VIRTUAL TABLE d USING fts5(a,b);
+INSERT INTO d(rowid,a,b) VALUES
+  (17,'opal','red'),(23,'red','opal'),(29,'opal','opal');
+-- Close, reopen, then run each query separately.
+SELECT rowid FROM d WHERE a MATCH 'opal' ORDER BY rowid;
+SELECT rowid,highlight(d,0,'[',']'),highlight(d,1,'[',']')
+  FROM d WHERE a MATCH 'opal' ORDER BY rowid;
+```
+
+IDs 17 and 29 agree. The second query errors on the release, as do
+`snippet(d,0,'[',']','...',5)` and `bm25(d)`. Substituting
+`d MATCH 'a:opal'` gives `29|[opal]|[opal]` where both SQLite versions
+give `29|[opal]|opal`. Unrestricted `d MATCH 'opal'` correctly includes
+23 and highlights both columns on 29. Preserve the column mask for the
+auxiliary functions as well as row selection (`bd-6hdwo.39`). Start with
+`collect_fts5_match_queries_for_source` and `build_fts5_aux_context_for_source`
+in `crates/fsqlite-core/src/connection.rs`.
+
+### Evidence that does support use today
+
+* On Linux x86-64, each engine created a file, the other wrote to it, and
+  the creator reopened it. All six direction/encoding pairs passed with
+  each stock version. Checks included UTF-8, UTF-16LE, UTF-16BE, a unique
+  text index, Unicode, 9,400 bytes of overflow payload, both rows, the
+  encoding header and integrity. Full and filtered FTS5 dumps restored
+  through SQLite. Only the full dump included an unrelated table named
+  `ordinary_docsize`. Both found document 17.
+* The release handled savepoint rollback, a recursive CTE with a sliding
+  window, a deferred FK repaired before commit and a cascading delete,
+  per-row trigger IGNORE, JSON iteration, a real R-tree update/query,
+  generated columns, STRICT rejection and an indexed plan. It rejected
+  `sum(ALL v)` and FTS4. The inspected source CLI returned 6 for
+  `sum(ALL v)` over two threes (`bd-18kpr`) and supported `.mode json`.
+  Both still rejected `.import`, Markdown and table modes. For stored REAL zero,
+  `atan2(-v,-1)<0` gave 1 versus 0. Both returned 1 for literal
+  `-0.0` (`bd-xth2k`). The literal alone misses the difference.
+* On `51444a2e7` the six test executables below ran on Linux x86-64,
+  worker hz3, nightly-2026-08-31, locked graph, debug info off, two
+  test threads. The RCH Cargo invocation 30153581499777027 timed out
+  while building other targets. The compiled executables were identified
+  by SHA-256 and run individually on the worker. All 51 tests ran, none
+  ignored or filtered. This evidence covers those binaries only.
+
+| Cargo integration target | Passed | What that establishes |
+|---|---:|---|
+| `concurrent_writer_mvcc_oracle_e2e` | 13 | Includes observed overlap on distinct roots, same-page loser, eight-thread inserts and independent reopen |
+| `bd_v9e8q_split_lineage_write_skew` | 9 | Refuses skew on tested point misses, splits, ranges and unrelated intervening commits |
+| `wal_fec_live_recovery_e2e` | 5 | Protected frame recovery, inadequate symbols, corrupt sidecar, read-only and unprotected controls |
+| `defer_foreign_keys_pragma_gh161_oracle` | 7 | Deferred success and refusal, immediate enforcement and auto-reset |
+| `bd_zjocc_time_travel_history_semantics` | 4 | In-memory historical values, compound arms, TEMP shadow and live-state restoration |
+| `wal_reset_with_foreign_reader` | 13 | Foreign readers and writers, generation changes, public opens and shared index visibility |
+
+Run the first two via `rch exec -- cargo test --locked -p fsqlite-e2e
+--test <target> -- --test-threads=2`, the other four via the same command
+with `-p fsqlite-core`. Check the names and nonzero counts in the output.
+GitHub Actions is off. Neither a workflow declaration nor a green Cargo
+exit by itself proves these cases ran.
+
+**What overlapped.** In a separate `--exact --nocapture` replay of
+`observed_disjoint_writer_overlap_for_certificate`, both connections used
+io_uring in compatibility mode. Both read at sequence 2. The first two
+clean plans, for pages 3 and 2, occurred at logical times 4 and 5. The
+commits published at times 6 and 7 with sequences 3 and 4. Another process
+running SQLite 3.54.1 read 1 from both tables and returned integrity
+`ok`. All 11 embedded source hashes and the lock hash matched the audit
+checkout. This is evidence of real two-writer overlap within one process.
+There is no 100-writer, many-process or latency conclusion in that trace.
+
+### Larger checks and their limits
+
+RCH 30153581499777035 built `slt_differential_runner` and
+`swarm-multiprocess` on vmi1152480. The SHA-256 values were
+`7472df876b7bd1c72290b0ca04e8fda2833f6cced06b5bfdbb738e9a04172da7`
+and `9858857410a9e6984f5edbd5551b60f317d00f03bee8c76e3f4e6885ef1f2fd2`.
+The runner and worker copies matched. The worker source check matched
+2,106 tracked Rust sources under crates, crate and root manifests, Cargo
+config, lock and toolchain inputs. Execution was on Linux x86-64.
+
+**SQL logic.** Use the corpus at `c93ac416f05635ff5cc490009add936d9753d01d`
+from `docs/progress/bd-tbnnt-slt-differential.md`. All 622 file hashes
+verified against the manifest, SHA-256
+`a2c6278a8a31ed2c279572480ec7f08a18afc58b4eba32f14c53967036642531`.
+Run `--jobs 16 --timeout-secs 600 --child-memory-mb 2048
+--record-timeout-secs 60`. The 622 distinct result paths exactly matched
+the input inventory, including select4 and select5, both previously capped.
+All finished. Of 210,786 statements and 5,729,093 queries, 5,939,870
+matched strictly. Nine differed in signed zero only. There were no
+other result differences, one-sided errors, panics or missing records.
+Separately, live SQLite 3.54.1 disagreed with four recorded expectations
+in `evidence/slt_lang_aggfunc.test` out of 4,894,303 checks.
+
+**Check the comparator.** Run the CREATE and INSERT above, query counts
+for the `+d` and `d` predicates, execute the DELETE, read changes and
+count, then check integrity. In this separate seven-record input the
+same runner found two actual result mismatches via the blocking prepared
+API, one before and one after DELETE. All seven stock expectations agreed.
+The report command returned 0. Its exit status means that the run
+finished. Read `files.jsonl` and `divergences.jsonl` before making any
+claim about results. The big corpus is an in-memory sample that missed a
+destructive predicate this small test catches.
+
+**Ordering.** The public source CLI returned byte-identical results to
+3.52.0 over SQLite-created files with 100,000 rows in MEMORY and one
+million in FILE temp mode. Keys were NULL every 29th row and otherwise
+`(id*2381)%4093`. Names cycled through Alfa, alfa and Zürich. Order by
+`k DESC,name COLLATE NOCASE,id DESC`. The open trace showed zero versus
+131 distinct engine temporary database paths. This does not measure
+peak memory or prove interrupted merge cleanup.
+
+**Processes.** Each fresh run used WAL, NORMAL sync, concurrent mode ON,
+5,000 ms busy timeout and 32 seed rows. For the last two runs add
+`--iters=100 --seconds=120` (a ceiling) and the listed seed. Use a
+separate `--artifact-root` for each run.
+
+| Processes | Stop rule | Seed | Committed | Deletes | Stock rows | Busy retries |
+|---:|---|---:|---:|---:|---:|---:|
+| 8 | 20 seconds | 5067483393979531602 | 16,535 | 1,648 | 14,919 | 0 |
+| 16 | 60 seconds | 51444 | 60,159 | 6,090 | 54,101 | 3 |
+| 100 | 100 iterations each | 51444 | 10,000 | 945 | 9,087 | 0 |
+| 100 | 100 iterations each | 20261215 | 10,000 | 887 | 9,145 | 0 |
+
+All four passed 14 harness criteria. In each 100-process run all 100
+distinct PIDs reached exactly 100 commits. The intervals from first to
+last logged commit overlapped across all workers. That doesn't imply
+100 dirty transactions existed simultaneously. Independent read-only
+SQLite 3.52.0 checks found no extra non-seed IDs, no per-worker count
+discrepancies, all final progress payloads and integrity `ok`.
+`emit_op_jsonl` records the inserted key but omits the updated and
+deleted keys. An equal number of wrong deletions within a worker could
+escape that reconciliation. Add exact postimages and an independent
+acknowledgment stream in .40. Do not infer process-shared SSI from
+this workload.
+
+**Recovery.** With `--recovery-smoke`, both children reached the requested
+termination point. SQLite independently confirmed that row 13160200
+was absent before commit and row 13160201 survived after acknowledgment.
+Neither case interrupted a sync or emulated power loss.
+
+**Extension controls.** Check the stock build flags before interpreting
+an unsupported operation. The official 3.52.0 Linux x64 tools include
+DBSTAT, DBPAGE, CARRAY, GEOPOLY and SESSION. On that shell,
+`SELECT count(*) FROM carray(NULL)` returned 0 and `SELECT ieee754(2.5)`
+returned `ieee754(5,-1)`. A Geopoly virtual table returned the square
+with area 16 for a contained polygon overlap query. Both FrankenSQLite
+CLIs lacked these interfaces. Registered polygon scalar functions do
+not create the virtual table. After creating a table, the stock
+`sqlite_dbpage` virtual table returned the 4,096-byte first page with
+the SQLite header. Both FrankenSQLite CLIs rejected it. The shorter
+`dbpage` spelling from §14.7 failed in stock too.
+
+### Which parts of the vision are usable
+
+The README's implementation status, limitations and selected gates define
+what to try today. The comprehensive V1 specification under `docs/planning`,
+especially §§14, 16 and the acceptance criteria, sets the longer horizon.
+The older V numbers below keep the September crosswalk searchable. Use this
+table for the current verdict. Working means the stated slice ran. Partial
+means some functionality exists with a concrete gap. Unproven means an
+acceptance result is missing. Unwired means no full production path was
+found, even where components exist. Absent means no implementation found
+for the named target. These judgments are scoped to the inspected paths.
+
+| Goal | Source or observation at the audit revision | Required next outcome |
+|---|---|---|
+| V01 SQL | **Working** for the cases above via CLI and public connections | Repeat against the exact distribution on each supported platform |
+| V02 Parity | **Partial**. Wrong mutations, signed zero, quantifiers and expression evaluation (`bd-x26uz`) | Correct the evaluator shared by statements and prove persisted results, then qualify the full corpus |
+| V03 Default writers | **Working**. Both `connection.rs` constructors (20710, 21527) and e2e settings, executor and fairness defaults are true. CLI reports concurrent 1, serializable 1, merge SAFE | Retain defaults and verify observed overlap in every engine configuration |
+| V04 Isolation and recovery | **Partial**. Live split and first-committer checks pass. A policy value alone cannot demonstrate semantic merge | Exercise real same-page rebase and cell movement via `bd-3d5y3`, `bd-vptcs`. Keep conflicts safe |
+| V05 Concurrent proof | **Partial**. `bd-6hdwo.7/.8` exercise two roots. Canonical stress is simulated | Require .40–.43 and the direct overlap trace together |
+| V06 Speed and tails | **Unproven** at this revision. In `execute_commit_with_cx` around 105366–105710, eligible file commits release the registry guard across storage work and reacquire for publication. Schema and memory paths differ | Measure admission, physical I/O, publication, retries and p99s on `bd-w4pr1.4/.25–.27` before redesign |
+| V07 Shared authority | **Partial**. The Unix WAL index moves data between processes. The registry, `InProcessPageLockTable` and commit index in `SharedMvccCoordinationState` remain local | `bd-zywqc.20` must survive peer death and stale epochs across processes. Test conflict and GC decisions across participants |
+| V08 File portability | **Partial**. Linux file exchanges work. Windows mirrors lock bytes with heap-backed shared contents | `bd-6hdwo.9/.10` need two live processes on Windows. Avoid mixing writers there |
+| V09 ATTACH atomicity | **Unproven** across a crash between durable decisions | Kill between publications on distinct files, require all-old or all-new after independent reopen (`bd-attached-multidb-crash-atomicity-mhbf1`) |
+| V10 Async and cancellation | **Partial**. Public async engine and real io_uring exist. `ensure_write_coordinator_service_started` still waits for shutdown | Unify the commit handoff (`bd-1b7j0.1`), protect outstanding buffers (.35), exercise cancellation before and after durability (`bd-2jpu6`) |
+| V11 Planning | **Partial**. Indexed SEARCH observed. Skip scan and long explicit join chains have open execution work | `bd-nax2y`, `bd-3jyou`, `bd-1dp9.6.7.5/.6` need measured plans, correct rows and bounded materialization |
+| V12 Extensions | **Partial**. JSON and spatial smoke work. Manual Session plus apply exist in `fsqlite/src/lib.rs` and `compat/changeset.rs`. FTS4 missing | `bd-26rjq`, `bd-9u4zp`, .44, .46–.48, .51 and .58–.60 need stock differential checks on actual modules |
+| V13 FTS5 | **Partial**. Real shadow reload and dump, incorrect column-scoped highlighting and pending large-corpus proof | Fix .39, then run ranked search, incremental writes and RSS on real CASS data (`bd-fts5-lazy-shadow-reads-itcc4.5/.6`) |
+| V14 Resource controls | **Partial**. `apply_cache_size_to_pager`, `execute_pragma_mmap_size` and temp runtime wiring exist. The old blanket inert verdict is obsolete | Resolve `bd-uy0w4` under growth, truncate and VACUUM. Verify allocations, spill I/O and actual workers independently of PRAGMA readback |
+| V15 Native ECS SQL | **Unwired**. Setting `fsqlite.mode=native` returned no mode. Subsequent SELECT success says nothing about storage | `bd-3mgq5.3/.4/.9/.10/.21/.22` need distinct persisted storage identities and the same SQL corpus after restart |
+| V16 Native commit | **Partial**. `native_commit/durable.rs` now has a durable coordinator. Ordinary SQL uses the compatibility pager | `bd-3mgq5.7/.8` must prove two actual sync boundaries, validation and index recovery from public writes |
+| V17 Durable SSI | **Unproven**. Runtime conflicts and durable replayable witnesses have separate obligations | Replay authentic witnesses after loss, epoch turnover and slot reuse (`bd-3mgq5.5/.6`) |
+| V18 Repair | **Working** for tested opt-in WAL groups. CLI with four symbols created a 33,680-byte sidecar. The unprotected control loses a damaged commit | Keep opt-in, pool and protected-range preconditions visible. Verify the exact repair boundary (`bd-1hi.10/.11`) before extending coverage |
+| V19 Encryption | **Partial**. Current `unlock_with_cipher` and `execute_pragma_rekey` replace the old no-op diagnosis. Native envelope and C key APIs remain separate | Verify restart, failed conversions and sidecar lifetime independently on each path (`bd-1vwiy`). No new cryptographic assurance here |
+| V20 History | **Partial**. In memory, AS OF sequence 2 returned 7 while live read returned 9. File reads failed explicitly. Snapshot capture skips files | `bd-1mt2x`, `bd-cd7jt`, `bd-acg74` need reopened histories across DDL, old readers, truncation and expiry |
+| V21 Replication | **Unwired** from SQL commit to durable follower SQL | `bd-3mgq5.11/.12/.17/.18` need snapshot resume, quorum and restarted follower equality before the loss budget |
+| V22 Tiering | **Unwired** for durable remote receipt, eviction and verified refill | Exercise real remote failures and the last local copy in `bd-3mgq5.19/.20/.23/.24` |
+| V23 Epochs and compaction | **Unproven** as one recoverable system | Retain pinned snapshots through interrupted publication and reclaimed storage (`bd-3mgq5.13–.16/.25`) |
+| V24 Queues | **Partial**. Transaction telemetry works. A test-created queue cannot establish built-in SQL ownership | .11–.14 must exercise claims, expiry, cancellation and reclaim on fresh connections |
+| V25 SLOs | **Unwired** from live samples through actuation | .15–.18 require shadow decisions before bounded cancel-aware control. Reject fabricated telemetry |
+| V26 Browser | **Partial**. Worker persistence modes save explicit snapshots. `vfs-init.ts` does not supply per-page durability | `bd-1f72r`, `bd-13yok`, `bd-2ua2e` need worker death and restart before and after checkpoints |
+| V27 Rust, C and shell | **Partial**. `blocking.rs` has Send, non-Sync connections and aggregate/window registration. C prepare/step is a subset. The release shell lacks JSON and Markdown output modes and `.import` | `bd-aoopz`, `bd-2jpu6.6`, .49/.50 need executable consumer programs, hook/backup lifecycle and terminal sessions |
+| V28 Release | **Partial**. Signed Linux archive verified. Release API lists Linux amd64/arm64 and Windows amd64. macOS archives missing (`bd-kwvn1`) | Require exact-tag DSR, clean installs, version agreement and linked test evidence (`bd-7rg1a`, `bd-1dp9.9.8`, `bd-2yqp6.7.3`) |
+| V29 Bounds | **Unproven**. Synthetic pruning is distinct from total resident version bytes under long-lived readers | .19–.22 need active and idle horizon tests including cleanup, peak and steady-state bytes |
+| V30 Multi-WAL | **Unwired**. One ordinary WAL per database | .23/.24 require evidence of a single-stream bottleneck first, then atomic multi-shard recovery |
+| V31 Consensus | **Absent** for end-to-end linearizable reads | .25/.26 require real replication first, then leader loss and partition histories |
+| V32 GPU | **Absent** for production bulk repair | .27/.28 require measured hardware benefit, identical decoding and CPU fallback |
+| V33 PMEM | **Absent** for a persistence-domain-aware public path | .29/.30 require real hardware and power interruption receipts |
+| V34 Vector and parallel SQL | **Partial**. Selected aggregate work reached SQL by `b899115a9`. This does not establish generic parallel plans | `bd-b434d` and .33 need worker observations, non-associative value checks and cancellation |
+| V35 Column projections | **Unwired** for persistent automatic groups | .31/.32 require transactional maintenance and snapshot equivalence after DML, compaction and restart |
+
+Bare child numbers refer to `bd-6hdwo`. The table consolidates the README,
+the specification and prior project ambitions. A long-term item in this
+table is not automatically a release requirement for compatibility mode.
+
+### Bridge priorities
+
+1. Require actual surviving rows for write predicates and actual matching
+   positions for search results. Run against the signed binary and the proposed
+   replacement on the same fixtures. Treat an unsupported operation separately
+   from a successfully executed wrong result.
+2. Require the Phase 6 gates to exercise real storage. Keep the model tests as
+   unit evidence. Compare the complete set of committed keys and values after
+   restart with an independently recorded acknowledgment history.
+3. Run the release scorecard only on candidates with correct answers. Keep
+   the existing performance thresholds and the scope hold in `bd-w4pr1.17`.
+4. Carry the uncovered CLI and extension work in the graph. Keep the full
+   target in the specification separate from the current parity denominator.
+
+### What changes a release decision
+
+**Fix first.** Gate affected write workloads on .38 and `bd-bsajz`.
+Run the same fixtures using the distributed binary and its replacement.
+Retain the release as a known failure control. A correct result on one
+query plan is insufficient if a prepared, indexed or reversed comparison
+still commits a different mutation. Independently fix excluded FTS hits
+and check ranking on a real corpus. Continue normal correctness work
+during the scope hold.
+
+**Prove the writer contract.** Keep the current unit models and add
+live measurements at the call sites in
+`crates/fsqlite-harness/src/verification_gates.rs`. Each successful claim
+needs a matching, completed workload, source, executable and outcome.
+In particular, `execute_gate` checking a command's exit code cannot tell
+an exact test from a filter that matched nothing.
+
+| Current selection at 51444a2e7 | Test that would discriminate the failure |
+|---|---|
+| Phase 3 parser suite and roundtrip property. B-tree properties in `cursor.rs:33613–33683` generate lengths below 200 and 500 | Account for 95% of the reference grammar and an hour of real fuzzing. Run 10,000 operations on one evolving tree. Setting the number of cases to 10,000 exercises a different property |
+| Phase 4 `test_sorter_spill_to_disk_under_low_threshold` in `engine.rs:53392` pushes five values with a one-byte threshold | Compare complete SQL output for 100,000 in-memory rows and one million rows with observed spill and merge |
+| Phase 5 `assessment_produces_parity_verdict` uses a 12-scenario assessment. Phase 6 `bd_2npr_mvcc_concurrent_writer_stress:898` simulates the crash | .42 must reach each interruption in a process, then reconcile acknowledged effects in 100 distinct scenarios. Separate durability from the later repair window |
+| Phase 6 `bd_2npr_mvcc_concurrent_writer_stress:796` simulates 100 total transactions including aborts. Its deadlock flag is initialized to false | .40 needs 100 simultaneous writers with 100 writes each, durable values, a progress watchdog and no phantom rows |
+| `bd_bca_2_phase6_mvcc_ssi_compliance` supplies dependency flags and checks permutations. `csqlite_wal_snapshot_read_stability` uses rusqlite | .41 must exercise actual reads and commit decisions across representatives of three-transaction schedules. Distinguish missed dependencies, FCW refusal and legitimate aborts |
+| `eprocess.rs:1885` repeats a known-good sample on 100 threads 1,000 times. GC unit tests prune constructed chains | Observe INV-1 through INV-7 over one million real operations and measure retained bytes against the specified 2× bound with stalled readers |
+| `test_rebase_merge_distinct_offsets_succeeds` changes two byte offsets in one example | Run 1,000 disjoint and 1,000 overlapping attempts on live B-tree pages. Force cell relocation and compare all successful merges with serial execution |
+| Phase 8 JSON selection uses eight statements. The FTS case queries FrankenSQLite. `rtree_spatial_scenario_rows_match_csqlite` creates an ordinary table | .44 needs live oracle populations of 50 window, 200 JSON, 100 FTS and 50 real R-tree queries |
+| Phase 9 core golden manifest has 33 entries and 218 queries. The checksum test rejects an empty manifest but its minimum query count is zero | .45 requires the 1,000+ distinct file target. Preserve reviewed expectations. Report every skip, error, timeout and intentional divergence |
+| `bd_3fve_2_phase9_cli_conformance_replication_compliance` reads requirement markers. `bd_m0l2_raptorq_e2e_integration` drops symbols on objects | Execute shell scripts and terminal sessions. After durable replication works, measure real end-to-end completion under 10% packet loss within 1.2× of the same no-loss workload |
+
+**Prove progress across processes.** Preserve separate probes. First
+establish the preconditions in `bd-zywqc.19`, then run at least eight
+processes for one hour for the issue 70 target. Separately, `bd-0wb8l`
+calls for 16 processes for 48 hours on each required platform with
+periodic stock checks. Every worker must make progress. Record peer
+termination, snapshot age, retries, deadlines, data agreement and
+shutdown. An aggregate row count can hide a starved writer.
+
+**Measure the same work.** Preserve `bd-w4pr1.17`'s hold on peripheral
+development until the median single-thread ratio is at most 2× and
+throughput at four or more writers reaches stock. Run the user-shape
+scorecard, blocking API and multi-writer workloads against live SQLite
+in the same invocation. Match storage, sync policy, dataset, answers,
+transaction boundaries, retry budgets and packaging. Retain A/A noise
+bands, intervals, tail latencies and every losing cell. Follow
+`bd-w4pr1.25/.26/.27` in order, from per-row limits of 3× time and
+0.33× throughput to 1.25× and 0.80×, then parity in every required cell.
+Keep the same-source regression check independent. The December 14
+entries in `docs/progress/perf-negative-results.md` show why. REAL
+aggregate gains apply to specific queries. The glibc PGO result did
+not clear the shipped musl scan/filter gate. This audit establishes
+no new speed ratio.
+
+**Expand only where the foundations hold.** For native mode, persist
+the root and witness objects, exercise validation and sync during
+publication, and make public SQL survive reopen before running native
+parity, replication, tiering and compaction together. Require consistent
+transactions across disk, queue, history, automatic Session and derived
+column representations. For cancellation and process loss, verify resource
+release as well as results. Keep optional hardware paths behind real
+capability and measurement checks. Ship compatibility fixes independently
+of long-term research.
+
+### Can the work graph close the gap?
+
+**No, completion of the previous backlog would still leave gaps.**
+The initial 5,111 issues included 4,310 closed, 526 open, 258 in progress,
+four blocked, 11 deferred and two batch-pending. Broad epics exist for
+many ambitions. A comparison-expression ticket did not require the
+installed CLI to preserve committed rows. A title mentioning extensions
+did not ensure a working virtual table. A model could satisfy a closed
+ticket while the stated live acceptance criterion remained unmeasured.
+There is no credible completion percentage or delivery date in those
+counts.
+
+The additional work is under `bd-6hdwo`, label `reality-check-20261214`.
+Existing implementation owners keep their scopes. Each change includes
+its own tests. Integration work checks separate public outcomes.
+
+| Missing or insufficiently specified outcome | Work and order |
+|---|---|
+| Mutations through independent reopen | `bd-bsajz` precedes .38. Keep the known destructive release as a negative control |
+| Column-scoped FTS auxiliaries | .39 can start now alongside the broader auxiliary function work. Feed the failing positions into .44 |
+| Real workload behind Phase 6 | .40 writers, .41 SSI, .42 interruption, .52 live invariants and .53 merge feed .43. Only .53 needs earlier merge integration (`bd-vptcs` and `bd-3d5y3`) |
+| Actual populations behind conformance claims | .54 parser and fuzz duration, .55 B-tree sequences and sorter sizes, .44 windows and extensions, .45 distinct SQL goldens |
+| Independent shell and extension availability | .46 dbstat, .47 page access, .48 CSV table, .49 import and .50 shell experience feed .57 installed-artifact testing. .58 Geopoly, .59 IEEE 754 and .60 carray have distinct reference cases |
+| Changes made by SQL, including triggers | .51 automatic Session capture and exchange outside the manual recorder |
+| Replication under loss | .56 after `bd-3mgq5.18`, subject to the scope hold |
+
+Start with the affected comparison owner and .39. The concurrency lanes
+can reuse the actual observations above. `br ready --limit 0 --json`
+identified 234 ready issues including 18 of the new 23 after a fresh
+import. `bv --robot-triage` classified 496 actionable, 315 blocked by
+readiness and 13 parked. The tools have different scopes. The graph's
+top picks concern compilation and ownership telemetry. They do not
+outweigh a reproduced wrong write. Both cycle checks were empty.
+
+**Audit limits.** The suite and project instructions and README were
+read in full. A separate inventory covered 61 planning, specification,
+design and contract documents (43,976 lines before this revision).
+The review followed their requirements into source and selected live
+paths. It did not independently prove every mathematical claim or
+review every historical passage line by line. The Rust source AST scan
+found no `todo!` or `unimplemented!` calls in crate source trees. The
+examples above show how omitted dispatch and tests of different
+workloads survive that scan. The five-target harness run timed out
+building dependencies. Remote disk admission prevented retries. No
+passing result is attributed to those targets, including the known
+`bd-7d6cv` cancellation case. No full workspace test, release
+certificate, sustained performance qualification or cross-platform
+sign-off is implied. No production code or acceptance threshold changed.
+
 ## Encoded index writes, backups and TEMP schema ownership, 2026-11-22
 
 FrankenSQLite previously wrote a UTF-8 key when a UTF-16 database's index
