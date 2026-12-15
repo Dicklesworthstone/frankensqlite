@@ -830,6 +830,12 @@ fn arm_pre_flush_dispatch_error_once(error: FrankenError) {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    // Count entries, not repolls, of the general prepared dispatcher.
+    static PREPARED_DISPATCH_ENTRIES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
 fn take_pre_flush_dispatch_error_once() -> Option<FrankenError> {
     FSQLITE_PRE_FLUSH_DISPATCH_ERROR_ONCE.with_borrow_mut(Option::take)
 }
@@ -41723,10 +41729,117 @@ impl Connection {
             let swapped = stmt.reprepared_statement();
             let stmt = swapped.as_deref().unwrap_or(stmt);
             self.forget_constraint_failure_action_at_top_level();
+            // The outer poll already owns the statement guard. An explicit
+            // transaction cannot enter the autocommit retry loop, and a
+            // single direct row needs no recursive SQL or extra stack.
+            if self.in_transaction.get()
+                && let Some(dispatch) = stmt.precompiled_dml()
+                && let Some(direct) = self.explicit_direct_insert(
+                    stmt,
+                    dispatch,
+                    dispatch.skip_statement_savepoint_in_explicit_txn,
+                )
+                && self.can_inline_prepared_insert(stmt)
+            {
+                return self
+                    .execute_inline_prepared_insert(stmt, dispatch, direct, params)
+                    .await;
+            }
             self.execute_prepared_autocommit_with_conflict_retry(stmt, params)
                 .await
         }))
         .await
+    }
+
+    // Leave errors, SHM repair, tracing and forced instrumentation to
+    // their original dispatch. Refusal here has no statement side effects.
+    fn can_inline_prepared_insert(&self, stmt: &PreparedStatement<'_>) -> bool {
+        std::ptr::eq(self, stmt.conn)
+            && !self.pragma_state.borrow().query_only
+            && !self.readonly_shm
+            && !self.pager.is_readonly()
+            && self.db_text_encoding.get().is_write_supported()
+            && self.fused_entry_control_mode.get() != FusedEntryControlMode::ForcedFallback
+            && self.trace_registration.borrow().is_none()
+            && !tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG)
+            && !tracing::enabled!(target: "fsqlite.statement_reuse", tracing::Level::INFO)
+            && !tracing::enabled!(target: "fsqlite.execute_path", tracing::Level::DEBUG)
+            && !tracing::enabled!(target: "fsqlite::fused_entry", tracing::Level::DEBUG)
+    }
+
+    // Called only with an active explicit transaction. Its snapshot already
+    // pins the file schema, so renewal checks local identity without opening
+    // a second read transaction or binding a publication.
+    async fn execute_inline_prepared_insert(
+        &self,
+        stmt: &PreparedStatement<'_>,
+        dispatch: &PreparedPrecompiledDml,
+        direct: &PreparedDirectSimpleInsert,
+        params: &[SqliteValue],
+    ) -> Result<usize> {
+        let _profile = enter_record_profile_scope(RecordProfileScope::CoreConnection);
+        if hot_path_profile_enabled() {
+            FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        let op_cx = self.op_cx_after_background_status();
+        let schema_start = hot_path_profile_enabled().then(Instant::now);
+        if !self.prepared_dml_schema_carried(stmt, params.len()) {
+            stmt.ensure_schema_identity_unchanged_after_local_refresh()?;
+        }
+        record_hot_path_duration(
+            &FSQLITE_PREPARED_DIRECT_INSERT_SCHEMA_VALIDATION_TIME_NS,
+            schema_start,
+        );
+        self.clear_table_program_error_state();
+        if dispatch.insert_may_invalidate_fk_parent_cache {
+            self.clear_fk_parent_validation_cache();
+        }
+        if hot_path_profile_enabled() {
+            FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        let p = (!params.is_empty()).then_some(params);
+        let result = match self
+            .execute_explicit_direct_insert(&op_cx, &dispatch.table_name, direct, p)
+            .await
+        {
+            Some(result) => result,
+            // NotImplemented continues at the same point as the normal
+            // fast lane. Do not re-enter, renew or try the direct row again.
+            None => boxed_future(|| {
+                self.execute_prepared_insert_after_explicit_direct(
+                    &op_cx,
+                    stmt,
+                    &dispatch.table_name,
+                    dispatch.post_write_action,
+                    dispatch.skip_statement_savepoint_in_explicit_txn,
+                    None,
+                    dispatch.rollback_on_constraint_violation,
+                    dispatch.preserve_prior_changes_on_constraint_violation,
+                    p,
+                    false,
+                )
+            })
+            .await,
+        };
+        self.finish_precompiled_dml(result)
+    }
+
+    fn prepared_dml_schema_carried(&self, stmt: &PreparedStatement<'_>, arity: usize) -> bool {
+        let session_id = if self.concurrent_txn.get() {
+            *self.concurrent_session_id.borrow()
+        } else {
+            None
+        };
+        self.stmt_microbatch_try_carry(Arc::as_ptr(&stmt.program) as usize, arity, true, session_id)
+    }
+
+    fn finish_precompiled_dml(&self, result: Result<usize>) -> Result<usize> {
+        if result.is_ok() {
+            self.note_connection_statement_execution_count(1);
+        } else {
+            self.stmt_microbatch_flush();
+        }
+        result
     }
 
     /// Whether the connection is at an autocommit statement boundary, i.e. a
@@ -41877,6 +41990,8 @@ impl Connection {
         force_skip_statement_savepoint_in_explicit_txn: bool,
     ) -> FallbackStatementFuture<'a, Result<usize>> {
         self.with_fallback_statement(Box::pin(async move {
+            #[cfg(test)]
+            PREPARED_DISPATCH_ENTRIES.set(PREPARED_DISPATCH_ENTRIES.get() + 1);
             let _record_profile_scope =
                 enter_record_profile_scope(RecordProfileScope::CoreConnection);
             if !std::ptr::eq(self, stmt.conn) {
@@ -41987,13 +42102,7 @@ impl Connection {
                     && !stmt.may_observe_change_tracking
                     && self.active_txn.borrow().is_some();
                 let microbatch_hit = if can_use_microbatch_carry {
-                    let program_ptr = Arc::as_ptr(&stmt.program) as usize;
-                    let session_id = if self.concurrent_txn.get() {
-                        *self.concurrent_session_id.borrow()
-                    } else {
-                        None
-                    };
-                    self.stmt_microbatch_try_carry(program_ptr, params.len(), true, session_id)
+                    self.prepared_dml_schema_carried(stmt, params.len())
                 } else {
                     false
                 };
@@ -42049,14 +42158,7 @@ impl Connection {
                         .await
                     }
                 };
-                if result.is_ok() {
-                    self.note_connection_statement_execution_count(1);
-                } else {
-                    // AAC-P6: on error, drop the carry so the next prepared
-                    // call re-verifies schema and rebuilds its ceremony.
-                    self.stmt_microbatch_flush();
-                }
-                return result;
+                return self.finish_precompiled_dml(result);
             }
             if let Some(dml) = stmt.deferred_dml_statement() {
                 let op_cx = self.op_cx_after_background_status();
@@ -46183,8 +46285,21 @@ impl Connection {
                     fallback_reason = "none",
                     "fused entry: insert fast lane"
                 );
+                if !capture_time_travel_snapshot
+                    && let Some(dispatch) = stmt.precompiled_dml()
+                    && let Some(direct) = self.explicit_direct_insert(
+                        stmt,
+                        dispatch,
+                        skip_statement_savepoint_in_explicit_txn,
+                    )
+                    && let Some(result) = self
+                        .execute_explicit_direct_insert(execution_cx, table_name, direct, params)
+                        .await
+                {
+                    return result;
+                }
                 return self
-                    .execute_precompiled_prepared_insert_fast(
+                    .execute_prepared_insert_after_explicit_direct(
                         execution_cx,
                         stmt,
                         table_name,
@@ -46468,8 +46583,67 @@ impl Connection {
         })
     }
 
+    // Automatic savepoint elision applies only to a single direct row.
+    // Both the ordinary and inline paths must use the same admission.
+    fn explicit_direct_insert<'a>(
+        &self,
+        stmt: &PreparedStatement<'_>,
+        dispatch: &'a PreparedPrecompiledDml,
+        skip_statement_savepoint: bool,
+    ) -> Option<&'a PreparedDirectSimpleInsert> {
+        let direct = dispatch.direct_simple_insert.as_ref()?;
+        (dispatch.kind == PreparedDmlKind::Insert
+            && skip_statement_savepoint
+            && !dispatch.rollback_on_constraint_violation
+            && matches!(dispatch.post_write_action, PreparedInsertPostWriteAction::None)
+            && !stmt.may_observe_change_tracking
+            && self.in_transaction.get()
+            && self.active_txn.borrow().is_some()
+            && !Self::direct_simple_insert_prefers_reusable_table_program(direct))
+        .then_some(direct)
+    }
+
+    // The direct attempt owns write metrics and change tracking, including
+    // IGNORE and errors. Only an unsupported operation may fall through.
+    async fn execute_explicit_direct_insert(
+        &self,
+        execution_cx: &Cx,
+        table_name: &str,
+        direct: &PreparedDirectSimpleInsert,
+        params: Option<&[SqliteValue]>,
+    ) -> Option<Result<usize>> {
+        self.txn_metrics_note_write();
+        let execute_body_start = hot_path_profile_enabled().then(Instant::now);
+        let result = self
+            .execute_prepared_direct_simple_insert(execution_cx, table_name, direct, params)
+            .await;
+        if matches!(result, Err(FrankenError::NotImplemented(_))) {
+            return None;
+        }
+        record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+        Some(match result {
+            Ok(rowid) => {
+                let change_tracking_start = hot_path_profile_enabled().then(Instant::now);
+                if let Some(id) = rowid {
+                    self.set_last_insert_rowid_without_sync(id);
+                }
+                let affected = usize::from(rowid.is_some());
+                self.record_statement_changes_without_sync(affected);
+                record_hot_path_duration(
+                    &FSQLITE_PREPARED_DIRECT_INSERT_CHANGE_TRACKING_TIME_NS,
+                    change_tracking_start,
+                );
+                Ok(affected)
+            }
+            Err(error) => {
+                self.reset_statement_change_count();
+                Err(error)
+            }
+        })
+    }
+
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-    async fn execute_precompiled_prepared_insert_fast(
+    async fn execute_prepared_insert_after_explicit_direct(
         &self,
         execution_cx: &Cx,
         stmt: &PreparedStatement<'_>,
@@ -46482,58 +46656,6 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         capture_time_travel_snapshot: bool,
     ) -> Result<usize> {
-        // bd-pktso: In-transaction fast path — skip ceremony for repeated prepared
-        // INSERT within an explicit BEGIN..COMMIT. Schema is unchanged (validated
-        // at prepare time and checked once at first execution). Saves ~90ns/row.
-        if self.in_transaction.get()
-            && self.active_txn.borrow().is_some()
-            && matches!(post_write_action, PreparedInsertPostWriteAction::None)
-            && !capture_time_travel_snapshot
-            && !stmt.may_observe_change_tracking
-            && skip_statement_savepoint_in_explicit_txn
-            && !rollback_on_constraint_violation
-            && let Some(direct) = stmt
-                .precompiled_dml()
-                .and_then(|d| d.direct_simple_insert.as_ref())
-                .filter(|d| !Self::direct_simple_insert_prefers_reusable_table_program(d))
-        {
-            self.txn_metrics_note_write();
-            let execute_body_start = hot_path_profile_enabled().then(Instant::now);
-            let result = self
-                .execute_prepared_direct_simple_insert(execution_cx, table_name, direct, params)
-                .await;
-            match result {
-                Ok(Some(rowid)) => {
-                    record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
-                    let change_tracking_start = hot_path_profile_enabled().then(Instant::now);
-                    self.set_last_insert_rowid_without_sync(rowid);
-                    self.record_statement_changes_without_sync(1);
-                    record_hot_path_duration(
-                        &FSQLITE_PREPARED_DIRECT_INSERT_CHANGE_TRACKING_TIME_NS,
-                        change_tracking_start,
-                    );
-                    return Ok(1);
-                }
-                Ok(None) => {
-                    record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
-                    let change_tracking_start = hot_path_profile_enabled().then(Instant::now);
-                    self.record_statement_changes_without_sync(0);
-                    record_hot_path_duration(
-                        &FSQLITE_PREPARED_DIRECT_INSERT_CHANGE_TRACKING_TIME_NS,
-                        change_tracking_start,
-                    );
-                    return Ok(0);
-                }
-                Err(FrankenError::NotImplemented(_)) => {
-                    // Fall through to standard path
-                }
-                Err(e) => {
-                    record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
-                    self.reset_statement_change_count();
-                    return Err(e);
-                }
-            }
-        }
         if let Some(result) = self
             .try_execute_precompiled_prepared_insert_autocommit_direct_simple_fast(
                 execution_cx,
@@ -268897,6 +269019,72 @@ mod tests {
                 .await
                 .unwrap();
             assert!(conn.stmt_microbatch_is_enabled());
+        });
+    }
+
+    /// An explicit transaction already pins the schema. Crossing a full
+    /// leaf can suspend the insert but must never restart its admission.
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_direct_insert_dispatches_once_across_leaf_splits() {
+        use super::PREPARED_DISPATCH_ENTRIES;
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("direct-splits.db");
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            conn.execute("PRAGMA journal_mode=WAL").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k, v TEXT)")
+                .await
+                .unwrap();
+            let sql = "INSERT INTO t(k, v) VALUES(?1, ?2)";
+            let stmt = conn.prepare(sql).await.unwrap();
+            let count = 513_i64;
+            let payload = |n: i64| format!("row {n:04} λ {}", "x".repeat(usize::from(n % 17 == 0) * 512));
+            conn.execute("BEGIN").await.unwrap();
+            let (hits, renewals) = conn.stmt_microbatch_counters();
+            let entries = PREPARED_DISPATCH_ENTRIES.get();
+            for n in 1..=count {
+                let params = [SqliteValue::Integer(n * 13), SqliteValue::Text(payload(n).into())];
+                assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
+                assert_eq!(conn.last_insert_rowid(), n);
+                assert_eq!(conn.last_change_count(), 1);
+            }
+            let dispatches = PREPARED_DISPATCH_ENTRIES.get() - entries;
+            let (after_hits, after_renewals) = conn.stmt_microbatch_counters();
+            assert!(after_hits > hits && after_renewals > renewals);
+            assert_eq!(after_hits - hits + after_renewals - renewals, count.cast_unsigned());
+            assert_eq!(conn.total_change_count(), usize::try_from(count).unwrap());
+            conn.execute("COMMIT").await.unwrap();
+
+            // A new index changes the dispatch plan of the held handle.
+            conn.execute("CREATE INDEX ix ON t(k)").await.unwrap();
+            conn.execute("BEGIN").await.unwrap();
+            let entries = PREPARED_DISPATCH_ENTRIES.get();
+            let params = [SqliteValue::Integer(-1), SqliteValue::Null];
+            assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
+            assert_eq!(PREPARED_DISPATCH_ENTRIES.get(), entries + 1);
+            conn.execute("COMMIT").await.unwrap();
+            drop(stmt);
+            conn.close().await.unwrap();
+
+            let stock = rusqlite::Connection::open(path).unwrap();
+            let mut select = stock.prepare("SELECT id, k, v FROM t ORDER BY id").unwrap();
+            let mut rows = select.query([]).unwrap();
+            for n in 1..=count {
+                let row = rows.next().unwrap().unwrap();
+                assert_eq!(row.get::<_, i64>(0).unwrap(), n);
+                assert_eq!(row.get::<_, i64>(1).unwrap(), n * 13);
+                assert_eq!(row.get::<_, String>(2).unwrap(), payload(n));
+            }
+            let last = rows.next().unwrap().unwrap();
+            assert_eq!(last.get::<_, i64>(0).unwrap(), count + 1);
+            assert_eq!(last.get::<_, i64>(1).unwrap(), -1);
+            assert_eq!(last.get::<_, Option<String>>(2).unwrap(), None);
+            assert!(rows.next().unwrap().is_none());
+            let integrity: String = stock.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            assert_eq!(integrity, "ok");
+            assert_eq!(dispatches, 0, "re-entered the general prepared dispatcher");
         });
     }
 
