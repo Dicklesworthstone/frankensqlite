@@ -37321,23 +37321,36 @@ fn emit_table_insert_record(
     }
 }
 
-/// Whether an INSERT's row record stores an integral real of a REAL column as
-/// an integer, as SQLite 3.54 does (bd-wbefq). SQLite applies the table's
-/// affinity in `MakeRecord`, which stores such a real as an integer, unless
-/// the statement already applied it with `OP_Affinity`, which leaves a plain
-/// real that the record keeps in eight bytes. It does that before the first
-/// CHECK it evaluates (every CHECK on an INSERT, none under
-/// `PRAGMA ignore_check_constraints`) and before the first index key it builds
-/// (every index on an INSERT). A WITHOUT ROWID row is its primary-key index
-/// entry, so it keeps its reals; a STRICT table's `OP_TypeCheck` stores the
-/// integer in every case. Triggers and generated columns change nothing. A
-/// TEMP table's `MemTable` keeps its reals ([`ProgramBuilder::set_mem_table_roots`]).
+/// Whether an INSERT's row record in `table` stores an integral real of a
+/// REAL column as an integer, as SQLite 3.54 does (bd-wbefq).
+///
+/// SQLite applies the table's affinity in `MakeRecord`, which stores such a
+/// real as an integer, unless the statement already applied it with
+/// `OP_Affinity`, which leaves a plain real that the record keeps in eight
+/// bytes. It does that before the first CHECK it evaluates (every CHECK on an
+/// INSERT, none when `ignore_checks`, `PRAGMA ignore_check_constraints`) and
+/// before the first index key it builds (every index on an INSERT). A WITHOUT
+/// ROWID row is its primary-key index entry, so it keeps its reals; a STRICT
+/// table's `OP_TypeCheck` stores the integer in every case. Triggers and
+/// generated columns change nothing. VACUUM's rebuild applies the same rule
+/// to the rows it writes (bd-lfprw).
+#[must_use]
+pub fn table_insert_stores_integral_reals_as_integers(
+    table: &TableSchema,
+    ignore_checks: bool,
+) -> bool {
+    table.strict
+        || (!table.without_rowid
+            && table.indexes.is_empty()
+            && (ignore_checks || table.check_constraints.is_empty()))
+}
+
+/// [`table_insert_stores_integral_reals_as_integers`] for a statement built in
+/// `b`: a TEMP table's `MemTable` keeps its reals
+/// ([`ProgramBuilder::set_mem_table_roots`]).
 fn insert_record_stores_integral_reals_as_integers(b: &ProgramBuilder, table: &TableSchema) -> bool {
     !b.writes_mem_table(table.root_page)
-        && (table.strict
-            || (!table.without_rowid
-                && table.indexes.is_empty()
-                && (b.ignore_check_constraints() || table.check_constraints.is_empty())))
+        && table_insert_stores_integral_reals_as_integers(table, b.ignore_check_constraints())
 }
 
 /// [`insert_record_stores_integral_reals_as_integers`] for an UPDATE, an

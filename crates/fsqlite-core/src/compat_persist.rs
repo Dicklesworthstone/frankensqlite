@@ -1625,12 +1625,23 @@ where
                 true,
             );
             configure_btree_cursor_page_size(&mut cursor, usable_size, full_page_size);
-            // bd-w4pr1.31: the record leaves VIRTUAL generated columns out, as
-            // stock's does. `MemDatabase` holds every declared column.
-            let has_virtual = table.columns.iter().any(ColumnInfo::is_virtual_generated);
+            // The record is stored as stock stores it, where `MemDatabase`
+            // holds every declared column with its read value:
+            // - bd-w4pr1.31: VIRTUAL generated columns are left out;
+            // - bd-lfprw: the INTEGER PRIMARY KEY column is NULL (the rowid is
+            //   the cell's key), and an integral real of a REAL column is the
+            //   integer when bd-wbefq's insert rule stores one. Hydration made
+            //   it a real for reads; stock's VACUUM copies the record bytes.
+            let stores_integers =
+                fsqlite_vdbe::codegen::table_insert_stores_integral_reals_as_integers(table, false);
+            let rewrites = table.columns.iter().any(|column| {
+                column.is_virtual_generated()
+                    || column.is_ipk
+                    || (stores_integers && column.affinity == 'E')
+            });
             let mut stored_values = Vec::new();
             for (rowid, values) in mem_table.iter_rows() {
-                let record_values = if has_virtual {
+                let record_values = if rewrites {
                     stored_values.clear();
                     stored_values.extend(
                         table
@@ -1638,7 +1649,19 @@ where
                             .iter()
                             .zip(values)
                             .filter(|(column, _)| !column.is_virtual_generated())
-                            .map(|(_, value)| value.clone()),
+                            .map(|(column, value)| {
+                                if column.is_ipk {
+                                    SqliteValue::Null
+                                } else if stores_integers
+                                    && column.affinity == 'E'
+                                    && let Some(integer) =
+                                        fsqlite_types::record::real_affinity_stored_integer(value)
+                                {
+                                    SqliteValue::Integer(integer)
+                                } else {
+                                    value.clone()
+                                }
+                            }),
                     );
                     stored_values.as_slice()
                 } else {
