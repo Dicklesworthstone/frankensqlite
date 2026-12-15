@@ -30029,6 +30029,45 @@ impl VdbeEngine {
 
     #[inline(always)]
     fn execute_comparison_jump_hot(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<()> {
+        // Two integers under any affinity but TEXT compare as integers: no
+        // NULL, no coercion, and a collation applies only to text, so every
+        // later branch would reach `a.cmp(b)` (bd-6xovx). TEXT affinity
+        // compares their text forms and takes the general path below.
+        if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) =
+            (self.get_reg(op.p3), self.get_reg(op.p1))
+            && (op.p5 & SQLITE_AFF_MASK) != SQLITE_AFF_TEXT
+        {
+            let ord = a.cmp(b);
+            let should_jump = match op.opcode {
+                Opcode::Eq => ord == Ordering::Equal,
+                Opcode::Ne => ord != Ordering::Equal,
+                Opcode::Lt => ord == Ordering::Less,
+                Opcode::Le => ord != Ordering::Greater,
+                Opcode::Gt => ord == Ordering::Greater,
+                Opcode::Ge => ord != Ordering::Less,
+                _ => false,
+            };
+            if (op.p5 & 0x20) != 0 {
+                // SQLITE_STOREP2
+                self.set_reg_int(op.p2, i64::from(should_jump));
+                *pc += 1;
+            } else if should_jump {
+                *pc = op.p2 as usize;
+            } else {
+                *pc += 1;
+            }
+            return Ok(());
+        }
+        self.execute_comparison_jump_general(op, pc)
+    }
+
+    /// [`Self::execute_comparison_jump_hot`] for every pair of operands but
+    /// two integers under a non-TEXT affinity. Kept out of line: inlined into
+    /// `run_hot_opcodes_sync` beside the integer fast path, it cost the loop
+    /// of a program without comparisons (bulk INSERT) about 4 instructions a
+    /// row (bd-6xovx).
+    #[inline(never)]
+    fn execute_comparison_jump_general(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<()> {
         let builtins_overridden = self.builtin_collations_overridden();
         let lhs = self.get_reg(op.p3);
         let rhs = self.get_reg(op.p1);
@@ -41100,6 +41139,115 @@ mod tests {
                 SqliteValue::Integer(1),
             ]]
         );
+    }
+
+    /// bd-6xovx: two integers compare as integers under every affinity but
+    /// TEXT, whatever collation P4 names, in the jump and SQLITE_STOREP2
+    /// forms; under TEXT affinity they compare as text, so 10 < 9. Run in the
+    /// hot lane (opcode metrics off, where the integer fast path lives) and on
+    /// the main loop (metrics on), each against the expected answers.
+    #[test]
+    fn test_integer_comparisons_match_integer_order_except_under_text_affinity() {
+        const PAIRS: [(i64, i64); 7] = [
+            (5, 5),
+            (3, 5),
+            (5, 3),
+            (i64::MIN, i64::MAX),
+            (i64::MAX, i64::MIN),
+            (-1, 0),
+            (0, -1),
+        ];
+        const OPS: [Opcode; 6] = [
+            Opcode::Eq,
+            Opcode::Ne,
+            Opcode::Lt,
+            Opcode::Le,
+            Opcode::Gt,
+            Opcode::Ge,
+        ];
+        // No affinity, BLOB, NUMERIC, INTEGER and REAL ('A' .. 'E' but 'B').
+        const AFFINITIES: [u16; 5] = [0, 0x41, SQLITE_AFF_NUMERIC, 0x44, 0x45];
+        let holds = |op: Opcode, a: i64, b: i64| match op {
+            Opcode::Eq => a == b,
+            Opcode::Ne => a != b,
+            Opcode::Lt => a < b,
+            Opcode::Le => a <= b,
+            Opcode::Gt => a > b,
+            _ => a >= b,
+        };
+        struct ThreadMetricsGuard;
+        impl Drop for ThreadMetricsGuard {
+            fn drop(&mut self) {
+                set_vdbe_metrics_thread_override(None);
+            }
+        }
+        let _metrics_guard = ThreadMetricsGuard;
+        let mut expected = Vec::new();
+        let mut builder = ProgramBuilder::new();
+        {
+            let b = &mut builder;
+            let end = b.emit_label();
+            b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+            let lhs = b.alloc_reg();
+            let rhs = b.alloc_reg();
+            let out = b.alloc_reg();
+            for (a, c) in PAIRS {
+                b.emit_op(Opcode::Int64, 0, lhs, 0, P4::Int64(a), 0);
+                b.emit_op(Opcode::Int64, 0, rhs, 0, P4::Int64(c), 0);
+                for op in OPS {
+                    for affinity in AFFINITIES {
+                        for p4 in [P4::None, P4::Collation("NOCASE".to_owned())] {
+                            // Store form: reg[out] = reg[P3] op reg[P1].
+                            b.emit_op(op, rhs, out, lhs, p4.clone(), affinity | 0x20);
+                            b.emit_op(Opcode::ResultRow, out, 1, 0, P4::None, 0);
+                            expected.push(vec![SqliteValue::Integer(i64::from(holds(op, a, c)))]);
+                            // Jump form: reg[out] = 1 only when the jump is taken.
+                            b.emit_op(Opcode::Integer, 0, out, 0, P4::None, 0);
+                            let taken = b.emit_label();
+                            let done = b.emit_label();
+                            b.emit_jump_to_label(op, rhs, lhs, taken, p4.clone(), affinity);
+                            b.emit_jump_to_label(Opcode::Goto, 0, 0, done, P4::None, 0);
+                            b.resolve_label(taken);
+                            b.emit_op(Opcode::Integer, 1, out, 0, P4::None, 0);
+                            b.resolve_label(done);
+                            b.emit_op(Opcode::ResultRow, out, 1, 0, P4::None, 0);
+                            expected.push(vec![SqliteValue::Integer(i64::from(holds(op, a, c)))]);
+                        }
+                    }
+                }
+            }
+            // TEXT affinity compares the text forms: '10' < '9', '9' > '10'.
+            b.emit_op(Opcode::Integer, 10, lhs, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, 9, rhs, 0, P4::None, 0);
+            b.emit_op(Opcode::Lt, rhs, out, lhs, P4::None, SQLITE_AFF_TEXT | 0x20);
+            b.emit_op(Opcode::ResultRow, out, 1, 0, P4::None, 0);
+            expected.push(vec![SqliteValue::Integer(1)]);
+            b.emit_op(Opcode::Gt, lhs, out, rhs, P4::None, SQLITE_AFF_TEXT | 0x20);
+            b.emit_op(Opcode::ResultRow, out, 1, 0, P4::None, 0);
+            expected.push(vec![SqliteValue::Integer(1)]);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            b.resolve_label(end);
+        }
+        let program = builder.finish().expect("program should build");
+        for in_lane in [true, false] {
+            set_vdbe_metrics_thread_override(Some(!in_lane));
+            let mut engine = VdbeEngine::new(program.register_count());
+            engine.collect_vdbe_metrics = !in_lane;
+            engine.trace_opcodes = false;
+            assert_eq!(
+                run_async(engine.execute(&program)).expect("execution should succeed"),
+                ExecOutcome::Done
+            );
+            let rows: Vec<Vec<SqliteValue>> = engine
+                .take_results()
+                .into_iter()
+                .map(|v| v.into_vec())
+                .collect();
+            assert_eq!(rows.len(), expected.len(), "in_lane={in_lane}");
+            for (i, (row, want)) in rows.iter().zip(&expected).enumerate() {
+                assert_eq!(row, want, "in_lane={in_lane} comparison {i}");
+            }
+        }
     }
 
     #[test]
