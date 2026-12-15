@@ -247,7 +247,7 @@ for the named target. These judgments are scoped to the inspected paths.
 | V02 Parity | **Partial**. Wrong mutations, signed zero, quantifiers and expression evaluation (`bd-x26uz`) | Correct the evaluator shared by statements and prove persisted results, then qualify the full corpus |
 | V03 Default writers | **Working**. Both `connection.rs` constructors (20710, 21527) and e2e settings, executor and fairness defaults are true. CLI reports concurrent 1, serializable 1, merge SAFE | Retain defaults and verify observed overlap in every engine configuration |
 | V04 Isolation and recovery | **Partial**. Live split and first-committer checks pass. A policy value alone cannot demonstrate semantic merge | Exercise real same-page rebase and cell movement via `bd-3d5y3`, `bd-vptcs`. Keep conflicts safe |
-| V05 Concurrent proof | **Partial**. `bd-6hdwo.7/.8` exercise two roots. Canonical stress is simulated | Require .40–.43 and the direct overlap trace together |
+| V05 Concurrent proof | **Partial**. `bd-6hdwo.7/.8` exercise two roots. December 15 adds 100 overlapping dirty file writers on distinct roots in .40 | Feed that live proof, .41 and .42 into .43. The canonical simulation alone is insufficient |
 | V06 Speed and tails | **Unproven** at this revision. In `execute_commit_with_cx` around 105366–105710, eligible file commits release the registry guard across storage work and reacquire for publication. Schema and memory paths differ | Measure admission, physical I/O, publication, retries and p99s on `bd-w4pr1.4/.25–.27` before redesign |
 | V07 Shared authority | **Partial**. The Unix WAL index moves data between processes. The registry, `InProcessPageLockTable` and commit index in `SharedMvccCoordinationState` remain local | `bd-zywqc.20` must survive peer death and stale epochs across processes. Test conflict and GC decisions across participants |
 | V08 File portability | **Partial**. Linux file exchanges work. Windows mirrors lock bytes with heap-backed shared contents | `bd-6hdwo.9/.10` need two live processes on Windows. Avoid mixing writers there |
@@ -385,10 +385,19 @@ its own tests. Integration work checks separate public outcomes.
 | Independent shell and extension availability | .46 dbstat, .47 page access, .48 CSV table, .49 import and .50 shell experience feed .57 installed-artifact testing. .58 Geopoly, .59 IEEE 754 and .60 carray have distinct reference cases |
 | Changes made by SQL, including triggers | .51 automatic Session capture and exchange outside the manual recorder |
 | Replication under loss | .56 after `bd-3mgq5.18`, subject to the scope hold |
+| Large authoritative FTS5 postings | .61 protects both writers. .62 alternates maintenance across engines and compares each intermediate state |
+| Bounded transactions across processes | .63 connects SQL writes to private spill. .64 verifies recovery after both that and shared authority |
+| Stale slot cleanup | .65 preserves ownership through reuse. .66 observes it with independent processes after `bd-zywqc.20` |
+| Installed verification | .67 executes scenario identities. .68 reruns independently and rejects absent execution |
+| Extension consumers | .51 precedes .69 Session interchange. .60 precedes .70 carray lifetime checks. .58 and .59 also feed .57 |
+| Checkpointed repair | After the scope hold, .71 connects checkpoint generations and .72 tests damage limits and policy under repeated observation |
+| FTS5 failures found while implementing the plan | .73 carries the declared detail through rowid-only posting reads and writes. The first repairs cover .74 paused merges and .75 external maintenance. Finish .76 external row selection and .62 stock vocabulary reconnect before repeating the large replay |
 
-Start with the affected comparison owner and .39. The concurrency lanes
-can reuse the actual observations above. `br ready --limit 0 --json`
-identified 234 ready issues including 18 of the new 23 after a fresh
+Keep the comparison owner on the mutation defect. Prioritize .73
+before another FTS5 write-compatibility claim. Follow with .62, .76
+and .39. The concurrency lanes can reuse the live observations below.
+At the first assessment, `br ready --limit 0 --json`
+identified 234 ready issues including 18 of the first 23 after a fresh
 import. `bv --robot-triage` classified 496 actionable, 315 blocked by
 readiness and 13 parked. The tools have different scopes. The graph's
 top picks concern compilation and ownership telemetry. They do not
@@ -397,9 +406,11 @@ outweigh a reproduced wrong write. Both cycle checks were empty.
 **Audit limits.** The suite and project instructions and README were
 read in full. A separate inventory covered 61 planning, specification,
 design and contract documents (43,976 lines before this revision).
-The review followed their requirements into source and selected live
-paths. It did not independently prove every mathematical claim or
-review every historical passage line by line. The Rust source AST scan
+The extended review covered the design, contract and historical plan
+inventory in parallel, including the comprehensive V1 specification.
+It followed the requirements into source and selected live paths.
+Mathematical claims and historical results still require independent
+verification. The Rust source AST scan
 found no `todo!` or `unimplemented!` calls in crate source trees. The
 examples above show how omitted dispatch and tests of different
 workloads survive that scan. The five-target harness run timed out
@@ -407,7 +418,360 @@ building dependencies. Remote disk admission prevented retries. No
 passing result is attributed to those targets, including the known
 `bd-7d6cv` cancellation case. No full workspace test, release
 certificate, sustained performance qualification or cross-platform
-sign-off is implied. No production code or acceptance threshold changed.
+sign-off is implied. These are observations before the repairs.
+
+### What the larger populations exposed on December 15
+
+**A successful append can destroy the existing search index.** Keep
+an intact database copy before writing. The affected content-backed
+tables retained the original text. Reopen with SQLite to compare actual
+matches with that text. Changing the writer cannot restore postings
+already discarded. Do not assume contentless indexes are recoverable
+without the source documents.
+
+Create `d USING fts5(a,b)` with SQLite 3.52.0. Run this statement three
+times on the same file, binding 1, 10001, 20001 respectively. Repeat
+with `prefix='2 3'`.
+
+```sql
+WITH RECURSIVE t(i) AS (
+  VALUES(?1) UNION ALL SELECT i+1 FROM t WHERE i < ?1+9999
+)
+INSERT INTO d(rowid,a,b)
+SELECT i, CASE WHEN i%1000=0 THEN 'opal' ELSE 'plain' END,
+          CASE WHEN i%500=0 THEN 'opal' ELSE 'body' END FROM t;
+```
+
+Close SQLite. Append `INSERT INTO d(rowid,a,b) VALUES(30001,'opal','second')`
+with either audited FrankenSQLite executable, then reopen with SQLite.
+Distinct segment IDs fell from three to one. Content still counted
+29,970 plain rows with rowid sum 449,550,000. Exact and prefix searches
+returned zero. The rare term opal still returned 61 rows and second
+returned the new row. The shell exited successfully even on an integrity
+check that printed a checksum mismatch.
+
+The comparison used fresh files at 3, 3,000, 30,000 and 99,999 rows,
+one or three seed statements, with and without prefix indexes. Five
+of 16 writes per FrankenSQLite executable produced checksum failures.
+All 16 stock writes preserved the index. The same 30,000 rows in one
+statement survived. Count real segments because SQLite can generate
+several during one large statement. A separate 100,000-row prefix
+case lost 99,900 plain and 99,800 body matches. Another timed probe
+expired during reads and supplies no write result.
+
+Both the pending flush and `encode_merged_segment` in
+`fsqlite-ext-fts5/src/lib.rs` skipped terms above the 60,000-byte
+estimate. The shadow index is authoritative on reopen. Require the
+writer to continue one term across pages, restart absolute rowids,
+preserve positions and index only term starts. Keep the old many-word
+test as well as a many-document test and a long position list. Require
+both readers, independently ordered row identities, reverse traversal,
+later words and an actual merge (`bd-6hdwo.61`). The unrelated segment
+count difference in `bd-216tn` does not establish lost postings.
+
+**Small databases are affected too.** On a separate SQLite-created
+file, one UPDATE writes a delete marker for old positions and new
+positions for the very same term. Treating the marker alone as deletion
+loses the new match. Run the following in SQLite, then reopen with
+FrankenSQLite.
+
+```sql
+CREATE VIRTUAL TABLE d USING fts5(a,b,prefix='2 3');
+INSERT INTO d(rowid,a,b) VALUES(1,'old','plain'),(2,'alpha','plain');
+UPDATE d SET a='new',b='very plain' WHERE rowid=1;
+INSERT INTO d(rowid,a,b) VALUES(3,'old','other');
+```
+
+Both audited clients missed row 1 for plain before the next write.
+After `INSERT INTO d(rowid,a,b) VALUES(4,'new','other')` the SQLite
+reader also missed it. Even SQLite optimize did not restore it.
+Check plain, pl* and pla* on 1 and 2, the phrase "very plain" on 1,
+and old on 3 alone. Repeat with b unchanged, b replaced by gone,
+and no prefix indexes. The gone variant must never resurrect row 1.
+
+**Force a partial merge too.** Include 2,901 distinct filler terms
+in the first run so the older segment stays at a higher level.
+After merging once, change row 1 from old/plain to new/gone in SQLite.
+Append two single-row transactions in SQLite and a third in
+FrankenSQLite. Confirm the segment count fell from four to two. In
+both audited clients, SQLite then found the deleted old term on 1 and
+plain on both 1 and 2. The vocabulary and checksum were wrong, even
+after optimize. A merge must retain a deletion while an older segment
+outside the merge could still contain the same term and rowid.
+
+**Recovery observed on copies only.** For each of the two damaged
+30,000-row seed files above, a SQLite 3.52.0 process ran
+`INSERT INTO d(d) VALUES('rebuild')` against a separate copy with
+intact internal content. A fresh SQLite process returned 29,970 exact
+and prefix hits, 29,940 body hits and integrity `ok`. Preserve the
+original first and validate the content against a known source. This
+observation does not establish recovery of external or contentless data.
+
+**A paused SQLite merge can turn a successful append into an unreadable
+index.** Use either a regular two-column FTS5 table or one declared with
+`content='',contentless_delete=1`. Run the following statements with
+SQLite 3.52.0.
+
+```sql
+INSERT INTO d(d,rank) VALUES('pgsz',256);
+WITH RECURSIVE t(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM t WHERE i<100)
+INSERT INTO d(rowid,a,b) SELECT i,'plain','body' FROM t;
+INSERT INTO d(rowid,a,b) VALUES(7000,'zulu','second');
+INSERT INTO d(d,rank) VALUES('merge',-1);
+INSERT INTO d(rowid,a,b) VALUES(7001,'third','body');
+```
+
+Confirm four distinct segment IDs and integrity `ok`. Use either
+audited client for a single insert at 7002 with fourth/body.
+Both returned success on both files. SQLite then reported a corrupt
+structure record. The application had consumed a run of inputs while
+leaving the previous active input count in the structure. Preserve
+the partial output and its inputs until compaction reconciles them.
+Also check a fresh `optimize` call immediately after the partial merge,
+without the two later inserts. Both audited clients rejected it
+(`bd-6hdwo.74`).
+
+**An external-content table can lose every match on optimize.** Create
+`s(id INTEGER PRIMARY KEY,a,b)` with two rows, very plain/body and
+plain/zulu. Index one row per transaction using
+`fts5(a,b,prefix='2 3',content='s',content_rowid='id')`. Close SQLite.
+From a new FrankenSQLite process run `INSERT INTO d(d) VALUES('optimize')`.
+Both audited clients could leave a two-row source and zero segments.
+Use SQLite's `INSERT INTO d(d,rank) VALUES('integrity-check',1)` to
+compare the index with the source. A general integrity check can still
+return `ok`. Intentionally change the source without touching the
+index in a separate control. Maintenance must preserve the disagreement.
+Only a requested rebuild should import the new text (`bd-6hdwo.75`).
+
+**Check the entire result.** With `fts5(body,detail=none)` and just one
+row containing anchor at rowid 7, SQLite read 7, 9 and 11 from either
+audited writer. A helper that stopped at the first row missed this.
+The bytes 07 02 02 denote one posting in a full-detail list and three
+rowids in a rowid-only list. Decode using the declaration at every read
+and merge, including the vocabulary and integrity paths (`bd-6hdwo.73`).
+Reopen the vocabulary itself in another process too. After a SQLite
+create, `fts5vocab(d,'instance')` failed on root page zero in a separate
+FrankenSQLite process. Recreating the vocabulary on every connection
+hides this case (`bd-2nzo8.4.7`, `bd-6hdwo.62`).
+
+### What changed in the first repair runs
+
+The release and audit builds above remain affected. On December 15,
+Linux x86-64 RCH job 30153581499777127 built the maintenance candidate
+from the same lockfile, with SHA-256
+`de6a6fd2927009918658274ba30d9e4cfa661d875dfa1cdf91cbe796baf1d43d`.
+The measurements below use this binary and independent SQLite 3.52.0
+processes on new files.
+
+| Observation | Before | Maintenance candidate |
+|---|---|---|
+| Seed and append, 16 combinations per writer | 5 damaged files per audited writer | 0 damaged, matching the stock control |
+| Ordered matches and continuation checks | 79 of 187 checks failed per audited writer | 187 passed |
+| Two successive merges with an older run | 34 of 88 checks failed per audited writer | 88 passed |
+| Append while a stock merge was paused | 46 of 50 checks failed per audited writer | 50 passed |
+| Paused optimize and bound external-content maintenance | 115 of 355 checks failed per audited writer | 355 passed |
+
+Each check tests a specific observation. Several can fail on one file.
+The candidate splits oversized postings across leaves. It keeps a
+replacement's positions and carries a deletion through partial compaction
+when an older version may remain. The 30,000-row case now returns all
+29,970 expected plain hits and the correct rowid sum. The separate
+114 update and 36 boundary checks also passed. An intentionally missing
+continuation still raised an error. No existing damaged file was modified.
+
+Automatic merges skip both halves of a paused SQLite merge. A full
+optimize can consume the remaining inputs and retire their count.
+External-content maintenance now compacts the bound index, including
+its prefix keys and column totals. It preserves a deliberate discrepancy
+with source text until the caller restores the source. The broader
+eight-stage replay still failed 24 of 464 checks, all on reopened
+vocabulary positions. It used 30,000 regular and tracked-contentless
+documents each and 1,002 external documents. Some external queries on
+30,000 documents exceeded the separate 120-second deadline. Keep those
+timeouts visible when evaluating the smaller run. The earlier writer
+with the frequent-term repair alone exceeded that deadline 21 times
+on external-content exact and prefix queries in seven successive
+states. The live scan requests a ranked search and throws away its
+scores. Trace that path separately from the index loss on optimize
+(`bd-6hdwo.76`).
+
+On the newer base `fd1c7a690` with the maintenance and materialized
+vocabulary repairs, Linux x86-64 RCH job 30153581499777165 passed all
+seven vocabulary tests. A saved FrankenSQLite vocabulary now reflects
+a later SQLite update in row, column and instance views. That path has
+an empty backing table. A SQLite-created vocabulary has root page zero
+and takes a different path. The same job passed 11 of 12 GH404 tests.
+The remaining test detected the extra rowids in the `detail=none`
+case above. Treat the combined job as failed.
+
+The storage cancellation regression was independently reproducible.
+The unchanged tier compliance suite went from 5 of 6 to 6 of 6 after
+checking cancellation before attempting symbol admission. All 30
+focused storage tests passed. The remote tier in these tests is an
+in-process test double. These tests establish no network availability,
+packet-loss tolerance or follower catch-up time.
+
+### One hundred overlapping writes on independent pages
+
+The new `hundred_live_writers_hold_ten_thousand_inserts_before_first_commit`
+case in `fsqlite-e2e/tests/concurrent_writer_mvcc_oracle_e2e.rs` ran
+twice on Linux x86-64 on December 15. The test binary from RCH job
+30153581499777188, built on `cefa3a171` with the new guard and the
+unconnected external row selection candidate, had SHA-256
+`1dd3371b871269172bf200513d6230052905953c1124a98d4c33d22ba0cbe83c`.
+The binary excludes the later upstream changes to WAL validation and
+prepared schema renewal. Both independent executions passed all 15 tests.
+
+SQLite created a real WAL file with 100 tables on different root
+pages. Each of 100 public connections took a concurrent snapshot with
+plain BEGIN. The driver held all of them until every worker had begun,
+then withheld all commit permissions until every worker had returned
+from 100 successful INSERT statements. In both runs each of the three
+stages logged 100 different workers. There were zero retries and no
+memory fallback. A fresh read-only SQLite 3.54.1 connection returned
+the planned and acknowledged 10,000 triples exactly, the original page
+count and integrity `ok`. The same-page conflict test and negative ledger
+controls also passed. See `bd-6hdwo.40` comment 15975.
+
+The remote execution of the same binary on vmi1156319 also passed
+the 100-writer case and both controls. The suite finished **14 of 15**
+there. The separate `concurrent_scaling_ratio_does_not_degrade` test
+measures 50 single-insert transactions per thread. The best-of-three
+four-thread to one-thread ratio was 33.03 against a limit below 8.
+Five isolated reruns there returned 20.54, 12.92, 15.80, 13.01 and
+11.90. The two local runs measured 4.75 and 4.76. Keep the original
+threshold and investigate the difference on `bd-rxfuu`. These are
+same-engine observations on shared hosts. They do not establish a
+cause or a throughput advantage over SQLite.
+
+Workers shared published sequence values. The row ledger establishes
+what survived. It does not establish a unique sequence per writer.
+This schedule excludes page splits and uses one process. It leaves
+same-leaf merging, cross-process progress, crash histories and the
+release gate integration as separate work.
+
+**Other observations.** In a separate 100,000-row R-tree seeded by
+SQLite, all three readers returned 282 intersecting boxes with ID sum
+13,985,931. The inclusive upper edge returned two with sum 199,999.
+After the tested updates SQLite's R-tree and database checks passed.
+These two windows do not meet the 50-case requirement. Retain ordinary
+table substitution as a negative control. Add peer-frame last_value
+(`bd-rk242`), 24-hour input normalization and missing decimal_sum to
+the comparison. PRAGMA read_uncommitted changed from 0 to 1 on all three
+shells. Readback alone cannot tell whether two transactions exchange
+dirty data. For affinity, the four direct comparisons above return
+0,0,1,1 everywhere. Subquery wrapping is the discriminating operation.
+
+### Which work changes the decision
+
+Read these rows with the implementations and outcomes in V01–V35
+above. R denotes the README line and § the comprehensive V1 specification.
+Coverage asks whether the work queued before this review required the
+stated public result. Full means it did, even if the work is unfinished.
+Gap means no matching acceptance condition was found for part of the goal.
+Partial means existing work addresses only a subset. Effort is relative
+to the next outcome, from one localized change (S) to cross-crate (M),
+multiple live systems (L) or a separate storage or hardware project (XL).
+Priorities are ordered by harm to current users, then by dependencies.
+
+| Goal | Source | Prior coverage | Priority and size | What must happen first |
+|---|---|---|---|---|
+| V01 | R19, 1397 | Full | P1 M | Reuse the SQL smoke scripts against installed binaries |
+| V02 | R843, §12.16 | Gap | P0 M | Fix scalar coercion and verify mutations with .38 |
+| V03 | R83, 404 | Full | P0 S | Retain the default constructors and simultaneous precommit barrier |
+| V04 | R462, 912, §5.10 | Partial | P0 L | Prove snapshot and first-committer rules before allowing any merge |
+| V05 | R2975, §22 | Gap | P1 L | .40–.43 and .52–.53, including the schedule counterexample below |
+| V06 | R1607, §17.8 | Partial | P1 L | Meet every existing equivalent-work ratio after correctness |
+| V07 | R1938, §§5.6, 21.2 | Partial | P0 XL | Prevent slot reuse races before relying on cross-process ownership |
+| V08 | R95, §11.10 | Partial | P1 L | Verify independent writers, checkpoint and namespace migration per OS |
+| V09 | R878, §12 | Full | P0 L | Prove the all-database recovery decision between syncs |
+| V10 | R1127, §4 | Partial | P1 L | Settle submitted I/O and preserve cancellation through recovery |
+| V11 | R791, §10 | Partial | P1 M | Compare selected plans and actual visited rows on representative inputs |
+| V12 | R1239, §§13–14 | Gap | P2 L | Complete registered SQL and typed binding paths, then run installed clients |
+| V13 | R1239, §14 | Gap | P0 M | .61 before a write recommendation, .39 before recommending ranked snippets |
+| V14 | R1036, §§5.9.2, 6.9 | Gap | P1 L | Bound private changes and test forced spill while readers pin old pages |
+| V15 | R1762, §3.5 | Partial | P2 XL | Prove storage identity through public SQL, restart and fallback refusal |
+| V16 | R1877, §5.9 | Partial | P2 XL | Demonstrate actual persisted decision and recovery roots on that path |
+| V17 | §5.6.4, §5.7 | Partial | P1 L | Capture real failed and successful validation histories across epochs |
+| V18 | R1826, §§3.4, 21.9 | Partial | P2 L | Separate WAL success, main-file checkpoint repair and repair policy |
+| V19 | R1976 | Partial | P2 L | Require actual converted file and sidecar behavior per public entry point |
+| V20 | R1786, §21.10 | Partial | P1 L | Read durable old snapshots after schema and checkpoint changes |
+| V21 | §§3.4.3, 22 | Gap | P2 XL | Only measure .56 after durable primary and follower equivalence |
+| V22 | §§3.5.11, 17.4.3 | Partial | P2 XL | Prove remote receipts and safe eviction before automatic movement |
+| V23 | R1912, §7.13 | Partial | P2 L | Prove root pinning through interrupted rewrite and reclaim |
+| V24 | R376, .11–.14 | Partial | P2 L | Use builtin claims on reopened databases from competing processes |
+| V25 | §4.17, .15–.18 | Partial | P2 L | Link real observations to safe decisions and reversible actuation |
+| V26 | R3031, 3425 | Partial | P2 L | Observe durable checkpoint boundaries under abrupt browser shutdown |
+| V27 | R1377, 1397, §16 | Gap | P1 L | Exercise real shell sessions, Rust bindings and C ownership failures |
+| V28 | R31, 3038, §22 | Gap | P1 L | Complete .45, .57, exact oracle qualification and missing platform runs |
+| V29 | R588, §6.9 | Partial | P1 L | Measure active and idle pins, retained bytes and post-cancel cleanup |
+| V30 | §21.3 | Full | P3 XL | Establish a measured single-log limit before sharding |
+| V31 | §21.4 | Full | P3 XL | Require V21 and linearizable partition histories |
+| V32 | §21.5 | Full | P3 XL | Require V18 and identical output with fallback on actual devices |
+| V33 | §21.6 | Full | P3 XL | Require a real persistence domain and interrupted-power recovery |
+| V34 | §21.7 | Partial | P2 L | Validate generic plans across worker counts, cancellations and numeric limits |
+| V35 | §21.8 | Full | P3 XL | Preserve a single visible snapshot across row and column maintenance |
+
+V15–V16 and the expansion of V18–V19, V21–V23 and V26 remain subject
+to the owner hold in `bd-w4pr1.17`. Correctness repairs remain eligible.
+An executable target, a checklist and a successful validation each answer
+different questions. In particular, keep the 3.54.1 runs as diagnostics
+under `docs/canonical_parity_contract.md` until the pinned 3.52.0 run
+exists. Any release decision must account for the deferred strict
+comparison in `bd-reality-check-1022-llk6g.36`.
+
+### Counterexamples to use when deciding what counts
+
+1. **Two schedules that must stay distinct.** In
+   `fsqlite-harness/src/tla.rs`, `are_independent` allows B's Begin to
+   swap with A's Commit. But Begin samples the latest commit sequence.
+   A writes page p. B begins, A commits, B writes p and tries to commit.
+   Reverse just the middle pair. Only one ordering has a post-snapshot
+   writer on p. A reduction must preserve both outcomes. Compare full and
+   reduced reachable outcomes on small inputs before using reduction
+   for .41. Count aborts by cause, including SI and SSI controls. Exercise
+   monitor shutdown after a failed merge proof and verify durable state.
+   A rejected write_merge=OFF setting cannot establish that mode.
+2. **A slot needs one cleanup owner through final publication.**
+   In `fsqlite-mvcc/src/core_types.rs` near 3312, 3550 and 3628 the
+   release CAS publishes zero before clearing metadata. In
+   `cache_aligned.rs` near 720 a losing claimant still calls release.
+   A new claimant between those operations could lose its PID or a
+   snapshot pin. This is a source-level schedule, with no observed SQL
+   incident attributed to it. Stop the cleaner, reuse immediately,
+   resume the loser and verify all fields plus the oldest visible version.
+   Exercise failed cleanup and a second cleaner. Check mapped lock-table
+   capacity after churning more distinct page IDs than buckets.
+3. **Count bytes where they live.** Neither tested shell returned a value
+   for `fsqlite.txn_write_set_mem_bytes`. The Spilled constructor at
+   `fsqlite-mvcc/src/write_coordinator.rs:1050` is a test. A real SQL
+   transaction must see its latest bytes across spill, savepoint rollback
+   and commit, including handoff after the coordinator changes process.
+   Test failure before validation, descriptor loss and memory pressure.
+   Distinguish spill from recovery, which must depend only on durable state.
+4. **Count actual execution.** The 11 Quick identities and the 37 Full
+   cases in `docs/design/verification-suite-composition.md` need a runnable
+   mapping. Search for the phantom case MVCC-COR-04 and check the emitted
+   commands against `realdb_e2e.rs` around 6380–6545. A rendered command
+   gives no transaction outcome. Likewise, tests around 369, 384 and 522
+   of `raptorq_permeation_audit.rs` inspect descriptions or examples.
+   Consume real follower state and independently decoded page bytes.
+5. **Account for optional stopping.** A Wilson bound evaluated after
+   every observation in `repair_symbols.rs` cannot alone justify arbitrary
+   stopping. For a fixed ceiling p and an alternative q below p, a
+   Bernoulli likelihood ratio multiplies by q/p on failure and
+   (1−q)/(1−p) otherwise. Under a conditional failure probability at
+   least p, its conditional expected multiplier is at most one. A
+   predeclared mixture can therefore test at 1/alpha with a simultaneous
+   error allocation across streams. Define the failure unit and dependence
+   assumptions first. Do not lower redundancy on correlated missing data,
+   an unidentified denominator or an invalid restart. For admission,
+   retain offered load before saturation. A value clipped to capacity
+   can never trigger an overload test that requires exceeding capacity.
+
+These are decision tests. A slot helper, an example trace and an observed
+multi-process database outcome have different scopes. Retire each row
+when its corresponding public acceptance test supersedes it.
 
 ## Encoded index writes, backups and TEMP schema ownership, 2026-11-22
 
