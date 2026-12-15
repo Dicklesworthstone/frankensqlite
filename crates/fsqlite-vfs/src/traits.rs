@@ -2215,10 +2215,10 @@ pub trait VfsFile: Send + Sync {
         VfsMmapStatus::default()
     }
 
-    /// Clone a bounded read-only handle to the currently active database
-    /// memory mapping, if any, for concurrent snapshot readers
-    /// (`SnapshotPageReader`, `bd-dwjnq.3`).
-    fn read_only_mmap_view(&self) -> Option<ReadOnlyMmapView> {
+    /// Capture a bounded mapping for a snapshot reader. The logical size
+    /// is a growth hint only. WAL frames can extend the snapshot beyond
+    /// the physical file, so never map based on this hint alone.
+    fn read_only_mmap_view(&self, _snapshot_bytes: u64) -> Option<ReadOnlyMmapView> {
         None
     }
 

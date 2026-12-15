@@ -2801,15 +2801,34 @@ impl UnixMmapController {
         self.status_locked(limit, &inner)
     }
 
-    fn read_only_view(&self) -> Option<ReadOnlyMmapView> {
-        if self.configured_limit_bytes() == 0 {
+    fn read_only_view(&self, file: &Arc<File>, snapshot_bytes: u64) -> Option<ReadOnlyMmapView> {
+        let limit = self.configured_limit_bytes();
+        if limit == 0 {
             return None;
         }
-        self.inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .view
-            .clone()
+        let inner = self.inner.try_read().ok()?;
+        let requested = snapshot_bytes.min(limit);
+        let mapped = inner.view.as_ref().map_or(0, |v| v.len() as u64);
+        if inner.mapping_failed || requested <= mapped {
+            return inner.view.clone();
+        }
+        drop(inner);
+
+        // Never wait for another reader or a resize. Recheck both the
+        // configured bound and the file under the mapping lock. A WAL-only
+        // extension must not create a mapping past physical EOF.
+        let mut inner = self.inner.try_write().ok()?;
+        let current = inner.view.as_ref().map_or(0, |v| v.len() as u64);
+        let target = snapshot_bytes.min(self.configured_limit_bytes());
+        if !inner.mapping_failed
+            && target > current
+            && let Ok(meta) = file.metadata()
+            && let Ok(length) = usize::try_from(target.min(meta.len()))
+            && length as u64 > current
+        {
+            self.remap_locked(file, length, &mut inner, false);
+        }
+        inner.view.clone()
     }
 
     fn inject_failure(&self, remaining_failures: u64) {
@@ -7338,11 +7357,12 @@ impl VfsFile for UnixFile {
         self.mmap.status()
     }
 
-    fn read_only_mmap_view(&self) -> Option<ReadOnlyMmapView> {
+    fn read_only_mmap_view(&self, snapshot_bytes: u64) -> Option<ReadOnlyMmapView> {
         if self.closed {
             return None;
         }
-        self.mmap.read_only_view()
+        self.mmap
+            .read_only_view(self.file.as_ref()?, snapshot_bytes)
     }
 
     fn inject_mmap_failure(&self, remaining_failures: u64) -> Result<()> {
@@ -15349,6 +15369,50 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_mmap_tracks_peer_growth_within_file_and_configured_bounds() {
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let (_dir, path) = make_temp_path("mmap-snapshot-growth.db");
+        let (mut peer, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        let (mut reader, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        assert!(reader.read_only_mmap_view(4096).is_none());
+        let empty = reader.set_mmap_size(&cx, 12_288).unwrap();
+        assert_eq!(empty.mapped_bytes, 0);
+        assert!(reader.read_only_mmap_view(4096).is_none());
+
+        peer.write(&cx, &[1; 4096], 0).unwrap();
+        let first = reader.read_only_mmap_view(8192).unwrap();
+        assert_eq!(first.len(), 4096, "WAL pages may lie past physical EOF");
+        let attempts = reader.mmap_status().map_attempts;
+        assert_eq!(reader.read_only_mmap_view(8192).unwrap().len(), 4096);
+        assert_eq!(reader.mmap_status().map_attempts, attempts);
+        peer.write(&cx, &[2; 4096], 4096).unwrap();
+        let second = reader.read_only_mmap_view(8192).unwrap();
+        assert!(second.generation() > first.generation());
+        let mut bytes = [0; 16];
+        assert!(!first.read_exact_at(4096, &mut bytes));
+        assert!(second.read_exact_at(4096, &mut bytes));
+        assert_eq!(bytes, [2; 16]);
+
+        peer.write(&cx, &[3; 8192], 8192).unwrap();
+        reader.inject_mmap_failure(1).unwrap();
+        let fallback = reader.read_only_mmap_view(16_384).unwrap();
+        assert_eq!(fallback.generation(), second.generation());
+        assert_eq!(reader.mmap_status().map_failures, 1);
+        assert!(!fallback.read_exact_at(8192, &mut bytes));
+        assert_eq!(reader.read(&cx, &mut bytes, 8192).unwrap(), bytes.len());
+        assert_eq!(bytes, [3; 16]);
+        assert_eq!(reader.mmap_status().map_attempts, attempts + 2);
+        drop((first, second, fallback));
+
+        reader.set_mmap_size(&cx, 12_288).unwrap();
+        assert_eq!(reader.read_only_mmap_view(u64::MAX).unwrap().len(), 12_288);
+        reader.close(&cx).unwrap();
+        assert!(reader.read_only_mmap_view(16_384).is_none());
+        peer.close(&cx).unwrap();
+    }
+
+    #[test]
     fn test_unix_file_mmap_admission_growth_truncate_fault_and_close() {
         let cx = Cx::new();
         let vfs = UnixVfs::new();
@@ -15398,7 +15462,7 @@ mod tests {
         assert!(s_grown.mmap_read_hits >= 2);
 
         // Concurrent ReadOnlyMmapView serves page 2 cleanly.
-        let view = file.read_only_mmap_view().expect("active mmap view");
+        let view = file.read_only_mmap_view(16_384).expect("active mmap view");
         assert_eq!(view.len(), 16_384);
         let mut view_buf = vec![0_u8; 4096];
         assert!(view.read_exact_at(8192, &mut view_buf));

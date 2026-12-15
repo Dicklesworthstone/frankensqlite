@@ -31914,16 +31914,22 @@ where
         if frames.publication != captured {
             return None;
         }
+        // Snapshot reads bypass VfsFile::read. Offer this reader's extent
+        // when acquiring its immutable view, before it starts using pread
+        // for pages added by a checkpoint on a different connection.
+        let page_size = self.pool.page_size();
+        let db_size = self.published_db_size.get();
+        let snapshot_bytes = u64::from(db_size).saturating_mul(page_size as u64);
         let (db_file, db_mmap) = {
             let guard = self.db_file.try_read().ok()?;
-            (guard.positional_reader()?, guard.read_only_mmap_view())
+            (guard.positional_reader()?, guard.read_only_mmap_view(snapshot_bytes))
         };
         Some(
             crate::snapshot_reader::SnapshotPageReader::new_with_cipher_and_mmap(
                 db_file,
                 Some(frames),
-                self.pool.page_size(),
-                self.published_db_size.get(),
+                page_size,
+                db_size,
                 self.page_cipher.clone(),
                 db_mmap,
             )

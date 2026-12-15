@@ -2050,8 +2050,8 @@ impl VfsFile for IoUringFile {
         self.inner.mmap_status()
     }
 
-    fn read_only_mmap_view(&self) -> Option<crate::traits::ReadOnlyMmapView> {
-        self.inner.read_only_mmap_view()
+    fn read_only_mmap_view(&self, snapshot_bytes: u64) -> Option<crate::traits::ReadOnlyMmapView> {
+        self.inner.read_only_mmap_view(snapshot_bytes)
     }
 
     fn inject_mmap_failure(&self, remaining_failures: u64) -> Result<()> {
