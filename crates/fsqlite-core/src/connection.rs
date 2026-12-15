@@ -72494,8 +72494,9 @@ impl Connection {
         // SQLite applies ((SELECT CAST(1 AS INTEGER)) = '1' is 1, not 0).
         // For the single-column case, fall back to the broader
         // scalar_subquery_result_affinity donor model.
-        let scalar_fallback_affinity =
-            (expected == 1).then(|| self.scalar_subquery_result_affinity_for_connection(subquery, &schemas));
+        let scalar_fallback_affinity = (expected == 1)
+            .then(|| self.scalar_subquery_result_affinity_for_connection(subquery, &schemas))
+            .flatten();
         let mut fields = Vec::with_capacity(expected);
         for (index, value) in values.into_iter().enumerate() {
             fields.push(Expr::BoundOuterValue {
@@ -118981,14 +118982,16 @@ impl Connection {
         resolver.resolve_core(core, None).collations
     }
 
+    /// Some(Blob) is a real donor (including a column without a declared
+    /// type). None means a computed result, such as a literal or unary +,
+    /// that lets the other operand apply its affinity to the comparison.
     fn scalar_subquery_result_affinity_for_connection(
         &self,
         select: &SelectStatement,
         schemas: &[TableSchema],
-    ) -> TypeAffinity {
+    ) -> Option<TypeAffinity> {
         CteResultMetadataResolver::new(self, schemas)
             .resolve_direct_scalar_affinity(select, None)
-            .unwrap_or(TypeAffinity::Blob)
     }
 
     fn in_rhs_donor_explicit_collations_for_connection(
@@ -136833,15 +136836,15 @@ impl Connection {
                             .next()
                             .and_then(|r| r.values.into_iter().next())
                             .unwrap_or(SqliteValue::Null);
-                        if folded_affinity == TypeAffinity::Blob {
-                            Ok(Expr::Literal(sqlite_value_to_literal(&val), *span))
-                        } else {
+                        if let Some(affinity) = folded_affinity {
                             Ok(Expr::BoundOuterValue {
                                 value: val,
                                 collation: BoundCollation::Unspecified,
-                                affinity: Some(folded_affinity),
+                                affinity: Some(affinity),
                                 span: *span,
                             })
+                        } else {
+                            Ok(Expr::Literal(sqlite_value_to_literal(&val), *span))
                         }
                     } else {
                         Ok(expr.clone())
@@ -170606,24 +170609,15 @@ fn rewrite_in_expr<'a>(
                     .next()
                     .and_then(|row| row.values.into_iter().next())
                     .unwrap_or(SqliteValue::Null);
-                *expr = if folded_affinity == TypeAffinity::Blob {
-                    Expr::Literal(
-                        match val {
-                            SqliteValue::Integer(i) => Literal::Integer(i),
-                            SqliteValue::Float(f) => Literal::Float(f),
-                            SqliteValue::Text(s) => Literal::String(s.to_string()),
-                            SqliteValue::Blob(b) => Literal::Blob(b.to_vec()),
-                            SqliteValue::Null => Literal::Null,
-                        },
-                        *span,
-                    )
-                } else {
+                *expr = if let Some(affinity) = folded_affinity {
                     Expr::BoundOuterValue {
                         value: val,
                         collation: BoundCollation::Unspecified,
-                        affinity: Some(folded_affinity),
+                        affinity: Some(affinity),
                         span: *span,
                     }
+                } else {
+                    Expr::Literal(sqlite_value_to_literal(&val), *span)
                 };
             }
             Expr::BinaryOp { left, right, .. } => {
@@ -206970,13 +206964,33 @@ fn extract_collation(expr: &Expr) -> Option<&str> {
     first_explicit_collation_name(expr)
 }
 
+/// Two folded SELECT results can both carry declared affinities even in
+/// the absence of a FROM clause. A TEXT donor must not turn an integer
+/// from a declared BLOB column into text as it would an integer literal.
+fn fromless_comparison_affinity(left: &Expr, right: &Expr) -> Option<TypeAffinity> {
+    let operand = |expr: &Expr| match strip_collate_wrappers(expr) {
+        Expr::BoundOuterValue { affinity, .. } => {
+            affinity.map_or(ExprAffinity::None, ExprAffinity::Affinity)
+        }
+        Expr::Cast { type_name, .. } => ExprAffinity::Affinity(type_name.cast_affinity()),
+        other => match resolve_operand_affinity(other, &[]) {
+            TypeAffinity::Blob => ExprAffinity::None,
+            affinity => ExprAffinity::Affinity(affinity),
+        },
+    };
+    match ComparisonAffinity::from_operands(operand(left), operand(right)) {
+        ComparisonAffinity::None | ComparisonAffinity::Blob => None,
+        ComparisonAffinity::Text => Some(TypeAffinity::Text),
+        ComparisonAffinity::Numeric | ComparisonAffinity::Integer | ComparisonAffinity::Real => {
+            Some(TypeAffinity::Numeric)
+        }
+    }
+}
+
 fn fromless_comparison_metadata(left: &Expr, right: &Expr) -> (P4, u16) {
     let collation = join_comparison_collation(left, right, &[]).map_or(P4::None, P4::Collation);
-    let affinity = numeric_aware_comparison_affinity(
-        resolve_operand_affinity(left, &[]),
-        resolve_operand_affinity(right, &[]),
-    )
-    .map_or(0, |affinity| u16::from(affinity as u8));
+    let affinity = fromless_comparison_affinity(left, right)
+        .map_or(0, |affinity| u16::from(affinity as u8));
     (collation, affinity)
 }
 
@@ -209725,10 +209739,7 @@ impl CompiledWhenExpr {
                         | BinaryOp::Is
                         | BinaryOp::IsNot
                 ) {
-                    let affinity = TypeAffinity::comparison_affinity(
-                        resolve_operand_affinity(left, &[]),
-                        resolve_operand_affinity(right, &[]),
-                    );
+                    let affinity = fromless_comparison_affinity(left, right);
                     let collation = join_comparison_collation(left, right, &[]);
                     Some(Self::Compare {
                         left: compiled_left,
@@ -217284,15 +217295,10 @@ fn compare_join_expr_values(
                 // registry — the collations this connection-less lane can resolve
                 // (BINARY/NOCASE/RTRIM). Previously it compared BINARY and dropped
                 // the collation, so a row-value element comparison ignored NOCASE.
-                // `cmp_values_with_comparison_affinity` performs the identical
-                // affinity coercion, then applies the collation for TEXT operands.
-                let left_affinity = resolve_operand_affinity(left_expr, &[]);
-                let right_affinity = resolve_operand_affinity(right_expr, &[]);
-                cmp_values_with_comparison_affinity(
+                cmp_values_with_affinity(
                     left_value,
                     right_value,
-                    left_affinity,
-                    right_affinity,
+                    fromless_comparison_affinity(left_expr, right_expr),
                     collation.as_deref(),
                     &ROW_VALUE_BUILTIN_COLLATIONS,
                 )
@@ -344319,12 +344325,23 @@ mod pager_routing_tests {
                 "INSERT INTO scalar_inner_blob VALUES ('01')",
                 "CREATE TABLE scalar_star(i INTEGER)",
                 "INSERT INTO scalar_star VALUES (1)",
+                "CREATE TABLE donor(a TEXT,d,b BLOB,n INTEGER)",
+                "INSERT INTO donor VALUES('1',1,1,1)",
             ] {
                 fconn.execute(statement).await.unwrap();
                 rconn.execute_batch(statement).unwrap();
             }
 
             let queries = [
+                "SELECT a=(SELECT d FROM donor), (SELECT b FROM donor)=a, \
+                    a=(SELECT +d FROM donor), a=(SELECT n FROM donor) FROM donor",
+                "SELECT (SELECT a FROM donor)=(SELECT d FROM donor), \
+                    (SELECT a FROM donor)=(SELECT +d FROM donor), \
+                    (SELECT b FROM donor)=(SELECT a FROM donor) COLLATE BINARY",
+                "SELECT a=(SELECT 1 FROM donor AS u WHERE u.n=t.n), \
+                    a=(SELECT +u.d FROM donor AS u WHERE u.n=t.n), \
+                    a=(SELECT u.b FROM donor AS u WHERE u.n=t.n) FROM donor AS t",
+                "SELECT a, a=(SELECT d FROM donor) FROM donor GROUP BY a",
                 "SELECT (SELECT CAST(1 AS INTEGER)) = '1'",
                 // A local source that lacks `i` permits outer fallback.
                 "SELECT (SELECT i FROM scalar_inner_without_i) = '1' FROM scalar_outer",

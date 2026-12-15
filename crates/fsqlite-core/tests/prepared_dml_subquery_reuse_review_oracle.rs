@@ -257,3 +257,102 @@ fn prepared_dml_subqueries_refold_per_execution_like_stock() {
         .expect("integrity_check");
     assert_eq!(verdict, "ok", "stock integrity_check of the fsqlite file");
 }
+
+fn stock_rows(conn: &rusqlite::Connection, sql: &str, bindings: &[i64]) -> Vec<String> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let width = stmt.column_count();
+    stmt.query_map(rusqlite::params_from_iter(bindings), |row| {
+        Ok((0..width)
+            .map(|i| render_rusqlite(row.get_ref(i).unwrap()))
+            .collect::<Vec<_>>()
+            .join("|"))
+    })
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap()
+}
+
+// A wrong affinity can commit a structurally valid database with missing
+// rows. Check both the statement and an independent reader after close.
+#[test]
+fn scalar_subquery_affinity_controls_durable_writes() {
+    const ROWS: &str = "SELECT rowid,a,typeof(a),d,typeof(d) FROM t ORDER BY rowid";
+    const AUDIT: &str = "SELECT k,old_a FROM audit ORDER BY k";
+    const INDEX: &str = "SELECT rowid FROM t INDEXED BY idx_a WHERE a='1'";
+    const CHANGES: &str = "SELECT changes(),count(*) FROM t";
+    asupersync::test_utils::run_test(|| async {
+        for (verb, action) in [("DELETE FROM", "DELETE"), ("UPDATE", "UPDATE")] {
+            for hint in ["INDEXED BY idx_a", "NOT INDEXED"] {
+                for donor in ["d", "b", "+d", "n"] {
+                    for reverse in [false, true] {
+                        for prepared in [false, true] {
+                            let dir = tempfile::tempdir().unwrap();
+                            let path = dir.path().join("candidate.db");
+                            let reference = dir.path().join("reference.db");
+                            let setup = format!(
+                                "CREATE TABLE t(a TEXT,d,b BLOB,n INTEGER);
+                                 INSERT INTO t VALUES('1',1,1,1),('2',2,2,2),('01',3,3,3);
+                                 CREATE INDEX idx_a ON t(a);
+                                 CREATE TABLE audit(k,old_a);
+                                 CREATE TRIGGER observe AFTER {action} ON t BEGIN
+                                   INSERT INTO audit VALUES(old.rowid,old.a);
+                                 END;"
+                            );
+                            for file in [&path, &reference] {
+                                rusqlite::Connection::open(file).unwrap().execute_batch(&setup).unwrap();
+                            }
+                            let stock = rusqlite::Connection::open(&reference).unwrap();
+                            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+                            let rhs = if prepared { "?1" } else { "1" };
+                            let scalar = format!("(SELECT {donor} FROM t WHERE rowid={rhs})");
+                            let predicate = if reverse { format!("{scalar}=a") } else { format!("a={scalar}") };
+                            let set = if action == "UPDATE" { " SET a='changed'" } else { "" };
+                            let sql = format!("{verb} t {hint}{set} WHERE {predicate} RETURNING rowid,a");
+                            let stmt = if prepared { Some(conn.prepare(&sql).await.unwrap()) } else { None };
+                            for (finish, id) in [("ROLLBACK", 2_i64), ("COMMIT", 1)] {
+                                let bindings = if prepared { vec![id] } else { Vec::new() };
+                                let case = format!("UTF-8 {sql} {bindings:?} {finish}");
+                                stock.execute_batch("BEGIN").unwrap();
+                                conn.execute("BEGIN").await.unwrap();
+                                let expected = stock_rows(&stock, &sql, &bindings);
+                                let returned = if let Some(stmt) = &stmt {
+                                    stmt.query_with_params(&[SqliteValue::Integer(id)]).await.unwrap()
+                                } else {
+                                    conn.query(&sql).await.unwrap()
+                                };
+                                // The INTEGER donor compares numerically, so both '1' and
+                                // '01' match 1. Unary + has no affinity and lets a apply
+                                // TEXT affinity, matching only the canonical spelling.
+                                let key = if prepared { id } else { 1 };
+                                let count = match donor {
+                                    "n" if key == 1 => 2,
+                                    "n" | "+d" => 1,
+                                    _ => 0,
+                                };
+                                assert_eq!(expected.len(), count, "{case} stock rows {expected:?}");
+                                assert_eq!(render_rows(&returned), expected, "{case}");
+                                for query in [CHANGES, ROWS, AUDIT] {
+                                    assert_eq!(render_rows(&conn.query(query).await.unwrap()),
+                                               stock_rows(&stock, query, &[]), "{case} {query}");
+                                }
+                                stock.execute_batch(finish).unwrap();
+                                conn.execute(finish).await.unwrap();
+                                assert_eq!(render_rows(&conn.query(ROWS).await.unwrap()),
+                                           stock_rows(&stock, ROWS, &[]), "{case}");
+                            }
+                            drop(stmt);
+                            conn.close().await.unwrap();
+                            drop(stock);
+                            let reopened = rusqlite::Connection::open(&path).unwrap();
+                            let oracle = rusqlite::Connection::open(&reference).unwrap();
+                            for query in [ROWS, INDEX, AUDIT, "PRAGMA encoding", "PRAGMA integrity_check"] {
+                                assert_eq!(stock_rows(&reopened, query, &[]), stock_rows(&oracle, query, &[]),
+                                           "reopen {sql} {query}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
