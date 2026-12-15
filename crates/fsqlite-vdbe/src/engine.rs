@@ -15026,7 +15026,7 @@ impl VdbeEngine {
             DecodeCacheInvalidationReason::WriteMutation,
         );
         self.clear_verified_rightmost_max_rowids_for_root(root_page, Some(cursor_id));
-        self.sync_storage_table_delete_into_memdb_mirror(cursor_id, rowid);
+        self.mark_storage_table_dirty(cursor_id);
         self.pending_next_after_delete.insert(cursor_id);
         Ok(())
     }
@@ -18522,7 +18522,7 @@ impl VdbeEngine {
         if let Some(root_page) = deleted_root_page {
             self.clear_verified_rightmost_max_rowids_for_root(root_page, Some(tbl_cursor_id));
         }
-        self.sync_storage_table_delete_into_memdb_mirror(tbl_cursor_id, conflict_rowid);
+        self.mark_storage_table_dirty(tbl_cursor_id);
         if let Some(replace_victim) = replace_victim {
             self.replace_victims.push(replace_victim);
         }
@@ -18642,7 +18642,7 @@ impl VdbeEngine {
         self.changes = self.changes.checked_sub(1).ok_or_else(|| {
             FrankenError::internal("secondary-index rollback underflowed change counter")
         })?;
-        self.sync_storage_table_delete_into_memdb_mirror(rollback_cursor_id, rollback_rowid);
+        self.mark_storage_table_dirty(rollback_cursor_id);
         let removed_insert = if let Some(update_restore) = rollback.update_restore {
             self.restore_pending_update_after_conflict(update_restore)
                 .await?;
@@ -18837,11 +18837,6 @@ impl VdbeEngine {
     /// Clear dirty root pages after bulk sync completes.
     pub fn clear_dirty_root_pages(&mut self) {
         self.dirty_root_pages.clear();
-    }
-
-    fn sync_storage_table_delete_into_memdb_mirror(&mut self, cursor_id: i32, _rowid: i64) {
-        // bd-g595c: Lazy MemDB dirty tracking — mark dirty instead of immediate sync.
-        self.mark_storage_table_dirty(cursor_id);
     }
 
     fn sync_storage_table_restore_into_memdb_mirror(
@@ -23202,7 +23197,6 @@ impl VdbeEngine {
                     let is_update = (op.p5 & OPFLAG_ISUPDATE) != 0;
                     let keeps_rowid = is_update && (op.p5 & OPFLAG_UPDATE_KEEPS_ROWID) != 0;
                     let mut deleted = false;
-                    let mut deleted_storage_rowid = None;
                     let mut deleted_storage_root_page = None;
                     let mut deferred_rowid = None;
                     let mut update_restore = None;
@@ -23243,7 +23237,6 @@ impl VdbeEngine {
                                     self.collect_vdbe_metrics,
                                     DecodeCacheInvalidationReason::WriteMutation,
                                 );
-                                deleted_storage_rowid = Some(current_rowid);
                             }
                             deleted = true;
                         }
@@ -23281,9 +23274,7 @@ impl VdbeEngine {
                             root_page,
                             Some(cursor_id),
                         );
-                    }
-                    if let Some(storage_rowid) = deleted_storage_rowid {
-                        self.sync_storage_table_delete_into_memdb_mirror(cursor_id, storage_rowid);
+                        self.mark_storage_table_dirty(cursor_id);
                     }
                     // bd-c1vth: the index entries this row's UPDATE removed
                     // belong to its restore; any other Delete discards them.
@@ -29055,9 +29046,6 @@ impl VdbeEngine {
         if !sc.writable || sc.cursor.eof() {
             return Ok(false);
         }
-        let Some(rowid) = sc.cursor.try_table_leaf_rowid()? else {
-            return Ok(false);
-        };
         if !sc.cursor.try_delete_table_leaf_cell_in_staged_image() {
             return Ok(false);
         }
@@ -29072,7 +29060,7 @@ impl VdbeEngine {
         self.clear_verified_rightmost_max_rowids_for_root(root_page, Some(cursor_id));
         // The rest of the main arm after a storage delete, for a plain DELETE:
         // no update restore, no deferred rewrite.
-        self.sync_storage_table_delete_into_memdb_mirror(cursor_id, rowid);
+        self.mark_storage_table_dirty(cursor_id);
         drop(self.take_pending_update_idx_deletes());
         self.set_pending_update_restore(None);
         if op.p5 & 1 != 0 {
