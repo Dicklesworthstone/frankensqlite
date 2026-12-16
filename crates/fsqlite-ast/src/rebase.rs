@@ -81,6 +81,11 @@ pub fn expr_is_rebase_safe(
         Expr::UnaryOp {
             op, expr: inner, ..
         } => {
+            // A signed REAL literal must retain its sign after the source
+            // expression is lowered to a value-only rebase operation.
+            if let Some(value @ SqliteValue::Float(_)) = op.fold_literal_negation(inner) {
+                return Some(RebaseExpr::Literal(value));
+            }
             let inner_safe = expr_is_rebase_safe(inner, is_deterministic, resolve_column)?;
 
             // Unary plus is a no-op; pass through.
@@ -681,6 +686,16 @@ mod tests {
                 op: RebaseUnaryOp::Negate,
                 ..
             })
+        ));
+
+        let minus_zero = Expr::UnaryOp {
+            op: UnaryOp::Negate,
+            expr: Box::new(Expr::Literal(Literal::Float(0.0), span())),
+            span: span(),
+        };
+        assert!(matches!(
+            expr_is_rebase_safe(&minus_zero, &det, &test_resolve),
+            Some(RebaseExpr::Literal(SqliteValue::Float(f))) if f.to_bits() == (-0.0_f64).to_bits()
         ));
 
         // Unary plus passes through.

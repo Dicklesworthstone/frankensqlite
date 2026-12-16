@@ -42884,8 +42884,13 @@ mod tests {
             codegen_insert(&mut b, &stmt, &schema, &ctx).expect("codegen should succeed");
             let prog = b.finish().expect("program should build");
 
-            let asm = prog.disassemble();
-            assert!(asm.contains("Multiply"), "negation emits Multiply by -1");
+            assert!(
+                prog.ops()
+                    .iter()
+                    .any(|op| op.opcode == Opcode::Integer && op.p1 == -42),
+                "expected the signed literal in the INSERT program"
+            );
+            assert!(!prog.ops().iter().any(|op| op.opcode == Opcode::Multiply));
 
             let mut engine = VdbeEngine::new(prog.register_count());
             engine.set_reject_mem_fallback(false);

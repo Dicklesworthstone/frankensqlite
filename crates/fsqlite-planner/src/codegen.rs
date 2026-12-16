@@ -1830,13 +1830,16 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32) -> Result<(), Codege
         Expr::UnaryOp {
             op, expr: inner, ..
         } => {
+            if let Some(value) = op.fold_literal_negation(inner) {
+                return emit_sqlite_value(b, &value, reg);
+            }
             emit_expr(b, inner, reg)?;
             match op {
                 AstUnaryOp::Negate => {
-                    let tmp = b.alloc_temp();
-                    b.emit_op(Opcode::Integer, -1, tmp, 0, P4::None, 0);
-                    b.emit_op(Opcode::Multiply, tmp, reg, reg, P4::None, 0);
-                    b.free_temp(tmp);
+                    let zero = b.alloc_temp();
+                    b.emit_op(Opcode::Integer, 0, zero, 0, P4::None, 0);
+                    b.emit_op(Opcode::Subtract, reg, zero, reg, P4::None, 0);
+                    b.free_temp(zero);
                 }
                 AstUnaryOp::Plus => {} // no-op
                 AstUnaryOp::Not => {
@@ -3132,7 +3135,7 @@ mod tests {
     fn test_emit_expr_arithmetic_and_unary_ops() {
         // emit_expr lowers a non-comparison BinaryOp to the matching arithmetic
         // opcode (left into dest, right into a temp), and the four unary ops to:
-        // Negate -> multiply by -1, Plus -> no-op, Not -> Not, BitNot -> BitNot.
+        // Negate -> signed literal or 0 - x, Plus -> no-op, Not -> Not, BitNot -> BitNot.
         let lit = |n: i64| Box::new(Expr::Literal(Literal::Integer(n), Span::ZERO));
         let prog_of = |expr: Expr| {
             let mut b = ProgramBuilder::new();
@@ -3154,16 +3157,33 @@ mod tests {
             &[Opcode::Integer, Opcode::Integer, Opcode::Add]
         ));
 
-        // -3 -> operand, Integer(-1), Multiply (negation lowers to x * -1).
+        // A numeric literal is emitted with its sign.
         let neg = prog_of(Expr::UnaryOp {
             op: AstUnaryOp::Negate,
             expr: lit(3),
             span: Span::ZERO,
         });
+        assert_eq!(neg.ops().len(), 2);
+        assert_eq!(neg.ops()[0].opcode, Opcode::Integer);
+        assert_eq!(neg.ops()[0].p1, -3);
+
+        let param = prog_of(Expr::UnaryOp {
+            op: AstUnaryOp::Negate,
+            expr: Box::new(Expr::Placeholder(
+                fsqlite_ast::PlaceholderType::Numbered(1),
+                Span::ZERO,
+            )),
+            span: Span::ZERO,
+        });
         assert!(has_opcodes(
-            &neg,
-            &[Opcode::Integer, Opcode::Integer, Opcode::Multiply]
+            &param,
+            &[Opcode::Variable, Opcode::Integer, Opcode::Subtract]
         ));
+        let ops = param.ops();
+        assert_eq!(ops[1].p1, 0);
+        assert_eq!(ops[2].p1, ops[0].p2);
+        assert_eq!(ops[2].p2, ops[1].p2);
+        assert_ne!(ops[2].p1, ops[2].p2);
 
         // NOT x -> Not; ~x -> BitNot.
         let not = prog_of(Expr::UnaryOp {

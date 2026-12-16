@@ -108,13 +108,14 @@ fn stock_sql(sql: &str) -> String {
         out.push_str(&rest[..start]);
         let args_start = start + CALL.len();
         let close = args_start + rest[args_start..].find(')').expect("closing paren");
-        let args: Vec<&str> = rest[args_start..close].split(',').map(str::trim).collect();
-        let (lo, hi, step) = match args.as_slice() {
-            [lo] => (*lo, "4294967295", "1"),
-            [lo, hi] => (*lo, *hi, "1"),
-            [lo, hi, step] => (*lo, *hi, *step),
-            _ => panic!("generate_series takes one to three arguments"),
-        };
+        let mut args = rest[args_start..close].split(',').map(str::trim);
+        let lo = args.next().expect("generate_series start");
+        let hi = args.next().unwrap_or("4294967295");
+        let step = args.next().unwrap_or("1");
+        assert!(
+            !lo.is_empty() && !hi.is_empty() && !step.is_empty() && args.next().is_none(),
+            "expected one to three non-empty generate_series arguments in {sql}"
+        );
         let stride = format!("(CASE WHEN ({step}) = 0 THEN 1 ELSE ({step}) END)");
         let alias = if rest[close + 1..]
             .trim_start()
@@ -1241,6 +1242,100 @@ fn rowid_replace_preflight_preserves_autoincrement_sequence() {
                     assert_eq!(fq(&f, check).await, rq(&r, check), "{context}: {check}");
                 }
                 f.close().await.unwrap();
+            }
+        }
+    });
+}
+
+/// Unlike a signed REAL literal, negating a value subtracts it from zero.
+/// SQLite's equality and ordinary decimal output mask the sign difference.
+#[test]
+fn bd_xth2k_unary_minus_matches_stock_sign_and_storage() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, r) = open_pair(file_backed, &dir).await;
+            for sql in [
+                "CREATE TABLE z(x REAL)",
+                "INSERT INTO z VALUES(0.0),(2.25),(-1.5)",
+                "CREATE TABLE stored AS SELECT -x AS nx, -0.0 AS lit FROM z",
+                "CREATE TABLE u(id INTEGER PRIMARY KEY, v, lit)",
+                "INSERT INTO u VALUES(1,1,1)",
+                "INSERT INTO u VALUES(1,0.0,0) ON CONFLICT(id) DO UPDATE SET v=-excluded.v,lit=-0.0",
+            ] {
+                f.execute(sql).await.expect(sql);
+                r.execute_batch(sql).expect(sql);
+            }
+            let insert = "INSERT INTO u(v,lit) VALUES(-?1,-0.0)";
+            let prepared = f.prepare(insert).await.unwrap();
+            for value in [0.0, -0.0, 2.5] {
+                prepared
+                    .execute_with_params(&[SqliteValue::Float(value)])
+                    .await
+                    .unwrap();
+                r.execute(insert, [value]).unwrap();
+            }
+            drop(prepared);
+            // A REAL binding is a constant frame offset, but a minus on it
+            // still uses subtraction. Reuse the numbered slot in both roles.
+            let window = "SELECT count(*) OVER (ORDER BY x RANGE ?1 PRECEDING), \
+                          -?1, -(+?1) FROM z ORDER BY rowid";
+            let framed = f.prepare(window).await.unwrap();
+            let mut stock = r.prepare(window).unwrap();
+            for offset in [0.0, -0.0, 1.75, 2.5] {
+                let expected = stock
+                    .query_map([offset], |row| {
+                        (0..3)
+                            .map(|i| row.get(i).map(|v| tag_r(&v)))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                let rows = framed
+                    .query_with_params(&[SqliteValue::Float(offset)])
+                    .await
+                    .expect(window);
+                let actual: Vec<Vec<_>> = rows
+                    .iter()
+                    .map(|row| row.values().iter().map(tag_f).collect())
+                    .collect();
+                assert_eq!(actual, expected, "{file_backed}: {window} with {offset}");
+            }
+            drop(framed);
+            for sql in [
+                "SELECT typeof(-x), -x, atan2(-x,-1) FROM z ORDER BY rowid",
+                "SELECT nx,lit,atan2(nx,-1),atan2(lit,-1) FROM stored ORDER BY rowid",
+                "SELECT v,lit,atan2(v,-1),atan2(lit,-1) FROM u ORDER BY id",
+                "SELECT -value,-0.0,atan2(-value,-1) FROM json_each('[0.0,1.5]')",
+                "SELECT -0.0,-(+0.0),-(-0.0),-CAST(0 AS REAL),-(0.0+0),-(SELECT 0.0)",
+                "SELECT -'0.0',-x'302e30',-'12abc',-'abc',-NULL,-(-9223372036854775808)",
+                "SELECT -z.x,-0.0 FROM z JOIN u ON z.rowid=u.id ORDER BY z.rowid",
+                "SELECT -sum(x),-0.0 FROM z WHERE rowid=1",
+                "SELECT -(SELECT u.v FROM u WHERE u.id=z.rowid) FROM z ORDER BY z.rowid",
+                "PRAGMA integrity_check",
+            ] {
+                let expected = rq(&r, sql).expect(sql);
+                assert_eq!(
+                    fq(&f, sql).await.expect(sql),
+                    expected,
+                    "{file_backed}: {sql}"
+                );
+            }
+            let signs = "SELECT nx,lit FROM stored WHERE rowid=1";
+            let row = f.query_row(signs).await.unwrap();
+            assert_eq!(row.values().len(), 2);
+            for (value, expected) in row.values().iter().zip([0.0_f64, -0.0_f64]) {
+                assert_eq!(value.as_float().unwrap().to_bits(), expected.to_bits());
+            }
+            f.close().await.unwrap();
+            if file_backed {
+                let reopened = rusqlite::Connection::open_with_flags(
+                    dir.path().join("f.db"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                assert_eq!(rq(&reopened, signs).unwrap(), rq(&r, signs).unwrap());
             }
         }
     });

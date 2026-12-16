@@ -696,6 +696,33 @@ pub enum UnaryOp {
     Not,
 }
 
+impl UnaryOp {
+    /// SQLite applies a minus sign directly to a numeric token, including
+    /// after unary plus. Other operands use arithmetic subtraction from
+    /// zero. The distinction is observable for REAL zero (bd-xth2k).
+    #[must_use]
+    pub fn fold_literal_negation(self, mut operand: &Expr) -> Option<SqliteValue> {
+        if self != Self::Negate {
+            return None;
+        }
+        while let Expr::UnaryOp {
+            op: Self::Plus,
+            expr,
+            ..
+        } = operand
+        {
+            operand = expr;
+        }
+        match operand {
+            Expr::Literal(Literal::Float(value), _) => Some(SqliteValue::Float(-value)),
+            Expr::Literal(Literal::Integer(value), _) => {
+                Some(SqliteValue::Integer(*value).sql_negate())
+            }
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for UnaryOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

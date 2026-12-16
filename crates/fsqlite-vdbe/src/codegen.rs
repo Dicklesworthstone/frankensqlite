@@ -390,6 +390,15 @@ fn emit_sqlite_value(b: &mut ProgramBuilder, value: &SqliteValue, reg: i32) {
     }
 }
 
+/// Negate an evaluated operand in place. Subtract uses P2 - P1. Unlike
+/// multiplication by -1, this gives +0.0 for both signs of REAL zero.
+pub fn emit_negate_value(b: &mut ProgramBuilder, reg: i32) {
+    let zero = b.alloc_temp();
+    b.emit_op(Opcode::Integer, 0, zero, 0, P4::None, 0);
+    b.emit_op(Opcode::Subtract, reg, zero, reg, P4::None, 0);
+    b.free_temp(zero);
+}
+
 fn bound_outer_affinity_code(affinity: Option<TypeAffinity>) -> u8 {
     affinity.map_or(b'A', |affinity| affinity as u8)
 }
@@ -2234,6 +2243,10 @@ fn emit_upsert_expr(
         Expr::UnaryOp {
             op, expr: inner, ..
         } => {
+            if let Some(value) = op.fold_literal_negation(inner) {
+                emit_sqlite_value(b, &value, reg);
+                return;
+            }
             emit_upsert_expr(
                 b,
                 inner,
@@ -2245,12 +2258,7 @@ fn emit_upsert_expr(
                 excluded_hidden_rowid_reg,
             );
             match op {
-                fsqlite_ast::UnaryOp::Negate => {
-                    let tmp = b.alloc_temp();
-                    b.emit_op(Opcode::Integer, -1, tmp, 0, P4::None, 0);
-                    b.emit_op(Opcode::Multiply, tmp, reg, reg, P4::None, 0);
-                    b.free_temp(tmp);
-                }
+                fsqlite_ast::UnaryOp::Negate => emit_negate_value(b, reg),
                 fsqlite_ast::UnaryOp::Plus => {}
                 fsqlite_ast::UnaryOp::BitNot => {
                     b.emit_op(Opcode::BitNot, reg, reg, 0, P4::None, 0);
@@ -21080,11 +21088,12 @@ fn emit_join_expr(
             op, expr: operand, ..
         } => match op {
             fsqlite_ast::UnaryOp::Negate => {
+                if let Some(value) = op.fold_literal_negation(operand) {
+                    emit_sqlite_value(b, &value, target);
+                    return Ok(());
+                }
                 emit_join_expr(b, operand, target, tables, _ctx, outer_row)?;
-                let tmp = b.alloc_temp();
-                b.emit_op(Opcode::Integer, -1, tmp, 0, P4::None, 0);
-                b.emit_op(Opcode::Multiply, tmp, target, target, P4::None, 0);
-                b.free_temp(tmp);
+                emit_negate_value(b, target);
                 Ok(())
             }
             fsqlite_ast::UnaryOp::BitNot => {
@@ -55014,15 +55023,13 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
         Expr::UnaryOp {
             op, expr: operand, ..
         } => {
+            if let Some(value) = op.fold_literal_negation(operand) {
+                emit_sqlite_value(b, &value, reg);
+                return;
+            }
             emit_expr(b, operand, reg, ctx);
             match op {
-                fsqlite_ast::UnaryOp::Negate => {
-                    // Multiply by -1: Integer(-1) into temp, then Multiply.
-                    let tmp = b.alloc_temp();
-                    b.emit_op(Opcode::Integer, -1, tmp, 0, P4::None, 0);
-                    b.emit_op(Opcode::Multiply, tmp, reg, reg, P4::None, 0);
-                    b.free_temp(tmp);
-                }
+                fsqlite_ast::UnaryOp::Negate => emit_negate_value(b, reg),
                 fsqlite_ast::UnaryOp::Plus => { /* no-op */ }
                 fsqlite_ast::UnaryOp::BitNot => {
                     b.emit_op(Opcode::BitNot, reg, reg, 0, P4::None, 0);
@@ -58505,14 +58512,13 @@ fn emit_expr_with_fallback(
         Expr::UnaryOp {
             op, expr: inner, ..
         } => {
+            if let Some(value) = op.fold_literal_negation(inner) {
+                emit_sqlite_value(b, &value, reg);
+                return;
+            }
             emit_expr_with_fallback(b, inner, reg, inner_ctx, outer_ctx);
             match op {
-                fsqlite_ast::UnaryOp::Negate => {
-                    let tmp = b.alloc_temp();
-                    b.emit_op(Opcode::Integer, -1, tmp, 0, P4::None, 0);
-                    b.emit_op(Opcode::Multiply, tmp, reg, reg, P4::None, 0);
-                    b.free_temp(tmp);
-                }
+                fsqlite_ast::UnaryOp::Negate => emit_negate_value(b, reg),
                 fsqlite_ast::UnaryOp::Plus => {}
                 fsqlite_ast::UnaryOp::BitNot => {
                     b.emit_op(Opcode::BitNot, reg, reg, 0, P4::None, 0);

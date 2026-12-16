@@ -66015,10 +66015,15 @@ impl Connection {
             }),
             Expr::UnaryOp {
                 op, expr: inner, ..
-            } => Some(PreparedDirectSimpleInsertExpr::UnaryOp {
-                op: *op,
-                expr: Box::new(Self::compile_prepared_direct_simple_insert_expr(inner)?),
-            }),
+            } => {
+                if let Some(value) = op.fold_literal_negation(inner) {
+                    return Some(PreparedDirectSimpleInsertExpr::Literal(value));
+                }
+                Some(PreparedDirectSimpleInsertExpr::UnaryOp {
+                    op: *op,
+                    expr: Box::new(Self::compile_prepared_direct_simple_insert_expr(inner)?),
+                })
+            }
             Expr::Cast {
                 expr: inner,
                 type_name,
@@ -122397,6 +122402,9 @@ impl Connection {
             Expr::UnaryOp {
                 op, expr: inner, ..
             } => {
+                if let Some(value) = op.fold_literal_negation(inner) {
+                    return Some(Ok(value));
+                }
                 let val = match self.try_eval_expr_with_subqueries_sync(inner, row, col_map)? {
                     Ok(v) => v,
                     Err(err) => return Some(Err(err)),
@@ -122923,6 +122931,9 @@ impl Connection {
                     Ok(eval_join_binary_op(left, &l, *op, right, &r, col_map))
                 }
                 Expr::UnaryOp { op, expr: e, .. } => {
+                    if let Some(value) = op.fold_literal_negation(e) {
+                        return Ok(value);
+                    }
                     let val = self
                         .eval_expr_with_subqueries(e, row, col_map, params)
                         .await?;
@@ -137142,7 +137153,7 @@ impl Connection {
                                 span: *span,
                             })
                         } else {
-                            Ok(Expr::Literal(sqlite_value_to_literal(&val), *span))
+                            Ok(materialized_expr(sqlite_value_to_literal(&val), *span))
                         }
                     } else {
                         Ok(expr.clone())
@@ -137782,7 +137793,7 @@ impl Connection {
                         .next()
                         .and_then(|r| r.values.into_iter().next())
                         .unwrap_or(SqliteValue::Null);
-                    Ok(Expr::Literal(sqlite_value_to_literal(&val), *span))
+                    Ok(materialized_expr(sqlite_value_to_literal(&val), *span))
                 }
                 Expr::Exists {
                     subquery,
@@ -149735,7 +149746,7 @@ fn window_result_literal_expr(value: &SqliteValue, subtype: u32, default_span: S
         let _ = subtype;
         default_span
     };
-    Expr::Literal(sqlite_value_to_literal(value), span)
+    materialized_expr(sqlite_value_to_literal(value), span)
 }
 
 struct WindowOuterStageSpec<'a> {
@@ -169811,7 +169822,7 @@ fn resolve_outer_column_expr(
     {
         let value = projection.value(lookup.row);
         if lookup.column_collations.is_none() {
-            return Some(value_to_literal_expr(value));
+            return Some(materialized_expr(sqlite_value_to_literal(&value), span));
         }
         return Some(Expr::BoundOuterValue {
             value,
@@ -169828,7 +169839,7 @@ fn resolve_outer_column_expr(
         .column_collations
         .and_then(|collations| collations.get(semantic_index))
     else {
-        return Some(value_to_literal_expr(value));
+        return Some(materialized_expr(sqlite_value_to_literal(&value), span));
     };
     let affinity = lookup
         .column_affinities
@@ -171023,7 +171034,7 @@ fn rewrite_in_expr<'a>(
                         span: *span,
                     }
                 } else {
-                    Expr::Literal(sqlite_value_to_literal(&val), *span)
+                    materialized_expr(sqlite_value_to_literal(&val), *span)
                 };
             }
             Expr::BinaryOp { left, right, .. } => {
@@ -171509,6 +171520,22 @@ enum LocatorCollation {
     Column,
 }
 
+/// A computed REAL is a value, even after substituting it into the AST.
+/// Treating it as a numeric token would turn `-(SELECT 0.0)` into
+/// the signed literal `-0.0` (bd-xth2k). Preserve the original lack
+/// of affinity and collation. Explicit seek-key literals stay literals.
+fn materialized_expr(literal: Literal, span: Span) -> Expr {
+    match literal {
+        Literal::Float(f) => Expr::BoundOuterValue {
+            value: SqliteValue::Float(f),
+            affinity: None,
+            collation: BoundCollation::Unspecified,
+            span,
+        },
+        other => Expr::Literal(other, span),
+    }
+}
+
 fn value_to_literal_expr(val: SqliteValue) -> Expr {
     use fsqlite_ast::Span;
     match val {
@@ -171536,7 +171563,7 @@ fn substitute_excluded_columns_in_expr(
     attempted: &[SqliteValue],
 ) {
     match expr {
-        Expr::Column(col_ref, _) => {
+        Expr::Column(col_ref, span) => {
             if col_ref
                 .table
                 .as_deref()
@@ -171544,7 +171571,7 @@ fn substitute_excluded_columns_in_expr(
                 && let Some(idx) = find_column_index_case_insensitive(column_names, &col_ref.column)
                 && let Some(value) = attempted.get(idx)
             {
-                *expr = value_to_literal_expr(value.clone());
+                *expr = materialized_expr(sqlite_value_to_literal(value), *span);
             }
         }
         Expr::Raise { message, .. } => {
@@ -173400,6 +173427,9 @@ fn eval_group_agg_join_expr(
             })
         }
         Expr::UnaryOp { op, expr, .. } => {
+            if let Some(value) = op.fold_literal_negation(expr) {
+                return Ok(value);
+            }
             let val = eval_group_agg_join_expr(expr, group_rows, col_map)?;
             match op {
                 UnaryOp::Negate => Ok(val.sql_negate()),
@@ -182569,6 +182599,9 @@ fn evaluate_having_value(
         Expr::UnaryOp {
             op, expr: inner, ..
         } => {
+            if let Some(value) = op.fold_literal_negation(inner) {
+                return Ok(value);
+            }
             let v = evaluate_having_value(inner, values, columns, group_rows, col_map)?;
             Ok(match op {
                 fsqlite_ast::UnaryOp::Negate => v.sql_negate(),
@@ -183556,6 +183589,9 @@ impl CompiledScanBuilder<'_> {
                     expr: sub_inner, ..
                 },
             ) => {
+                if let Some(value) = op.fold_literal_negation(orig_inner) {
+                    return self.push(CompiledScanNode::Literal(value));
+                }
                 let inner = self.compile(orig_inner, sub_inner)?;
                 self.push(CompiledScanNode::Unary { inner, op: *op })
             }
@@ -207663,21 +207699,12 @@ fn emit_unary_expr(
             Ok(())
         }
         UnaryOp::Negate => {
-            let source_reg = builder.alloc_temp();
-            let neg_one_reg = builder.alloc_temp();
-            emit_expr(builder, expr, source_reg, bind_state)?;
-            builder.emit_op(Opcode::Integer, -1, neg_one_reg, 0, P4::None, 0);
-            // target = source * (-1)  (preserves IEEE 754 negative zero)
-            builder.emit_op(
-                Opcode::Multiply,
-                neg_one_reg,
-                source_reg,
-                target_reg,
-                P4::None,
-                0,
-            );
-            builder.free_temp(neg_one_reg);
-            builder.free_temp(source_reg);
+            if let Some(value) = op.fold_literal_negation(expr) {
+                emit_sqlite_value(builder, &value, target_reg);
+            } else {
+                emit_expr(builder, expr, target_reg, bind_state)?;
+                fsqlite_vdbe::codegen::emit_negate_value(builder, target_reg);
+            }
             Ok(())
         }
     }
@@ -210133,10 +210160,15 @@ impl CompiledWhenExpr {
             }),
             Expr::UnaryOp {
                 op, expr: inner, ..
-            } => Some(Self::UnaryOp {
-                op: *op,
-                expr: Box::new(Self::compile(inner, slots, param_count)?),
-            }),
+            } => {
+                if let Some(value) = op.fold_literal_negation(inner) {
+                    return Some(Self::Literal(value));
+                }
+                Some(Self::UnaryOp {
+                    op: *op,
+                    expr: Box::new(Self::compile(inner, slots, param_count)?),
+                })
+            }
             Expr::BinaryOp {
                 left, op, right, ..
             } => {
@@ -211207,7 +211239,7 @@ fn bind_trigger_columns_in_expr_inner(
             }
         }
         Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => {}
-        Expr::Column(col_ref, _) => {
+        Expr::Column(col_ref, span) => {
             let table_prefix = col_ref.table.as_deref();
             if !trigger_binder_may_bind_prefix(
                 table_prefix,
@@ -211222,7 +211254,7 @@ fn bind_trigger_columns_in_expr_inner(
                 && let Some(value) = frame.lookup_value(table_prefix, &column_name)
             {
                 let bound = trigger_bound_param(table_prefix, &column_name, &value)
-                    .unwrap_or_else(|| value_to_literal_expr(value));
+                    .unwrap_or_else(|| materialized_expr(sqlite_value_to_literal(&value), *span));
                 // bd-7b1wh: a parameter or a literal has no affinity, but the
                 // rowid has INTEGER affinity. The value is already an integer
                 // (or NULL), so the cast changes no value, only the affinity.
@@ -211460,6 +211492,35 @@ fn bind_placeholders_in_expr(
         Expr::BinaryOp { left, right, .. } => {
             bind_placeholders_in_expr(left, bind_state, params)?;
             bind_placeholders_in_expr(right, bind_state, params)?;
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Negate,
+            expr: inner,
+            span,
+        } => {
+            // Keep bound parameters constant (notably for window frames).
+            // Lower -? to 0 - ? before substitution can turn the parameter
+            // into a signed numeric token. Unary plus has no arithmetic effect.
+            let mut operand = inner.as_ref();
+            while let Expr::UnaryOp {
+                op: UnaryOp::Plus,
+                expr: next,
+                ..
+            } = operand
+            {
+                operand = next;
+            }
+            if let Expr::Placeholder(param, param_span) = operand {
+                let literal = bind_placeholder_to_literal(param, bind_state, params)?;
+                *expr = Expr::BinaryOp {
+                    left: Box::new(Expr::Literal(Literal::Integer(0), *span)),
+                    op: BinaryOp::Subtract,
+                    right: Box::new(Expr::Literal(literal, *param_span)),
+                    span: *span,
+                };
+            } else {
+                bind_placeholders_in_expr(inner, bind_state, params)?;
+            }
         }
         Expr::UnaryOp { expr: inner, .. }
         | Expr::Cast { expr: inner, .. }
@@ -217859,6 +217920,9 @@ fn eval_recursive_cte_direct_expr_sync(
             Ok(eval_join_binary_op(left, &l, *op, right, &r, col_map))
         }
         Expr::UnaryOp { op, expr: e, .. } => {
+            if let Some(value) = op.fold_literal_negation(e) {
+                return Ok(value);
+            }
             let val = eval_recursive_cte_direct_expr_sync(e, row, col_map, params)?;
             match op {
                 UnaryOp::Negate => Ok(val.sql_negate()),
@@ -218223,6 +218287,9 @@ pub(crate) fn eval_join_expr(
         Expr::UnaryOp {
             op, expr: inner, ..
         } => {
+            if let Some(value) = op.fold_literal_negation(inner) {
+                return Ok(value);
+            }
             let val = eval_join_expr(inner, row, col_map)?;
             Ok(match op {
                 UnaryOp::Negate => val.sql_negate(),

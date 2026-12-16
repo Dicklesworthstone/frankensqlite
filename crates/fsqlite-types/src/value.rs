@@ -1798,15 +1798,15 @@ impl SqliteValue {
         }
     }
 
-    /// Unary minus, exactly as the VDBE evaluates `-x`: `-1 * x`. Text and
+    /// Unary minus on a computed value, as SQLite evaluates `0 - x`. Text and
     /// blobs are numerified the way arithmetic numerifies them (`-'12abc'`
     /// is -12, `-'[1]'` is 0, `-'1e3x'` is -1000.0), NULL stays NULL, and
     /// `-i64::MIN` becomes REAL. The evaluators outside the VDBE share this
-    /// so they agree with it (bd-inebh). A REAL zero becomes -0.0, where
-    /// stock's `0 - x` gives +0.0 (bd-xth2k).
+    /// so they agree with it (bd-inebh). Both signs of REAL zero give +0.0.
+    /// A signed literal like `-0.0` is handled while the AST is available.
     #[must_use]
     pub fn sql_negate(&self) -> Self {
-        Self::Integer(-1).sql_mul(self)
+        Self::Integer(0).sql_sub(self)
     }
 
     /// Divide following SQLite's `OP_Divide`: NULL if either operand is NULL
@@ -5057,8 +5057,13 @@ mod tests {
                 SqliteValue::Float(9_223_372_036_854_775_808.0),
             ),
             (SqliteValue::Float(2.5), SqliteValue::Float(-2.5)),
-            // -1 * 0.0, as the VDBE computes it (bd-xth2k tracks stock's +0.0).
-            (SqliteValue::Float(0.0), SqliteValue::Float(-0.0)),
+            (SqliteValue::Float(0.0), SqliteValue::Float(0.0)),
+            (SqliteValue::Float(-0.0), SqliteValue::Float(0.0)),
+            (SqliteValue::Text("0.0".into()), SqliteValue::Float(0.0)),
+            (
+                SqliteValue::Blob(b"0.0".as_slice().into()),
+                SqliteValue::Float(0.0),
+            ),
         ]);
     }
 
