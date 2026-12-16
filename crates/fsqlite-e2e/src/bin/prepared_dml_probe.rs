@@ -26,7 +26,10 @@
 //! `append` inserts 101,001, 101,002, ... above it; `interleaved` inserts the
 //! gap's keys out of order (blocks of eight in a stride-7 block order, each
 //! block in the order 7, 0, 6, 1, 5, 2, 4, 3). The gap holds 1,000 keys. They
-//! print `max(id)`, which costs the same at every N.
+//! print `max(id)`, which costs the same at every N. Add `-csqlite` to
+//! each of these three modes to run the same workload on bundled SQLite.
+//! Compare ordered contents on independent copies of the same template
+//! after counting. The maximum alone cannot detect a missed gap insert.
 //!
 //! The `open-fsqlite`, `open-csqlite`, `writers-fsqlite`, and `writers-csqlite`
 //! modes measure connection-open cost and 2/4/8/16/64 concurrent writers with
@@ -38,7 +41,7 @@
 //! across all transforms and serialized bytes for Callgrind / `perf stat` attribution
 //! (bd-ocljy).
 //!
-//! usage: `prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite|wal-prep]`
+//! usage: `prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap[-csqlite]|append[-csqlite]|interleaved[-csqlite]|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite|wal-prep]`
 //! (default autocommit)
 
 use std::path::Path;
@@ -90,34 +93,55 @@ fn gap_key(order: GapOrder, i: i64) -> i64 {
 /// Run `count` prepared inserts of the gap modes in one transaction, creating
 /// the table first on a new file.
 fn run_gap_inserts(
-    conn: &Connection,
+    path: &str,
     count: i64,
     order: GapOrder,
-) -> fsqlite::blocking::Result<i64> {
-    let loaded: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE name = 'g'",
-        [],
-        |row| row.get(0),
-    )?;
-    if loaded == 0 {
-        conn.execute_batch("CREATE TABLE g(id INTEGER PRIMARY KEY, v TEXT); BEGIN;")?;
-        {
-            let mut insert = conn.prepare("INSERT INTO g(id, v) VALUES (?1, ?2)")?;
-            for id in (1..=GAP_LOW_END).chain(GAP_HIGH_START..=GAP_TABLE_END) {
-                insert.execute((id, format!("v-{id}-{GAP_PAD}")))?;
+    use_csqlite: bool,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    let max_count = match order {
+        GapOrder::Append => i64::MAX - GAP_TABLE_END,
+        GapOrder::Gap | GapOrder::Interleaved => GAP_KEYS,
+    };
+    if !(0..=max_count).contains(&count) {
+        return Err(format!("invalid insert count {count} for the selected key range").into());
+    }
+    // The same prepared calls type-check on both drivers. Select the
+    // connection once so there is no driver dispatch in the measured loop.
+    macro_rules! run {
+        ($conn:expr) => {{
+            let conn = $conn;
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+            let loaded: i64 = conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'g'",
+                [],
+                |row| row.get(0),
+            )?;
+            if loaded == 0 {
+                conn.execute_batch("CREATE TABLE g(id INTEGER PRIMARY KEY, v TEXT); BEGIN;")?;
+                {
+                    let mut insert = conn.prepare("INSERT INTO g(id, v) VALUES (?1, ?2)")?;
+                    for id in (1..=GAP_LOW_END).chain(GAP_HIGH_START..=GAP_TABLE_END) {
+                        insert.execute((id, format!("v-{id}-{GAP_PAD}")))?;
+                    }
+                }
+                conn.execute_batch("COMMIT")?;
             }
-        }
-        conn.execute_batch("COMMIT")?;
+            conn.execute_batch("BEGIN")?;
+            {
+                let mut insert = conn.prepare("INSERT INTO g(id, v) VALUES (?1, ?2)")?;
+                for i in 0..count {
+                    insert.execute((gap_key(order, i), GAP_ROW))?;
+                }
+            }
+            conn.execute_batch("COMMIT")?;
+            Ok(conn.query_row("SELECT max(id) FROM g", [], |row| row.get(0))?)
+        }};
     }
-    conn.execute_batch("BEGIN")?;
-    {
-        let mut insert = conn.prepare("INSERT INTO g(id, v) VALUES (?1, ?2)")?;
-        for i in 0..count {
-            insert.execute((gap_key(order, i), GAP_ROW))?;
-        }
+    if use_csqlite {
+        run!(rusqlite::Connection::open(path)?)
+    } else {
+        run!(Connection::open(path)?)
     }
-    conn.execute_batch("COMMIT")?;
-    conn.query_row("SELECT max(id) FROM g", [], |row| row.get(0))
 }
 
 /// Run `count` prepared lookups by rowid (`by_index == false`) or by the
@@ -919,7 +943,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite|wal-prep|rowid-*]")?;
+        .ok_or("usage: prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap[-csqlite]|append[-csqlite]|interleaved[-csqlite]|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite|wal-prep|rowid-*]")?;
     let count: i64 = args.next().ok_or("missing N")?.parse()?;
     let mode = args.next();
     if mode.as_deref() == Some("wal-prep") {
@@ -1027,18 +1051,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let gap_order = match mode.as_deref() {
-        Some("gap") => Some(GapOrder::Gap),
-        Some("append") => Some(GapOrder::Append),
-        Some("interleaved") => Some(GapOrder::Interleaved),
+        Some("gap") => Some((GapOrder::Gap, false)),
+        Some("gap-csqlite") => Some((GapOrder::Gap, true)),
+        Some("append") => Some((GapOrder::Append, false)),
+        Some("append-csqlite") => Some((GapOrder::Append, true)),
+        Some("interleaved") => Some((GapOrder::Interleaved, false)),
+        Some("interleaved-csqlite") => Some((GapOrder::Interleaved, true)),
         _ => None,
     };
-    if let Some(order) = gap_order {
-        if !matches!(order, GapOrder::Append) && count > GAP_KEYS {
-            return Err(format!("the gap holds {GAP_KEYS} keys; N = {count}").into());
-        }
-        let conn = Connection::open(&path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-        println!("{}", run_gap_inserts(&conn, count, order)?);
+    if let Some((order, use_csqlite)) = gap_order {
+        println!("{}", run_gap_inserts(&path, count, order, use_csqlite)?);
         return Ok(());
     }
     let in_transaction = match mode.as_deref() {
@@ -1068,4 +1090,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     println!("{rows}|{sum}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_probes_insert_the_same_keys_and_payload_on_both_drivers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (order, keys) in [
+            (GapOrder::Gap, [50_001, 50_002, 50_003]),
+            (GapOrder::Append, [101_001, 101_002, 101_003]),
+            (GapOrder::Interleaved, [50_001, 50_007, 50_008]),
+        ] {
+            for stock in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let file = dir.path().join("probe.db");
+                let path = file.to_str().ok_or("non-UTF-8 test path")?;
+                rusqlite::Connection::open(path)?.execute_batch(
+                    "CREATE TABLE g(id INTEGER PRIMARY KEY, v TEXT);
+                     INSERT INTO g VALUES(50000,'left'),(101000,'right');",
+                )?;
+                assert_eq!(
+                    run_gap_inserts(path, 3, order, stock)?,
+                    keys[2].max(101_000)
+                );
+                assert!(run_gap_inserts(path, 3, order, stock).is_err());
+                let check = rusqlite::Connection::open(path)?;
+                let rows = check
+                    .prepare("SELECT id, v FROM g ORDER BY id")?
+                    .query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut expected = vec![(50_000, "left".into()), (101_000, "right".into())];
+                expected.extend(keys.map(|k| (k, GAP_ROW.to_owned())));
+                expected.sort_unstable();
+                assert_eq!(rows, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gap_probes_refuse_invalid_key_ranges_before_opening_the_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("invalid.db");
+        let path = file.to_str().ok_or("non-UTF-8 test path")?;
+        for stock in [false, true] {
+            for (order, n) in [
+                (GapOrder::Gap, -1),
+                (GapOrder::Interleaved, GAP_KEYS + 1),
+                (GapOrder::Append, i64::MAX),
+            ] {
+                assert!(run_gap_inserts(path, n, order, stock).is_err());
+                assert!(!file.exists());
+            }
+        }
+        Ok(())
+    }
 }
