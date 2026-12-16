@@ -1082,6 +1082,68 @@ async fn open_padded_pair(path: &str) -> (Connection, Connection) {
 /// was refused as a pivot, BusySnapshot with no conflicting page.
 #[test]
 fn explicit_rowid_split_under_the_root_beside_a_peer_append_commits_both() {
+    split_beside_peer_append(false);
+}
+
+// The prepared direct INSERT path positions a cursor separately from
+// the VDBE rowid allocator exercised by INSERT ... RETURNING above.
+#[test]
+fn prepared_explicit_rowid_split_beside_a_peer_append_commits_both() {
+    split_beside_peer_append(true);
+}
+
+// With statement reads on *both* sides the same two writes form a cycle.
+// In particular, positioning a prepared INSERT must not erase the earlier
+// observation of the rightmost leaf.
+#[test]
+fn prepared_explicit_insert_preserves_a_prior_max_read() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("prepared_max_skew.db");
+    let db = path.to_str().expect("utf-8 path").to_owned();
+    asupersync::test_utils::run_test(|| async move {
+        let (a, b) = open_padded_pair(&db).await;
+        a.execute("BEGIN CONCURRENT").await.expect("a begin");
+        b.execute("BEGIN CONCURRENT").await.expect("b begin");
+        let left = a.query("SELECT id FROM u WHERE id=1").await.expect("a read");
+        assert!(left.is_empty());
+        let right = b.query_row("SELECT max(id) FROM u").await.expect("b read");
+        assert_eq!(right.get(0), Some(&SqliteValue::Integer(400)));
+        a.query("INSERT INTO u VALUES (90001, 'a') RETURNING id")
+            .await
+            .expect("a appends");
+        prepared_left_split(&b).await;
+        assert!(matches!(
+            b.execute("COMMIT").await,
+            Err(fsqlite_error::FrankenError::BusySnapshot { .. })
+        ));
+        a.execute("COMMIT").await.expect("a commits");
+        a.close().await.expect("close a");
+        b.close().await.expect("close b");
+    });
+    let stock = rusqlite::Connection::open(path).expect("stock open");
+    assert_eq!(
+        stock_query(&stock, "SELECT count(*), min(id), max(id) FROM u"),
+        "SELECT count(*), min(id), max(id) FROM u => ok [\"i:201|i:2|i:90001\"]"
+    );
+    assert_eq!(
+        stock_query(&stock, "PRAGMA integrity_check"),
+        "PRAGMA integrity_check => ok [\"t:ok\"]"
+    );
+}
+
+async fn prepared_left_split(conn: &Connection) {
+    let insert = conn
+        .prepare("INSERT INTO u VALUES (?1, ?2)")
+        .await
+        .expect("prepare split");
+    let big = SqliteValue::Text("b".repeat(1000).into());
+    for id in [1, 3, 5] {
+        let params = [SqliteValue::Integer(id), big.clone()];
+        assert_eq!(insert.execute_with_params(&params).await.expect("insert"), 1);
+    }
+}
+
+fn split_beside_peer_append(prepared: bool) {
     for b_commits_first in [true, false] {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("split_beside_append.db");
@@ -1094,24 +1156,28 @@ fn explicit_rowid_split_under_the_root_beside_a_peer_append_commits_both() {
             a.query("INSERT INTO u VALUES (90001, 'a') RETURNING id")
                 .await
                 .expect("a appends past the last row");
-            let big = "b".repeat(1000);
-            b.query(&format!(
-                "INSERT INTO u VALUES (1, '{big}'), (3, '{big}'), (5, '{big}') RETURNING id"
-            ))
-            .await
-            .expect("b splits the leftmost leaf");
+            if prepared {
+                prepared_left_split(&b).await;
+            } else {
+                let big = "b".repeat(1000);
+                b.query(&format!(
+                    "INSERT INTO u VALUES (1, '{big}'), (3, '{big}'), (5, '{big}') RETURNING id"
+                ))
+                .await
+                .expect("b splits the leftmost leaf");
+            }
             let order = if b_commits_first {
                 [("b", &b), ("a", &a)]
             } else {
                 [("a", &a), ("b", &b)]
             };
             for (name, conn) in order {
-                if let Err(error) = conn.execute("COMMIT").await {
-                    panic!(
-                        "{name} commit (b_commits_first={b_commits_first}): disjoint writers must \
-                         both commit, got {error:?}"
-                    );
-                }
+                let result = conn.execute("COMMIT").await;
+                assert!(
+                    result.is_ok(),
+                    "{name} commit (b_commits_first={b_commits_first}): disjoint writers must \
+                     both commit, got {result:?}"
+                );
             }
             a.close().await.expect("close a");
             b.close().await.expect("close b");
@@ -1123,6 +1189,14 @@ fn explicit_rowid_split_under_the_root_beside_a_peer_append_commits_both() {
             "SELECT count(*), min(id), max(id) FROM u => ok [\"i:204|i:1|i:90001\"]",
             "b_commits_first={b_commits_first}"
         );
+        let inserted = stock
+            .prepare("SELECT id, length(pad) FROM u WHERE id IN (1,3,5,90001) ORDER BY id")
+            .expect("stock prepare")
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .expect("stock readback")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("stock values");
+        assert_eq!(inserted, [(1, 1000), (3, 1000), (5, 1000), (90001, 1)]);
         assert_eq!(
             stock_query(&stock, "PRAGMA integrity_check"),
             "PRAGMA integrity_check => ok [\"t:ok\"]"
@@ -1151,24 +1225,18 @@ async fn write_skew_through_the_right_end_is_refused(path: &str, read_sql: &str)
     b.query("INSERT INTO u VALUES (90001, 'b') RETURNING id")
         .await
         .expect("b appends past the last row");
-    match b.execute("COMMIT").await {
-        Err(fsqlite_error::FrankenError::BusySnapshot { .. }) => {}
-        other => panic!("{read_sql}: b closes a write skew and must be refused, got {other:?}"),
-    }
+    let result = b.execute("COMMIT").await;
+    assert!(
+        matches!(result, Err(fsqlite_error::FrankenError::BusySnapshot { .. })),
+        "{read_sql}: b closes a write skew and must be refused, got {result:?}"
+    );
     a.execute("COMMIT")
         .await
         .expect("a commits once b is refused");
-    let count: i64 = match a
-        .query_row("SELECT count(*) FROM u")
-        .await
-        .expect("count")
-        .get(0)
-    {
-        Some(SqliteValue::Integer(n)) => *n,
-        other => panic!("unexpected count: {other:?}"),
-    };
+    let count = a.query_row("SELECT count(*) FROM u").await.expect("count");
     assert_eq!(
-        count, 200,
+        count.get(0),
+        Some(&SqliteValue::Integer(200)),
         "{read_sql}: b's refused row must not be visible"
     );
     a.close().await.expect("close a");

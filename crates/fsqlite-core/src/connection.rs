@@ -47190,7 +47190,13 @@ impl Connection {
                     // bd-o7leh: below a key the table holds, so not an append;
                     // no walk to the right edge to learn that.
                     (rowid, false, false)
-                } else if cursor.last(execution_cx).await? {
+                } else if cursor.last_without_read_witness(execution_cx).await? {
+                    // The key came from the caller. This comparison only
+                    // selects an insertion strategy, just like the allocator
+                    // floor probe in the VDBE. Witnessing the rightmost leaf
+                    // here can turn a disjoint split and append into a false
+                    // SSI pivot. The actual key probe and the implicit rowid
+                    // allocation below still record their reads.
                     let last_rowid = cursor.rowid(execution_cx).await?;
                     (rowid, rowid > last_rowid, false)
                 } else {
