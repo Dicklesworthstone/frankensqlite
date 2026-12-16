@@ -111,6 +111,189 @@ const BASE: &[&str] = &[
 ];
 
 #[test]
+fn guarded_exists_filters_the_implicit_row() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = setup(BASE).await;
+        for sql in [
+            "SELECT v, v=1 OR EXISTS(SELECT 1 WHERE 0) FROM t ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT 1 WHERE NULL) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR NOT EXISTS(SELECT 1 WHERE 0) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT 1 WHERE v=2) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT count(*) WHERE 0) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT count(*) OVER () FROM t WHERE 0) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR NOT EXISTS(SELECT count(*) OVER () FROM t WHERE 0) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT sum(count(*)) OVER () FROM t WHERE 0) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT 1 WHERE 1 LIMIT 0) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT 1 WHERE 1 LIMIT 1 OFFSET 1)",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT 1 FROM t WHERE 1 OR abs(-9223372036854775808)) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR NOT EXISTS(SELECT 1 FROM t WHERE abs(-9223372036854775808) OR 1) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT 1 FROM t s WHERE s.v=1 OR abs(-9223372036854775808)) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT 1 FROM t s WHERE s.rowid=t.v AND (s.v=t.v OR abs(-9223372036854775808))) ORDER BY v",
+            "SELECT v FROM t WHERE v=1 OR EXISTS(SELECT 1 FROM t s WHERE s.v=t.v AND (abs(-9223372036854775808) OR 1)) ORDER BY v",
+            "SELECT v FROM t WHERE v=0 OR EXISTS(SELECT 1 FROM t WHERE 0 AND abs(-9223372036854775808))",
+        ] {
+            assert_eq!(
+                frank_rows(&f, sql).await.unwrap(),
+                sqlite_rows(&r, sql).unwrap(),
+                "{sql}"
+            );
+        }
+    });
+}
+
+#[test]
+fn folded_exists_skips_result_expressions_but_resolves_names() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = setup(BASE).await;
+        for sql in [
+            "SELECT v FROM t WHERE EXISTS(SELECT abs(-9223372036854775808)) ORDER BY v",
+            "SELECT v FROM t WHERE EXISTS(SELECT json('bad') FROM t) ORDER BY v",
+            "SELECT v FROM t WHERE EXISTS(SELECT count(*) FROM empty) ORDER BY v",
+            "SELECT v FROM t WHERE EXISTS(SELECT 1 FROM t WHERE 1 OR json('bad')) ORDER BY v",
+            "SELECT v FROM t WHERE EXISTS(SELECT 1 FROM t WHERE json('bad') OR 1) ORDER BY v",
+            "SELECT v FROM t WHERE EXISTS(SELECT 1 FROM t WHERE 1=1 OR json('bad')) ORDER BY v",
+        ] {
+            assert_eq!(
+                frank_rows(&f, sql).await.unwrap(),
+                sqlite_rows(&r, sql).unwrap(),
+                "{sql}"
+            );
+        }
+        for (sql, reason) in [
+            (
+                "SELECT v FROM t WHERE EXISTS(SELECT missing FROM t)",
+                "no such column",
+            ),
+            (
+                "SELECT v FROM t WHERE EXISTS(SELECT bogus(v) FROM t)",
+                "no such function",
+            ),
+            (
+                "SELECT v FROM t WHERE EXISTS(SELECT 1 FROM t LIMIT 1 OFFSET ?1)",
+                "datatype mismatch",
+            ),
+            (
+                "SELECT v FROM t WHERE EXISTS(SELECT 1 FROM t WHERE 1=2 OR abs(-9223372036854775808))",
+                "integer overflow",
+            ),
+            (
+                "SELECT v FROM t WHERE v=0 OR EXISTS(SELECT 1 FROM t s WHERE s.v=0 OR abs(-9223372036854775808))",
+                "integer overflow",
+            ),
+            (
+                "SELECT v FROM t WHERE v=0 OR EXISTS(SELECT 1 FROM t s WHERE (s.v=0 OR NULL) AND abs(-9223372036854775808))",
+                "integer overflow",
+            ),
+            (
+                "SELECT v FROM t WHERE v=0 OR EXISTS(SELECT 1 FROM empty WHERE abs(-9223372036854775808))",
+                "integer overflow",
+            ),
+        ] {
+            let error = match r.prepare(sql) {
+                Err(err) => err,
+                Ok(mut stmt) => stmt.raw_query().next().unwrap_err(),
+            };
+            assert!(error.to_string().contains(reason), "{sql}: {error}");
+            let error = f.query(sql).await.unwrap_err();
+            assert!(error.to_string().contains(reason), "{sql}: {error}");
+        }
+    });
+}
+
+#[test]
+fn unbound_subquery_slots_read_null_and_prepared_slots_rebind() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = setup(BASE).await;
+        for predicate in [
+            "EXISTS(SELECT 1 WHERE ?1)",
+            "NOT EXISTS(SELECT 1 WHERE ?1)",
+            "v=1 OR EXISTS(SELECT 1 WHERE ?1)",
+            "EXISTS(SELECT 1 WHERE v=?1)",
+            "EXISTS(SELECT abs(-9223372036854775808) WHERE ?1 IS NULL)",
+            "EXISTS(SELECT ?1 EXCEPT SELECT NULL)",
+            "EXISTS(SELECT 1 FROM t GROUP BY v HAVING ?1)",
+            "EXISTS(VALUES(?1))",
+            "EXISTS(SELECT 1 FROM (SELECT ?1))",
+            "v IN (SELECT ?1 UNION SELECT 1)",
+            "v NOT IN (SELECT ?1 UNION SELECT 1)",
+        ] {
+            let sql = format!("SELECT v FROM t WHERE {predicate} ORDER BY v");
+            let mut oracle = r.prepare(&sql).unwrap();
+            let prepared = f.prepare(&sql).await.unwrap();
+            for value in [None, Some(2_i64), Some(0), Some(3), None] {
+                // raw_query deliberately leaves every slot unbound after clear_bindings.
+                oracle.clear_bindings();
+                let rows = if let Some(value) = value {
+                    oracle.raw_bind_parameter(1, value).unwrap();
+                    let args = [SqliteValue::Integer(value)];
+                    let bound = prepared.query_with_params(&args).await.unwrap();
+                    let direct = f.query_with_params(&sql, &args).await.unwrap();
+                    assert_eq!(bound, direct, "{sql}, bound to {value}");
+                    bound
+                } else {
+                    f.query(&sql).await.unwrap()
+                };
+                let mut expected = oracle.raw_query();
+                for row in rows {
+                    let v = expected.next().unwrap().unwrap_or_else(|| {
+                        panic!("unexpected row {row:?} for {sql}, binding {value:?}")
+                    });
+                    assert_eq!(
+                        row.values(),
+                        &[SqliteValue::Integer(v.get(0).unwrap())],
+                        "{sql}, binding {value:?}"
+                    );
+                }
+                assert!(expected.next().unwrap().is_none(), "{sql}, {value:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn unbound_exists_does_not_update_or_delete_rows() {
+    asupersync::test_utils::run_test(|| async {
+        for sql in [
+            "DELETE FROM t WHERE EXISTS(SELECT 1 WHERE ?1)",
+            "UPDATE t SET v=42 WHERE EXISTS(SELECT 1 WHERE :flag)",
+            "DELETE FROM t WHERE EXISTS(SELECT ?3 EXCEPT SELECT NULL)",
+        ] {
+            let (f, r) = setup(BASE).await;
+            let expected = r.prepare(sql).unwrap().raw_execute().unwrap();
+            assert_eq!(expected, 0);
+            assert_eq!(f.execute(sql).await.unwrap(), expected, "{sql}");
+            let read = "SELECT v FROM t ORDER BY v";
+            assert_eq!(
+                frank_rows(&f, read).await.unwrap(),
+                sqlite_rows(&r, read).unwrap(),
+                "{sql}"
+            );
+        }
+    });
+}
+
+#[test]
+fn prepared_update_rebinds_the_exists_predicate_after_an_unbound_call() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = setup(BASE).await;
+        let sql = "UPDATE t SET v=v+?1 WHERE EXISTS(SELECT 1 WHERE ?2)";
+        let mut oracle = r.prepare(sql).unwrap();
+        let prepared = f.prepare(sql).await.unwrap();
+        assert_eq!(f.execute(sql).await.unwrap(), oracle.raw_execute().unwrap());
+        for flag in [1, 0, 1] {
+            let args = [SqliteValue::Integer(10), SqliteValue::Integer(flag)];
+            let expected = oracle.execute([10, flag]).unwrap();
+            assert_eq!(prepared.execute_with_params(&args).await.unwrap(), expected);
+            let read = "SELECT v FROM t ORDER BY v";
+            assert_eq!(
+                frank_rows(&f, read).await.unwrap(),
+                sqlite_rows(&r, read).unwrap()
+            );
+        }
+    });
+}
+
+#[test]
 fn exists_ignores_projected_value() {
     asupersync::test_utils::run_test(|| async {
         let (f, r) = setup(BASE).await;

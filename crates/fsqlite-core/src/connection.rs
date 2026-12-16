@@ -54229,7 +54229,17 @@ impl Connection {
                 }
             }
         }
-        let statement = if statement_skips_subquery_rewrite(statement) {
+        // bd-faqug: None during preparation means future bindings are unknown.
+        // At execution the same missing list means every slot reads SQL NULL.
+        // Give the rewrite and any deferred row evaluator the same bindings.
+        let skip_rewrite = statement_skips_subquery_rewrite(statement);
+        let unbound = if params.is_none() && !skip_rewrite {
+            unbound_subquery_parameters(statement)?
+        } else {
+            None
+        };
+        let params = params.or(unbound.as_deref());
+        let statement = if skip_rewrite {
             RewrittenStatement::Borrowed(statement)
         } else {
             let parse_span = parse_trace_enabled.then(|| {
@@ -121809,6 +121819,10 @@ impl Connection {
         let _join_expr_bindings_guard = JoinExprBindingsGuard::push_shared(bindings);
         let db = self.db.borrow();
         let table = db.get_table(plan.root_page)?;
+        // Like the compiled EXISTS filter, drop branches decided by a
+        // literal on either side before evaluating the first operand.
+        // Borrow the surviving subtree so its column bindings stay valid.
+        let where_expr = where_expr.simplified_and_or();
         let expected_width = plan.col_map.len();
         let mut row: Vec<SqliteValue> = Vec::new();
         for (rowid, values) in table.iter_rows() {
@@ -163166,12 +163180,10 @@ fn select_holds_aggregate_call(select: &SelectStatement) -> bool {
     })
 }
 
-/// Whether `emit_exists_subquery`'s scan answers `sub`. It looks for one row
-/// of one main-schema base table that passes the WHERE: it ignores joins,
-/// compounds, CTEs and HAVING, reads a view, derived table or table function
-/// as empty, and of LIMIT/OFFSET honours only a literal `LIMIT 0`. A literal
-/// LIMIT with no positive literal OFFSET cannot hide the first matching row.
-/// With no FROM it answers true without testing the WHERE (bd-h7hox).
+/// Conservative admission for correlated probes. Keep a FROM-less predicate
+/// on the row evaluator so outer references (including DML targets) resolve
+/// there. A single base table can answer row presence without sorting or
+/// grouping when there is no HAVING and the OFFSET cannot skip a row.
 fn exists_subquery_answered_by_table_scan(sub: &SelectStatement, conn: &Connection) -> bool {
     let SelectCore::Select {
         from,
@@ -171060,6 +171072,12 @@ fn rewrite_in_expr<'a>(
                 }
                 // bd-b887p: only whether a first row exists matters.
                 let mut probe = *subquery.clone();
+                // Names have already been resolved on the original statement.
+                // As in the row evaluator, skip unused result expressions.
+                // A registered aggregate can itself create the only row.
+                if !conn.has_implicit_aggregation_with_registry(&probe) {
+                    strip_exists_subquery_projection(&mut probe);
+                }
                 conn.limit_probe_to_its_first_row(&mut probe);
                 let rows = conn
                     .execute_statement(&Statement::Select(probe), params)
@@ -208379,6 +208397,33 @@ fn delete_is_plain(delete: &DeleteStatement) -> bool {
         && delete.order_by.is_empty()
         && delete.limit.is_none()
         && delete.where_clause.as_ref().is_none_or(expr_is_plain)
+}
+
+/// Size the NULL bindings before a rewrite splits off a subquery. Numbered
+/// gaps, repeated names and anonymous slots share the whole statement's
+/// namespace, just as they do for an explicitly bound execution.
+fn unbound_subquery_parameters(statement: &Statement) -> Result<Option<Vec<SqliteValue>>> {
+    if !statement_contains_rewritable_subquery(statement) {
+        return Ok(None);
+    }
+    let mut state = BindParamState::default();
+    match statement {
+        Statement::Select(select) if select_contains_any_placeholder(select) => {
+            canonicalize_select_placeholders_in_statement(&mut select.clone(), &mut state)?;
+        }
+        Statement::Insert(insert) => {
+            canonicalize_insert_placeholders_with_state(insert, &mut state)?;
+        }
+        Statement::Update(update) => {
+            canonicalize_update_placeholders_with_state(update, &mut state)?;
+        }
+        Statement::Delete(delete) => {
+            canonicalize_delete_placeholders_with_state(delete, &mut state)?;
+        }
+        _ => return Ok(None),
+    }
+    let slots = usize::try_from(state.next_index - 1).expect("bind slots fit usize");
+    Ok((slots > 0).then(|| vec![SqliteValue::Null; slots]))
 }
 
 /// bd-s7gqh: a copy of `statement` with every placeholder numbered in text

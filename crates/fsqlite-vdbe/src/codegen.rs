@@ -47425,9 +47425,14 @@ fn emit_loop_invariant_where_terms<'e>(
     for term in terms {
         if where_term_is_loop_invariant(term) {
             let cond_reg = b.alloc_temp();
-            emit_expr(b, term, cond_reg, None);
-            // P3 = 1: a NULL term is false.
-            b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, no_rows_label, P4::None, 0);
+            // A hoisted OR is still a filter. Computing its scalar value
+            // would run both operands before the first row, even in EXISTS.
+            if matches!(term, Expr::BinaryOp { op: BinaryOp::Or, .. }) {
+                emit_truth_condition(b, term.simplified_and_or(), cond_reg, no_rows_label, None);
+            } else {
+                emit_expr(b, term, cond_reg, None);
+                b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, no_rows_label, P4::None, 0);
+            }
             b.free_temp(cond_reg);
         } else {
             per_row = Some(match per_row.take() {
@@ -54603,11 +54608,11 @@ fn emit_in_probe_expr(
     ctx: Option<&ScanCtx<'_>>,
 ) {
     let Some(scan_ctx) = ctx else {
-        emit_in_probe_codegen_failure(b, "missing scan context");
+        emit_probe_codegen_failure(b, "IN", "missing scan context");
         return;
     };
     let Some(schema) = scan_ctx.schema else {
-        emit_in_probe_codegen_failure(b, "missing schema");
+        emit_probe_codegen_failure(b, "IN", "missing schema");
         return;
     };
     let Some(probe_source) = resolve_in_probe_source_inner(set, schema, Some(scan_ctx)) else {
@@ -54617,12 +54622,12 @@ fn emit_in_probe_expr(
         {
             return;
         }
-        emit_in_probe_codegen_failure(b, "unsupported probe source");
+        emit_probe_codegen_failure(b, "IN", "unsupported probe source");
         return;
     };
 
     if in_probe_expr_requires_semantic_fallback(operand) {
-        emit_in_probe_codegen_failure(b, "unsupported probe operand");
+        emit_probe_codegen_failure(b, "IN", "unsupported probe operand");
         return;
     }
 
@@ -54682,13 +54687,7 @@ fn emit_in_probe_expr(
     let skip_label = probe_source.where_clause.map(|_| b.emit_label());
     if let (Some(where_expr), Some(skip)) = (probe_source.where_clause, skip_label) {
         if is_correlated {
-            emit_searched_case_when_condition_with_fallback(
-                b,
-                where_expr,
-                skip,
-                &probe_scan,
-                Some(scan_ctx),
-            );
+            emit_truth_condition_with_fallback(b, where_expr, skip, &probe_scan, Some(scan_ctx));
         } else {
             emit_where_filter(
                 b,
@@ -54814,16 +54813,14 @@ fn emit_in_probe_expr(
     b.free_temp(r_operand);
 }
 
-/// Fail closed when routing and expression lowering disagree about an `IN`
-/// probe. Returning SQL `NULL` here would silently turn an internal codegen
-/// defect into a query result.
-fn emit_in_probe_codegen_failure(b: &mut ProgramBuilder, reason: &str) {
+/// A disagreement between routing and probe lowering must never become a SQL value.
+fn emit_probe_codegen_failure(b: &mut ProgramBuilder, probe: &str, reason: &str) {
     b.emit_op(
         Opcode::Halt,
         ErrorCode::Internal as i32,
         0,
         0,
-        P4::Str(format!("IN probe codegen invariant failed: {reason}")),
+        P4::Str(format!("{probe} probe codegen invariant failed: {reason}")),
         0,
     );
 }
@@ -54846,19 +54843,20 @@ fn emit_row_value_in_list(
     ctx: Option<&ScanCtx<'_>>,
 ) {
     if lhs_exprs.is_empty() {
-        emit_in_probe_codegen_failure(b, "row-value operand has no fields");
+        emit_probe_codegen_failure(b, "IN", "row-value operand has no fields");
         return;
     }
 
     let mut rhs_rows = Vec::with_capacity(values.len());
     for value in values {
         let Expr::RowValue(rhs_exprs, _) = value else {
-            emit_in_probe_codegen_failure(b, "row-value IN list contains a scalar candidate");
+            emit_probe_codegen_failure(b, "IN", "row-value IN list contains a scalar candidate");
             return;
         };
         if rhs_exprs.len() != lhs_exprs.len() {
-            emit_in_probe_codegen_failure(
+            emit_probe_codegen_failure(
                 b,
+                "IN",
                 &format!(
                     "row-value IN arity mismatch: expected {}, found {}",
                     lhs_exprs.len(),
@@ -54877,7 +54875,7 @@ fn emit_row_value_in_list(
         return;
     };
     let Ok(lhs_arity) = i32::try_from(lhs_exprs.len()) else {
-        emit_in_probe_codegen_failure(b, "row-value IN arity exceeds VDBE register limits");
+        emit_probe_codegen_failure(b, "IN", "row-value IN arity exceeds VDBE register limits");
         return;
     };
 
@@ -55233,8 +55231,9 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                     .iter()
                     .any(|value| matches!(value, Expr::RowValue(..)))
                 {
-                    emit_in_probe_codegen_failure(
+                    emit_probe_codegen_failure(
                         b,
+                        "IN",
                         "scalar IN list contains a row-value candidate",
                     );
                     return;
@@ -55311,8 +55310,9 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                 b.free_temp(r_operand);
             } else {
                 if matches!(operand.as_ref(), Expr::RowValue(..)) {
-                    emit_in_probe_codegen_failure(
+                    emit_probe_codegen_failure(
                         b,
+                        "IN",
                         "multi-column subquery/table probes require prior list materialization",
                     );
                     return;
@@ -55475,15 +55475,7 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
             emit_expr(b, inner, reg, ctx);
         }
         Expr::Exists { subquery, not, .. } => {
-            if let Some(scan_ctx) = ctx
-                && let Some(schema) = scan_ctx.schema
-            {
-                emit_exists_subquery(b, subquery, *not, reg, scan_ctx, schema);
-                return;
-            }
-            // No schema context — emit 0 (false) for EXISTS, 1 for NOT EXISTS.
-            let val = i32::from(*not);
-            b.emit_op(Opcode::Integer, val, reg, 0, P4::None, 0);
+            emit_exists_subquery(b, subquery, *not, reg, ctx);
         }
         Expr::Subquery(subquery, _) => {
             if let Some(scan_ctx) = ctx
@@ -56994,17 +56986,23 @@ fn emit_once_materialized_exists_subquery(
     };
 
     let scan_done = b.emit_label();
+    // As in a standalone scan, constant WHERE terms run before Rewind,
+    // even on an empty table. Only the remaining terms depend on the row.
+    let per_row = emit_loop_invariant_where_terms(b, where_clause, scan_done);
     let rewind_addr = b.current_addr();
     b.emit_jump_to_label(Opcode::Rewind, sub_cursor, 0, scan_done, P4::None, 0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let loop_body = (rewind_addr + 1) as i32;
 
-    if let Some(where_expr) = where_clause {
-        let r_cond = b.alloc_temp();
+    if let Some(where_expr) = per_row.as_deref() {
         let next_label = b.emit_label();
-        emit_expr_with_fallback(b, where_expr, r_cond, &sub_ctx, Some(outer_ctx));
-        b.emit_jump_to_label(Opcode::IfNot, r_cond, 1, next_label, P4::None, 0);
-        b.free_temp(r_cond);
+        emit_truth_condition_with_fallback(
+            b,
+            where_expr.simplified_and_or(),
+            next_label,
+            &sub_ctx,
+            Some(outer_ctx),
+        );
         b.emit_op(Opcode::Integer, i32::from(!not), cached_reg, 0, P4::None, 0);
         b.emit_jump_to_label(Opcode::Goto, 0, 0, scan_done, P4::None, 0);
         b.resolve_label(next_label);
@@ -57031,7 +57029,7 @@ fn emit_once_materialized_exists_subquery(
 fn emit_subquery_limit_gate(
     b: &mut ProgramBuilder,
     limit_clause: Option<&LimitClause>,
-    outer_ctx: &ScanCtx<'_>,
+    outer_ctx: Option<&ScanCtx<'_>>,
     done_label: crate::Label,
 ) {
     let Some(clause) = limit_clause else {
@@ -57059,12 +57057,28 @@ fn emit_subquery_limit_gate(
                 span: fsqlite_ast::Span::ZERO,
             };
             let r_lim = b.alloc_temp();
-            emit_expr(b, &nonzero_expr, r_lim, Some(outer_ctx));
+            emit_expr(b, &nonzero_expr, r_lim, outer_ctx);
             b.emit_op(Opcode::MustBeInt, r_lim, 0, 0, P4::None, 0);
             emit_limit_zero_guard(b, r_lim, done_label);
             b.free_temp(r_lim);
         }
     }
+}
+
+/// For EXISTS, only an ordinary aggregate creates a group on empty input.
+/// A window call preserves row count but can contain a group aggregate,
+/// as in `sum(count(*)) OVER ()`. Do not descend into another SELECT.
+fn contains_group_aggregate(expr: &Expr) -> bool {
+    if let Expr::FunctionCall { name, args, over, .. } = expr {
+        let grouped = match over {
+            Some(spec) => window_spec_has_aggregate(spec),
+            None => is_aggregate_function_call(name, args),
+        };
+        if grouped {
+            return true;
+        }
+    }
+    expr.any_operand(contains_group_aggregate)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -57073,17 +57087,62 @@ fn emit_exists_subquery(
     subquery: &SelectStatement,
     not: bool,
     reg: i32,
-    outer_ctx: &ScanCtx<'_>,
-    schema: &[TableSchema],
+    outer_ctx: Option<&ScanCtx<'_>>,
 ) {
-    // Extract the subquery's FROM table and WHERE clause.
-    let (from, where_clause) = match &subquery.body.select {
-        SelectCore::Select {
-            from, where_clause, ..
-        } => (from, where_clause),
-        _ => {
-            let val = i32::from(not);
-            b.emit_op(Opcode::Integer, val, reg, 0, P4::None, 0);
+    // bd-faqug: this probe can answer row presence for just one SELECT.
+    // A set operator can both introduce and remove rows from the first arm.
+    if subquery.with.is_some() || !subquery.body.compounds.is_empty() {
+        emit_probe_codegen_failure(b, "EXISTS", "WITH or compound SELECT");
+        return;
+    }
+    let SelectCore::Select {
+        columns,
+        from,
+        where_clause,
+        group_by,
+        having,
+        windows,
+        ..
+    } = &subquery.body.select
+    else {
+        emit_probe_codegen_failure(b, "EXISTS", "VALUES source");
+        return;
+    };
+    // Ordering and grouping alone preserve non-emptiness. HAVING and a
+    // row-skipping OFFSET need the full query evaluator.
+    if having.is_some() {
+        emit_probe_codegen_failure(b, "EXISTS", "HAVING");
+        return;
+    }
+    if let Some(offset) = subquery.limit.as_ref().and_then(|c| c.offset.as_ref())
+        && !matches!(offset, Expr::Literal(Literal::Integer(n), _) if *n <= 0)
+    {
+        emit_probe_codegen_failure(b, "EXISTS", "nontrivial OFFSET");
+        return;
+    }
+    let source = match from {
+        None => None,
+        Some(source) if source.joins.is_empty() => {
+            let TableOrSubquery::Table { name, alias, .. } = &source.source else {
+                emit_probe_codegen_failure(b, "EXISTS", "unsupported FROM source");
+                return;
+            };
+            let Some(outer) = outer_ctx else {
+                emit_probe_codegen_failure(b, "EXISTS", "missing scan context");
+                return;
+            };
+            let Some(schema) = outer.schema else {
+                emit_probe_codegen_failure(b, "EXISTS", "missing schema");
+                return;
+            };
+            let Ok(table) = find_table(schema, &name.name) else {
+                emit_probe_codegen_failure(b, "EXISTS", "unknown table");
+                return;
+            };
+            Some((outer, schema, table, alias.as_deref()))
+        }
+        Some(_) => {
+            emit_probe_codegen_failure(b, "EXISTS", "joined source");
             return;
         }
     };
@@ -57096,62 +57155,26 @@ fn emit_exists_subquery(
         return;
     }
 
-    // GH#427: an aggregate result list with no GROUP BY or HAVING yields
-    // exactly one row whether or not any source row matches, so the scan
-    // below (which only asks "does a source row match?") would answer wrongly.
-    if subquery.with.is_none()
-        && subquery.body.compounds.is_empty()
-        && single_group_aggregate_limit_is_output_neutral(subquery.limit.as_ref())
-        && matches!(
-            &subquery.body.select,
-            SelectCore::Select {
-                columns,
-                group_by,
-                having: None,
-                windows,
-                ..
-            } if group_by.is_empty() && windows.is_empty() && has_aggregate_columns(columns)
-        )
-    {
+    // GH#427: an implicit aggregate produces one row even on empty input.
+    // Otherwise a SELECT without FROM has one input row, subject to WHERE.
+    let implicit_group = group_by.is_empty()
+        && columns.iter().any(|column| {
+            matches!(column, ResultColumn::Expr { expr, .. } if contains_group_aggregate(expr))
+        });
+    let Some((outer_ctx, schema, table, sub_alias)) = source.filter(|_| !implicit_group) else {
         let done_label = b.emit_label();
         b.emit_op(Opcode::Integer, i32::from(not), reg, 0, P4::None, 0);
         emit_subquery_limit_gate(b, subquery.limit.as_ref(), outer_ctx, done_label);
+        if !implicit_group
+            && let Some(predicate) = where_clause
+        {
+            let scratch = b.alloc_temp();
+            emit_truth_condition(b, predicate.simplified_and_or(), scratch, done_label, outer_ctx);
+            b.free_temp(scratch);
+        }
         b.emit_op(Opcode::Integer, i32::from(!not), reg, 0, P4::None, 0);
         b.resolve_label(done_label);
         return;
-    }
-
-    let from_clause = match from {
-        Some(f) => f,
-        None => {
-            // EXISTS on a no-FROM query like `EXISTS (SELECT 1)` — always true
-            // unless gated out by LIMIT (bd-7zeum).
-            let done_label = b.emit_label();
-            b.emit_op(Opcode::Integer, i32::from(not), reg, 0, P4::None, 0);
-            emit_subquery_limit_gate(b, subquery.limit.as_ref(), outer_ctx, done_label);
-            let val = i32::from(!not);
-            b.emit_op(Opcode::Integer, val, reg, 0, P4::None, 0);
-            b.resolve_label(done_label);
-            return;
-        }
-    };
-
-    let (table_name, sub_alias) = match &from_clause.source {
-        fsqlite_ast::TableOrSubquery::Table { name, alias, .. } => (&name.name, alias.as_deref()),
-        _ => {
-            let val = i32::from(not);
-            b.emit_op(Opcode::Integer, val, reg, 0, P4::None, 0);
-            return;
-        }
-    };
-
-    let table = match find_table(schema, table_name) {
-        Ok(t) => t,
-        Err(_) => {
-            let val = i32::from(not);
-            b.emit_op(Opcode::Integer, val, reg, 0, P4::None, 0);
-            return;
-        }
     };
 
     // Use cursor offset far from the main scan cursors.
@@ -57163,7 +57186,7 @@ fn emit_exists_subquery(
     b.emit_op(Opcode::Integer, default_val, reg, 0, P4::None, 0);
     // Evaluate LIMIT gate before opening/scanning the subquery cursor.
     let early_exit_label = b.emit_label();
-    emit_subquery_limit_gate(b, subquery.limit.as_ref(), outer_ctx, early_exit_label);
+    emit_subquery_limit_gate(b, subquery.limit.as_ref(), Some(outer_ctx), early_exit_label);
 
     // A read cursor on the subquery table, opened by the paths below that read
     // a table row (bd-tx55u): an index probe without residual terms, and the
@@ -57189,20 +57212,10 @@ fn emit_exists_subquery(
         secondaries: &[],
     };
 
-    if subquery.with.is_none()
-        && subquery.body.compounds.is_empty()
-        && subquery.order_by.is_empty()
+    if subquery.order_by.is_empty()
         && subquery.limit.is_none()
-        && from_clause.joins.is_empty()
-        && matches!(
-            &subquery.body.select,
-            SelectCore::Select {
-                group_by,
-                having,
-                windows,
-                ..
-            } if group_by.is_empty() && having.is_none() && windows.is_empty()
-        )
+        && group_by.is_empty()
+        && windows.is_empty()
         && can_use_once_materialized_exists_subquery(
             where_clause.as_deref(),
             table,
@@ -57243,10 +57256,13 @@ fn emit_exists_subquery(
         b.free_temp(probe_reg);
 
         for residual_term in residual_terms {
-            let residual_reg = b.alloc_temp();
-            emit_expr_with_fallback(b, residual_term, residual_reg, &sub_ctx, Some(outer_ctx));
-            b.emit_jump_to_label(Opcode::IfNot, residual_reg, 1, done_label, P4::None, 0);
-            b.free_temp(residual_reg);
+            emit_truth_condition_with_fallback(
+                b,
+                residual_term.simplified_and_or(),
+                done_label,
+                &sub_ctx,
+                Some(outer_ctx),
+            );
         }
 
         let found_val = i32::from(!not);
@@ -57331,10 +57347,13 @@ fn emit_exists_subquery(
             );
             b.free_temp(rowid_reg);
             for residual_term in probe.residual_terms {
-                let residual_reg = b.alloc_temp();
-                emit_expr_with_fallback(b, residual_term, residual_reg, &sub_ctx, Some(outer_ctx));
-                b.emit_jump_to_label(Opcode::IfNot, residual_reg, 1, next_label, P4::None, 0);
-                b.free_temp(residual_reg);
+                emit_truth_condition_with_fallback(
+                    b,
+                    residual_term.simplified_and_or(),
+                    next_label,
+                    &sub_ctx,
+                    Some(outer_ctx),
+                );
             }
         }
         b.emit_op(Opcode::Integer, i32::from(!not), reg, 0, P4::None, 0);
@@ -57416,10 +57435,13 @@ fn emit_exists_subquery(
             );
             b.free_temp(rowid_reg);
             for residual_term in index_probe.residual_terms {
-                let residual_reg = b.alloc_temp();
-                emit_expr_with_fallback(b, residual_term, residual_reg, &sub_ctx, Some(outer_ctx));
-                b.emit_jump_to_label(Opcode::IfNot, residual_reg, 1, next_label, P4::None, 0);
-                b.free_temp(residual_reg);
+                emit_truth_condition_with_fallback(
+                    b,
+                    residual_term.simplified_and_or(),
+                    next_label,
+                    &sub_ctx,
+                    Some(outer_ctx),
+                );
             }
         }
         b.emit_op(Opcode::Integer, i32::from(!not), reg, 0, P4::None, 0);
@@ -57445,11 +57467,14 @@ fn emit_exists_subquery(
 
     // Apply WHERE filter if present.
     if let Some(where_expr) = where_clause {
-        let r_cond = b.alloc_temp();
-        emit_expr_with_fallback(b, where_expr, r_cond, &sub_ctx, Some(outer_ctx));
         let next_label = b.emit_label();
-        b.emit_jump_to_label(Opcode::IfNot, r_cond, 1, next_label, P4::None, 0);
-        b.free_temp(r_cond);
+        emit_truth_condition_with_fallback(
+            b,
+            where_expr.simplified_and_or(),
+            next_label,
+            &sub_ctx,
+            Some(outer_ctx),
+        );
 
         // Row matches WHERE — found.
         let found_val = i32::from(!not);
@@ -57619,7 +57644,7 @@ fn emit_scalar_subquery_uncached(
     if from.is_none() {
         let done_label = b.emit_label();
         b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
-        emit_subquery_limit_gate(b, subquery.limit.as_ref(), outer_ctx, done_label);
+        emit_subquery_limit_gate(b, subquery.limit.as_ref(), Some(outer_ctx), done_label);
         if let Some(ResultColumn::Expr { expr, .. }) = columns.first() {
             emit_expr(b, expr, reg, Some(outer_ctx));
         }
@@ -57654,7 +57679,7 @@ fn emit_scalar_subquery_uncached(
     b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
     // bd-7zeum: evaluate subquery LIMIT gate (X <> CAST(0 AS NUMERIC)) before
     // opening or scanning the subquery cursor.
-    emit_subquery_limit_gate(b, subquery.limit.as_ref(), outer_ctx, done_label);
+    emit_subquery_limit_gate(b, subquery.limit.as_ref(), Some(outer_ctx), done_label);
 
     let open_done = b.emit_label();
     b.emit_jump_to_label(Opcode::Once, 0, 0, open_done, P4::None, 0);
@@ -58844,7 +58869,7 @@ fn emit_expr_with_fallback(
                     // never evaluated (bd-and-or-short-circuit-value-jump-gaps-dkswh
                     // GAP-2). Non-AND/OR conditions emit byte-identically.
                     let next = b.emit_label();
-                    emit_searched_case_when_condition_with_fallback(
+                    emit_truth_condition_with_fallback(
                         b, when_expr, next, inner_ctx, outer_ctx,
                     );
                     emit_expr_with_fallback(b, then_expr, reg, inner_ctx, outer_ctx);
@@ -59783,7 +59808,7 @@ fn emit_case_expr(
             // errors is never evaluated — matching WHERE-filter behavior
             // (bd-and-or-short-circuit-value-jump-gaps-dkswh GAP-2). A non-AND/OR
             // condition emits byte-identically to the prior eager sequence.
-            emit_searched_case_when_condition(b, when_expr, reg, next_when, ctx);
+            emit_truth_condition(b, when_expr, reg, next_when, ctx);
         }
 
         // Emit THEN expression.
@@ -59807,23 +59832,11 @@ fn emit_case_expr(
     }
 }
 
-/// Emit a searched-CASE `WHEN` condition in TRUTH context: jump to `false_label`
-/// when the condition is NOT TRUE (i.e. FALSE or NULL), short-circuiting AND/OR
-/// left-to-right so a would-be-skipped operand is never evaluated. This mirrors
-/// stock sqlite3's `sqlite3ExprIfFalse(jumpIfNull=1)` polarity used for WHERE /
-/// CASE-WHEN — the same structure `emit_where_filter_with_ctx` already applies to
-/// WHERE conjuncts/disjuncts (bd-and-or-short-circuit-value-jump-gaps-dkswh
-/// GAP-2). `scratch` is a register the caller no longer needs after the branch
-/// (the WHEN result is transient). A non-AND/OR condition emits exactly the prior
-/// eager sequence — `emit_expr(cond, scratch); IfNot scratch,1 -> false_label` —
-/// so bytecode is unchanged for every condition except an AND/OR-topped one.
-///
-/// Three-valued correctness (seeking TRUE):
-/// - leaf: `IfNot p2=1` jumps iff cond is FALSE or NULL (i.e. not TRUE);
-/// - `A AND B`: jump if either is not TRUE -> taken iff both TRUE;
-/// - `A OR B`: if A is TRUE the whole is TRUE (skip B); else the result is B's
-///   truth value -> taken iff A TRUE or B TRUE.
-fn emit_searched_case_when_condition(
+/// Branch on a WHERE or searched CASE condition, with SQLite's
+/// `sqlite3ExprIfFalse(jumpIfNull=1)` polarity. False and NULL both jump
+/// to `false_label`. AND needs two true operands and OR stops at the first
+/// true operand. The caller can reuse `scratch` immediately after the branch.
+fn emit_truth_condition(
     b: &mut ProgramBuilder,
     cond: &Expr,
     scratch: i32,
@@ -59837,8 +59850,8 @@ fn emit_searched_case_when_condition(
             right,
             ..
         } => {
-            emit_searched_case_when_condition(b, left, scratch, false_label, ctx);
-            emit_searched_case_when_condition(b, right, scratch, false_label, ctx);
+            emit_truth_condition(b, left, scratch, false_label, ctx);
+            emit_truth_condition(b, right, scratch, false_label, ctx);
         }
         Expr::BinaryOp {
             left,
@@ -59848,10 +59861,10 @@ fn emit_searched_case_when_condition(
         } => {
             let left_false = b.emit_label();
             let pass = b.emit_label();
-            emit_searched_case_when_condition(b, left, scratch, left_false, ctx);
+            emit_truth_condition(b, left, scratch, left_false, ctx);
             b.emit_jump_to_label(Opcode::Goto, 0, 0, pass, P4::None, 0);
             b.resolve_label(left_false);
-            emit_searched_case_when_condition(b, right, scratch, false_label, ctx);
+            emit_truth_condition(b, right, scratch, false_label, ctx);
             b.resolve_label(pass);
         }
         Expr::BinaryOp {
@@ -59900,13 +59913,9 @@ fn emit_searched_case_when_condition(
     }
 }
 
-/// Correlation-aware (inner/outer `ScanCtx`) counterpart of
-/// [`emit_searched_case_when_condition`], for the searched-CASE arm of
-/// `emit_expr_with_fallback`. Leaves are emitted through `emit_expr_with_fallback`
-/// (each into its own temp, exactly as the prior eager code did), so outer-column
-/// correlation resolution is preserved; only AND/OR-topped conditions change,
-/// gaining left-to-right short-circuit.
-fn emit_searched_case_when_condition_with_fallback(
+/// Like [`emit_truth_condition`] for EXISTS, IN and searched CASE with
+/// correlated references. Resolve each leaf against both cursor contexts.
+fn emit_truth_condition_with_fallback(
     b: &mut ProgramBuilder,
     cond: &Expr,
     false_label: crate::Label,
@@ -59920,20 +59929,8 @@ fn emit_searched_case_when_condition_with_fallback(
             right,
             ..
         } => {
-            emit_searched_case_when_condition_with_fallback(
-                b,
-                left,
-                false_label,
-                inner_ctx,
-                outer_ctx,
-            );
-            emit_searched_case_when_condition_with_fallback(
-                b,
-                right,
-                false_label,
-                inner_ctx,
-                outer_ctx,
-            );
+            emit_truth_condition_with_fallback(b, left, false_label, inner_ctx, outer_ctx);
+            emit_truth_condition_with_fallback(b, right, false_label, inner_ctx, outer_ctx);
         }
         Expr::BinaryOp {
             left,
@@ -59943,18 +59940,10 @@ fn emit_searched_case_when_condition_with_fallback(
         } => {
             let left_false = b.emit_label();
             let pass = b.emit_label();
-            emit_searched_case_when_condition_with_fallback(
-                b, left, left_false, inner_ctx, outer_ctx,
-            );
+            emit_truth_condition_with_fallback(b, left, left_false, inner_ctx, outer_ctx);
             b.emit_jump_to_label(Opcode::Goto, 0, 0, pass, P4::None, 0);
             b.resolve_label(left_false);
-            emit_searched_case_when_condition_with_fallback(
-                b,
-                right,
-                false_label,
-                inner_ctx,
-                outer_ctx,
-            );
+            emit_truth_condition_with_fallback(b, right, false_label, inner_ctx, outer_ctx);
             b.resolve_label(pass);
         }
         _ => {
@@ -59967,7 +59956,7 @@ fn emit_searched_case_when_condition_with_fallback(
 }
 
 /// Upsert-context (`ON CONFLICT DO UPDATE`) counterpart of
-/// [`emit_searched_case_when_condition`]. Leaves emit through `emit_upsert_expr`
+/// [`emit_truth_condition`]. Leaves emit through `emit_upsert_expr`
 /// (preserving existing/excluded pseudo-table + hidden-rowid dispatch); only
 /// AND/OR-topped WHEN conditions change, gaining left-to-right short-circuit so a
 /// would-be-skipped erroring operand is never evaluated. Byte-identical for every
@@ -73676,6 +73665,103 @@ mod tests {
                 .any(|op| matches!(op.opcode, Opcode::AggStep | Opcode::AggFinal)),
             "rowid-bounded COUNT(*) should bypass generic aggregate execution"
         );
+    }
+
+    #[test]
+    fn exists_rejects_subqueries_the_single_scan_cannot_answer() {
+        let schema = test_schema_with_subquery_source();
+        let scan = ScanCtx {
+            cursor: 0,
+            table: &schema[0],
+            table_alias: None,
+            schema: Some(&schema),
+            register_base: None,
+            secondaries: &[],
+        };
+        for sql in [
+            "SELECT 1 EXCEPT SELECT 1",
+            "SELECT b FROM s UNION ALL SELECT 1",
+            "SELECT 1 INTERSECT SELECT 2",
+            "VALUES (1)",
+            "SELECT 1 FROM (SELECT 1)",
+            "SELECT 1 FROM s JOIN t ON 0",
+            "SELECT b FROM s ORDER BY b LIMIT 1 OFFSET 2",
+            "SELECT 1 LIMIT 1 OFFSET ?1",
+            "SELECT b FROM s GROUP BY b HAVING 0",
+            "SELECT count(*) HAVING 0",
+            "WITH x AS (SELECT 1) SELECT 1 FROM x",
+            "SELECT 1 FROM missing",
+        ] {
+            for prefix in ["EXISTS", "NOT EXISTS"] {
+                let expr = expr_sql(&format!("{prefix} ({sql})"));
+                let mut b = ProgramBuilder::new();
+                let reg = b.alloc_reg();
+                emit_expr(&mut b, &expr, reg, Some(&scan));
+                b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+                let program = b.finish().unwrap();
+                assert!(
+                    program.ops().iter().any(|op| {
+                        op.opcode == Opcode::Halt
+                            && op.p1 == ErrorCode::Internal as i32
+                            && matches!(&op.p4, P4::Str(s) if s.contains("EXISTS"))
+                    }),
+                    "{prefix} ({sql}) silently compiled to {:#?}",
+                    program.ops()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exists_without_from_gates_the_single_row_on_where() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        for (sql, found) in [("EXISTS", 1), ("NOT EXISTS", 0)] {
+            let mut b = ProgramBuilder::new();
+            let reg = b.alloc_reg();
+            let expr = expr_sql(&format!("{sql} (SELECT 1 WHERE ?1)"));
+            emit_expr(&mut b, &expr, reg, None);
+            b.emit_op(Opcode::ResultRow, reg, 1, 0, P4::None, 0);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            let program = b.finish().unwrap();
+            for (binding, expected) in [
+                (SqliteValue::Integer(0), 1 - found),
+                (SqliteValue::Integer(-2), found),
+                (SqliteValue::Null, 1 - found),
+            ] {
+                let mut engine = VdbeEngine::new(program.register_count());
+                engine.set_bindings(vec![binding]);
+                let outcome = runtime
+                    .block_on(async { engine.execute(&program).await })
+                    .unwrap();
+                assert_eq!(outcome, ExecOutcome::Done, "{sql}");
+                let rows = engine.take_results();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].as_ref(), &[SqliteValue::Integer(expected)], "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn exists_distinguishes_window_calls_from_implicit_groups() {
+        assert!(!contains_group_aggregate(&expr_sql("count(*) OVER ()")));
+        assert!(contains_group_aggregate(&expr_sql("sum(count(*)) OVER ()")));
+        assert!(contains_group_aggregate(&expr_sql("count(*)")));
+        assert!(!contains_group_aggregate(&expr_sql("(SELECT count(*))")));
+    }
+
+    #[test]
+    fn exists_without_from_still_accepts_an_unconditional_row() {
+        for sql in ["EXISTS (SELECT 1)", "EXISTS (SELECT count(*) WHERE 0)"] {
+            let mut b = ProgramBuilder::new();
+            let reg = b.alloc_reg();
+            emit_expr(&mut b, &expr_sql(sql), reg, None);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            let program = b.finish().unwrap();
+            let (_, ops) = program.ops().split_last().unwrap();
+            assert!(ops.iter().all(|op| op.opcode == Opcode::Integer), "{sql}");
+            let last = ops.last().unwrap();
+            assert_eq!((last.p1, last.p2), (1, reg), "{sql}");
+        }
     }
 
     #[test]
