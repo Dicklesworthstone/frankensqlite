@@ -15643,7 +15643,7 @@ impl<T: Clone> TxnRestorableCell<T> {
 struct DbSnapshot {
     db_version: MemDbVersionToken,
     sqlite_sequence_cache: HashMap<String, i64>,
-    temp_sqlite_sequence: HashMap<String, i64>,
+    temp_autoincrement_tables: HashSet<String>,
     schema_cookie: u32,
     schema_generation: u64,
     live_vtab_registry_undo_len: usize,
@@ -18262,11 +18262,9 @@ pub struct Connection {
     autoincrement_tables: TxnRestorableCell<HashSet<String>>,
     /// Cached sqlite_sequence high-water values keyed by lowercased table name.
     sqlite_sequence_cache: RefCell<HashMap<String, i64>>,
-    /// AUTOINCREMENT high-water values of TEMP tables, keyed by lowercased
-    /// name, present from CREATE until DROP even before the first INSERT.
-    /// Stock keeps these in the temp schema's own sqlite_sequence; they
-    /// never belong in the main database's durable one.
-    temp_sqlite_sequence: RefCell<HashMap<String, i64>>,
+    /// TEMP AUTOINCREMENT declarations, independent of whether a user has
+    /// deleted or edited the corresponding row in temp.sqlite_sequence.
+    temp_autoincrement_tables: RefCell<HashSet<String>>,
     /// Next rowid to use when inserting into the sqlite_master B-tree on
     /// page 1.  Starts at 1 for a fresh database; 5A.4 (schema loading)
     /// will advance this past any existing entries.
@@ -20777,7 +20775,7 @@ impl Connection {
             pending_alter_source: RefCell::new(None),
             autoincrement_tables: TxnRestorableCell::new(HashSet::new()),
             sqlite_sequence_cache: RefCell::new(HashMap::new()),
-            temp_sqlite_sequence: RefCell::new(HashMap::new()),
+            temp_autoincrement_tables: RefCell::new(HashSet::new()),
             next_master_rowid: RefCell::new(1),
             schema_cookie: RefCell::new(0),
             schema_generation: Cell::new(0),
@@ -21595,7 +21593,7 @@ impl Connection {
             pending_alter_source: RefCell::new(None),
             autoincrement_tables: TxnRestorableCell::new(HashSet::new()),
             sqlite_sequence_cache: RefCell::new(HashMap::new()),
-            temp_sqlite_sequence: RefCell::new(HashMap::new()),
+            temp_autoincrement_tables: RefCell::new(HashSet::new()),
             next_master_rowid: RefCell::new(1),
             schema_cookie: RefCell::new(0),
             schema_generation: Cell::new(0),
@@ -33842,7 +33840,7 @@ impl Connection {
         let _ = self.time_travel_materialized.borrow_mut().take();
         for name_lc in &temp_names {
             self.rowid_alias_columns.borrow_mut().remove(name_lc);
-            self.temp_sqlite_sequence.borrow_mut().remove(name_lc);
+            self.temp_autoincrement_tables.borrow_mut().remove(name_lc);
         }
         let restored_main: Vec<(String, TableSchema)> = {
             let mut shadowed = self.shadowed_main_tables.borrow_mut();
@@ -58048,8 +58046,18 @@ impl Connection {
                 preserve_constraint_failure_rows,
                 false,
                 async || {
-                self.execute_insert_select_fallback_outcome_scoped(insert, select_stmt, params)
-                    .await
+                    let result = self.execute_insert_select_fallback_outcome_scoped(
+                        insert, select_stmt, params,
+                    ).await?;
+                    // Empty input runs no per-row INSERT. Stock still finishes
+                    // AUTOINCREMENT, creating a zero seed if the row is absent.
+                    if result.changes == 0 && self.targets_temp_table(&insert.table)
+                        && self.is_autoincrement_target(&insert.table.name, Some("temp"))
+                        && let Some(table) = self.local_dml_target_table(&insert.table.name, Some("temp"))
+                    {
+                        self.write_temp_sequence(&table.name, None)?;
+                    }
+                    Ok(result)
                 },
             )
             .await;
@@ -67390,7 +67398,12 @@ impl Connection {
 
     fn prepared_insert_post_write_action(&self, table_name: &str) -> PreparedInsertPostWriteAction {
         if table_name.eq_ignore_ascii_case("sqlite_sequence") {
-            PreparedInsertPostWriteAction::RefreshSqliteSequenceCache
+            // A qualified, shadowed main INSERT uses deferred dispatch.
+            if self.temp_table_names.borrow().contains("sqlite_sequence") {
+                PreparedInsertPostWriteAction::None
+            } else {
+                PreparedInsertPostWriteAction::RefreshSqliteSequenceCache
+            }
         } else if self.is_autoincrement_table(table_name) {
             PreparedInsertPostWriteAction::RefreshAutoincrementSequence
         } else {
@@ -87009,8 +87022,9 @@ impl Connection {
     }
 
     fn sqlite_sequence_root_page(&self) -> Option<i32> {
-        let idx = self.schema_index_of("sqlite_sequence")?;
-        self.schema.borrow().get(idx).map(|t| t.root_page)
+        // Pager reads and writes must still reach main when TEMP shadows it.
+        self.local_dml_target_table("sqlite_sequence", Some("main"))
+            .map(|table| table.root_page)
     }
 
     fn sqlite_stat1_root_page(&self) -> Option<i32> {
@@ -87399,9 +87413,9 @@ impl Connection {
     }
 
     fn is_autoincrement_target(&self, table_name: &str, schema: Option<&str>) -> bool {
-        let temp_autoinc = self.temp_sqlite_sequence.borrow();
+        let temp_autoinc = self.temp_autoincrement_tables.borrow();
         let main_autoinc = self.autoincrement_tables.borrow();
-        // Fast path (`bd-ih8ak`): when neither AUTOINCREMENT map contains any
+        // Fast path (`bd-ih8ak`): when neither AUTOINCREMENT set contains any
         // table, skip allocating `table_name.to_ascii_lowercase()` and probing
         // `temp_table_names`.
         if temp_autoinc.is_empty() && main_autoinc.is_empty() {
@@ -87420,76 +87434,52 @@ impl Connection {
                 }
             }
         };
-        if is_temp {
-            if temp_autoinc.is_empty() {
-                return false;
-            }
-            if temp_autoinc.len() <= 4 {
-                return temp_autoinc
-                    .keys()
-                    .any(|name| name.eq_ignore_ascii_case(table_name));
-            }
-            if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
-                temp_autoinc.contains_key(table_name)
-            } else {
-                temp_autoinc.contains_key(&table_name.to_ascii_lowercase())
-            }
+        let tables = if is_temp { &*temp_autoinc } else { &*main_autoinc };
+        if tables.len() <= 4 {
+            tables.iter().any(|name| name.eq_ignore_ascii_case(table_name))
+        } else if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+            tables.contains(table_name)
         } else {
-            if main_autoinc.is_empty() {
-                return false;
-            }
-            if main_autoinc.len() <= 4 {
-                return main_autoinc
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(table_name));
-            }
-            if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
-                main_autoinc.contains(table_name)
-            } else {
-                main_autoinc.contains(&table_name.to_ascii_lowercase())
-            }
+            tables.contains(&table_name.to_ascii_lowercase())
         }
     }
 
-    async fn ensure_sqlite_sequence_table_exists(&self) -> Result<()> {
-        if self.sqlite_sequence_root_page().is_some() {
+    /// Keep TEMP visible and park a same-named main table regardless of
+    /// creation order. Implicit tables follow the same rules as CREATE TABLE.
+    fn register_local_table(&self, table: TableSchema, temporary: bool, sql: &str) {
+        let key = table.name.to_ascii_lowercase();
+        if temporary {
+            let mut schema = self.schema.borrow_mut();
+            if let Some(pos) = schema.iter().position(|t| t.name.eq_ignore_ascii_case(&key)) {
+                self.shadowed_main_tables.borrow_mut().insert(key.clone(), schema.remove(pos));
+            }
+            self.temp_table_names.borrow_mut().insert(key);
+            self.temp_table_sql.borrow_mut().insert(table.root_page, sql.to_owned());
+            schema.push(table);
+        } else if self.temp_table_names.borrow().contains(&key) {
+            self.shadowed_main_tables.borrow_mut().insert(key, table);
+        } else {
+            self.schema.borrow_mut().push(table);
+        }
+        self.rebuild_schema_indices();
+    }
+
+    async fn ensure_sqlite_sequence_table_exists(&self, temporary: bool) -> Result<()> {
+        const SQL: &str = "CREATE TABLE sqlite_sequence(name,seq)";
+        let schema = if temporary { "temp" } else { "main" };
+        if self.local_dml_target_table("sqlite_sequence", Some(schema)).is_some() {
             return Ok(());
         }
 
-        let root_page = self.allocate_root_page().await?;
-        self.db.borrow_mut().create_table_at(root_page, 2);
-        self.schema.borrow_mut().push(TableSchema {
+        let root_page = self.allocate_schema_table_root(temporary, 2, false).await?;
+        let table = TableSchema {
             name: "sqlite_sequence".to_owned(),
             root_page,
+            // Both columns are untyped. In particular, preserve a manually
+            // supplied text seed until AUTOINCREMENT reads its integer prefix.
             columns: vec![
-                ColumnInfo {
-                    name: "name".to_owned(),
-                    affinity: 'B',
-                    is_ipk: false,
-                    type_name: Some("TEXT".to_owned()),
-                    notnull: false,
-                    unique: false,
-                    default_value: None,
-                    strict_type: None,
-                    generated_expr: None,
-                    generated_stored: None,
-                    collation: None,
-                    conflict_action: None,
-                },
-                ColumnInfo {
-                    name: "seq".to_owned(),
-                    affinity: 'D',
-                    is_ipk: false,
-                    type_name: Some("INTEGER".to_owned()),
-                    notnull: false,
-                    unique: false,
-                    default_value: None,
-                    strict_type: None,
-                    generated_expr: None,
-                    generated_stored: None,
-                    collation: None,
-                    conflict_action: None,
-                },
+                ColumnInfo::basic("name", 'A', false),
+                ColumnInfo::basic("seq", 'A', false),
             ],
             indexes: Vec::new(),
             strict: false,
@@ -87499,17 +87489,13 @@ impl Connection {
             primary_key_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
-        });
-        self.rebuild_schema_indices();
-        self.insert_sqlite_master_row(
-            "table",
-            "sqlite_sequence",
-            "sqlite_sequence",
-            root_page,
-            "CREATE TABLE sqlite_sequence(name,seq)",
-        )
-        .await?;
-        tracing::trace!("sqlite_sequence table auto-created");
+        };
+        self.register_local_table(table, temporary, SQL);
+        if !temporary {
+            self.insert_sqlite_master_row("table", "sqlite_sequence", "sqlite_sequence", root_page, SQL)
+                .await?;
+        }
+        tracing::trace!(schema, "sqlite_sequence table auto-created");
         Ok(())
     }
 
@@ -88169,7 +88155,7 @@ impl Connection {
         // an IGNORE discarded (bd-jlbrk).
         let inserted_rowid = last_rowid.max(self.recorded_autoincrement_high_water(root_page));
 
-        self.ensure_sqlite_sequence_table_exists().await?;
+        self.ensure_sqlite_sequence_table_exists(false).await?;
         let key = table_name.to_ascii_lowercase();
         let current_seq = self
             .sqlite_sequence_cache
@@ -88207,26 +88193,80 @@ impl Connection {
     /// TEMP root is past any main-file extent), and the statement retry then
     /// re-ran an INSERT whose rows had already landed; writing the value into
     /// main's durable sqlite_sequence leaked a TEMP name into the database.
-    fn refresh_temp_autoincrement_sequence(&self, table_key: String, root_page: i32, last_insert_rowid: Option<i64>) {
-        let max_rowid = self
-            .db
-            .borrow()
-            .get_table(root_page)
-            .and_then(fsqlite_vdbe::engine::MemTable::max_visible_rowid)
-            .unwrap_or(0);
-        // GH #186: a rowid burned by OR IGNORE still advances the sequence.
-        let allocated_hw = self
-            .cached_vdbe_engine
-            .borrow()
-            .as_ref()
-            .and_then(|engine| engine.autoinc_alloc_high_water_for(root_page))
-            .unwrap_or(0);
-        let high_water = max_rowid
-            .max(allocated_hw)
-            .max(last_insert_rowid.unwrap_or(0));
-        let mut sequences = self.temp_sqlite_sequence.borrow_mut();
-        let sequence = sequences.entry(table_key).or_insert(0);
-        *sequence = (*sequence).max(high_water);
+    fn temp_sequence_root(&self) -> Result<i32> {
+        self.local_dml_target_table("sqlite_sequence", Some("temp"))
+            .map(|table| table.root_page)
+            .ok_or_else(|| FrankenError::internal("missing temp.sqlite_sequence"))
+    }
+
+    // sqlite_sequence has no unique key. INSERT uses the first exact match
+    // in rowid order, while ALTER and DROP affect every matching row. Read
+    // through the spill-aware cursor and preserve arbitrary seed types for DDL.
+    fn temp_sequence_entries(
+        &self,
+        root: i32,
+        name: &str,
+        first_only: bool,
+    ) -> Result<SmallVec<[(i64, SqliteValue); 1]>> {
+        let cx = self.op_cx()?;
+        let db = self.db.borrow();
+        let table = db
+            .get_table(root)
+            .ok_or_else(|| FrankenError::internal("missing temp.sqlite_sequence storage"))?;
+        let mut entries = SmallVec::new();
+        for row in table.iter_rows_cow(&cx) {
+            let (rowid, values) = row?;
+            if matches!(values.first(), Some(SqliteValue::Text(s)) if s.as_ref() == name) {
+                entries.push((rowid, values.get(1).cloned().unwrap_or(SqliteValue::Null)));
+                if first_only {
+                    break;
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn rewrite_temp_sequence_entries(&self, name: &str, new_name: Option<&str>) -> Result<()> {
+        let root = self.temp_sequence_root()?;
+        let entries = self.temp_sequence_entries(root, name, false)?;
+        let cx = self.op_cx()?;
+        let mut db = self.db.borrow_mut();
+        for (rowid, seed) in entries {
+            if let Some(new_name) = new_name {
+                db.upsert_row_checked(&cx, root, rowid, vec![SqliteValue::from(new_name), seed])?;
+            } else {
+                db.delete_rowid(&cx, root, rowid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_temp_sequence(&self, name: &str, high_water: Option<i64>) -> Result<()> {
+        let root = self.temp_sequence_root()?;
+        let (rowid, next) = match self.temp_sequence_entries(root, name, true)?.pop() {
+            Some((rowid, seed)) => {
+                let Some(next) = high_water.filter(|&n| n > seed.to_integer()) else {
+                    return Ok(());
+                };
+                (rowid, next)
+            }
+            None => {
+                let rowid = self
+                    .db
+                    .borrow()
+                    .get_table(root)
+                    .ok_or_else(|| FrankenError::internal("missing temp.sqlite_sequence storage"))?
+                    .next_available_rowid()?;
+                (rowid, high_water.unwrap_or(0).max(0))
+            }
+        };
+        let cx = self.op_cx()?;
+        self.db.borrow_mut().upsert_row_checked(
+            &cx,
+            root,
+            rowid,
+            vec![SqliteValue::from(name), SqliteValue::Integer(next)],
+        )
     }
 
     async fn refresh_autoincrement_sequence_after_insert(
@@ -88239,14 +88279,20 @@ impl Connection {
         if !self.is_autoincrement_target(table_name, schema) {
             return Ok(());
         }
-        let table_key = table_name.to_ascii_lowercase();
-        let Some(root_page) = self.local_dml_target_table(table_name, schema).map(|t| t.root_page) else {
-            return Ok(());
+        let root_page = {
+            let Some(table) = self.local_dml_target_table(table_name, schema) else {
+                return Ok(());
+            };
+            if self.temp_table_sql.borrow().contains_key(&table.root_page) {
+                let allocated = self
+                    .cached_vdbe_engine
+                    .borrow()
+                    .as_ref()
+                    .and_then(|engine| engine.autoinc_alloc_high_water_for(table.root_page));
+                return self.write_temp_sequence(&table.name, allocated.max(last_insert_rowid));
+            }
+            table.root_page
         };
-        if self.temp_table_sql.borrow().contains_key(&root_page) {
-            self.refresh_temp_autoincrement_sequence(table_key, root_page, last_insert_rowid);
-            return Ok(());
-        }
         if self
             .try_fast_path_autoincrement_sequence_after_insert(
                 table_name,
@@ -88261,7 +88307,7 @@ impl Connection {
         if hot_path_profile_enabled() {
             FSQLITE_AUTOINCREMENT_SEQUENCE_SCAN_REFRESHES.fetch_add(1, AtomicOrdering::Relaxed);
         }
-        self.ensure_sqlite_sequence_table_exists().await?;
+        self.ensure_sqlite_sequence_table_exists(false).await?;
         self.with_pager_write_txn(async |cx, txn| {
             // GH #186: an INSERT OR IGNORE conflict allocates (burns) an
             // AUTOINCREMENT rowid via NewRowid but inserts no row, so the
@@ -88302,25 +88348,28 @@ impl Connection {
         .await
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn autoincrement_sequence_by_root_page(&self) -> HashMap<i32, i64> {
         let metadata = self.table_execution_metadata();
         metadata
             .autoincrement_table_name_by_root_page
             .iter()
-            .map(|(root_page, table_name)| (*root_page, self.autoincrement_sequence(*root_page, table_name)))
+            .map(|(root_page, table_name)| {
+                (*root_page, self.autoincrement_sequence(*root_page, table_name).unwrap())
+            })
             .collect()
     }
 
-    /// The AUTOINCREMENT high-water of `table_key` (lowercased): a TEMP
-    /// table's lives in the connection-local temp sequence, never in main's.
-    fn autoincrement_sequence(&self, root_page: i32, table_key: &str) -> i64 {
-        let sequence = if self.temp_table_sql.borrow().contains_key(&root_page) {
-            self.temp_sqlite_sequence.borrow().get(table_key).copied()
-        } else {
-            self.sqlite_sequence_cache.borrow().get(table_key).copied()
-        };
-        sequence.unwrap_or(0)
+    /// Re-read TEMP seeds at execution time, including on a prepared replay.
+    fn autoincrement_sequence(&self, root_page: i32, table_key: &str) -> Result<i64> {
+        if self.temp_table_sql.borrow().contains_key(&root_page) {
+            let root = self.temp_sequence_root()?;
+            return Ok(self
+                .temp_sequence_entries(root, table_key, true)?
+                .first()
+                .map_or(0, |(_, seed)| seed.to_integer()));
+        }
+        Ok(self.sqlite_sequence_cache.borrow().get(table_key).copied().unwrap_or(0))
     }
 
     fn rowid_alias_column_by_root_page(&self) -> HashMap<i32, usize> {
@@ -88348,7 +88397,7 @@ impl Connection {
                     .autoincrement_table_name_by_root_page
                     .get(&root_page)
                 {
-                    map.insert(root_page, self.autoincrement_sequence(root_page, table_name));
+                    map.insert(root_page, self.autoincrement_sequence(root_page, table_name).unwrap());
                 }
                 map
             } else {
@@ -88406,7 +88455,7 @@ impl Connection {
         reject_mem_fallback: bool,
         collect_result_rows: bool,
         max_collected_result_rows: Option<usize>,
-    ) {
+    ) -> Result<()> {
         let owned_func_guard = func_registry_override
             .is_none()
             .then(|| self.func_registry.borrow());
@@ -88452,7 +88501,7 @@ impl Connection {
                     text_encoding,
                 },
             );
-            return;
+            return Ok(());
         }
 
         if runtime_requirements.autoincrement_root_page.is_none()
@@ -88470,7 +88519,7 @@ impl Connection {
                 text_encoding,
             )
         {
-            return;
+            return Ok(());
         }
 
         self.ensure_table_execution_metadata_cached();
@@ -88478,22 +88527,15 @@ impl Connection {
         let metadata = metadata_guard.as_ref().expect(
             "table_execution_metadata_cache populated by ensure_table_execution_metadata_cached",
         );
-        let autoincrement_seq_map =
-            runtime_requirements
-                .autoincrement_root_page
-                .and_then(|root_page| {
-                    metadata
-                        .autoincrement_table_name_by_root_page
-                        .get(&root_page)
-                        .map(|table_name| {
-                            let mut map = HbHashMap::with_capacity(1);
-                            map.insert(
-                                root_page,
-                                self.autoincrement_sequence(root_page, table_name),
-                            );
-                            map
-                        })
-                });
+        let autoincrement_seq_map = if let Some(root) = runtime_requirements.autoincrement_root_page
+            && let Some(name) = metadata.autoincrement_table_name_by_root_page.get(&root)
+        {
+            let mut map = HbHashMap::with_capacity(1);
+            map.insert(root, self.autoincrement_sequence(root, name)?);
+            Some(map)
+        } else {
+            None
+        };
         let _ = engine.apply_reusable_table_execution_state_ref(ReusableTableExecutionStateRef {
             func_registry,
             collation_registry: &self.collation_registry,
@@ -88520,6 +88562,7 @@ impl Connection {
         if autoincrement_seq_map.is_none() && version_store.is_none() {
             engine.set_applied_metadata_schema_generation(metadata.schema_generation);
         }
+        Ok(())
     }
 
     /// Synchronously prepare a cached or fresh `VdbeEngine` for a table program
@@ -88614,9 +88657,22 @@ impl Connection {
         for (cursor_id, instance) in vtab_instances {
             engine.register_vtab_instance(cursor_id, instance);
         }
-        if let Some(params) = params
-            && let Err(e) = validate_bound_parameters(program, params)
-        {
+        let setup = params
+            .map_or(Ok(()), |params| validate_bound_parameters(program, params))
+            .and_then(|()| {
+                self.apply_table_execution_state_to_engine(
+                    &mut engine,
+                    Some(program),
+                    func_registry_override,
+                    schema_cookie,
+                    runtime_requirements,
+                    static_runtime_inputs,
+                    reject_mem_fallback,
+                    collect_rows,
+                    max_collected_result_rows,
+                )
+            });
+        if let Err(e) = setup {
             return PreparedTableProgramEngine::ValidationFailed {
                 error: TableProgramExecError {
                     error: e,
@@ -88629,17 +88685,6 @@ impl Connection {
             };
         }
 
-        self.apply_table_execution_state_to_engine(
-            &mut engine,
-            Some(program),
-            func_registry_override,
-            schema_cookie,
-            runtime_requirements,
-            static_runtime_inputs,
-            reject_mem_fallback,
-            collect_rows,
-            max_collected_result_rows,
-        );
         self.attach_transaction_to_engine(&mut engine, txn, concurrent_session_id, true);
         let attach_memdb = !reject_mem_fallback || program.requires_attached_memdb();
         PreparedTableProgramEngine::Ready {
@@ -88746,13 +88791,13 @@ impl Connection {
                 }
             }
             let is_autoincrement = if is_temp {
-                self.temp_sqlite_sequence.borrow().contains_key(&table_name_key)
+                self.temp_autoincrement_tables.borrow().contains(&table_name_key)
             } else {
                 autoincrement_tables.contains(&table_name_key)
             };
             if is_autoincrement {
-                autoincrement_table_name_by_root_page
-                    .insert(table.root_page, table_name_key.clone());
+                let key = if is_temp { table.name.clone() } else { table_name_key.clone() };
+                autoincrement_table_name_by_root_page.insert(table.root_page, key);
             }
             // The rule the full reload uses for `rowid_alias_columns`, applied
             // to this table's own columns: that map is keyed by name, which a
@@ -89744,42 +89789,8 @@ impl Connection {
                     });
                 let rp = table_schema.root_page;
                 let tbl_name = table_schema.name.clone();
-                if target_is_temp {
-                    // bd-wjrs0: park a same-named main table so `main.<name>`
-                    // can still reach it, then register the TEMP table as the
-                    // visible entry so unqualified references resolve to it.
-                    {
-                        let mut schema = self.schema.borrow_mut();
-                        if let Some(pos) = schema
-                            .iter()
-                            .position(|t| t.name.eq_ignore_ascii_case(&tbl_name))
-                        {
-                            let shadowed = schema.remove(pos);
-                            self.shadowed_main_tables
-                                .borrow_mut()
-                                .insert(name_lc.clone(), shadowed);
-                        }
-                        schema.push(table_schema);
-                    }
-                    self.temp_table_names.borrow_mut().insert(name_lc.clone());
-                    self.temp_table_sql.borrow_mut().insert(rp, create_sql);
-                    self.rebuild_schema_indices();
-                    // TEMP tables are connection-local: never written to the
-                    // main sqlite_master (mirrors the TEMP trigger precedent).
-                } else {
-                    // bd-wjrs0: if a TEMP table currently shadows this name, the
-                    // new main table is parked out of `self.schema` so the TEMP
-                    // shadow stays visible to unqualified references; it is still
-                    // persisted to the main sqlite_master and reachable via
-                    // `main.<name>`. Otherwise it becomes the visible entry.
-                    if self.temp_table_names.borrow().contains(&name_lc) {
-                        self.shadowed_main_tables
-                            .borrow_mut()
-                            .insert(name_lc.clone(), table_schema);
-                    } else {
-                        self.schema.borrow_mut().push(table_schema);
-                    }
-                    self.rebuild_schema_indices();
+                self.register_local_table(table_schema, target_is_temp, &create_sql);
+                if !target_is_temp {
                     self.insert_sqlite_master_row("table", &tbl_name, &tbl_name, rp, &create_sql)
                         .await?;
                     // Persist implicit autoindex entries (sqlite_autoindex_*) to
@@ -89798,14 +89809,11 @@ impl Connection {
                 }
                 if is_autoincrement {
                     let table_key = tbl_name.to_ascii_lowercase();
+                    self.ensure_sqlite_sequence_table_exists(target_is_temp).await?;
                     if target_is_temp {
-                        // A TEMP table's sequence is connection-local; stock
-                        // keeps it in the temp schema's sqlite_sequence, never
-                        // the main database's.
-                        self.temp_sqlite_sequence.borrow_mut().insert(table_key, 0);
+                        self.temp_autoincrement_tables.borrow_mut().insert(table_key);
                     } else {
                         self.autoincrement_tables.borrow_mut().insert(table_key.clone());
-                        self.ensure_sqlite_sequence_table_exists().await?;
                         self.sqlite_sequence_cache
                             .borrow_mut()
                             .entry(table_key)
@@ -90296,6 +90304,11 @@ impl Connection {
                 }
                 self.delete_rows_of_dropped_fk_parent(obj_name, true)
                     .await?;
+                if self.temp_autoincrement_tables.borrow().contains(&drop_name_lc) {
+                    let table = self.local_dml_target_table(obj_name, Some("temp"))
+                        .ok_or_else(|| FrankenError::NoSuchTable { name: obj_name.clone() })?;
+                    self.rewrite_temp_sequence_entries(&table.name, None)?;
+                }
                 let removed = {
                     let mut schema = self.schema.borrow_mut();
                     schema
@@ -90334,7 +90347,7 @@ impl Connection {
                 }
                 self.temp_table_names.borrow_mut().remove(&drop_name_lc);
                 self.rowid_alias_columns.borrow_mut().remove(&drop_name_lc);
-                self.temp_sqlite_sequence.borrow_mut().remove(&drop_name_lc);
+                self.temp_autoincrement_tables.borrow_mut().remove(&drop_name_lc);
                 // Dropping a TEMP table cascades to TEMP triggers bound to it
                 // (without touching triggers bound to a shadowed main table).
                 self.triggers.borrow_mut().retain(|trigger| {
@@ -91401,7 +91414,11 @@ impl Connection {
         if let Some(view) = self.view_index_for_scope(table_name, PragmaSchemaScope::Unqualified) {
             return Err(self.alter_view_target_error(view, &alter.action));
         }
-        let old_name = table_name.clone();
+        // Sequence rows use the declared spelling even when ALTER uses
+        // a different case to address the TEMP table.
+        let old_name = self.local_dml_target_table(table_name, alter.table.schema.as_deref())
+            .filter(|t| self.temp_table_sql.borrow().contains_key(&t.root_page))
+            .map_or_else(|| table_name.clone(), |t| t.name.clone());
         let targets_main_explicit = alter
             .table
             .schema
@@ -92570,9 +92587,9 @@ impl Connection {
                     .insert(new_key.clone(), flags);
             }
             if alters_temp_table {
-                let mut sequences = self.temp_sqlite_sequence.borrow_mut();
-                if let Some(sequence) = sequences.remove(&old_key) {
-                    sequences.insert(new_key, sequence);
+                if self.temp_autoincrement_tables.borrow_mut().remove(&old_key) {
+                    self.rewrite_temp_sequence_entries(&old_name, Some(new_name))?;
+                    self.temp_autoincrement_tables.borrow_mut().insert(new_key);
                 }
             } else if self.autoincrement_tables.borrow_mut().remove(&old_key) {
                 self.autoincrement_tables
@@ -98646,7 +98663,6 @@ impl Connection {
         let reject_mem = *self.reject_mem_fallback.borrow();
         let page_size = page_size_from_pragma_state(self.pragma_state.borrow().page_size)?;
         let concurrent_session_id = self.ensure_cached_concurrent_session_id()?;
-        let txn = self.active_txn.borrow_mut().take();
         let cookie = *self.schema_cookie.borrow();
         let mut engine = VdbeEngine::new_with_execution_cx(1, &op_cx, page_size);
         engine.set_conflict_topology_domain(Arc::clone(&self.conflict_topology_domain));
@@ -98660,7 +98676,8 @@ impl Connection {
             reject_mem,
             false,
             None,
-        );
+        )?;
+        let txn = self.active_txn.borrow_mut().take();
         self.attach_transaction_to_engine(&mut engine, txn, concurrent_session_id, false);
         let apply_res = engine.apply_staged_replace_write(staged).await;
         let txn_back = engine.take_transaction()?;
@@ -103893,7 +103910,7 @@ impl Connection {
             {
                 continue;
             }
-            let is_autoincrement = self.temp_sqlite_sequence.borrow().contains_key(&table.name.to_ascii_lowercase());
+            let is_autoincrement = self.temp_autoincrement_tables.borrow().contains(&table.name.to_ascii_lowercase());
 
             let table_sql = ddl_cache
                 .get(&table.root_page)
@@ -104105,7 +104122,7 @@ impl Connection {
         DbSnapshot {
             db_version,
             sqlite_sequence_cache: self.sqlite_sequence_cache.borrow().clone(),
-            temp_sqlite_sequence: self.temp_sqlite_sequence.borrow().clone(),
+            temp_autoincrement_tables: self.temp_autoincrement_tables.borrow().clone(),
             schema_cookie: *self.schema_cookie.borrow(),
             schema_generation: self.schema_generation.get(),
             live_vtab_registry_undo_len: self.live_vtab_registry_undo.borrow().len(),
@@ -104211,7 +104228,7 @@ impl Connection {
     fn restore_snapshot_state(&self, snap: &DbSnapshot) {
         self.db.borrow_mut().rollback_to(snap.db_version);
         (*self.sqlite_sequence_cache.borrow_mut()).clone_from(&snap.sqlite_sequence_cache);
-        (*self.temp_sqlite_sequence.borrow_mut()).clone_from(&snap.temp_sqlite_sequence);
+        (*self.temp_autoincrement_tables.borrow_mut()).clone_from(&snap.temp_autoincrement_tables);
         let state = match &snap.schema_state {
             // A statement snapshot without schema state belongs to a statement
             // that could not change the schema metadata: keep the current copy.
@@ -141434,19 +141451,13 @@ impl Connection {
         let reserved_per_page = header.reserved_per_page;
         let change_counter = header.change_counter;
 
-        let schema = self.schema.borrow().clone();
-        let temp_table_names = self.temp_table_names.borrow().clone();
-        let materialized_roots = self.materialized_temp_root_pages.borrow().clone();
-        let rowid_alias_columns = self.rowid_alias_columns.borrow().clone();
+        // The persistent sequence can be parked behind temp.sqlite_sequence.
+        // Reload main roots even when their unqualified name resolves to TEMP.
+        let schema = self.main_table_schema();
         let mut new_db = self.db.borrow().clone();
         let mut new_sqlite_sequence_cache = HashMap::new();
 
         for table in &schema {
-            if temp_table_names.contains(&table.name.to_ascii_lowercase())
-                || materialized_roots.contains(&table.root_page)
-            {
-                continue;
-            }
             if table.root_page <= 0 {
                 continue;
             }
@@ -141465,11 +141476,6 @@ impl Connection {
         }
 
         for table in &schema {
-            if temp_table_names.contains(&table.name.to_ascii_lowercase())
-                || materialized_roots.contains(&table.root_page)
-            {
-                continue;
-            }
             if table.root_page <= 0 {
                 continue;
             }
@@ -141482,9 +141488,7 @@ impl Connection {
                 reserved_per_page,
                 !table.without_rowid,
             );
-            let ipk_col_idx = rowid_alias_columns
-                .get(&table.name.to_ascii_lowercase())
-                .copied();
+            let ipk_col_idx = table.columns.iter().position(|col| col.is_ipk);
 
             if cursor.first(cx).await? {
                 if table.without_rowid {

@@ -3790,7 +3790,9 @@ impl Connection {
         }
 
         if table_name.eq_ignore_ascii_case("sqlite_sequence") {
-            Box::pin(self.refresh_sqlite_sequence_cache()).await?;
+            if !self.targets_temp_table(&insert.table) {
+                Box::pin(self.refresh_sqlite_sequence_cache()).await?;
+            }
         } else if self.is_autoincrement_target(table_name, insert.table.schema.as_deref()) {
             // Only an AUTOINCREMENT table has a high-water to refresh; other
             // tables do not allocate the refresh future.
@@ -4341,8 +4343,12 @@ impl Connection {
         let memdb_stmt_guard = MemDbStatementGuard::enter(&self.db);
         let mut statement_changes = 0usize;
         let mut returning_rows = Vec::new();
+        let autoincrement = self.is_autoincrement_target(&table.name, Some("temp"));
 
         let run_result: Result<()> = async {
+            if autoincrement && incoming_rows.is_empty() {
+                self.write_temp_sequence(&table.name, None)?;
+            }
             for (mut attempted_values, explicit_rowid) in incoming_rows {
                 for (col_idx, col) in table.columns.iter().enumerate() {
                     if col.generated_expr.is_none()
@@ -4354,6 +4360,9 @@ impl Connection {
                         *slot = converted;
                     }
                 }
+                // A handled UPSERT bypasses the INSERT program. Its candidate
+                // rowid still feeds excluded.id and advances sqlite_sequence.
+                let mut attempted_id = None;
                 let mut handled = false;
                 for clause in &bound_insert.upsert {
                     let Some(conflict_rowid) = self
@@ -4369,6 +4378,22 @@ impl Connection {
                     else {
                         continue;
                     };
+                    if autoincrement {
+                        let id = if let Some(id) = explicit_rowid {
+                            id
+                        } else {
+                            let seed = self.autoincrement_sequence(table.root_page, &table.name)?;
+                            self.db
+                                .borrow()
+                                .get_table(table.root_page)
+                                .ok_or_else(|| FrankenError::internal("missing TEMP UPSERT table"))?
+                                .next_autoincrement_rowid(seed)?
+                        };
+                        if let Some(slot) = ipk_idx {
+                            attempted_values[slot] = SqliteValue::Integer(id);
+                        }
+                        attempted_id = Some(id);
+                    }
                     match &clause.action {
                         fsqlite_ast::UpsertAction::Nothing => {
                             handled = true;
@@ -4442,6 +4467,9 @@ impl Connection {
                             break;
                         }
                     }
+                }
+                if let Some(id) = attempted_id {
+                    self.write_temp_sequence(&table.name, Some(id))?;
                 }
                 if !handled {
                     let mut columns: Vec<String> = non_generated_cols

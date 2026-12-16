@@ -1659,6 +1659,24 @@ impl MemTable {
         self.rows.last().map(|row| row.rowid)
     }
 
+    /// Next ordinary rowid, including for implicit writes to temp.sqlite_sequence.
+    pub fn next_available_rowid(&self) -> Result<i64> {
+        self.max_visible_rowid()
+            .unwrap_or(0)
+            .checked_add(1)
+            .or_else(|| self.random_unused_rowid())
+            .ok_or(FrankenError::DatabaseFull)
+    }
+
+    /// AUTOINCREMENT never falls back to a random rowid on overflow.
+    pub fn next_autoincrement_rowid(&self, high_water: i64) -> Result<i64> {
+        self.max_visible_rowid()
+            .unwrap_or(0)
+            .max(high_water)
+            .checked_add(1)
+            .ok_or(FrankenError::DatabaseFull)
+    }
+
     /// bd-6i9c5: a rowid this table does not hold, for an automatic rowid once
     /// it holds 9223372036854775807 (stock's random `OP_NewRowid` search);
     /// `None` when every attempt is taken.
@@ -10960,20 +10978,6 @@ impl MemDatabase {
         }
     }
 
-    fn alloc_rowid(&mut self, root_page: i32) -> i64 {
-        if let Some(table) = self.tables.get_mut(&root_page) {
-            let prev_next_rowid = table.next_rowid;
-            let rowid = table.alloc_rowid();
-            self.push_undo(MemDbUndoOp::BumpRowid {
-                root_page,
-                prev_next_rowid,
-            });
-            rowid
-        } else {
-            1
-        }
-    }
-
     /// Allocate a rowid for concurrent mode (`OP_NewRowid` with `p3 != 0`).
     ///
     /// Unlike the serialized path (counter only), this path derives the next
@@ -19200,30 +19204,34 @@ impl VdbeEngine {
 
     /// Allocate a rowid on a MemDatabase (TEMP) table. bd-nb49a: an ordinary
     /// rowid table takes `max(rowid) + 1` as stock does, so a row discarded by
-    /// OR IGNORE burns nothing and a deleted maximum is reused; AUTOINCREMENT
-    /// keeps the table's monotonic counter, which never reuses a value.
-    fn alloc_mem_rowid(&mut self, root_page: i32, concurrent_mode: bool) -> Result<i64> {
-        let autoincrement = self.autoincrement_seq_by_root_page.contains_key(&root_page);
+    /// OR IGNORE burns nothing and a deleted maximum is reused. AUTOINCREMENT
+    /// also respects the counter in temp.sqlite_sequence.
+    fn alloc_mem_rowid(&mut self, root_page: i32) -> Result<i64> {
+        // The table's next_rowid hint can be stale in either direction
+        // after SQL edits to temp.sqlite_sequence. Keep ignored attempts
+        // in the program high-water until the connection writes it back.
+        if let Some(&seed) = self.autoincrement_seq_by_root_page.get(&root_page) {
+            let high_water = self
+                .autoinc_alloc_high_water_for(root_page)
+                .map_or(seed, |allocated| allocated.max(seed));
+            let rowid = self
+                .db
+                .as_ref()
+                .and_then(|db| db.get_table(root_page))
+                .ok_or_else(|| FrankenError::internal("missing AUTOINCREMENT table"))?
+                .next_autoincrement_rowid(high_water)?;
+            self.record_autoinc_alloc_high_water(root_page, rowid);
+            return Ok(rowid);
+        }
         let Some(db) = self.db.as_mut() else {
             return Ok(1);
         };
-        // bd-6i9c5: once the table holds 9223372036854775807 an automatic
-        // rowid is a random unused one, and AUTOINCREMENT fails SQLITE_FULL.
         if let Some(table) = db.get_table(root_page)
             && table.max_visible_rowid() == Some(i64::MAX)
         {
-            if autoincrement {
-                return Err(FrankenError::DatabaseFull);
-            }
-            return table
-                .random_unused_rowid()
-                .ok_or(FrankenError::DatabaseFull);
+            return table.next_available_rowid();
         }
-        Ok(if autoincrement && !concurrent_mode {
-            db.alloc_rowid(root_page)
-        } else {
-            db.alloc_rowid_concurrent(root_page)
-        })
+        Ok(db.alloc_rowid_concurrent(root_page))
     }
 
     fn storage_cursor_runtime_meta(&self, root_page: i32) -> (RowIdMode, i64) {
@@ -22480,7 +22488,7 @@ impl VdbeEngine {
                         // MemDatabase fallback (Phase 4 in-memory cursors).
                         let root = self.cursors.get(&cursor_id).map(|c| c.root_page);
                         if let Some(root) = root {
-                            self.alloc_mem_rowid(root, concurrent_mode)?
+                            self.alloc_mem_rowid(root)?
                         } else {
                             1
                         }
@@ -22972,6 +22980,11 @@ impl VdbeEngine {
                             // and delete-trigger semantics.
                             let mut mem_replace_victims: Vec<(i64, Vec<SqliteValue>)> = Vec::new();
                             let mem_op_cx = self.derive_execution_cx();
+                            // Explicit IDs bypass NewRowid and also count if
+                            // a subsequent uniqueness check ignores the row.
+                            if self.autoincrement_seq_by_root_page.contains_key(&root) {
+                                self.record_autoinc_alloc_high_water(root, rowid);
+                            }
                             if let Some(db) = self.db.as_mut() {
                                 // Check rowid conflict first.
                                 let rowid_conflict = db
@@ -29265,7 +29278,7 @@ impl VdbeEngine {
                     // TEMP tables deliberately use the direct MemDatabase
                     // cursor backend. Preserve the fused opcode's semantics
                     // there instead of requiring a pager-backed cursor.
-                    let rowid = self.alloc_mem_rowid(root_page, false)?;
+                    let rowid = self.alloc_mem_rowid(root_page)?;
                     let mut rec_buf = self.make_record_lookaside.take_buf();
                     self.serialize_record_from_register_range(
                         first_reg,
@@ -47926,6 +47939,29 @@ mod tests {
                 .unwrap(),
             vec![1]
         );
+    }
+
+    #[test]
+    fn test_memdb_autoincrement_uses_visible_rows_and_statement_seed() {
+        let mut db = MemDatabase::new();
+        let root = db.create_table(1);
+        let table = db.get_table_mut(root).unwrap();
+        assert_eq!(table.next_autoincrement_rowid(-9).unwrap(), 1);
+        table.insert(11, vec![SqliteValue::Null]);
+        assert_eq!(table.next_autoincrement_rowid(4).unwrap(), 12);
+        assert_eq!(table.next_autoincrement_rowid(47).unwrap(), 48);
+        assert_eq!(table.next_available_rowid().unwrap(), 12);
+        assert!(table.delete_by_rowid(11));
+        assert_eq!(table.next_autoincrement_rowid(0).unwrap(), 1);
+        assert!(matches!(
+            table.next_autoincrement_rowid(i64::MAX),
+            Err(FrankenError::DatabaseFull)
+        ));
+        table.insert(i64::MAX, vec![SqliteValue::Null]);
+        assert!(matches!(
+            table.next_autoincrement_rowid(0),
+            Err(FrankenError::DatabaseFull)
+        ));
     }
 
     #[test]
