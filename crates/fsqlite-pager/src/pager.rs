@@ -357,6 +357,7 @@ impl SmallPageReadCache {
     }
 }
 
+use fsqlite_wal::group_commit::{HeaderField, HeaderReads};
 use fsqlite_wal::{
     ConsolidationPhase, FrameSubmission, GLOBAL_CONSOLIDATION_METRICS, GroupCommitConfig,
     GroupCommitConsolidator, PARALLEL_WAL_COMPATIBILITY_SELECTOR, PARALLEL_WAL_FLUSH_SCENARIO_ID,
@@ -10564,6 +10565,10 @@ struct DurableDbSizeFloor {
     /// Number of frames before the uninterrupted suffix of this process's
     /// publications. Only usable at this exact header under WAL WRITE.
     local_base: u64,
+    /// A header-less WAL has a distinct temporary generation per handle.
+    /// Remember the empty index header vouched for by the first local
+    /// append, so another pinned reader can prove it saw that same start.
+    local_empty_header: Option<fsqlite_wal::wal_index::WalIndexHdr>,
 }
 
 impl DurableDbSizeFloor {
@@ -10580,10 +10585,16 @@ impl DurableDbSizeFloor {
         &self,
         snapshot: TransactionConflictSnapshot,
         latest: traits::WalPublicationSnapshot,
+        pinned_empty_header: Option<fsqlite_wal::wal_index::WalIndexHdr>,
     ) -> bool {
         let begin = snapshot.last_commit_frame.map_or(0, |n| n.saturating_add(1));
         let end = latest.last_commit_frame.map_or(0, |n| n.saturating_add(1));
-        snapshot.generation == latest.generation
+        let same_start = begin == 0
+            && snapshot.commit_count == 0
+            && self.local_empty_header.is_some_and(|header| {
+                header.mx_frame == 0 && Some(header) == pinned_empty_header
+            });
+        (snapshot.generation == latest.generation || same_start)
             && u64::try_from(end) == Ok(u64::from(self.shm_header.mx_frame))
             && begin <= end
             && u64::try_from(begin).is_ok_and(|n| n >= self.local_base)
@@ -10726,6 +10737,7 @@ struct OwnFlushPublication {
     last_frame_written: u64,
     /// The WAL frame count preceding the uninterrupted local suffix.
     local_base: u64,
+    local_empty_header: Option<fsqlite_wal::wal_index::WalIndexHdr>,
     /// The database size that marker and its certificate carry.
     certified_db_size: u32,
     /// The flush's certificate, when it is known to authorize its interval.
@@ -10829,6 +10841,7 @@ async fn carry_refresh_state_past_own_flush<F: VfsFile>(
             db_size: flush.certified_db_size,
             certificate: flush.seed_certificate,
             local_base: flush.local_base,
+            local_empty_header: flush.local_empty_header,
         });
     let shared_floor = inner
         .durable_db_size_floor
@@ -14244,12 +14257,32 @@ fn partition_eof_alias_conflicts(
     (non_eof, pure_eof)
 }
 
+/// Opening a cursor reads page one for its layout. Changes to the change
+/// counter, page count and freelist (24..40), application metadata (60..64,
+/// 68..72) and writer stamps (92..100) leave that read valid. Keep the
+/// schema cookie, format, encoding and entire sqlite_schema b-tree exact.
+fn page_one_layout_unchanged(snapshot: &[u8], durable: &[u8]) -> bool {
+    snapshot.len() == durable.len()
+        && snapshot.len() >= DATABASE_HEADER_SIZE
+        && snapshot[..24] == durable[..24]
+        && snapshot[40..60] == durable[40..60]
+        && snapshot[64..68] == durable[64..68]
+        && snapshot[72..92] == durable[72..92]
+        && snapshot[DATABASE_HEADER_SIZE..] == durable[DATABASE_HEADER_SIZE..]
+}
+
 fn synthetic_page_one_compatible_with_durable(synth: &[u8], durable: &[u8]) -> bool {
-    synth.len() == durable.len()
-        && synth.len() >= DATABASE_HEADER_SIZE
-        && synth[0..24] == durable[0..24]
-        && synth[40..92] == durable[40..92]
-        && synth[100..] == durable[100..]
+    page_one_layout_unchanged(synth, durable)
+        && synth[60..64] == durable[60..64]
+        && synth[68..72] == durable[68..72]
+}
+
+fn page_one_reads_unchanged(snapshot: &[u8], durable: &[u8], reads: HeaderReads) -> bool {
+    page_one_layout_unchanged(snapshot, durable)
+        && (!reads.contains(HeaderField::PageCount) || snapshot[28..32] == durable[28..32])
+        && (!reads.contains(HeaderField::FreelistCount) || snapshot[36..40] == durable[36..40])
+        && (!reads.contains(HeaderField::UserVersion) || snapshot[60..64] == durable[60..64])
+        && (!reads.contains(HeaderField::ApplicationId) || snapshot[68..72] == durable[68..72])
 }
 
 fn restamp_synthetic_page_one(durable_p1: &[u8], new_final_db_size: u32) -> Vec<u8> {
@@ -15732,6 +15765,52 @@ fn table_interior_child_for_key(page_no: PageNumber, image: &[u8], key: i64) -> 
     )
 }
 
+/// A rowid table interior holds only routing data. A peer can grow the
+/// right edge without changing any route used by an earlier leaf update.
+/// Require an unchanged prefix of (child, inclusive upper bound) pairs
+/// covering every child we visited. In particular, a seek past the last
+/// key observes the old right child even when quick balance leaves its
+/// bytes untouched. Index interiors carry actual keys and never qualify.
+fn table_growth_preserves_read_routes(
+    batch: &TransactionFrameBatch,
+    parent: PageNumber,
+    snapshot: &[u8],
+    durable: &[u8],
+) -> bool {
+    if !batch.route_watch_complete || parent == PageNumber::ONE || snapshot.len() != durable.len() {
+        return false;
+    }
+    let (Some((old, right)), Some((new, new_right))) = (
+        table_interior_cells(parent, snapshot),
+        table_interior_cells(parent, durable),
+    ) else {
+        return false;
+    };
+    if new.len() <= old.len()
+        || !old.windows(2).all(|pair| pair[0].1 < pair[1].1)
+        || !new.windows(2).all(|pair| pair[0].1 < pair[1].1)
+    {
+        return false;
+    }
+    let shared = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let visited = |child| {
+        batch.serializable_reads.binary_search(&child).is_ok()
+            || batch.conflict_pages.contains(&child)
+            || batch.route_watch_pages.binary_search(&child).is_ok()
+    };
+    // Keep all changed subtrees outside the read and write sets, and
+    // require a written child whose route the flusher will recheck.
+    !visited(right)
+        && !visited(new_right)
+        && !old[shared..].iter().chain(&new[shared..]).any(|&(child, _)| visited(child))
+        && old[..shared].iter().any(|&(child, _)| {
+            batch.conflict_pages.contains(&child)
+                && batch.frames.iter().any(|frame| {
+                    frame.page_number == child && frame.page_data.as_bytes().first() == Some(&0x0D)
+                })
+        })
+}
+
 /// bd-1epn5, bd-p9wzl: what the flusher verifies for a page a batch writes
 /// whose snapshot parent another writer committed after the batch's
 /// snapshot. A peer moves a page's keys without writing the page only by
@@ -16001,18 +16080,39 @@ async fn conflicting_pages_since_batch_snapshots(
         let validate_reads = !batch.serializable_reads.is_empty()
             && !preflighted_latest.is_some_and(|latest| {
                 gate_floor.is_some_and(|floor| {
-                    floor.covers_reads_since(snapshot, latest)
+                    // A different batch must never borrow the flusher's
+                    // native read binding. Check the exact original pin.
+                    let pinned = if snapshot.generation != latest.generation
+                        && snapshot.last_commit_frame.is_none()
+                        && wal.pinned_read_snapshot().is_some_and(|pin| {
+                            pin.generation == snapshot.generation
+                                && pin.last_commit_frame == snapshot.last_commit_frame
+                                && pin.commit_count == snapshot.commit_count
+                        })
+                    {
+                        wal.native_read_binding().map(|binding| binding.header())
+                    } else {
+                        None
+                    };
+                    floor.covers_reads_since(snapshot, latest, pinned)
                         && wal.native_header_under_append_gate() == Some(floor.shm_header)
                 })
             });
+        // Header PRAGMAs can read connection state outside the local SSI graph.
         let mut combined_candidates = TransactionBatchPageNumbers::new();
-        let candidates: &[u32] = if batch.route_watch_pages.is_empty() && !validate_reads {
+        let validate_header = !batch.header_reads.is_empty();
+        let candidates: &[u32] = if batch.route_watch_pages.is_empty()
+            && !validate_reads
+            && !validate_header
+        {
             batch.conflict_pages.as_slice()
         } else {
             combined_candidates.extend_from_slice(&batch.conflict_pages);
             combined_candidates.extend_from_slice(&batch.route_watch_pages);
             if validate_reads {
                 combined_candidates.extend_from_slice(&batch.serializable_reads);
+            } else if validate_header {
+                combined_candidates.push(1);
             }
             combined_candidates.as_slice()
         };
@@ -16028,7 +16128,32 @@ async fn conflicting_pages_since_batch_snapshots(
         for page in batch_conflicts {
             // A read is neither a re-routable write nor a fresh allocation.
             // An interior node can be both a routing and a read witness.
-            if validate_reads && batch.serializable_reads.binary_search(&page).is_ok() {
+            if (page == 1 && validate_header)
+                || (validate_reads && batch.serializable_reads.binary_search(&page).is_ok())
+            {
+                // bd-ajq1d: only the snapshot image can vouch for the read.
+                // A synthetic header may already include a peer's changes.
+                let watches_route = batch.route_watch_pages.binary_search(&page).is_ok();
+                if (page == 1 || watches_route)
+                    && !batch.conflict_pages.contains(&page)
+                    && let Some(baseline) = batch
+                        .conflict_page_baselines
+                        .iter()
+                        .find(|b| b.page_number == page)
+                    && let Some(latest) = wal.read_page_at_appended_tail(cx, page).await?
+                {
+                    let original = baseline.page.as_bytes();
+                    if page == 1 && page_one_reads_unchanged(original, &latest, batch.header_reads) {
+                        continue;
+                    }
+                    if watches_route
+                        && let Some(parent) = PageNumber::new(page)
+                        && table_growth_preserves_read_routes(batch, parent, original, &latest)
+                    {
+                        changed_watch_pages.push(page);
+                        continue;
+                    }
+                }
                 return Err(busy_snapshot_on_pages(&[page]));
             }
             if !batch.conflict_pages.contains(&page)
@@ -21133,6 +21258,7 @@ where
             tx.whole_image_reserved_per_page = None;
             tx.wal_conflict_snapshot = state.wal_conflict_snapshot;
             tx.serializable_reads.clear();
+            tx.header_reads = HeaderReads::default();
             tx.wal_snapshot_page_index = state.wal_snapshot_page_index;
             tx.snapshot_reader_lifetime.get_mut().take();
             tx.published_visible_commit_seq
@@ -21214,6 +21340,7 @@ where
             whole_image_reserved_per_page: None,
             wal_conflict_snapshot: state.wal_conflict_snapshot,
             serializable_reads: TransactionBatchPageNumbers::new(),
+            header_reads: HeaderReads::default(),
             wal_snapshot_page_index: state.wal_snapshot_page_index,
             snapshot_reader_lifetime: RefCell::new(None),
             published_visible_commit_seq: Cell::new(state.bound_visible_commit_seq),
@@ -30725,6 +30852,8 @@ where
     wal_conflict_snapshot: Option<traits::WalPublicationSnapshot>,
     /// The concurrent session's read dependencies for the WAL append gate.
     serializable_reads: TransactionBatchPageNumbers,
+    /// Retain across Busy retries and savepoint rollbacks, like a read witness.
+    pub(crate) header_reads: HeaderReads,
     /// bd-ci4kt: the complete page index of the WAL snapshot this transaction
     /// pinned at BEGIN (`None` when it pinned none, or the index is partial).
     /// A page-cache miss on a page it lacks is a pinned-lookup miss, read from
@@ -31030,6 +31159,7 @@ where
         }
         self.wal_conflict_snapshot = None;
         self.serializable_reads = TransactionBatchPageNumbers::new();
+        self.header_reads = HeaderReads::default();
         self.wal_snapshot_page_index = None;
         self.page_space_edits = None;
         self.vacuum_override_freelist = None;
@@ -31786,6 +31916,7 @@ where
     /// A successful retained commit begins a new logical snapshot. Failed
     /// commits, savepoint rollback and cache invalidation must not call this.
     fn reset_transaction_read_cache_budget(&mut self) {
+        self.header_reads = HeaderReads::default();
         self.txn_read_cache_page_budget = self.cache.cache_page_budget().min(self.pool.capacity());
         self.txn_read_cache_incomplete.set(false);
     }
@@ -32844,6 +32975,7 @@ where
         }
         self.serializable_reads.extend(
             pages
+                .chain((!self.header_reads.is_empty()).then_some(PageNumber::ONE))
                 .filter(|page| !self.write_set.contains_key(page))
                 .map(PageNumber::get),
         );
@@ -34337,6 +34469,7 @@ where
             TransactionBatchConflictBaselines::new(),
             TransactionBatchPageNumbers::new(),
             &[],
+            HeaderReads::default(),
             false,
             None,
             false,
@@ -34381,6 +34514,7 @@ where
         // not write, and whether its read cache kept every page it read.
         route_watch_pages: TransactionBatchPageNumbers,
         serializable_reads: &[u32],
+        header_reads: HeaderReads,
         route_watch_complete: bool,
         explicit_db_size_shrink: Option<u32>,
         // bd-kvfbb: true when this commit publishes a complete validated
@@ -34570,6 +34704,9 @@ where
         );
         batch.route_watch_pages = route_watch_pages;
         batch.serializable_reads.extend_from_slice(serializable_reads);
+        if serializable_reads.first() == Some(&1) {
+            batch.header_reads = header_reads;
+        }
         batch.route_watch_complete = route_watch_complete;
         // bd-emim5 (b) step 2: the batch's own conditions for renumbering its
         // fresh pages at the flusher. No freelist publication, freed or
@@ -35624,6 +35761,7 @@ where
                 let mut frames_written_end: u64 = 0;
                 let mut own_first_append: Option<(WalGenerationIdentity, WalGenerationIdentity)> =
                     None;
+                let mut local_empty_header = None;
                 let mut fsync_seq: u64 = 0;
                 let mut retry_attempt = 0_u32;
                 // bd-reality-check-1022-llk6g.5.7: while this flush waits for
@@ -36602,6 +36740,15 @@ where
                                 } else {
                                     None
                                 };
+                                // Only an uninterrupted sequence of local
+                                // publications can carry that proof forward.
+                                local_empty_header = if frames_written_start == 1 {
+                                    own_first_append
+                                        .and_then(|_| wal.native_read_binding())
+                                        .map(|binding| binding.header())
+                                } else {
+                                    own_publication.and_then(|floor| floor.local_empty_header)
+                                };
                                 frames_written_end = frames_written_start
                                     .checked_add(
                                         u64::try_from(frame_count)
@@ -37108,6 +37255,9 @@ where
                                             own_publication,
                                             frames_written_start.saturating_sub(1),
                                         ),
+                                        local_empty_header: local_empty_header.filter(|_| {
+                                            frames_written_start != 1 || wal_empty_before_flush
+                                        }),
                                         certified_db_size: final_db_size,
                                         seed_certificate: (certificate_is_in_sidecar
                                             && appended_frames_are_digested)
@@ -39005,6 +39155,7 @@ where
                             db_size: wal_current_db_size,
                             certificate: seed_certificate,
                             local_base: remembered_floor.local_base,
+                            local_empty_header: remembered_floor.local_empty_header,
                         });
                     if let Some(previous) = signature_before_publish
                         && visible_commit_seq == previous.commit_seq.next()
@@ -41522,6 +41673,7 @@ where
                     cross_process_conflict_page_baselines,
                     route_watch_pages,
                     &self.serializable_reads,
+                    self.header_reads,
                     !self.txn_read_cache_incomplete.get(),
                     truncated_db_size,
                     self.whole_image_replace,
@@ -42545,6 +42697,7 @@ where
                         cross_process_conflict_page_baselines,
                         route_watch_pages,
                         &self.serializable_reads,
+                        self.header_reads,
                         !self.txn_read_cache_incomplete.get(),
                         truncated_db_size,
                         false,
@@ -61938,11 +62091,12 @@ mod tests {
         let latest = mock_wal_publication_snapshot(&[(3, vec![], 6), (4, vec![], 6)]);
         let mut header = fsqlite_wal::wal_index::WalIndexHdr::from_bytes(&[0; 48]).unwrap();
         header.mx_frame = 2;
-        let floor = DurableDbSizeFloor {
+        let mut floor = DurableDbSizeFloor {
             shm_header: header,
             db_size: 6,
             certificate: None,
             local_base: 1,
+            local_empty_header: None,
         };
         let mut snapshot = TransactionConflictSnapshot {
             generation: latest.generation,
@@ -61950,18 +62104,91 @@ mod tests {
             commit_count: 1,
             snapshot_db_size: 6,
         };
-        assert!(floor.covers_reads_since(snapshot, latest));
+        assert!(floor.covers_reads_since(snapshot, latest, None));
         snapshot.generation.checkpoint_seq += 1;
-        assert!(!floor.covers_reads_since(snapshot, latest));
+        assert!(!floor.covers_reads_since(snapshot, latest, None));
         snapshot.generation = latest.generation;
         snapshot.last_commit_frame = None;
         snapshot.commit_count = 0;
-        assert!(!floor.covers_reads_since(snapshot, latest));
+        assert!(!floor.covers_reads_since(snapshot, latest, None));
         // A third local frame can carry coverage forward. A gap (or a
         // header mismatch that discarded the floor) must break the chain.
         assert_eq!(DurableDbSizeFloor::next_local_base(Some(&floor), 2), 1);
         assert_eq!(DurableDbSizeFloor::next_local_base(Some(&floor), 3), 3);
         assert_eq!(DurableDbSizeFloor::next_local_base(None, 2), 2);
+        snapshot.generation.checkpoint_seq += 1;
+        let mut empty = header;
+        empty.mx_frame = 0;
+        floor.local_empty_header = Some(empty);
+        assert!(!floor.covers_reads_since(snapshot, latest, Some(empty)));
+        floor.local_base = 0;
+        assert!(!floor.covers_reads_since(snapshot, latest, None));
+        assert!(floor.covers_reads_since(snapshot, latest, Some(empty)));
+        empty.i_change += 1;
+        assert!(!floor.covers_reads_since(snapshot, latest, Some(empty)));
+        empty.mx_frame = 1;
+        floor.local_empty_header = Some(empty);
+        assert!(!floor.covers_reads_since(snapshot, latest, Some(empty)));
+    }
+
+    #[test]
+    fn serializable_reads_distinguish_layout_and_individual_header_values() {
+        let snapshot = vec![0_u8; 512];
+        let mut latest = snapshot.clone();
+        let mut reads = HeaderReads::default();
+        assert!(!page_one_reads_unchanged(&[], &[], reads));
+        assert!(!page_one_reads_unchanged(&snapshot, &latest[..100], reads));
+        // Move each byte independently, including both sides of every boundary.
+        for offset in 0..snapshot.len() {
+            latest[offset] = 1;
+            let metadata = matches!(offset, 24..=39 | 60..=63 | 68..=71 | 92..=99);
+            assert_eq!(page_one_reads_unchanged(&snapshot, &latest, reads), metadata, "{offset}");
+            latest[offset] = 0;
+        }
+        for (field, offset) in [
+            (HeaderField::PageCount, 28),
+            (HeaderField::FreelistCount, 36),
+            (HeaderField::UserVersion, 60),
+            (HeaderField::ApplicationId, 68),
+        ] {
+            latest[offset] = 1;
+            assert!(page_one_reads_unchanged(&snapshot, &latest, reads));
+            reads.record(field);
+            assert!(!page_one_reads_unchanged(&snapshot, &latest, reads));
+            latest[offset] = 0;
+        }
+        // Reading later fields must not forget the first dependency.
+        latest[31] = 1;
+        assert!(!page_one_reads_unchanged(&snapshot, &latest, reads));
+    }
+
+    #[test]
+    fn serializable_reads_allow_only_growth_beyond_observed_table_routes() {
+        let parent = PageNumber::new(2).unwrap();
+        let left = PageNumber::new(3).unwrap();
+        let right = PageNumber::new(4).unwrap();
+        let fresh = PageNumber::new(5).unwrap();
+        let before = bd_1epn5_table_interior(&[(left, 10)], right);
+        let grown = bd_1epn5_table_interior(&[(left, 10), (right, 30)], fresh);
+        let mut batch = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: left.get(),
+            page_data: bd_1epn5_table_leaf(&[1, 2]).into(),
+            db_size_if_commit: 4,
+        }]);
+        batch.conflict_pages.push(left.get());
+        batch.serializable_reads.push(parent.get());
+        batch.route_watch_pages.push(parent.get());
+        let preserves = |batch: &TransactionFrameBatch, image: &[u8]| {
+            table_growth_preserves_read_routes(batch, parent, &before, image)
+        };
+        assert!(!preserves(&batch, &grown), "incomplete cache");
+        batch.route_watch_complete = true;
+        assert!(preserves(&batch, &grown));
+        assert!(!preserves(&batch, &bd_1epn5_table_interior(&[(left, 9), (right, 30)], fresh)));
+        assert!(!preserves(&batch, &bd_p9wzl_index_interior(&[left, right], fresh)));
+        assert!(!preserves(&batch, &grown[..16]));
+        batch.serializable_reads.push(right.get());
+        assert!(!preserves(&batch, &grown), "a seek beyond the old last key");
     }
 
     #[test]

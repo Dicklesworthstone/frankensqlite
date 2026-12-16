@@ -1107,6 +1107,23 @@ impl ConcurrentHandle {
         &self.read_set
     }
 
+    /// Physical dependencies for WAL validation. Local SSI indexes a cell
+    /// by tree root and logical key. Another process publishes only pages,
+    /// so retain the leaf a seek reached, including an unsuccessful seek.
+    /// The pager removes staged writes and deduplicates before publication.
+    pub fn wal_read_pages(&self) -> impl Iterator<Item = PageNumber> + '_ {
+        let leaves = self.read_index.values().flatten().filter_map(|key| {
+            if let WitnessKey::Cell { leaf_page, .. } = key
+                && !self.read_set.contains(leaf_page)
+                && !self.reads_private_eof_page(*leaf_page)
+            {
+                return Some(*leaf_page);
+            }
+            None
+        });
+        self.read_set.iter().copied().chain(leaves)
+    }
+
     /// Returns the number of pages in the read set.
     #[must_use]
     pub fn read_set_len(&self) -> usize {
@@ -10465,6 +10482,15 @@ mod tests {
             handle.read_set().contains(&test_page(3)),
             "a cell witness names its b-tree's root and key, and is kept"
         );
+        handle.record_read_witness(WitnessKey::Cell {
+            btree_root: test_page(3),
+            leaf_page: test_page(8),
+            tag: 11,
+        });
+        let mut physical = handle.wal_read_pages().collect::<Vec<_>>();
+        physical.sort_unstable();
+        assert_eq!(physical, [test_page(3), test_page(6), test_page(8)]);
+        assert!(!handle.read_set().contains(&test_page(8)));
     }
 
     /// bd-i0tn6: a classic write skew whose reads and writes happen after an

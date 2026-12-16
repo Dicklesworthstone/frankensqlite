@@ -22,10 +22,9 @@
 //!    on separate tables where one frees pages and the peer reuses durable
 //!    freelist pages in the same window commit first time in both commit
 //!    orders, with stock `integrity_check == "ok"` and exact page accounting.
-//! 3. `bd_yh9gm_schema_change_on_page_one_survives_concurrent_peer_delete`: a
-//!    concurrent `CREATE TABLE` (direct page-1 write) followed by a peer
-//!    `DELETE` (commit-planned synthetic page 1) preserves both the new schema
-//!    entry and the reconciled freelist.
+//! 3. `bd_yh9gm_page_one_peer_writes_survive_concurrent_peer_delete`: an
+//!    independent delete preserves peer header values. Peer DDL invalidates
+//!    the delete's schema snapshot and must survive the refused commit.
 //! 4. `bd_yh9gm_freed_btree_page_conflict_and_double_reuse_stay_refused`:
 //!    negative cases proving that (a) updating a row on a leaf a peer freed is
 //!    still refused and (b) reusing the exact same durable freelist page is
@@ -56,7 +55,6 @@ use std::time::{Duration, Instant};
 
 use fsqlite_core::connection::Connection;
 use fsqlite_error::FrankenError;
-use fsqlite_types::value::SqliteValue;
 use rusqlite::OpenFlags;
 
 const PAD: usize = 220;
@@ -92,10 +90,10 @@ fn assert_wal_headerless(db: &Path, context: &str) {
 
 async fn scalar_frank(conn: &Connection, sql: &str) -> i64 {
     let rows = conn.query(sql).await.expect("scalar query");
-    match rows[0].values()[0] {
-        SqliteValue::Integer(v) => v,
-        ref other => panic!("expected integer from `{sql}`, got {other:?}"),
-    }
+    assert_eq!(rows.len(), 1, "expected one row from {sql}");
+    let values = rows[0].values();
+    assert_eq!(values.len(), 1, "expected one column from {sql}");
+    values[0].as_integer().expect("expected an integer scalar")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -743,6 +741,172 @@ fn bd_yh9gm_page_one_peer_writes_survive_concurrent_peer_delete() {
                 .query_row("SELECT v FROM peer_added WHERE k = 42", [], |r| r.get(0))
                 .expect("peer_added table and row must survive");
             assert_eq!(survived, "must_survive");
+        }
+    });
+}
+
+#[test]
+fn bd_ajq1d_stock_header_changes_respect_the_deleters_read_set() {
+    asupersync::test_utils::run_test(|| async {
+        // Stock publishes no local SSI edges. Pair identical peer writes
+        // with different reads, then change sqlite_schema alone.
+        for (read, peer_sql, verify_sql, expected, may_commit) in [
+            (None, "PRAGMA user_version=42", "PRAGMA user_version", 42, true),
+            (
+                Some("PRAGMA user_version"),
+                "PRAGMA user_version=42",
+                "PRAGMA user_version",
+                42,
+                false,
+            ),
+            (
+                Some("SELECT application_id FROM pragma_application_id"),
+                "PRAGMA application_id=42",
+                "PRAGMA application_id",
+                42,
+                false,
+            ),
+            (
+                Some("PRAGMA page_count"),
+                "DELETE FROM t1 WHERE id > 42",
+                "SELECT count(*) FROM t1",
+                42,
+                true,
+            ),
+            (
+                Some("PRAGMA freelist_count"),
+                "DELETE FROM t1 WHERE id > 42",
+                "SELECT count(*) FROM t1",
+                42,
+                false,
+            ),
+            (
+                Some("PRAGMA page_count"),
+                "INSERT INTO t1 VALUES(1001, zeroblob(20000))",
+                "SELECT length(pad) FROM t1 WHERE id=1001",
+                20000,
+                false,
+            ),
+            (
+                Some("PRAGMA page_count(13)"),
+                "INSERT INTO t1 VALUES(1001, zeroblob(20000))",
+                "SELECT length(pad) FROM t1 WHERE id=1001",
+                20000,
+                false,
+            ),
+            (
+                Some("PRAGMA main.freelist_count=10"),
+                "DELETE FROM t1 WHERE id > 42",
+                "SELECT count(*) FROM t1",
+                42,
+                false,
+            ),
+            (
+                None,
+                "CREATE VIEW peer_view AS SELECT 42 AS v",
+                "SELECT v FROM peer_view",
+                42,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = dir.path().join("stock_header.db");
+            seed_db_stock(&db, 2, false);
+            let writer = open_frank(&db).await;
+            let stock = rusqlite::Connection::open(&db).expect("stock peer");
+            writer.execute("BEGIN CONCURRENT").await.expect("begin");
+            if let Some(sql) = read {
+                let known: i64 = stock.query_row(sql, [], |r| r.get(0)).expect("initial value");
+                assert_eq!(scalar_frank(&writer, sql).await, known, "{sql}");
+            }
+            writer
+                .execute("DELETE FROM t0 WHERE id > 10")
+                .await
+                .expect("delete");
+            stock.execute_batch(peer_sql).expect("publish peer change");
+            let outcome = writer.execute("COMMIT").await;
+            if may_commit {
+                outcome.expect("implicit layout read should commute");
+            } else {
+                let err = outcome.expect_err("stale read must prevent publication");
+                assert_eq!(refused_pages_of(&err), [1], "{read:?}, {peer_sql}: {err:?}");
+                let _ = writer.execute("ROLLBACK").await;
+            }
+            writer.close().await.expect("close writer");
+            let observed: i64 = stock
+                .query_row(verify_sql, [], |r| r.get(0))
+                .expect("peer value");
+            assert_eq!(observed, expected, "{peer_sql}");
+            let count: i64 = stock
+                .query_row("SELECT count(*) FROM t0", [], |r| r.get(0))
+                .expect("rows");
+            assert_eq!(count, if may_commit { 10 } else { INITIAL_ROWS_PER_TABLE });
+            drop(stock);
+            assert_stock_clean_and_accounted(&db, peer_sql);
+        }
+    });
+}
+
+#[test]
+fn bd_ajq1d_disjoint_leaf_writes_respect_point_and_empty_range_reads() {
+    asupersync::test_utils::run_test(|| async {
+        for (read, append, may_commit) in [
+            (None, true, true),
+            (Some("SELECT count(*) FROM t WHERE id>2"), true, false),
+            (Some("SELECT v FROM t WHERE id=1"), false, true),
+            (Some("SELECT v FROM t WHERE id=2"), false, false),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = dir.path().join("right_edge.db");
+            let stock = rusqlite::Connection::open(&db).expect("stock seed");
+            stock
+                .execute_batch(
+                    "PRAGMA page_size=4096; PRAGMA journal_mode=WAL;
+                     CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, pad BLOB);
+                     INSERT INTO t VALUES (1,0,zeroblob(3000)), (2,0,zeroblob(3000));",
+                )
+                .expect("one row per leaf");
+            let leaves = || {
+                stock
+                    .query_row(
+                        "SELECT count(*) FROM dbstat WHERE name='t' AND pagetype='leaf'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .expect("stock leaf count")
+            };
+            assert_eq!(leaves(), 2);
+            let writer = open_frank(&db).await;
+            writer.execute("BEGIN CONCURRENT").await.expect("begin");
+            if let Some(sql) = read {
+                assert_eq!(scalar_frank(&writer, sql).await, 0, "{sql}");
+            }
+            writer.execute("UPDATE t SET v=1 WHERE id=1").await.expect("left leaf");
+            if append {
+                stock
+                    .execute_batch("INSERT INTO t VALUES (3,0,zeroblob(3000))")
+                    .expect("append a new right leaf");
+            } else {
+                stock.execute_batch("UPDATE t SET v=9 WHERE id=2").expect("right leaf");
+            }
+            assert_eq!(leaves(), if append { 3 } else { 2 });
+            let outcome = writer.execute("COMMIT").await;
+            if may_commit {
+                outcome.expect("the route to the left leaf is unchanged");
+            } else {
+                let err = outcome.expect_err("the peer changed an observed key or gap");
+                assert!(!refused_pages_of(&err).is_empty(), "{read:?}: {err:?}");
+                let _ = writer.execute("ROLLBACK").await;
+            }
+            writer.close().await.expect("close writer");
+            let rows: String = stock
+                .query_row("SELECT group_concat(v ORDER BY id) FROM t", [], |r| r.get(0))
+                .expect("ordered stock rows");
+            let left = i64::from(may_commit);
+            let suffix = if append { "0,0" } else { "9" };
+            assert_eq!(rows, format!("{left},{suffix}"), "{read:?}");
+            drop(stock);
+            assert_stock_clean_and_accounted(&db, "disjoint leaves");
         }
     });
 }

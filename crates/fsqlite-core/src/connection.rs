@@ -105098,7 +105098,7 @@ impl Connection {
             if handle.serializable()
                 && let Some(txn) = wal_txn
             {
-                txn.set_wal_serializable_reads(handle.read_set().iter().copied());
+                txn.set_wal_serializable_reads(handle.wal_read_pages());
             }
             handle.serializable()
         });
@@ -110987,6 +110987,22 @@ impl Connection {
         }
         let pragma = qualified.as_ref().unwrap_or(pragma);
         let result_columns = pragma_result_columns(pragma);
+        // These values can come from connection state without a VDBE page
+        // read. A later write may depend on the value returned to SQL.
+        // Both count PRAGMAs ignore arguments and still return a value.
+        use fsqlite_wal::group_commit::HeaderField;
+        let header_read = match pragma_name.as_str() {
+            "user_version" if pragma.value.is_none() => Some(HeaderField::UserVersion),
+            "application_id" if pragma.value.is_none() => Some(HeaderField::ApplicationId),
+            "page_count" => Some(HeaderField::PageCount),
+            "freelist_count" => Some(HeaderField::FreelistCount),
+            _ => None,
+        };
+        if let Some(field) = header_read
+            && let Some(txn) = self.active_txn.borrow_mut().as_mut()
+        {
+            txn.record_header_read(field);
+        }
         // First try connection-level knobs (journal_mode, synchronous, etc.).
         let pragma_schema = pragma
             .name

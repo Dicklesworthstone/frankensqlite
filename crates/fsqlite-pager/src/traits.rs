@@ -2842,6 +2842,22 @@ impl std::fmt::Debug for TransactionKind {
 }
 
 impl TransactionKind {
+    /// Record an SQL dependency on mutable file header values. The
+    /// serializable policy captured at BEGIN decides whether to validate it.
+    pub fn record_header_read(&mut self, field: fsqlite_wal::group_commit::HeaderField) {
+        match self {
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(txn) => txn.header_reads.record(field),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(txn) => txn.header_reads.record(field),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(txn) => txn.header_reads.record(field),
+            Self::Memory(_) | Self::Native(_) | Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => {
+                let _ = field;
+            }
+        }
+    }
+
     /// Supply the concurrent session's BEGIN-policy read set at commit.
     /// Only file-backed compatibility WAL transactions need this second
     /// check, since the in-process SSI registry cannot see other processes.

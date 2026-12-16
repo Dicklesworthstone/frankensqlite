@@ -167,6 +167,35 @@ pub type TransactionBatchFrames = smallvec::SmallVec<[FrameSubmission; 1]>;
 /// Stack-backed conflict/watch page list on [`TransactionFrameBatch`] (`bd-ih8ak` Lever 5 v7).
 pub type TransactionBatchPageNumbers = smallvec::SmallVec<[u32; 4]>;
 
+/// Mutable header values that SQL can observe independently of the schema.
+#[derive(Clone, Copy, Debug)]
+pub enum HeaderField {
+    PageCount,
+    FreelistCount,
+    UserVersion,
+    ApplicationId,
+}
+
+/// Header dependencies of a single transaction, retained across commit retries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeaderReads(u8);
+
+impl HeaderReads {
+    pub const fn record(&mut self, field: HeaderField) {
+        self.0 |= 1 << field as u8;
+    }
+
+    #[must_use]
+    pub const fn contains(self, field: HeaderField) -> bool {
+        self.0 & (1 << field as u8) != 0
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// Stack-backed conflict baseline list on [`TransactionFrameBatch`] (`bd-ih8ak` Lever 5 v7).
 pub type TransactionBatchConflictBaselines =
     smallvec::SmallVec<[TransactionConflictPageBaseline; 2]>;
@@ -270,6 +299,8 @@ pub struct TransactionFrameBatch {
     /// registry cannot account for the intervening history. Never write
     /// intent, even when two batches read the same page.
     pub serializable_reads: TransactionBatchPageNumbers,
+    /// Fields observed by SQL in addition to the implicit layout read.
+    pub header_reads: HeaderReads,
     /// Whether the submitting transaction's read cache kept every page it
     /// read. Only then do `route_watch_pages` reach each tree's root, so a
     /// route can be derived again from the top; otherwise a changed watch
@@ -381,6 +412,7 @@ impl TransactionFrameBatch {
             reserved_per_page: 0,
             route_watch_pages: TransactionBatchPageNumbers::new(),
             serializable_reads: TransactionBatchPageNumbers::new(),
+            header_reads: HeaderReads::default(),
             route_watch_complete: false,
             explicit_db_size_shrink: None,
             whole_image_replace: false,
