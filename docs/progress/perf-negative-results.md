@@ -94,6 +94,89 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-16 - KEPT (bd-p4fvy: an appender whose last certificate a sibling followed probes the process's newest tail instead of re-scanning the sidecar; 2 writers -3.8 syscalls and -8.6% CPU per txn, +6.5% txn/s; 1 writer +0.40% instructions; stock 3.54.1 live)
+
+- Target: `certificate_append_boundary` / `try_prepare_certificate_append_sync` probe the descriptor's own last
+  certificate record (one pread of its length + 1). When a sibling connection appended after it, the probe read
+  one byte past it and failed, so `prepare_certificate_sidecar_for_append` scanned: fstat + footer pread +
+  record pread + decode. At 2 writers that was every commit.
+- Change: every appender records its record bytes and end offset, per generation, in the process-wide slot
+  beside bd-jm7q9's authorized records; the boundary checks probe that newest tail first (same probe: exact
+  bytes, then EOF), then their own, then scan. Trust is unchanged: the probe reads the file, so a tail another
+  process changed fails it and the scan decides. v1 copied the shared tail on every call: +282 Ir/txn at 1
+  writer (+0.58%, over the 0.5% kill line). v2 skipped the copy when the newest tail is the caller's own
+  (+255); v3 tests "own" by end offset instead of bytes and inlines the sync probe (+194, +0.40%).
+- Measured: `mt-mvcc-bench --one-row-per-transaction --separate-tables --rows-per-thread=500 --iters=5`, base
+  = main 843939d5e + bd-jm7q9 (796b35fd44997f99), candidate = + v3 (716febff29e56aef), 3 interleaved rounds,
+  tmpfs, C SQLite live in every invocation (79.9k / 67.9k / 52.3k / 45.9k txn/s at 1/2/4/8 writers).
+
+  | writers | fsqlite txn/s base -> cand | CPU us/txn (median) base -> cand |
+  |---|---|---|
+  | 1 | 25,104 -> 24,951 (-0.6%) | 41.2 -> 41.6 (+1.0%) |
+  | 2 | 16,847 -> 17,942 (+6.5%) | 117.2 -> 107.1 (-8.6%) |
+  | 4 | 21,417 -> 23,285 (+8.7%) | 134.6 -> 132.8 (-1.3%) |
+  | 8 | 28,403 -> 29,752 (+4.8%) | 154.0 -> 150.3 (-2.4%) |
+
+  Syscalls per txn of the fsqlite threads at 2 writers (strace -f -y): 30.44 -> 26.64 (`-wal-cert` pread
+  3.99 -> 1.01, fstat 1.00 -> 0); at 8 writers `-wal-cert` pread 1.40 -> 0.55. With bd-jm7q9 the 2-writer
+  sidecar traffic went from 5 preads + 2 fstats per txn to 1 pread. User instructions at 1 writer (worker-loop
+  callgrind): 48,686 -> 48,880. Root-disk runs (while /dev/shm was full) agreed at 2 writers (CPU -19%) and were
+  too noisy at 4-8 writers to read (base swings +-20% between rounds).
+- Prediction (2 writers -2 preads -1 fstat, -1.5k to -3k Ir, +2% to +5% txn/s; 1 writer unchanged): syscalls
+  and txn/s beat it. Kill line (fewer than 2 syscalls saved at 2 writers, 1-writer Ir worse by 0.5%): v1 hit
+  the instruction line; v3 does not.
+- Keepers: `append_boundary_probes_a_siblings_newest_tail_and_never_trusts_it_unread` (after a sibling's
+  append the boundary is the sidecar's end; a byte altered inside that record makes the boundary anything but
+  the trusted end; a mutant that trusts the remembered tail without reading fails it); the append-boundary,
+  torn-suffix and certificate-sidecar tests.
+- Not a win: 0.26-0.65x stock txn/s at 2-8 writers.
+
+## 2026-12-16 - KEPT (bd-jm7q9: a reader pinned exactly at a commit a sibling connection authorized takes the logical horizon from memory; 2 writers -5.7% CPU/txn and +5.9% txn/s, 4 writers -7.4% CPU, 1 writer unchanged; stock 3.54.1 live in every run)
+
+- Target: in-process concurrent writers. Every BEGIN and COMMIT of a writer whose sibling committed meanwhile
+  called `PathRefreshingWalBackend::pinned_logical_read_snapshot`, which read the `-wal-cert` sidecar back
+  (fstat, tail pread, decode) to derive the logical horizon of the WAL state the reader pinned: about 5.2k
+  user instructions per transaction at 2 writers (worker-loop callgrind) and 1 pread + 1 fstat of the sidecar.
+  The record it read was, in the alternating case, the one the committing sibling had just stored in the
+  process-wide `InProcessAuthorizedCertificate` slot.
+- Owner decision 2026-12-15: connections of one process may trust a commit a sibling verified; foreign-process
+  changes keep full file verification.
+- Change: the slot keeps the newest 16 authorized records (8 writers interleave). A reader whose pinned
+  (generation, last commit frame) is exactly a held record's end returns {generation, last_commit_frame,
+  visible_commit_seq = record.commit_seq_hi}, the value the file path computes for that record (its tail is
+  empty). Any foreign commit or WAL reset moves the pinned pair off every held record and takes the file path.
+- Measured: `mt-mvcc-bench --one-row-per-transaction --separate-tables --rows-per-thread=500 --iters=5`,
+  symbolized release-perf builds of main 843939d5e (ac45fd2cf66b3388) and + this change (796b35fd44997f99),
+  interleaved A B A B, thinkstation1, tmpfs; C SQLite (rusqlite, bundled 3.54.1) in every invocation.
+
+  | writers | fsqlite txn/s base -> cand | stock txn/s | fsqlite CPU us/txn base -> cand |
+  |---|---|---|---|
+  | 1 | 25,624 -> 25,751 (+0.5%) | 80,985 / 80,300 | 40.2 -> 40.1 |
+  | 2 | 15,846 -> 16,784 (+5.9%) | 68,415 / 67,824 | 126.4 -> 119.2 (-5.7%) |
+  | 4 | 21,778 -> 22,026 (+1.1%) | noisy (50.6k-61.3k) | 142.1 -> 131.5 (-7.4%) |
+  | 8 | 27,542 -> 27,926 (+1.4%) | noisy (36.5k-47.3k) | 162.1 -> 155.9 (-3.8%) |
+
+  At 2 writers: user instructions per txn 86.5k -> 82.0k (worker-loop callgrind; valgrind serializes threads,
+  so real interleaving catches up more often than it shows), `pinned_logical_read_snapshot` 5.2k -> 73;
+  syscalls per txn (strace -f -y, fsqlite threads) 33.0 -> 30.9 (`-wal-cert` pread 5.0 -> 4.0, fstat 2.0 -> 1.0).
+- Prediction (2 writers -8k to -11k Ir/txn, -4 to -6 syscalls, +5% to +15% txn/s; 1 writer within 1%): txn/s at
+  the low end, instructions and syscalls about half the predicted saving. Kill line (under 3% Ir/txn at 2
+  writers, a 1-writer row worse by 1% Ir, a keeper red): not hit.
+- Keepers: `in_process_certificate_verdict_holds_the_newest_records_exactly` (ring, eviction, exact-horizon
+  lookup, other generation); `sibling_reader_takes_an_authorized_commits_logical_horizon_from_memory_only`
+  (the sidecar is overwritten with garbage; a reader pinned at the sibling-authorized commit still gets the
+  file path's answer, a reader pinned at a commit no backend of this process authorized does not get one from
+  memory). A mutant that ignores the exact frame fails both.
+- Gate: clippy -D warnings (core, all targets); fsqlite-core lib; 56 core targets on concurrency, peers,
+  WAL, checkpoints, certificates, snapshots and busy handling; 23 fsqlite-e2e concurrency targets. Five
+  core tests failed identically on main without this change (bd-ajq1d, bisected to 91ad44439).
+  multiprocess_autocommit_busy_timeout_e2e: 9 of 12 pass; 3 are undecided on this host in two runs (loaded and
+  at load 5): the stock arm's own oracle is invalid ("database is locked" after its 5 s busy timeout in every
+  attempt), so the test refuses to judge fsqlite.
+- Not a win: fsqlite still does 0.25-0.67x stock's txn/s here. What remains per txn at 2 writers: the
+  certificate append scan (bd-p4fvy), native reader setup, the WAL header refresh and frame reads, futex
+  handoffs.
+
 ## 2026-12-15 - KEPT (bd-bqwib: plain DELETE no longer reads each deleted row's rowid for a function that ignored it; DELETE -2.73% user instructions; UPDATE +2.7% time from code layout at identical instructions, kept under the no-discard rule; stock 3.54.1 live)
 
 - Target: `execute_plain_delete_hot` read the row's rowid (`CursorBackend::try_table_leaf_rowid`, 102
