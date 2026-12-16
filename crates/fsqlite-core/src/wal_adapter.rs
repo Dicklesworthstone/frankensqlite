@@ -5352,9 +5352,17 @@ impl ObservedCertificateHorizon {
 /// ([`Self::commit_seq_ending_at`]) instead of reading the sidecar back. The
 /// last [`IN_PROCESS_AUTHORIZED_RECORDS`] records are kept, so readers of
 /// interleaved writers still find the record their horizon ends at.
+///
+/// bd-p4fvy: it also carries the record the newest appender of this process
+/// wrote to the sidecar and the offset it ended at
+/// ([`Self::note_append`]). A backend whose own last record a sibling's
+/// followed probes that newest tail ([`PathRefreshingWalBackend::certificate_append_boundary`])
+/// instead of re-scanning the sidecar; the probe still reads the file, so a
+/// tail another process changed fails it and the scan runs.
 #[derive(Debug, Default)]
 struct InProcessAuthorizedCertificate {
     records: std::sync::Mutex<VecDeque<ParallelWalDurableCertificateRecord>>,
+    newest_append: std::sync::Mutex<Option<(WalGenerationIdentity, Vec<u8>, u64)>>,
 }
 
 /// How many of the newest authorized records [`InProcessAuthorizedCertificate`]
@@ -5417,6 +5425,45 @@ impl InProcessAuthorizedCertificate {
             .rev()
             .find(|held| held.wal_generation == generation && held.wal_frame_end == frame_end)
             .map(|held| held.certificate.commit_seq_hi.get())
+    }
+
+    /// Record that a backend of this process appended `record_bytes` to the
+    /// sidecar of `generation`, ending at `end_offset`.
+    fn note_append(&self, generation: WalGenerationIdentity, record_bytes: &[u8], end_offset: u64) {
+        let mut newest = self
+            .newest_append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match newest.as_mut() {
+            Some((held_generation, bytes, held_end)) => {
+                *held_generation = generation;
+                bytes.clear();
+                bytes.extend_from_slice(record_bytes);
+                *held_end = end_offset;
+            }
+            None => *newest = Some((generation, record_bytes.to_vec(), end_offset)),
+        }
+    }
+
+    /// The record the newest appender of this process wrote to the sidecar
+    /// of `generation`, and the offset it ended at, unless it ends where the
+    /// caller's own last record does (`own_end`): the caller probes its own
+    /// record's bytes against the file anyway. A lone writer's newest record
+    /// is always its own, so it pays an offset comparison here, not a copy.
+    fn newest_append_other_than(
+        &self,
+        generation: WalGenerationIdentity,
+        own_end: Option<u64>,
+    ) -> Option<(Vec<u8>, u64)> {
+        let newest = self
+            .newest_append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (held_generation, bytes, end_offset) = newest.as_ref()?;
+        if *held_generation != generation || own_end == Some(*end_offset) {
+            return None;
+        }
+        Some((bytes.clone(), *end_offset))
     }
 }
 
@@ -7558,6 +7605,8 @@ where
         // changes nothing a crash can observe.
         let end_offset =
             append_offset.saturating_add(u64::try_from(record_bytes.len()).unwrap_or(u64::MAX));
+        self.in_process_authorized_certificate
+            .note_append(record.wal_generation, &record_bytes, end_offset);
         *self
             .cached_certificate_append
             .lock()
@@ -7599,37 +7648,89 @@ where
                 (file, None)
             }
         };
-        // The sidecar still ends with the record this descriptor last wrote
-        // when a read of one byte more than that record, from where it began,
-        // returns exactly its bytes. That record was complete and valid when
-        // written, so its end is the boundary the scan would return. A read
-        // error, like every difference, takes the scan.
-        if let Some((held_generation, previous_bytes, end_offset)) = known_tail
-            && held_generation == generation
-            && let Some(record_start) =
-                end_offset.checked_sub(u64::try_from(previous_bytes.len()).unwrap_or(u64::MAX))
-        {
-            let probe_len = previous_bytes.len() + 1;
-            let mut stack_buf = [0_u8; 512];
-            let mut heap_buf = Vec::new();
-            let tail: &mut [u8] = if probe_len <= stack_buf.len() {
-                &mut stack_buf[..probe_len]
-            } else {
-                heap_buf.resize(probe_len, 0);
-                &mut heap_buf
-            };
-            if file
-                .read_once_regular(cx, tail, record_start)
-                .await
-                .is_ok_and(|read| read == previous_bytes.len())
-                && tail[..previous_bytes.len()] == previous_bytes[..]
-            {
+        // The sidecar still ends with a record a backend of this process
+        // wrote when a read of one byte more than that record, from where it
+        // began, returns exactly its bytes. That record was complete and valid
+        // when written, so its end is the boundary the scan would return. The
+        // newest record any backend of this process appended is probed first
+        // (bd-p4fvy: a sibling's append follows this descriptor's own), then
+        // this descriptor's own. A read error, like every difference, takes
+        // the scan.
+        let own = known_tail
+            .filter(|(held_generation, _, _)| *held_generation == generation)
+            .map(|(_, bytes, end_offset)| (bytes, end_offset));
+        let newest = self
+            .in_process_authorized_certificate
+            .newest_append_other_than(generation, own.as_ref().map(|(_, end_offset)| *end_offset));
+        for (previous_bytes, end_offset) in newest.into_iter().chain(own) {
+            if Self::sidecar_ends_with(&file, cx, &previous_bytes, end_offset).await {
                 return Ok((file, end_offset));
             }
         }
         let append_offset =
             Self::prepare_certificate_sidecar_for_append(&mut file, cx, generation).await?;
         Ok((file, append_offset))
+    }
+
+    /// [`Self::sidecar_ends_with`] without waiting: `false` also when the
+    /// descriptor cannot read without blocking.
+    #[inline]
+    fn sidecar_ends_with_sync(
+        file: &V::File,
+        cx: &Cx,
+        previous_bytes: &[u8],
+        end_offset: u64,
+    ) -> bool {
+        let Some(record_start) =
+            end_offset.checked_sub(u64::try_from(previous_bytes.len()).unwrap_or(u64::MAX))
+        else {
+            return false;
+        };
+        let probe_len = previous_bytes.len().saturating_add(1);
+        let probe_matches = |probe: &mut [u8]| {
+            matches!(
+                file.try_read_once_regular_sync(cx, probe, record_start),
+                Some(Ok(read)) if read == previous_bytes.len()
+            ) && probe[..previous_bytes.len()] == *previous_bytes
+        };
+        if probe_len <= 256 {
+            let mut stack_buf = [0_u8; 256];
+            probe_matches(&mut stack_buf[..probe_len])
+        } else if probe_len <= 512 {
+            let mut wide_buf = [0_u8; 512];
+            probe_matches(&mut wide_buf[..probe_len])
+        } else {
+            false
+        }
+    }
+
+    /// Whether the sidecar ends with `previous_bytes` at `end_offset`: a read
+    /// of one byte more than the record, from where it began, returns exactly
+    /// its bytes.
+    async fn sidecar_ends_with(
+        file: &V::File,
+        cx: &Cx,
+        previous_bytes: &[u8],
+        end_offset: u64,
+    ) -> bool {
+        let Some(record_start) =
+            end_offset.checked_sub(u64::try_from(previous_bytes.len()).unwrap_or(u64::MAX))
+        else {
+            return false;
+        };
+        let probe_len = previous_bytes.len() + 1;
+        let mut stack_buf = [0_u8; 512];
+        let mut heap_buf = Vec::new();
+        let tail: &mut [u8] = if probe_len <= stack_buf.len() {
+            &mut stack_buf[..probe_len]
+        } else {
+            heap_buf.resize(probe_len, 0);
+            &mut heap_buf
+        };
+        file.read_once_regular(cx, tail, record_start)
+            .await
+            .is_ok_and(|read| read == previous_bytes.len())
+            && tail[..previous_bytes.len()] == *previous_bytes
     }
 
     /// Close the held certificate append descriptor, so the next append
@@ -8742,35 +8843,22 @@ where
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()?;
-        let probe_len = held.record_bytes.len().saturating_add(1);
-        let matched = if held.generation == generation
-            && let Some(record_start) = held
-                .end_offset
-                .checked_sub(u64::try_from(held.record_bytes.len()).unwrap_or(u64::MAX))
+        // The newest record any backend of this process appended first
+        // (bd-p4fvy), then this descriptor's own when it differs.
+        let own_matches_generation = held.generation == generation;
+        let newest = self
+            .in_process_authorized_certificate
+            .newest_append_other_than(generation, own_matches_generation.then_some(held.end_offset));
+        let mut boundary = newest.as_ref().and_then(|(bytes, end_offset)| {
+            Self::sidecar_ends_with_sync(&held.file, cx, bytes, *end_offset).then_some(*end_offset)
+        });
+        if boundary.is_none()
+            && own_matches_generation
+            && Self::sidecar_ends_with_sync(&held.file, cx, &held.record_bytes, held.end_offset)
         {
-            if probe_len <= 256 {
-                let mut stack_buf = [0_u8; 256];
-                matches!(
-                    held.file.try_read_once_regular_sync(cx, &mut stack_buf[..probe_len], record_start),
-                    Some(Ok(read))
-                        if read == held.record_bytes.len()
-                            && stack_buf[..held.record_bytes.len()] == held.record_bytes[..]
-                )
-            } else if probe_len <= 512 {
-                let mut wide_buf = [0_u8; 512];
-                matches!(
-                    held.file.try_read_once_regular_sync(cx, &mut wide_buf[..probe_len], record_start),
-                    Some(Ok(read))
-                        if read == held.record_bytes.len()
-                            && wide_buf[..held.record_bytes.len()] == held.record_bytes[..]
-                )
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if matched {
+            boundary = Some(held.end_offset);
+        }
+        if let Some(append_offset) = boundary {
             *self
                 .prepared_certificate_append
                 .get_mut()
@@ -8778,7 +8866,7 @@ where
                 Some(PreparedCertificateAppend {
                     file: held.file,
                     generation,
-                    append_offset: held.end_offset,
+                    append_offset,
                     record_buf: held.record_bytes,
                 });
             return Some(Ok(()));
@@ -9525,6 +9613,8 @@ where
         }
         let end_offset =
             append_offset.saturating_add(u64::try_from(record_buf.len()).unwrap_or(u64::MAX));
+        self.in_process_authorized_certificate
+            .note_append(record.wal_generation, &record_buf, end_offset);
         *self
             .cached_certificate_append
             .get_mut()
@@ -12037,6 +12127,110 @@ mod tests {
             ),
             None,
             "the same frame in another WAL generation reads the sidecar"
+        );
+    }
+
+    #[test]
+    fn append_boundary_probes_a_siblings_newest_tail_and_never_trusts_it_unread() {
+        // bd-p4fvy: after a sibling backend appended, the next append's
+        // boundary is found by probing that newest record in the file; a
+        // record whose bytes changed on disk fails the probe and the scan
+        // decides.
+        use std::os::unix::fs::FileExt;
+
+        use fsqlite_vfs::UnixVfs;
+
+        let cx = test_cx();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let wal_path = directory.path().join("tail.db-wal");
+        let backend = |create: bool| {
+            let mut flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
+            if create {
+                flags |= VfsOpenFlags::CREATE;
+            }
+            let (file, _) = UnixVfs::new()
+                .open(&cx, Some(&wal_path), flags)
+                .expect("open WAL file");
+            let wal = if create {
+                WalFile::create(&cx, file, PAGE_SIZE, 0, test_salts()).expect("create WAL")
+            } else {
+                WalFile::open(&cx, file).expect("open WAL")
+            };
+            PathRefreshingWalBackend::new(
+                UnixVfs::new(),
+                directory.path().join("tail.db"),
+                wal_path.clone(),
+                PAGE_SIZE,
+                wal,
+                true,
+                None,
+            )
+        };
+        let certified = |commit_seq: u64, page_number: u32, page: &[u8], db_size: u32| {
+            let mut certificate = sample_certificate(commit_seq, commit_seq, vec![1]);
+            certificate.wal_frame_payload_digest =
+                test_frame_payload_digest(page_number, page, db_size);
+            certificate.certificate_crc32c = certificate.computed_crc32c();
+            certificate
+        };
+
+        let first_page = sample_page(0x71);
+        let mut first = backend(true);
+        first
+            .persist_parallel_wal_commit_certificate(&cx, &certified(1, 1, &first_page, 1), 1, 1)
+            .expect("persist the first certificate");
+        first
+            .append_frame(&cx, 1, &first_page, 1)
+            .expect("append the first commit");
+        first.sync(&cx).expect("publish the first commit");
+        let second_page = sample_page(0x72);
+        let mut second = backend(false);
+        second
+            .persist_parallel_wal_commit_certificate(&cx, &certified(2, 2, &second_page, 2), 2, 2)
+            .expect("persist the second certificate");
+        second
+            .append_frame(&cx, 2, &second_page, 2)
+            .expect("append the second commit");
+        second.sync(&cx).expect("publish the second commit");
+
+        let sidecar = directory.path().join("tail.db-wal-cert");
+        let sidecar_len = std::fs::metadata(&sidecar).expect("sidecar exists").len();
+        let generation = first.inner.inner().generation_identity();
+        let (newest, newest_end) = first
+            .in_process_authorized_certificate
+            .newest_append_other_than(generation, None)
+            .expect("the sibling's append is known in-process");
+        assert_eq!(
+            first
+                .in_process_authorized_certificate
+                .newest_append_other_than(generation, Some(newest_end)),
+            None,
+            "a caller whose own record is the newest gets no copy of it"
+        );
+        assert_eq!(newest_end, sidecar_len, "the sibling's record ends the sidecar");
+        let (_file, boundary) = first
+            .certificate_append_boundary(&cx, generation)
+            .wait()
+            .expect("find the append boundary");
+        assert_eq!(boundary, sidecar_len);
+
+        // Change one byte inside the newest record, keeping its length: the
+        // probe reads it and refuses, so the boundary is not the trusted end.
+        let inside = newest_end - u64::try_from(newest.len() / 2).expect("fits");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&sidecar)
+            .expect("open sidecar bytes");
+        let mut byte = [0_u8; 1];
+        file.read_exact_at(&mut byte, inside).expect("read a record byte");
+        byte[0] ^= 0xFF;
+        file.write_all_at(&byte, inside).expect("alter a record byte");
+        let altered = first.certificate_append_boundary(&cx, generation).wait();
+        assert!(
+            !matches!(&altered, Ok((_, boundary)) if *boundary == sidecar_len),
+            "an altered newest record is never taken as the boundary unread: {:?}",
+            altered.as_ref().map(|(_, boundary)| *boundary)
         );
     }
 
