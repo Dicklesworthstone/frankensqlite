@@ -47214,6 +47214,35 @@ fn lower_having_expr(
     }
 }
 
+/// Evaluate the non-subquery side of an OR first when only the left holds
+/// a subquery. Emit in source order so anonymous bindings keep their slots.
+fn emit_or_filter(
+    b: &mut ProgramBuilder,
+    left: &Expr,
+    right: &Expr,
+    ctx: &ScanCtx<'_>,
+    skip: crate::Label,
+    emit_filter: fn(&mut ProgramBuilder, &Expr, &ScanCtx<'_>, crate::Label),
+) {
+    let pass = b.emit_label();
+    let try_other = b.emit_label();
+    if !right.contains_subquery() && left.contains_subquery() {
+        let start = b.emit_label();
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, start, P4::None, 0);
+        b.resolve_label(try_other);
+        emit_filter(b, left, ctx, skip);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, pass, P4::None, 0);
+        b.resolve_label(start);
+        emit_filter(b, right, ctx, try_other);
+    } else {
+        emit_filter(b, left, ctx, try_other);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, pass, P4::None, 0);
+        b.resolve_label(try_other);
+        emit_filter(b, right, ctx, skip);
+    }
+    b.resolve_label(pass);
+}
+
 /// Short-circuiting condition jump for a lowered `HAVING` predicate.
 ///
 /// Mirrors SQLite's `sqlite3ExprIfFalse` on `AND`/`OR` so a dead branch
@@ -47242,13 +47271,7 @@ fn emit_having_condition_jump(
             right,
             ..
         } => {
-            let left_skip = b.emit_label();
-            let pass_label = b.emit_label();
-            emit_having_condition_jump(b, left, ctx, left_skip);
-            b.emit_jump_to_label(Opcode::Goto, 0, 0, pass_label, P4::None, 0);
-            b.resolve_label(left_skip);
-            emit_having_condition_jump(b, right, ctx, skip_label);
-            b.resolve_label(pass_label);
+            emit_or_filter(b, left, right, ctx, skip_label, emit_having_condition_jump);
         }
         _ => {
             let result_reg = b.alloc_temp();
@@ -47896,18 +47919,7 @@ fn emit_where_filter_with_ctx(
             right,
             ..
         } => {
-            // OR: at least one condition must pass.
-            // If left passes → skip right, proceed to row processing.
-            // If left fails → try right; if right also fails → skip row.
-            let left_skip = b.emit_label();
-            let pass_label = b.emit_label();
-            emit_where_filter_with_ctx(b, left, scan, left_skip);
-            // Left passed — jump past right-side evaluation.
-            b.emit_jump_to_label(Opcode::Goto, 0, 0, pass_label, P4::None, 0);
-            b.resolve_label(left_skip);
-            // Left failed — try right.
-            emit_where_filter_with_ctx(b, right, scan, skip_label);
-            b.resolve_label(pass_label);
+            emit_or_filter(b, left, right, scan, skip_label, emit_where_filter_with_ctx);
         }
         _ => {
             // Generic WHERE: evaluate expression with cursor context and test truthiness.
@@ -57493,6 +57505,66 @@ fn emit_scalar_subquery_result_value(
     }
 }
 
+/// Prove that a simple scalar probe reads only its own row. Unknown column
+/// owners and nested scopes keep per-row evaluation. In particular a probe
+/// without a FROM clause can still reference an enclosing scan.
+fn scalar_probe_is_independent(subquery: &SelectStatement, schema: &[TableSchema]) -> bool {
+    fn local(expr: &Expr, source: Option<(&TableSchema, Option<&str>)>) -> bool {
+        match expr {
+            Expr::Column(..) => source.is_some_and(|(table, alias)| {
+                resolve_column_ref(expr, table, alias).is_some()
+            }),
+            Expr::Subquery(..)
+            | Expr::Exists { .. }
+            | Expr::FunctionCall { over: Some(_), .. }
+            | Expr::In {
+                set: InSet::Subquery(_) | InSet::Table(_),
+                ..
+            } => false,
+            _ => !expr.any_operand(|child| !local(child, source)),
+        }
+    }
+
+    let SelectCore::Select {
+        columns,
+        from,
+        where_clause,
+        group_by,
+        having,
+        windows,
+        ..
+    } = &subquery.body.select
+    else {
+        return false;
+    };
+    if subquery.with.is_some()
+        || !subquery.body.compounds.is_empty()
+        || !subquery.order_by.is_empty()
+        || subquery.limit.is_some()
+        || !group_by.is_empty()
+        || having.is_some()
+        || !windows.is_empty()
+    {
+        return false;
+    }
+    let source = if let Some(from) = from {
+        let TableOrSubquery::Table { name, alias, .. } = &from.source else {
+            return false;
+        };
+        let Ok(table) = find_table(schema, &name.name) else {
+            return false;
+        };
+        if !from.joins.is_empty() {
+            return false;
+        }
+        Some((table, alias.as_deref()))
+    } else {
+        None
+    };
+    matches!(columns.as_slice(), [ResultColumn::Expr { expr, .. }] if local(expr, source))
+        && where_clause.as_ref().is_none_or(|expr| local(expr, source))
+}
+
 /// Emit bytecode for a scalar subquery expression `(SELECT expr FROM ...)`.
 ///
 /// Evaluates the subquery and places the first result value into `reg`.
@@ -57508,7 +57580,7 @@ fn emit_scalar_subquery(
     // (`outer_ctx.table.name.is_empty()`) run lazily via `Opcode::Once`: never on an
     // empty grouping or a short-circuited HAVING branch, and at most once across all
     // groups, matching SQLite's OP_Once.
-    if outer_ctx.table.name.is_empty() {
+    if outer_ctx.table.name.is_empty() || scalar_probe_is_independent(subquery, schema) {
         let cached_reg = b.alloc_reg();
         let cache_hit = b.emit_label();
         b.emit_jump_to_label(Opcode::Once, 0, 0, cache_hit, P4::None, 0);

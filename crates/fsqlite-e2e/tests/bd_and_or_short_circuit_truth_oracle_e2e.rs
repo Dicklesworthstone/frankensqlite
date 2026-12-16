@@ -1,9 +1,8 @@
 //! bd-and-or-short-circuit-value-jump-gaps-dkswh (GAP-1/2) — Oracle-parity e2e.
 //!
-//! In TRUTH contexts (WHERE clause, CASE-WHEN condition), stock sqlite3
-//! short-circuits AND/OR left-to-right and never evaluates the skipped operand.
-//! A would-be-skipped operand that ERRORS must therefore NOT make the whole
-//! query error — stock returns the row.
+//! SQLite short-circuits AND/OR in predicates. It can also skip a subquery
+//! operand in a value expression, even when that operand appears first.
+//! Check both skipped errors and errors that a later row must still raise.
 //!
 //! Two families of repro, deliberately separated to isolate the failing organ:
 //!   * `_subq_` cases use `EXISTS(SELECT 1 FROM json_each(x))` — a CORRELATED
@@ -296,12 +295,8 @@ fn and_false_folds_before_uncorrelated_subquery_hoist() {
     });
 }
 
-/// Guard against OVER-folding: only the *integer literal 0* AND-absorbs. Every
-/// other value-context form stays EAGER and must ERROR exactly as stock does
-/// (`check` treats both-error as parity, so a spurious fold surfaces as an
-/// Ok-vs-Err mismatch). `1 OR E` in a VALUE context is eager in stock too — the
-/// TRUE-absorbs-OR short-circuit is truth-context-only and is NOT yet implemented
-/// here (tracked separately); it must keep erroring, not silently fold.
+/// These ordinary scalar operands are evaluated even in the presence of a
+/// false floating-point or text value. A subquery operand has different rules.
 #[test]
 fn and_or_fold_does_not_over_fold_value_context() {
     asupersync::test_utils::run_test(|| async {
@@ -357,5 +352,203 @@ fn case_when_const_true_or_short_circuits() {
             "case_when_const_true_or_short_circuits",
         )
         .await;
+    });
+}
+
+// Pin the expected rows independently of both engines. A pair of errors cannot
+// satisfy a success case, and the error controls must actually reach JSON.
+async fn check_subquery_branches(cases: &[(&str, &str)], errors: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("frank.db");
+    let mut failures = Vec::new();
+    for path in [":memory:", db.to_str().unwrap()] {
+        let f = Connection::open(path).await.unwrap();
+        let r = if path == ":memory:" {
+            rusqlite::Connection::open_in_memory().unwrap()
+        } else {
+            rusqlite::Connection::open(dir.path().join("stock.db")).unwrap()
+        };
+        for ddl in [
+            "CREATE TABLE t(a,b)",
+            "INSERT INTO t VALUES(1,'x')",
+            "CREATE TABLE h(a,b)",
+            r#"INSERT INTO h VALUES(1,'x'),(2,'x'),(2,'y'),(3,'{"a":1}')"#,
+        ] {
+            f.execute(ddl).await.unwrap();
+            r.execute_batch(ddl).unwrap();
+        }
+        for &(sql, expected) in cases {
+            let rows = expected
+                .split_whitespace()
+                .map(|row| row.split('|').map(str::to_owned).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            assert_eq!(sqlite_rows(&r, sql).as_ref(), Ok(&rows), "stock {sql}");
+            let got = frank_rows(&f, sql).await;
+            if got.as_ref() != Ok(&rows) {
+                failures.push(format!("{path} {sql} expected {rows:?}, got {got:?}"));
+            }
+        }
+        for &sql in errors {
+            let stock = sqlite_rows(&r, sql).expect_err(sql);
+            assert!(stock.contains("malformed JSON"), "{sql} {stock}");
+            let got = frank_rows(&f, sql).await;
+            if !matches!(&got, Err(e) if e.contains("malformed JSON")) {
+                failures.push(format!("{path} {sql} expected malformed JSON, got {got:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn bd_idwug_value_subqueries_respect_operand_order_and_null() {
+    asupersync::test_utils::run_test(|| async {
+        check_subquery_branches(
+            &[
+                ("SELECT a=1 OR (SELECT json_extract('bare','$.a')) FROM t", "1"),
+                ("SELECT (SELECT json_extract('bare','$.a')) OR a=1 FROM t", "1"),
+                ("SELECT a=2 AND (SELECT json_extract('bare','$.a')) FROM t", "0"),
+                ("SELECT a=1 OR EXISTS(SELECT json_extract('bare','$.a') FROM t) FROM t", "1"),
+                ("SELECT 2=2 OR (SELECT json_extract('bare','$.a'))", "1"),
+                ("SELECT a, a<3 OR (SELECT json_extract(h.b,'$.a')-1) FROM h ORDER BY a", "1|1 2|1 2|1 3|0"),
+                ("SELECT NULL OR (SELECT 0), NULL AND (SELECT 0), NULL OR (SELECT 2), NULL AND (SELECT 1)", "NULL|0|1|NULL"),
+                ("SELECT (SELECT 2) OR (SELECT json_extract('x','$'))", "1"),
+                ("SELECT a, a>0 OR (SELECT json_extract('x','$')) FROM h GROUP BY a ORDER BY a", "1|1 2|1 3|1"),
+                ("SELECT count(*) OR (SELECT json_extract('x','$')) FROM h GROUP BY a ORDER BY a", "1 1 1"),
+                ("SELECT a FROM h GROUP BY a HAVING (SELECT json_extract('x','$')) OR count(*)>0 ORDER BY a", "1 2 3"),
+                ("SELECT a FROM h GROUP BY a HAVING (count(*) OR (SELECT json_extract(h.b,'$.a')))=1 ORDER BY a", "1 2 3"),
+                ("SELECT a FROM h GROUP BY a HAVING CASE count(*) WHEN 99 THEN (SELECT json_extract(h.b,'$.a')) ELSE 1 END ORDER BY a", "1 2 3"),
+            ],
+            &[
+                "SELECT a=1 OR json_extract('bare','$.a') FROM t",
+                "SELECT a=2 OR (SELECT json_extract('bare','$.a')) FROM t",
+                "SELECT NULL AND (SELECT json_extract('bare','$.a'))",
+                "SELECT (SELECT json_extract('x','$')) OR (SELECT 1)",
+                "SELECT a FROM h GROUP BY a HAVING CASE count(*) WHEN 1 THEN (SELECT json_extract(h.b,'$.a')) ELSE 1 END",
+            ],
+        ).await;
+    });
+}
+
+#[test]
+fn bd_wok1f_filter_subqueries_run_only_for_reached_terms() {
+    asupersync::test_utils::run_test(|| async {
+        check_subquery_branches(
+            &[
+                ("SELECT count(*) FROM h WHERE a=99 AND (SELECT json_extract('x','$'))", "0"),
+                ("SELECT a FROM h WHERE (SELECT json_extract('x','$')) OR a>0 ORDER BY a", "1 2 2 3"),
+                ("SELECT a FROM h WHERE (SELECT json_extract(h.b,'$.a')) AND a=3", "3"),
+                ("SELECT a FROM h WHERE (SELECT json_extract(h.b,'$.a') WHERE a>0) OR a<3 ORDER BY a", "1 2 2 3"),
+                ("SELECT a,count(*) FROM h WHERE a>1 AND a IN (SELECT a FROM h GROUP BY a HAVING count(*)>1) GROUP BY a ORDER BY a", "2|2"),
+                ("SELECT a,count(*) FROM h WHERE a>0 OR a IN (SELECT json_extract(b,'$') FROM t GROUP BY a) GROUP BY a ORDER BY a", "1|1 2|2 3|1"),
+                ("SELECT a,row_number() OVER (ORDER BY a) FROM h WHERE a>0 OR a IN (SELECT json_extract(b,'$') FROM t GROUP BY a) ORDER BY a", "1|1 2|2 2|3 3|4"),
+                ("SELECT a,row_number() OVER (ORDER BY a) FROM h WHERE (SELECT json_extract(h.b,'$.a')) OR a<3 ORDER BY a LIMIT 2 OFFSET 2", "2|3 3|4"),
+                ("SELECT a,row_number() OVER (ORDER BY a) FROM h WHERE (SELECT json_extract(h.b,'$.a')) AND a=3", "3|1"),
+                ("SELECT DISTINCT a,rank() OVER (ORDER BY a) FROM h WHERE a<3 OR (SELECT json_extract(h.b,'$.a')) ORDER BY a LIMIT 1 OFFSET 2", "3|4"),
+                ("SELECT count(*) FROM h LEFT JOIN h AS g ON (SELECT json_extract('x','$')) OR g.a>0", "16"),
+                ("SELECT count(*) FROM h JOIN h AS g ON g.a<0 AND (SELECT json_extract(g.b,'$'))", "0"),
+                ("SELECT count(*) FROM h LEFT JOIN h AS g ON g.a=99 AND (SELECT json_extract('x','$'))", "4"),
+                ("SELECT count(*) FROM h LEFT JOIN h AS g ON g.a<0 AND (SELECT json_extract(g.b,'$'))", "4"),
+                ("SELECT count(*) FROM h LEFT JOIN h AS g ON (abs(g.a) OR 1) OR (SELECT json_extract('x','$'))", "16"),
+                ("SELECT count(*) FROM h LEFT JOIN h AS g ON (SELECT json_extract('x','$')) OR 1", "16"),
+                ("SELECT count(*) FROM h RIGHT JOIN h AS g ON (SELECT json_extract('x','$')) OR 1", "16"),
+                ("SELECT h.a,g.a FROM h LEFT JOIN h AS g ON 1 OR (SELECT json_extract('x','$')) ORDER BY h.a,g.a", "1|1 1|2 1|2 1|3 2|1 2|1 2|2 2|2 2|2 2|2 2|3 2|3 3|1 3|2 3|2 3|3"),
+                ("SELECT count(*) FROM h LEFT JOIN h AS g ON (SELECT json_extract(g.b,'$')) AND g.a<0", "4"),
+                ("SELECT h.a,g.a FROM h LEFT JOIN h AS g ON g.a=h.a AND g.a=3 AND (SELECT json_extract(g.b,'$.a')) ORDER BY h.a", "1|NULL 2|NULL 2|NULL 3|3"),
+            ],
+            &[
+                "SELECT count(*) FROM h JOIN h AS g ON g.a=99 AND (SELECT json_extract('x','$'))",
+                "SELECT count(*) FROM h LEFT JOIN h AS g ON g.a=1 OR (SELECT json_extract('x','$'))",
+                "SELECT count(*) FROM h LEFT JOIN h AS g ON (SELECT json_extract('x','$')) AND FALSE",
+                "SELECT count(*) FROM h LEFT JOIN h AS g ON g.a IN (SELECT json_extract(g.b,'$')) AND g.a<0",
+                "SELECT count(*) FROM h WHERE a=2 AND (SELECT json_extract('x','$'))",
+                "SELECT a FROM h WHERE (SELECT json_extract('x','$')) AND a<0",
+                "SELECT a,count(*) FROM h WHERE a=1 OR a IN (SELECT json_extract(b,'$') FROM t GROUP BY a) GROUP BY a",
+                "SELECT a,row_number() OVER (ORDER BY a) FROM h WHERE a=1 OR a IN (SELECT json_extract(b,'$') FROM t GROUP BY a)",
+            ],
+        ).await;
+    });
+}
+
+#[test]
+fn guarded_subquery_uses_textual_bind_slots_on_every_execution() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        f.execute("CREATE TABLE t(a); INSERT INTO t VALUES(1),(2)")
+            .await
+            .unwrap();
+        let sql = "SELECT (SELECT json_extract(?,'$')) OR a<=? FROM t ORDER BY a";
+        let stmt = f.prepare(sql).await.unwrap();
+        for (json, limit, expected) in [
+            ("bare", 2, Some([1, 1])),
+            ("0", 1, Some([1, 0])),
+            ("bare", 1, None),
+            ("2", 0, Some([1, 1])),
+            ("bare", 2, Some([1, 1])),
+        ] {
+            let result = stmt
+                .query_with_params(&[SqliteValue::Text(json.into()), SqliteValue::Integer(limit)])
+                .await;
+            if let Some(expected) = expected {
+                let rows = result.unwrap();
+                assert_eq!(rows.len(), 2);
+                for (row, value) in rows.iter().zip(expected) {
+                    assert_eq!(row.values(), &[SqliteValue::Integer(value)]);
+                }
+            } else {
+                assert!(result.unwrap_err().to_string().contains("malformed JSON"));
+            }
+        }
+    });
+}
+
+#[test]
+fn independent_boolean_probe_runs_once_on_first_use() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Tick(Arc<AtomicUsize>);
+    impl fsqlite_func::ScalarFunction for Tick {
+        fn invoke(&self, _: &[SqliteValue]) -> fsqlite_error::Result<SqliteValue> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(SqliteValue::Integer(1))
+        }
+
+        fn name(&self) -> &'static str {
+            "tick"
+        }
+
+        fn num_args(&self) -> i32 {
+            0
+        }
+    }
+
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        f.execute("CREATE TABLE t(a); INSERT INTO t VALUES(1),(2),(3)")
+            .await
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        f.register_nondeterministic_scalar_function(Tick(Arc::clone(&calls)));
+        for (sql, expected) in [
+            ("SELECT a>0 OR (SELECT tick()) FROM t", 0),
+            ("SELECT a=1 OR (SELECT tick()) FROM t", 1),
+            ("SELECT a=1 OR (SELECT tick() WHERE 1) FROM t", 1),
+            ("SELECT a=1 OR (SELECT tick() WHERE t.a>0) FROM t", 2),
+            ("SELECT a FROM t WHERE a=1 OR (SELECT tick())", 1),
+            (
+                "SELECT x.a FROM t x LEFT JOIN t y ON x.a=y.a AND (SELECT tick())",
+                1,
+            ),
+        ] {
+            calls.store(0, Ordering::Relaxed);
+            let stmt = f.prepare(sql).await.unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 0, "prepare {sql}");
+            for run in 1..=2 {
+                let rows = stmt.query().await.unwrap();
+                assert_eq!(rows.len(), 3, "{sql}");
+                assert_eq!(calls.load(Ordering::Relaxed), run * expected, "{sql}");
+            }
+        }
     });
 }

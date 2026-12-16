@@ -55225,88 +55225,22 @@ impl Connection {
                     if distinct {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
                     }
-                    Ok(rows)
-                } else if self.select_correlated_exists_where_requires_fallback(select) {
-                    // Correlated EXISTS subqueries in the WHERE clause require
-                    // per-row evaluation of outer column refs unless the exact
-                    // validated indexed COUNT(*) semijoin fast path applies.
-                    self.admit_select_mem_fallback(cx, "correlated_exists_fallback")
-                        .await?;
-                    boxed_future(|| {
-                        self.execute_correlated_subquery_where_fallback(cx, select, params)
-                    })
-                    .await
-                } else if select_has_unsupported_correlated_scalar_subquery(select, self)
-                    && self
-                        .select_uses_builtin_minmax_bare_tracking(select)
-                        .is_none()
-                {
-                    // `emit_scalar_subquery` intentionally implements only a
-                    // narrow single-table/no-FROM subset. Unsupported
-                    // correlated shapes cannot be folded ahead of time, so
-                    // evaluate them per outer row with complete SELECT
-                    // semantics instead of letting codegen silently emit
-                    // NULL or ignore WHERE/cardinality clauses.
-                    //
-                    // bd-3radn H2: EXCEPT when the single-min/max bare-column
-                    // optimization applies — a correlated scalar subquery in the
-                    // output (e.g. `SELECT max(price), (SELECT name) FROM t`)
-                    // must be sourced from the extremum row. This generic
-                    // per-outer-row fallback would evaluate it over an arbitrary
-                    // row instead, so let those queries fall through to the
-                    // min/max extremum-row path below, which inlines the
-                    // subquery against the representative (extremum) row.
-                    self.admit_select_mem_fallback(cx, "correlated_scalar_subquery_fallback")
-                        .await?;
-                    boxed_future(|| {
-                        self.execute_correlated_subquery_where_fallback(cx, select, params)
-                    })
-                    .await
-                } else if select_has_unsupported_correlated_exists_subquery(select, self)
-                    && self
-                        .select_uses_builtin_minmax_bare_tracking(select)
-                        .is_none()
-                {
-                    // bd-jf4s4: likewise `emit_exists_subquery`, which scans
-                    // one base table for a matching row. A correlated EXISTS
-                    // it cannot answer (a join, a view, a CTE, a compound,
-                    // HAVING, an OFFSET) answers per outer row here. One in
-                    // the WHERE clause was routed earlier
-                    // (select_correlated_exists_where_requires_fallback).
-                    self.admit_select_mem_fallback(cx, "correlated_exists_subquery_fallback")
-                        .await?;
-                    boxed_future(|| {
-                        self.execute_correlated_subquery_where_fallback(cx, select, params)
-                    })
-                    .await
-                } else if select_has_in_subquery_operand_requiring_semantic_fallback(select, self) {
-                    // Keep connection dispatch aligned with the native
-                    // IN-probe admission boundary. A scalar subquery on the
-                    // left normally requires semantic fallback; the one
-                    // complex ORDER/LIMIT RHS carve-out admitted below is
-                    // independently proven to preserve its affinity.
-                    self.admit_select_mem_fallback(cx, "in_subquery_operand_semantic_fallback")
-                        .await?;
-                    boxed_future(|| {
-                        self.execute_correlated_subquery_where_fallback(cx, select, params)
-                    })
-                    .await
-                } else if select_has_correlated_in_subquery(select, self) {
-                    // bd-zvk68: a correlated `x IN (SELECT ...)` predicate in the
-                    // WHERE clause references outer columns and must be evaluated
-                    // per outer row. The VDBE codegen IN-subquery path builds the
-                    // candidate set once with no outer binding (yielding an empty
-                    // set), so route to the connection-level fallback where
-                    // eval_expr_with_subqueries substitutes outer refs per row
-                    // (the InSet::Subquery arm). The correlated scalar `=` form is
-                    // already handled in VDBE via emit_scalar_subquery.
-                    self.admit_select_mem_fallback(cx, "correlated_in_subquery_fallback")
-                        .await?;
-                    boxed_future(|| {
-                        self.execute_correlated_subquery_where_fallback(cx, select, params)
-                    })
-                    .await
-                } else if self.select_requires_grouped_window_pipeline(select) {
+                    return Ok(rows);
+                }
+                // Use the same admission rules as EXPLAIN. A plain window
+                // query needs per-row correlation during its input scan, but
+                // the window executor still owns projection, DISTINCT and LIMIT.
+                let correlated_fallback = self.select_correlated_subquery_fallback_reason(select);
+                if let Some(reason) = correlated_fallback {
+                    self.admit_select_mem_fallback(cx, reason).await?;
+                    if !has_window_functions(select) || self.select_requires_grouped_window_pipeline(select) {
+                        return boxed_future(|| {
+                            self.execute_correlated_subquery_where_fallback(cx, select, params)
+                        })
+                        .await;
+                    }
+                }
+                if self.select_requires_grouped_window_pipeline(select) {
                     // Aggregation must finish before windows run, including
                     // JOIN/non-table/live-vtab and implicit-aggregate shapes.
                     // Keep this ahead of every generic aggregation fallback so
@@ -55510,14 +55444,16 @@ impl Connection {
                 } else if has_window_functions(select) {
                     // Window function fallback: materialize rows, sort by
                     // window spec, compute window functions at connection level.
-                    if self.can_execute_aggregate_window_storage_substrate() {
-                        self.log_aggregate_window_storage_substrate_dispatch(
-                            select,
-                            "window_function_storage_substrate",
-                        );
-                    } else {
-                        self.admit_select_mem_fallback(cx, "window_function_fallback")
-                            .await?;
+                    if correlated_fallback.is_none() {
+                        if self.can_execute_aggregate_window_storage_substrate() {
+                            self.log_aggregate_window_storage_substrate_dispatch(
+                                select,
+                                "window_function_storage_substrate",
+                            );
+                        } else {
+                            self.admit_select_mem_fallback(cx, "window_function_fallback")
+                                .await?;
+                        }
                     }
                     let rewritten = lean_future(|| self.rewrite_in_subqueries_select(select, params)).await?;
                     let mut bound =
@@ -55614,18 +55550,10 @@ impl Connection {
                     let bound =
                         bind_placeholders_in_select_for_fallback(rewritten.as_ref(), params)?;
                     boxed_future(|| self.execute_join_select(&bound, None)).await
-                } else if where_should_route_to_fallback_for_shortcircuit(self, select) {
-                    // bd-lryih P10: a non-correlated, non-VDBE-lowerable subquery
-                    // sitting in a short-circuitable WHERE position (operand of
-                    // AND/OR/NOT) must be filtered through eval_expr_truthiness so
-                    // `NULL AND E` / `0 AND E` absorb E without executing it —
-                    // matching stock. The VDBE branch below reaches this via
-                    // rewrite_subqueries -> rewrite_in_expr, which EAGERLY executes
-                    // the uncorrelated subquery and errors before any short-circuit.
-                    // Route to execute_join_select, whose per-row WHERE filter
-                    // short-circuits with correct polarity. CRITICAL: bind
-                    // placeholders only — do NOT call rewrite_in_subqueries_select
-                    // here (it would re-trigger the eager execution we are avoiding).
+                } else if select_needs_short_circuit_fallback(self, select) {
+                    // Bind parameters without executing guarded subqueries.
+                    // The row evaluator handles filters and values separately:
+                    // NULL AND E can never pass WHERE but its value needs E.
                     self.admit_select_mem_fallback(cx, "where_shortcircuit_subquery_fallback")
                         .await?;
                     let mut bound = bind_placeholders_in_select_for_fallback(select, params)?;
@@ -57331,15 +57259,9 @@ impl Connection {
         {
             return Ok(Cow::Borrowed(statement));
         }
-        // bd-lryih P10: a single-table SELECT whose WHERE holds a non-correlated,
-        // non-VDBE-lowerable subquery in a short-circuitable position (`NULL AND E`)
-        // must NOT be eager-rewritten here — `rewrite_in_expr` would execute the
-        // subquery at prepare time and error, defeating stock's short-circuit.
-        // Leave it un-rewritten so the execute dispatch routes it to
-        // `execute_join_select`, whose per-row `eval_expr_truthiness` short-circuits
-        // it with correct polarity.
+        // Preserve conditional subqueries through prepare for row dispatch.
         if let Statement::Select(select) = statement
-            && where_should_route_to_fallback_for_shortcircuit(self, select)
+            && select_needs_short_circuit_fallback(self, select)
         {
             return Ok(Cow::Borrowed(statement));
         }
@@ -68179,7 +68101,7 @@ impl Connection {
             && !select_has_unsupported_correlated_scalar_subquery(select, self)
             && !select_has_unsupported_correlated_exists_subquery(select, self)
             && !select_has_correlated_in_subquery(select, self)
-            && !where_should_route_to_fallback_for_shortcircuit(self, select)
+            && !select_needs_short_circuit_fallback(self, select)
     }
 
     fn select_correlated_exists_where_requires_fallback(&self, select: &SelectStatement) -> bool {
@@ -117809,7 +117731,11 @@ impl Connection {
                                 .await?;
                             &owned_bound
                         };
-                        let val = if self.expr_contains_aggregate_with_registry(expr) {
+                        let val = if has_guarded_subquery(expr) {
+                            let refs: Vec<_> = group_rows.iter().collect();
+                            let rows = GroupRows::with_bare_row(&refs, bare_row, cached);
+                            self.eval_guarded_group_value(expr, &rows, representative_row, &col_map).await?
+                        } else if self.expr_contains_aggregate_with_registry(expr) {
                             // If the expression also has subqueries, inline
                             // them first so `eval_group_agg_join_expr` sees
                             // only literals where subqueries once were.
@@ -118226,7 +118152,11 @@ impl Connection {
                             }
                             _ => expr,
                         };
-                        let val = if self.expr_contains_aggregate_with_registry(expr) {
+                        let val = if has_guarded_subquery(expr) {
+                            let refs: Vec<_> = group_rows.iter().collect();
+                            let rows = GroupRows::with_bare_row(&refs, bare_row, cached);
+                            self.eval_guarded_group_value(expr, &rows, representative_row, &col_map).await?
+                        } else if self.expr_contains_aggregate_with_registry(expr) {
                             let inlined_expr;
                             let effective: &Expr = if expr_has_any_subquery(expr) {
                                 inlined_expr = self
@@ -121317,16 +121247,15 @@ impl Connection {
         !rewrite_probe_is_correlated(self, &probe)
     }
 
-    fn with_in_subquery_memo<'a, T>(
+    fn with_subquery_memo<'a, T>(
         &'a self,
-        expr: &'a Expr,
+        expressions: impl IntoIterator<Item = &'a Expr>,
         inner: Pin<Box<dyn Future<Output = T> + 'a>>,
     ) -> InSubqueryMemoFuture<'a, T> {
-        let mut scope = HashMap::new();
-        // Restrict admission to the boolean skeleton of this exact WHERE AST.
-        // In particular, never descend into a nested SELECT: its expression
-        // addresses can be reused after it returns for the next outer row.
-        let mut pending = vec![expr];
+        let mut scope = InSubqueryMemo::default();
+        // The input trees are borrowed for the lifetime of the future.
+        // Never admit an address inside a transient nested SELECT.
+        let mut pending: Vec<_> = expressions.into_iter().collect();
         while let Some(expr) = pending.pop() {
             match expr {
                 Expr::BinaryOp {
@@ -121358,14 +121287,18 @@ impl Connection {
                 } if !matches!(left.as_ref(), Expr::RowValue(..))
                     && self.in_memo_subquery_is_uncorrelated(subquery) =>
                 {
-                    scope.insert(std::ptr::from_ref(expr) as usize, None);
+                    scope.sets.insert(std::ptr::from_ref(expr) as usize, None);
+                }
+                Expr::Subquery(sub, _) | Expr::Exists { subquery: sub, .. }
+                    if !rewrite_probe_is_correlated(self, sub) =>
+                {
+                    scope.values.insert(std::ptr::from_ref(expr) as usize, None);
                 }
                 _ => {}
             }
         }
         InSubqueryMemoFuture {
             conn: self,
-            _expr: expr,
             scope: Some(scope),
             inner,
         }
@@ -122275,9 +122208,8 @@ impl Connection {
     /// left-to-right, and operands past the determining one are never
     /// evaluated, so an error they would raise — e.g. json_each over a
     /// non-JSON value in a trigger WHEN arm — never surfaces. That is stock's
-    /// behavior in WHERE / CASE WHEN / trigger WHEN positions; VALUE contexts
-    /// stay eager (see the And/Or arm in `eval_expr_with_subqueries`), which
-    /// also matches stock.
+    /// behavior in WHERE / CASE WHEN / trigger WHEN positions. Value contexts
+    /// can skip a subquery operand only after a decisive non-NULL value.
     ///
     /// Determination rules, verified cell-by-cell against stock sqlite3
     /// 3.46.1 (including under NOT):
@@ -122558,8 +122490,8 @@ impl Connection {
         Box::pin(async move {
             match expr {
                 Expr::BinaryOp { op, .. } if matches!(op, BinaryOp::And | BinaryOp::Or) => {
-                    let mut chain = Vec::new();
-                    collect_same_binary_op_operands(expr, *op, &mut chain);
+                    let mut chain = SmallVec::<[&Expr; 4]>::new();
+                    collect_same_binary_op_operands_small(expr, *op, &mut chain);
                     debug_assert!(
                         chain.len() >= 2,
                         "And/Or BinaryOp must have at least two operands"
@@ -122655,6 +122587,21 @@ impl Connection {
                         .await
                 }
             };
+            let key = std::ptr::from_ref(expr) as usize;
+            if matches!(expr, Expr::Subquery(..) | Expr::Exists { .. })
+                && let Some(Some(value)) = self.in_subquery_memo.borrow().last()
+                    .and_then(|scope| scope.values.get(&key))
+            {
+                return Ok(value.clone());
+            }
+            let remember = |value: SqliteValue| {
+                if let Some(slot) = self.in_subquery_memo.borrow_mut().last_mut()
+                    .and_then(|scope| scope.values.get_mut(&key))
+                {
+                    *slot = Some(value.clone());
+                }
+                value
+            };
             match expr {
                 Expr::Subquery(sub, _) => {
                     // A scalar subquery must project exactly one column; SQLite
@@ -122689,11 +122636,12 @@ impl Connection {
                         !nested_exists_reuses_compiled_program(&sub_clone),
                     );
                     let rows = execute_nested_select(sub_clone).await?;
-                    Ok(rows
+                    let value = rows
                         .into_iter()
                         .next()
                         .and_then(|r| r.values.into_iter().next())
-                        .unwrap_or(SqliteValue::Null))
+                        .unwrap_or(SqliteValue::Null);
+                    Ok(remember(value))
                 }
                 Expr::Exists { subquery, not, .. } => {
                     // bd-wwqen.2 B2.2: direct MemDB probe for simple correlated
@@ -122747,7 +122695,7 @@ impl Connection {
                     let rows = execute_nested_select(sub_clone).await?;
                     let exists = !rows.is_empty();
                     let truth = if *not { !exists } else { exists };
-                    Ok(SqliteValue::Integer(i64::from(truth)))
+                    Ok(remember(SqliteValue::Integer(i64::from(truth))))
                 }
                 Expr::Placeholder(placeholder, _) => {
                     eval_numbered_placeholder_param(placeholder, params)
@@ -122762,14 +122710,6 @@ impl Connection {
                             .await?;
                         return Ok(sqlite_truth_test_result(&lv, expected, *op));
                     }
-                    // AND/OR are associative under SQLite three-valued logic.
-                    // Nested `Box::pin(async { eval(left).await; eval(right).await })`
-                    // for a left-deep chain of N operators stacks N huge state
-                    // machines on the first poll — enough to overflow the 16 MiB
-                    // fsqlite-worker on mtdt's publication_receipts_immutable_fields
-                    // WHEN (dozens of `OLD.col IS NOT NEW.col OR …`). Flatten the
-                    // chain and fold left-to-right so recursion depth stays O(1)
-                    // async frames per leaf operand, not O(N) per operator.
                     if matches!(op, BinaryOp::And | BinaryOp::Or) {
                         // bd-select-structure-multifacet-hrkoq facet 3: stock SQLite
                         // folds a constant-integer-zero AND subtree to the literal 0 at
@@ -122777,7 +122717,7 @@ impl Connection {
                         // and never evaluating or name-resolving — the other operand.
                         // The relation/column/structure validators already skip such a
                         // subtree via expr_folds_to_integer_zero_via_and; mirror that
-                        // fold here so the eager both-operands materialization below
+                        // fold here so the operand evaluation below
                         // never executes a dead subquery. `SELECT 0 AND (SELECT 1 FROM
                         // missing)` and `... AND 0` then return 0 instead of surfacing
                         // the dead relation's NoSuchTable. Only an exact integer 0
@@ -122786,30 +122726,42 @@ impl Connection {
                         if expr_folds_to_integer_zero_via_and(expr) {
                             return Ok(SqliteValue::Integer(0));
                         }
-                        let mut chain = Vec::new();
-                        collect_same_binary_op_operands(expr, *op, &mut chain);
-                        debug_assert!(
-                            chain.len() >= 2,
-                            "And/Or BinaryOp must have at least two operands"
-                        );
-                        // Value context stays EAGER, matching stock: in a
-                        // result column stock materializes both operands of
-                        // OP_And/OP_Or, so an error raised by the right
-                        // operand surfaces even when the left already
-                        // determined the result. Truth contexts (trigger
-                        // WHEN) short-circuit via eval_expr_truthiness
-                        // instead, mirroring stock's ExprIfTrue/IfFalse
-                        // split.
-                        let mut acc = self
-                            .eval_expr_with_subqueries(chain[0], row, col_map, params)
-                            .await?;
-                        for operand in chain.iter().skip(1) {
-                            let next = self
-                                .eval_expr_with_subqueries(operand, row, col_map, params)
+                        // Preserve the binary tree: in (S OR x) OR y, y can
+                        // skip the entire left child, including x. An explicit
+                        // stack keeps a long chain off the async call stack.
+                        let has_subqueries = expr_has_subquery_or_in_table(expr);
+                        let mut pending = Vec::new();
+                        let mut next = expr;
+                        'descend: loop {
+                            while let Expr::BinaryOp { left, op: node, right, .. } = next
+                                && node == op
+                            {
+                                let (first, second) = if has_subqueries {
+                                    boolean_operand_order(left, right)
+                                } else {
+                                    (left.as_ref(), right.as_ref())
+                                };
+                                pending.push((second, None));
+                                next = first;
+                            }
+                            let mut value = self
+                                .eval_expr_with_subqueries(next, row, col_map, params)
                                 .await?;
-                            acc = eval_binary_op(&acc, *op, &next);
+                            while let Some((second, first)) = pending.pop() {
+                                if let Some(first) = first {
+                                    value = eval_binary_op(&first, *op, &value);
+                                } else if has_subqueries
+                                    && let Some(decided) = decided_boolean_value(*op, &value, second)
+                                {
+                                    value = decided;
+                                } else {
+                                    pending.push((second, Some(value)));
+                                    next = second;
+                                    continue 'descend;
+                                }
+                            }
+                            return Ok(value);
                         }
-                        return Ok(acc);
                     }
                     // bd-2fong red 2: eval_join_binary_op derives operand
                     // metadata from the static exprs, and its connection-less
@@ -123442,7 +123394,7 @@ impl Connection {
                                 .in_subquery_memo
                                 .borrow()
                                 .last()
-                                .and_then(|scope| scope.get(&memo_key))
+                                .and_then(|scope| scope.sets.get(&memo_key))
                                 .and_then(Option::as_ref)
                                 .map(|cached| Arc::clone(&cached.rows));
                             if let Some(rows) = cached {
@@ -123460,7 +123412,7 @@ impl Connection {
                                     .in_subquery_memo
                                     .borrow_mut()
                                     .last_mut()
-                                    .and_then(|scope| scope.get_mut(&memo_key))
+                                    .and_then(|scope| scope.sets.get_mut(&memo_key))
                                 {
                                     *slot = Some(MaterializedInSubquery::new(Arc::clone(&rows)));
                                 }
@@ -123576,7 +123528,7 @@ impl Connection {
                             .in_subquery_memo
                             .borrow_mut()
                             .last_mut()
-                            .and_then(|scope| scope.get_mut(&memo_key))
+                            .and_then(|scope| scope.sets.get_mut(&memo_key))
                             .and_then(Option::as_mut)
                     {
                         return Ok(cached.probe(
@@ -124946,9 +124898,16 @@ impl Connection {
             }
         }
 
-        // Compile and execute the raw scan that feeds GROUP BY aggregation.
-        let program = self.compile_table_select(&raw_select).await?;
-        let (raw_rows, _, _) = self.execute_table_program(&program, params, false).await?;
+        // A guarded WHERE survives rewriting. Apply the same admission check
+        // as a standalone scan before passing it to bytecode (GH#407). Only
+        // the input scan needs row evaluation, not the grouping or HAVING.
+        let raw_rows = if select_needs_short_circuit_fallback(self, &raw_select) {
+            boxed_future(|| self.execute_join_select(&raw_select, params)).await?
+        } else {
+            let program = self.compile_table_select(&raw_select).await?;
+            let (rows, _, _) = self.execute_table_program(&program, params, false).await?;
+            rows
+        };
 
         // SQL semantics: implicit aggregation (no GROUP BY) on an empty table
         // must produce exactly one row with default aggregate values (COUNT→0,
@@ -125244,7 +125203,11 @@ impl Connection {
                         values.push(SqliteValue::Null);
                     }
                     GroupByColumn::Plain(expr) => {
-                        let val = if self.expr_contains_aggregate_with_registry(expr) {
+                        let val = if has_guarded_subquery(expr) {
+                            let refs: Vec<_> = group_rows.iter().collect();
+                            let rows = GroupRows::with_bare_row(&refs, repr_row, cached);
+                            self.eval_guarded_group_value(expr, &rows, representative_row, &col_map).await?
+                        } else if self.expr_contains_aggregate_with_registry(expr) {
                             let inlined_expr;
                             let effective: &Expr = if expr_has_any_subquery(expr) {
                                 inlined_expr = self
@@ -125627,7 +125590,11 @@ impl Connection {
                         .unwrap_or(&empty_group_row);
                     let mut extra_values = Vec::with_capacity(extra_order_terms.len());
                     for (_term_idx, expr) in &extra_order_terms {
-                        let val = if self.expr_contains_aggregate_with_registry(expr) {
+                        let val = if has_guarded_subquery(expr) {
+                            let refs: Vec<_> = group_rows.iter().collect();
+                            let rows = GroupRows::with_bare_row(&refs, bare_row, cached);
+                            self.eval_guarded_group_value(expr, &rows, representative_row, &col_map).await?
+                        } else if self.expr_contains_aggregate_with_registry(expr) {
                             let inlined_expr;
                             let effective: &Expr = if expr_has_any_subquery(expr) {
                                 inlined_expr = self
@@ -128135,9 +128102,7 @@ impl Connection {
             }
         }
 
-        // Execute raw SELECT * scan.
-        // When JOINs are present, use execute_join_select to materialize
-        // rows from all joined tables; otherwise use single-table path.
+        // Window inputs use the same guard check as grouped scans.
         let mut raw_select = build_raw_scan_select(select);
         if let SelectCore::Select { columns, .. } = &mut raw_select.body.select {
             *columns = if has_join {
@@ -128159,7 +128124,10 @@ impl Connection {
         // buffer, `col_map.len()` values a row: one allocation instead of one
         // per row. The join materializer's rows keep their vectors, moved
         // rather than copied.
-        let mut row_values = if has_join {
+        let mut row_values = if has_join
+            || select_needs_short_circuit_fallback(self, &raw_select)
+            || self.select_correlated_subquery_fallback_reason(&raw_select).is_some()
+        {
             let rows = self.execute_join_select(&raw_select, params).await?;
             WindowScanRows::Rows(rows.into_iter().map(|r| r.values).collect())
         } else {
@@ -134672,7 +134640,9 @@ impl Connection {
                 natural_constraint = JoinConstraint::Using(shared);
                 Some(&natural_constraint)
             } else if let Some(JoinConstraint::On(on_expr)) = &join.constraint {
-                if expr_has_any_subquery(on_expr) {
+                if expr_has_any_subquery(on_expr)
+                    && !defer_join_subqueries(join.join_type.kind, on_expr)
+                {
                     let resolved = lean_future(|| {
                         self.pre_resolve_non_correlated_subqueries_in_expr(on_expr, params)
                     })
@@ -134737,27 +134707,22 @@ impl Connection {
                 continue;
             }
 
-            let on_has_correlated_subquery = matches!(
-                effective_constraint,
-                Some(JoinConstraint::On(expr)) if expr_has_any_subquery(expr)
-            );
-            if on_has_correlated_subquery {
-                let on_expr = match effective_constraint {
-                    Some(JoinConstraint::On(e)) => e.clone(),
-                    _ => unreachable!("on_has_correlated_subquery implies On constraint"),
-                };
-                combined = lean_future(|| {
-                    self.execute_single_join_with_correlated_subqueries(
+            if let Some(JoinConstraint::On(on_expr)) = effective_constraint
+                && expr_has_any_subquery(on_expr)
+            {
+                combined = self.with_subquery_memo(
+                    [on_expr],
+                    Box::pin(self.execute_single_join_with_subqueries(
                         &combined,
                         right_rows,
                         right_width,
                         current_width,
                         join.join_type.kind,
-                        &on_expr,
+                        on_expr,
                         &col_map,
                         None,
-                    )
-                })
+                    )),
+                )
                 .await?;
             } else {
                 combined = self.with_fallback_function_registry(|| {
@@ -134809,14 +134774,30 @@ impl Connection {
             .map(|(rows, _)| rows)
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn execute_join_select_with_offset_progress(
         &self,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
     ) -> Result<(Vec<Row>, Option<usize>)> {
         let bound_select = bind_placeholders_in_select_for_fallback(select, params)?;
-        let select = &bound_select;
+        let execute = self.execute_bound_join_select(&bound_select);
+        if let SelectCore::Select { columns, .. } = &bound_select.body.select {
+            let mut guarded = columns.iter().filter_map(|col| match col {
+                ResultColumn::Expr { expr, .. } if has_guarded_subquery(expr) => Some(expr),
+                _ => None,
+            }).peekable();
+            if guarded.peek().is_some() {
+                return self.with_subquery_memo(guarded, Box::pin(execute)).await;
+            }
+        }
+        execute.await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_bound_join_select(
+        &self,
+        select: &SelectStatement,
+    ) -> Result<(Vec<Row>, Option<usize>)> {
         let params = None;
         let SelectCore::Select {
             columns,
@@ -135383,6 +135364,24 @@ impl Connection {
         };
         #[cfg(not(feature = "ext-fts5"))]
         let effective_where_clause_for_eval = effective_where_clause;
+        // Like ON, a table WHERE evaluates its independent terms before
+        // correlated probes. Reorder only the already-bound residual filter.
+        let reordered_where = effective_where_clause_for_eval.and_then(|expr| {
+            if !matches!(expr, Expr::BinaryOp { op: BinaryOp::And, .. })
+                || !expr_has_any_subquery(expr)
+            {
+                return None;
+            }
+            let mut terms = Vec::new();
+            flatten_and_terms(expr, &mut terms);
+            if terms.is_sorted_by_key(|term| self.filter_term_has_correlated_probe(term)) {
+                return None;
+            }
+            terms.sort_by_cached_key(|term| self.filter_term_has_correlated_probe(term));
+            rebuild_and_terms(terms.into_iter().cloned().collect())
+        });
+        let effective_where_clause_for_eval =
+            reordered_where.as_ref().or(effective_where_clause_for_eval);
         let fts5_aux_context = if limit_is_zero {
             Fts5AuxContext::default()
         } else {
@@ -135877,7 +135876,7 @@ impl Connection {
             };
             where_already_applied = true;
             if let Some(where_expr) = stream_where_expr {
-                self.with_in_subquery_memo(where_expr, Box::pin(stream_body))
+                self.with_subquery_memo([where_expr], Box::pin(stream_body))
                     .await?
             } else {
                 stream_body.await?
@@ -135993,7 +135992,9 @@ impl Connection {
                 natural_constraint = JoinConstraint::Using(shared);
                 Some(&natural_constraint)
             } else if let Some(JoinConstraint::On(on_expr)) = &join.constraint {
-                if expr_has_any_subquery(on_expr) {
+                if expr_has_any_subquery(on_expr)
+                    && !defer_join_subqueries(join.join_type.kind, on_expr)
+                {
                     let resolved = lean_future(|| {
                         self.pre_resolve_non_correlated_subqueries_in_expr(on_expr, params)
                     })
@@ -136083,32 +136084,24 @@ impl Connection {
                 continue;
             }
 
-            // B3 (s83k): if the resolved ON still contains a subquery, it's
-            // correlated and needs per-pair `inline_subqueries_in_expr`
-            // evaluation (which has Connection access). Fall back to a
-            // Connection-aware nested loop in that case. The free-function
-            // `execute_single_join` cannot execute subqueries.
-            let on_has_correlated_subquery = matches!(
-                effective_constraint,
-                Some(JoinConstraint::On(expr)) if expr_has_any_subquery(expr)
-            );
-            if on_has_correlated_subquery {
-                let on_expr = match effective_constraint {
-                    Some(JoinConstraint::On(e)) => e.clone(),
-                    _ => unreachable!("on_has_correlated_subquery implies On constraint"),
-                };
-                combined = lean_future(|| {
-                    self.execute_single_join_with_correlated_subqueries(
+            // A correlated or guarded ON subquery needs the connection's
+            // per-pair evaluator. The free-function join cannot execute it.
+            if let Some(JoinConstraint::On(on_expr)) = effective_constraint
+                && expr_has_any_subquery(on_expr)
+            {
+                combined = self.with_subquery_memo(
+                    [on_expr],
+                    Box::pin(self.execute_single_join_with_subqueries(
                         &combined,
                         right_rows,
                         right_width,
                         current_width,
                         join.join_type.kind,
-                        &on_expr,
+                        on_expr,
                         &col_map,
                         join_row_limit,
-                    )
-                })
+                    )),
+                )
                 .await?;
             } else if join_idx + 1 == from.joins.len()
                 && effective_constraint.is_none()
@@ -136181,8 +136174,8 @@ impl Connection {
                 let left_rows = std::mem::take(&mut combined);
                 let combined_width = current_width + right_width;
                 combined = self
-                    .with_in_subquery_memo(
-                        where_expr,
+                    .with_subquery_memo(
+                        [where_expr],
                         Box::pin(async {
                             let mut filtered: Vec<Vec<SqliteValue>> = Vec::new();
                             let mut scratch: Vec<SqliteValue> =
@@ -136322,8 +136315,8 @@ impl Connection {
             // memo is never consulted across statements.
             let _exists_memo_guard = self.arm_exists_probe_memo_pinned(where_expr, &col_map);
             combined = self
-                .with_in_subquery_memo(
-                    where_expr,
+                .with_subquery_memo(
+                    [where_expr],
                     Box::pin(async {
                         let initial_cap =
                             where_row_limit.map_or(combined.len(), |cap| combined.len().min(cap));
@@ -136921,22 +136914,23 @@ impl Connection {
         Ok((result, remaining_offset))
     }
 
-    /// Connection-aware nested-loop JOIN with per-pair subquery inlining.
-    ///
-    /// B3 (s83k): the free-function `execute_single_join` evaluates the ON
-    /// predicate via `eval_join_expr`, which has no Connection access and
-    /// fails on `Expr::In { set: InSet::Subquery, .. }` / `Expr::Subquery` /
-    /// `Expr::Exists`. When pre-resolution leaves a correlated subquery in
-    /// place (because it references one of the joined rows), we need a
-    /// per-pair evaluator that substitutes the combined row's values into
-    /// the subquery before execution. `inline_subqueries_in_expr` already
-    /// implements that substitution, so we route through it here.
-    ///
-    /// This loses the hash-join fast path for IN-subquery JOIN ONs, but
-    /// these are rare; the previous behavior was returning
-    /// `NotImplemented`, which is a strictly worse outcome.
+    /// SQLite splits top-level AND terms, testing terms with correlated
+    /// scalar/EXISTS probes last. A top-level IN's own SELECT contributes
+    /// dependencies but does not by itself move the term to that pass.
+    fn filter_term_has_correlated_probe(&self, term: &Expr) -> bool {
+        match term {
+            Expr::In { expr, set: InSet::Subquery(sub), .. } => {
+                expr_has_correlated_subquery_deep(expr, self)
+                    || select_contains_subquery_matching(sub, self, &subquery_is_correlated)
+            }
+            _ => expr_has_correlated_subquery_deep(term, self),
+        }
+    }
+
+    /// Check ON terms against the candidate pair before null extension.
+    /// Inlining the entire predicate here would execute skipped subqueries.
     #[allow(clippy::too_many_arguments)]
-    async fn execute_single_join_with_correlated_subqueries(
+    async fn execute_single_join_with_subqueries(
         &self,
         left: &[Vec<SqliteValue>],
         right: &[Vec<SqliteValue>],
@@ -136963,6 +136957,10 @@ impl Connection {
         };
         let mut scratch: Vec<SqliteValue> = Vec::with_capacity(combined_width);
 
+        let mut terms = Vec::new();
+        flatten_and_terms(on_expr, &mut terms);
+        terms.sort_by_cached_key(|term| self.filter_term_has_correlated_probe(term));
+
         for left_row in left {
             let mut matched = false;
             for (ri, right_row) in right.iter().enumerate() {
@@ -136970,13 +136968,15 @@ impl Connection {
                 scratch.extend_from_slice(left_row);
                 scratch.extend_from_slice(&right_row[..right_width]);
 
-                let inlined = self
-                    .inline_subqueries_in_expr(on_expr, &scratch, col_map)
-                    .await?;
-                let predicate_value = self
-                    .eval_expr_with_subqueries(&inlined, &scratch, col_map, None)
-                    .await?;
-                let passes = is_sqlite_truthy(&predicate_value);
+                let mut passes = true;
+                for term in &terms {
+                    if self.eval_expr_truthiness(term, true, &scratch, col_map, None).await?
+                        != Some(true)
+                    {
+                        passes = false;
+                        break;
+                    }
+                }
 
                 if passes {
                     matched = true;
@@ -138406,19 +138406,55 @@ impl Connection {
         })
     }
 
-    /// Resolve EXISTS / scalar / IN Subquery nodes inside a HAVING expression
-    /// by substituting outer column references from the group's representative
-    /// row and executing each subquery lazily. Returns a rewritten expression
-    /// with those nodes replaced by literal values.
-    async fn resolve_having_subqueries_with_using(
+    async fn eval_guarded_group_value(
         &self,
         expr: &Expr,
-        row: &[SqliteValue],
+        rows: &GroupRows<'_>,
+        representative: &[SqliteValue],
         col_map: &[(String, String, bool)],
-        using_skip: Option<&HashSet<usize>>,
+    ) -> Result<SqliteValue> {
+        let bound = self.bind_group_values(expr, &[], &[], rows, col_map)?;
+        self.eval_expr_with_subqueries(&bound, representative, col_map, None).await
+    }
+
+    /// Finalize the group's aggregates and bind output aliases, leaving
+    /// conditional subqueries for the row evaluator. Do not descend into a
+    /// nested SELECT, whose aggregates and names belong to its own scope.
+    fn bind_group_values(
+        &self,
+        expr: &Expr,
+        values: &[SqliteValue],
+        columns: &[ResultColumn],
+        rows: &GroupRows<'_>,
+        col_map: &[(String, String, bool)],
     ) -> Result<Expr> {
-        self.inline_subqueries_in_expr_with_using(expr, row, col_map, using_skip)
-            .await
+        let mut bound = expr.clone();
+        let mut status = Ok(());
+        self.with_fallback_function_registry(|| {
+            walk_expr_mut(&mut bound, UNPLACED_AGGREGATE_WALK_SITE, false, &mut |node, _| {
+                if status.is_err() {
+                    return false;
+                }
+                match node {
+                    Expr::FunctionCall { name, args, .. }
+                        if is_current_aggregate_fn(name, args) && !is_scalar_max_min(name, args) => {}
+                    Expr::Column(col, _) if !columns.is_empty() && col.table.is_none()
+                        && find_col_in_map(col_map, None, &col.column, None).is_err() => {}
+                    _ => return true,
+                }
+                status = evaluate_having_value(node, values, columns, rows, col_map).map(|value| {
+                    *node = Expr::BoundOuterValue {
+                        value,
+                        affinity: None,
+                        collation: BoundCollation::Unspecified,
+                        span: node.span(),
+                    };
+                });
+                false
+            });
+        });
+        status?;
+        Ok(bound)
     }
 
     /// Evaluate a HAVING predicate that contains subqueries with short-circuit
@@ -138478,6 +138514,7 @@ impl Connection {
                     right,
                     ..
                 } => {
+                    let (left, right) = boolean_operand_order(left, right);
                     if self
                         .eval_having_predicate_with_subqueries(
                             left,
@@ -138582,9 +138619,18 @@ impl Connection {
                     )
                     .await
                 }
+                _ if has_guarded_subquery(having)
+                    || matches!(having, Expr::Case { operand: Some(_), .. }) =>
+                {
+                    let bound = self.bind_group_values(having, values, columns, rows, col_map)?;
+                    let value = self
+                        .eval_expr_with_subqueries(&bound, representative_row, col_map, None)
+                        .await?;
+                    Ok(is_sqlite_truthy(&value))
+                }
                 _ => {
                     let resolved = self
-                        .resolve_having_subqueries_with_using(
+                        .inline_subqueries_in_expr_with_using(
                             having,
                             representative_row,
                             col_map,
@@ -139482,6 +139528,9 @@ impl Connection {
         }
     }
 
+    /// Keep indexed EXISTS and scalar probes compiled when possible. A lone
+    /// min/max with bare columns must source its correlated projections from
+    /// the extremum row (bd-3radn), not an arbitrary row in this fallback.
     fn select_correlated_subquery_fallback_reason(
         &self,
         select: &SelectStatement,
@@ -158953,7 +159002,9 @@ async fn rewrite_in_select_core(
     } = core
     {
         for col in columns.iter_mut() {
-            if let ResultColumn::Expr { expr, .. } = col {
+            if let ResultColumn::Expr { expr, .. } = col
+                && !has_guarded_subquery(expr)
+            {
                 rewrite_in_expr(expr, conn, rewrite_in, params).await?;
             }
         }
@@ -158966,7 +159017,9 @@ async fn rewrite_in_select_core(
             // bd-x25ka(a): a table WHERE is cost-reordered by stock, so a never-true
             // constant folds in either position; a FROM-less WHERE is left-to-right.
             fold_never_true_and_in_filter(wh, from.is_some());
-            rewrite_in_expr(wh, conn, rewrite_in, params).await?;
+            if !has_guarded_subquery(wh) {
+                rewrite_in_expr(wh, conn, rewrite_in, params).await?;
+            }
         }
         for expr in group_by.iter_mut() {
             rewrite_in_expr(expr, conn, rewrite_in, params).await?;
@@ -159001,12 +159054,11 @@ async fn rewrite_in_select_core(
         if let Some(from) = from.as_mut() {
             for join in from.joins.iter_mut() {
                 if let Some(JoinConstraint::On(on_expr)) = join.constraint.as_mut() {
-                    // bd-815xj: a JOIN always runs over a scan, so its ON is planner
-                    // cost-reordered — fold `(subquery) AND never-true` (even under
-                    // OR) without materializing the subquery, like a table WHERE
-                    // (rusqlite oracle).
-                    fold_never_true_and_in_filter(on_expr, true);
-                    rewrite_in_expr(on_expr, conn, rewrite_in, params).await?;
+                    let inner = matches!(join.join_type.kind, JoinKind::Inner | JoinKind::Cross);
+                    fold_never_true_and_in_filter(on_expr, inner);
+                    if !has_guarded_subquery(on_expr) {
+                        rewrite_in_expr(on_expr, conn, rewrite_in, params).await?;
+                    }
                 }
             }
         }
@@ -163223,12 +163275,14 @@ fn dml_expr_has_uncompiled_correlated_subquery(expr: &Expr, conn: &Connection) -
 /// Whether `expr` holds a correlated subquery of any kind, nested ones
 /// included.
 fn expr_has_correlated_subquery_deep(expr: &Expr, conn: &Connection) -> bool {
-    expr_contains_subquery_matching_deep(expr, conn, &|subquery, conn| {
-        let (SubqueryExprRef::Scalar(inner)
-        | SubqueryExprRef::Exists(inner)
-        | SubqueryExprRef::In(inner)) = subquery;
-        is_correlated_subquery_in_connection(inner, conn)
-    })
+    expr_contains_subquery_matching_deep(expr, conn, &subquery_is_correlated)
+}
+
+fn subquery_is_correlated(subquery: SubqueryExprRef<'_>, conn: &Connection) -> bool {
+    let (SubqueryExprRef::Scalar(inner)
+    | SubqueryExprRef::Exists(inner)
+    | SubqueryExprRef::In(inner)) = subquery;
+    is_correlated_subquery_in_connection(inner, conn)
 }
 
 /// The table a SELECT scans when its FROM is exactly one base table, with its
@@ -164799,20 +164853,38 @@ fn subquery_is_noncorrelated_nonlowerable(
     }
 }
 
-// bd-lryih P10: true iff `select` is a plain single-table SELECT whose WHERE holds
-// a `subquery_is_noncorrelated_nonlowerable` subquery in a short-circuitable
-// position (reachable through an AND/OR/NOT connective). Such a query errors on
-// the VDBE path (rewrite_in_expr eagerly executes the subquery) though stock
-// short-circuits it (`NULL AND E`, `0 AND E`), so preserve the WHERE for the
-// fallback executor's per-row `eval_expr_truthiness`. The caller folds aggregate
-// projections through execute_group_by_join_select after that same row filter.
-fn where_should_route_to_fallback_for_shortcircuit(
+/// Keep the original operands through both SELECT rewrites so the bytecode or
+/// row evaluator can decide whether to enter a subquery. Stop at the boundary
+/// of each nested SELECT, which has its own evaluation order.
+fn has_guarded_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinaryOp { op: BinaryOp::And | BinaryOp::Or, .. } => expr.contains_subquery(),
+        _ => expr.any_operand(has_guarded_subquery),
+    }
+}
+
+/// An inner join's independent top-level conjuncts can run before the
+/// scan. Outer joins test them at the join, and OR branches in either
+/// kind of join remain conditional.
+fn defer_join_subqueries(kind: JoinKind, expr: &Expr) -> bool {
+    if matches!(kind, JoinKind::Inner | JoinKind::Cross)
+        && let Expr::BinaryOp { op: BinaryOp::And, left, right, .. } = expr
+    {
+        return defer_join_subqueries(kind, left) || defer_join_subqueries(kind, right);
+    }
+    has_guarded_subquery(expr)
+}
+
+// A guarded subquery the bytecode cannot lower must reach the row evaluator.
+// Supported scalar, EXISTS and IN expressions keep their compiled branches.
+fn select_needs_short_circuit_fallback(
     conn: &Connection,
     select: &SelectStatement,
 ) -> bool {
     let SelectCore::Select {
         from: Some(from),
-        where_clause: Some(where_expr),
+        columns,
+        where_clause,
         group_by,
         having,
         ..
@@ -164830,10 +164902,6 @@ fn where_should_route_to_fallback_for_shortcircuit(
     {
         return false;
     }
-    // Short-circuitable position = under an AND/OR/NOT connective. A subquery that
-    // is the sole WHERE leaf or only under value/comparison operators is always
-    // evaluated by stock and already handled correctly on the VDBE path, so we
-    // leave those there.
     fn walk(conn: &Connection, e: &Expr) -> bool {
         match e {
             Expr::BinaryOp {
@@ -164861,10 +164929,14 @@ fn where_should_route_to_fallback_for_shortcircuit(
                 conn,
                 &subquery_is_noncorrelated_nonlowerable,
             ),
-            _ => false,
+            _ => e.any_operand(|child| walk(conn, child)),
         }
     }
-    walk(conn, where_expr)
+    where_clause.as_ref().is_some_and(|expr| walk(conn, expr))
+        || columns.iter().any(|column| {
+            matches!(column, ResultColumn::Expr { expr, .. }
+                if has_guarded_subquery(expr) && walk(conn, expr))
+        })
 }
 
 /// `outer` names the single table the enclosing scan reads, when an indexed
@@ -168588,6 +168660,7 @@ fn collect_same_binary_op_operands_small<'a>(
     target_op: BinaryOp,
     out: &mut SmallVec<[&'a Expr; 4]>,
 ) {
+    let reorder_or = target_op == BinaryOp::Or && expr_has_subquery_or_in_table(expr);
     let mut stack = SmallVec::<[&'a Expr; 8]>::new();
     stack.push(expr);
     while let Some(node) = stack.pop() {
@@ -168596,8 +168669,15 @@ fn collect_same_binary_op_operands_small<'a>(
         } = node
             && *op == target_op
         {
-            stack.push(right);
-            stack.push(left);
+            // Top-level AND conjuncts are separate filter terms. OR is
+            // one jump expression, so a plain right operand can run first.
+            let (first, second) = if reorder_or {
+                boolean_operand_order(left, right)
+            } else {
+                (left.as_ref(), right.as_ref())
+            };
+            stack.push(second);
+            stack.push(first);
         } else {
             out.push(node);
         }
@@ -183079,7 +183159,11 @@ impl MaterializedInSubquery {
     }
 }
 
-type InSubqueryMemo = HashMap<usize, Option<MaterializedInSubquery>>;
+#[derive(Default)]
+struct InSubqueryMemo {
+    sets: HashMap<usize, Option<MaterializedInSubquery>>,
+    values: HashMap<usize, Option<SqliteValue>>,
+}
 
 /// Restores this future's frame before another future can be polled. Nested
 /// WHERE polls unwind in stack order; suspended futures never occupy the stack.
@@ -183099,7 +183183,6 @@ impl Drop for InSubqueryMemoGuard<'_> {
 /// in any order drops only that future's frame, without exposing it to peers.
 struct InSubqueryMemoFuture<'a, T> {
     conn: &'a Connection,
-    _expr: &'a Expr,
     scope: Option<InSubqueryMemo>,
     inner: Pin<Box<dyn Future<Output = T> + 'a>>,
 }
@@ -184723,12 +184806,12 @@ mod exists_value_set_tests {
                 let finish_a = Cell::new(false);
                 let finish_b = Cell::new(false);
                 // Exactly the same live AST address, with different bindings.
-                let mut a = Box::pin(conn.with_in_subquery_memo(
-                    expr,
+                let mut a = Box::pin(conn.with_subquery_memo(
+                    [expr],
                     Box::pin(probe_until_released(&conn, expr, 1, &finish_a)),
                 ));
-                let mut b = Box::pin(conn.with_in_subquery_memo(
-                    expr,
+                let mut b = Box::pin(conn.with_subquery_memo(
+                    [expr],
                     Box::pin(probe_until_released(&conn, expr, 2, &finish_b)),
                 ));
                 let mut context = Context::from_waker(Waker::noop());
@@ -191715,9 +191798,10 @@ fn fold_select_core_filters_never_true(core: &mut SelectCore) {
         if let Some(from) = from.as_mut() {
             for join in from.joins.iter_mut() {
                 if let Some(JoinConstraint::On(on)) = join.constraint.as_mut() {
-                    // bd-815xj: a JOIN always runs over a scan, so its ON is
-                    // cost-reordered like a table WHERE.
-                    fold_never_true_and_in_filter(on, true);
+                    // A constant term in an outer ON is tested at the join,
+                    // in order with other non-correlated terms.
+                    let inner = matches!(join.join_type.kind, JoinKind::Inner | JoinKind::Cross);
+                    fold_never_true_and_in_filter(on, inner);
                 }
             }
         }
@@ -219414,28 +219498,23 @@ fn literal_to_join_value(lit: &Literal) -> SqliteValue {
     }
 }
 
-/// Evaluate a binary operator on two plain `SqliteValue`s.
-/// Flatten an associative `And`/`Or` tree into left-to-right operand refs.
-///
-/// Used by [`Connection::eval_expr_with_subqueries`] so long WHEN clauses do
-/// not nest one `BoxFuture` state machine per operator. Sync recursion here is
-/// intentional and cheap (pointer frames only); the async stack explosion was
-/// from nested `Box::pin(async { … })` depth proportional to operator count.
-fn collect_same_binary_op_operands<'e>(expr: &'e Expr, op: BinaryOp, out: &mut Vec<&'e Expr>) {
-    match expr {
-        Expr::BinaryOp {
-            left,
-            op: node_op,
-            right,
-            ..
-        } if *node_op == op => {
-            collect_same_binary_op_operands(left, op, out);
-            collect_same_binary_op_operands(right, op, out);
-        }
-        other => out.push(other),
+/// SQLite's exprEvalRhsFirst. When both operands contain subqueries,
+/// the left still runs first. Never reorder the AST or its parameters.
+fn boolean_operand_order<'a>(left: &'a Expr, right: &'a Expr) -> (&'a Expr, &'a Expr) {
+    if !right.contains_subquery() && left.contains_subquery() {
+        (right, left)
+    } else {
+        (left, right)
     }
 }
 
+fn decided_boolean_value(op: BinaryOp, first: &SqliteValue, second: &Expr) -> Option<SqliteValue> {
+    let decisive = op == BinaryOp::Or;
+    (!first.is_null() && is_sqlite_truthy(first) == decisive && second.contains_subquery())
+        .then_some(SqliteValue::Integer(i64::from(decisive)))
+}
+
+/// Evaluate a binary operator on two plain `SqliteValue`s.
 fn eval_binary_op(left: &SqliteValue, op: BinaryOp, right: &SqliteValue) -> SqliteValue {
     match op {
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le => {
