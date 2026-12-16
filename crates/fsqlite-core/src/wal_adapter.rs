@@ -8,7 +8,7 @@
 //! - `CheckpointTargetAdapterRef` wraps `CheckpointPageWriter` to satisfy the
 //!   WAL executor's [`CheckpointTarget`] trait (WAL -> pager direction).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -5330,25 +5330,37 @@ impl ObservedCertificateHorizon {
     }
 }
 
-/// bd-w4pr1.7: the newest certificate record a backend of this process proved
-/// to authorize its WAL boundary, shared by every backend opened on the same
-/// `-wal` path.
+/// bd-w4pr1.7: the newest certificate records backends of this process proved
+/// to authorize their WAL boundaries, shared by every backend opened on the
+/// same `-wal` path.
 ///
 /// [`PathRefreshingWalBackend::authorized_certificate_record`] caches that
 /// verdict per connection: the verdict depends only on the record, its WAL
 /// generation, the commit marker and the digest of the frames it covers, all
 /// immutable within the generation. With several connections committing, each
 /// one's newest record is a peer's, so every connection re-read and re-hashed
-/// every peer commit's frames at its next begin and commit. This slot carries
-/// the same verdict across the process: it is filled where a backend's own
+/// every peer commit's frames at its next begin and commit. These slots carry
+/// the same verdict across the process: they are filled where a backend's own
 /// cache is (its own published commit, or a record it digested), and a reader
-/// accepts a record from it only when the record it read from the sidecar is
-/// equal to it in full and lies inside the reader's frame snapshot, the test
+/// accepts a record from them only when the record it read from the sidecar is
+/// equal to one in full and lies inside the reader's frame snapshot, the test
 /// its own cache applies.
+///
+/// bd-jm7q9 (owner decision 2026-12-15: siblings in one process trust a commit
+/// a sibling verified): a reader whose pinned horizon ends exactly at a held
+/// record's commit marker takes the logical horizon from the record itself
+/// ([`Self::commit_seq_ending_at`]) instead of reading the sidecar back. The
+/// last [`IN_PROCESS_AUTHORIZED_RECORDS`] records are kept, so readers of
+/// interleaved writers still find the record their horizon ends at.
 #[derive(Debug, Default)]
 struct InProcessAuthorizedCertificate {
-    record: std::sync::Mutex<Option<ParallelWalDurableCertificateRecord>>,
+    records: std::sync::Mutex<VecDeque<ParallelWalDurableCertificateRecord>>,
 }
+
+/// How many of the newest authorized records [`InProcessAuthorizedCertificate`]
+/// keeps (bd-jm7q9): enough for every writer of an 8-16 writer process to find
+/// the record its pinned horizon ends at.
+const IN_PROCESS_AUTHORIZED_RECORDS: usize = 16;
 
 impl InProcessAuthorizedCertificate {
     fn for_wal_path(wal_path: &Path) -> Arc<Self> {
@@ -5369,21 +5381,42 @@ impl InProcessAuthorizedCertificate {
     }
 
     fn holds(&self, record: &ParallelWalDurableCertificateRecord) -> bool {
-        self.record
+        self.records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            == Some(record)
+            .iter()
+            .any(|held| held == record)
     }
 
     fn store(&self, record: &ParallelWalDurableCertificateRecord) {
-        let mut slot = self
-            .record
+        let mut records = self
+            .records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.as_ref() != Some(record) {
-            *slot = Some(record.clone());
+        if records.iter().any(|held| held == record) {
+            return;
         }
+        if records.len() == IN_PROCESS_AUTHORIZED_RECORDS {
+            records.pop_front();
+        }
+        records.push_back(record.clone());
+    }
+
+    /// The commit sequence of the held record of `generation` whose final
+    /// (commit-marker) frame is the zero-based `last_commit_frame`, if any.
+    fn commit_seq_ending_at(
+        &self,
+        generation: WalGenerationIdentity,
+        last_commit_frame: usize,
+    ) -> Option<u64> {
+        let frame_end = u64::try_from(last_commit_frame).ok()?.checked_add(1)?;
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|held| held.wal_generation == generation && held.wal_frame_end == frame_end)
+            .map(|held| held.certificate.commit_seq_hi.get())
     }
 }
 
@@ -9079,6 +9112,23 @@ where
             let Some(last_commit_frame) = pinned.last_commit_frame else {
                 return Ok(None);
             };
+            // bd-jm7q9 (owner decision 2026-12-15): a record this process
+            // authorized (a sibling's own published commit, or one a sibling
+            // digested) that ends exactly at the pinned commit marker yields
+            // the horizon the sidecar read below would: its tail is empty, so
+            // the visible sequence is its own. A foreign commit or a WAL reset
+            // moves the pinned (generation, last_commit_frame) off every held
+            // record and takes the read.
+            if let Some(commit_seq_hi) = self
+                .in_process_authorized_certificate
+                .commit_seq_ending_at(pinned.generation, last_commit_frame)
+            {
+                return Ok(Some(WalLogicalReadSnapshot {
+                    generation: pinned.generation,
+                    last_commit_frame: pinned.last_commit_frame,
+                    visible_commit_seq: CommitSeq::new(commit_seq_hi),
+                }));
+            }
             let Some(record) = self
                 .latest_authorized_durable_certificate_record(cx, Some(pinned))
                 .await?
@@ -11904,7 +11954,7 @@ mod tests {
     }
 
     #[test]
-    fn in_process_certificate_verdict_holds_the_newest_record_exactly() {
+    fn in_process_certificate_verdict_holds_the_newest_records_exactly() {
         let generation = WalGenerationIdentity {
             checkpoint_seq: 0,
             salts: WalSalts {
@@ -11928,9 +11978,17 @@ mod tests {
         verdicts.store(&record_at(2));
         assert!(verdicts.holds(&record_at(2)), "the newest proven record is vouched for");
         assert!(
-            !verdicts.holds(&record_at(1)),
-            "an older record is proven again by the reader that needs it"
+            verdicts.holds(&record_at(1)),
+            "a recent proven record stays vouched for (bd-jm7q9: interleaved writers' readers)"
         );
+        for commit in 3..=17 {
+            verdicts.store(&record_at(commit));
+        }
+        assert!(
+            !verdicts.holds(&record_at(1)),
+            "a record older than the newest IN_PROCESS_AUTHORIZED_RECORDS is proven again"
+        );
+        assert!(verdicts.holds(&record_at(2)) && verdicts.holds(&record_at(17)));
 
         let mut altered = record_at(2);
         altered.certificate.wal_frame_payload_digest[0] ^= 1;
@@ -11952,6 +12010,136 @@ mod tests {
         assert!(
             !verdicts.holds(&other_generation),
             "the same frames in a later WAL generation need their own proof"
+        );
+
+        // bd-jm7q9: a held record yields the logical horizon only for a reader
+        // pinned exactly at its commit marker (zero-based frame end - 1), in
+        // its generation.
+        assert_eq!(verdicts.commit_seq_ending_at(generation, 16), Some(17));
+        assert_eq!(verdicts.commit_seq_ending_at(generation, 1), Some(2));
+        assert_eq!(
+            verdicts.commit_seq_ending_at(generation, 17),
+            None,
+            "a horizon one commit past every held record reads the sidecar"
+        );
+        assert_eq!(
+            verdicts.commit_seq_ending_at(generation, 0),
+            None,
+            "an evicted record's horizon reads the sidecar"
+        );
+        assert_eq!(
+            verdicts.commit_seq_ending_at(
+                WalGenerationIdentity {
+                    checkpoint_seq: 1,
+                    ..generation
+                },
+                16
+            ),
+            None,
+            "the same frame in another WAL generation reads the sidecar"
+        );
+    }
+
+    #[test]
+    fn sibling_reader_takes_an_authorized_commits_logical_horizon_from_memory_only() {
+        // bd-jm7q9 (owner decision 2026-12-15): a reader pinned exactly at a
+        // commit this process authorized gets its logical horizon without
+        // reading the sidecar; a horizon no backend of this process authorized
+        // (here: a commit appended by a backend that never published it as its
+        // own, as a foreign process's would be) is read from the sidecar.
+        use fsqlite_vfs::UnixVfs;
+
+        let cx = test_cx();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let wal_path = directory.path().join("sibling.db-wal");
+        let backend = |create: bool| {
+            let mut flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
+            if create {
+                flags |= VfsOpenFlags::CREATE;
+            }
+            let (file, _) = UnixVfs::new()
+                .open(&cx, Some(&wal_path), flags)
+                .expect("open WAL file");
+            let wal = if create {
+                WalFile::create(&cx, file, PAGE_SIZE, 0, test_salts()).expect("create WAL")
+            } else {
+                WalFile::open(&cx, file).expect("open WAL")
+            };
+            PathRefreshingWalBackend::new(
+                UnixVfs::new(),
+                directory.path().join("sibling.db"),
+                wal_path.clone(),
+                PAGE_SIZE,
+                wal,
+                true,
+                None,
+            )
+        };
+        let certified = |commit_seq: u64, page_number: u32, page: &[u8], db_size: u32| {
+            let mut certificate = sample_certificate(commit_seq, commit_seq, vec![1]);
+            certificate.wal_frame_payload_digest =
+                test_frame_payload_digest(page_number, page, db_size);
+            certificate.certificate_crc32c = certificate.computed_crc32c();
+            certificate
+        };
+
+        let first_page = sample_page(0x6B);
+        let mut writer = backend(true);
+        writer
+            .persist_parallel_wal_commit_certificate(&cx, &certified(1, 1, &first_page, 1), 1, 1)
+            .expect("persist the first certificate");
+        writer
+            .append_frame(&cx, 1, &first_page, 1)
+            .expect("append the first commit");
+        writer.sync(&cx).expect("publish the first commit");
+
+        let mut file_reader = backend(false);
+        file_reader.begin_transaction(&cx).expect("pin the first commit");
+        let from_file = file_reader
+            .pinned_logical_read_snapshot(&cx)
+            .expect("read the horizon from the sidecar")
+            .expect("the first commit is visible");
+        assert_eq!(from_file.last_commit_frame, Some(0));
+        assert_eq!(from_file.visible_commit_seq, CommitSeq::new(1));
+
+        writer.note_own_certificate_published(1, 1);
+        let mut sibling = backend(false);
+        sibling.begin_transaction(&cx).expect("pin the first commit");
+
+        let second_page = sample_page(0x6C);
+        let mut unpublished_writer = backend(false);
+        unpublished_writer
+            .persist_parallel_wal_commit_certificate(&cx, &certified(2, 2, &second_page, 2), 2, 2)
+            .expect("persist the second certificate");
+        unpublished_writer
+            .append_frame(&cx, 2, &second_page, 2)
+            .expect("append the second commit");
+        unpublished_writer.sync(&cx).expect("publish the second commit");
+        let mut later_reader = backend(false);
+        later_reader.begin_transaction(&cx).expect("pin the second commit");
+        assert_eq!(
+            later_reader.pinned_read_snapshot().and_then(|pinned| pinned.last_commit_frame),
+            Some(1)
+        );
+
+        // Every record in the sidecar is now garbage: only a reader that does
+        // not read it can still answer.
+        let sidecar = directory.path().join("sibling.db-wal-cert");
+        let length = std::fs::metadata(&sidecar).expect("sidecar exists").len();
+        std::fs::write(&sidecar, vec![0xFF; usize::try_from(length).expect("length fits")])
+            .expect("overwrite the sidecar");
+
+        assert_eq!(
+            sibling
+                .pinned_logical_read_snapshot(&cx)
+                .expect("a sibling-authorized horizon needs no sidecar read"),
+            Some(from_file),
+            "the in-memory horizon equals the one read from the sidecar"
+        );
+        let later = later_reader.pinned_logical_read_snapshot(&cx).wait();
+        assert!(
+            !matches!(later, Ok(Some(_))),
+            "a horizon no backend of this process authorized is read from the sidecar: {later:?}"
         );
     }
 
