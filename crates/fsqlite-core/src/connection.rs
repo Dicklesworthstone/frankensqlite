@@ -12844,6 +12844,9 @@ impl PreparedStatement<'_> {
         };
 
         if invalidate_memdb_count_shortcuts_on_success && result.is_ok() {
+            if track_last_insert_rowid {
+                self.conn.note_parked_upsert_updates();
+            }
             self.conn
                 .memdb_storage_count_shortcuts_safe
                 .set(memdb_count_shortcuts_safe_after_exec);
@@ -18068,6 +18071,8 @@ pub struct Connection {
     checkpoint_advisor_state: RefCell<CheckpointAdvisorState>,
     /// Number of rows affected by the most recent DML statement.
     last_changes: Cell<usize>,
+    /// Statement-local difference between the count row and `changes()`.
+    count_changes_adjustment: Cell<CountChangesAdjustment>,
     /// Rowid from the most recent successful INSERT on this connection.
     last_insert_rowid: Cell<i64>,
     /// Cumulative number of rows changed on this connection.
@@ -19744,6 +19749,14 @@ impl Drop for InsertSelectSourceCounts<'_> {
     }
 }
 
+/// SQLite counts completed view inserts and updates, matched DELETE rows,
+/// and only real inserts on an UPSERT. These are separate from `changes()`.
+#[derive(Clone, Copy)]
+enum CountChangesAdjustment {
+    ExcludeUpdates(usize),
+    CountedRows(usize),
+}
+
 /// Held for one trigger program (all statements of one firing): like stock's
 /// trigger frame (OP_Program saves `nChange`/`lastRowid`, sqlite3VdbeFrameRestore
 /// puts them back), `changes()` and `last_insert_rowid()` move as the body's
@@ -20732,6 +20745,7 @@ impl Connection {
             pool_metrics: OnceCell::new(),
             checkpoint_advisor_state: RefCell::new(CheckpointAdvisorState::default()),
             last_changes: Cell::new(0),
+            count_changes_adjustment: Cell::new(CountChangesAdjustment::ExcludeUpdates(0)),
             last_insert_rowid: Cell::new(0),
             total_changes: Cell::new(0),
             trigger_step_changes: Cell::new(0),
@@ -21550,6 +21564,7 @@ impl Connection {
             pool_metrics: OnceCell::new(),
             checkpoint_advisor_state: RefCell::new(CheckpointAdvisorState::default()),
             last_changes: Cell::new(0),
+            count_changes_adjustment: Cell::new(CountChangesAdjustment::ExcludeUpdates(0)),
             last_insert_rowid: Cell::new(0),
             total_changes: Cell::new(0),
             trigger_step_changes: Cell::new(0),
@@ -26441,7 +26456,19 @@ impl Connection {
             &conn.inherited_recursive_program_depth,
             self.active_recursive_program_depth(),
         );
-        f(conn.as_ref()).await
+        let prior_steps = conn.trigger_step_changes.get();
+        let result = f(conn.as_ref()).await;
+        // The caller accounts for the outer write via last_changes. Completed
+        // trigger steps are separate, including steps before an eventual ABORT.
+        let steps = conn.trigger_step_changes.get().saturating_sub(prior_steps);
+        if steps != 0 {
+            self.trigger_step_changes
+                .set(self.trigger_step_changes.get().saturating_add(steps));
+            self.total_changes
+                .set(self.total_changes.get().saturating_add(steps));
+            self.sync_change_tracking_context();
+        }
+        result
     }
 
     /// [`Self::with_attached_connection_async`] for a delegated CREATE or
@@ -26969,6 +26996,14 @@ impl Connection {
         self.record_statement_changes(changes);
     }
 
+    /// The child executes the DML, but the parent emits its count row.
+    fn adopt_attached_count_changes(&self, child: &Self) {
+        match child.count_changes_adjustment.get() {
+            CountChangesAdjustment::ExcludeUpdates(n) => self.note_upsert_updates(n),
+            CountChangesAdjustment::CountedRows(n) => self.note_counted_rows(n),
+        }
+    }
+
     /// bd-s12cm: materialize the uncorrelated subqueries in a mixed
     /// attached-target UPDATE's SET/WHERE so the statement can be delegated.
     ///
@@ -27325,6 +27360,8 @@ impl Connection {
                                         .await;
                                     if let Err(error) = result.as_ref() {
                                         self.adopt_attached_constraint_failure_action(conn, error);
+                                    } else {
+                                        self.adopt_attached_count_changes(conn);
                                     }
                                     let changes = conn.last_changes.get();
                                     let last_insert_rowid = (changes > 0
@@ -27371,6 +27408,8 @@ impl Connection {
                                         .await;
                                     if let Err(error) = result.as_ref() {
                                         self.adopt_attached_constraint_failure_action(conn, error);
+                                    } else {
+                                        self.adopt_attached_count_changes(conn);
                                     }
                                     let changes = conn.last_changes.get();
                                     let last_insert_rowid = (changes > 0
@@ -27486,6 +27525,8 @@ impl Connection {
                                     // preserve their own last_insert_rowid() state too.
                                     conn.record_last_insert_rowid(previous_last_insert_rowid);
                                 }
+                            } else {
+                                self.adopt_attached_count_changes(conn);
                             }
                             Ok((result, changes))
                         })
@@ -27574,6 +27615,7 @@ impl Connection {
                             let rows = conn
                                 .execute_statement(&Statement::Delete(rewritten), params)
                                 .await?;
+                            self.adopt_attached_count_changes(conn);
                             Ok((rows, conn.last_changes.get()))
                         })
                         .await?;
@@ -30671,13 +30713,61 @@ impl Connection {
             });
     }
 
-    /// bd-nn29x: a new top-level statement starts with no recorded constraint
-    /// failure. Nested statements (trigger bodies, per-row replays, FK
-    /// validation queries) keep the record, which belongs to the error
-    /// unwinding through them.
-    fn forget_constraint_failure_action_at_top_level(&self) {
+    /// Start each attempt with fresh statement counters and no recorded
+    /// constraint failure. Nested statements (trigger bodies, per-row replays,
+    /// FK validation queries) share their outer statement's lifetime.
+    fn reset_top_level_statement_tracking(&self) {
         if self.statement_exec_depth.get() == 0 {
             self.constraint_failure_action.borrow_mut().take();
+            self.count_changes_adjustment
+                .set(CountChangesAdjustment::ExcludeUpdates(0));
+        }
+    }
+
+    /// A single INSERT can execute a series of one-row programs. Count all
+    /// their DO UPDATE writes, excluding any work done inside triggers.
+    fn note_upsert_updates(&self, updates: usize) {
+        if updates != 0
+            && !self.in_trigger_program()
+            && let CountChangesAdjustment::ExcludeUpdates(prior) =
+                self.count_changes_adjustment.get()
+        {
+            self.count_changes_adjustment
+                .set(CountChangesAdjustment::ExcludeUpdates(prior.saturating_add(updates)));
+        }
+    }
+
+    /// Read the just-completed program before any FK or trigger work can
+    /// borrow the same engine and reset its per-execution counters.
+    fn note_parked_upsert_updates(&self) {
+        if let Some(engine) = self.cached_vdbe_engine.borrow().as_deref() {
+            self.note_upsert_updates(engine.upsert_updates());
+        }
+    }
+
+    /// A DELETE counts the original candidate set before its BEFORE or
+    /// INSTEAD OF triggers can skip rows. Keep the first count across its
+    /// one-row replays. Trigger and FK programs have no count row of their own.
+    fn note_counted_rows(&self, rows: usize) {
+        if !self.in_trigger_program()
+            && !self.fk_action_checks_suppressed.get()
+            && matches!(
+                self.count_changes_adjustment.get(),
+                CountChangesAdjustment::ExcludeUpdates(0)
+            )
+        {
+            self.count_changes_adjustment
+                .set(CountChangesAdjustment::CountedRows(rows));
+        }
+    }
+
+    fn count_changes_row(&self, affected: usize) -> Row {
+        let count = match self.count_changes_adjustment.get() {
+            CountChangesAdjustment::ExcludeUpdates(n) => affected.saturating_sub(n),
+            CountChangesAdjustment::CountedRows(n) => n,
+        };
+        Row {
+            values: vec![SqliteValue::Integer(i64::try_from(count).unwrap_or(i64::MAX))],
         }
     }
 
@@ -38312,11 +38402,7 @@ impl Connection {
             if self.pragma_state.borrow().count_changes
                 && statement_emits_count_changes_row(&statement)
             {
-                rows = vec![Row {
-                    values: vec![SqliteValue::Integer(
-                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
-                    )],
-                }];
+                rows = vec![self.count_changes_row(self.last_changes.get())];
             }
             self.note_connection_statement_execution_count(1);
         }
@@ -40783,11 +40869,7 @@ impl Connection {
             if self.pragma_state.borrow().count_changes
                 && statement_emits_count_changes_row(statement.as_ref())
             {
-                rows = vec![Row {
-                    values: vec![SqliteValue::Integer(
-                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
-                    )],
-                }];
+                rows = vec![self.count_changes_row(self.last_changes.get())];
             }
             self.note_connection_statement_execution_count(1);
         }
@@ -40864,11 +40946,7 @@ impl Connection {
             if self.pragma_state.borrow().count_changes
                 && statement_emits_count_changes_row(statement.as_ref())
             {
-                rows = vec![Row {
-                    values: vec![SqliteValue::Integer(
-                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
-                    )],
-                }];
+                rows = vec![self.count_changes_row(self.last_changes.get())];
             }
             self.note_connection_statement_execution_count(1);
         }
@@ -40933,11 +41011,7 @@ impl Connection {
             if self.pragma_state.borrow().count_changes
                 && statement_emits_count_changes_row(statement.as_ref())
             {
-                rows = vec![Row {
-                    values: vec![SqliteValue::Integer(
-                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
-                    )],
-                }];
+                rows = vec![self.count_changes_row(self.last_changes.get())];
             }
             self.note_connection_statement_execution_count(1);
         }
@@ -41005,11 +41079,7 @@ impl Connection {
             if self.pragma_state.borrow().count_changes
                 && statement_emits_count_changes_row(statement.as_ref())
             {
-                rows = vec![Row {
-                    values: vec![SqliteValue::Integer(
-                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
-                    )],
-                }];
+                rows = vec![self.count_changes_row(self.last_changes.get())];
             }
             self.note_connection_statement_execution_count(1);
         }
@@ -41843,7 +41913,7 @@ impl Connection {
             // swapped-in statement (bd-tj811).
             let swapped = stmt.reprepared_statement();
             let stmt = swapped.as_deref().unwrap_or(stmt);
-            self.forget_constraint_failure_action_at_top_level();
+            self.reset_top_level_statement_tracking();
             // The outer poll already owns the statement guard. An explicit
             // transaction cannot enter the autocommit retry loop, and a
             // single direct row needs no recursive SQL or extra stack.
@@ -42114,6 +42184,9 @@ impl Connection {
                     "prepared statement belongs to a different connection",
                 ));
             }
+            // Prepared query and streaming entry points can bypass the SQL
+            // dispatcher. Reset on each attempt, preserving nested row replay.
+            self.reset_top_level_statement_tracking();
             if self.pragma_state.borrow().query_only
                 && (stmt.precompiled_dml().is_some() || stmt.deferred_dml_statement().is_some())
             {
@@ -42479,11 +42552,7 @@ impl Connection {
                     .execute_prepared_autocommit_with_conflict_retry(stmt, params.unwrap_or(&[]))
                     .await?;
                 if self.pragma_state.borrow().count_changes {
-                    return Ok(vec![Row {
-                        values: vec![SqliteValue::Integer(
-                            i64::try_from(affected).unwrap_or(i64::MAX),
-                        )],
-                    }]);
+                    return Ok(vec![self.count_changes_row(affected)]);
                 }
                 return Ok(Vec::new());
             }
@@ -42838,12 +42907,7 @@ impl Connection {
                     .execute_prepared_autocommit_with_conflict_retry(stmt, params)
                     .await?;
                 if self.pragma_state.borrow().count_changes {
-                    let row = Row {
-                        values: vec![SqliteValue::Integer(
-                            i64::try_from(affected).unwrap_or(i64::MAX),
-                        )],
-                    };
-                    f(&row)?;
+                    f(&self.count_changes_row(affected))?;
                 }
                 return Ok(());
             }
@@ -42993,11 +43057,7 @@ impl Connection {
                     .execute_prepared_autocommit_with_conflict_retry(stmt, params.unwrap_or(&[]))
                     .await?;
                 if self.pragma_state.borrow().count_changes {
-                    return Ok(Row {
-                        values: vec![SqliteValue::Integer(
-                            i64::try_from(affected).unwrap_or(i64::MAX),
-                        )],
-                    });
+                    return Ok(self.count_changes_row(affected));
                 }
                 return exactly_one_row_or_error(Vec::new());
             }
@@ -54107,7 +54167,7 @@ impl Connection {
         record_trigger_stack_probe(trigger_probe_site::DISPATCH_IMPL);
         let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::CoreConnection);
         self.clear_table_program_error_state();
-        self.forget_constraint_failure_action_at_top_level();
+        self.reset_top_level_statement_tracking();
         self.sync_change_tracking_context();
         // bd-u4hie: raise the dispatch nesting depth AFTER the `'now'` reset
         // decision above, so any nested subquery / CTE that recurses back
@@ -56599,6 +56659,7 @@ impl Connection {
                         "delete",
                         "delete_row_by_row_trigger_fallback",
                     )?;
+                    self.note_counted_rows(locator_rows.len());
                     return boxed_future(|| {
                         self.execute_dml_row_by_row(
                             DmlRowReplay::Delete(&effective_delete),
@@ -56653,6 +56714,7 @@ impl Connection {
                 // retain the historical statement-level skip semantics.
                 let mut delete_where_rewritten = false;
                 if has_before_delete {
+                    self.note_counted_rows(trigger_old_rows.len());
                     let is_rowid_table = !trigger_old_rows.is_empty()
                         && trigger_old_rows.iter().all(|(rowid, _)| rowid.is_some());
                     let mut non_ignored_rows = Vec::with_capacity(trigger_old_rows.len());
@@ -58513,6 +58575,11 @@ impl Connection {
         source_rows: &[Row],
         source_may_abort: bool,
     ) -> Result<InsertSelectReplayOutcome> {
+        // An attached target replays the parent's source rows directly,
+        // outside execute_statement. They still form one statement.
+        self.reset_top_level_statement_tracking();
+        self.sync_change_tracking_context();
+        let _statement_exec_depth_guard = self.enter_statement_exec();
         let was_auto = self.ensure_autocommit_txn().await?;
         let preserve_prior_changes_on_constraint_violation =
             insert.or_conflict == Some(fsqlite_ast::ConflictAction::Fail);
@@ -101184,7 +101251,7 @@ impl Connection {
         if !self.statement_targets_instead_of_view(statement) {
             return Ok(None);
         }
-        let rows = match statement {
+        let (rows, count) = match statement {
             Statement::Insert(insert) => {
                 self.execute_instead_of_view_insert(insert, params).await?
             }
@@ -101196,6 +101263,10 @@ impl Connection {
             }
             _ => return Ok(None),
         };
+        self.note_counted_rows(count);
+        // The trigger bodies have restored the previous changes() value.
+        // The completed outer write itself affected zero real table rows.
+        self.reset_statement_change_count();
         Ok(Some(rows))
     }
 
@@ -101322,7 +101393,7 @@ impl Connection {
         &self,
         insert: &fsqlite_ast::InsertStatement,
         params: Option<&[SqliteValue]>,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<(Vec<Row>, usize)> {
         // bd-1mcjr L6: pre-resolve placeholders in global text order so the
         // interpreted clause processors below see only literals (they otherwise
         // renumber `?` per clause from 1, diverging from stock's global numbering).
@@ -101344,12 +101415,17 @@ impl Connection {
             .await?;
         let event = fsqlite_ast::TriggerEvent::Insert;
         let mut returning_rows = Vec::new();
+        let mut completed = 0;
         for new_values in &new_rows {
             let skipped = self
                 .fire_instead_of_triggers(&insert.table, &column_names, &event, None, Some(new_values))
                 .await?;
-            // bd-1mcjr M3: a RAISE(IGNORE) row is skipped — emit no RETURNING row.
-            if !skipped && !insert.returning.is_empty() {
+            // RAISE(IGNORE) skips both the count increment and RETURNING.
+            if skipped {
+                continue;
+            }
+            completed += 1;
+            if !insert.returning.is_empty() {
                 returning_rows.push(self.project_instead_of_view_returning(
                     &insert.returning,
                     &column_names,
@@ -101359,7 +101435,7 @@ impl Connection {
                 )?);
             }
         }
-        Ok(returning_rows)
+        Ok((returning_rows, completed))
     }
 
     /// UPDATE <view> with an INSTEAD OF UPDATE trigger: materialize the matched
@@ -101369,7 +101445,7 @@ impl Connection {
         &self,
         update: &fsqlite_ast::UpdateStatement,
         params: Option<&[SqliteValue]>,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<(Vec<Row>, usize)> {
         // bd-1mcjr L6: pre-resolve placeholders in global text order (WITH → SET →
         // FROM → WHERE → RETURNING) so the interpreted clause processors below —
         // including select_matching_rows' WHERE, which otherwise re-numbers `?`
@@ -101397,7 +101473,7 @@ impl Connection {
             )
             .await?;
         if matched_rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         // Bind placeholders in assignment values so eval_join_expr can evaluate
         // them (mirrors collect_update_trigger_rows).
@@ -101419,6 +101495,7 @@ impl Connection {
             &update.assignments,
         ));
         let mut returning_rows = Vec::new();
+        let mut completed = 0;
         for row in matched_rows {
             let old_values = row.values().to_vec();
             let mut new_values = old_values.clone();
@@ -101440,9 +101517,11 @@ impl Connection {
                     Some(&new_values),
                 )
                 .await?;
-            // RETURNING references the post-update (NEW) row; a RAISE(IGNORE)
-            // row is skipped and emits no RETURNING row (bd-1mcjr M3).
-            if !skipped && !update.returning.is_empty() {
+            if skipped {
+                continue;
+            }
+            completed += 1;
+            if !update.returning.is_empty() {
                 returning_rows.push(self.project_instead_of_view_returning(
                     &update.returning,
                     &column_names,
@@ -101452,7 +101531,7 @@ impl Connection {
                 )?);
             }
         }
-        Ok(returning_rows)
+        Ok((returning_rows, completed))
     }
 
     /// DELETE FROM <view> with an INSTEAD OF DELETE trigger: materialize the
@@ -101461,7 +101540,7 @@ impl Connection {
         &self,
         delete: &fsqlite_ast::DeleteStatement,
         params: Option<&[SqliteValue]>,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<(Vec<Row>, usize)> {
         // bd-1mcjr L6: pre-resolve placeholders in global text order (WITH → WHERE →
         // RETURNING) so the interpreted clause processors below see only literals
         // (they otherwise renumber `?` per clause from 1, diverging from stock).
@@ -101502,8 +101581,7 @@ impl Connection {
                     None,
                 )
                 .await?;
-            // RETURNING references the deleted (OLD) row; a RAISE(IGNORE) row is
-            // skipped and emits no RETURNING row (bd-1mcjr M3).
+            // A skipped DELETE still counts as matched, but has no RETURNING row.
             if !skipped && !delete.returning.is_empty() {
                 returning_rows.push(self.project_instead_of_view_returning(
                     &delete.returning,
@@ -101514,7 +101592,7 @@ impl Connection {
                 )?);
             }
         }
-        Ok(returning_rows)
+        Ok((returning_rows, matched_rows.len()))
     }
 
     /// Apply one UPDATE assignment to `new_values` (indexed by the view's
@@ -131802,6 +131880,7 @@ impl Connection {
                             params,
                         )
                         .await?;
+                    self.adopt_attached_count_changes(conn);
                     Ok((rows, conn.last_changes.get()))
                 })
                 .await?;
@@ -131886,6 +131965,8 @@ impl Connection {
                         ) {
                             conn.record_last_insert_rowid(previous_last_insert_rowid);
                         }
+                    } else {
+                        self.adopt_attached_count_changes(conn);
                     }
                     Ok((result, changes))
                 })
@@ -131981,6 +132062,8 @@ impl Connection {
                         .await;
                     if let Err(error) = result.as_ref() {
                         self.adopt_attached_constraint_failure_action(conn, error);
+                    } else {
+                        self.adopt_attached_count_changes(conn);
                     }
                     let changes = conn.last_changes.get();
                     let last_insert_rowid = (changes > 0

@@ -261,6 +261,9 @@ const OPFLAG_UPDATE_KEEPS_ROWID: u16 = 0x80;
 /// will restore the old row; the engine keeps no copy of it (bd-w4pr1.13.20,
 /// lever UR).
 const OPFLAG_UPDATE_NO_RESTORE: u16 = 0x200;
+
+/// A logical write by the DO UPDATE arm of an INSERT, on either table layout.
+const OPFLAG_UPSERT_UPDATE: u16 = 0x400;
 /// Marks a non-mutating UNIQUE constraint halt. P4 carries the column label.
 const OPFLAG_HALT_UNIQUE: u16 = 0x01;
 /// As [`OPFLAG_HALT_UNIQUE`], for a conflict in a PRIMARY KEY: the engine
@@ -36869,7 +36872,7 @@ fn emit_upsert_do_update_apply(
         update_rec,
         final_rowid_reg,
         P4::Table(table.name.clone()),
-        OE_ABORT | OPFLAG_ISUPDATE,
+        OE_ABORT | OPFLAG_ISUPDATE | OPFLAG_UPSERT_UPDATE,
     );
     emit_index_inserts(
         b,
@@ -43225,7 +43228,7 @@ fn emit_without_rowid_upsert_do_update_apply(
         rec_reg,
         n_pk as i32,
         P4::Table(without_rowid_pk_label(table, pk_indices)),
-        1u16 | (OE_ABORT << 1) | OPFLAG_IDX_NCHANGE | OPFLAG_IDX_PRIMARY_KEY,
+        1u16 | (OE_ABORT << 1) | OPFLAG_IDX_NCHANGE | OPFLAG_IDX_PRIMARY_KEY | OPFLAG_UPSERT_UPDATE,
     );
     emit_without_rowid_index_inserts(
         b,

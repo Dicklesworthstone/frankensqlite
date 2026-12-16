@@ -748,7 +748,7 @@ impl Connection {
             COMPILED_INSERT_REPLAY_DIRECT_ROWS.with(|rows| rows.set(rows.get() + 1));
         }
         self.clear_table_program_error_state();
-        self.forget_constraint_failure_action_at_top_level();
+        self.reset_top_level_statement_tracking();
         self.sync_change_tracking_context();
         let _depth = self.enter_statement_exec();
         let _conflict = DmlConflictClauseGuard::new(&self.dml_conflict_clause, insert.or_conflict);
@@ -1889,7 +1889,7 @@ impl Connection {
         #[cfg(test)]
         COMPILED_INSERT_REPLAY_ROWS.with(|rows| rows.set(rows.get() + 1));
         self.clear_table_program_error_state();
-        self.forget_constraint_failure_action_at_top_level();
+        self.reset_top_level_statement_tracking();
         self.sync_change_tracking_context();
         let _depth = self.enter_statement_exec();
         let _conflict =
@@ -2371,7 +2371,7 @@ impl Connection {
         let _record_profile_scope =
             enter_record_profile_scope(RecordProfileScope::CoreConnection);
         self.clear_table_program_error_state();
-        self.forget_constraint_failure_action_at_top_level();
+        self.reset_top_level_statement_tracking();
         self.sync_change_tracking_context();
         let _statement_exec_depth_guard = self.enter_statement_exec();
         let _dml_conflict_clause_guard = DmlConflictClauseGuard::new(
@@ -3629,6 +3629,10 @@ impl Connection {
             }
         };
 
+        if is_do_update_upsert {
+            self.note_parked_upsert_updates();
+        }
+
         // Implicit REPLACE deletes are parent-row deletions for inbound
         // FK purposes. Enforce their exact OLD rows before the staged new row
         // lands, before child-side validation, and before AFTER INSERT
@@ -4460,6 +4464,7 @@ impl Connection {
                                 self.execute_statement(&Statement::Update(row_update), None),
                             )
                             .await?;
+                            self.note_upsert_updates(self.last_changes.get());
                             statement_changes =
                                 statement_changes.saturating_add(self.last_changes.get());
                             returning_rows.extend(rows);

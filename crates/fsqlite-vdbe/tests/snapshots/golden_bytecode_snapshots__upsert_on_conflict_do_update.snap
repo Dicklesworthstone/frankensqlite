@@ -68,7 +68,7 @@ addr  opcode           p1    p2    p3    p4                 p5
 53    NewRowid         0     25    1                        0 
 54    Copy             25    8     0                        0 
 55    MakeRecord       8     5     26    (aff)XDBBD         0 
-56    Insert           0     26    25    (tbl)docs          18
+56    Insert           0     26    25    (tbl)docs          1042
 57    Copy             9     27    0                        0 
 58    Copy             25    28    0                        0 
 59    MakeRecord       27    2     29                       0 

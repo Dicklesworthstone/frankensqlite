@@ -52,7 +52,8 @@ fn tag_r(v: &rusqlite::types::Value) -> String {
 async fn fq(f: &Connection, sql: &str) -> Vec<Vec<String>> {
     f.query(sql)
         .await
-        .unwrap_or_else(|e| panic!("frank `{sql}`: {e:?}"))
+        .map_err(|e| ("frank query", sql, e))
+        .unwrap()
         .iter()
         .map(|r| r.values().iter().map(tag_f).collect())
         .collect()
@@ -81,9 +82,26 @@ async fn agree_ordered(f: &Connection, r: &rusqlite::Connection, sql: &str) {
 async fn exec_both(f: &Connection, r: &rusqlite::Connection, sql: &str) {
     f.execute(sql)
         .await
-        .unwrap_or_else(|e| panic!("frank exec `{sql}`: {e:?}"));
+        .map_err(|e| ("frank exec", sql, e))
+        .unwrap();
     r.execute_batch(sql)
-        .unwrap_or_else(|e| panic!("rusqlite exec `{sql}`: {e:?}"));
+        .map_err(|e| ("rusqlite exec", sql, e))
+        .unwrap();
+}
+
+/// List pragmas and stat queries must return exactly one TEXT column per row.
+async fn text_column(f: &Connection, sql: &str) -> Vec<String> {
+    f.query(sql)
+        .await
+        .map_err(|e| (sql, e))
+        .unwrap()
+        .iter()
+        .map(|row| match row.values() {
+            [SqliteValue::Text(s)] => Ok(s.to_string()),
+            other => Err((sql, other)),
+        })
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 /// #236: reverse_unordered_selects flips the scan direction of an ORDER-BY-less
@@ -1051,30 +1069,9 @@ async fn run_nine_pragmas_defaults_and_tvfs_oracle(file_backed: bool) {
     }
 
     // 4. PRAGMA pragma_list & pragma_pragma_list: sorted, deduplicated, honest subset of stock.
-    let f_plist_stmt = f.query("PRAGMA pragma_list").await.unwrap();
-    let f_plist_tvf = f.query("SELECT name FROM pragma_pragma_list").await.unwrap();
-    let f_plist_arg = f.query("PRAGMA pragma_list = 1").await.unwrap();
-    let f_names: Vec<String> = f_plist_stmt
-        .iter()
-        .map(|row| match &row.values()[0] {
-            SqliteValue::Text(s) => s.to_string(),
-            other => panic!("expected text in pragma_list, got {other:?}"),
-        })
-        .collect();
-    let f_tvf_names: Vec<String> = f_plist_tvf
-        .iter()
-        .map(|row| match &row.values()[0] {
-            SqliteValue::Text(s) => s.to_string(),
-            other => panic!("expected text in pragma_pragma_list, got {other:?}"),
-        })
-        .collect();
-    let f_arg_names: Vec<String> = f_plist_arg
-        .iter()
-        .map(|row| match &row.values()[0] {
-            SqliteValue::Text(s) => s.to_string(),
-            other => panic!("expected text in pragma_list=1, got {other:?}"),
-        })
-        .collect();
+    let f_names = text_column(&f, "PRAGMA pragma_list").await;
+    let f_tvf_names = text_column(&f, "SELECT name FROM pragma_pragma_list").await;
+    let f_arg_names = text_column(&f, "PRAGMA pragma_list = 1").await;
     assert_eq!(f_names, f_tvf_names, "{mode}: pragma_list vs TVF mismatch");
     assert_eq!(f_names, f_arg_names, "{mode}: pragma_list=1 mismatch");
     let mut sorted_unique = f_names.clone();
@@ -1114,30 +1111,9 @@ async fn run_nine_pragmas_defaults_and_tvfs_oracle(file_backed: bool) {
     }
 
     // 5. PRAGMA module_list & pragma_module_list: consistent, sorted, honest.
-    let f_mlist_stmt = f.query("PRAGMA module_list").await.unwrap();
-    let f_mlist_tvf = f.query("SELECT name FROM pragma_module_list").await.unwrap();
-    let f_mlist_arg = f.query("PRAGMA module_list = 1").await.unwrap();
-    let m_stmt: Vec<String> = f_mlist_stmt
-        .iter()
-        .map(|row| match &row.values()[0] {
-            SqliteValue::Text(s) => s.to_string(),
-            other => panic!("expected text in module_list, got {other:?}"),
-        })
-        .collect();
-    let m_tvf: Vec<String> = f_mlist_tvf
-        .iter()
-        .map(|row| match &row.values()[0] {
-            SqliteValue::Text(s) => s.to_string(),
-            other => panic!("expected text in pragma_module_list, got {other:?}"),
-        })
-        .collect();
-    let m_arg: Vec<String> = f_mlist_arg
-        .iter()
-        .map(|row| match &row.values()[0] {
-            SqliteValue::Text(s) => s.to_string(),
-            other => panic!("expected text in module_list=1, got {other:?}"),
-        })
-        .collect();
+    let m_stmt = text_column(&f, "PRAGMA module_list").await;
+    let m_tvf = text_column(&f, "SELECT name FROM pragma_module_list").await;
+    let m_arg = text_column(&f, "PRAGMA module_list = 1").await;
     assert_eq!(m_stmt, m_tvf, "{mode}: module_list vs TVF mismatch");
     assert_eq!(m_stmt, m_arg, "{mode}: module_list=1 mismatch");
     assert!(!m_stmt.is_empty(), "{mode}: module_list must not be empty");
@@ -1157,6 +1133,171 @@ fn nine_pragmas_defaults_readback_clamping_and_tvfs_oracle_bd_e8ynp() {
         run_nine_pragmas_defaults_and_tvfs_oracle(false).await;
         run_nine_pragmas_defaults_and_tvfs_oracle(true).await;
     });
+}
+
+// The count row describes the outer DML operation. Check it independently of
+// changes(), the execute API's affected rows, and the trigger side effects.
+async fn count_view_and_upsert_rows(f: &Connection, r: &rusqlite::Connection) {
+    #[derive(Clone, Copy, Debug)]
+    enum Api {
+        Query,
+        QueryRow,
+        Prepared,
+        Stream,
+        Execute,
+    }
+
+    exec_both(
+        f,
+        r,
+        "CREATE TABLE base(a INTEGER PRIMARY KEY, b TEXT);
+         CREATE VIEW v AS SELECT * FROM base;
+         CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN
+             SELECT RAISE(IGNORE) WHERE new.a < 0;
+             INSERT INTO base VALUES(new.a,new.b);
+         END;
+         CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN
+             SELECT RAISE(IGNORE) WHERE new.b='hold';
+             UPDATE base SET b=new.b WHERE a=old.a;
+         END;
+         CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN
+             SELECT RAISE(IGNORE) WHERE old.a=3;
+             DELETE FROM base WHERE a=old.a;
+         END;
+         CREATE TABLE src(x INT);
+         CREATE TRIGGER log_two AFTER INSERT ON src BEGIN
+             INSERT INTO log VALUES(new.x),(new.x+1);
+         END;",
+    )
+    .await;
+
+    for api in [Api::Query, Api::QueryRow, Api::Prepared, Api::Stream, Api::Execute] {
+        exec_both(f, r, "DELETE FROM base").await;
+        for sql in [
+            "INSERT INTO v VALUES (1,'x'),(2,'y')",
+            "UPDATE v SET b='z'",
+            "DELETE FROM v WHERE a=1",
+            "INSERT INTO base VALUES(2,'q') ON CONFLICT(a) DO UPDATE SET b=excluded.b",
+            "INSERT INTO base VALUES(2,'r'),(3,'s') ON CONFLICT(a) DO UPDATE SET b=excluded.b",
+            "INSERT INTO base VALUES(2,'x') ON CONFLICT DO NOTHING",
+            "INSERT OR REPLACE INTO base VALUES(2,'replaced')",
+            "INSERT INTO base SELECT * FROM base WHERE 0",
+            "INSERT INTO src VALUES(42)",
+            "UPDATE base SET b='x' WHERE a=999",
+            "INSERT INTO v VALUES(-1,'ignored'),(4,'ok')",
+            "UPDATE v SET b='hold' WHERE a=4",
+            "DELETE FROM v WHERE a=3",
+            "UPDATE v SET b='x' WHERE a=999",
+            "INSERT INTO base VALUES(2,'x') ON CONFLICT DO UPDATE SET b='no' WHERE 0",
+        ] {
+            let expected = r
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .map(|row| vec![SqliteValue::Integer(row.unwrap())])
+                .collect::<Vec<_>>();
+            assert_eq!(expected.len(), 1, "{sql}");
+            let rows = match api {
+                Api::Query => Some(f.query(sql).await.unwrap()),
+                Api::QueryRow => Some(vec![f.prepare(sql).await.unwrap().query_row().await.unwrap()]),
+                Api::Prepared => Some(f.prepare(sql).await.unwrap().query().await.unwrap()),
+                Api::Stream => {
+                    let mut rows = Vec::new();
+                    f.prepare(sql)
+                        .await
+                        .unwrap()
+                        .query_with_params_for_each(&[], |row| {
+                            rows.push(row.clone());
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                    Some(rows)
+                }
+                Api::Execute => {
+                    let affected = f.execute(sql).await.unwrap();
+                    assert_eq!(u64::try_from(affected).unwrap(), r.changes(), "{sql}");
+                    None
+                }
+            };
+            if let Some(rows) = rows {
+                let actual: Vec<_> = rows.iter().map(|row| row.values()).collect();
+                assert_eq!(actual, expected, "{api:?} {sql}");
+            }
+            agree_ordered(f, r, "SELECT changes(), total_changes()").await;
+            agree_ordered(f, r, "SELECT * FROM base ORDER BY a").await;
+            agree_ordered(f, r, "SELECT * FROM log ORDER BY rowid").await;
+        }
+    }
+}
+
+async fn count_upsert_replay_rows(f: &Connection, r: &rusqlite::Connection) {
+    exec_both(
+        f,
+        r,
+        "CREATE TABLE wr(a TEXT PRIMARY KEY, b TEXT) WITHOUT ROWID;
+         CREATE TEMP TABLE tt(a INTEGER PRIMARY KEY, b TEXT);
+         ATTACH DATABASE ':memory:' AS aux;
+         CREATE TABLE aux.dst(a INTEGER PRIMARY KEY, b TEXT);
+         CREATE VIEW aux.dest AS SELECT * FROM dst;
+         CREATE TRIGGER aux.vi INSTEAD OF INSERT ON dest BEGIN
+             INSERT INTO dst VALUES(new.a,new.b);
+         END;
+         CREATE TRIGGER aux.vu INSTEAD OF UPDATE ON dest BEGIN
+             UPDATE dst SET b=new.b WHERE a=old.a;
+         END;
+         CREATE TRIGGER aux.vd INSTEAD OF DELETE ON dest BEGIN
+             DELETE FROM dst WHERE a=old.a;
+         END;
+         CREATE TABLE target(a INTEGER PRIMARY KEY, b TEXT);
+         CREATE TRIGGER bd BEFORE DELETE ON target BEGIN SELECT RAISE(IGNORE) WHERE old.a=2; END;
+         CREATE TRIGGER au AFTER UPDATE ON target BEGIN INSERT INTO log VALUES(new.a); END;
+         CREATE TABLE nested(x INT);
+         CREATE TRIGGER ai AFTER INSERT ON nested BEGIN
+             INSERT INTO target VALUES(1,'tr') ON CONFLICT(a) DO UPDATE SET b=excluded.b;
+         END;",
+    )
+    .await;
+    for sql in [
+        "INSERT INTO wr VALUES('a','1'),('a','2'),('b','3') ON CONFLICT(a) DO UPDATE SET b=excluded.b",
+        "INSERT INTO tt VALUES(1,'1'),(1,'2'),(2,'3') ON CONFLICT(a) DO UPDATE SET b=excluded.b",
+        "INSERT INTO aux.dst VALUES(1,'1'),(1,'2'),(2,'3') ON CONFLICT(a) DO UPDATE SET b=excluded.b",
+        "INSERT INTO target VALUES(1,'1'),(1,'2'),(2,'3'),(2,'4') ON CONFLICT(a) DO UPDATE SET b=excluded.b",
+        "INSERT INTO target SELECT * FROM tt WHERE 1 ON CONFLICT(a) DO UPDATE SET b=excluded.b",
+        "INSERT INTO aux.dst SELECT * FROM target WHERE 1 ON CONFLICT(a) DO UPDATE SET b=excluded.b",
+        "INSERT INTO aux.dest VALUES(7,'attached'),(8,'view')",
+        "UPDATE aux.dest SET b='updated' WHERE a IN (7,8)",
+        "DELETE FROM aux.dest WHERE a=7",
+        "INSERT INTO nested VALUES(4)",
+        "DELETE FROM target WHERE a=2",
+        "DELETE FROM target WHERE a IN (1,2)",
+    ] {
+        agree_ordered(f, r, sql).await;
+        agree_ordered(f, r, "SELECT changes(), total_changes()").await;
+    }
+    // The successful first trigger step still counts after the second one
+    // aborts. Neither the inserted row nor the statement count survives.
+    let duplicate = "INSERT INTO aux.dest VALUES(9,'first'),(8,'duplicate')";
+    let expected_error = rq_outcome(r, duplicate).unwrap_err();
+    assert!(expected_error.contains("UNIQUE constraint failed"));
+    assert_eq!(fq_outcome(f, duplicate).await.unwrap_err(), expected_error);
+    agree_ordered(f, r, "SELECT changes(), total_changes()").await;
+    for table in ["wr", "tt", "aux.dst", "target", "log"] {
+        agree_ordered(f, r, &format!("SELECT * FROM {table} ORDER BY 1")).await;
+    }
+
+    // Reuse the same VM across updates and inserts in both directions.
+    let sql = "INSERT INTO base VALUES(?1,'p') ON CONFLICT(a) DO UPDATE SET b=excluded.b";
+    let stmt = f.prepare(sql).await.unwrap();
+    let mut stock = r.prepare(sql).unwrap();
+    for id in [2, 20, 20, 21] {
+        let row = stmt.query_row_with_params(&[SqliteValue::Integer(id)]).await.unwrap();
+        let expected = stock.query_row([id], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(row.values(), &[SqliteValue::Integer(expected)], "{sql} id={id}");
+        agree_ordered(f, r, "SELECT changes(), total_changes()").await;
+    }
+    agree_ordered(f, r, "SELECT * FROM base ORDER BY a").await;
 }
 
 async fn run_count_changes_oracle(file_backed: bool) {
@@ -1214,6 +1355,9 @@ async fn run_count_changes_oracle(file_backed: bool) {
         agree_outcome(&f, &r, &format!("{mode}_cc_{label}"), sql).await;
     }
 
+    count_view_and_upsert_rows(&f, &r).await;
+    count_upsert_replay_rows(&f, &r).await;
+
     // Prepared DML under count_changes = ON and after flipping back OFF.
     let f_prep = f.prepare("INSERT INTO t VALUES (?, ?)").await.unwrap();
     let r_prep_cols: Vec<String> = r
@@ -1239,6 +1383,10 @@ async fn run_count_changes_oracle(file_backed: bool) {
 
     // Flip OFF: held prepared statement re-prepares and emits 0 rows.
     agree_outcome(&f, &r, &format!("{mode}_cc_off_again"), "PRAGMA count_changes = OFF").await;
+    agree_ordered(&f, &r, "INSERT INTO v VALUES(25,'off')").await;
+    agree_ordered(&f, &r, "SELECT changes(), total_changes()").await;
+    agree_ordered(&f, &r, "INSERT INTO aux.dest VALUES(25,'off')").await;
+    agree_ordered(&f, &r, "SELECT changes(), total_changes()").await;
     let f_rows_off = f_prep
         .query_with_params(&[SqliteValue::Integer(11), SqliteValue::Integer(110)])
         .await
@@ -1535,15 +1683,13 @@ async fn run_column_names_and_analyze_limit_oracle(file_backed: bool) {
     // With analysis_limit = 15, ANALYZE caps index scan to 15 entries and still populates sqlite_stat1.
     agree_outcome(&f, &r, &format!("{mode}_anl_lim_15"), "PRAGMA analysis_limit = 15").await;
     exec_both(&f, &r, "ANALYZE").await;
-    let limited_stat = f
-        .query("SELECT stat FROM sqlite_stat1 WHERE tbl = 'big' AND idx = 'idx_big_k'")
-        .await
-        .unwrap();
+    let limited_stat = text_column(
+        &f,
+        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'big' AND idx = 'idx_big_k'",
+    )
+    .await;
     assert_eq!(limited_stat.len(), 1);
-    let stat_str = match &limited_stat[0].values()[0] {
-        SqliteValue::Text(s) => s.to_string(),
-        other => panic!("expected text stat, got {other:?}"),
-    };
+    let stat_str = &limited_stat[0];
     let parts: Vec<u64> = stat_str
         .split_whitespace()
         .map(|p| p.parse::<u64>().unwrap())

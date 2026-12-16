@@ -476,6 +476,9 @@ const OPFLAG_UPDATE_KEEPS_ROWID: u16 = 0x80;
 /// restore the old row; the `Delete` keeps no copy of its payload
 /// (bd-w4pr1.13.20, lever UR).
 const OPFLAG_UPDATE_NO_RESTORE: u16 = 0x200;
+
+/// A logical write by the DO UPDATE arm of an INSERT, on either table layout.
+const OPFLAG_UPSERT_UPDATE: u16 = 0x400;
 /// Marks a `Halt(SQLITE_CONSTRAINT)` emitted after a non-mutating UNIQUE
 /// preflight. P4 contains the constraint's column label.
 const OPFLAG_HALT_UNIQUE: u16 = 0x01;
@@ -14437,6 +14440,8 @@ struct ColdVdbeState {
     /// Deleted-row state for UPDATE's delete+insert rewrite. When the
     /// replacement row later conflicts, we must restore the original row.
     pending_update_restore: Option<PendingUpdateRestore>,
+    /// Subset of changes made by INSERT's DO UPDATE arms in this execution.
+    upsert_updates: usize,
     /// `(cursor_id, rowid)` of a row an `OPFLAG_UPDATE_KEEPS_ROWID` `Delete`
     /// left in place for its paired `Insert` to overwrite.
     deferred_update_delete: Option<(i32, i64)>,
@@ -14499,6 +14504,7 @@ impl ColdVdbeState {
             aggregates: CursorSlots::new(),
             hash_groups: CursorSlots::new(),
             pending_update_restore: None,
+            upsert_updates: 0,
             deferred_update_delete: None,
             pending_insert_rollback: None,
             conflict_skip_idx: false,
@@ -15165,6 +15171,7 @@ impl VdbeEngine {
             }
             if dirty.contains(StatementColdState::CONFLICT_TRACKING) {
                 cold.pending_update_restore = None;
+                cold.upsert_updates = 0;
                 cold.deferred_update_delete = None;
                 cold.pending_insert_rollback = None;
                 cold.conflict_skip_idx = false;
@@ -16901,6 +16908,17 @@ impl VdbeEngine {
     /// Returns the number of rows modified (inserted, deleted, or updated).
     pub fn changes(&self) -> usize {
         self.changes
+    }
+
+    /// Successful UPSERT rewrites contribute to `changes()` but do not count
+    /// as rows inserted for `PRAGMA count_changes`.
+    pub fn upsert_updates(&self) -> usize {
+        self.cold_state().map_or(0, |cold| cold.upsert_updates)
+    }
+
+    fn record_upsert_update(&mut self) {
+        self.ensure_cold_state_for(StatementColdState::CONFLICT_TRACKING)
+            .upsert_updates += 1;
     }
 
     /// bd-nn29x: the conflict algorithm of the constraint check run last.
@@ -23174,6 +23192,8 @@ impl VdbeEngine {
                         if !is_update {
                             self.last_insert_rowid = rowid;
                             self.last_insert_rowid_valid = true;
+                        } else if op.p5 & OPFLAG_UPSERT_UPDATE != 0 {
+                            self.record_upsert_update();
                         }
                         self.record_pending_insert_rollback(PendingInsertRollback {
                             cursor_id,
@@ -23919,6 +23939,9 @@ impl VdbeEngine {
                     }
                     if count_logical_change && inserted {
                         self.changes = self.changes.saturating_add(1);
+                        if op.p5 & OPFLAG_UPSERT_UPDATE != 0 {
+                            self.record_upsert_update();
+                        }
                     }
                     pc += 1;
                 }
@@ -28926,6 +28949,9 @@ impl VdbeEngine {
             }
             self.mark_storage_root_page_dirty(root_page);
             self.changes += 1;
+            if op.p5 & OPFLAG_UPSERT_UPDATE != 0 {
+                self.record_upsert_update();
+            }
             self.record_pending_insert_rollback(PendingInsertRollback {
                 cursor_id,
                 rowid,
@@ -61734,6 +61760,8 @@ mod tests {
         let mut engine = VdbeEngine::new(8);
         let cx = Cx::new();
         // Dirty CONFLICT_TRACKING, REGISTER_SUBTYPES, SEQUENCE_COUNTERS, and VTAB_LANE_ERROR.
+        engine.record_upsert_update();
+        assert_eq!(engine.upsert_updates(), 1);
         engine.set_conflict_skip_idx(true);
         engine.push_pending_idx_entry(3, vec![1, 2, 3]);
         engine.set_register_subtype(2, 74);
@@ -61773,6 +61801,7 @@ mod tests {
         );
         assert!(engine.statement_cold_state.is_empty());
         assert!(!engine.conflict_skip_idx());
+        assert_eq!(engine.upsert_updates(), 0);
         assert!(engine.take_pending_idx_entries().is_empty());
         assert!(!engine.has_register_subtypes());
         assert_eq!(engine.register_subtype(2), None);
