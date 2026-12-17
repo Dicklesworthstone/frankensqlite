@@ -110,6 +110,8 @@ std::thread_local! {
     // polling thread so another test's WAL cannot consume the signal.
     pub(crate) static SOLE_APPEND_PROVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    pub(crate) static FAIL_NATIVE_READER_EXIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 // ---------------------------------------------------------------------------
@@ -4321,6 +4323,10 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         if let Some(binding) = &self.native_read_binding {
             if !binding.token().matches(token) {
                 return Err(FrankenError::BusyRecovery);
+            }
+            #[cfg(all(test, feature = "native", unix, not(feature = "fault-injection")))]
+            if FAIL_NATIVE_READER_EXIT.replace(false) {
+                return Err(FrankenError::Busy);
             }
             self.read_snapshot = None;
             self.pinned_backfilled_frames = 0;

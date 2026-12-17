@@ -1993,25 +1993,12 @@ static FSQLITE_POST_DURABLE_COMMIT_ERROR_ONCE: AtomicBool = AtomicBool::new(fals
 #[cfg(test)]
 static FSQLITE_POST_DURABLE_COMMIT_ERROR_FIRED: AtomicBool = AtomicBool::new(false);
 
-#[cfg(test)]
-std::thread_local! {
-    // Fail local cleanup only after a real synchronous pager commit succeeds.
-    static SYNC_COMMIT_CLEANUP_BUSY: Cell<bool> = const { Cell::new(false) };
-}
-
 /// The synchronous WAL pager can report a local cleanup failure (for
 /// example, releasing a lock) after marking a transaction committed. The
 /// caller still owns the publication lease and must finalize the same SSI
 /// plan. Returning a retryable error here could execute a durable row twice.
 fn try_commit_sole_writer(txn: &mut TransactionKind, cx: &Cx) -> Option<Result<()>> {
     let result = txn.try_commit_sync(cx)?;
-    #[cfg(test)]
-    let result = if result.is_ok() && SYNC_COMMIT_CLEANUP_BUSY.replace(false) {
-        assert_eq!(txn.pager_commit_state(), PagerCommitState::Committed);
-        Err(FrankenError::Busy)
-    } else {
-        result
-    };
     Some(match result {
         Err(error) if txn.pager_commit_state() == PagerCommitState::Committed => {
             tracing::warn!(
@@ -270238,8 +270225,10 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(all(feature = "native", unix, not(feature = "fault-injection")))]
     fn sync_commit_with_cleanup_busy(explicit: bool) {
+        use crate::wal_adapter::{FAIL_NATIVE_READER_EXIT, SOLE_APPEND_PROVED};
+
         asupersync::test_utils::run_test(|| async move {
             let _serial = super::fsqlite_core_test_serializer();
             let _quiet =
@@ -270273,9 +270262,12 @@ mod tests {
                 .find(|table| table.name == "t")
                 .and_then(|table| PageNumber::new(u32::try_from(table.root_page).ok()?))
                 .unwrap();
-            super::SYNC_COMMIT_CLEANUP_BUSY.set(true);
+            // Arm the actual reader exit only after proving the append. An
+            // earlier read or a declined synchronous attempt cannot satisfy it.
+            SOLE_APPEND_PROVED.set(Some(Box::new(|| FAIL_NATIVE_READER_EXIT.set(true))));
             let result = conn.query(if explicit { "COMMIT" } else { sql }).await;
-            assert!(!super::SYNC_COMMIT_CLEANUP_BUSY.replace(false));
+            assert!(SOLE_APPEND_PROVED.take().is_none(), "{result:?}");
+            assert!(!FAIL_NATIVE_READER_EXIT.replace(false), "{result:?}");
             let stock = rusqlite::Connection::open_with_flags(
                 &path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -270300,6 +270292,13 @@ mod tests {
             assert!(conn.concurrent_session_id.borrow().is_none());
             conn.query("INSERT INTO t(v) VALUES('next')").await.unwrap();
             assert_eq!(conn.last_insert_rowid(), 6);
+            let peer = Connection::open(path.to_str().unwrap()).await.unwrap();
+            peer.execute("INSERT INTO t(v) VALUES('peer')").await.unwrap();
+            let visible = conn.query_row("SELECT v FROM t WHERE id=7").await.unwrap();
+            assert_eq!(visible.get(0), Some(&SqliteValue::Text("peer".into())));
+            peer.close().await.unwrap();
+            let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)").await.unwrap();
+            assert_eq!(checkpoint.get(0), Some(&SqliteValue::Integer(0)));
             let integrity: String = stock
                 .query_row("PRAGMA integrity_check", [], |row| row.get(0))
                 .unwrap();
@@ -270309,13 +270308,13 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(all(feature = "native", unix, not(feature = "fault-injection")))]
     #[test]
     fn sync_autocommit_does_not_replay_after_durable_cleanup_busy() {
         sync_commit_with_cleanup_busy(false);
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(all(feature = "native", unix, not(feature = "fault-injection")))]
     #[test]
     fn sync_explicit_commit_publishes_after_durable_cleanup_busy() {
         sync_commit_with_cleanup_busy(true);

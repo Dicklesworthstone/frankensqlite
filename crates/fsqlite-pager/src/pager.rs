@@ -39284,37 +39284,32 @@ where
                     }
                     *inner.cached_wal_index_header.lock() = Some((header, header_bytes));
                 }
-                if let Some(WalReaderWindow::Native(reader)) = &mut inner.wal_reader {
-                    loop {
-                        match reader.try_retire_backend() {
-                            Ok(true) => break,
-                            Ok(false) => std::thread::yield_now(),
-                            Err(err) => {
-                                publish_committed_snapshot_into_slot(
-                                    &self.committed_snapshot,
-                                    PagerCommittedSnapshot::from_inner(&inner),
-                                );
-                                return Some(Err(err));
-                            }
-                        }
-                    }
-                }
-                let mut file = loop {
-                    match self.db_file.try_write() {
-                        Ok(guard) => break guard,
-                        Err(asupersync::sync::TryWriteError::Locked) => std::thread::yield_now(),
-                        Err(asupersync::sync::TryWriteError::Poisoned) => {
-                            return Some(Err(FrankenError::internal("db_file lock poisoned")));
-                        }
-                    }
-                };
+                // The WAL and page plane are already published. Even an error
+                // retiring the backend must reach the committed terminal state.
                 let exit_unlock_res =
-                    release_wal_reader_claim(&mut inner, &mut *file, &durability_cx).and_then(
-                        |()| file.restore_external_shared_snapshot_attempt(&durability_cx),
-                    );
-                drop(file);
+                    release_sole_wal_reader_slot(&mut inner, &self.db_file, &durability_cx);
                 if exit_unlock_res.is_ok() {
                     inner.active_transactions = inner.active_transactions.saturating_sub(1);
+                } else {
+                    // Keep the active slot and any remaining reader fences until
+                    // the exact same handle finishes its exit. Register the root
+                    // before releasing PagerInner. A finished handle's Drop will
+                    // neither roll back these pages nor attempt a second exit.
+                    let cleanup = DetachedTransactionExit {
+                        queue: Arc::clone(&self.group_commit_queue),
+                        inner: Arc::clone(&self.inner),
+                        db_file: Arc::clone(&self.db_file),
+                        writer_idle: Arc::clone(&self.writer_idle),
+                        cleanup_cx: cleanup_child_cx(&self.cleanup_cx),
+                        mode: self.mode,
+                        is_writer: self.is_writer,
+                        maintenance_lease: self.maintenance_lease.take(),
+                        cache: Arc::clone(&self.cache),
+                        retained_memory_overlay: None,
+                    };
+                    self.group_commit_queue.enqueue_pending_logical_cleanup(
+                        PendingGroupCommitLogicalCleanup::new(None, Box::new(cleanup)),
+                    );
                 }
                 publish_committed_snapshot_into_slot(
                     &self.committed_snapshot,
@@ -39466,6 +39461,33 @@ async fn release_wal_reader_slot<F: VfsFile>(
         file.restore_external_shared_snapshot_attempt(cx)?;
     }
     Ok(())
+}
+
+/// Synchronous counterpart of the last reader's exit. Each successful
+/// substep retires its own claim so the normal async exit can resume at
+/// the first unfinished step.
+#[cfg(not(feature = "fault-injection"))]
+fn release_sole_wal_reader_slot<F: VfsFile>(
+    inner: &mut PagerInner<F>,
+    db_file: &SharedDbFile<F>,
+    cx: &Cx,
+) -> Result<()> {
+    if let Some(WalReaderWindow::Native(reader)) = &mut inner.wal_reader {
+        while !reader.try_retire_backend()? {
+            std::thread::yield_now();
+        }
+    }
+    let mut file = loop {
+        match db_file.try_write() {
+            Ok(guard) => break guard,
+            Err(asupersync::sync::TryWriteError::Locked) => std::thread::yield_now(),
+            Err(asupersync::sync::TryWriteError::Poisoned) => {
+                return Err(FrankenError::internal("db_file lock poisoned"));
+            }
+        }
+    };
+    release_wal_reader_claim(inner, &mut *file, cx)?;
+    file.restore_external_shared_snapshot_attempt(cx)
 }
 
 fn release_wal_reader_claim<F: VfsFile>(
@@ -69077,6 +69099,48 @@ mod tests {
                 0,
                 "both process-root obligations must release only after terminal cleanup"
             );
+        });
+    }
+
+    #[test]
+    #[cfg(not(feature = "fault-injection"))]
+    fn sole_wal_reader_exit_resumes_at_the_first_unfinished_fence() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let vfs = ObservedLockVfs::new();
+            let pager = vfs
+                .open_file_backed_pager(Path::new("/sole-reader-exit.db"))
+                .await
+                .unwrap();
+            let mut txn = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            vfs.observed_unlock_trace_ids.lock().unwrap().clear();
+            // Exercise both failure boundaries with the existing lock observer.
+            // The native backend and durable decision are covered in core.
+            {
+                let mut inner = pager.inner.lock().unwrap();
+                inner.wal_reader = Some(WalReaderWindow::Registered(2));
+                vfs.wal_reader_release_failures.store(1, AtomicOrdering::Release);
+                let error = release_sole_wal_reader_slot(&mut inner, &txn.db_file, &cx)
+                    .expect_err("reader release must fail");
+                assert!(error.to_string().contains("WAL reader release failure"));
+                assert!(matches!(inner.wal_reader, Some(WalReaderWindow::Registered(2))));
+                assert_eq!(*vfs.wal_reader_release_slots.lock().unwrap(), vec![2]);
+
+                vfs.external_restore_failures.store(1, AtomicOrdering::Release);
+                let error = release_sole_wal_reader_slot(&mut inner, &txn.db_file, &cx)
+                    .expect_err("snapshot restore must fail");
+                assert!(error.to_string().contains("external snapshot restoration failure"));
+                assert!(inner.wal_reader.is_none());
+                assert_eq!(inner.active_transactions, 1);
+                assert_eq!(*vfs.wal_reader_release_slots.lock().unwrap(), vec![2, 2]);
+                assert!(vfs.observed_unlock_trace_ids.lock().unwrap().is_empty());
+            }
+            // The async exit takes over without releasing a retired slot again.
+            txn.rollback(&cx).await.unwrap();
+            assert_eq!(*vfs.wal_reader_release_slots.lock().unwrap(), vec![2, 2]);
+            assert_eq!(vfs.observed_unlock_trace_ids.lock().unwrap().len(), 1);
+            assert_eq!(pager.inner.lock().unwrap().active_transactions, 0);
+            assert_eq!(*vfs.observed_lock_level.lock().unwrap(), LockLevel::None);
         });
     }
 
