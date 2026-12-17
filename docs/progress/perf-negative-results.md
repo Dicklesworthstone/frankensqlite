@@ -94,6 +94,35 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-17 - KEPT for lower work (bd-z4zl7, prepared integer-key gap INSERT, still behind SQLite)
+
+- `fsqlite-btree/src/cursor.rs` and `fsqlite-core/src/connection.rs`, G1.
+  Reuse an existing staged table leaf only after checking the table, page,
+  current image, ordered key bounds and space. Go back through the cursor
+  on a miss. Parent d805142d7 and candidate 46355e625 both include the
+  `fsqlite-e2e/src/bin/prepared_dml_probe.rs` stock arm. The change on
+  the integrated tree is 850ab47ba.
+- On thinkstation1, x86_64, frame pointers and thin LTO, RCH compiler and
+  ELF records under `manycore-20261216-DPbbhNKx/build/{z0b,z1}` in the
+  companion workspace. `profile/pairedgap-b/report.json`, eight rounds,
+  192 trials including live bundled SQLite 3.54.1 and its twin. Median
+  user instructions per additional row on gap insertion fell from
+  18392.81 to 9610.60 against stock's 5297.19. The interleaved pattern
+  fell 42.73% and still cost 2.11 times stock. Sequential append rose
+  0.24%. The ordered readback check detects an omitted interior key.
+- `baseline/paired-gap-confirm.log` records all six alternating broad
+  comparisons. No ratchet alerts. Median concurrent-writer time ratio
+  fell from 4.136 to 2.740, primary from 1.390 to 1.343. Paired changes
+  were +0.78% for bulk writes and +0.22% for single writes. On 64 writers
+  sharing one table the candidate took 25–31% less time than the parent
+  in `reports/g1{stage,normal,disk}-pairs.json`, but at least one block
+  in every series exceeded the noise budget. The reader controls are in
+  `artifacts/matrix/mc16-g1point{,-reversed}/summary.md`. These are
+  diagnostics. Neither a stock throughput win nor release parity follows.
+- Retry the residual bounds work only with evidence that the page image
+  is unchanged, a stale-image control, a measurable instruction reduction
+  and the existing append, point, rollback, split and writer guards.
+
 ## 2026-12-17 - REJECTED (bd-w4pr1.11, R1 standalone prepared rowid read)
 
 - Parent db587f62c, experiment adae3ba96. In `fsqlite-core/src/connection.rs`
