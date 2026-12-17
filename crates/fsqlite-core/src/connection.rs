@@ -90698,7 +90698,8 @@ impl Connection {
                         let removed = table.indexes.remove(pos);
                         dropped_root_page = Some(removed.root_page);
                         dropped_temp = is_temp;
-                        if is_temp && removed.is_unique {
+                        if is_temp && removed.is_unique && !Self::temp_index_uses_mem_index(&removed)
+                        {
                             let columns = removed
                                 .columns
                                 .iter()
@@ -93951,7 +93952,7 @@ impl Connection {
             .get(&index.root_page)
             .map_or(&[][..], Vec::as_slice);
 
-        self.with_codegen_function_context(|| {
+        let program = self.with_codegen_function_context(|| {
             Self::compile_index_backfill(
                 table,
                 index,
@@ -93963,7 +93964,13 @@ impl Connection {
                 &columns_label,
                 where_expr.as_ref(),
             )
-        })
+        })?;
+        let temp_roots = self.temp_storage_roots();
+        if temp_roots.contains(&table.root_page) || temp_roots.contains(&index.root_page) {
+            self.route_temp_roots_in_program(program, &temp_roots)
+        } else {
+            Ok(program)
+        }
     }
 
     async fn backfill_index(&self, table: &TableSchema, index: &IndexSchema) -> Result<()> {
@@ -95224,23 +95231,43 @@ impl Connection {
 
     async fn execute_reindex(&self, target: Option<&QualifiedName>) -> Result<()> {
         let targets = self.resolve_reindex_targets(target)?;
+        let temp_roots = self.temp_storage_roots();
         let prepared_targets = targets
             .into_iter()
             .map(|target| {
-                let program = self.prepare_index_backfill(&target.table, &target.index)?;
-                Ok((target, program))
+                let is_temp = temp_roots.contains(&target.table.root_page);
+                let program = if is_temp && !Self::temp_index_uses_mem_index(&target.index) {
+                    None
+                } else {
+                    Some(self.prepare_index_backfill(&target.table, &target.index)?)
+                };
+                Ok((target, is_temp, program))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (target, program) in prepared_targets {
-            self.with_pager_write_txn(async |cx, txn| {
-                self.clear_btree_entries_in_txn(cx, txn, target.index.root_page, false)
-                    .await
-            })
-            .await?;
-            self.db
-                .borrow_mut()
-                .create_table_at(target.index.root_page, 0);
-            self.execute_table_program(&program, None, false).await?;
+        for (target, is_temp, program) in prepared_targets {
+            if is_temp {
+                if let Some(program) = program {
+                    let ordinary_next_root = self.db.borrow().next_root_page();
+                    self.db.borrow_mut().destroy_table(target.index.root_page);
+                    self.db
+                        .borrow_mut()
+                        .create_table_at(target.index.root_page, 0);
+                    self.db.borrow_mut().set_next_root_page(ordinary_next_root);
+                    self.execute_table_program(&program, None, false).await?;
+                }
+            } else {
+                self.with_pager_write_txn(async |cx, txn| {
+                    self.clear_btree_entries_in_txn(cx, txn, target.index.root_page, false)
+                        .await
+                })
+                .await?;
+                self.db
+                    .borrow_mut()
+                    .create_table_at(target.index.root_page, 0);
+                if let Some(program) = program {
+                    self.execute_table_program(&program, None, false).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -95408,16 +95435,13 @@ impl Connection {
             .borrow()
             .contains(&table_name.to_ascii_lowercase());
         let has_expression_term = !bound_index.key_expressions.is_empty();
+        let has_where_clause = bound_index.where_clause.is_some();
+        let temp_uses_mem_index =
+            target_is_temp && stmt.unique && (has_expression_term || has_where_clause);
         let col_names = bound_index.columns.clone();
         let key_collations = bound_index.key_collations.clone();
 
-        if target_is_temp && stmt.unique && has_expression_term {
-            return Err(FrankenError::NotImplemented(
-                "UNIQUE expression indexes on TEMP tables are not yet supported".to_owned(),
-            ));
-        }
-
-        let temp_unique_table = if target_is_temp && stmt.unique {
+        let temp_unique_table = if target_is_temp && stmt.unique && !temp_uses_mem_index {
             let cx = self.op_cx()?;
             let columns = col_names
                 .iter()
@@ -95463,6 +95487,8 @@ impl Connection {
         };
 
         // Phase 3: Allocate index B-tree root page (no borrow held)
+        let prev_next_temp_root = self.next_temp_root_page.get();
+        let temp_mem_index_guard = temp_uses_mem_index.then(|| MemDbStatementGuard::enter(&self.db));
         let root_page = self
             .allocate_schema_table_root(target_is_temp, 0, true)
             .await?;
@@ -95514,7 +95540,7 @@ impl Connection {
         // SQLite populates a new index with all current table data during
         // CREATE INDEX.  For UNIQUE indexes this also validates that no
         // duplicate values exist.
-        if target_is_temp {
+        if target_is_temp && !temp_uses_mem_index {
             return Ok(());
         }
         let (table, index) = {
@@ -95536,7 +95562,36 @@ impl Connection {
                 })?;
             (table, index)
         };
-        self.backfill_index(&table, &index).await?;
+        let backfill_result = self.backfill_index(&table, &index).await;
+        if temp_uses_mem_index {
+            match backfill_result {
+                Ok(()) => {
+                    if let Some(guard) = temp_mem_index_guard {
+                        guard.finish(false);
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if let Some(guard) = temp_mem_index_guard {
+                        guard.finish(true);
+                    }
+                    self.next_temp_root_page.set(prev_next_temp_root);
+                    {
+                        let mut schema = self.schema.borrow_mut();
+                        if let Some(table) = schema
+                            .iter_mut()
+                            .find(|t| t.name.eq_ignore_ascii_case(table_name))
+                        {
+                            table.indexes.retain(|idx| idx.root_page != root_page);
+                        }
+                    }
+                    self.temp_table_sql.borrow_mut().remove(&root_page);
+                    self.note_temp_schema_change();
+                    return Err(err);
+                }
+            }
+        }
+        backfill_result?;
 
         Ok(())
     }
@@ -98772,7 +98827,9 @@ impl Connection {
             table_root_page,
             rowid,
             values,
+            new_index_entries,
             update_old_rowid,
+            update_old_index_entries,
             insert_rowid,
         } = staged
         {
@@ -98785,9 +98842,15 @@ impl Connection {
                 if !exists {
                     return Ok((0, None));
                 }
+                for (index_root_page, key_bytes) in &update_old_index_entries {
+                    let _ = db.delete_index_entry(*index_root_page, key_bytes);
+                }
                 db.delete_rowid(&op_cx, table_root_page, old_rowid)?;
             }
             db.upsert_row_checked(&op_cx, table_root_page, rowid, values)?;
+            for (index_root_page, key_bytes) in new_index_entries {
+                db.insert_index_entry(index_root_page, key_bytes);
+            }
             drop(db);
             if let Some(rid) = insert_rowid {
                 self.set_last_insert_rowid_without_sync(rid);
@@ -115945,6 +116008,17 @@ impl Connection {
             new_db.create_table_at(temp_schema.root_page, temp_schema.columns.len());
             for index in &temp_schema.indexes {
                 new_db.create_table_at(index.root_page, 0);
+                if Self::temp_index_uses_mem_index(index) {
+                    let entries = self
+                        .db
+                        .borrow()
+                        .get_table(index.root_page)
+                        .map(MemTable::snapshot_all_index_entries_owned)
+                        .unwrap_or_default();
+                    for entry in entries {
+                        new_db.insert_index_entry(index.root_page, entry);
+                    }
+                }
             }
             new_db.set_next_root_page(ordinary_next_root);
             if let Some(mem_table) = new_db.get_table_mut(temp_schema.root_page) {
@@ -115952,7 +116026,11 @@ impl Connection {
                     self.build_temp_store_runtime(),
                     self.db_text_encoding.get(),
                 );
-                for index in temp_schema.indexes.iter().filter(|index| index.is_unique) {
+                for index in temp_schema
+                    .indexes
+                    .iter()
+                    .filter(|index| index.is_unique && !Self::temp_index_uses_mem_index(index))
+                {
                     let Some(columns) = index
                         .columns
                         .iter()
@@ -116306,17 +116384,38 @@ impl Connection {
         roots
     }
 
-    /// Remove TEMP indexes from a statement-local codegen snapshot.
+    /// Whether a TEMP index is backed by a `MemDatabase` secondary index rather
+    /// than a plain `MemTable` column-group constraint.
     ///
-    /// `MemTable` enforces declared uniqueness directly, while its cursor
-    /// backend intentionally has no separate index B-trees. Emitting an index
-    /// access plan would therefore create an empty, misleading access path.
-    /// The connection's schema remains unchanged; only this disposable clone
-    /// is simplified to table scans.
+    /// Expression UNIQUE indexes and partial UNIQUE indexes need VDBE expression
+    /// and predicate evaluation during backfill and DML maintenance.
+    fn temp_index_uses_mem_index(index: &IndexSchema) -> bool {
+        index.is_unique && (!index.has_plain_column_key() || index.where_clause.is_some())
+    }
+
+    /// Remove TEMP indexes from a statement-local SELECT codegen snapshot.
+    ///
+    /// `MemTable` enforces plain uniqueness directly while expression/partial
+    /// TEMP UNIQUE indexes use `MemDatabase` secondary-index entries without
+    /// ordered B-tree scan cursors. Emitting an index access plan in SELECT
+    /// would therefore create an unsupported scan path. The connection's schema
+    /// remains unchanged; only this disposable clone is simplified to table scans.
     fn suppress_temp_indexes_for_codegen(schema: &mut [TableSchema], temp_roots: &HashSet<i32>) {
         for table in schema {
             if temp_roots.contains(&table.root_page) {
                 table.indexes.clear();
+            }
+        }
+    }
+
+    /// Retain only `MemDatabase`-backed TEMP indexes in a statement-local DML
+    /// codegen snapshot so INSERT/UPDATE/DELETE maintain and enforce TEMP
+    /// UNIQUE expression and partial indexes while plain UNIQUE column
+    /// constraints remain handled directly by `MemTable`.
+    fn retain_temp_dml_indexes_for_codegen(schema: &mut [TableSchema], temp_roots: &HashSet<i32>) {
+        for table in schema {
+            if temp_roots.contains(&table.root_page) {
+                table.indexes.retain(Self::temp_index_uses_mem_index);
             }
         }
     }
@@ -139035,7 +139134,7 @@ impl Connection {
             self.apply_shadowed_main_dml_substitution(&mut schema, |mut f| {
                 visit_insert_qualified_name_sites_mut(insert.to_mut(), &mut f);
             });
-            Self::suppress_temp_indexes_for_codegen(&mut schema, &temp_roots);
+            Self::retain_temp_dml_indexes_for_codegen(&mut schema, &temp_roots);
             Some(schema)
         };
         self.with_codegen_function_context(|| {
@@ -139207,7 +139306,7 @@ impl Connection {
             self.apply_shadowed_main_dml_substitution(&mut schema, |mut f| {
                 visit_update_qualified_name_sites_mut(&mut canonical_update, &mut f);
             });
-            Self::suppress_temp_indexes_for_codegen(&mut schema, &temp_roots);
+            Self::retain_temp_dml_indexes_for_codegen(&mut schema, &temp_roots);
             Some(schema)
         };
         let update = &canonical_update;
@@ -139318,12 +139417,13 @@ impl Connection {
             self.apply_shadowed_main_dml_substitution(&mut schema, |mut f| {
                 visit_delete_qualified_name_sites_mut(&mut canonical_delete, &mut f);
             });
-            Self::suppress_temp_indexes_for_codegen(&mut schema, &temp_roots);
+            Self::retain_temp_dml_indexes_for_codegen(&mut schema, &temp_roots);
             Some(schema)
         };
         let delete = &canonical_delete;
         self.with_codegen_function_context(|| {
             if let Some(schema) = &temp_schema {
+                builder.set_mem_table_roots(temp_roots.iter().copied());
                 codegen_delete(&mut builder, delete, schema, &ctx)
                     .map_err(codegen_error_to_franken)
             } else {

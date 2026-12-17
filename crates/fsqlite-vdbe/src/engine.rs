@@ -1105,6 +1105,173 @@ impl UniqueConstraintState {
     }
 }
 
+/// Cached canonical prefix lookup for a `MemTable` backing a TEMP index root.
+///
+/// Builtin collations (`None`/`BINARY`, `NOCASE`, `RTRIM`) hash to canonical
+/// byte prefixes so UNIQUE probes stay O(log N) instead of scanning every index
+/// record. Custom or overridden collations bypass this cache and compare via
+/// `cmp_values_collated` against the live `CollationRegistry`.
+#[derive(Debug, Clone)]
+struct MemIndexPrefixCache {
+    n_idx_cols: usize,
+    collations: Vec<Option<String>>,
+    encoding: TextEncoding,
+    by_prefix: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+impl MemIndexPrefixCache {
+    fn canonical_prefix_key(
+        values: &[SqliteValue],
+        n_idx_cols: usize,
+        collations: &[Option<String>],
+        encoding: TextEncoding,
+    ) -> Option<Vec<u8>> {
+        if n_idx_cols == 0 || values.len() < n_idx_cols {
+            return None;
+        }
+        let mut key = Vec::new();
+        for (pos, value) in values.iter().take(n_idx_cols).enumerate() {
+            let collation = collations.get(pos).and_then(Option::as_deref);
+            if !append_unique_constraint_key_component(&mut key, value, collation, encoding) {
+                return None;
+            }
+        }
+        Some(key)
+    }
+
+    fn normalize_collations(n_idx_cols: usize, collations: &[Option<String>]) -> Vec<Option<String>> {
+        (0..n_idx_cols)
+            .map(|pos| {
+                collations
+                    .get(pos)
+                    .and_then(Option::as_deref)
+                    .map(str::to_ascii_uppercase)
+            })
+            .collect()
+    }
+
+    fn collations_use_builtins(
+        n_idx_cols: usize,
+        collations: &[Option<String>],
+        registry: &CollationRegistry,
+    ) -> bool {
+        (0..n_idx_cols).all(|pos| {
+            collations.get(pos).and_then(Option::as_deref).is_none_or(|name| {
+                unique_constraint_collation_is_indexable(Some(name))
+                    && registry.uses_builtin_implementation(name)
+            })
+        })
+    }
+
+    fn matches(
+        &self,
+        n_idx_cols: usize,
+        normalized_collations: &[Option<String>],
+        encoding: TextEncoding,
+    ) -> bool {
+        self.n_idx_cols == n_idx_cols
+            && self.encoding == encoding
+            && self.collations == normalized_collations
+    }
+}
+
+/// Secondary-index storage held by a `MemTable` that backs a TEMP index root.
+#[derive(Debug, Clone, Default)]
+struct MemIndexState {
+    records: BTreeSet<Vec<u8>>,
+    prefix_cache: Option<MemIndexPrefixCache>,
+}
+
+impl MemIndexState {
+    fn insert_record(&mut self, key_bytes: Vec<u8>) -> bool {
+        if !self.records.insert(key_bytes.clone()) {
+            return false;
+        }
+        if let Some(cache) = self.prefix_cache.as_mut()
+            && let Some(values) = parse_record_with_encoding(&key_bytes, cache.encoding)
+            && let Some(prefix) = MemIndexPrefixCache::canonical_prefix_key(
+                &values,
+                cache.n_idx_cols,
+                &cache.collations,
+                cache.encoding,
+            )
+        {
+            cache.by_prefix.entry(prefix).or_default().push(key_bytes);
+        }
+        true
+    }
+
+    fn delete_record(&mut self, key_bytes: &[u8]) -> bool {
+        if !self.records.remove(key_bytes) {
+            return false;
+        }
+        if let Some(cache) = self.prefix_cache.as_mut() {
+            if let Some(values) = parse_record_with_encoding(key_bytes, cache.encoding)
+                && let Some(prefix) = MemIndexPrefixCache::canonical_prefix_key(
+                    &values,
+                    cache.n_idx_cols,
+                    &cache.collations,
+                    cache.encoding,
+                )
+            {
+                let mut remove_bucket = false;
+                if let Some(bucket) = cache.by_prefix.get_mut(&prefix) {
+                    bucket.retain(|entry| entry.as_slice() != key_bytes);
+                    remove_bucket = bucket.is_empty();
+                }
+                if remove_bucket {
+                    cache.by_prefix.remove(&prefix);
+                }
+            } else {
+                // Record failed to parse or had a NULL component; drop stale cache only if
+                // it somehow held this key.
+                cache.by_prefix.retain(|_, bucket| {
+                    bucket.retain(|entry| entry.as_slice() != key_bytes);
+                    !bucket.is_empty()
+                });
+            }
+        }
+        true
+    }
+
+    fn ensure_prefix_cache(
+        &mut self,
+        n_idx_cols: usize,
+        normalized_collations: Vec<Option<String>>,
+        encoding: TextEncoding,
+    ) -> &MemIndexPrefixCache {
+        if self
+            .prefix_cache
+            .as_ref()
+            .is_some_and(|cache| cache.matches(n_idx_cols, &normalized_collations, encoding))
+        {
+            return self
+                .prefix_cache
+                .as_ref()
+                .expect("prefix cache matched above");
+        }
+        let mut by_prefix: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+        for entry in &self.records {
+            if let Some(values) = parse_record_with_encoding(entry, encoding)
+                && let Some(prefix) = MemIndexPrefixCache::canonical_prefix_key(
+                    &values,
+                    n_idx_cols,
+                    &normalized_collations,
+                    encoding,
+                )
+            {
+                by_prefix.entry(prefix).or_default().push(entry.clone());
+            }
+        }
+        self.prefix_cache.insert(MemIndexPrefixCache {
+            n_idx_cols,
+            collations: normalized_collations,
+            encoding,
+            by_prefix,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MemTable {
     /// Column count for this table (used when creating the table;
@@ -1131,6 +1298,10 @@ pub struct MemTable {
     /// Optional VFS temp-file spill controller (attached only to `TEMP` and
     /// ephemeral tables; `None` for ordinary main-DB mirrors).
     temp_spill: Option<TempTableSpillState>,
+    /// Secondary-index records held when this `MemTable` backs a TEMP index
+    /// root (expression or partial UNIQUE indexes on TEMP tables). `None` for
+    /// all ordinary tables; shared copy-on-write like `rows`.
+    index_state: Option<Arc<MemIndexState>>,
 }
 
 impl MemTable {
@@ -1143,6 +1314,7 @@ impl MemTable {
             unique_constraints: Arc::new(Vec::new()),
             collation_registry: Arc::new(Mutex::new(CollationRegistry::new())),
             temp_spill: None,
+            index_state: None,
         }
     }
 
@@ -1787,6 +1959,7 @@ impl MemTable {
             Some(rows) => rows.clear(),
             None => self.rows = Arc::new(Vec::new()),
         }
+        self.index_state = None;
         if let Some(spill) = self.temp_spill.as_mut() {
             spill.resident_bytes = 0;
             spill.spilled_row_count = 0;
@@ -2199,6 +2372,214 @@ impl MemTable {
                 index.entry(key.clone()).or_default().insert(rowid);
             }
         }
+    }
+
+    /// Snapshot all stored TEMP secondary-index records owned by this root.
+    #[must_use]
+    pub fn snapshot_all_index_entries_owned(&self) -> Vec<Vec<u8>> {
+        self.index_state
+            .as_ref()
+            .map(|state| state.records.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn insert_index_entry(&mut self, key_bytes: Vec<u8>) -> bool {
+        let state = self
+            .index_state
+            .get_or_insert_with(|| Arc::new(MemIndexState::default()));
+        Arc::make_mut(state).insert_record(key_bytes)
+    }
+
+    fn delete_index_entry(&mut self, key_bytes: &[u8]) -> bool {
+        let Some(state) = self.index_state.as_mut() else {
+            return false;
+        };
+        if !state.records.contains(key_bytes) {
+            return false;
+        }
+        Arc::make_mut(state).delete_record(key_bytes)
+    }
+
+    fn index_entries_for_rowid(&self, rowid: i64, encoding: TextEncoding) -> Vec<Vec<u8>> {
+        let Some(state) = self.index_state.as_ref() else {
+            return Vec::new();
+        };
+        state
+            .records
+            .iter()
+            .filter(|entry| {
+                parse_record_with_encoding(entry, encoding)
+                    .is_some_and(|values| values.last() == Some(&SqliteValue::Integer(rowid)))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn find_exact_index_entry(
+        &self,
+        key_bytes: &[u8],
+        collations: &[Option<String>],
+        registry: &CollationRegistry,
+        encoding: TextEncoding,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(state) = self.index_state.as_ref() else {
+            return Ok(None);
+        };
+        if state.records.contains(key_bytes) {
+            return Ok(Some(key_bytes.to_vec()));
+        }
+        let target = parse_record_with_encoding(key_bytes, encoding).ok_or_else(|| {
+            FrankenError::internal("MemTable::find_exact_index_entry: malformed probe key")
+        })?;
+        for entry in &state.records {
+            let Some(existing) = parse_record_with_encoding(entry, encoding) else {
+                continue;
+            };
+            if existing.len() != target.len() {
+                continue;
+            }
+            let matched = existing
+                .iter()
+                .zip(&target)
+                .enumerate()
+                .all(|(pos, (lhs, rhs))| {
+                    let collation = collations.get(pos).and_then(Option::as_deref);
+                    if lhs.is_null() || rhs.is_null() {
+                        lhs.is_null() && rhs.is_null()
+                    } else {
+                        cmp_values_collated(lhs, rhs, collation, registry, encoding)
+                            == Ordering::Equal
+                    }
+                });
+            if matched {
+                return Ok(Some(entry.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_conflicting_index_entry_readonly(
+        &self,
+        key_bytes: &[u8],
+        n_idx_cols: usize,
+        collations: &[Option<String>],
+        registry: &CollationRegistry,
+        encoding: TextEncoding,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(state) = self.index_state.as_ref() else {
+            return Ok(None);
+        };
+        if state.records.is_empty() || n_idx_cols == 0 {
+            return Ok(None);
+        }
+        let target = parse_record_with_encoding(key_bytes, encoding).ok_or_else(|| {
+            FrankenError::internal("MemTable::find_conflicting_index_entry: malformed key")
+        })?;
+        if target.len() < n_idx_cols || target.iter().take(n_idx_cols).any(SqliteValue::is_null) {
+            return Ok(None);
+        }
+        if MemIndexPrefixCache::collations_use_builtins(n_idx_cols, collations, registry)
+            && let Some(cache) = state.prefix_cache.as_ref()
+        {
+            let normalized = MemIndexPrefixCache::normalize_collations(n_idx_cols, collations);
+            if cache.matches(n_idx_cols, &normalized, encoding) {
+                let Some(prefix) = MemIndexPrefixCache::canonical_prefix_key(
+                    &target,
+                    n_idx_cols,
+                    &normalized,
+                    encoding,
+                ) else {
+                    return Ok(None);
+                };
+                return Ok(cache
+                    .by_prefix
+                    .get(&prefix)
+                    .and_then(|bucket| bucket.first().cloned()));
+            }
+        }
+        Self::scan_conflicting_index_entry(
+            &state.records,
+            &target,
+            n_idx_cols,
+            collations,
+            registry,
+            encoding,
+        )
+    }
+
+    fn find_conflicting_index_entry(
+        &mut self,
+        key_bytes: &[u8],
+        n_idx_cols: usize,
+        collations: &[Option<String>],
+        registry: &CollationRegistry,
+        encoding: TextEncoding,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(state) = self.index_state.as_mut() else {
+            return Ok(None);
+        };
+        if state.records.is_empty() || n_idx_cols == 0 {
+            return Ok(None);
+        }
+        let target = parse_record_with_encoding(key_bytes, encoding).ok_or_else(|| {
+            FrankenError::internal("MemTable::find_conflicting_index_entry: malformed key")
+        })?;
+        if target.len() < n_idx_cols || target.iter().take(n_idx_cols).any(SqliteValue::is_null) {
+            return Ok(None);
+        }
+        if MemIndexPrefixCache::collations_use_builtins(n_idx_cols, collations, registry) {
+            let normalized = MemIndexPrefixCache::normalize_collations(n_idx_cols, collations);
+            let cache = Arc::make_mut(state).ensure_prefix_cache(n_idx_cols, normalized, encoding);
+            let Some(prefix) = MemIndexPrefixCache::canonical_prefix_key(
+                &target,
+                n_idx_cols,
+                &cache.collations,
+                encoding,
+            ) else {
+                return Ok(None);
+            };
+            return Ok(cache
+                .by_prefix
+                .get(&prefix)
+                .and_then(|bucket| bucket.first().cloned()));
+        }
+        Self::scan_conflicting_index_entry(
+            &state.records,
+            &target,
+            n_idx_cols,
+            collations,
+            registry,
+            encoding,
+        )
+    }
+
+    fn scan_conflicting_index_entry(
+        records: &BTreeSet<Vec<u8>>,
+        target: &[SqliteValue],
+        n_idx_cols: usize,
+        collations: &[Option<String>],
+        registry: &CollationRegistry,
+        encoding: TextEncoding,
+    ) -> Result<Option<Vec<u8>>> {
+        for entry in records {
+            let existing = parse_record_with_encoding(entry, encoding).ok_or_else(|| {
+                FrankenError::internal("MemTable::scan_conflicting_index_entry: malformed entry")
+            })?;
+            if existing.len() < n_idx_cols
+                || existing.iter().take(n_idx_cols).any(SqliteValue::is_null)
+            {
+                continue;
+            }
+            let matched = (0..n_idx_cols).all(|pos| {
+                let collation = collations.get(pos).and_then(Option::as_deref);
+                cmp_values_collated(&existing[pos], &target[pos], collation, registry, encoding)
+                    == Ordering::Equal
+            });
+            if matched {
+                return Ok(Some(entry.clone()));
+            }
+        }
+        Ok(None)
     }
 
     fn finish_row_rewrite(&mut self) {
@@ -10578,6 +10959,14 @@ enum MemDbUndoOp {
         values: MemRowValues,
         prev_next_rowid: i64,
     },
+    InsertIndexEntry {
+        root_page: i32,
+        key_bytes: Vec<u8>,
+    },
+    DeleteIndexEntry {
+        root_page: i32,
+        key_bytes: Vec<u8>,
+    },
 }
 
 impl MemDbUndoOp {
@@ -10638,6 +11027,22 @@ impl MemDbUndoOp {
                 if let Some(table) = db.tables.get_mut(&root_page) {
                     table.insert(rowid, values);
                     table.next_rowid = prev_next_rowid;
+                }
+            }
+            Self::InsertIndexEntry {
+                root_page,
+                key_bytes,
+            } => {
+                if let Some(table) = db.tables.get_mut(&root_page) {
+                    let _ = table.delete_index_entry(&key_bytes);
+                }
+            }
+            Self::DeleteIndexEntry {
+                root_page,
+                key_bytes,
+            } => {
+                if let Some(table) = db.tables.get_mut(&root_page) {
+                    let _ = table.insert_index_entry(key_bytes);
                 }
             }
         }
@@ -10941,6 +11346,10 @@ impl MemDatabase {
         if self.tables.get(&root_page).is_none_or(|table| {
             table.rows.is_empty()
                 && table
+                    .index_state
+                    .as_ref()
+                    .is_none_or(|state| state.records.is_empty())
+                && table
                     .unique_constraints
                     .iter()
                     .all(|constraint| constraint.index.as_ref().is_none_or(BTreeMap::is_empty))
@@ -11081,6 +11490,60 @@ impl MemDatabase {
         let table = std::mem::replace(slot, updated);
         self.push_undo(MemDbUndoOp::ClearTable { root_page, table });
         true
+    }
+
+    /// Insert a secondary-index record on a TEMP index root with undo tracking.
+    pub fn insert_index_entry(&mut self, root_page: i32, key_bytes: Vec<u8>) -> bool {
+        let Some(table) = self.tables.get_mut(&root_page) else {
+            return false;
+        };
+        if table.insert_index_entry(key_bytes.clone()) {
+            self.push_undo(MemDbUndoOp::InsertIndexEntry {
+                root_page,
+                key_bytes,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Delete a secondary-index record on a TEMP index root with undo tracking.
+    pub fn delete_index_entry(&mut self, root_page: i32, key_bytes: &[u8]) -> bool {
+        let Some(table) = self.tables.get_mut(&root_page) else {
+            return false;
+        };
+        if table.delete_index_entry(key_bytes) {
+            self.push_undo(MemDbUndoOp::DeleteIndexEntry {
+                root_page,
+                key_bytes: key_bytes.to_vec(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Delete every secondary-index entry on `root_page` whose trailing rowid
+    /// equals `rowid`, recording each deletion in the undo log.
+    pub fn delete_index_entries_for_rowid(
+        &mut self,
+        root_page: i32,
+        rowid: i64,
+        encoding: TextEncoding,
+    ) -> Vec<Vec<u8>> {
+        let entries = self
+            .tables
+            .get(&root_page)
+            .map(|table| table.index_entries_for_rowid(rowid, encoding))
+            .unwrap_or_default();
+        let mut removed = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if self.delete_index_entry(root_page, &entry) {
+                removed.push(entry);
+            }
+        }
+        removed
     }
 
     /// Allocate an implicit rowid and insert the row while enforcing any
@@ -12624,7 +13087,11 @@ pub enum StagedReplaceWrite {
         table_root_page: i32,
         rowid: i64,
         values: Vec<SqliteValue>,
+        /// Secondary-index entries inserted for the new TEMP row.
+        new_index_entries: Vec<StagedIndexEntry>,
         update_old_rowid: Option<i64>,
+        /// For UPDATE: secondary-index entries removed for the OLD TEMP row.
+        update_old_index_entries: Vec<StagedIndexEntry>,
         insert_rowid: Option<i64>,
     },
     WithoutRowidStorage {
@@ -14397,6 +14864,9 @@ enum PendingUpdateRestore {
         root_page: i32,
         rowid: i64,
         values: MemRowValues,
+        /// `(index cursor, exact stored key)` of every TEMP secondary-index
+        /// entry the UPDATE removed for this row.
+        index_entries: Vec<(i32, Vec<u8>)>,
     },
 }
 
@@ -17072,6 +17542,15 @@ impl VdbeEngine {
             let Some(rollback) = self.take_pending_insert_rollback() else {
                 return Ok(());
             };
+            let new_index_entries: Vec<StagedIndexEntry> = self
+                .take_pending_idx_entries()
+                .into_iter()
+                .filter_map(|(cid, key)| {
+                    self.cursors
+                        .get(&cid)
+                        .map(|cursor| (cursor.root_page, key))
+                })
+                .collect();
             let mem_op_cx = self.derive_execution_cx();
             let values = self
                 .db
@@ -17085,20 +17564,35 @@ impl VdbeEngine {
                 return Ok(());
             };
             if let Some(db) = self.db.as_mut() {
+                for (index_root_page, key_bytes) in &new_index_entries {
+                    let _ = db.delete_index_entry(*index_root_page, key_bytes);
+                }
                 db.delete_rowid(&mem_op_cx, table_root_page, rollback.rowid)?;
             }
-            let update_old_rowid = match rollback.update_restore {
+            let (update_old_rowid, update_old_index_entries) = match rollback.update_restore {
                 Some(PendingUpdateRestore::Mem {
                     root_page,
                     rowid: old_rowid,
                     values: old_values,
+                    index_entries,
                 }) => {
+                    let mapped_old_entries: Vec<StagedIndexEntry> = index_entries
+                        .into_iter()
+                        .filter_map(|(cid, key)| {
+                            self.cursors
+                                .get(&cid)
+                                .map(|cursor| (cursor.root_page, key))
+                        })
+                        .collect();
                     if let Some(db) = self.db.as_mut() {
                         db.upsert_row_checked(&mem_op_cx, root_page, old_rowid, old_values)?;
+                        for (index_root_page, key_bytes) in &mapped_old_entries {
+                            db.insert_index_entry(*index_root_page, key_bytes.clone());
+                        }
                     }
-                    Some(old_rowid)
+                    (Some(old_rowid), mapped_old_entries)
                 }
-                _ => None,
+                _ => (None, Vec::new()),
             };
             let insert_rowid = update_old_rowid.is_none().then_some(rollback.rowid);
             self.changes = self.changes.saturating_sub(1);
@@ -17110,7 +17604,9 @@ impl VdbeEngine {
                 table_root_page,
                 rowid: rollback.rowid,
                 values,
+                new_index_entries,
                 update_old_rowid,
+                update_old_index_entries,
                 insert_rowid,
             });
             return Ok(());
@@ -18450,6 +18946,55 @@ impl VdbeEngine {
     /// Handles REPLACE conflict resolution natively (bd-2yqp6.x).
     /// Deletes the conflicting row from the table AND from all associated indexes.
     async fn native_replace_row(&mut self, tbl_cursor_id: i32, conflict_rowid: i64) -> Result<()> {
+        if !self.storage_cursors.contains_key(&tbl_cursor_id)
+            && let Some(table_root_page) = self.cursors.get(&tbl_cursor_id).map(|c| c.root_page)
+        {
+            let mem_op_cx = self.derive_execution_cx();
+            let (old_row, victim_pos) = {
+                let Some(table) = self.db.as_ref().and_then(|db| db.get_table(table_root_page))
+                else {
+                    return Ok(());
+                };
+                let Some(pos) = table.find_by_rowid(conflict_rowid) else {
+                    return Ok(());
+                };
+                let Some(values) = table.read_row_values_at(&mem_op_cx, pos)? else {
+                    return Ok(());
+                };
+                (values.into_owned(), pos)
+            };
+            let replace_victim =
+                self.logical_replace_victim(table_root_page, &old_row, Some(conflict_rowid));
+            let index_roots: Vec<i32> = self
+                .table_index_meta
+                .get(&tbl_cursor_id)
+                .map(|metas| {
+                    metas
+                        .iter()
+                        .filter_map(|meta| self.cursors.get(&meta.cursor_id).map(|c| c.root_page))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(db) = self.db.as_mut() {
+                for index_root in index_roots {
+                    let _ = db.delete_index_entries_for_rowid(
+                        index_root,
+                        conflict_rowid,
+                        self.text_encoding,
+                    );
+                }
+                db.delete_rowid(&mem_op_cx, table_root_page, conflict_rowid)?;
+            }
+            if let Some(cursor) = self.cursors.get_mut(&tbl_cursor_id)
+                && let Some(pos) = cursor.position
+                && victim_pos < pos
+            {
+                cursor.position = Some(pos - 1);
+            }
+            self.replace_victims.push(replace_victim);
+            return Ok(());
+        }
+
         let old_payload = if let Some(tsc) = self.storage_cursors.get_mut(&tbl_cursor_id) {
             if tsc
                 .cursor
@@ -18579,20 +19124,26 @@ impl VdbeEngine {
     ) -> Result<Option<(i32, i64)>> {
         let entries = self.take_pending_idx_entries();
         for (idx_cid, idx_key) in entries {
-            if self.storage_cursor_find_exact_index_key(
-                idx_cid,
-                &idx_key,
-                "rollback_pending_insert_after_index_conflict: missing collation registry for collated exact probe",
-            )
-            .await?
-                && let Some(isc) = self.storage_cursors.get_mut(&idx_cid)
+            if self.storage_cursors.contains_key(&idx_cid) {
+                if self.storage_cursor_find_exact_index_key(
+                    idx_cid,
+                    &idx_key,
+                    "rollback_pending_insert_after_index_conflict: missing collation registry for collated exact probe",
+                )
+                .await?
+                    && let Some(isc) = self.storage_cursors.get_mut(&idx_cid)
+                {
+                    isc.cursor.delete(&isc.cx).await?;
+                    invalidate_storage_cursor_row_cache_with_reason(
+                        isc,
+                        self.collect_vdbe_metrics,
+                        DecodeCacheInvalidationReason::WriteMutation,
+                    );
+                }
+            } else if let Some(index_root_page) = self.cursors.get(&idx_cid).map(|c| c.root_page)
+                && let Some(db) = self.db.as_mut()
             {
-                isc.cursor.delete(&isc.cx).await?;
-                invalidate_storage_cursor_row_cache_with_reason(
-                    isc,
-                    self.collect_vdbe_metrics,
-                    DecodeCacheInvalidationReason::WriteMutation,
-                );
+                let _ = db.delete_index_entry(index_root_page, &idx_key);
             }
         }
 
@@ -18604,6 +19155,41 @@ impl VdbeEngine {
             }
             return Ok(None);
         };
+        if !self.storage_cursors.contains_key(&rollback.cursor_id)
+            && let Some(table_root_page) =
+                self.cursors.get(&rollback.cursor_id).map(|c| c.root_page)
+        {
+            let mem_op_cx = self.derive_execution_cx();
+            let db = self.db.as_mut().ok_or_else(|| {
+                FrankenError::internal("MemDatabase missing during secondary-index rollback")
+            })?;
+            let existed = db
+                .get_table(table_root_page)
+                .and_then(|table| table.find_by_rowid(rollback.rowid))
+                .is_some();
+            if !existed {
+                return Err(FrankenError::internal(
+                    "failed to locate provisional TEMP table row during secondary-index rollback",
+                ));
+            }
+            db.delete_rowid(&mem_op_cx, table_root_page, rollback.rowid)?;
+            self.changes = self.changes.checked_sub(1).ok_or_else(|| {
+                FrankenError::internal("secondary-index rollback underflowed change counter")
+            })?;
+            let rollback_cursor_id = rollback.cursor_id;
+            let rollback_rowid = rollback.rowid;
+            let removed_insert = if let Some(update_restore) = rollback.update_restore {
+                self.restore_pending_update_after_conflict(update_restore)
+                    .await?;
+                None
+            } else {
+                Some((rollback_cursor_id, rollback_rowid))
+            };
+            self.last_insert_rowid = rollback.previous_last_insert_rowid;
+            self.last_insert_rowid_valid = rollback.previous_last_insert_rowid_valid;
+            self.last_insert_cursor_id = None;
+            return Ok(removed_insert);
+        }
         let tsc = self
             .storage_cursors
             .get_mut(&rollback.cursor_id)
@@ -18733,12 +19319,24 @@ impl VdbeEngine {
                 root_page,
                 rowid,
                 values,
+                index_entries,
             } => {
                 let cx = self.derive_execution_cx();
+                let index_roots_and_keys: Vec<(i32, Vec<u8>)> = index_entries
+                    .into_iter()
+                    .filter_map(|(index_cursor_id, key_bytes)| {
+                        self.cursors
+                            .get(&index_cursor_id)
+                            .map(|cursor| (cursor.root_page, key_bytes))
+                    })
+                    .collect();
                 let db = self.db.as_mut().ok_or_else(|| {
                     FrankenError::internal("MemDatabase missing during UPDATE conflict restore")
                 })?;
                 db.upsert_row_checked(&cx, root_page, rowid, values)?;
+                for (index_root_page, key_bytes) in index_roots_and_keys {
+                    db.insert_index_entry(index_root_page, key_bytes);
+                }
             }
         }
         Ok(())
@@ -22399,6 +22997,30 @@ impl VdbeEngine {
                                 })
                                 .await?
                             }
+                        } else if let Some(root_page) =
+                            self.cursors.get(&cursor_id).map(|cursor| cursor.root_page)
+                        {
+                            let probe_cols = parse_record_with_encoding(bytes, self.text_encoding)
+                                .map_or(0, |vals| vals.len());
+                            let registry = self
+                                .collation_registry
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner());
+                            self.db
+                                .as_ref()
+                                .and_then(|db| db.get_table(root_page))
+                                .map(|table| {
+                                    table.find_conflicting_index_entry_readonly(
+                                        bytes,
+                                        probe_cols,
+                                        &index_collations,
+                                        &registry,
+                                        self.text_encoding,
+                                    )
+                                })
+                                .transpose()?
+                                .flatten()
+                                .is_some()
                         } else {
                             false
                         }
@@ -23035,7 +23657,23 @@ impl VdbeEngine {
                                         }
                                         5 => {
                                             // OE_REPLACE: Delete conflicting row(s),
-                                            // then insert new.
+                                            // then insert new. Also clear any TEMP
+                                            // secondary-index entries owned by the
+                                            // replaced row(s) so no orphans remain.
+                                            let secondary_index_roots: Vec<i32> = self
+                                                .table_index_meta
+                                                .get(&cursor_id)
+                                                .map(|metas| {
+                                                    metas
+                                                        .iter()
+                                                        .filter_map(|meta| {
+                                                            self.cursors
+                                                                .get(&meta.cursor_id)
+                                                                .map(|c| c.root_page)
+                                                        })
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
                                             for conflict_rid in unique_conflicts {
                                                 // Delete conflicting rows that are not the new rowid
                                                 // (which will be replaced by upsert_row).
@@ -23056,11 +23694,18 @@ impl VdbeEngine {
                                                             old_values.into_owned(),
                                                         ));
                                                     }
+                                                    for &idx_root in &secondary_index_roots {
+                                                        let _ = db.delete_index_entries_for_rowid(
+                                                            idx_root,
+                                                            conflict_rid,
+                                                            self.text_encoding,
+                                                        );
+                                                    }
                                                     db.delete_rowid(&mem_op_cx, root, conflict_rid)?;
                                                 }
                                             }
-                                            if rowid_conflict
-                                                && let Some(old_values) = db
+                                            if rowid_conflict {
+                                                if let Some(old_values) = db
                                                     .get_table(root)
                                                     .map(|t| {
                                                         t.read_row_values_by_rowid(
@@ -23069,9 +23714,17 @@ impl VdbeEngine {
                                                     })
                                                     .transpose()?
                                                     .flatten()
-                                            {
-                                                mem_replace_victims
-                                                    .push((rowid, old_values.into_owned()));
+                                                {
+                                                    mem_replace_victims
+                                                        .push((rowid, old_values.into_owned()));
+                                                }
+                                                for &idx_root in &secondary_index_roots {
+                                                    let _ = db.delete_index_entries_for_rowid(
+                                                        idx_root,
+                                                        rowid,
+                                                        self.text_encoding,
+                                                    );
+                                                }
                                             }
                                             db.upsert_row_checked(&mem_op_cx, root, rowid, values)?;
                                             actually_inserted = true;
@@ -23295,6 +23948,7 @@ impl VdbeEngine {
                                         root_page: root,
                                         rowid: row.rowid,
                                         values: restored_values,
+                                        index_entries: Vec::new(),
                                     });
                                 }
                                 db.delete_at(&self.execution_cx, root, pos)?;
@@ -23312,10 +23966,14 @@ impl VdbeEngine {
                     // bd-c1vth: the index entries this row's UPDATE removed
                     // belong to its restore; any other Delete discards them.
                     let removed_index_entries = self.take_pending_update_idx_deletes();
-                    if let Some(PendingUpdateRestore::Storage { index_entries, .. }) =
-                        update_restore.as_mut()
-                    {
-                        *index_entries = removed_index_entries;
+                    match update_restore.as_mut() {
+                        Some(
+                            PendingUpdateRestore::Storage { index_entries, .. }
+                            | PendingUpdateRestore::Mem { index_entries, .. },
+                        ) => {
+                            *index_entries = removed_index_entries;
+                        }
+                        None => {}
                     }
                     if deleted {
                         if is_update && update_restore.is_some() {
@@ -23920,9 +24578,168 @@ impl VdbeEngine {
                                 inserted = true;
                             }
                         }
+                    } else if let Some(root_page) = self
+                        .cursors
+                        .get(&cursor_id)
+                        .filter(|cursor| cursor.writable)
+                        .map(|cursor| cursor.root_page)
+                    {
+                        let key_bytes = key_blob.as_slice();
+                        if is_unique && n_idx_cols > 0 {
+                            let columns_label = match &op.p4 {
+                                P4::Table(s) => s.as_str(),
+                                _ => "",
+                            };
+                            let conflict_entry = {
+                                let registry = self
+                                    .collation_registry
+                                    .lock()
+                                    .unwrap_or_else(|err| err.into_inner());
+                                self.db
+                                    .as_mut()
+                                    .and_then(|db| db.get_table_mut(root_page))
+                                    .map(|table| {
+                                        table.find_conflicting_index_entry(
+                                            key_bytes,
+                                            n_idx_cols,
+                                            &index_collations,
+                                            &registry,
+                                            self.text_encoding,
+                                        )
+                                    })
+                                    .transpose()
+                            };
+                            let conflict_entry = match conflict_entry {
+                                Ok(entry) => entry.flatten(),
+                                Err(error) => {
+                                    if sideband_active {
+                                        self.make_record_lookaside.replace_cleared_buf(key_blob);
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            if let Some(existing_entry) = conflict_entry {
+                                match oe_flag {
+                                    4 => {
+                                        let removed = match lean_future(|| {
+                                            self.rollback_pending_insert_after_index_conflict(
+                                                true,
+                                                false,
+                                            )
+                                        })
+                                        .await
+                                        {
+                                            Ok(removed) => removed,
+                                            Err(error) => {
+                                                if sideband_active {
+                                                    self.make_record_lookaside
+                                                        .replace_cleared_buf(key_blob);
+                                                }
+                                                return Err(error);
+                                            }
+                                        };
+                                        if let Some((table_cursor, rowid)) = removed {
+                                            self.note_ignored_autoincrement_rowid(
+                                                table_cursor,
+                                                rowid,
+                                            );
+                                        }
+                                        self.set_conflict_skip_idx(true);
+                                        if sideband_active {
+                                            self.make_record_lookaside
+                                                .replace_cleared_buf(key_blob);
+                                        }
+                                        pc += 1;
+                                        continue;
+                                    }
+                                    5 | 8 => {
+                                        let existing_values = parse_record_with_encoding(
+                                            &existing_entry,
+                                            self.text_encoding,
+                                        );
+                                        let conflict_rowid = match existing_values {
+                                            Some(ref values) => index_entry_rowid_at(
+                                                values,
+                                                n_idx_cols,
+                                                "IdxInsert(MemIndex): conflicting index entry must end with an integer rowid",
+                                            ),
+                                            None => Err(FrankenError::internal(
+                                                "IdxInsert(MemIndex): malformed conflicting index entry",
+                                            )),
+                                        };
+                                        let old_rowid = match conflict_rowid {
+                                            Ok(rowid) => rowid,
+                                            Err(error) => {
+                                                if sideband_active {
+                                                    self.make_record_lookaside
+                                                        .replace_cleared_buf(key_blob);
+                                                }
+                                                return Err(error);
+                                            }
+                                        };
+                                        if let Some(tbl_cid) = self.last_insert_cursor_id
+                                            && let Err(error) = lean_future(|| {
+                                                self.native_replace_row(tbl_cid, old_rowid)
+                                            })
+                                            .await
+                                        {
+                                            if sideband_active {
+                                                self.make_record_lookaside
+                                                    .replace_cleared_buf(key_blob);
+                                            }
+                                            return Err(error);
+                                        }
+                                        if let Some(db) = self.db.as_mut() {
+                                            let _ =
+                                                db.delete_index_entry(root_page, &existing_entry);
+                                            db.insert_index_entry(root_page, key_blob.clone());
+                                        }
+                                        self.push_pending_idx_entry(cursor_id, key_blob.clone());
+                                        inserted = true;
+                                    }
+                                    _ => {
+                                        if let Err(error) = lean_future(|| {
+                                            self.rollback_pending_insert_after_index_conflict(
+                                                false,
+                                                true,
+                                            )
+                                        })
+                                        .await
+                                        {
+                                            if sideband_active {
+                                                self.make_record_lookaside
+                                                    .replace_cleared_buf(key_blob);
+                                            }
+                                            return Err(error);
+                                        }
+                                        if sideband_active {
+                                            self.make_record_lookaside
+                                                .replace_cleared_buf(key_blob);
+                                        }
+                                        let columns = columns_label.to_owned();
+                                        if is_primary_key {
+                                            return Err(FrankenError::PrimaryKeyViolation {
+                                                columns,
+                                            });
+                                        }
+                                        return Err(FrankenError::UniqueViolation { columns });
+                                    }
+                                }
+                            } else {
+                                if let Some(db) = self.db.as_mut() {
+                                    db.insert_index_entry(root_page, key_blob.clone());
+                                }
+                                self.push_pending_idx_entry(cursor_id, key_blob.clone());
+                                inserted = true;
+                            }
+                        } else {
+                            if let Some(db) = self.db.as_mut() {
+                                db.insert_index_entry(root_page, key_blob.clone());
+                            }
+                            self.push_pending_idx_entry(cursor_id, key_blob.clone());
+                            inserted = true;
+                        }
                     }
-                    // No MemDatabase fallback: Phase 4 in-memory backend doesn't
-                    // support indexes (they're a no-op there).
                     if sideband_active {
                         self.make_record_lookaside.replace_cleared_buf(key_blob);
                     }
@@ -24059,6 +24876,43 @@ impl VdbeEngine {
                                 self.ensure_cold_state_for(StatementColdState::CONFLICT_TRACKING)
                                     .staged_without_rowid_old_deletes
                                     .push((cursor_id, entry));
+                            }
+                        } else if !self.storage_cursors.contains_key(&cursor_id)
+                            && let Some(root_page) = self
+                                .cursors
+                                .get(&cursor_id)
+                                .filter(|cursor| cursor.writable)
+                                .map(|cursor| cursor.root_page)
+                        {
+                            let index_collations = self.index_collations_for_cursor(cursor_id);
+                            let stored_entry = {
+                                let registry = self
+                                    .collation_registry
+                                    .lock()
+                                    .unwrap_or_else(|err| err.into_inner());
+                                self.db
+                                    .as_ref()
+                                    .and_then(|db| db.get_table(root_page))
+                                    .map(|table| {
+                                        table.find_exact_index_entry(
+                                            key,
+                                            &index_collations,
+                                            &registry,
+                                            self.text_encoding,
+                                        )
+                                    })
+                                    .transpose()?
+                                    .flatten()
+                            };
+                            if let Some(entry) = stored_entry {
+                                if let Some(db) = self.db.as_mut() {
+                                    deleted = db.delete_index_entry(root_page, &entry);
+                                }
+                                if deleted && op.p5 & OPFLAG_ISUPDATE != 0 {
+                                    self.ensure_cold_state_for(StatementColdState::CONFLICT_TRACKING)
+                                        .pending_update_idx_deletes
+                                        .push((cursor_id, entry));
+                                }
                             }
                         }
                     } else {

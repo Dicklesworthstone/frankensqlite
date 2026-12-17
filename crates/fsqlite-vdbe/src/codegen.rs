@@ -38923,7 +38923,11 @@ pub fn codegen_update(
     // bd-update-index-eq(-residual): `UPDATE ... WHERE <single-col-int-indexed> = <int> [AND <residual>]`
     // seeks the index for the candidate rowids (fresh read cursor), applies the residual per candidate,
     // instead of full-scanning. After all rowid cases decline.
-    let index_eq = if rowid_target.is_none()
+    // TEMP tables back their DML-maintained indexes in `MemDatabase` (which
+    // supports point probes/writes, not ordered index-range scans), so never
+    // plan an index-seek scan on a MemTable root.
+    let index_eq = if !b.writes_mem_table(table.root_page)
+        && rowid_target.is_none()
         && rowid_in_list.is_none()
         && rowid_in_const_list.is_none()
         && rowid_range.is_none()
@@ -41332,7 +41336,11 @@ pub fn codegen_delete(
     // bd-delete-index-eq(-residual): `DELETE ... WHERE <single-col-int-indexed> = <int> [AND <residual>]`
     // seeks the index for the candidate rowids (fresh read cursor), applies the residual per candidate,
     // instead of full-scanning. After all rowid cases decline.
-    let index_eq = if rowid_target.is_none()
+    // TEMP tables back their DML-maintained indexes in `MemDatabase` (which
+    // supports point probes/writes, not ordered index-range scans), so never
+    // plan an index-seek scan on a MemTable root.
+    let index_eq = if !b.writes_mem_table(table.root_page)
+        && rowid_target.is_none()
         && rowid_in_list.is_none()
         && rowid_in_const_list.is_none()
         && rowid_range.is_none()

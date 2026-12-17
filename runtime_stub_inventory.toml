@@ -447,20 +447,6 @@ enclosing_item = "execute_create_virtual_table"
 payload = "CREATE VIRTUAL TABLE USING {} is not supported — no module registered"
 
 [[runtime_stubs]]
-stub_id = "RSTUB-ACTIVE-0125"
-file = "crates/fsqlite-core/src/connection.rs"
-line = 63509
-kind = "not_implemented"
-kind_description = "FrankenError::NotImplemented runtime fallback"
-severity = "critical"
-feature_id = "SURF-SQL-CORE-001"
-owner = "track-d-engine-runtime"
-closure_strategy = "implement"
-anchor = "return Err(FrankenError::NotImplemented("
-enclosing_item = "execute_create_index"
-payload = "UNIQUE expression indexes on TEMP tables are not yet supported"
-
-[[runtime_stubs]]
 stub_id = "RSTUB-ACTIVE-0126"
 file = "crates/fsqlite-core/src/connection.rs"
 line = 71185
@@ -2658,3 +2644,6 @@ identity_note = "Renumbered from duplicate RSTUB-1002 during the v0.2.0 release 
 
 [[resolved_runtime_stubs]]
 stub_id = "RSTUB-1003"
+
+[[resolved_runtime_stubs]]
+stub_id = "RSTUB-ACTIVE-0125"
