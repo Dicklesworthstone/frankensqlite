@@ -1922,8 +1922,8 @@ impl ConcurrentRegistry {
     ///
     /// # Errors
     ///
-    /// `InvalidState` when the session is missing, no longer active, or owned
-    /// by a different transaction token.
+    /// `InvalidState` when the session is missing, no longer active, already
+    /// pending publication, or owned by a different transaction token.
     pub fn mark_publication_pending(
         &mut self,
         session_id: u64,
@@ -1935,7 +1935,12 @@ impl ConcurrentRegistry {
             .ok_or(MvccError::InvalidState)?;
         {
             let mut guard = handle.lock();
-            if !guard.is_active() || !same_txn_identity(guard.txn_token(), txn_token) {
+            // Dropping a lease clears the fence for this token. A second
+            // live owner could therefore expose the first writer too soon.
+            if !guard.is_active()
+                || guard.is_publication_pending()
+                || !same_txn_identity(guard.txn_token(), txn_token)
+            {
                 return Err(MvccError::InvalidState);
             }
             guard.publication_pending = true;
@@ -8082,6 +8087,33 @@ mod tests {
             handle.lock().is_publication_pending(),
             "a stale lease must leave the new owner's mark in place"
         );
+    }
+
+    #[test]
+    fn duplicate_publication_lease_cannot_remove_a_live_fence() {
+        let mut registry = ConcurrentRegistry::new();
+        let writer = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        let reader = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        let page = test_page(7);
+        registry
+            .get_mut(writer)
+            .unwrap()
+            .record_write_witness(WitnessKey::Page(page));
+        registry.get_mut(reader).unwrap().record_read(page);
+        let token = registry.get(writer).unwrap().txn_token();
+        let first = registry.mark_publication_pending(writer, token).unwrap();
+        let duplicate = registry.mark_publication_pending(writer, token);
+        let rejected = matches!(&duplicate, Err(MvccError::InvalidState));
+        drop(duplicate);
+        assert!(registry.has_pending_publication(Some(reader)));
+        assert!(registry.pending_publication_blocks(reader));
+        assert!(rejected);
+        drop(first);
+        assert!(!registry.pending_publication_blocks(reader));
+        let retry = registry.mark_publication_pending(writer, token).unwrap();
+        assert!(registry.pending_publication_blocks(reader));
+        drop(retry);
+        assert!(!registry.has_pending_publication(None));
     }
 
     #[test]
