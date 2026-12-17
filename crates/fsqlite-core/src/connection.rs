@@ -1994,6 +1994,38 @@ static FSQLITE_POST_DURABLE_COMMIT_ERROR_ONCE: AtomicBool = AtomicBool::new(fals
 static FSQLITE_POST_DURABLE_COMMIT_ERROR_FIRED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
+std::thread_local! {
+    // Fail local cleanup only after a real synchronous pager commit succeeds.
+    static SYNC_COMMIT_CLEANUP_BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The synchronous WAL pager can report a local cleanup failure (for
+/// example, releasing a lock) after marking a transaction committed. The
+/// caller still owns the publication lease and must finalize the same SSI
+/// plan. Returning a retryable error here could execute a durable row twice.
+fn try_commit_sole_writer(txn: &mut TransactionKind, cx: &Cx) -> Option<Result<()>> {
+    let result = txn.try_commit_sync(cx)?;
+    #[cfg(test)]
+    let result = if result.is_ok() && SYNC_COMMIT_CLEANUP_BUSY.replace(false) {
+        assert_eq!(txn.pager_commit_state(), PagerCommitState::Committed);
+        Err(FrankenError::Busy)
+    } else {
+        result
+    };
+    Some(match result {
+        Err(error) if txn.pager_commit_state() == PagerCommitState::Committed => {
+            tracing::warn!(
+                %error,
+                caller_outcome = "committed",
+                "synchronous commit completed before local cleanup failed"
+            );
+            Ok(())
+        }
+        other => other,
+    })
+}
+
+#[cfg(test)]
 fn arm_post_durable_commit_error_once() {
     FSQLITE_POST_DURABLE_COMMIT_ERROR_FIRED.store(false, AtomicOrdering::Release);
     FSQLITE_POST_DURABLE_COMMIT_ERROR_ONCE.store(true, AtomicOrdering::Release);
@@ -39411,7 +39443,7 @@ impl Connection {
         };
 
         let commit_txn_roundtrip_start = hot_path_profile_enabled().then(Instant::now);
-        match txn.try_commit_sync(&op_cx) {
+        match try_commit_sole_writer(&mut txn, &op_cx) {
             Some(Ok(())) => {
                 record_hot_path_duration(
                     &FSQLITE_COMMIT_TXN_ROUNDTRIP_TIME_NS,
@@ -39791,7 +39823,7 @@ impl Connection {
         let _busy_budget_scope = self.arm_busy_budget_scope();
         let op_cx = self.op_cx_after_background_status();
         let commit_txn_roundtrip_start = hot_path_profile_enabled().then(Instant::now);
-        match txn.try_commit_sync(&op_cx) {
+        match try_commit_sole_writer(&mut txn, &op_cx) {
             Some(Ok(())) => {
                 record_hot_path_duration(
                     &FSQLITE_COMMIT_TXN_ROUNDTRIP_TIME_NS,
@@ -270114,6 +270146,89 @@ mod tests {
                 .unwrap();
             assert!(conn.stmt_microbatch_is_enabled());
         });
+    }
+
+    #[cfg(feature = "native")]
+    fn sync_commit_with_cleanup_busy(explicit: bool) {
+        asupersync::test_utils::run_test(|| async move {
+            let _serial = super::fsqlite_core_test_serializer();
+            let _quiet =
+                tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sync-cleanup.db");
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            )
+            .await
+            .unwrap();
+            for i in 1..=4 {
+                conn.query(&format!("INSERT INTO t(v) VALUES('warm-{i}')"))
+                    .await
+                    .unwrap();
+            }
+            // An implicit rowid makes an unsafe replay visible as a second
+            // durable row even if the retry ultimately reports success.
+            let sql = "INSERT INTO t(v) VALUES('once')";
+            if explicit {
+                conn.query("BEGIN").await.unwrap();
+                conn.query(sql).await.unwrap();
+            }
+            let prior = conn.last_pager_commit_seq.get().unwrap();
+            let table_root = conn
+                .schema
+                .borrow()
+                .iter()
+                .find(|table| table.name == "t")
+                .and_then(|table| PageNumber::new(u32::try_from(table.root_page).ok()?))
+                .unwrap();
+            super::SYNC_COMMIT_CLEANUP_BUSY.set(true);
+            let result = conn.query(if explicit { "COMMIT" } else { sql }).await;
+            assert!(!super::SYNC_COMMIT_CLEANUP_BUSY.replace(false));
+            let stock = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let actual: (i64, i64) = stock
+                .query_row("SELECT count(*),sum(v='once') FROM t", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(actual, (5, 1), "commit returned {result:?}");
+            result.unwrap();
+            assert_eq!(conn.last_pager_commit_seq.get(), Some(prior.next()));
+            assert_eq!(
+                conn.concurrent_commit_index.latest(table_root),
+                Some(prior.next())
+            );
+            assert_eq!(conn.last_change_count(), 1);
+            assert_eq!(conn.total_change_count(), 5);
+            assert_eq!(conn.last_insert_rowid(), 5);
+            assert!(conn.autocommit_conflict_retry_boundary());
+            assert!(conn.concurrent_session_id.borrow().is_none());
+            conn.query("INSERT INTO t(v) VALUES('next')").await.unwrap();
+            assert_eq!(conn.last_insert_rowid(), 6);
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            drop(stock);
+            conn.close().await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn sync_autocommit_does_not_replay_after_durable_cleanup_busy() {
+        sync_commit_with_cleanup_busy(false);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn sync_explicit_commit_publishes_after_durable_cleanup_busy() {
+        sync_commit_with_cleanup_busy(true);
     }
 
     /// An explicit transaction already pins the schema. Crossing a full
