@@ -94,6 +94,78 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-17 - REJECTED (bd-w4pr1.11, R1 standalone prepared rowid read)
+
+- Parent db587f62c, experiment adae3ba96. In `fsqlite-core/src/connection.rs`
+  and `fsqlite-btree/src/cursor.rs`, probe an unloaded file-backed table from
+  the prepared read transaction using a snapshot-checked synchronous seek.
+  `manycore-20261216-DPbbhNKx/build/{rs-runb,rs-lint,rx-perf}` in the
+  companion workspace has 13 tests, strict library Clippy and RCH receipts.
+- Under `artifacts/matrix/mc16-r1-{parent,reverse}/summary.md`, two distinct
+  workload selections, live bundled 3.54.1 and twin. On thinkstation1, thin
+  LTO, frame pointers, 16 rounds of rw_point_rowid in the full probe reduced
+  median time 84237 to 72422 ns, still 5.50 times stock. Replay instructions
+  per INSERT + SELECT were 106894.53 to 102749.76 vs stock 15666.36. Reverse
+  order with the four point workloads over eight rounds gave 86656 to 75046
+  ns vs 13348 and 114130.52 to 109419.10 instructions vs 15842.63. Diagnostic
+  only, no embedded Git. Keep the subsets separate.
+- The 3.88% and 4.13% instruction reductions both miss the 5% minimum.
+  Do not land R1 on elapsed time. Retry only if profiling finds a way to
+  avoid more work on confirmed hot pages or to share the read binding with
+  another measured path. Preserve the lazy mirror and ordinary cold fallback.
+
+## 2026-12-17 - REJECTED (bd-w4pr1.11, Linux SHM extent)
+
+- Linux regular SHM descriptors only, `fsqlite-vfs/src/unix.rs`. P15 replaces
+  each cached mapping size probe with an end seek, retaining metadata fallback.
+  Under a shared DMS claim a foreign truncation still invalidates the mapping.
+  Do not remove the size probe. All 283305 observations remained in the point
+  trace. The truncation, reopen, identity and crash controls passed.
+- Parent db587f62c, isolated 444306ade, thinkstation1, glibc, release-perf with
+  line tables, thin LTO and frame pointers. Companion
+  `artifacts/matrix/mc16-base-extent-b/summary.md`, 20 paired rounds with
+  SQLite 3.54.1 live. Prepared rowid medians 2418 to 2101.5 ns (stock 3340.5),
+  index 2649 to 2383.5 (stock 2922.5). Both beat the 8% floor but fell short
+  of the 15% prediction. Autocommit was still 39864 vs 10000 ns.
+- `.bench-history/mc16-extent-six.json` has four alerts across two pairs.
+  Median primary +0.46%, mixed +2.96%, p90 +5.74% with +5.86% and -1.05%
+  by order. Concurrent changed +12.56% and -9.2% by order. Shared 64 writers
+  had 7–11% CV. No consistent write regression across both orders, no broad
+  or writer win. See `manycore-20261216-DPbbhNKx/build/extent-*` and
+  `profile/{base,extent}-sys`. Build Git unavailable. Diagnostic only.
+- The reverse six in `.bench-history/mc16-extent-reverse-six.json` used
+  the same two executables. The parent was the second arm and had a lower
+  median ratio on both concurrent (-5.57%) and mixed (-3.43%) work, with
+  the same direction by order. Primary -0.26%, zero additional alerts.
+  Noise and different amounts of work prevent a causal claim. The original
+  four guard breaches remain, so exclude the patch despite the faster
+  individual reads. Retry only with a new implementation and matched writer
+  distributions, including the shipped static target. Keep the live extent
+  check even under the shared DMS claim.
+
+## 2026-12-17 - REJECTED (bd-z4zl7, indexed insert admission and retry after recovery failure)
+
+Linux RCH receipts below are in the companion `frankensqlite__gauntlet_workspace/manycore-20261216-DPbbhNKx/build/`.
+These are path and correctness controls. Neither initial candidate qualifies for timing.
+
+- I1, prepared single-index INSERT in `fsqlite-core/src/connection.rs`. Using only the
+  synchronous table append left the index path idle after a split. The 1300-key
+  readback passed but `DIRECT_INDEX_INSERTS.get() > 1000` failed in `i-guard2`.
+  Retry only with the checked asynchronous insert for first rows and splits,
+  re-establishing the hint under the same statement savepoint. I2 passed
+  `i-guard4` and `i-cross2` (41 cases including partial failure and cancellation).
+- Warm autocommit handoff, same file. Treating every Busy as retryable after
+  taking the transaction returned success when recovery itself failed
+  (`hr-run`, `warm_insert_failed_recovery_does_not_replay`). Require separate
+  body, commit and rollback outcomes, respecting the retry budget and surfacing
+  rollback errors immediately. The revised path passed `h2-run5` (56 cases).
+- The base also retried a durable append on Busy while retiring the native
+  reader. In `pv0`, both implicit and explicit paths left 6 rows including
+  2 copies of the write, independently read by SQLite, against 5 and 1 expected.
+  Never send a completed append back to statement retry. `pv1` and
+  `delivery-integ4` cover retirement, publication and peer recovery. Any future
+  handoff must pass those and the pre-commit refusal controls separately.
+
 ## 2026-12-17 - REJECTED (sole-writer sync commit beside an open sibling transaction under synchronous=NORMAL: 2 writers futex 6.4 -> 10.9 per txn, syscalls 30.2 -> 34.7, user instructions unchanged)
 
 - Target: two or more in-process writers, one-row transactions (mt-mvcc-bench `--separate-tables`). At 2 writers
