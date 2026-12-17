@@ -236868,6 +236868,83 @@ mod tests {
     }
 
     #[test]
+    fn prepared_count_indexed_probes_include_max_rowid_only_for_inclusive_bounds() {
+        use super::join_keyset_stream_tests::stock_rows;
+
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let setup = "CREATE TABLE t(k INTEGER);
+                         CREATE INDEX t_k ON t(k);
+                         CREATE TABLE probe(id INTEGER PRIMARY KEY);
+                         INSERT INTO probe VALUES(-1),(9223372036854775807);
+                         INSERT INTO t VALUES(-1),(0),(NULL),(9223372036854775807),(9223372036854775807)";
+            stock.execute_batch(setup).unwrap();
+            conn.execute_batch(setup).await.unwrap();
+            for prefix in [
+                "SELECT count(*) FROM t WHERE EXISTS(SELECT 1 FROM probe WHERE probe.id=t.k AND ",
+                "SELECT count(*) FROM t WHERE k IN(SELECT id FROM probe WHERE ",
+            ] {
+                for op in ["<", "<="] {
+                    let sql = format!("{prefix}probe.id {op} ?1)");
+                    let stmt = conn.prepare(&sql).await.unwrap();
+                    assert!(matches!(
+                        stmt.prepared_query_fast_path.as_ref(),
+                        Some(super::PreparedQueryFastPath::SimpleCountIndexedRowidProbe { .. })
+                    ));
+                    for value in [i64::MAX, i64::MAX - 1, i64::MIN, -1, 0, i64::MAX] {
+                        let expected = stock_rows(&stock, &sql, [value]);
+                        let actual = stmt
+                            .query_row_with_params(&[SqliteValue::Integer(value)])
+                            .await
+                            .unwrap();
+                        assert_eq!(actual.values(), expected[0], "{sql}, value={value}");
+                    }
+                    let literal = format!("{prefix}probe.id {op} 9223372036854775807)");
+                    let stmt = conn.prepare(&literal).await.unwrap();
+                    let rows = stmt.query().await.unwrap();
+                    assert_eq!(
+                        rows.iter().map(row_values).collect::<Vec<_>>(),
+                        stock_rows(&stock, &literal, []),
+                        "{literal}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn prepared_count_indexed_exists_aggregate_always_has_one_row() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let setup = "CREATE TABLE t(k INTEGER);
+                         CREATE INDEX t_k ON t(k);
+                         CREATE TABLE probe(id INTEGER PRIMARY KEY);
+                         INSERT INTO probe VALUES(1);
+                         INSERT INTO t VALUES(1),(0),(NULL)";
+            stock.execute_batch(setup).unwrap();
+            conn.execute_batch(setup).await.unwrap();
+            for projection in ["count(*)", "sum(probe.id)", "coalesce(max(id),0)", "1"] {
+                let sql = format!(
+                    "SELECT count(*) FROM t WHERE EXISTS(
+                         SELECT {projection} FROM probe WHERE probe.id=t.k AND probe.id<=?1)"
+                );
+                let stmt = conn.prepare(&sql).await.unwrap();
+                for bound in [0, 2] {
+                    let params = [SqliteValue::Integer(bound)];
+                    let expected =
+                        super::join_keyset_stream_tests::stock_rows(&stock, &sql, [bound]);
+                    let actual = stmt.query_row_with_params(&params).await.unwrap();
+                    assert_eq!(actual.values(), expected[0], "prepared {sql}, bound={bound}");
+                    let direct = conn.query_row_with_params(&sql, &params).await.unwrap();
+                    assert_eq!(direct.values(), expected[0], "SQL {sql}, bound={bound}");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn test_prepared_count_indexed_exists_rejects_shadowed_unqualified_probe_column() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
