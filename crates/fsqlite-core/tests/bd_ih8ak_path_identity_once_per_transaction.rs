@@ -1,20 +1,29 @@
 #![recursion_limit = "512"]
 
-//! bd-ih8ak (owner decision 2026-11-12): path-identity probes run once per
-//! transaction, at its begin and at its commit, instead of before every file
-//! operation. These keepers pin what must still hold:
-//! - a database file replaced at its path between two autocommit statements
-//!   fails the next statement at its begin: a read-only SELECT has no commit
-//!   probe, so only the begin probe can refuse it;
-//! - one replaced inside an explicit transaction fails that transaction's
-//!   COMMIT before anything is appended to the WAL.
+//! Path-identity probes of an open connection: bd-ih8ak (owner decision
+//! 2026-11-12) moved them to once per transaction; bd-todm5 (owner decision
+//! 2026-12-16) moved them again, to a signal. The database and `-wal`
+//! pathnames are now probed at open, at checkpoint, and when the shared
+//! WAL-index header shows a WAL reset or another generation change, and
+//! never in a steady state, which stock SQLite never probes either. These
+//! keepers pin both halves:
+//! - within one WAL generation a connection trusts the files it bound, as
+//!   stock does: transactions after the database was moved aside and a
+//!   stranger put at its path run on the bound file and never touch the
+//!   stranger (a probe per transaction refuses them);
+//! - after another connection starts a new WAL generation, the next
+//!   statement probes, and a replaced database is refused before anything is
+//!   appended (a connection that never probes reads on);
+//! - a checkpoint probes, and refuses a replaced database before copying
+//!   anything.
 
 #![cfg(all(feature = "native", unix))]
 
 use std::path::{Path, PathBuf};
 
-use fsqlite_core::connection::Connection;
+use fsqlite_core::connection::{Connection, Row};
 use fsqlite_error::FrankenError;
+use fsqlite_types::value::SqliteValue;
 
 /// A valid database the connection has never seen, to put at its path.
 fn stranger_database(dir: &Path) -> PathBuf {
@@ -40,6 +49,13 @@ fn wal_len(db: &Path) -> u64 {
     std::fs::metadata(PathBuf::from(wal)).map_or(0, |metadata| metadata.len())
 }
 
+fn count(rows: &[Row]) -> i64 {
+    match rows[0].values()[0] {
+        SqliteValue::Integer(n) => n,
+        ref other => panic!("expected an integer count, got {other:?}"),
+    }
+}
+
 fn assert_refused_as_replaced<T: std::fmt::Debug>(result: Result<T, FrankenError>, what: &str) {
     match result {
         Err(FrankenError::CannotOpen { .. }) => {}
@@ -47,74 +63,122 @@ fn assert_refused_as_replaced<T: std::fmt::Debug>(result: Result<T, FrankenError
     }
 }
 
+async fn open_wal_table(db: &Path) -> Connection {
+    let conn = Connection::open(db.to_str().expect("utf-8 path"))
+        .await
+        .expect("open");
+    conn.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+    conn.execute("CREATE TABLE IF NOT EXISTS t(x)")
+        .await
+        .expect("ddl");
+    conn
+}
+
+async fn insert_in_transaction(conn: &Connection, value: i64) {
+    conn.execute("BEGIN").await.expect("begin");
+    conn.execute(&format!("INSERT INTO t VALUES ({value})"))
+        .await
+        .expect("insert inside the transaction");
+    conn.execute("COMMIT").await.expect("commit");
+}
+
 #[test]
-fn a_database_replaced_between_autocommit_statements_fails_the_next_statement() {
+fn within_one_wal_generation_a_replaced_database_is_trusted_like_stock() {
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("swap.db");
         let stranger = stranger_database(dir.path());
-        let conn = Connection::open(db.to_str().expect("utf-8 path"))
-            .await
-            .expect("open");
-        conn.execute("PRAGMA journal_mode=WAL").await.expect("wal");
-        conn.execute("CREATE TABLE t(x)").await.expect("ddl");
-        conn.execute("INSERT INTO t VALUES (1)")
-            .await
-            .expect("insert");
-        let rows = conn.query("SELECT count(*) FROM t").await.expect("count");
-        assert_eq!(rows.len(), 1, "the table reads before the swap");
+        let stranger_bytes = std::fs::read(&stranger).expect("read stranger");
+        let conn = open_wal_table(&db).await;
+        let peer = open_wal_table(&db).await;
+        insert_in_transaction(&conn, 1).await;
+        insert_in_transaction(&peer, 2).await;
 
         swap_database_file(&db, &dir.path().join("aside.db"), &stranger);
-        let wal_before = wal_len(&db);
 
-        assert_refused_as_replaced(
-            conn.query("SELECT count(*) FROM t").await,
-            "an autocommit SELECT after the swap",
-        );
-        assert_refused_as_replaced(
-            conn.execute("INSERT INTO t VALUES (2)").await,
-            "an autocommit INSERT after the swap",
-        );
+        insert_in_transaction(&conn, 3).await;
+        // A peer's commit in the same generation moves the shared header, so
+        // `conn`'s next begin rebinds through its full admission path.
+        insert_in_transaction(&peer, 4).await;
+        let rows = conn
+            .query("SELECT count(*) FROM t")
+            .await
+            .expect("an autocommit SELECT in the same WAL generation runs on the bound file");
+        assert_eq!(count(&rows), 4, "the bound file holds all four rows");
+        conn.execute("INSERT INTO t VALUES (5)")
+            .await
+            .expect("an autocommit INSERT in the same WAL generation runs on the bound file");
+        let rows = peer
+            .query("SELECT count(*) FROM t")
+            .await
+            .expect("the peer reads the bound file");
+        assert_eq!(count(&rows), 5, "the peer sees all five rows");
         assert_eq!(
-            wal_len(&db),
-            wal_before,
-            "the refused INSERT appended nothing to the connection's WAL"
+            std::fs::read(&db).expect("read the file at the path"),
+            stranger_bytes,
+            "the stranger at the path was never written"
         );
     });
 }
 
 #[test]
-fn a_database_replaced_inside_a_transaction_fails_its_commit_before_appending() {
+fn a_new_wal_generation_makes_the_next_statement_probe_and_refuse_a_replaced_database() {
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = dir.path().join("swap_txn.db");
+        let db = dir.path().join("swap_generation.db");
         let stranger = stranger_database(dir.path());
-        let conn = Connection::open(db.to_str().expect("utf-8 path"))
-            .await
-            .expect("open");
-        conn.execute("PRAGMA journal_mode=WAL").await.expect("wal");
-        conn.execute("CREATE TABLE t(x)").await.expect("ddl");
-        conn.execute("INSERT INTO t VALUES (1)")
-            .await
-            .expect("insert");
+        let conn = open_wal_table(&db).await;
+        let peer = open_wal_table(&db).await;
+        insert_in_transaction(&conn, 1).await;
+        insert_in_transaction(&conn, 2).await;
 
-        conn.execute("BEGIN").await.expect("begin");
-        conn.execute("INSERT INTO t VALUES (2)")
+        // The peer starts a new WAL generation: a truncating checkpoint, then
+        // the first frame of the next generation. `conn` has not seen it.
+        peer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             .await
-            .expect("insert inside the transaction");
-        swap_database_file(&db, &dir.path().join("aside_txn.db"), &stranger);
+            .expect("truncating checkpoint");
+        insert_in_transaction(&peer, 10).await;
+
+        swap_database_file(&db, &dir.path().join("aside_generation.db"), &stranger);
         let wal_before = wal_len(&db);
 
-        let commit = conn.execute("COMMIT").await;
-        assert!(
-            commit.is_err(),
-            "COMMIT after the database was replaced inside the transaction must fail: {commit:?}"
+        assert_refused_as_replaced(
+            conn.query("SELECT count(*) FROM t").await,
+            "an autocommit SELECT after a new WAL generation",
+        );
+        assert_refused_as_replaced(
+            conn.execute("INSERT INTO t VALUES (3)").await,
+            "an autocommit INSERT after a new WAL generation",
         );
         assert_eq!(
             wal_len(&db),
             wal_before,
-            "the refused COMMIT appended nothing to the connection's WAL"
+            "the refused INSERT appended nothing to the WAL"
         );
-        let _ = conn.execute("ROLLBACK").await;
+    });
+}
+
+#[test]
+fn a_checkpoint_probes_and_refuses_a_replaced_database() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("swap_checkpoint.db");
+        let stranger = stranger_database(dir.path());
+        let stranger_bytes = std::fs::read(&stranger).expect("read stranger");
+        let conn = open_wal_table(&db).await;
+        insert_in_transaction(&conn, 1).await;
+        insert_in_transaction(&conn, 2).await;
+
+        swap_database_file(&db, &dir.path().join("aside_checkpoint.db"), &stranger);
+
+        assert_refused_as_replaced(
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").await,
+            "a checkpoint after the swap",
+        );
+        assert_eq!(
+            std::fs::read(&db).expect("read the file at the path"),
+            stranger_bytes,
+            "the refused checkpoint copied nothing into the stranger"
+        );
     });
 }

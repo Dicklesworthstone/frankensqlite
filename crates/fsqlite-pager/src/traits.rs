@@ -366,7 +366,9 @@ pub trait WalBackend: Send + Sync {
     /// Supply a freshly-mapped SHM region 0 obtained under the already-held
     /// append-lock database-file guard so native preflight does not re-acquire
     /// the database-file lock just to map region 0 again (bd-ih8ak Lever 3 v3).
-    /// Ignored outside a held append gate.
+    /// Supply it only while that handle holds the main-file WAL-lifetime read
+    /// lock: the backend then relies on no stock close unlinking the `-wal`
+    /// during the gate (bd-todm5). Ignored outside a held append gate.
     fn note_append_gate_region_zero(&mut self, _region_zero: fsqlite_vfs::ShmRegion) {}
 
     /// Under the held append gate, before a commit's durability boundary:

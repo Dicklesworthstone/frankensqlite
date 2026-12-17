@@ -741,12 +741,13 @@ impl DatabaseNamespaceBinding {
         self.provisional_identity.load(Ordering::Acquire)
     }
 
-    /// Record that a transaction beginning now has just validated this
-    /// binding's path identity in full, and keep that proof until the
-    /// returned guard is dropped with the transaction. Call it only right
-    /// after a successful full validation ([`Self::validate_path_identity`]
-    /// or its GH#416 adoption): every transaction's begin probes in full, so a
-    /// file replaced between transactions is found at the next begin.
+    /// Record that a transaction beginning now has this binding's path
+    /// identity validated, and keep that proof until the returned guard is
+    /// dropped with the transaction. Call it only right after a successful
+    /// full validation ([`Self::validate_path_identity`] or its GH#416
+    /// adoption), or at a begin that rebinds the WAL generation such a
+    /// validation last ran in (bd-todm5, owner decision 2026-12-16: paths are
+    /// probed on a signal, not on every transaction).
     #[must_use]
     pub fn hold_transaction_proof(self: &Arc<Self>) -> TransactionPathProof {
         self.transaction_proofs.fetch_add(1, Ordering::AcqRel);

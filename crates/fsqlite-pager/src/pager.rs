@@ -21481,7 +21481,22 @@ where
         let handle_key = shared_db_file_key(&inner.db_file);
         let _logical_claim =
             GroupCommitLogicalExitClaim::try_register(&self.group_commit_queue, handle_key)?;
-        if let Err(err) = self.validate_namespace_binding_locked(&mut inner) {
+        // bd-todm5 (owner decision 2026-12-16): the pathnames are probed only
+        // on a signal. This begin binds only while the shared WAL-index header
+        // is still exactly `prev_sig`'s (checked below under the snapshot
+        // lock), and every signature carries a `-wal` identity that a full
+        // begin or refresh probed, together with the database path, in that
+        // same WAL generation: an own flush carries it forward only within the
+        // salts it was probed at. No generation changed since that probe, so
+        // neither path is probed again, as stock never probes them. A
+        // provisional binding still probes: GH#416's adoption needs it.
+        #[cfg(all(feature = "native", any(unix, windows)))]
+        if self
+            .namespace_binding
+            .as_ref()
+            .is_some_and(|binding| binding.identity_is_provisional())
+            && let Err(err) = self.validate_namespace_binding_locked(&mut inner)
+        {
             return Some(Err(err));
         }
         #[cfg(all(feature = "native", any(unix, windows)))]
@@ -21495,13 +21510,7 @@ where
         if inner.rollback_journal_recovery_state.is_pending() {
             return None;
         }
-        let wal_identity = match self.begin_wal_path_identity(cx, &inner) {
-            Ok(id) => id,
-            Err(err) => return Some(Err(err)),
-        };
-        if wal_identity != Some(prev_sig.wal_identity) {
-            return None;
-        }
+        let wal_identity = Some(prev_sig.wal_identity);
         let mut maintenance_lease = match self
             .maintenance_gate
             .enter_transaction_with_recovery_owner(None)
@@ -21893,10 +21902,16 @@ where
             // A stale lexical namespace must not consume an identity-owned
             // orphan receipt that another valid alias needs to recover.
             // (`inner` is held here, so validate through it — GH#416.)
-            self.validate_namespace_binding_locked(&mut inner)?;
-            // bd-ih8ak: this full probe is the transaction's begin probe.
-            // Operations inside the transaction rely on it until its commit
-            // probes in full again; the proof leaves with the transaction.
+            // bd-todm5: a file-backed WAL begin defers both path probes to
+            // its native read admission, which probes them only when it binds
+            // another WAL generation than the one they were last probed in.
+            let deferred_path_proof = self.deferred_path_proof(&inner);
+            if deferred_path_proof.is_none() {
+                self.validate_namespace_binding_locked(&mut inner)?;
+            }
+            // bd-ih8ak: the begin's probe, or the WAL generation it was
+            // deferred to, is the transaction's. Operations inside the
+            // transaction rely on it; the proof leaves with the transaction.
             #[cfg(all(feature = "native", any(unix, windows)))]
             let mut path_proof = self
                 .namespace_binding
@@ -22009,6 +22024,7 @@ where
                             &mut inner,
                             Some(&mut admission.external_lock),
                             false,
+                            deferred_path_proof,
                         )
                         .await?
                     } else {
@@ -22169,6 +22185,7 @@ where
                             &mut inner,
                             Some(&mut admission.external_lock),
                             eager_writer,
+                            deferred_path_proof,
                         )
                         .await
                     };
@@ -25549,8 +25566,9 @@ where
     }
 
     /// The `-wal` path's identity (and optional size from the same `stat`),
-    /// probed at a begin of a file-backed WAL-mode pager: the begin's
-    /// once-per-transaction path probe.
+    /// probed at a full begin of a file-backed WAL-mode pager. The
+    /// synchronous begin that rebinds an unchanged WAL-index header does not
+    /// probe (bd-todm5).
     fn begin_wal_path_identity_and_size(
         &self,
         cx: &Cx,
@@ -25562,14 +25580,68 @@ where
         self.vfs.path_file_identity_and_size(cx, &self.wal_path)
     }
 
-    fn begin_wal_path_identity(
+    /// bd-todm5 (owner decision 2026-12-16: path probes only on a signal):
+    /// the refresh signature whose WAL generation the database and `-wal`
+    /// pathnames were last probed in, when a begin may defer its probes to
+    /// its native read admission. Every stored signature carries a `-wal`
+    /// identity probed, with the database path, by a full begin or refresh in
+    /// the generation of its header; an own flush carries it forward only
+    /// within those salts. `None` outside a file-backed WAL pager with no
+    /// active transaction, and while the binding is provisional: GH#416's
+    /// adoption needs the probe.
+    fn deferred_path_proof(&self, inner: &PagerInner<V::File>) -> Option<WalRefreshSignature> {
+        if inner.journal_mode != JournalMode::Wal
+            || self.vfs.is_memory()
+            || inner.active_transactions != 0
+        {
+            return None;
+        }
+        #[cfg(all(feature = "native", any(unix, windows)))]
+        if self
+            .namespace_binding
+            .as_ref()
+            .is_some_and(|binding| binding.identity_is_provisional())
+        {
+            return None;
+        }
+        inner.wal_refresh_signature
+    }
+
+    /// bd-todm5: after the native read admission of a begin that deferred its
+    /// path probes, probe both paths if the admission bound another WAL
+    /// generation than the deferral's: that is the signal. Returns the `-wal`
+    /// identity the begin's refresh signature carries. A `-wal` path that no
+    /// longer names the file the admission trusted retires the signature and
+    /// refuses with `BusyRecovery`; the retry probes before its admission,
+    /// which rebinds or recovers the companion.
+    fn probe_paths_on_generation_change(
         &self,
         cx: &Cx,
-        inner: &PagerInner<V::File>,
+        inner: &mut PagerInner<V::File>,
+        external_lock: &BeginExternalLockState<V::File>,
+        deferred_path_proof: Option<WalRefreshSignature>,
+        wal_identity: Option<FileIdentity>,
     ) -> Result<Option<FileIdentity>> {
-        Ok(self
+        let Some(deferred) = deferred_path_proof else {
+            return Ok(wal_identity);
+        };
+        let bound_salts = external_lock
+            .native_reader
+            .as_ref()
+            .and_then(|reader| reader.validated.as_ref())
+            .map(|binding| binding.header().a_salt);
+        if bound_salts == Some(deferred.shm_header.a_salt) {
+            return Ok(wal_identity);
+        }
+        self.validate_namespace_binding_locked(inner)?;
+        let probed = self
             .begin_wal_path_identity_and_size(cx, inner)?
-            .map(|(identity, _)| identity))
+            .map(|(identity, _)| identity);
+        if probed != Some(deferred.wal_identity) {
+            inner.wal_refresh_signature = None;
+            return Err(FrankenError::BusyRecovery);
+        }
+        Ok(probed)
     }
 
     /// The refresh signature of the WAL-index header this begin's reader
@@ -25672,9 +25744,9 @@ where
         // one the last full refresh, or this connection's own flush, carried
         // forward (see `WalRefreshSignature`), there is nothing to refresh,
         // and nothing path-based happens: return before the path probes. Any
-        // other publisher moves that header and takes the full path below; a
-        // swap of the database or `-wal` after this connection's last commit
-        // is caught at its next begin, which always probes in full.
+        // other publisher moves that header and takes the full path below. A
+        // swap of the database or `-wal` within one WAL generation is found
+        // only on a signal (bd-todm5): open, checkpoint, or a moved header.
         let mut observed_header = None;
         if !returning_open
             && let Some(previous) = inner.wal_refresh_signature
@@ -25693,10 +25765,23 @@ where
                 return Ok(self.published.snapshot());
             }
         }
+        // bd-todm5: a header that moved within the WAL generation the paths
+        // were last probed in is no signal. The refresh then defers both path
+        // probes to its admission, which probes them only if it binds another
+        // generation (see `Self::refresh_runtime_committed_state`).
+        let deferred_path_proof = if returning_open {
+            None
+        } else {
+            self.deferred_path_proof(&inner).filter(|signature| {
+                observed_header.is_some_and(|header| header.a_salt == signature.shm_header.a_salt)
+            })
+        };
         if !returning_open {
             // Ordinary refresh preserves validation-before-adoption and the
             // exact existing recovery-owner admission check.
-            self.validate_namespace_binding_locked(&mut inner)?;
+            if deferred_path_proof.is_none() {
+                self.validate_namespace_binding_locked(&mut inner)?;
+            }
             inner.adopt_orphaned_rollback_journal_recovery()?;
         }
         // Observed before refreshing: a commit that lands while the refresh
@@ -25706,15 +25791,18 @@ where
         } else if let Some(shm_header) = observed_header {
             // The header was observed above, before this refresh, so it is
             // as good a "before" as one read here: only the `-wal` remains.
-            let mut wal_path = self.db_path.as_os_str().to_owned();
-            wal_path.push("-wal");
-            self.vfs
-                .path_file_identity(cx, Path::new(&wal_path))?
-                .map(|wal_identity| WalRefreshSignature {
-                    shm_header,
-                    wal_identity,
-                    commit_seq: inner.commit_seq,
-                })
+            let wal_identity = if let Some(signature) = deferred_path_proof {
+                Some(signature.wal_identity)
+            } else {
+                let mut wal_path = self.db_path.as_os_str().to_owned();
+                wal_path.push("-wal");
+                self.vfs.path_file_identity(cx, Path::new(&wal_path))?
+            };
+            wal_identity.map(|wal_identity| WalRefreshSignature {
+                shm_header,
+                wal_identity,
+                commit_seq: inner.commit_seq,
+            })
         } else {
             self.current_wal_refresh_signature(cx, &inner).await?
         };
@@ -25777,7 +25865,7 @@ where
                 FrankenError::internal("standalone refresh lost its admission lease")
             })?;
             self.refresh_runtime_committed_state(
-                cx, lease, &mut inner, Some(&mut admission.external_lock), false,
+                cx, lease, &mut inner, Some(&mut admission.external_lock), false, deferred_path_proof,
             ).await.map(Some)
         }.await;
         let restore_result = admission.restore_refresh_admission(&mut open_lease, returning_open).await;
@@ -27173,6 +27261,7 @@ where
         inner: &mut PagerInner<V::File>,
         begin_external_lock: Option<&mut BeginExternalLockState<V::File>>,
         reserve_writer: bool,
+        deferred_path_proof: Option<WalRefreshSignature>,
     ) -> Result<(CommittedStateRefresh, bool)> {
         let journal_path: &Path = &self.rollback_journal_path;
         // File-backed begin admission passes its persistent external-lock
@@ -27190,6 +27279,14 @@ where
         let wal_lifetime_held = external_lock
             .acquire_snapshot_reporting_wal_lifetime(cx)
             .await?;
+        // bd-todm5: a begin defers its path probes only while this handle
+        // holds the main-file WAL-lifetime claim, so no stock close can unlink
+        // the `-wal` meanwhile. Without the claim it probes the database here.
+        let path_probe_deferred = deferred_path_proof.is_some();
+        let deferred_path_proof = deferred_path_proof.filter(|_| wal_lifetime_held);
+        if path_probe_deferred && deferred_path_proof.is_none() {
+            self.validate_namespace_binding_locked(inner)?;
+        }
 
         let had_pending = inner.rollback_journal_recovery_state.is_pending();
         // bd-ih8ak: once this connection already holds the main-file
@@ -27369,11 +27466,17 @@ where
             };
         }
 
-        // The `-wal` path is probed here, once per transaction. The header
-        // half of the refresh signature is the one the reader admission below
-        // reads, locks its slot for and revalidates (bd-w4pr1.7): a separate
-        // observation before admission read the same header a second time.
-        let wal_identity_and_size = self.begin_wal_path_identity_and_size(cx, inner)?;
+        // The `-wal` path is probed here, unless the begin deferred its path
+        // probes (bd-todm5): the admission then trusts the identity probed in
+        // the signature's WAL generation, and both paths are probed after it
+        // only if it bound another generation. The header half of the refresh
+        // signature is the one the reader admission below reads, locks its
+        // slot for and revalidates (bd-w4pr1.7): a separate observation before
+        // admission read the same header a second time.
+        let wal_identity_and_size = match deferred_path_proof {
+            Some(signature) => Some((signature.wal_identity, None)),
+            None => self.begin_wal_path_identity_and_size(cx, inner)?,
+        };
         let wal_identity = wal_identity_and_size.map(|(identity, _)| identity);
         let refresh_result = match self.prepare_runtime_native_reader(
             cx,
@@ -27386,17 +27489,26 @@ where
                 wal_size,
             }),
         ).await {
-            Ok(()) => {
-                let bound_signature =
-                    Self::bound_refresh_signature(inner, external_lock, wal_identity);
-                self.refresh_committed_state_unless_unchanged(
-                    cx,
-                    inner,
-                    external_lock,
-                    bound_signature,
-                )
-                .await
-            }
+            Ok(()) => match self.probe_paths_on_generation_change(
+                cx,
+                inner,
+                external_lock,
+                deferred_path_proof,
+                wal_identity,
+            ) {
+                Ok(wal_identity) => {
+                    let bound_signature =
+                        Self::bound_refresh_signature(inner, external_lock, wal_identity);
+                    self.refresh_committed_state_unless_unchanged(
+                        cx,
+                        inner,
+                        external_lock,
+                        bound_signature,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
         if retain_snapshot_for_caller {

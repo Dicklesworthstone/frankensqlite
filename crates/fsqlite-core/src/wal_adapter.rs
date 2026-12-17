@@ -382,6 +382,11 @@ struct ObservedAppendGateWalState {
 struct AppendGateInnerCache {
     observed_wal: Option<ObservedAppendGateWalState>,
     region_zero: Option<fsqlite_vfs::ShmRegion>,
+    /// The pager supplied a region 0 for this gate, which it does only while
+    /// its handle holds the main-file WAL-lifetime read lock (bd-todm5: no
+    /// stock close can unlink the `-wal` meanwhile, so the gate may rely on
+    /// a path probe made earlier in the same WAL generation).
+    wal_lifetime_held: bool,
 }
 
 /// Outcome of comparing an on-disk WAL header against the attached handle.
@@ -5580,6 +5585,12 @@ where
     /// on every backend call — about seven times under one gate, where no
     /// other writer can change either.
     append_gate_proof: Option<AppendGateProof>,
+    /// bd-todm5: the shared WAL-index salts of the WAL generation in which this
+    /// backend's synchronous commit preflight last found, under the append
+    /// gate, that the database and `-wal` pathnames still name its files.
+    /// Commits in that generation skip both path probes; `None` until the
+    /// first such probe and after the inner WAL is replaced.
+    path_probe_salts: Option<[u32; 2]>,
     /// Creation-stable identity of the main database file (page-1 header bytes
     /// 76..92), captured once from the already-held verification descriptor the
     /// first time a WAL operation runs against this adapter (bd-85x9y / GH#364).
@@ -5661,6 +5672,7 @@ where
             own_certificate_record: std::sync::Mutex::new(None),
             certificate_sidecar_capture: None,
             append_gate_proof: None,
+            path_probe_salts: None,
             db_file_identity: None,
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             pending_fec_reclamation: Vec::new(),
@@ -5824,6 +5836,7 @@ where
         replacement.wal_index_shm_source.clone_from(&self.inner.wal_index_shm_source);
         replacement.native_recovery_requested = self.inner.native_recovery_requested;
         let old = std::mem::replace(&mut self.inner, replacement);
+        self.path_probe_salts = None;
         // bd-smxhz: the WAL generation changed, so drop the cached certificate
         // descriptor and let the next read re-open. The sidecar keeps the old
         // generation's records until the new generation's first append.
@@ -6560,13 +6573,61 @@ where
         }
     }
 
+    /// The live shared WAL-index salts, read from the region 0 the pager
+    /// mapped for the held append gate while holding the main-file
+    /// WAL-lifetime read lock; `None` without that region or a valid header.
+    fn live_salts_under_append_gate(&self) -> Result<Option<[u32; 2]>> {
+        let (Some(source), Some(region_zero)) = (
+            self.inner.wal_index_shm_source.as_ref(),
+            self.inner
+                .append_gate_cache
+                .as_ref()
+                .filter(|cache| cache.wal_lifetime_held)
+                .and_then(|cache| cache.region_zero.as_ref()),
+        ) else {
+            return Ok(None);
+        };
+        Ok(source
+            .read_shared_wal_index_header_cached(region_zero)?
+            .map(|header| header.a_salt))
+    }
+
+    /// Whether the database binding's identity is still the GH#416
+    /// placeholder, whose adoption needs a full path probe.
+    fn namespace_identity_is_provisional(&self) -> bool {
+        #[cfg(all(feature = "native", any(unix, windows)))]
+        {
+            self.namespace_binding
+                .as_ref()
+                .is_some_and(|binding| binding.identity_is_provisional())
+        }
+        #[cfg(not(all(feature = "native", any(unix, windows))))]
+        {
+            false
+        }
+    }
+
     async fn validate_current_native_wal_path_uncached(
         &mut self,
         cx: &Cx,
         for_append: bool,
     ) -> Result<()> {
+        // bd-todm5: under the held append gate, in the WAL generation in which
+        // this backend last found both pathnames naming its files, neither is
+        // probed again (see `path_probe_salts`); the `-wal` check below then
+        // runs against this handle's own identity and descriptor size.
+        let live_salts = if for_append && self.append_gate_proof.is_some() {
+            self.live_salts_under_append_gate()?
+        } else {
+            None
+        };
+        let paths_proven = live_salts.is_some()
+            && live_salts == self.path_probe_salts
+            && !self.namespace_identity_is_provisional();
         #[cfg(all(feature = "native", any(unix, windows)))]
-        if let Some(binding) = &self.namespace_binding { binding.validate_path_identity()?; }
+        if !paths_proven && let Some(binding) = &self.namespace_binding {
+            binding.validate_path_identity()?;
+        }
         self.ensure_db_file_identity_captured(cx).await;
         // bd-7zs8a: the companion may be gone. The legacy (non-native)
         // `ensure_current_wal_path` has always tolerated that -- `access(EXISTS)`
@@ -6629,20 +6690,34 @@ where
         } else {
             WalPathGenerationProof::Unproven
         };
+        // With the paths proven, this handle's identity and descriptor size
+        // stand in for what a path probe would report.
+        let observed_handle = if paths_proven {
+            let size = self.inner.wal.file().file_size(cx)?;
+            self.inner
+                .wal
+                .file()
+                .file_identity()?
+                .map(|identity| (identity, Some(size)))
+        } else {
+            None
+        };
         match self
-            .current_handle_names_wal_path_with_observed(
+            .current_handle_names_wal_path_with_observed_and_size(
                 cx,
                 generation_proof,
-                None,
+                observed_handle,
                 !under_append_gate,
             )
             .await?
+            .map(|(matched, state, _)| (matched, state))
         {
             Some((true, observed)) => {
-                if under_append_gate
-                    && let Some(cache) = self.inner.append_gate_cache.as_mut()
-                {
-                    cache.observed_wal = observed;
+                if under_append_gate {
+                    if let Some(cache) = self.inner.append_gate_cache.as_mut() {
+                        cache.observed_wal = observed;
+                    }
+                    self.path_probe_salts = live_salts;
                 }
                 return Ok(());
             }
@@ -8707,8 +8782,25 @@ where
         }
 
         if !proof.path {
+            // bd-todm5 (owner decision 2026-12-16): the pathnames are probed
+            // only on a signal. Once this backend found both still naming its
+            // files under the append gate in the current WAL generation, a
+            // later commit in that generation does not probe them again (stock
+            // never does); a reset or any other generation change moves the
+            // salts. A provisional binding still probes: GH#416's adoption
+            // needs it. The pager supplies region 0 only while it holds the
+            // main-file lifetime read lock, so no stock close can unlink the
+            // `-wal` meanwhile.
+            let paths_proven = self.path_probe_salts == Some(baseline.a_salt)
+                && self
+                    .inner
+                    .append_gate_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.wal_lifetime_held)
+                && !self.namespace_identity_is_provisional();
             #[cfg(all(feature = "native", any(unix, windows)))]
-            if let Some(binding) = &self.namespace_binding
+            if !paths_proven
+                && let Some(binding) = &self.namespace_binding
                 && let Err(err) = binding.validate_path_identity()
             {
                 return Some(Err(err));
@@ -8722,20 +8814,32 @@ where
                             u64::try_from(self.inner.wal.frame_size()).unwrap_or(u64::MAX),
                         ),
                 );
-            let (path_identity, path_size) =
-                match self.vfs.path_file_identity_and_size(cx, &self.wal_path) {
-                    Ok(Some((identity, size))) => (identity, size),
+            // The size still comes from the file on every commit: an
+            // unadvertised committed tail a crashed peer left must reach
+            // `classify_unpublished_native_tail`, not be overwritten. With the
+            // paths proven, the descriptor's own size is that file's size.
+            let path_size = if paths_proven {
+                match self.inner.wal.file().file_size(cx) {
+                    Ok(size) => Some(size),
+                    Err(err) => return Some(Err(err)),
+                }
+            } else {
+                let (path_identity, path_size) =
+                    match self.vfs.path_file_identity_and_size(cx, &self.wal_path) {
+                        Ok(Some((identity, size))) => (identity, size),
+                        Ok(None) => return None,
+                        Err(err) => return Some(Err(err)),
+                    };
+                let current_identity = match self.inner.wal.file().file_identity() {
+                    Ok(Some(identity)) => identity,
                     Ok(None) => return None,
                     Err(err) => return Some(Err(err)),
                 };
-            let current_identity = match self.inner.wal.file().file_identity() {
-                Ok(Some(identity)) => identity,
-                Ok(None) => return None,
-                Err(err) => return Some(Err(err)),
+                if path_identity != current_identity {
+                    return None;
+                }
+                path_size
             };
-            if path_identity != current_identity {
-                return None;
-            }
             if path_size != Some(expected_size) {
                 // Non-truncating checkpoint resets leave prior-generation frames
                 // past `frame_count` so `path_size > expected_size` for the next
@@ -8757,6 +8861,7 @@ where
                     return None;
                 }
             }
+            self.path_probe_salts = Some(baseline.a_salt);
         }
 
         if let Err(err) = validate_shared_wal_index_wal_binding_prevalidated(
@@ -8815,6 +8920,7 @@ where
     fn note_append_gate_region_zero(&mut self, region_zero: fsqlite_vfs::ShmRegion) {
         if let Some(cache) = self.inner.append_gate_cache.as_mut() {
             cache.region_zero = Some(region_zero);
+            cache.wal_lifetime_held = true;
         }
     }
 
