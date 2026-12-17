@@ -94,6 +94,28 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-17 - REJECTED (sole-writer sync commit beside an open sibling transaction under synchronous=NORMAL: 2 writers futex 6.4 -> 10.9 per txn, syscalls 30.2 -> 34.7, user instructions unchanged)
+
+- Target: two or more in-process writers, one-row transactions (mt-mvcc-bench `--separate-tables`). At 2 writers
+  only 124 of 400 commits take `try_commit_wal_sole_writer_sync`; the rest take the async
+  `commit_wal_group_commit_with_snapshot` path (about 20k user instructions per transaction more, callgrind
+  worker loop at 9ad50e535), because `group_commit_peers_may_arrive()` (another transaction of the file is open
+  in this process) excludes the sync path up front. Under `synchronous=NORMAL` a group commit shares no sync
+  (`group_commit_durable_join_target` is 0).
+- Change tried: in `try_commit_wal_sole_writer_sync`, leave for an open sibling only when the commit syncs;
+  otherwise require that no sibling published since the transaction's floor (`is_last_published_certificate`
+  on the durability combiner), checked before any lock and again under the append gate as before.
+- Measured: release-perf builds of 9ad50e535 (add54535fd61c9ed) and the experiment (359e9b924d279f57),
+  `mt-mvcc-bench --one-row-per-transaction --separate-tables --threads=2 --rows-per-thread=200`, tmpfs.
+  strace -f -y, fsqlite threads: futex 6.40 -> 10.85 per transaction, all syscalls 30.2 -> 34.7. Callgrind
+  worker loop: 79.7k -> 79.5k instructions per transaction (valgrind serializes threads, so the overlap the
+  change targets barely happens under it). Not timed: rejected on these counts (another lane held the timing
+  slot).
+- Likely cause (not attributed further): the sync path run beside an open sibling takes the combiner,
+  consolidator and inode mutexes per commit, where the group path takes them once per batch.
+- Retry when: the sync path can absorb disjoint sibling commits since BEGIN without process-wide mutexes on its
+  way in (bead bd-rll50); measure futex per transaction before timing it.
+
 ## 2026-12-17 - KEPT (bd-todm5: database and `-wal` pathnames are probed only on a WAL generation change, not on every BEGIN and COMMIT; 1 writer +30% txn/s and -23% CPU/txn, 2 writers +15% and -13%; stock 3.54.1 live in every run)
 
 - Target: one-row transactions, file-backed WAL. Every transaction stated the database path and the `-wal`
