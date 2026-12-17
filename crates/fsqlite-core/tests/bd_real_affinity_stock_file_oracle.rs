@@ -507,6 +507,231 @@ fn serial_types(record: &[u8]) -> Vec<u64> {
     types
 }
 
+#[test]
+fn prepared_insert_stores_integral_reals_in_indexed_tables_like_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let frank = dir.path().join("frank.db");
+        let stock = dir.path().join("stock.db");
+        let f = Connection::open(frank.to_str().unwrap()).await.unwrap();
+        let r = rusqlite::Connection::open(&stock).unwrap();
+        let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, v REAL);
+                     CREATE INDEX t_k ON t(k);
+                     CREATE TABLE u(id INTEGER PRIMARY KEY, v REAL);
+                     CREATE INDEX u_v ON u(v);
+                     BEGIN;";
+        f.execute_batch(setup).await.unwrap();
+        r.execute_batch(setup).unwrap();
+        for sql in [
+            "INSERT INTO t(k,v) VALUES ('a',?1)",
+            "INSERT INTO u(v) VALUES (?1)",
+        ] {
+            let stmt = f.prepare(sql).await.unwrap();
+            for v in [
+                SqliteValue::Float(8.0),
+                SqliteValue::Integer(19),
+                SqliteValue::Text("10.0".into()),
+                SqliteValue::Float(-0.0),
+            ] {
+                assert_eq!(r.execute(sql, [to_rusqlite(&v)]).unwrap(), 1);
+                assert_eq!(stmt.execute_with_params(&[v]).await.unwrap(), 1);
+            }
+        }
+        let sql = "INSERT INTO t(k,v) VALUES ('b',7.0)";
+        assert_eq!(f.prepare(sql).await.unwrap().execute().await.unwrap(), 1);
+        assert_eq!(r.execute(sql, []).unwrap(), 1);
+        f.execute("COMMIT").await.unwrap();
+        r.execute_batch("COMMIT").unwrap();
+        f.close().await.unwrap();
+        drop(r);
+        assert_eq!(btree_records_by_name(&frank), btree_records_by_name(&stock));
+    });
+}
+
+#[test]
+fn rowid_accepts_real_minimum_without_truncating_other_lookup_keys() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rowid.db");
+        let stock = rusqlite::Connection::open(&path).unwrap();
+        stock
+            .execute_batch(
+                "CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO p VALUES(-9223372036854775808,'min'),(0,'zero'),(1,'one'),
+                                     (9223372036854775807,'max');
+                 CREATE TABLE c(fk REAL);
+                 INSERT INTO c VALUES(-9223372036854775808.0),(1.5),(0.0),(NULL);",
+            )
+            .unwrap();
+        let frank = Connection::open(path.to_str().unwrap()).await.unwrap();
+        let mut failures = Vec::new();
+        for sql in [
+            "SELECT v FROM p WHERE id=-9223372036854775808.0",
+            "SELECT v FROM p WHERE rowid='-9223372036854775808.0'",
+            "SELECT v FROM p WHERE +id=-9223372036854775808.0",
+            "SELECT c.rowid, (SELECT v FROM p WHERE id=c.fk) FROM c ORDER BY c.rowid",
+            "SELECT c.rowid FROM c WHERE EXISTS(SELECT 1 FROM p WHERE id=c.fk) ORDER BY c.rowid",
+            "SELECT c.rowid,v FROM c CROSS JOIN p WHERE p.id=c.fk ORDER BY c.rowid",
+            "SELECT c.rowid,v FROM c LEFT JOIN p ON p.id=c.fk ORDER BY c.rowid",
+            "SELECT v FROM p ORDER BY id LIMIT -9223372036854775808.0",
+            "SELECT v FROM p ORDER BY id LIMIT 1 OFFSET -9223372036854775808.0",
+            "SELECT 7 LIMIT (SELECT -9223372036854775808.0)",
+            "SELECT v FROM p WHERE id IN ('-9223372036854775808.0',1.5,'0') ORDER BY id",
+            "SELECT -9 LIMIT '-9223372036854775808'",
+            "SELECT 13 LIMIT CAST('-9223372036854775808.0' AS REAL)",
+        ] {
+            compare("rowid", &frank, &stock, sql, &[], &mut failures).await;
+        }
+        for sql in [
+            "SELECT -9 LIMIT '-9223372036854775808.0'",
+            "SELECT v FROM p ORDER BY id LIMIT 1 OFFSET '-9223372036854775808.0'",
+            "SELECT 7 LIMIT (SELECT '-9223372036854775808.0')",
+            "SELECT 7 LIMIT 9223372036854775808.0",
+        ] {
+            let error = stock.query_row(sql, [], |_| Ok(())).unwrap_err();
+            assert_eq!(error.to_string(), "datatype mismatch", "{sql}");
+            assert!(
+                matches!(
+                    frank.query(sql).await,
+                    Err(fsqlite_error::FrankenError::DatatypeMismatch)
+                ),
+                "{sql}"
+            );
+        }
+        let sql = "SELECT v FROM p WHERE id=?1";
+        let stmt = frank.prepare(sql).await.unwrap();
+        for key in [
+            SqliteValue::Float(-9_223_372_036_854_775_808.0),
+            SqliteValue::Text("-9223372036854775808.0".into()),
+            SqliteValue::Integer(i64::MIN),
+            SqliteValue::Float(-9_223_372_036_854_777_856.0),
+            SqliteValue::Integer(i64::MAX),
+            SqliteValue::Float(9_223_372_036_854_775_808.0),
+            SqliteValue::Float(1.5),
+            SqliteValue::Float(-0.0),
+            SqliteValue::Text("1.0".into()),
+            SqliteValue::Text("1x".into()),
+            SqliteValue::Blob(vec![b'1'].into()),
+            SqliteValue::Null,
+        ] {
+            let params = std::slice::from_ref(&key);
+            let expected = stock_rows(&stock, sql, params);
+            let actual: Vec<Vec<String>> = stmt
+                .query_with_params(params)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.values().iter().map(tag_f).collect())
+                .collect();
+            if actual != expected {
+                failures.push(format!("key {key:?}: frank {actual:?}, stock {expected:?}"));
+            }
+        }
+        drop(stmt);
+        frank.close().await.unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
+
+#[test]
+fn integer_primary_key_accepts_exact_minimum_across_prepared_dml() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dml-min.db");
+        let f = Connection::open(path.to_str().unwrap()).await.unwrap();
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER);
+                     INSERT INTO t VALUES(0,0),(1,1),(9223372036854775807,2);
+                     BEGIN;";
+        f.execute_batch(setup).await.unwrap();
+        stock.execute_batch(setup).unwrap();
+        let minimum = SqliteValue::Float(-9_223_372_036_854_775_808.0);
+        let sql = "INSERT INTO t VALUES(?1,3)";
+        let insert = f.prepare(sql).await.unwrap();
+        for bad_key in [
+            SqliteValue::Text("-9223372036854775808.0".into()),
+            SqliteValue::Float(-9_223_372_036_854_777_856.0),
+            SqliteValue::Float(9_223_372_036_854_775_808.0),
+            SqliteValue::Float(1.5),
+            SqliteValue::Blob(vec![b'3'].into()),
+        ] {
+            let error = stock.execute(sql, [to_rusqlite(&bad_key)]).unwrap_err();
+            assert_eq!(error.to_string(), "datatype mismatch", "{bad_key:?}");
+            let outcome = insert
+                .execute_with_params(std::slice::from_ref(&bad_key))
+                .await;
+            assert!(
+                matches!(outcome, Err(fsqlite_error::FrankenError::DatatypeMismatch)),
+                "{bad_key:?}: {outcome:?}"
+            );
+        }
+        let key = std::slice::from_ref(&minimum);
+        assert_eq!(stock.execute(sql, [to_rusqlite(&minimum)]).unwrap(), 1);
+        assert_eq!(insert.execute_with_params(key).await.unwrap(), 1);
+        assert_eq!(f.last_insert_rowid(), i64::MIN);
+        drop(insert);
+        let sql = "UPDATE t SET n=?1 WHERE id=?2";
+        let update = f.prepare(sql).await.unwrap();
+        for (key, n) in [
+            (minimum, 7),
+            (SqliteValue::Text("-9223372036854775808.0".into()), 9),
+            (SqliteValue::Float(9_223_372_036_854_775_808.0), 10),
+            (SqliteValue::Float(1.5), 11),
+            (SqliteValue::Null, 12),
+        ] {
+            let params = [SqliteValue::Integer(n), key];
+            let expected = stock
+                .execute(sql, rusqlite::params_from_iter(params.iter().map(to_rusqlite)))
+                .unwrap();
+            assert_eq!(update.execute_with_params(&params).await.unwrap(), expected);
+        }
+        drop(update);
+        f.execute("COMMIT").await.unwrap();
+        stock.execute_batch("COMMIT").unwrap();
+        f.close().await.unwrap();
+        let saved = rusqlite::Connection::open(&path).unwrap();
+        let sql = "SELECT id,n,typeof(id),typeof(n) FROM t ORDER BY id";
+        assert_eq!(stock_rows(&saved, sql, &[]), stock_rows(&stock, sql, &[]));
+    });
+}
+
+#[test]
+fn prepared_insert_distinguishes_float_minimum_from_i64_minimum() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let frank = dir.path().join("frank.db");
+        let stock = dir.path().join("stock.db");
+        let f = Connection::open(frank.to_str().unwrap()).await.unwrap();
+        let r = rusqlite::Connection::open(&stock).unwrap();
+        let setup = "CREATE TABLE plain(k INTEGER);
+                     CREATE TABLE indexed(k NUMERIC);
+                     CREATE INDEX by_value ON indexed(k);
+                     BEGIN;";
+        f.execute_batch(setup).await.unwrap();
+        r.execute_batch(setup).unwrap();
+        for sql in [
+            "INSERT INTO plain VALUES (?1)",
+            "INSERT INTO indexed VALUES (?1)",
+        ] {
+            let stmt = f.prepare(sql).await.unwrap();
+            for v in [
+                SqliteValue::Float(-9_223_372_036_854_775_808.0),
+                SqliteValue::Float(-9_223_372_036_854_774_784.0),
+                SqliteValue::Integer(i64::MIN),
+                SqliteValue::Float(9_223_372_036_854_775_808.0),
+            ] {
+                assert_eq!(r.execute(sql, [to_rusqlite(&v)]).unwrap(), 1);
+                assert_eq!(stmt.execute_with_params(&[v]).await.unwrap(), 1);
+            }
+        }
+        f.execute("COMMIT").await.unwrap();
+        r.execute_batch("COMMIT").unwrap();
+        f.close().await.unwrap();
+        drop(r);
+        assert_eq!(btree_records_by_name(&frank), btree_records_by_name(&stock));
+    });
+}
+
 /// bd-wbefq: FrankenSQLite stores an integral real of a REAL-affinity column
 /// as an integer exactly where stock (bundled SQLite 3.54) does, so the same
 /// statements write byte-identical table and index b-trees; each engine reads

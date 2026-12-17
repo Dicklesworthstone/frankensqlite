@@ -552,6 +552,43 @@ fn builtin_binary_override_preserves_implicit_composite_keys() {
     });
 }
 
+#[test]
+fn prepared_insert_respects_a_replaced_binary_comparator() {
+    asupersync::test_utils::run_test(|| async {
+        for (declaration, key) in [("TEXT COLLATE BINARY", "k"), ("TEXT", "k COLLATE BINARY")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("binary-overridden.db");
+            let f = Connection::open(path.to_str().unwrap()).await.unwrap();
+            let r = rusqlite::Connection::open_in_memory().unwrap();
+            override_builtin(&f, &r, "BINARY");
+            let setup = format!(
+                "CREATE TABLE t(k {declaration}, v INTEGER); CREATE INDEX t_k ON t({key});"
+            );
+            f.execute_batch(&setup).await.unwrap();
+            r.execute_batch(&setup).unwrap();
+            let sql = "INSERT INTO t(k,v) VALUES(?1,?2)";
+            let stmt = f.prepare(sql).await.unwrap();
+            f.execute("BEGIN").await.unwrap();
+            for (n, k) in (1_i64..).zip(["A", "B", "a", "b", "z"]) {
+                let params = [SqliteValue::Text(k.into()), SqliteValue::Integer(n)];
+                assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
+                assert_eq!(r.execute(sql, rusqlite::params![k, n]).unwrap(), 1);
+            }
+            f.execute("COMMIT").await.unwrap();
+            for query in [
+                "SELECT k,v FROM t ORDER BY v",
+                "SELECT k,v FROM t INDEXED BY t_k ORDER BY k COLLATE BINARY, rowid",
+                "SELECT k,v FROM t INDEXED BY t_k WHERE k COLLATE BINARY='A' ORDER BY v",
+                "PRAGMA integrity_check",
+            ] {
+                assert_eq!(fq(&f, query).await, rq(&r, query), "{setup} {query}");
+            }
+            drop(stmt);
+            f.close().await.unwrap();
+        }
+    });
+}
+
 /// A multirow INSERT retains the rightmost index hint between records. A
 /// BINARY override can put the next raw-byte-increasing key before that hint.
 #[test]

@@ -1379,6 +1379,44 @@ impl SqliteValue {
         }
     }
 
+    /// Match an integer key without truncating the comparison operand.
+    ///
+    /// Unlike column affinity, an exactly integral REAL at the lower
+    /// endpoint is a valid key. The upper endpoint +2^63 is out of range.
+    /// Unlike CAST, require a complete numeric string and reject blobs.
+    #[inline]
+    pub fn to_exact_integer(&self) -> Option<i64> {
+        let real = match self {
+            Self::Integer(i) => return Some(*i),
+            Self::Float(f) => *f,
+            Self::Text(s) => match try_coerce_text_to_numeric(s.as_str())? {
+                Self::Integer(i) => return Some(i),
+                Self::Float(f) => f,
+                _ => return None,
+            },
+            Self::Blob(_) | Self::Null => return None,
+        };
+        if real.to_bits() == (-9_223_372_036_854_775_808.0_f64).to_bits() {
+            Some(i64::MIN)
+        } else {
+            float_to_affinity_integer(real)
+        }
+    }
+
+    /// Apply the integer requirement for rowid assignment, LIMIT and OFFSET.
+    ///
+    /// An incoming REAL can be an exact integer at the lower endpoint. A
+    /// string has to become INTEGER through numeric affinity itself. In
+    /// particular, the decimal spelling of -2^63 stays REAL and fails here
+    /// even though it compares equal to the minimum rowid in a predicate.
+    #[inline]
+    pub fn to_required_integer(&self) -> Option<i64> {
+        match self {
+            Self::Text(s) => try_coerce_text_to_numeric(s.as_str())?.as_integer(),
+            _ => self.to_exact_integer(),
+        }
+    }
+
     /// Try to extract a float value.
     #[inline]
     pub fn as_float(&self) -> Option<f64> {
@@ -4493,6 +4531,50 @@ mod tests {
         assert_eq!(v.to_integer(), 42);
         assert_eq!(v.to_float(), 42.0);
         assert_eq!(v.to_text(), "42");
+    }
+
+    #[test]
+    fn exact_integer_keys_include_minimum_but_column_affinity_does_not() {
+        let low = SqliteValue::Float(-9_223_372_036_854_775_808.0);
+        assert_eq!(low.to_exact_integer(), Some(i64::MIN));
+        assert_eq!(low.to_required_integer(), Some(i64::MIN));
+        assert_eq!(
+            SqliteValue::Text("-9223372036854775808".into()).to_required_integer(),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            SqliteValue::Text("-9223372036854775808.0".into()).to_required_integer(),
+            None
+        );
+        assert_eq!(
+            SqliteValue::Text("3e1".into()).to_required_integer(),
+            Some(30)
+        );
+        assert_eq!(low.clone().apply_affinity(TypeAffinity::Integer), low);
+        assert_eq!(
+            SqliteValue::Text(" -9223372036854775808.0 ".into()).to_exact_integer(),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            SqliteValue::Integer(i64::MAX).to_exact_integer(),
+            Some(i64::MAX)
+        );
+        assert_eq!(SqliteValue::Float(-0.0).to_exact_integer(), Some(0));
+        assert_eq!(SqliteValue::Text("3e1".into()).to_exact_integer(), Some(30));
+        for value in [
+            SqliteValue::Float(-9_223_372_036_854_777_856.0),
+            SqliteValue::Float(9_223_372_036_854_775_808.0),
+            SqliteValue::Float(2.5),
+            SqliteValue::Float(f64::INFINITY),
+            SqliteValue::Float(f64::NAN),
+            SqliteValue::Text("1x".into()),
+            SqliteValue::Text("".into()),
+            SqliteValue::Blob(vec![b'1'].into()),
+            SqliteValue::Null,
+        ] {
+            assert_eq!(value.to_exact_integer(), None, "{value:?}");
+            assert_eq!(value.to_required_integer(), None, "{value:?}");
+        }
     }
 
     #[test]

@@ -14568,7 +14568,8 @@ fn check_view_row_column_refs<'a>(
 /// is not an integer after numeric affinity (NULL included) is a "datatype
 /// mismatch" before that row's trigger fires.
 fn check_view_update_new_rowid(value: &SqliteValue) -> Result<()> {
-    Connection::coerce_integral_rowid_value(value)
+    value
+        .to_required_integer()
         .map(|_| ())
         .ok_or(FrankenError::DatatypeMismatch)
 }
@@ -52837,7 +52838,7 @@ impl Connection {
         }
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)]
     fn apply_prepared_direct_insert_record_affinity<'a>(
         value: PreparedDirectInsertRecordValue<'a>,
         affinity: TypeAffinity,
@@ -52872,16 +52873,13 @@ impl Connection {
             TypeAffinity::Numeric | TypeAffinity::Integer => match value {
                 PreparedDirectInsertRecordValue::TextBorrowed(_)
                 | PreparedDirectInsertRecordValue::TextScratch { .. } => None,
-                PreparedDirectInsertRecordValue::Float(float)
-                    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
-                        .contains(&float) =>
-                {
-                    let integer = float as i64;
-                    if (integer as f64) == float {
-                        Some(PreparedDirectInsertRecordValue::Integer(integer))
-                    } else {
-                        Some(PreparedDirectInsertRecordValue::Float(float))
-                    }
+                // Match the affinity used by the index and by the VM. The
+                // floating-point value -2^63 stays REAL, unlike an i64 bind.
+                PreparedDirectInsertRecordValue::Float(float) => {
+                    Self::prepared_direct_insert_owned_record_value(
+                        SqliteValue::Float(float).apply_affinity(affinity),
+                        text_scratch,
+                    )
                 }
                 _ => Some(value),
             },
@@ -83767,31 +83765,20 @@ impl Connection {
     }
 
     fn coerce_rowid_lookup_value(value: &SqliteValue) -> Option<i64> {
-        Self::coerce_integral_rowid_value(value)
+        value.to_exact_integer()
     }
 
     fn coerce_insert_rowid_value(value: &SqliteValue) -> Result<Option<i64>> {
         if value.is_null() {
             return Ok(None);
         }
-        if let Some(rowid) = Self::coerce_integral_rowid_value(value) {
+        if let Some(rowid) = value.to_required_integer() {
             Ok(Some(rowid))
         } else {
             // Stock SQLite reports a non-integral explicit rowid / INTEGER
             // PRIMARY KEY value as the bare "datatype mismatch" under
             // SQLITE_MISMATCH — both the message AND the primary result code.
             Err(FrankenError::DatatypeMismatch)
-        }
-    }
-
-    fn coerce_integral_rowid_value(value: &SqliteValue) -> Option<i64> {
-        match value {
-            SqliteValue::Null => None,
-            SqliteValue::Integer(rowid) => Some(*rowid),
-            other => match other.clone().apply_affinity(TypeAffinity::Integer) {
-                SqliteValue::Integer(rowid) => Some(rowid),
-                _ => None,
-            },
         }
     }
 
@@ -129734,10 +129721,7 @@ impl Connection {
         let value = self
             .eval_expr_with_subqueries(expr, &empty_row, &empty_col_map, params)
             .await?;
-        value
-            .apply_affinity(TypeAffinity::Integer)
-            .as_integer()
-            .ok_or_else(limit_datatype_mismatch)
+        value.to_required_integer().ok_or_else(limit_datatype_mismatch)
     }
 
     /// bd-wwqen.2 B2.2: Direct MemDB probe for simple correlated EXISTS.
@@ -155852,16 +155836,13 @@ fn apply_limit_clause(rows: &mut Vec<Row>, clause: &LimitClause) -> Result<()> {
 /// subqueries before reaching this point.
 fn eval_limit_expr_checked(expr: &Expr) -> Result<i64> {
     eval_join_expr(expr, &[], &[])?
-        .apply_affinity(TypeAffinity::Integer)
-        .as_integer()
+        .to_required_integer()
         .ok_or_else(limit_datatype_mismatch)
 }
 
 /// Evaluate the side-effect-free constant subset as a lossless integer.
 fn eval_constant_limit_integer(expr: &Expr) -> Option<i64> {
-    eval_constant_limit_expr(expr)?
-        .apply_affinity(TypeAffinity::Integer)
-        .as_integer()
+    eval_constant_limit_expr(expr)?.to_required_integer()
 }
 
 /// Evaluate the side-effect-free constant subset accepted by post-processing
@@ -157882,12 +157863,7 @@ fn push_down_union_all_source_limit(
     Ok(Some(limited))
 }
 fn check_limit_value_lossless(expr: &Expr) -> Result<()> {
-    if eval_constant_limit_expr(expr).is_some_and(|value| {
-        value
-            .apply_affinity(TypeAffinity::Integer)
-            .as_integer()
-            .is_none()
-    }) {
+    if eval_constant_limit_expr(expr).is_some_and(|value| value.to_required_integer().is_none()) {
         return Err(limit_datatype_mismatch());
     }
     Ok(())

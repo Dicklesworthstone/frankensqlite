@@ -21588,12 +21588,24 @@ impl VdbeEngine {
 
                 Opcode::MustBeInt => {
                     let val = self.take_reg(op.p1);
-                    let coerced = val.apply_affinity(fsqlite_types::TypeAffinity::Integer);
-                    let is_int = coerced.as_integer().is_some();
-                    self.set_reg_fast(op.p1, coerced);
-                    if is_int {
+                    // The code generator uses a miss jump for rowid probes.
+                    // The throwing form enforces an integer for assignment
+                    // or LIMIT/OFFSET, which is stricter for numeric text.
+                    let key = if op.p2 > 0 {
+                        val.to_exact_integer()
+                    } else {
+                        val.to_required_integer()
+                    };
+                    if let Some(key) = key {
+                        self.set_reg_fast(op.p1, SqliteValue::Integer(key));
                         pc += 1;
                     } else {
+                        // Preserve the numeric conversion visible at the jump
+                        // target when a fractional value fails the test.
+                        self.set_reg_fast(
+                            op.p1,
+                            val.apply_affinity(fsqlite_types::TypeAffinity::Integer),
+                        );
                         if op.p2 > 0 {
                             pc = op.p2 as usize;
                             continue;
@@ -22661,17 +22673,9 @@ impl VdbeEngine {
                     // takes NUMERIC affinity ('5', '5.0' and 5.0 become 5).
                     // One still not an integer (5.5, 1e300, a blob, NULL)
                     // equals no rowid; truncating it found the wrong row.
-                    let rowid_val = match self.get_reg(op.p3) {
-                        SqliteValue::Integer(rowid) => *rowid,
-                        key => {
-                            let numeric =
-                                key.clone().apply_affinity(fsqlite_types::TypeAffinity::Numeric);
-                            let SqliteValue::Integer(rowid) = numeric else {
-                                pc = op.p2 as usize;
-                                continue;
-                            };
-                            rowid
-                        }
+                    let Some(rowid_val) = self.get_reg(op.p3).to_exact_integer() else {
+                        pc = op.p2 as usize;
+                        continue;
                     };
                     let use_rowset_advance = pc > 0
                         && ops.get(pc - 1).is_some_and(|prev| {
@@ -29831,18 +29835,9 @@ impl VdbeEngine {
         {
             return Ok(None);
         }
-        let rowid_val = match self.get_reg(op.p3) {
-            SqliteValue::Integer(rowid) => *rowid,
-            key => {
-                let numeric = key
-                    .clone()
-                    .apply_affinity(fsqlite_types::TypeAffinity::Numeric);
-                let SqliteValue::Integer(rowid) = numeric else {
-                    self.pending_next_after_delete.remove(cursor_id);
-                    return Ok(Some(false));
-                };
-                rowid
-            }
+        let Some(rowid_val) = self.get_reg(op.p3).to_exact_integer() else {
+            self.pending_next_after_delete.remove(cursor_id);
+            return Ok(Some(false));
         };
         if !self.cursors.is_empty() && self.cursors.contains_key(&cursor_id) {
             return Ok(None);
@@ -31149,18 +31144,18 @@ impl VdbeEngine {
             )));
         }
 
-        let rowid_val = match &template.rowid_source {
+        let key = match &template.rowid_source {
             InsertValueSource::Binding(idx) => {
                 let bindings = borrowed_bindings.ok_or_else(|| {
                     FrankenError::internal("compiled rowid-lookup SELECT: missing bindings")
                 })?;
-                bindings
-                    .get(*idx)
-                    .cloned()
-                    .unwrap_or(SqliteValue::Null)
-                    .to_integer()
+                bindings.get(*idx).unwrap_or(&SqliteValue::Null)
             }
-            InsertValueSource::Constant(v) => v.to_integer(),
+            InsertValueSource::Constant(v) => v,
+        };
+        let Some(rowid_val) = key.to_exact_integer() else {
+            self.storage_cursors.clear_slot(&template.cursor_id);
+            return Ok(ExecOutcome::Done);
         };
 
         let found = {
