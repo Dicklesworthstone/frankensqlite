@@ -94,6 +94,58 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-17 - KEPT (bd-todm5: database and `-wal` pathnames are probed only on a WAL generation change, not on every BEGIN and COMMIT; 1 writer +30% txn/s and -23% CPU/txn, 2 writers +15% and -13%; stock 3.54.1 live in every run)
+
+- Target: one-row transactions, file-backed WAL. Every transaction stated the database path and the `-wal`
+  path at BEGIN (`validate_namespace_binding_locked`, `begin_wal_path_identity`) and again at COMMIT
+  (`try_preflight_native_append_sync` / `validate_current_native_wal_path`): 4 path statx per transaction
+  under the 2026-11-12 once-per-transaction floor (bd-ih8ak). Stock never probes them after open.
+- Owner decision 2026-12-16 ("Only on a signal"): probe at open, at checkpoint, and when the shared WAL-index
+  header shows a WAL reset or generation change.
+- Change: every stored `WalRefreshSignature` already carries a `-wal` identity probed, with the database path,
+  in the generation of its header (an own flush carries it forward only within those salts). The synchronous
+  begin, which binds only an unchanged header, no longer probes. The full begin and the statement-start
+  refresh defer both probes to their native read admission and probe after it only if it bound other salts;
+  a `-wal` mismatch there retires the signature and refuses with `BusyRecovery` so the retry probes first.
+  The WAL backend keeps the salts of the generation in which its commit preflight last proved both paths
+  under the append gate (`path_probe_salts`); later commits in that generation skip the db probe and use the
+  handle's identity, only while the pager supplied region 0 under the main-file WAL-lifetime lock (no stock
+  close can unlink the `-wal`). The commit still takes the `-wal` size from the descriptor (fstat): an
+  unadvertised committed tail a crashed peer left must still reach `classify_unpublished_native_tail`.
+  A provisional (GH#416) binding always probes.
+- Measured: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, symbolized release-perf builds of main
+  c117fcf81 (716febff29e56aef) and + this change (add54535fd61c9ed), interleaved A B A B A B, thinkstation1,
+  tmpfs; C SQLite (rusqlite, bundled 3.54.1) in every invocation.
+
+  | writers | run | fsqlite txn/s base -> cand | stock txn/s | ratio vs stock | fsqlite CPU us/txn |
+  |---|---|---|---|---|---|
+  | 1 | 1000 rows x 10 iters x 3 | 25,430 -> 33,140 (+30.3%) | 80,490 / 81,550 | 0.31x -> 0.41x | 40.4 -> 31.1 (-23.0%) |
+  | 2 | 1000 rows x 10 iters x 3 | 18,380 -> 21,080 (+14.7%) | 67,320 / 67,530 | 0.27x -> 0.31x | 107.4 -> 93.6 (-12.9%) |
+  | 4 | 500 rows x 5 iters x 3 | 23,530 -> 24,370 (+3.6%) | 50,840 / 50,740 | 0.46x -> 0.46x | 127.7 -> 118.8 (-7.0%) |
+  | 8 | 500 rows x 5 iters x 3 | 29,790 -> 30,520 (+2.4%) | 47,080 / 47,000 | 0.64x -> 0.64x | 148.4 -> 144.4 (-2.7%) |
+
+  The first 2-writer run (500 rows x 5 iters) was bimodal (CPU 88-116 us/txn in both arms) and read -1.7%
+  txn/s; the longer replicate above is the cited one. Syscalls per transaction (strace -f -y, fsqlite threads,
+  400 txns): 1 writer 23.3 -> 20.3 (db path statx 2.17 -> 0, `-wal` statx 2.10 -> 1.09, now the descriptor
+  size); 2 writers 33.3 -> 30.2 (db 3.20 -> 1.20: what remains is a descriptor size, not a path probe;
+  `-wal` 2.12 -> 1.11). The CPU saving (9.3 us at 1 writer) is more than three syscalls at the host's
+  ~1.7 us each would explain; not attributed further.
+- Prediction (1 writer -4 statx, -6 to -9 us CPU/txn): -4 path statx (+1 descriptor fstat), -9.3 us.
+  Kill line (fewer than 3 statx removed, or a path-replacement keeper red): not hit.
+- Keepers (`crates/fsqlite-core/tests/bd_ih8ak_path_identity_once_per_transaction.rs`, rewritten for the new
+  contract): within one generation a connection and a peer run on the bound files after the database was moved
+  aside and a stranger put at its path, and the stranger is never written (main without this change fails it
+  at the first BEGIN: CannotOpen); after a peer's truncating checkpoint starts a new generation, the next
+  SELECT and INSERT are refused as replaced and nothing is appended (a mutant that ignores the salts reads
+  on: `got Ok([Row { values: [Integer(3)] }])`); a checkpoint refuses a replaced database and copies nothing.
+- Gate: clippy -D warnings (fsqlite-core, -pager, -vfs, all targets); rustfmt; fsqlite-pager lib; fsqlite-core lib
+  (4,323 pass; `test_and_or_three_valued_truth_table_both_consumers` fails identically on main c117fcf81 without
+  this change, filed bd-5x2gf); 57 core targets on concurrency, peers, WAL, checkpoints, certificates and
+  snapshots; 14 core path, namespace, headerless-WAL and orphan-repair targets (incl. bd_7zs8a, gh416, gh528);
+  6 `fsqlite` path targets (async-api); 23 fsqlite-e2e concurrency targets: the same 3
+  multiprocess_autocommit_busy_timeout_e2e tests fail at line 974 (the stock arm's own oracle) as in the
+  bd-p4fvy baseline, nothing else. Landed as 9ad50e535.
+
 ## 2026-12-16 - KEPT (bd-p4fvy: an appender whose last certificate a sibling followed probes the process's newest tail instead of re-scanning the sidecar; 2 writers -3.8 syscalls and -8.6% CPU per txn, +6.5% txn/s; 1 writer +0.40% instructions; stock 3.54.1 live)
 
 - Target: `certificate_append_boundary` / `try_prepare_certificate_append_sync` probe the descriptor's own last
