@@ -2900,6 +2900,113 @@ impl TableLeafGapHint {
     pub const fn covers(&self, rowid: i64) -> bool {
         self.first_rowid < rowid && rowid < self.last_rowid
     }
+
+    /// Insert a key strictly inside this leaf without opening a cursor. Only
+    /// the transaction's own staged image is eligible. As with the cursor
+    /// path, the caller must drop the hint whenever the page could have
+    /// changed owners. A miss leaves all bytes and witnesses untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation was cancelled.
+    pub fn try_insert_staged<P: PageReader + PageWriter>(
+        self,
+        pager: &mut P,
+        cx: &Cx,
+        root: PageNumber,
+        usable_size: u32,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        observe_cursor_cancellation(cx)?;
+        // A cell also carries two varints. Leave shorter cells, which can
+        // need allocation padding, to the general insert.
+        if !self.covers(rowid) || payload.len() < 2 {
+            return Ok(false);
+        }
+        let header_offset = cell::header_offset_for_page(self.leaf_page);
+        let mut cancelled = Ok(());
+        let inserted = pager.try_mutate_staged_page_bytes_sync(self.leaf_page, &mut |bytes| {
+            let Some(page) = bytes.get_mut(..usable_size as usize) else {
+                return false;
+            };
+            let Ok(header) = BtreePageHeader::parse(page, header_offset) else {
+                return false;
+            };
+            if header.page_type != cell::BtreePageType::LeafTable
+                || header.first_freeblock != 0
+                || header.cell_count < 2
+                || header.cell_content_offset >= usable_size
+            {
+                return false;
+            }
+            let Ok(Some(mut plan)) = BtCursor::<P>::plan_table_leaf_local_append(
+                usable_size,
+                self.leaf_page,
+                &header,
+                rowid,
+                payload.len(),
+            ) else {
+                return false;
+            };
+            // The append plan proves that even the extended pointer array
+            // fits before the new content area. Check *all* offsets against
+            // the old content area, including those the search will skip.
+            // Reading the array in place saves a copy into a cursor frame.
+            let start = header_offset + usize::from(header.page_type.header_size());
+            let (pointers, _) = page[start..plan.ptr_offset].as_chunks::<2>();
+            let content = header.content_offset(usable_size);
+            if pointers.iter().any(|bytes| {
+                let offset = usize::from(u16::from_be_bytes(*bytes));
+                offset < content || offset >= page.len()
+            }) {
+                return false;
+            }
+            // Prove a strict interior gap with the current keys. A duplicate
+            // goes through the normal conflict-action handling.
+            let mut lo = 0;
+            let mut hi = pointers.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let offset = usize::from(u16::from_be_bytes(pointers[mid]));
+                let Some(key) = cell::read_table_leaf_rowid_at_offset(page, offset) else {
+                    return false;
+                };
+                match key.cmp(&rowid) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return false,
+                }
+            }
+            if lo == 0 || lo == pointers.len() {
+                return false;
+            }
+            cancelled = observe_cursor_cancellation(cx);
+            if cancelled.is_err() {
+                return false;
+            }
+            // The allocation is identical to an append. Open the pointer
+            // slot between the two neighbours instead of at the end.
+            let ptr = start + 2 * lo;
+            page.copy_within(ptr..plan.ptr_offset, ptr + 2);
+            plan.ptr_offset = ptr;
+            plan.write_into_page(page, header_offset, payload);
+            true
+        });
+        cancelled?;
+        if inserted {
+            pager.record_read_witness(
+                cx,
+                WitnessKey::Cell {
+                    btree_root: root,
+                    leaf_page: self.leaf_page,
+                    tag: BtCursor::<P>::cell_tag_from_rowid(rowid),
+                },
+            );
+            instrumentation::record_operation(BtreeOpType::Insert);
+        }
+        Ok(inserted)
+    }
 }
 
 /// Opaque same-leaf payload patch run for direct table UPDATEs.
@@ -36317,6 +36424,7 @@ mod tests {
             inner: MemPageStore,
             staged: BTreeSet<u32>,
             witnesses: RefCell<Vec<PageNumber>>,
+            other_witnesses: RefCell<Vec<WitnessKey>>,
         }
 
         impl WitnessStagedStore {
@@ -36325,6 +36433,7 @@ mod tests {
                     inner,
                     staged: BTreeSet::new(),
                     witnesses: RefCell::new(Vec::new()),
+                    other_witnesses: RefCell::new(Vec::new()),
                 }
             }
 
@@ -36352,6 +36461,8 @@ mod tests {
             fn record_read_witness(&self, _cx: &Cx, key: WitnessKey) {
                 if let WitnessKey::Page(pgno) = key {
                     self.witnesses.borrow_mut().push(pgno);
+                } else {
+                    self.other_witnesses.borrow_mut().push(key);
                 }
             }
         }
@@ -36539,6 +36650,87 @@ mod tests {
 
             let mut verify_cursor = BtCursor::new(store, root, USABLE, true);
             assert_eq!(scan_table_rows(&mut verify_cursor).await, expected);
+
+            // A staged gap insert writes the same bytes as the ordinary
+            // cursor and records a cell under the table root, even when
+            // the leaf is not the root. Mix signed and multibyte keys.
+            let leaf = pn(3);
+            let mut reference = BtCursor::new(
+                MemPageStore::with_empty_table(leaf, USABLE),
+                leaf,
+                USABLE,
+                true,
+            );
+            for id in [-500, 0, 500] {
+                reference.table_insert(&cx, id, b"seed").await.unwrap();
+            }
+            let mut staged = WitnessStagedStore::new(reference.pager.clone());
+            let gap = TableLeafGapHint {
+                leaf_page: leaf,
+                first_rowid: -500,
+                last_rowid: 500,
+            };
+            assert!(
+                !gap.try_insert_staged(&mut staged, &cx, root, USABLE, 1, b"v1")
+                    .unwrap()
+            );
+            staged.staged.insert(leaf.get());
+            let stale = TableLeafGapHint {
+                first_rowid: i64::MIN,
+                last_rowid: i64::MAX,
+                ..gap
+            };
+            for id in [-501, -500, 0, 500, 501] {
+                assert!(
+                    !stale
+                        .try_insert_staged(&mut staged, &cx, root, USABLE, id, b"dup")
+                        .unwrap()
+                );
+            }
+            let cancelled = Cx::new();
+            cancelled.cancel();
+            assert!(matches!(
+                gap.try_insert_staged(&mut staged, &cancelled, root, USABLE, 1, b"v1"),
+                Err(FrankenError::Abort)
+            ));
+            let overflow = vec![0; USABLE as usize];
+            assert!(
+                !gap.try_insert_staged(&mut staged, &cx, root, USABLE, 1, &overflow)
+                    .unwrap()
+            );
+            assert!(staged.other_witnesses.borrow().is_empty());
+            assert_eq!(staged.inner.pages, reference.pager.pages);
+            // For key 1 the search never reads the leftmost cell. Even
+            // that pointer must not name the space we are about to use.
+            let mut damaged = WitnessStagedStore::new(reference.pager.clone());
+            damaged.staged.insert(leaf.get());
+            let page = damaged.inner.pages.get_mut(&leaf.get()).unwrap();
+            page[8..10].copy_from_slice(&64_u16.to_be_bytes());
+            let before = damaged.inner.pages.clone();
+            assert!(
+                !gap.try_insert_staged(&mut damaged, &cx, root, USABLE, 1, b"v1")
+                    .unwrap()
+            );
+            assert_eq!(damaged.inner.pages, before);
+            assert!(damaged.other_witnesses.borrow().is_empty());
+            for id in [128_i64, -300, 1, 127, -1, 400] {
+                let payload = id.to_be_bytes();
+                reference.table_insert(&cx, id, &payload).await.unwrap();
+                assert!(
+                    gap.try_insert_staged(&mut staged, &cx, root, USABLE, id, &payload)
+                        .unwrap()
+                );
+                assert_eq!(staged.inner.pages, reference.pager.pages);
+                assert_eq!(
+                    staged.other_witnesses.take(),
+                    [WitnessKey::Cell {
+                        btree_root: root,
+                        leaf_page: leaf,
+                        tag: u64::from_ne_bytes(id.to_ne_bytes()),
+                    }]
+                );
+            }
+            assert!(staged.take_witnesses().is_empty());
         });
     }
 }

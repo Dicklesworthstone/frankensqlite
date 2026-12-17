@@ -833,6 +833,7 @@ fn arm_pre_flush_dispatch_error_once(error: FrankenError) {
 std::thread_local! {
     // Count entries, not repolls, of the general prepared dispatcher.
     static PREPARED_DISPATCH_ENTRIES: Cell<usize> = const { Cell::new(0) };
+    static PREPARED_STAGED_GAP_INSERTS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -47784,12 +47785,12 @@ impl Connection {
 
     /// Cursor-free synchronous fast path for file-backed direct-simple INSERT
     /// onto a resident or already-staged rightmost table leaf (`bd-ih8ak`
-    /// Lever 5 v4 / v11).
+    /// Lever 5 v4 / v11), or into a gap in an already-staged leaf.
     ///
     /// Returns `Ok(SyncDirectInsertOutcome::Fallback)` with zero persistent or
     /// connection-state mutation on any eligibility decline (memory DB, FK
     /// enforcement, pending write runs, `OR REPLACE`, non-UTF-8, memdb mirror
-    /// tracking, non-monotonic rowid, full/overflow leaf, cache miss, or MVCC
+    /// tracking, unverified key position, full/overflow leaf, cache miss, or MVCC
     /// busy lock) so callers fall back cleanly to the async cursor lane.
     #[allow(clippy::too_many_lines)]
     fn try_execute_prepared_direct_simple_insert_row_sync(
@@ -47904,15 +47905,30 @@ impl Connection {
             None
         };
 
-        struct SyncAppendHit {
-            rowid: i64,
-            fresh_leaf_hint: Option<TableAppendHint>,
-            leaf_page: Option<PageNumber>,
-            used_autocommit_hint: bool,
+        let gap_hint = if prepared_append_hint.is_none()
+            && autocommit_hint.is_none()
+            && self.in_transaction.get()
+        {
+            self.prepared_direct_insert_gap_hint
+                .get()
+                .filter(|hint| hint.root_page == direct.root_page)
+                .map(|hint| hint.leaf)
+        } else {
+            None
+        };
+
+        enum SyncInsertHit {
+            Append {
+                rowid: i64,
+                fresh_leaf_hint: Option<TableAppendHint>,
+                leaf_page: PageNumber,
+                used_autocommit_hint: bool,
+            },
+            Gap(i64),
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn run_sync_append<P: PageReader + PageWriter>(
+        fn run_sync_insert<P: PageReader + PageWriter>(
             pager: &mut P,
             execution_cx: &Cx,
             root: PageNumber,
@@ -47921,9 +47937,23 @@ impl Connection {
             explicit_rowid: Option<i64>,
             hint_target_rowid: Option<i64>,
             prepared_append_hint: &mut Option<PreparedDirectInsertAppendHint>,
+            gap_hint: Option<TableLeafGapHint>,
             autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
             record_bytes: &[u8],
-        ) -> Result<Option<SyncAppendHit>> {
+        ) -> Result<Option<SyncInsertHit>> {
+            if let (Some(hint), Some(rowid)) = (gap_hint, explicit_rowid)
+                && hint.covers(rowid)
+            {
+                let inserted = hint.try_insert_staged(
+                    pager,
+                    execution_cx,
+                    root,
+                    usable_size,
+                    rowid,
+                    record_bytes,
+                )?;
+                return Ok(inserted.then_some(SyncInsertHit::Gap(rowid)));
+            }
             if let Some(append_hint) = prepared_append_hint.as_mut()
                 && let Some(target_rowid) = hint_target_rowid
             {
@@ -47937,10 +47967,10 @@ impl Connection {
                         record_bytes,
                     )?
                 {
-                    return Ok(Some(SyncAppendHit {
+                    return Ok(Some(SyncInsertHit::Append {
                         rowid: target_rowid,
                         fresh_leaf_hint: None,
-                        leaf_page: Some(cached_leaf.leaf_page()),
+                        leaf_page: cached_leaf.leaf_page(),
                         used_autocommit_hint: false,
                     }));
                 }
@@ -47962,10 +47992,10 @@ impl Connection {
                 {
                     let leaf_page = updated_leaf.leaf_page();
                     append_hint.cached_leaf = Some(updated_leaf);
-                    return Ok(Some(SyncAppendHit {
+                    return Ok(Some(SyncInsertHit::Append {
                         rowid: target_rowid,
                         fresh_leaf_hint: None,
-                        leaf_page: Some(leaf_page),
+                        leaf_page,
                         used_autocommit_hint: false,
                     }));
                 }
@@ -47990,10 +48020,10 @@ impl Connection {
                         )?
                     {
                         let leaf_page = ac_hint.leaf_hint.leaf_page();
-                        return Ok(Some(SyncAppendHit {
+                        return Ok(Some(SyncInsertHit::Append {
                             rowid: target_rowid,
                             fresh_leaf_hint: None,
-                            leaf_page: Some(leaf_page),
+                            leaf_page,
                             used_autocommit_hint: true,
                         }));
                     }
@@ -48017,10 +48047,10 @@ impl Connection {
                         schema_generation: 0,
                         memdb_image_epoch: 0,
                     });
-                    return Ok(Some(SyncAppendHit {
+                    return Ok(Some(SyncInsertHit::Append {
                         rowid: outcome.rowid,
                         fresh_leaf_hint: None,
-                        leaf_page: Some(leaf_page),
+                        leaf_page,
                         used_autocommit_hint: false,
                     }));
                 }
@@ -48035,10 +48065,10 @@ impl Connection {
                 record_bytes,
             )? {
                 let leaf_page = leaf_hint.leaf_page();
-                return Ok(Some(SyncAppendHit {
+                return Ok(Some(SyncInsertHit::Append {
                     rowid,
                     fresh_leaf_hint: Some(leaf_hint),
-                    leaf_page: Some(leaf_page),
+                    leaf_page,
                     used_autocommit_hint: false,
                 }));
             }
@@ -48046,7 +48076,7 @@ impl Connection {
         }
 
         let btree_insert_start = profile_enabled.then(Instant::now);
-        let append_result = if let Some(session_id) = self.ensure_cached_concurrent_session_id()? {
+        let insert_result = if let Some(session_id) = self.ensure_cached_concurrent_session_id()? {
             #[allow(clippy::cast_sign_loss)]
             let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
             let schema_cookie = *self.schema_cookie.borrow();
@@ -48085,7 +48115,7 @@ impl Connection {
                     .with_conflict_topology_domain(Arc::clone(&self.conflict_topology_domain)),
                 }
             };
-            let result = run_sync_append(
+            let result = run_sync_insert(
                 &mut page_io,
                 execution_cx,
                 root,
@@ -48094,6 +48124,7 @@ impl Connection {
                 explicit_rowid,
                 hint_target_rowid,
                 &mut prepared_append_hint,
+                gap_hint,
                 autocommit_hint,
                 record_bytes,
             );
@@ -48110,7 +48141,7 @@ impl Connection {
                 txn,
                 self.conflict_topology_domain.as_ref(),
             );
-            run_sync_append(
+            run_sync_insert(
                 &mut page_io,
                 execution_cx,
                 root,
@@ -48119,14 +48150,26 @@ impl Connection {
                 explicit_rowid,
                 hint_target_rowid,
                 &mut prepared_append_hint,
+                gap_hint,
                 autocommit_hint,
                 record_bytes,
             )
         };
         drop(record_scratch_guard);
 
-        match append_result {
-            Ok(Some(SyncAppendHit {
+        let rowid = match insert_result {
+            Ok(Some(SyncInsertHit::Gap(rowid))) => {
+                #[cfg(test)]
+                PREPARED_STAGED_GAP_INSERTS.set(PREPARED_STAGED_GAP_INSERTS.get() + 1);
+                // The key landed between two existing keys on the same
+                // leaf. Its bounds still hold. Discard any older right-edge
+                // hints just as the cursor path does on a non-append.
+                self.prepared_direct_insert_append_hint.borrow_mut().take();
+                self.autocommit_append_hint.borrow_mut().take();
+                fsqlite_vdbe::engine::record_external_insert_path_metric(false);
+                rowid
+            }
+            Ok(Some(SyncInsertHit::Append {
                 rowid,
                 fresh_leaf_hint,
                 leaf_page,
@@ -48140,22 +48183,16 @@ impl Connection {
                 #[cfg(not(debug_assertions))]
                 let _ = used_autocommit_hint;
                 fsqlite_vdbe::engine::record_external_insert_path_metric(true);
-                record_hot_path_duration(
-                    &FSQLITE_PREPARED_DIRECT_INSERT_BTREE_INSERT_TIME_NS,
-                    btree_insert_start,
-                );
                 if self.in_transaction.get() {
                     if let Some(mut append_hint) = prepared_append_hint.take() {
                         append_hint.last_rowid = rowid;
-                        if let Some(lp) = leaf_page {
-                            append_hint.leaf_page = lp;
-                        }
+                        append_hint.leaf_page = leaf_page;
                         *self.prepared_direct_insert_append_hint.borrow_mut() = Some(append_hint);
-                    } else if let Some(lp) = leaf_page {
+                    } else {
                         *self.prepared_direct_insert_append_hint.borrow_mut() =
                             Some(PreparedDirectInsertAppendHint {
                                 root_page: direct.root_page,
-                                leaf_page: lp,
+                                leaf_page,
                                 last_rowid: rowid,
                                 cached_leaf: fresh_leaf_hint,
                             });
@@ -48170,25 +48207,30 @@ impl Connection {
                 {
                     self.prepared_direct_insert_gap_hint.set(None);
                 }
-                self.abandon_exact_memdb_row_mirror();
-                self.qf_record_insert(direct.root_page, rowid);
-                self.note_direct_insert_rowid_for_concurrent_cache(direct.root_page, rowid);
-                let _ = self.cached_vdbe_engine.borrow_mut().take();
-                Ok(SyncDirectInsertOutcome::Completed(Some(rowid)))
+                rowid
             }
             Ok(None) => {
                 if let Some(hint) = prepared_append_hint {
                     *self.prepared_direct_insert_append_hint.borrow_mut() = Some(hint);
                 }
-                Ok(SyncDirectInsertOutcome::Fallback)
+                return Ok(SyncDirectInsertOutcome::Fallback);
             }
             Err(error) => {
                 self.clear_prepared_direct_insert_append_hint_after_path_miss(
                     prepared_append_hint.as_ref(),
                 );
-                Err(self.label_direct_insert_pk_violation(error, table_name))
+                return Err(self.label_direct_insert_pk_violation(error, table_name));
             }
-        }
+        };
+        record_hot_path_duration(
+            &FSQLITE_PREPARED_DIRECT_INSERT_BTREE_INSERT_TIME_NS,
+            btree_insert_start,
+        );
+        self.abandon_exact_memdb_row_mirror();
+        self.qf_record_insert(direct.root_page, rowid);
+        self.note_direct_insert_rowid_for_concurrent_cache(direct.root_page, rowid);
+        let _ = self.cached_vdbe_engine.borrow_mut().take();
+        Ok(SyncDirectInsertOutcome::Completed(Some(rowid)))
     }
 
     async fn execute_prepared_direct_simple_insert(
@@ -270633,6 +270675,72 @@ mod tests {
     #[test]
     fn sync_explicit_commit_publishes_after_durable_cleanup_busy() {
         sync_commit_with_cleanup_busy(true);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_gap_insert_reuses_only_the_staged_leaf_of_this_table() {
+        use super::PREPARED_STAGED_GAP_INSERTS as HITS;
+
+        asupersync::test_utils::run_test(|| async {
+            let _quiet =
+                tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prepared-gaps.db");
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+                 CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO t VALUES(1,'left'),(100,'right');
+                 INSERT INTO other VALUES(1,'left'),(100,'right');
+                 BEGIN",
+            )
+            .await
+            .unwrap();
+            let insert = conn.prepare("INSERT INTO t VALUES(?1, ?2)").await.unwrap();
+            let args = |id| [SqliteValue::Integer(id), SqliteValue::from("payload")];
+            let initial = HITS.get();
+            for id in [5, 7, 6, 4] {
+                assert_eq!(insert.execute_with_params(&args(id)).await.unwrap(), 1);
+                assert_eq!(conn.last_insert_rowid(), id);
+            }
+            // The first row finds and stages the leaf. The next three
+            // have a valid hint even when inserted out of order.
+            assert_eq!(HITS.get() - initial, 3);
+            let other = conn
+                .prepare("INSERT INTO other VALUES(?1, ?2)")
+                .await
+                .unwrap();
+            assert_eq!(other.execute_with_params(&args(8)).await.unwrap(), 1);
+            assert_eq!(HITS.get() - initial, 3);
+            assert!(other.execute_with_params(&args(8)).await.is_err());
+            assert_eq!(HITS.get() - initial, 3);
+            conn.execute("SAVEPOINT part").await.unwrap();
+            assert_eq!(insert.execute_with_params(&args(9)).await.unwrap(), 1);
+            assert_eq!(insert.execute_with_params(&args(10)).await.unwrap(), 1);
+            assert_eq!(HITS.get() - initial, 4);
+            conn.execute("ROLLBACK TO part").await.unwrap();
+            assert_eq!(insert.execute_with_params(&args(10)).await.unwrap(), 1);
+            assert_eq!(HITS.get() - initial, 4);
+            conn.execute("COMMIT").await.unwrap();
+            drop((insert, other));
+            conn.close().await.unwrap();
+            let check = rusqlite::Connection::open(&path).unwrap();
+            for (sql, expected) in [
+                ("SELECT id FROM t ORDER BY id", vec![1, 4, 5, 6, 7, 10, 100]),
+                ("SELECT id FROM other ORDER BY id", vec![1, 8, 100]),
+            ] {
+                let rows = check
+                    .prepare(sql)
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, i64>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(rows, expected);
+            }
+        });
     }
 
     /// An explicit transaction already pins the schema. Crossing a full
