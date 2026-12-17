@@ -234142,6 +234142,87 @@ mod tests {
     }
 
     #[test]
+    fn scalar_lookup_orders_by_the_real_outer_rowid_and_limits_actual_rows() {
+        use super::join_keyset_stream_tests::{stock_rows, values_of};
+
+        asupersync::test_utils::run_test(|| async {
+            let _profile = super::pager_routing_tests::StatementReuseHotPathProfileGuard::new();
+            let conn = Connection::open(":memory:").await.unwrap();
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let setup = "CREATE TABLE child(id INTEGER PRIMARY KEY, fk INTEGER, name TEXT);
+                         CREATE TABLE parent(k INTEGER PRIMARY KEY, label TEXT);
+                         INSERT INTO child VALUES(90,4,'last'),(-4,2,'first'),(0,NULL,'zero'),
+                                                  (7,77,'absent'),(42,4,'again');
+                         INSERT INTO parent VALUES(4,NULL),(2,'one');
+                         CREATE INDEX child_fk ON child(fk)";
+            stock.execute_batch(setup).unwrap();
+            conn.execute_batch(setup).await.unwrap();
+            for (outer, inner, order, limit) in [
+                ("c.name", "p.label", "c.id", 3),
+                ("c.id", "p.k", "c.rowid ASC", 4),
+                ("c.name", "p.label", "c._rowid_", i64::MAX),
+            ] {
+                let sql = format!(
+                    "SELECT {outer}, (SELECT {inner} FROM parent p WHERE p.k=c.fk)
+                     FROM child c ORDER BY {order} LIMIT {limit}"
+                );
+                let stmt = conn.prepare(&sql).await.unwrap();
+                assert!(
+                    matches!(
+                        stmt.prepared_query_fast_path.as_ref(),
+                        Some(super::PreparedQueryFastPath::SimpleLimitedScalarRowidSubquery { .. })
+                    ),
+                    "{sql}"
+                );
+                super::reset_hot_path_profile();
+                let rows = stmt.query().await.unwrap();
+                assert_eq!(values_of(&rows), stock_rows(&stock, &sql, []), "{sql}");
+                assert_eq!(super::hot_path_profile_snapshot().parser.fast_path_executions, 1);
+            }
+            for order in ["c.id DESC", "id", "c.name", "c.id+0", "c.id, c.name"] {
+                let sql = format!(
+                    "SELECT c.name AS id, (SELECT p.label FROM parent p WHERE p.k=c.fk)
+                     FROM child c ORDER BY {order} LIMIT 2"
+                );
+                let stmt = conn.prepare(&sql).await.unwrap();
+                assert!(!matches!(
+                    stmt.prepared_query_fast_path.as_ref(),
+                    Some(super::PreparedQueryFastPath::SimpleLimitedScalarRowidSubquery { .. })
+                ));
+                assert_eq!(values_of(&stmt.query().await.unwrap()), stock_rows(&stock, &sql, []), "{sql}");
+            }
+        });
+    }
+
+    #[test]
+    fn scalar_lookup_honors_storage_class_and_the_inner_name_scope() {
+        use super::join_keyset_stream_tests::{stock_rows, values_of};
+
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let setup = "CREATE TABLE parent(id INTEGER PRIMARY KEY, label TEXT, fk INTEGER);
+                         CREATE TABLE child(id INTEGER PRIMARY KEY, fk, name TEXT);
+                         INSERT INTO parent VALUES(-11,'lo',2),(2,'two',2),(4,NULL,777);
+                         INSERT INTO child VALUES(90,'002','text'),(-100,-11,'neg'),(19,NULL,'none'),
+                             (9,2.0,'real'),(5,2,'int'),(91,X'32','blob'),(95,'2.5','fraction')";
+            stock.execute_batch(setup).unwrap();
+            conn.execute_batch(setup).await.unwrap();
+            for predicate in ["p.id=c.fk", "c.fk=p.id", "p.id=fk"] {
+                for order in ["", "ORDER BY c.id"] {
+                    let sql = format!(
+                        "SELECT c.name, (SELECT p.label FROM parent p WHERE {predicate})
+                         FROM child c {order} LIMIT 50"
+                    );
+                    let stmt = conn.prepare(&sql).await.unwrap();
+                    let rows = stmt.query().await.unwrap();
+                    assert_eq!(values_of(&rows), stock_rows(&stock, &sql, []), "{sql}");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn test_prepare_scalar_rowid_subquery_limit_arms_query_fast_path() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
