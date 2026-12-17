@@ -42222,6 +42222,7 @@ impl Connection {
             if self.pragma_state.borrow().query_only
                 && (stmt.precompiled_dml().is_some() || stmt.deferred_dml_statement().is_some())
             {
+                self.reset_statement_change_count();
                 return Err(FrankenError::ReadOnly);
             }
             // bd-8rjci: a write on a read-only handle must be refused BEFORE the
@@ -48930,10 +48931,14 @@ impl Connection {
                 .ok_or_else(|| FrankenError::DatabaseCorrupt {
                 detail: "prepared direct update: failed to parse existing row payload".to_owned(),
             })?;
-            // `parse_record_into` truncates to the decoded column count; pad/trim
-            // back to the schema width so IPK / missing columns are explicit.
+            // An ALTER-added suffix may be absent from the stored record.
+            // Materialize it as a read would before rewriting the whole row.
+            // An explicit NULL within the decoded prefix stays NULL.
             while new_values.len() < direct.columns.len() {
-                new_values.push(SqliteValue::Null);
+                let column = &direct.columns[new_values.len()];
+                new_values.push(column.default_value.as_deref().map_or(SqliteValue::Null, |sql| {
+                    Self::short_record_default_value(sql, affinity_char_to_type(column.affinity))
+                }));
             }
             new_values.truncate(direct.columns.len());
             if cache_tracks_root {
@@ -54023,6 +54028,14 @@ impl Connection {
             && !self.statement_is_read_only_fts5_integrity_check(statement)
             && (statement_writes_under_query_only(statement) || writable_schema_dml)
         {
+            // A rejected DML attempt reports zero changes. DDL leaves the
+            // preceding DML count intact, even when query_only rejects it.
+            if matches!(
+                statement,
+                Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+            ) {
+                self.reset_statement_change_count();
+            }
             return Err(FrankenError::ReadOnly);
         }
         // `PRAGMA writable_schema` DML edits page-1 schema rows directly and
@@ -259131,6 +259144,83 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_update_preserves_stock_short_records_and_explicit_nulls() {
+        fn inspect(path: &std::path::Path) -> Vec<String> {
+            let db = rusqlite::Connection::open(path).unwrap();
+            let integrity: String = db
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            db.prepare(
+                "SELECT id||':'||a||':'||quote(b)||':'||quote(c)||':'||quote(d)
+                 FROM t ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("short.db");
+            let reference = dir.path().join("reference.db");
+            for db in [&path, &reference] {
+                rusqlite::Connection::open(db)
+                    .unwrap()
+                    .execute_batch(
+                        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER);
+                         INSERT INTO t VALUES(1, 127);
+                         ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'legacy';
+                         INSERT INTO t VALUES(2, 127, NULL);
+                         ALTER TABLE t ADD COLUMN c TEXT DEFAULT 1.50;
+                         ALTER TABLE t ADD COLUMN d BLOB DEFAULT X'CAFE';
+                         INSERT INTO t VALUES(3, 127, NULL, NULL, NULL);",
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                inspect(&path),
+                [
+                    "1:127:'legacy':'1.50':X'CAFE'",
+                    "2:127:NULL:'1.50':X'CAFE'",
+                    "3:127:NULL:NULL:NULL",
+                ]
+            );
+            let sql = "UPDATE t SET a=?1 WHERE id=?2";
+            {
+                let stock = rusqlite::Connection::open(&reference).unwrap();
+                for id in 1..=3 {
+                    assert_eq!(stock.execute(sql, [128, id]).unwrap(), 1);
+                }
+            }
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            let stmt = conn.prepare(sql).await.unwrap();
+            assert!(
+                stmt.prepared_update_delete_fast_path()
+                    .unwrap()
+                    .direct_simple_update
+                    .is_some()
+            );
+            conn.execute("BEGIN").await.unwrap();
+            for id in 1..=3 {
+                let params = [SqliteValue::Integer(128), SqliteValue::Integer(id)];
+                assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
+            }
+            conn.execute("SAVEPOINT undo").await.unwrap();
+            let params = [SqliteValue::Integer(12), SqliteValue::Integer(2)];
+            assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
+            conn.execute("ROLLBACK TO undo").await.unwrap();
+            conn.execute("COMMIT").await.unwrap();
+            drop(stmt);
+            conn.close().await.unwrap();
+            assert_eq!(inspect(&path), inspect(&reference));
+        });
+    }
+
     #[test]
     fn test_update_after_alter_add_column_preserves_defaulted_tail_columns() {
         asupersync::test_utils::run_test(|| async {
@@ -276047,6 +276137,80 @@ mod tests {
             let rows = conn.query("PRAGMA busy_timeout;").await.unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(*rows[0].get(0).unwrap(), SqliteValue::Integer(5000));
+        });
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn query_only_rejected_writes_match_stock_change_counters() {
+        asupersync::test_utils::run_test(|| async {
+            let sql = "SELECT changes(), total_changes(), last_insert_rowid()";
+            for (write, prepare) in [
+                ("CREATE TABLE blocked(x)", false),
+                ("INSERT INTO t VALUES(13)", false),
+                ("INSERT OR IGNORE INTO t VALUES(13)", true),
+                ("UPDATE t SET x=14 WHERE 0", false),
+                ("UPDATE t SET x=14 WHERE rowid=1", true),
+                ("DELETE FROM t", false),
+                ("DELETE FROM t WHERE 0", true),
+            ] {
+                let stock = rusqlite::Connection::open_in_memory().unwrap();
+                let conn = Connection::open(":memory:").await.unwrap();
+                for setup in [
+                    "CREATE TABLE t(x)",
+                    "INSERT INTO t VALUES(11),(12)",
+                    "BEGIN",
+                    "PRAGMA query_only=ON",
+                ] {
+                    stock.execute_batch(setup).unwrap();
+                    conn.execute(setup).await.unwrap();
+                }
+                let error = stock.execute(write, []).unwrap_err();
+                assert_eq!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::ReadOnly)
+                );
+                let result = if prepare {
+                    conn.prepare(write).await.unwrap().execute().await
+                } else {
+                    conn.execute(write).await
+                };
+                assert!(
+                    matches!(result, Err(FrankenError::ReadOnly)),
+                    "{write}: {result:?}"
+                );
+                let expected: [i64; 3] = stock
+                    .query_row(sql, [], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]))
+                    .unwrap();
+                let observed = conn.query_row(sql).await.unwrap();
+                assert_eq!(
+                    observed.values(),
+                    expected.map(SqliteValue::Integer),
+                    "{write}"
+                );
+                assert_eq!(
+                    i64::try_from(conn.last_change_count()).unwrap(),
+                    expected[0]
+                );
+                assert_eq!(conn.total_change_count(), 2);
+                assert_eq!(conn.last_insert_rowid(), 2);
+                // Rejection must leave this transaction usable and must not
+                // make the next writer inherit the previous statement count.
+                stock.execute_batch("PRAGMA query_only=OFF").unwrap();
+                conn.execute("PRAGMA query_only=OFF").await.unwrap();
+                let next = "INSERT INTO t VALUES(15)";
+                assert_eq!(stock.execute(next, []).unwrap(), 1);
+                assert_eq!(conn.execute(next).await.unwrap(), 1);
+                let after: [i64; 3] = stock
+                    .query_row(sql, [], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]))
+                    .unwrap();
+                assert_eq!(
+                    conn.query_row(sql).await.unwrap().values(),
+                    after.map(SqliteValue::Integer),
+                    "{write} then {next}"
+                );
+                conn.execute("ROLLBACK").await.unwrap();
+            }
         });
     }
 
