@@ -52011,6 +52011,7 @@ fn extract_count_indexed_exists_target<'a>(
     }
 
     let SelectCore::Select {
+        columns,
         from,
         where_clause: Some(sub_where),
         group_by,
@@ -52021,7 +52022,13 @@ fn extract_count_indexed_exists_target<'a>(
     else {
         return None;
     };
-    if !group_by.is_empty() || having.is_some() || !windows.is_empty() {
+    // A grouping aggregate without GROUP BY emits a row on empty
+    // input. An index match is not required for that EXISTS to be true.
+    if !group_by.is_empty()
+        || having.is_some()
+        || !windows.is_empty()
+        || exists_projection_has_group_aggregate(columns)
+    {
         return None;
     }
     let from_clause = from.as_ref()?;
@@ -57084,6 +57091,12 @@ fn contains_group_aggregate(expr: &Expr) -> bool {
     expr.any_operand(contains_group_aggregate)
 }
 
+fn exists_projection_has_group_aggregate(columns: &[ResultColumn]) -> bool {
+    columns.iter().any(|column| {
+        matches!(column, ResultColumn::Expr { expr, .. } if contains_group_aggregate(expr))
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn emit_exists_subquery(
     b: &mut ProgramBuilder,
@@ -57160,10 +57173,7 @@ fn emit_exists_subquery(
 
     // GH#427: an implicit aggregate produces one row even on empty input.
     // Otherwise a SELECT without FROM has one input row, subject to WHERE.
-    let implicit_group = group_by.is_empty()
-        && columns.iter().any(|column| {
-            matches!(column, ResultColumn::Expr { expr, .. } if contains_group_aggregate(expr))
-        });
+    let implicit_group = group_by.is_empty() && exists_projection_has_group_aggregate(columns);
     let Some((outer_ctx, schema, table, sub_alias)) = source.filter(|_| !implicit_group) else {
         let done_label = b.emit_label();
         b.emit_op(Opcode::Integer, i32::from(not), reg, 0, P4::None, 0);
@@ -70596,6 +70606,29 @@ mod tests {
             span: Span::ZERO,
         };
         assert!(extract_column_eq_target(Some(&eq("b", collated)), &numeric[0], None).is_none());
+    }
+
+    #[test]
+    fn indexed_count_exists_does_not_discard_an_empty_aggregate_group() {
+        let schema = test_schema_with_index_and_subquery_source();
+        for (projection, can_probe) in [
+            ("1", true),
+            ("count(*)", false),
+            ("coalesce(sum(s.rowid),0)", false),
+            ("count(*) OVER ()", true),
+            ("sum(count(*)) OVER ()", false),
+            ("(SELECT count(*) FROM s)", true),
+        ] {
+            let predicate = expr_sql(&format!(
+                "EXISTS(SELECT {projection} FROM s WHERE s.rowid=t.b AND s.rowid<=5)"
+            ));
+            assert_eq!(
+                extract_count_indexed_exists_target(Some(&predicate), &schema[0], None, &schema)
+                    .is_some(),
+                can_probe,
+                "{projection}"
+            );
+        }
     }
 
     #[test]

@@ -10970,7 +10970,7 @@ struct PreparedCountIndexedRowidProbeLastResult {
 /// param-tax-controls-20260728T0630Z).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PreparedProbeRowidBound {
-    /// No rowid bound term in the probe WHERE clause.
+    /// The rowid bound is absent or covers the entire signed range.
     None,
     /// Literal bound, already normalized to EXCLUSIVE at prepare time.
     LiteralExclusive(i64),
@@ -10984,7 +10984,7 @@ impl PreparedProbeRowidBound {
     /// Outer `None` = unresolvable with these params (non-Integer binding or
     /// missing slot) — the caller MUST fall back to the general path, which
     /// preserves SQLite affinity/coercion semantics by never entering the
-    /// shortcut for those cases. Inner `None` = resolvable, no bound term.
+    /// shortcut for those cases. Inner `None` = resolvable, no upper limit.
     /// The two Nones mean different things; collapsing them would conflate
     /// "skip the fast path" with "unbounded probe".
     #[allow(clippy::option_option)]
@@ -10994,11 +10994,8 @@ impl PreparedProbeRowidBound {
             Self::LiteralExclusive(bound) => Some(Some(bound)),
             Self::Parameter { index, inclusive } => {
                 match params.and_then(|params| params.get(index)) {
-                    Some(SqliteValue::Integer(bound)) => Some(Some(if inclusive {
-                        bound.saturating_add(1)
-                    } else {
-                        *bound
-                    })),
+                    Some(SqliteValue::Integer(bound)) if inclusive => Some(bound.checked_add(1)),
+                    Some(SqliteValue::Integer(bound)) => Some(Some(*bound)),
                     _ => None,
                 }
             }
@@ -15195,11 +15192,12 @@ fn select_rowid_upper_bound_spec(
     }
 
     if let Some(bound) = select_integer_literal(value_expr) {
-        return Some(PreparedProbeRowidBound::LiteralExclusive(if inclusive {
-            bound.saturating_add(1)
-        } else {
-            bound
-        }));
+        // No i64 exclusive endpoint can include the largest legal rowid.
+        let exclusive = if inclusive { bound.checked_add(1) } else { Some(bound) };
+        return Some(exclusive.map_or(
+            PreparedProbeRowidBound::None,
+            PreparedProbeRowidBound::LiteralExclusive,
+        ));
     }
     let index = select_numbered_placeholder_index(value_expr)?;
     Some(PreparedProbeRowidBound::Parameter { index, inclusive })
@@ -67858,6 +67856,9 @@ impl Connection {
                     || !subquery.body.compounds.is_empty()
                     || !subquery.order_by.is_empty()
                     || subquery.limit.is_some()
+                    // An aggregate with no GROUP BY still has one row when
+                    // the correlated predicate matches nothing.
+                    || self.has_implicit_aggregation_with_registry(subquery)
                 {
                     return None;
                 }
