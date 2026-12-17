@@ -30613,6 +30613,14 @@ impl Connection {
         self.sync_change_tracking_context();
     }
 
+    fn retry_change_state(&self) -> RetryChangeState {
+        RetryChangeState {
+            last_changes: self.last_changes.get(),
+            total_changes: self.total_changes.get(),
+            last_insert_rowid: self.last_insert_rowid.get(),
+        }
+    }
+
     fn restore_change_tracking_state(
         &self,
         last_changes: usize,
@@ -38543,7 +38551,7 @@ impl Connection {
         // templates while keeping `query_literal_statement_parameterized` at one
         // single `.await` point so SELECT / controls suffer zero frame growth.
         let mut sync_autocommit_needs_autocheckpoint = false;
-        let mut sync_autocommit_handoff: Option<SyncAutocommitDirectInsertHandoff> = None;
+        let mut sync_autocommit_handoff = None;
         if !self.pragma_state.borrow().count_changes {
             let mut mru_params = smallvec::SmallVec::<[SqliteValue; 4]>::new();
             if self.in_transaction.get() && self.active_txn.borrow().is_some() {
@@ -38566,6 +38574,8 @@ impl Connection {
                 && let Some((cached_entry, dispatch)) =
                     self.try_match_direct_simple_insert_mru_raw_sql(sql, &mut mru_params)
             {
+                let before = self.retry_change_state();
+                let budget = self.arm_busy_budget_scope();
                 match self.try_query_literal_insert_via_prepared_direct_autocommit_sync_resolved(
                     cached_entry,
                     dispatch,
@@ -38582,7 +38592,7 @@ impl Connection {
                     }
                     SyncAutocommitDirectInsertOutcome::FallbackUnopened => {}
                     SyncAutocommitDirectInsertOutcome::Handoff(handoff) => {
-                        sync_autocommit_handoff = Some(handoff);
+                        sync_autocommit_handoff = Some((handoff, before, budget));
                     }
                 }
             }
@@ -38657,6 +38667,8 @@ impl Connection {
                 && !self.implicit_txn.get()
                 && self.active_txn.borrow().is_none()
             {
+                let before = self.retry_change_state();
+                let budget = self.arm_busy_budget_scope();
                 match self
                     .try_query_literal_insert_via_prepared_direct_autocommit_sync(&parameterized)
                 {
@@ -38679,7 +38691,7 @@ impl Connection {
                     }
                     SyncAutocommitDirectInsertOutcome::FallbackUnopened => {}
                     SyncAutocommitDirectInsertOutcome::Handoff(handoff) => {
-                        sync_autocommit_handoff = Some(handoff);
+                        sync_autocommit_handoff = Some((handoff, before, budget));
                     }
                 }
             }
@@ -38694,14 +38706,14 @@ impl Connection {
         let (top_level, outcome_future, count_execution) = if sync_autocommit_needs_autocheckpoint {
             statement_keepalive = None;
             (None, self.finish_sync_autocommit_autocheckpoint_future(), false)
-        } else if let Some(handoff) = sync_autocommit_handoff {
+        } else if let Some((handoff, before, budget)) = sync_autocommit_handoff {
             let parameterized = parameterized_opt
                 .as_ref()
                 .expect("handoff always populates parameterized");
             statement_keepalive = None;
             (
                 None,
-                self.finish_sync_autocommit_direct_insert_future(handoff, parameterized),
+                self.finish_sync_autocommit_direct_insert_future(handoff, before, budget, parameterized),
                 false,
             )
         } else if admission == LiteralParamAdmission::DirectSimpleInsertCandidate {
@@ -39157,10 +39169,6 @@ impl Connection {
         use SyncAutocommitDirectInsertHandoff as Handoff;
         use SyncAutocommitDirectInsertOutcome as Outcome;
 
-        #[cfg(test)]
-        if self.fail_autocommit_commit_once.get() {
-            return Outcome::FallbackUnopened;
-        }
         if self.pager.is_memory()
             || self.pager.journal_mode() != JournalMode::Wal
             || !self.committed_pager_refresh_allowed()
@@ -39207,7 +39215,7 @@ impl Connection {
             return Outcome::FallbackUnopened;
         }
 
-        let _busy_budget_scope = self.arm_busy_budget_scope();
+        // Both callers hold the statement's busy budget through any handoff.
         let op_cx = self.op_cx_after_background_status();
         self.concurrent_begin_write_generation
             .set(self.concurrent_write_generation.load(AtomicOrdering::Acquire));
@@ -39332,6 +39340,17 @@ impl Connection {
         );
         if affected == 0 {
             self.preserve_retained_autocommit_count_sum_cache_for_noop_write();
+            self.txn_metrics_mark_started_for_write();
+            return Outcome::Handoff(Handoff::Resolve {
+                cached_entry,
+                dispatch,
+            });
+        }
+
+        // Let the normal resolver inject the precommit failure after staging
+        // through the warmed template. No fast-path admission is bypassed.
+        #[cfg(test)]
+        if self.fail_autocommit_commit_once.get() {
             self.txn_metrics_mark_started_for_write();
             return Outcome::Handoff(Handoff::Resolve {
                 cached_entry,
@@ -39928,12 +39947,14 @@ impl Connection {
     fn finish_sync_autocommit_direct_insert_future<'a>(
         &'a self,
         handoff: SyncAutocommitDirectInsertHandoff,
+        before: RetryChangeState,
+        budget: BusyBudgetScopeGuard<'a>,
         parameterized: &'a literal_params::ParameterizedLiteralStatement<'a>,
     ) -> FallbackStatementFuture<'a, Result<Vec<Row>>> {
         self.with_fallback_statement(Box::pin(async move {
-            let _busy_budget_scope = self.arm_busy_budget_scope();
+            let _busy_budget_scope = budget;
             let op_cx = self.op_cx_after_background_status();
-            match handoff {
+            let (cached_entry, error, allow_fallback) = match handoff {
                 SyncAutocommitDirectInsertHandoff::Resolve {
                     cached_entry,
                     dispatch,
@@ -39948,67 +39969,21 @@ impl Connection {
                             &op_cx,
                         )
                         .await;
-                    match resolve_result {
-                        Ok(()) => {
-                            self.note_connection_statement_execution_count(1);
-                            Ok(Vec::new())
-                        }
-                        Err(error)
-                            if autocommit_statement_conflict_is_retryable(&error)
-                                && self.autocommit_conflict_retry_boundary() =>
-                        {
-                            if self
-                                .try_execute_literal_insert_via_prepared_stmt_slow(
-                                    Some(cached_entry),
-                                    parameterized,
-                                )
-                                .await?
-                                .is_some()
-                            {
-                                return Ok(Vec::new());
-                            }
-                            self.execute_literal_insert_general_query_fallback(parameterized)
-                                .await
-                        }
-                        Err(error) => {
-                            self.stmt_microbatch_flush();
-                            Err(error)
-                        }
-                    }
+                    let Err(error) = resolve_result else {
+                        self.note_connection_statement_execution_count(1);
+                        return Ok(Vec::new());
+                    };
+                    (cached_entry, error, false)
                 }
                 SyncAutocommitDirectInsertHandoff::RollbackError {
                     cached_entry,
                     error,
                 } => {
-                    let _ = self
-                        .resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
-                            true,
-                            false,
-                            None,
-                            false,
-                            false,
-                            &op_cx,
-                        )
-                        .await;
-                    if autocommit_statement_conflict_is_retryable(&error)
-                        && self.autocommit_conflict_retry_boundary()
-                    {
-                        if self
-                            .try_execute_literal_insert_via_prepared_stmt_slow(
-                                Some(cached_entry),
-                                parameterized,
-                            )
-                            .await?
-                            .is_some()
-                        {
-                            return Ok(Vec::new());
-                        }
-                        return self
-                            .execute_literal_insert_general_query_fallback(parameterized)
-                            .await;
-                    }
-                    self.stmt_microbatch_flush();
-                    Err(error)
+                    self.resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+                        true, false, None, false, false, &op_cx,
+                    )
+                    .await?;
+                    (cached_entry, error, false)
                 }
                 SyncAutocommitDirectInsertHandoff::InsertFallback {
                     cached_entry,
@@ -40082,54 +40057,57 @@ impl Connection {
                             &op_cx,
                         )
                         .await;
-                    let outcome = match resolve_result {
-                        Ok(()) => result,
-                        Err(error) => Err(error),
+                    let error = match resolve_result {
+                        Err(error) if !ok => return Err(error),
+                        Err(error) => error,
+                        Ok(()) => {
+                            let Err(error) = result else {
+                                self.note_connection_statement_execution_count(1);
+                                return Ok(Vec::new());
+                            };
+                            error
+                        }
                     };
-                    match outcome {
-                        Ok(_affected) => {
-                            self.note_connection_statement_execution_count(1);
-                            Ok(Vec::new())
-                        }
-                        Err(FrankenError::NotImplemented(_)) => {
-                            if self
-                                .try_execute_literal_insert_via_prepared_stmt_slow(
-                                    Some(cached_entry),
-                                    parameterized,
-                                )
-                                .await?
-                                .is_some()
-                            {
-                                return Ok(Vec::new());
-                            }
-                            self.execute_literal_insert_general_query_fallback(parameterized)
-                                .await
-                        }
-                        Err(error)
-                            if autocommit_statement_conflict_is_retryable(&error)
-                                && self.autocommit_conflict_retry_boundary() =>
-                        {
-                            if self
-                                .try_execute_literal_insert_via_prepared_stmt_slow(
-                                    Some(cached_entry),
-                                    parameterized,
-                                )
-                                .await?
-                                .is_some()
-                            {
-                                return Ok(Vec::new());
-                            }
-                            self.execute_literal_insert_general_query_fallback(parameterized)
-                                .await
-                        }
-                        Err(error) => {
-                            self.stmt_microbatch_flush();
-                            Err(error)
-                        }
-                    }
+                    (cached_entry, error, true)
                 }
+            };
+            if !(allow_fallback && matches!(error, FrankenError::NotImplemented(_))
+                || self.literal_autocommit_retry_allowed(&op_cx, &error, before)?)
+            {
+                self.stmt_microbatch_flush();
+                return Err(error);
             }
+            before.restore(self);
+            if self
+                .try_execute_literal_insert_via_prepared_stmt_slow(Some(cached_entry), parameterized)
+                .await?
+                .is_some()
+            {
+                return Ok(Vec::new());
+            }
+            self.execute_literal_insert_general_query_fallback(parameterized)
+                .await
         }))
+    }
+
+    /// A literal INSERT can switch to the prepared executor after a conflict.
+    /// That dispatch is already a retry and consumes the original busy budget.
+    fn literal_autocommit_retry_allowed(
+        &self,
+        cx: &Cx,
+        error: &FrankenError,
+        before: RetryChangeState,
+    ) -> Result<bool> {
+        if !before.account_rolled_back_conflict(self, error) {
+            return Ok(false);
+        }
+        cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        let budget = self.busy_retry_budget(cx);
+        Ok(!budget.remaining().is_zero()
+            && self
+                .conformal_retry_budget
+                .borrow()
+                .retry_allowed(budget.start().elapsed()))
     }
 
     /// Synchronous in-transaction counterpart to
@@ -40286,6 +40264,7 @@ impl Connection {
         };
         let _busy_budget_scope = self.arm_busy_budget_scope();
         let op_cx = self.op_cx_after_background_status();
+        let before = self.retry_change_state();
         // When `ensure_autocommit_txn_with_publication_hint(&op_cx, None)` will
         // run `refresh_concurrent_begin_from_open_txn` inside the opened
         // transaction, skip the redundant pre-BEGIN `refresh_prepared_schema_state`
@@ -40321,10 +40300,7 @@ impl Connection {
             .await
         {
             Ok(was_auto) => was_auto,
-            Err(error)
-                if autocommit_statement_conflict_is_retryable(&error)
-                    && self.autocommit_conflict_retry_boundary() =>
-            {
+            Err(error) if self.literal_autocommit_retry_allowed(&op_cx, &error, before)? => {
                 return Box::pin(
                     self.try_execute_literal_insert_via_prepared_stmt_slow(
                         Some(cached_entry),
@@ -40344,11 +40320,10 @@ impl Connection {
             )
             .await;
         }
-        if defer_schema_refresh_to_begin
-            && (self.schema_cookie() != cached_entry.template.schema_cookie
-                || self.schema_generation() != cached_entry.template.schema_generation
-                || self.function_registry_generation()
-                    != cached_entry.template.function_registry_generation)
+        if self.schema_cookie() != cached_entry.template.schema_cookie
+            || self.schema_generation() != cached_entry.template.schema_generation
+            || self.function_registry_generation()
+                != cached_entry.template.function_registry_generation
         {
             Box::pin(self.resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
                 true,
@@ -40449,6 +40424,7 @@ impl Connection {
             .await;
         let outcome = match resolve_result {
             Ok(()) => result,
+            Err(error) if !ok => return Err(error),
             Err(error) => Err(error),
         };
         match outcome {
@@ -40457,6 +40433,7 @@ impl Connection {
                 Ok(Some(affected))
             }
             Err(FrankenError::NotImplemented(_)) => {
+                before.restore(self);
                 Box::pin(
                     self.try_execute_literal_insert_via_prepared_stmt_slow(
                         Some(cached_entry),
@@ -40465,10 +40442,8 @@ impl Connection {
                 )
                 .await
             }
-            Err(error)
-                if autocommit_statement_conflict_is_retryable(&error)
-                    && self.autocommit_conflict_retry_boundary() =>
-            {
+            Err(error) if self.literal_autocommit_retry_allowed(&op_cx, &error, before)? => {
+                before.restore(self);
                 Box::pin(
                     self.try_execute_literal_insert_via_prepared_stmt_slow(
                         Some(cached_entry),
@@ -42128,6 +42103,7 @@ impl Connection {
         params: &[SqliteValue],
     ) -> Result<usize> {
         let autocommit_entry = self.autocommit_conflict_retry_boundary();
+        let before = self.retry_change_state();
         // bd-4qocc: one busy budget for the first attempt (its pager waits
         // included) and every retry, as the statement dispatch path arms it.
         let _busy_budget_scope = autocommit_entry.then(|| self.arm_busy_budget_scope());
@@ -42135,7 +42111,7 @@ impl Connection {
             .execute_prepared_with_params_after_background_status(stmt, params, false)
             .await;
         if !autocommit_entry
-            || !matches!(&result, Err(error) if autocommit_statement_conflict_is_retryable(error))
+            || !matches!(&result, Err(error) if before.account_rolled_back_conflict(self, error))
             // bd-oo4s5: a prepared statement that references a user-registered
             // application function (in RETURNING, WHERE, SET, VALUES, or an
             // INSERT .. SELECT subquery) may have external side effects
@@ -42172,10 +42148,11 @@ impl Connection {
             if !self.autocommit_conflict_retry_boundary() {
                 break;
             }
+            before.restore(self);
             result = self
                 .execute_prepared_with_params_after_background_status(stmt, params, false)
                 .await;
-            if !matches!(&result, Err(error) if autocommit_statement_conflict_is_retryable(error)) {
+            if !matches!(&result, Err(error) if before.account_rolled_back_conflict(self, error)) {
                 break;
             }
         }
@@ -42386,6 +42363,7 @@ impl Connection {
                     let can_use_programless_direct_dispatch = !has_precompiled_program
                         && fast_path.has_direct_simple_dispatch()
                         && self.fused_entry_control_mode.get() == FusedEntryControlMode::Auto
+                        && self.trace_registration.borrow().is_none()
                         && !tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG)
                         && !tracing::enabled!(
                             target: "fsqlite.statement_reuse",
@@ -42398,7 +42376,7 @@ impl Connection {
                         }
                         let _source_sql = self.enter_source_sql_rc_if_needed(&stmt.original_sql, dml);
                         let rows = self
-                            .execute_statement_impl_after_background_status(dml, p, None, false)
+                            .execute_statement_impl_after_background_status(dml, p, Some(stmt), false)
                             .await?;
                         self.note_connection_statement_execution_count(1);
                         return Ok(
@@ -42456,12 +42434,7 @@ impl Connection {
                 }
                 let _source_sql = self.enter_source_sql_rc_if_needed(&stmt.original_sql, dml);
                 let rows = self
-                    .execute_statement_impl_after_background_status(
-                        dml,
-                        p,
-                        stmt.dispatch_precompiled_program(),
-                        false,
-                    )
+                    .execute_statement_impl_after_background_status(dml, p, Some(stmt), false)
                     .await?;
                 self.note_connection_statement_execution_count(1);
                 let is_dml = matches!(
@@ -42551,12 +42524,7 @@ impl Connection {
                         .expect("checked RETURNING DML statement above");
                     let _source_sql = self.enter_source_sql_rc_if_needed(&stmt.original_sql, dml);
                     let rows_result = lean_future(|| {
-                        self.execute_statement_impl_after_background_status(
-                            dml,
-                            params,
-                            stmt.dispatch_precompiled_program(),
-                            false,
-                        )
+                        self.execute_statement_impl_after_background_status(dml, params, Some(stmt), false)
                     })
                     .await;
                     if rows_result.is_ok() {
@@ -46144,6 +46112,7 @@ impl Connection {
     async fn execute_prepared_dml_entry<F>(
         &self,
         execution_cx: &Cx,
+        stmt: &PreparedStatement<'_>,
         statement_kind: &'static str,
         dirty_table_name: Option<&str>,
         rollback_on_constraint_violation: bool,
@@ -46183,6 +46152,7 @@ impl Connection {
         boxed_future(|| {
             self.execute_prepared_dml_autocommit_entry(
                 execution_cx,
+                stmt,
                 statement_kind,
                 dirty_table_name,
                 rollback_on_constraint_violation,
@@ -46205,6 +46175,7 @@ impl Connection {
     async fn execute_prepared_dml_autocommit_entry<F>(
         &self,
         execution_cx: &Cx,
+        stmt: &PreparedStatement<'_>,
         statement_kind: &'static str,
         dirty_table_name: Option<&str>,
         rollback_on_constraint_violation: bool,
@@ -46226,7 +46197,7 @@ impl Connection {
             && !self.in_transaction.get();
         let autocommit_begin_start = direct_insert_autocommit_candidate.then(Instant::now);
         let was_auto = match self
-            .ensure_autocommit_txn_with_publication_hint(execution_cx, prebound_publication)
+            .begin_prepared_dml(stmt, execution_cx, prebound_publication)
             .await
         {
             Ok(was_auto) => was_auto,
@@ -46592,6 +46563,7 @@ impl Connection {
         let outcome = self
             .execute_prepared_dml_entry(
                 execution_cx,
+                stmt,
                 "insert",
                 Some(table_name),
                 rollback_on_constraint_violation,
@@ -46691,7 +46663,7 @@ impl Connection {
         // prepared statement on this path, including those in explicit
         // transactions.
         let was_auto = match Box::pin(
-            self.ensure_autocommit_txn_with_publication_hint(execution_cx, prebound_publication),
+            self.begin_prepared_dml(stmt, execution_cx, prebound_publication),
         )
         .await
         {
@@ -46887,6 +46859,7 @@ impl Connection {
         let outcome = self
             .execute_prepared_dml_entry(
                 execution_cx,
+                stmt,
                 "insert",
                 Some(table_name),
                 rollback_on_constraint_violation,
@@ -50510,7 +50483,7 @@ impl Connection {
         // prepared statement on this path, including those in explicit
         // transactions.
         let was_auto = match Box::pin(
-            self.ensure_autocommit_txn_with_publication_hint(execution_cx, prebound_publication),
+            self.begin_prepared_dml(stmt, execution_cx, prebound_publication),
         )
         .await
         {
@@ -50632,7 +50605,8 @@ impl Connection {
             self.in_transaction.get() && self.active_txn.borrow().is_some()
         };
         let fused_auto = self.fused_entry_control_mode.get() == FusedEntryControlMode::Auto;
-        let tracing_off = !tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG);
+        let tracing_off = self.trace_registration.borrow().is_none()
+            && !tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG);
         if fused_auto
             && tracing_off
             && !tracing::enabled!(target: "fsqlite.statement_reuse", tracing::Level::INFO)
@@ -50732,6 +50706,7 @@ impl Connection {
             return self
                 .execute_prepared_dml_entry(
                     execution_cx,
+                    stmt,
                     kind.statement_kind(),
                     stmt.precompiled_dml()
                         .map(|dispatch| dispatch.table_name.as_str()),
@@ -50799,6 +50774,7 @@ impl Connection {
                 return self
                     .execute_prepared_dml_entry(
                         execution_cx,
+                        stmt,
                         kind.statement_kind(),
                         stmt.precompiled_dml()
                             .map(|dispatch| dispatch.table_name.as_str())
@@ -50887,6 +50863,7 @@ impl Connection {
         let outcome = self
             .execute_prepared_dml_entry(
                 execution_cx,
+                stmt,
                 kind.statement_kind(),
                 stmt.precompiled_dml()
                     .map(|dispatch| dispatch.table_name.as_str())
@@ -53478,6 +53455,7 @@ impl Connection {
             // GH#423: BEGIN admission inside this statement and the retry
             // below draw on one busy_timeout budget.
             let _busy_budget_scope = autocommit_retry_entry.then(|| self.arm_busy_budget_scope());
+            let before = self.retry_change_state();
             // bd-pa8e5: the CREATE handler consumes the verbatim source that
             // `execute_impl` staged once per call; each retry must persist the
             // same sqlite_master text the first attempt would have.
@@ -53491,8 +53469,8 @@ impl Connection {
             })
             .await;
             if !autocommit_retry_entry
-                || !matches!(&result, Err(error) if autocommit_statement_conflict_is_retryable(error))
                 || self.retained_flush_dropped_pending_writes.get()
+                || !matches!(&result, Err(error) if before.account_rolled_back_conflict(self, error))
                 // bd-xv5cm L3: a SELECT that calls a user-registered function may
                 // have non-idempotent side effects, so surface the transient
                 // instead of transparently re-running it. Evaluated last so the
@@ -53533,12 +53511,13 @@ impl Connection {
                 self.pending_ddl_source
                     .borrow_mut()
                     .clone_from(&pending_ddl_source);
+                before.restore(self);
                 result = lean_future(|| {
                     self.execute_statement_once_after_background_status(statement, params)
                 })
                 .await;
-                if !matches!(&result, Err(error) if autocommit_statement_conflict_is_retryable(error))
-                    || self.retained_flush_dropped_pending_writes.get()
+                if self.retained_flush_dropped_pending_writes.get()
+                    || !matches!(&result, Err(error) if before.account_rolled_back_conflict(self, error))
                 {
                     // bd-zbyi0: a retry iteration whose retained flush dropped
                     // acknowledged writes is non-idempotent, exactly like the
@@ -54175,13 +54154,13 @@ impl Connection {
         &'a self,
         statement: &'a Statement,
         params: Option<&'a [SqliteValue]>,
-        precompiled: Option<&'a VdbeProgram>,
+        prepared: Option<&'a PreparedStatement<'_>>,
         select_structure_validated: bool,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Row>>> + 'a>> {
         Box::pin(self.execute_statement_impl_body(
             statement,
             params,
-            precompiled,
+            prepared,
             select_structure_validated,
             None,
         ))
@@ -54197,7 +54176,7 @@ impl Connection {
         &self,
         statement: &Statement,
         params: Option<&[SqliteValue]>,
-        precompiled: Option<&VdbeProgram>,
+        prepared: Option<&PreparedStatement<'_>>,
         select_structure_validated: bool,
         cached_dml_meta: Option<(ValidatedStatementGuard, ValidatedStatementDmlMeta)>,
     ) -> Result<Vec<Row>> {
@@ -54376,6 +54355,12 @@ impl Connection {
         } = self
             .plan_statement_execution_inner(statement.as_ref(), skip_active_txn_memdb_reload)
             .await?;
+        // Includes RETURNING and programless DML. Their trace callbacks run
+        // before opening the writer, just as for the direct prepared paths.
+        if let Some(stmt) = prepared {
+            self.validate_prepared_writer_schema(stmt, was_auto, &op_cx).await?;
+        }
+        let precompiled = prepared.and_then(PreparedStatement::dispatch_precompiled_program);
         let previous_changes = self.last_changes.get();
         let previous_total_changes = self.total_changes.get();
         let previous_trigger_step_changes = self.trigger_step_changes.get();
@@ -82106,6 +82091,37 @@ impl Connection {
     async fn ensure_autocommit_txn_with_cx(&self, cx: &Cx) -> Result<bool> {
         self.ensure_autocommit_txn_with_publication_hint(cx, None)
             .await
+    }
+
+    /// The writer can open on a newer schema than the one validated at
+    /// statement entry. A peer may even commit DDL inside the trace callback.
+    /// Reject stale programs and direct plans before their first write, and
+    /// release only a transaction that this statement opened.
+    async fn begin_prepared_dml(
+        &self,
+        stmt: &PreparedStatement<'_>,
+        cx: &Cx,
+        publication: Option<BoundPagerPublication>,
+    ) -> Result<bool> {
+        let was_auto = self
+            .ensure_autocommit_txn_with_publication_hint(cx, publication)
+            .await?;
+        self.validate_prepared_writer_schema(stmt, was_auto, cx).await?;
+        Ok(was_auto)
+    }
+
+    async fn validate_prepared_writer_schema(
+        &self,
+        stmt: &PreparedStatement<'_>,
+        was_auto: bool,
+        cx: &Cx,
+    ) -> Result<()> {
+        if was_auto && let Err(error) = stmt.ensure_schema_identity_unchanged_after_local_refresh() {
+            boxed_future(|| self.resolve_autocommit_txn_with_capture_and_cx(true, false, false, cx))
+                .await?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn ensure_autocommit_txn_with_publication_hint(
@@ -190504,6 +190520,44 @@ struct ConcurrentPageIoContext {
     busy_timeout_ms: u64,
 }
 
+/// Change counters at entry to a statement that may be replayed internally.
+#[derive(Clone, Copy)]
+struct RetryChangeState {
+    last_changes: usize,
+    total_changes: usize,
+    last_insert_rowid: i64,
+}
+
+impl RetryChangeState {
+    /// The engine can stage and count the statement before losing commit
+    /// validation. SQLite discards direct changes on this failure, retaining
+    /// trigger contributions and the attempted last rowid. A busy BEGIN has
+    /// no new changes to undo.
+    fn account_rolled_back_conflict(self, connection: &Connection, error: &FrankenError) -> bool {
+        if !autocommit_statement_conflict_is_retryable(error)
+            || !connection.autocommit_conflict_retry_boundary()
+        {
+            return false;
+        }
+        let total = connection.total_changes.get();
+        if total > self.total_changes {
+            let direct = connection.last_changes.get().min(total - self.total_changes);
+            connection.total_changes.set(total - direct);
+            connection.reset_statement_change_count();
+        }
+        true
+    }
+
+    /// A hidden replay must discard even indirect effects of the attempt.
+    fn restore(self, connection: &Connection) {
+        connection.restore_change_tracking_state(
+            self.last_changes,
+            self.total_changes,
+            self.last_insert_rowid,
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TableProgramErrorState {
     changes: usize,
@@ -284576,6 +284630,7 @@ mod autocommit_txn_tests {
             );
             let autocommit = conn.execute_prepared_dml_autocommit_entry(
                 &cx,
+                &stmt,
                 "insert",
                 Some("t"),
                 false,
@@ -316093,6 +316148,321 @@ mod pager_routing_tests {
             assert_eq!(expected_after, expected);
             assert_eq!(row.values(), &[SqliteValue::Text(expected_after.into())]);
         });
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn autocommit_retry_never_counts_a_rolled_back_insert_twice() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            for prepared in [true, false] {
+                for timeout in [2000, 0] {
+                    let path = dir.path().join(format!("retry-{prepared}-{timeout}.db"));
+                    let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+                    conn.execute_batch(&format!(
+                        "PRAGMA journal_mode=WAL; PRAGMA busy_timeout={timeout};
+                         CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+                         INSERT INTO t(v) VALUES('a'),('b')"
+                    ))
+                    .await
+                    .unwrap();
+                    let sql = "INSERT INTO t(v) VALUES('once')";
+                    let stmt = conn.prepare(sql).await.unwrap();
+                    let before = conn.last_pager_commit_seq.get().unwrap();
+                    // This one-shot fault is after the row is staged but
+                    // before any physical commit or publication.
+                    conn.fail_autocommit_commit_once.set(true);
+                    let result = if prepared {
+                        stmt.execute().await
+                    } else {
+                        conn.execute(sql).await
+                    };
+                    assert!(!conn.fail_autocommit_commit_once.get());
+                    assert!(conn.autocommit_conflict_retry_boundary());
+                    assert!(conn.concurrent_session_id.borrow().is_none());
+                    let stock = rusqlite::Connection::open(&path).unwrap();
+                    let rows: i64 = stock
+                        .query_row("SELECT count(*) FROM t WHERE v='once'", [], |r| r.get(0))
+                        .unwrap();
+                    if timeout == 0 {
+                        assert!(matches!(result, Err(FrankenError::Busy)), "{result:?}");
+                        assert_eq!(rows, 0);
+                        assert_eq!(conn.last_pager_commit_seq.get(), Some(before));
+                        assert_eq!(conn.last_change_count(), 0);
+                        assert_eq!(conn.total_change_count(), 2);
+                        assert_eq!(conn.last_insert_rowid(), 3);
+                        continue;
+                    }
+                    assert_eq!(result.unwrap(), 1);
+                    assert_eq!(rows, 1);
+                    assert_eq!(conn.last_pager_commit_seq.get(), Some(before.next()));
+                    assert_eq!(conn.last_change_count(), 1);
+                    assert_eq!(conn.total_change_count(), 3, "prepared={prepared}");
+                    assert_eq!(
+                        conn.query_row("SELECT changes(),total_changes(),last_insert_rowid()")
+                            .await
+                            .unwrap()
+                            .values(),
+                        [1, 3, stock.query_row("SELECT id FROM t WHERE v='once'", [], |r| r.get(0)).unwrap()]
+                            .map(SqliteValue::Integer)
+                    );
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn warm_insert_respects_busy_timeout_after_staging() {
+        asupersync::test_utils::run_test(|| async {
+            let _serial = super::fsqlite_core_test_serializer();
+            let _quiet =
+                tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+            let dir = tempfile::tempdir().unwrap();
+            for query in [true, false] {
+                for timeout in [2000, 0] {
+                    let path = dir.path().join(format!("warm-{query}-{timeout}.db"));
+                    let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+                    conn.execute_batch(&format!(
+                        "PRAGMA journal_mode=WAL; PRAGMA busy_timeout={timeout};
+                         CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"
+                    ))
+                    .await
+                    .unwrap();
+                    for i in 1..=4 {
+                        conn.query(&format!("INSERT INTO t(v) VALUES('warm-{i}')"))
+                            .await
+                            .unwrap();
+                    }
+                    let sql = "INSERT INTO t(v) VALUES('once')";
+                    assert!(
+                        conn.try_match_direct_simple_insert_mru_raw_sql(sql, &mut smallvec::SmallVec::new())
+                            .is_some()
+                    );
+                    let before = conn.last_pager_commit_seq.get().unwrap();
+                    conn.fail_autocommit_commit_once.set(true);
+                    let result = if query {
+                        conn.query(sql).await.map(|_| ())
+                    } else {
+                        conn.execute(sql).await.map(|_| ())
+                    };
+                    assert!(!conn.fail_autocommit_commit_once.get());
+                    assert!(conn.autocommit_conflict_retry_boundary());
+                    assert!(conn.concurrent_session_id.borrow().is_none());
+                    let stock = rusqlite::Connection::open(&path).unwrap();
+                    let actual: (i64, i64) = stock
+                        .query_row("SELECT count(*),sum(v='once') FROM t", [], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .unwrap();
+                    if timeout == 0 {
+                        assert!(matches!(result, Err(FrankenError::Busy)), "query={query} {result:?}");
+                        assert_eq!(actual, (4, 0));
+                        assert_eq!(conn.last_pager_commit_seq.get(), Some(before));
+                    } else {
+                        result.unwrap();
+                        assert_eq!(actual, (5, 1));
+                        assert_eq!(conn.last_pager_commit_seq.get(), Some(before.next()));
+                    }
+                    let applied = i64::from(timeout != 0);
+                    assert_eq!(
+                        conn.query_row("SELECT changes(),total_changes(),last_insert_rowid()")
+                            .await
+                            .unwrap()
+                            .values(),
+                        [applied, 4 + applied, 5].map(SqliteValue::Integer)
+                    );
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn autocommit_retry_accounts_for_trigger_changes_once() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            for timeout in [2000, 0] {
+                let path = dir.path().join(format!("trigger-{timeout}.db"));
+                let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+                conn.execute_batch(&format!(
+                    "PRAGMA journal_mode=WAL; PRAGMA busy_timeout={timeout};
+                     CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+                     CREATE TABLE log(id INTEGER PRIMARY KEY, v TEXT);
+                     INSERT INTO t(v) VALUES('a'),('b');
+                     CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN
+                         INSERT INTO log(v) VALUES(new.v);
+                     END;"
+                ))
+                .await
+                .unwrap();
+                let stmt = conn.prepare("INSERT INTO t(v) VALUES('once')").await.unwrap();
+                conn.fail_autocommit_commit_once.set(true);
+                let result = stmt.execute().await;
+                assert!(!conn.fail_autocommit_commit_once.get());
+                if timeout == 0 {
+                    assert!(matches!(result, Err(FrankenError::Busy)), "{result:?}");
+                } else {
+                    assert_eq!(result.unwrap(), 1);
+                }
+                let stock = rusqlite::Connection::open(&path).unwrap();
+                let counts: (i64, i64) = stock
+                    .query_row("SELECT count(*),(SELECT count(*) FROM log) FROM t", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .unwrap();
+                let applied = i64::from(timeout != 0);
+                assert_eq!(counts, (2 + applied, applied));
+                // SQLite counts trigger changes on a failed commit but discards
+                // the outer statement's change. A hidden attempt counts neither.
+                assert_eq!(
+                    conn.query_row("SELECT changes(),total_changes(),last_insert_rowid()")
+                        .await
+                        .unwrap()
+                        .values(),
+                    [applied, 3 + applied, 3].map(SqliteValue::Integer)
+                );
+            }
+        });
+    }
+
+    #[cfg(feature = "native")]
+    fn check_prepared_trace_peer_index(sql: &str, binding: SqliteValue, indexed: bool) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        asupersync::test_utils::run_test(|| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("trace-peer.db");
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO t VALUES(1,'old')",
+            )
+            .await
+            .unwrap();
+            if indexed {
+                conn.execute("CREATE INDEX t_old ON t(id,v)").await.unwrap();
+            }
+            let stmt = conn.prepare(sql).await.unwrap();
+            if sql.starts_with("INSERT") {
+                assert_eq!(
+                    stmt.precompiled_dml().unwrap().direct_simple_insert.is_some(),
+                    !indexed
+                );
+            }
+            let prior = conn.total_change_count();
+            let traces = Arc::new(AtomicUsize::new(0));
+            let callbacks = Arc::clone(&traces);
+            let peer_path = path.clone();
+            conn.trace_v2(
+                super::TraceMask::STMT,
+                Some(Arc::new(move |event| {
+                    if matches!(event, super::TraceEvent::Statement { .. })
+                        && callbacks.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        // Exactly between entry validation and actual writer begin.
+                        let peer_path = peer_path.clone();
+                        std::thread::spawn(move || {
+                            asupersync::test_utils::run_test(|| async {
+                                let peer = Connection::open(peer_path.to_str().unwrap())
+                                    .await
+                                    .unwrap();
+                                peer.execute("CREATE INDEX t_v ON t(v)").await.unwrap();
+                                peer.close().await.unwrap();
+                            });
+                        })
+                        .join()
+                        .unwrap();
+                    }
+                })),
+            );
+            let result = if sql.ends_with("RETURNING id") {
+                stmt.query_with_params(&[binding]).await.map(|rows| {
+                    assert_eq!(rows.len(), 1, "{sql}");
+                    assert!(matches!(rows[0].values(), [SqliteValue::Integer(1)]));
+                    rows.len()
+                })
+            } else {
+                stmt.execute_with_params(&[binding]).await
+            };
+            conn.trace_v2(super::TraceMask::STMT, None);
+            assert!(traces.load(Ordering::SeqCst) > 0, "{sql}");
+            assert_eq!(result.unwrap(), 1);
+            assert!(conn.autocommit_conflict_retry_boundary());
+            assert_eq!(conn.total_change_count(), prior + 1);
+            drop(stmt);
+            conn.close().await.unwrap();
+            let stock = rusqlite::Connection::open(path).unwrap();
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok", "{sql}, indexed={indexed}");
+            let expected = if sql.starts_with("DELETE") {
+                Vec::new()
+            } else if sql.starts_with("UPDATE") {
+                vec![(1, "one".to_owned())]
+            } else {
+                vec![(1, "old".to_owned()), (2, "one".to_owned())]
+            };
+            for source in ["NOT INDEXED", "INDEXED BY t_v"] {
+                let rows = stock
+                    .prepare(&format!("SELECT id,v FROM t {source} ORDER BY id"))
+                    .unwrap()
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(rows, expected, "{sql}, {source}, indexed={indexed}");
+            }
+        });
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_dml_trace_peer_index_insert() {
+        for indexed in [false, true] {
+            check_prepared_trace_peer_index(
+                "INSERT INTO t(v) VALUES(?1)",
+                SqliteValue::Text("one".into()),
+                indexed,
+            );
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_dml_trace_peer_index_update_delete() {
+        check_prepared_trace_peer_index(
+            "UPDATE t SET v=?1 WHERE id=1",
+            SqliteValue::Text("one".into()),
+            false,
+        );
+        check_prepared_trace_peer_index(
+            "DELETE FROM t WHERE id=?1",
+            SqliteValue::Integer(1),
+            false,
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_dml_trace_peer_index_returning_update() {
+        check_prepared_trace_peer_index(
+            "UPDATE t SET v=?1 WHERE id=1 RETURNING id",
+            SqliteValue::Text("one".into()),
+            false,
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_dml_trace_peer_index_returning_delete() {
+        check_prepared_trace_peer_index(
+            "DELETE FROM t WHERE id=?1 RETURNING id",
+            SqliteValue::Integer(1),
+            false,
+        );
     }
 
     #[test]
