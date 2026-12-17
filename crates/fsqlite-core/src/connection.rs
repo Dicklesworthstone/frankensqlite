@@ -10207,10 +10207,10 @@ enum PreparedQueryFastPath {
     },
     SimpleLimitedScalarRowidSubquery {
         outer_root_page: i32,
-        outer_column_index: usize,
+        outer_source: PreparedMemValueSource,
         outer_fk_column_index: usize,
         inner_root_page: i32,
-        inner_result_column_index: usize,
+        inner_source: PreparedMemValueSource,
         limit: usize,
     },
     SimpleCountStar {
@@ -45415,12 +45415,18 @@ impl Connection {
             )),
             PreparedQueryFastPath::SimpleLimitedScalarRowidSubquery {
                 outer_root_page,
-                outer_column_index,
+                outer_source,
                 outer_fk_column_index,
                 inner_root_page,
-                inner_result_column_index,
+                inner_source,
                 limit,
             } => {
+                // A missing column can be an ALTER-added default. Let the
+                // full program read it rather than manufacturing a NULL.
+                let project = |source, rowid, values: &[SqliteValue]| match source {
+                    PreparedMemValueSource::Rowid => Some(SqliteValue::Integer(rowid)),
+                    PreparedMemValueSource::Column(idx) => values.get(idx).cloned(),
+                };
                 let rows = {
                     let db = self.db.borrow();
                     let Some(outer_table) = db.get_table(outer_root_page) else {
@@ -45429,21 +45435,26 @@ impl Connection {
                     let Some(inner_table) = db.get_table(inner_root_page) else {
                         return Ok(None);
                     };
-                    let mut rows = Vec::with_capacity(limit);
-                    for (_, outer_values) in outer_table.iter_rows().take(limit) {
-                        let outer_value = outer_values
-                            .get(outer_column_index)
-                            .cloned()
-                            .unwrap_or(SqliteValue::Null);
+                    let mut rows = Vec::with_capacity(limit.min(outer_table.row_count()));
+                    for (rowid, outer_values) in outer_table.iter_rows().take(limit) {
+                        let Some(outer_value) = project(outer_source, rowid, outer_values) else {
+                            return Ok(None);
+                        };
                         let subquery_value = match outer_values.get(outer_fk_column_index) {
-                            Some(SqliteValue::Integer(inner_rowid)) => inner_table
-                                .row_values_by_rowid(*inner_rowid)
-                                .and_then(|inner_values| {
-                                    inner_values.get(inner_result_column_index)
-                                })
-                                .cloned()
-                                .unwrap_or(SqliteValue::Null),
-                            _ => SqliteValue::Null,
+                            Some(SqliteValue::Integer(key)) => {
+                                if let Some(values) = inner_table.row_values_by_rowid(*key) {
+                                    let Some(value) = project(inner_source, *key, values) else {
+                                        return Ok(None);
+                                    };
+                                    value
+                                } else {
+                                    SqliteValue::Null
+                                }
+                            }
+                            Some(SqliteValue::Null) => SqliteValue::Null,
+                            // The rowid comparison can coerce TEXT and REAL.
+                            // No row has escaped, so the VM can run it intact.
+                            _ => return Ok(None),
                         };
                         rows.push(Row {
                             values: vec![outer_value, subquery_value],
@@ -67887,6 +67898,11 @@ impl Connection {
                     .iter()
                     .find(|candidate| candidate.name.eq_ignore_ascii_case(&name.name))?;
                 let probe_label = alias.as_deref().unwrap_or(&name.name);
+                // A qualifier shared by both scans binds to the innermost
+                // table. It cannot establish a correlation to this index.
+                if probe_label.eq_ignore_ascii_case(table_label) {
+                    return None;
+                }
                 let probe_rowid_alias_name = select_table_rowid_alias_name(
                     probe_table,
                     rowid_alias_columns
@@ -69299,7 +69315,6 @@ impl Connection {
         if !matches!(distinct, Distinctness::All)
             || select.with.is_some()
             || !select.body.compounds.is_empty()
-            || !select.order_by.is_empty()
             || where_clause.is_some()
             || !group_by.is_empty()
             || having.is_some()
@@ -69318,7 +69333,7 @@ impl Connection {
 
         let [
             ResultColumn::Expr {
-                expr: Expr::Column(outer_result_col, _),
+                expr: outer_result @ Expr::Column(outer_result_col, _),
                 ..
             },
             ResultColumn::Expr {
@@ -69348,14 +69363,19 @@ impl Connection {
             .iter()
             .find(|table| table.name.eq_ignore_ascii_case(&outer_name.name))?;
         let outer_label = outer_alias.as_deref().unwrap_or(&outer_name.name);
-        if outer_result_col
-            .table
-            .as_deref()
-            .is_some_and(|table| !table.eq_ignore_ascii_case(outer_label))
-        {
+        let plain_table = |table: &TableSchema| {
+            !table.without_rowid
+                && table.root_page > 1
+                && table.columns.iter().all(|column| column.generated_expr.is_none())
+                && !self
+                    .temp_table_names
+                    .borrow()
+                    .contains(&table.name.to_ascii_lowercase())
+                && !self.has_live_vtab_instance(&table.name)
+        };
+        if outer_result_col.schema.is_some() || !plain_table(outer_table) {
             return None;
         }
-        let outer_column_index = outer_table.column_index(&outer_result_col.column)?;
 
         let rowid_alias_columns = self.rowid_alias_columns.borrow();
         let outer_rowid_alias_name = select_table_rowid_alias_name(
@@ -69364,6 +69384,23 @@ impl Connection {
                 .get(&outer_table.name.to_ascii_lowercase())
                 .copied(),
         );
+        let outer_source = select_table_value_source(
+            outer_table, outer_label, outer_result, outer_rowid_alias_name,
+        )?;
+        // MemTable maintains ascending signed rowids. A bare ORDER BY
+        // name can resolve to a result alias, so require a qualified key.
+        match select.order_by.as_slice() {
+            [] => {}
+            [term] if term.direction != Some(SortDirection::Desc)
+                && term.nulls.is_none()
+                && matches!(&term.expr, Expr::Column(key, _)
+                    if key.schema.is_none()
+                        && key.table.is_some()
+                        && column_ref_matches_table_rowid(
+                            key, outer_table, outer_label, outer_rowid_alias_name,
+                        )) => {}
+            _ => return None,
+        }
 
         let SelectCore::Select {
             distinct: inner_distinct,
@@ -69393,7 +69430,7 @@ impl Connection {
 
         let [
             ResultColumn::Expr {
-                expr: Expr::Column(inner_result_col, _),
+                expr: inner_result @ Expr::Column(inner_result_col, _),
                 ..
             },
         ] = inner_columns.as_slice()
@@ -69419,20 +69456,21 @@ impl Connection {
             .iter()
             .find(|table| table.name.eq_ignore_ascii_case(&inner_name.name))?;
         let inner_label = inner_alias.as_deref().unwrap_or(&inner_name.name);
-        if inner_result_col
-            .table
-            .as_deref()
-            .is_some_and(|table| !table.eq_ignore_ascii_case(inner_label))
+        if inner_result_col.schema.is_some()
+            || !plain_table(inner_table)
+            || inner_label.eq_ignore_ascii_case(outer_label)
         {
             return None;
         }
-        let inner_result_column_index = inner_table.column_index(&inner_result_col.column)?;
         let inner_rowid_alias_name = select_table_rowid_alias_name(
             inner_table,
             rowid_alias_columns
                 .get(&inner_table.name.to_ascii_lowercase())
                 .copied(),
         );
+        let inner_source = select_table_value_source(
+            inner_table, inner_label, inner_result, inner_rowid_alias_name,
+        )?;
 
         let Expr::BinaryOp {
             left, op, right, ..
@@ -69443,51 +69481,47 @@ impl Connection {
         if *op != BinaryOp::Eq {
             return None;
         }
-        let outer_fk_col = match (left.as_ref(), right.as_ref()) {
-            (Expr::Column(inner_col, _), Expr::Column(outer_col, _))
-                if column_ref_matches_table_rowid(
-                    inner_col,
-                    inner_table,
-                    inner_label,
-                    inner_rowid_alias_name,
-                ) && outer_col
-                    .table
-                    .as_deref()
-                    .is_none_or(|table| table.eq_ignore_ascii_case(outer_label)) =>
-            {
-                outer_col
-            }
-            (Expr::Column(outer_col, _), Expr::Column(inner_col, _))
-                if column_ref_matches_table_rowid(
-                    inner_col,
-                    inner_table,
-                    inner_label,
-                    inner_rowid_alias_name,
-                ) && outer_col
-                    .table
-                    .as_deref()
-                    .is_none_or(|table| table.eq_ignore_ascii_case(outer_label)) =>
-            {
-                outer_col
-            }
+        let (Expr::Column(lhs, _), Expr::Column(rhs, _)) = (left.as_ref(), right.as_ref()) else {
+            return None;
+        };
+        let inner_key = |col: &ColumnRef| {
+            col.schema.is_none()
+                && column_ref_matches_table_rowid(
+                    col, inner_table, inner_label, inner_rowid_alias_name,
+                )
+        };
+        let outer_fk_col = match (inner_key(lhs), inner_key(rhs)) {
+            (true, false) => rhs,
+            (false, true) => lhs,
             _ => return None,
         };
-        if column_ref_matches_table_rowid(
-            outer_fk_col,
-            outer_table,
-            outer_label,
-            outer_rowid_alias_name,
-        ) {
+        // Unqualified names resolve in the inner query first. Such an
+        // equality can be uncorrelated even when both schemas have the key.
+        if outer_fk_col.schema.is_some()
+            || outer_fk_col
+                .table
+                .as_deref()
+                .is_some_and(|name| !name.eq_ignore_ascii_case(outer_label))
+            || (outer_fk_col.table.is_none()
+                && (inner_table.column_index(&outer_fk_col.column).is_some()
+                    || table_exposes_hidden_rowid_alias(inner_table, &outer_fk_col.column)))
+            || column_ref_matches_table_rowid(
+                outer_fk_col,
+                outer_table,
+                outer_label,
+                outer_rowid_alias_name,
+            )
+        {
             return None;
         }
         let outer_fk_column_index = outer_table.column_index(&outer_fk_col.column)?;
 
         Some(PreparedQueryFastPath::SimpleLimitedScalarRowidSubquery {
             outer_root_page: outer_table.root_page,
-            outer_column_index,
+            outer_source,
             outer_fk_column_index,
             inner_root_page: inner_table.root_page,
-            inner_result_column_index,
+            inner_source,
             limit,
         })
     }
@@ -234143,6 +234177,37 @@ mod tests {
     }
 
     #[test]
+    fn scalar_lookup_reads_omitted_defaults_after_reopen() {
+        use super::join_keyset_stream_tests::{stock_rows, values_of};
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scalar-defaults.db");
+            let setup = "CREATE TABLE child(id INTEGER PRIMARY KEY, fk INTEGER);
+                         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                         INSERT INTO child VALUES(1,2),(3,4),(5,9);
+                         INSERT INTO parent VALUES(2),(4);
+                         ALTER TABLE child ADD COLUMN name TEXT DEFAULT 1.50;
+                         ALTER TABLE parent ADD COLUMN label TEXT DEFAULT -1e2;
+                         INSERT INTO child VALUES(8,7,NULL);
+                         INSERT INTO parent VALUES(7,NULL)";
+            let stock = rusqlite::Connection::open(&path).unwrap();
+            stock.execute_batch(setup).unwrap();
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            for order in ["", "ORDER BY c.id"] {
+                let sql = format!(
+                    "SELECT c.name, (SELECT p.label FROM parent p WHERE p.id=c.fk)
+                     FROM child c {order} LIMIT 10"
+                );
+                let stmt = conn.prepare(&sql).await.unwrap();
+                let expected = stock_rows(&stock, &sql, []);
+                assert_eq!(values_of(&stmt.query().await.unwrap()), expected, "{sql}");
+                assert_eq!(values_of(&conn.query(&sql).await.unwrap()), expected, "{sql}");
+            }
+        });
+    }
+
+    #[test]
     fn scalar_lookup_orders_by_the_real_outer_rowid_and_limits_actual_rows() {
         use super::join_keyset_stream_tests::{stock_rows, values_of};
 
@@ -237021,6 +237086,43 @@ mod tests {
                     assert_eq!(actual.values(), expected[0], "prepared {sql}, bound={bound}");
                     let direct = conn.query_row_with_params(&sql, &params).await.unwrap();
                     assert_eq!(direct.values(), expected[0], "SQL {sql}, bound={bound}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn prepared_count_indexed_exists_respects_inner_qualifier_shadowing() {
+        use super::join_keyset_stream_tests::stock_rows;
+
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let setup = "CREATE TABLE t(k INTEGER);
+                         CREATE INDEX t_k ON t(k);
+                         CREATE TABLE probe(id INTEGER PRIMARY KEY, k INTEGER);
+                         INSERT INTO t VALUES(1),(0),(NULL);
+                         INSERT INTO probe VALUES(1,99)";
+            conn.execute_batch(setup).await.unwrap();
+            stock.execute_batch(setup).unwrap();
+            for predicate in ["x.id = x.k", "X.k = x.id"] {
+                let sql = format!(
+                    "SELECT count(*) FROM t AS x WHERE EXISTS(
+                         SELECT 1 FROM probe AS X WHERE {predicate} AND x.id<=?1)"
+                );
+                let stmt = conn.prepare(&sql).await.unwrap();
+                for k in [99, 1] {
+                    let update = format!("UPDATE probe SET k={k}");
+                    conn.execute(&update).await.unwrap();
+                    stock.execute_batch(&update).unwrap();
+                    for bound in [0, 2] {
+                        let params = [SqliteValue::Integer(bound)];
+                        let expected = stock_rows(&stock, &sql, [bound]);
+                        let actual = stmt.query_row_with_params(&params).await.unwrap();
+                        assert_eq!(actual.values(), expected[0], "prepared {sql}, k={k}, bound={bound}");
+                        let direct = conn.query_row_with_params(&sql, &params).await.unwrap();
+                        assert_eq!(direct.values(), expected[0], "SQL {sql}, k={k}, bound={bound}");
+                    }
                 }
             }
         });
