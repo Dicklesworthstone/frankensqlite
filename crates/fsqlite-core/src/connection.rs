@@ -18852,6 +18852,10 @@ pub struct Connection {
     /// Temporary escape hatch for execution paths whose compiled programs must
     /// not be cached globally, such as CTE temp-table runs with dynamic root pages.
     bypass_compiled_cache: Cell<bool>,
+    /// True while `prepare()` runs its pre-compile subquery rewrite pass so
+    /// grouped ordered-`DISTINCT` function `IN` subqueries stay deferred until
+    /// execution instead of invoking UDFs or baking stale RHS sets at prepare time.
+    defer_grouped_ordered_distinct_in_rewrite: Cell<bool>,
     /// bd-2fong: true while the subquery rewrite pass descends into a position
     /// that legitimately accepts a row value (row-value comparison operand,
     /// vector-IN left-hand side). Outside such positions a multi-column
@@ -20960,6 +20964,7 @@ impl Connection {
             rendered_statements: RefCell::new(RenderedStatements::default()),
             literal_params_sql_scratch: RefCell::new(String::new()),
             bypass_compiled_cache: Cell::new(false),
+            defer_grouped_ordered_distinct_in_rewrite: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
             returning_first_row_columns: RefCell::new(None),
             returning_fold_spared_target: RefCell::new(None),
@@ -21797,6 +21802,7 @@ impl Connection {
             rendered_statements: RefCell::new(RenderedStatements::default()),
             literal_params_sql_scratch: RefCell::new(String::new()),
             bypass_compiled_cache: Cell::new(false),
+            defer_grouped_ordered_distinct_in_rewrite: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
             returning_first_row_columns: RefCell::new(None),
             returning_fold_spared_target: RefCell::new(None),
@@ -37996,9 +38002,14 @@ impl Connection {
                     FSQLITE_REWRITE_CALLS.fetch_add(1, AtomicOrdering::Relaxed);
                 }
                 let start = profile_enabled.then(Instant::now);
+                let _defer_grouped_in_guard = BoolCellRestoreGuard::new(
+                    &self.defer_grouped_ordered_distinct_in_rewrite,
+                    true,
+                );
                 let rewrite_result = self
                     .rewrite_subquery_statement(statement_snapshot.as_ref(), None)
                     .await;
+                drop(_defer_grouped_in_guard);
                 if let Some(start) = start {
                     FSQLITE_REWRITE_TIME_NS.fetch_add(
                         u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -55546,6 +55557,11 @@ impl Connection {
                     }
                     // Direct and prepared reads use the same grouped-output
                     // eligibility check before evaluating HAVING in bytecode.
+                    // When DISTINCT is present, LIMIT/OFFSET must apply only
+                    // after deduplication, never before.
+                    if distinct {
+                        bound.limit = None;
+                    }
                     let substrate_rows = boxed_future(|| {
                         self.try_execute_group_by_storage_substrate(
                             cx,
@@ -55562,6 +55578,7 @@ impl Connection {
                                 &distinct_collations,
                                 &distinct_coll_snap,
                             );
+                            apply_resolved_expression_limit(&mut rows, resolved_limit);
                         }
                         return Ok(rows);
                     }
@@ -117961,6 +117978,9 @@ impl Connection {
         let mut result_group_indices = Vec::with_capacity(groups.len());
         let mut result_extrema = Vec::new();
         for (group_index, (_key, group_rows)) in groups.iter().enumerate() {
+            if self.root_cx.is_cancel_requested() {
+                return Err(FrankenError::Abort);
+            }
             if group_row_limit.is_some_and(|limit| result.len() >= limit) {
                 break;
             }
@@ -125179,6 +125199,7 @@ impl Connection {
                 having_expr,
                 &select.order_by,
                 &expanded_columns,
+                effective_label,
                 &group_collations,
             )
         };
@@ -125187,6 +125208,9 @@ impl Connection {
         // Queries with WHERE must fall through to the VDBE path which compiles
         // and applies the WHERE predicate correctly.
         if !has_where && let Some(simple_streaming_outputs) = simple_streaming_outputs.as_ref() {
+            if self.root_cx.is_cancel_requested() {
+                return Err(FrankenError::Abort);
+            }
             if hot_path_profile_enabled() {
                 FSQLITE_GROUP_BY_STREAMING_FAST_PATH_HITS.fetch_add(1, AtomicOrdering::Relaxed);
             }
@@ -125201,13 +125225,18 @@ impl Connection {
                     streaming_window,
                 )?
             {
+                if is_distinct_select(select) {
+                    let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+                    dedup_rows_collated(&mut result, &result_col_collations, &coll_snap);
+                }
                 if !select.order_by.is_empty() {
-                    sort_rows_by_order_terms(
+                    sort_rows_by_order_terms_with_table(
                         &mut result,
                         &select.order_by,
                         &expanded_columns,
                         &result_col_collations,
                         self.collation_registry.as_ref(),
+                        Some(effective_label),
                     )?;
                 }
                 if let Some(ref limit_clause) = select.limit {
@@ -125239,6 +125268,9 @@ impl Connection {
         let is_implicit_aggregation = group_by_exprs.is_empty();
 
         if let Some(simple_streaming_outputs) = simple_streaming_outputs {
+            if self.root_cx.is_cancel_requested() {
+                return Err(FrankenError::Abort);
+            }
             let (mut result, mut offset_left) = execute_simple_streaming_group_by_select(
                 raw_rows,
                 &group_by_exprs,
@@ -125246,13 +125278,18 @@ impl Connection {
                 &col_map,
                 streaming_window,
             )?;
+            if is_distinct_select(select) {
+                let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+                dedup_rows_collated(&mut result, &result_col_collations, &coll_snap);
+            }
             if !select.order_by.is_empty() {
-                sort_rows_by_order_terms(
+                sort_rows_by_order_terms_with_table(
                     &mut result,
                     &select.order_by,
                     &expanded_columns,
                     &result_col_collations,
                     self.collation_registry.as_ref(),
+                    Some(effective_label),
                 )?;
             }
             if let Some(ref limit_clause) = select.limit {
@@ -125269,6 +125306,9 @@ impl Connection {
         let mut keyed_rows: Vec<(Vec<SqliteValue>, Vec<SqliteValue>)> =
             Vec::with_capacity(raw_rows.len());
         for row in raw_rows {
+            if self.root_cx.is_cancel_requested() {
+                return Err(FrankenError::Abort);
+            }
             let mut key = Vec::with_capacity(group_by_exprs.len());
             for expr in &group_by_exprs {
                 key.push(if keys_have_subqueries {
@@ -125348,6 +125388,9 @@ impl Connection {
         let mut result_group_indices = Vec::with_capacity(groups.len());
         let mut result_extrema = Vec::new();
         for (group_index, (_key, group_rows)) in groups.iter().enumerate() {
+            if self.root_cx.is_cancel_requested() {
+                return Err(FrankenError::Abort);
+            }
             if group_row_limit.is_some_and(|limit| result.len() >= limit) {
                 break;
             }
@@ -125880,29 +125923,40 @@ impl Connection {
             }
         }
 
-        // Post-process: ORDER BY (with support for expressions not in SELECT).
+        // Post-process: DISTINCT (when ORDER BY relies solely on carried
+        // projected values) and ORDER BY (with support for expressions not in SELECT).
         if !select.order_by.is_empty() {
             let extra_order_terms: Vec<(usize, &Expr)> = select
                 .order_by
                 .iter()
                 .enumerate()
-                .filter(|(_, term)| resolve_order_term_idx(&term.expr, &expanded_columns).is_none())
+                .filter(|(_, term)| {
+                    resolve_order_term_idx_for_table(&term.expr, &expanded_columns, effective_label)
+                        .is_none()
+                })
                 .map(|(i, term)| (i, &term.expr))
                 .collect();
 
             if extra_order_terms.is_empty() {
-                sort_rows_by_order_terms(
+                if is_distinct_select(select) {
+                    dedup_rows_collated(&mut result, &result_col_collations, &coll_snap);
+                }
+                sort_rows_by_order_terms_with_table(
                     &mut result,
                     &select.order_by,
                     &expanded_columns,
                     &result_col_collations,
                     self.collation_registry.as_ref(),
+                    Some(effective_label),
                 )?;
             } else {
                 // The result-to-group map was captured when HAVING ran. Reuse
                 // it instead of evaluating HAVING a second time while adding
                 // hidden ORDER BY keys.
                 for (result_index, &group_index) in result_group_indices.iter().enumerate() {
+                    if self.root_cx.is_cancel_requested() {
+                        return Err(FrankenError::Abort);
+                    }
                     let group_rows = &groups[group_index].1;
                     let extremum = result_extrema.get(result_index);
                     let cached = minmax_bare_tracking.as_ref().zip(extremum.map(|(_, value)| value));
@@ -125965,12 +126019,13 @@ impl Connection {
                         .iter()
                         .map(|(_, expr)| expr_effective_collation_for_table(expr, &table_schema)),
                 );
-                sort_rows_by_order_terms(
+                sort_rows_by_order_terms_with_table(
                     &mut result,
                     &select.order_by,
                     &ext_columns,
                     &ext_collations,
                     self.collation_registry.as_ref(),
+                    Some(effective_label),
                 )?;
 
                 for row in &mut result {
@@ -165573,12 +165628,78 @@ fn in_subquery_has_ordered_distinct_function_fallback_hazard(sub: &SelectStateme
         if !joins.is_empty() {
             return false;
         }
-        planner_directive_expression_matches_index_key(
-            &term.expr,
-            expr,
-            &name.name,
-            alias.as_deref(),
-        )
+        let effective_label = alias.as_deref().unwrap_or(&name.name);
+        resolve_order_term_idx_for_table(&term.expr, columns, effective_label).is_some()
+    })
+}
+
+/// Whether a grouped `SELECT DISTINCT <fn-expr>` IN subquery executes on the
+/// single-table grouped lane with every `ORDER BY` term resolving to the
+/// carried projected value (no re-evaluation, DISTINCT before ORDER BY before
+/// LIMIT/OFFSET).
+///
+/// Shapes that still depend on JOINs, CTEs, compounds, windows, derived tables,
+/// views, virtual tables, correlated outer references, or extra non-projected
+/// `ORDER BY` expressions keep failing closed via the ordered DISTINCT fallback
+/// hazard check.
+fn grouped_in_subquery_preserves_ordered_distinct_projection(
+    sub: &SelectStatement,
+    conn: &Connection,
+) -> bool {
+    if sub.with.is_some()
+        || !sub.body.compounds.is_empty()
+        || sub.order_by.is_empty()
+        || has_window_functions(sub)
+        || subquery_references_view(sub, conn)
+        || subquery_references_sqlite_schema(sub, conn)
+        || conn.has_primary_live_vtab_source(sub)
+        || is_correlated_subquery_with_schema(sub, &conn.schema.borrow())
+        || select_has_correlated_join_subquery(sub)
+        || conn.select_correlated_exists_where_requires_fallback(sub)
+        || in_subquery_has_forbidden_outer_reference_position(sub, conn)
+    {
+        return false;
+    }
+
+    let SelectCore::Select {
+        distinct,
+        columns,
+        from: Some(from),
+        group_by,
+        windows,
+        ..
+    } = &sub.body.select
+    else {
+        return false;
+    };
+    if *distinct != Distinctness::Distinct
+        || group_by.is_empty()
+        || !windows.is_empty()
+        || !from.joins.is_empty()
+    {
+        return false;
+    }
+    let [ResultColumn::Expr { .. }] = columns.as_slice() else {
+        return false;
+    };
+    let TableOrSubquery::Table {
+        name,
+        alias,
+        index_hint: None,
+        time_travel: None,
+    } = &from.source
+    else {
+        return false;
+    };
+    if name.schema.as_deref().is_some_and(|schema| {
+        !schema.eq_ignore_ascii_case("main") && !schema.eq_ignore_ascii_case("temp")
+    }) {
+        return false;
+    }
+
+    let effective_label = alias.as_deref().unwrap_or(&name.name);
+    sub.order_by.iter().all(|term| {
+        resolve_order_term_idx_for_table(&term.expr, columns, effective_label) == Some(0)
     })
 }
 
@@ -165592,6 +165713,7 @@ fn select_has_ordered_distinct_function_in_fallback_hazard(
             SubqueryExprRef::In(subquery)
                 if in_subquery_has_ordered_distinct_function_fallback_hazard(subquery)
                     && !in_subquery_supported_by_vdbe(subquery, conn)
+                    && !grouped_in_subquery_preserves_ordered_distinct_projection(subquery, conn)
         )
     }
 
@@ -171286,6 +171408,12 @@ fn rewrite_in_expr<'a>(
                     // subquery itself, so keep it intact for the semantic path.
                     let lhs_is_vector_subquery = matches!(inner.as_ref(), Expr::Subquery(_, _))
                         && conn.in_lhs_column_count(inner) > 1;
+                    let grouped_ordered_distinct_safe =
+                        grouped_in_subquery_preserves_ordered_distinct_projection(sub, conn);
+                    let defer_grouped_ordered_distinct = conn
+                        .defer_grouped_ordered_distinct_in_rewrite
+                        .get()
+                        && grouped_ordered_distinct_safe;
                     let should_eager_rewrite = !is_correlated
                         && !lhs_is_vector_subquery
                         // bd-j9tg3: a first-row RETURNING fold leaves a
@@ -171296,12 +171424,14 @@ fn rewrite_in_expr<'a>(
                                 && !conn.skip_statement_memdb_refresh.get()))
                         // frankensim-kl17o: parameter-dependent IN subqueries must
                         // not be materialized without bindings (see the Exists arm).
-                        && !(params.is_none() && select_contains_any_placeholder(sub));
+                        && !(params.is_none() && select_contains_any_placeholder(sub))
+                        && !defer_grouped_ordered_distinct;
                     preserve_native_scalar_operand = vdbe_supported
                         && !should_eager_rewrite
                         && scalar_in_operand_supported_by_complex_vdbe(inner, sub, conn);
                     if in_subquery_has_ordered_distinct_function_fallback_hazard(sub)
                         && (!vdbe_supported || should_eager_rewrite)
+                        && !grouped_ordered_distinct_safe
                     {
                         return Err(FrankenError::NotImplemented(
                             "ordered DISTINCT function projection in an IN subquery requires \
@@ -174290,13 +174420,14 @@ fn build_simple_streaming_group_by_outputs(
     having_expr: Option<&Expr>,
     order_by: &[OrderingTerm],
     expanded_columns: &[ResultColumn],
+    table_label: &str,
     group_collations: &[Option<String>],
 ) -> Option<Vec<SimpleStreamingGroupByOutput>> {
     if having_expr.is_some()
         || group_collations.iter().any(Option::is_some)
-        || order_by
-            .iter()
-            .any(|term| resolve_order_term_idx(&term.expr, expanded_columns).is_none())
+        || order_by.iter().any(|term| {
+            resolve_order_term_idx_for_table(&term.expr, expanded_columns, table_label).is_none()
+        })
     {
         return None;
     }
@@ -186502,6 +186633,48 @@ fn resolve_order_term_idx(expr: &Expr, columns: &[ResultColumn]) -> Option<usize
     })
 }
 
+fn exprs_match_for_single_table(a: &Expr, b: &Expr, table_label: &str) -> bool {
+    if exprs_match(a, b) {
+        return true;
+    }
+    let mut normalized_a = a.clone();
+    let mut normalized_b = b.clone();
+    planner_normalize_expression_index_columns(&mut normalized_a, table_label, None)
+        && planner_normalize_expression_index_columns(&mut normalized_b, table_label, None)
+        && exprs_match(&normalized_a, &normalized_b)
+}
+
+/// Resolve an ORDER BY expression to a column index in `columns`, allowing
+/// single-table qualifier normalization (e.g. `abs(t.y)` matching projected
+/// `abs(y)`) without reclassifying out-of-range integer ordinals.
+fn resolve_order_term_idx_for_table(
+    expr: &Expr,
+    columns: &[ResultColumn],
+    table_label: &str,
+) -> Option<usize> {
+    let base_expr = strip_collate_wrappers(expr);
+    if connection_order_by_integer_ordinal(base_expr).is_some() {
+        return resolve_order_term_idx(expr, columns);
+    }
+    if let Some(found) = resolve_order_term_idx(expr, columns) {
+        return Some(found);
+    }
+    if let Some(index) = columns.iter().position(|column| match column {
+        ResultColumn::Expr {
+            expr: output_expr, ..
+        } => exprs_match_for_single_table(expr, output_expr, table_label),
+        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+    }) {
+        return Some(index);
+    }
+    columns.iter().position(|column| match column {
+        ResultColumn::Expr {
+            expr: output_expr, ..
+        } => exprs_match_for_single_table(base_expr, output_expr, table_label),
+        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+    })
+}
+
 /// Resolve SQLite's signed integer ORDER BY ordinal syntax.
 ///
 /// Keeping this check ahead of structural expression matching prevents an
@@ -186539,12 +186712,35 @@ fn sort_rows_by_order_terms(
     col_collations: &[Option<String>],
     collation_registry: &Mutex<CollationRegistry>,
 ) -> Result<()> {
+    sort_rows_by_order_terms_with_table(
+        rows,
+        order_by,
+        columns,
+        col_collations,
+        collation_registry,
+        None,
+    )
+}
+
+fn sort_rows_by_order_terms_with_table(
+    rows: &mut [Row],
+    order_by: &[OrderingTerm],
+    columns: &[ResultColumn],
+    col_collations: &[Option<String>],
+    collation_registry: &Mutex<CollationRegistry>,
+    table_label: Option<&str>,
+) -> Result<()> {
     let resolved: Vec<(usize, bool, NullsOrder, Option<String>)> = order_by
         .iter()
         .map(|term| {
-            let idx = resolve_order_term_idx(&term.expr, columns).ok_or_else(|| {
-                FrankenError::Internal("ORDER BY expression not found in SELECT list".to_owned())
-            })?;
+            let idx = table_label
+                .map_or_else(
+                    || resolve_order_term_idx(&term.expr, columns),
+                    |label| resolve_order_term_idx_for_table(&term.expr, columns, label),
+                )
+                .ok_or_else(|| {
+                    FrankenError::Internal("ORDER BY expression not found in SELECT list".to_owned())
+                })?;
             let desc = matches!(term.direction, Some(SortDirection::Desc));
             let nulls = term
                 .nulls
@@ -263708,16 +263904,56 @@ mod tests {
                 );
             }
 
-            // GROUP BY forces the generic eager fallback, which still cannot
-            // preserve the selected representative's deferred projection.
+            // Single-table GROUP BY carries the projected expression once
+            // through DISTINCT, ORDER BY (alias, ordinal, or expression), and
+            // LIMIT/OFFSET slicing (GH #554).
+            for (grouped_projected_sql, expected) in [
+                (
+                    "SELECT 1 IN (SELECT DISTINCT abs(y) AS x \
+                     FROM rhs_semantics GROUP BY y ORDER BY x LIMIT 1);",
+                    SqliteValue::Integer(1),
+                ),
+                (
+                    "SELECT 1 IN (SELECT DISTINCT abs(y) \
+                     FROM rhs_semantics GROUP BY y ORDER BY 1 LIMIT 1);",
+                    SqliteValue::Integer(1),
+                ),
+                (
+                    "SELECT 1 IN (SELECT DISTINCT abs(y) \
+                     FROM rhs_semantics GROUP BY y \
+                     ORDER BY abs(rhs_semantics.y) LIMIT 1);",
+                    SqliteValue::Integer(1),
+                ),
+                (
+                    "SELECT 1 IN (SELECT DISTINCT abs(y) \
+                     FROM rhs_semantics GROUP BY y ORDER BY 1 LIMIT 1 OFFSET 1);",
+                    SqliteValue::Integer(0),
+                ),
+            ] {
+                let direct = conn.query(grouped_projected_sql).await.unwrap();
+                assert_eq!(
+                    direct[0].values(),
+                    &[expected.clone()],
+                    "grouped ordered DISTINCT projection failed for `{grouped_projected_sql}`"
+                );
+                let prepared = conn.prepare(grouped_projected_sql).await.unwrap();
+                assert_eq!(
+                    prepared.query().await.unwrap()[0].values(),
+                    &[expected],
+                    "prepared grouped ordered DISTINCT projection failed for \
+                     `{grouped_projected_sql}`"
+                );
+            }
+
+            // Shapes whose evaluation order still cannot be preserved on the
+            // generic eager fallback (extra non-projected ORDER BY keys or
+            // joined/derived FROM sources) must continue to fail closed.
             for fallback_deferred_projection_sql in [
                 "SELECT 1 IN (SELECT DISTINCT abs(y) AS x \
-                 FROM rhs_semantics GROUP BY y ORDER BY x LIMIT 1);",
-                "SELECT 1 IN (SELECT DISTINCT abs(y) \
-                 FROM rhs_semantics GROUP BY y ORDER BY 1 LIMIT 1);",
-                "SELECT 1 IN (SELECT DISTINCT abs(y) \
-                 FROM rhs_semantics GROUP BY y \
-                 ORDER BY abs(rhs_semantics.y) LIMIT 1);",
+                 FROM rhs_semantics GROUP BY y ORDER BY x, y LIMIT 1);",
+                "SELECT 1 IN (SELECT DISTINCT abs(a.y) AS x \
+                 FROM rhs_semantics AS a JOIN rhs_semantics AS b ON a.y = b.y \
+                 GROUP BY a.y ORDER BY x LIMIT 1);",
             ] {
                 let direct_error = conn
                     .query(fallback_deferred_projection_sql)
