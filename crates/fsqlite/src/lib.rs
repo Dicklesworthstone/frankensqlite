@@ -1077,11 +1077,22 @@ mod tests {
             .expect("Unix database has a stable identity");
         assert_ne!(live_identity, replacement_identity);
 
-        let write_error = live
-            .execute("INSERT INTO identity_probe VALUES (2);")
-            .await
-            .expect_err("live connection must reject a replaced main pathname");
-        assert!(matches!(write_error, FrankenError::CannotOpen { .. }));
+        let write = live.execute("INSERT INTO identity_probe VALUES (2);").await;
+        if journal_mode == "WAL" {
+            // bd-todm5 (owner decision 2026-12-16, "path probes only on a
+            // signal"): within one WAL generation the live connection trusts
+            // its bound file as stock does, so the write lands there; a new WAL
+            // generation makes the next statement probe and refuse the
+            // replacement (bd_ih8ak keepers). Nothing reaches the replacement.
+            assert_eq!(
+                write.expect("a write in the bound WAL generation lands in the bound file"),
+                1
+            );
+        } else {
+            let write_error =
+                write.expect_err("live connection must reject a replaced main pathname");
+            assert!(matches!(write_error, FrankenError::CannotOpen { .. }));
+        }
         assert_eq!(
             std::fs::read(&database_path).expect("read rejected replacement"),
             replacement_staged_bytes,
@@ -1149,7 +1160,7 @@ mod tests {
 
     #[cfg(all(feature = "native", unix))]
     #[test]
-    fn namespace_lifetime_wal_mode_replacement_is_rejected() {
+    fn namespace_lifetime_wal_mode_replacement_is_never_written_or_joined() {
         asupersync::test_utils::run_test(|| async {
             exercise_live_namespace_replacement_rejection("WAL").await;
         });
