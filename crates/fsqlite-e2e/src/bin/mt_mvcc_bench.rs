@@ -300,6 +300,10 @@ enum FsqliteDriver {
     #[default]
     Poll,
     Runtime,
+    /// `Poll`, with each one-row transaction's BEGIN and COMMIT issued through
+    /// `Connection::begin_transaction` / `commit_transaction`, the entry points
+    /// of the compat Transaction API, instead of SQL text (bd-8g3g1).
+    PollTxnApi,
 }
 
 impl FsqliteDriver {
@@ -307,6 +311,7 @@ impl FsqliteDriver {
         match self {
             Self::Poll => "poll",
             Self::Runtime => "runtime",
+            Self::PollTxnApi => "poll-txn-api",
         }
     }
 
@@ -314,12 +319,17 @@ impl FsqliteDriver {
         match raw.trim().to_ascii_lowercase().as_str() {
             "poll" => Some(Self::Poll),
             "runtime" => Some(Self::Runtime),
+            "poll-txn-api" => Some(Self::PollTxnApi),
             _ => None,
         }
     }
 
     const fn is_default(self) -> bool {
         matches!(self, Self::Poll)
+    }
+
+    const fn uses_transaction_api(self) -> bool {
+        matches!(self, Self::PollTxnApi)
     }
 }
 
@@ -339,7 +349,7 @@ impl FsqliteBenchConnection {
 
 fn drive_fsqlite<F: std::future::Future>(driver: FsqliteDriver, future: F) -> F::Output {
     match driver {
-        FsqliteDriver::Poll => fsqlite::blocking::block_on(future),
+        FsqliteDriver::Poll | FsqliteDriver::PollTxnApi => fsqlite::blocking::block_on(future),
         FsqliteDriver::Runtime => fsqlite_e2e::block_on(future),
     }
 }
@@ -350,9 +360,11 @@ fn open_fsqlite_connection(
     context: &str,
 ) -> Result<FsqliteBenchConnection, String> {
     match driver {
-        FsqliteDriver::Poll => fsqlite::blocking::Connection::open(path)
-            .map(FsqliteBenchConnection::Poll)
-            .map_err(|error| format!("fsqlite open ({context}): {error}")),
+        FsqliteDriver::Poll | FsqliteDriver::PollTxnApi => {
+            fsqlite::blocking::Connection::open(path)
+                .map(FsqliteBenchConnection::Poll)
+                .map_err(|error| format!("fsqlite open ({context}): {error}"))
+        }
         FsqliteDriver::Runtime => fsqlite_e2e::block_on(fsqlite::Connection::open(path.to_owned()))
             .map(|conn| FsqliteBenchConnection::Runtime(Box::new(conn)))
             .map_err(|error| format!("fsqlite open ({context}): {error}")),
@@ -2057,7 +2069,7 @@ fn print_usage_and_exit(code: i32) -> ! {
          [--synchronous=normal|full] [--rows-per-transaction=K] \\\n\
          [--stock-begin=deferred|immediate] [--stock-writer-lock=app-mutex|none] \\\n\
          [--fsqlite-retry=legacy|immediate|exp-50us] \\\n\
-         [--fsqlite-driver=poll|runtime] [--stage-profile]\n\
+         [--fsqlite-driver=poll|runtime|poll-txn-api] [--stage-profile]\n\
          \n\
          defaults: --rows-per-thread={DEFAULT_ROWS_PER_THREAD} \
          --threads=1,2,4,8,16,32,64,128 --iters={DEFAULT_ITERS}\n\
@@ -2082,7 +2094,9 @@ fn print_usage_and_exit(code: i32) -> ! {
          exp-50us waits 25-50 us, doubling per attempt to 25 ms.\n\
          note: --fsqlite-driver=poll (default, bd-w4pr1.7/bd-4w8tj) drives FrankenSQLite through\n\
          fsqlite::blocking without constructing an asupersync runtime per worker; =runtime retains\n\
-         the legacy fsqlite_e2e::block_on driver as a diagnostic. --stage-profile (default off)\n\
+         the legacy fsqlite_e2e::block_on driver as a diagnostic; =poll-txn-api polls like poll\n\
+         but issues one-row BEGIN/COMMIT through the Transaction API entry points\n\
+         (begin_transaction/commit_transaction, bd-8g3g1), a diagnostic. --stage-profile (default off)\n\
          enables per-stage clocks and global commit/VDBE instrumentation as a diagnostic.\n\
          note: --rows-per-thread=0 reduces the run to shared-file worker open + synchronized start,\n\
          which is the minimal repro for the 13+ thread startup-open failure."
@@ -2249,7 +2263,7 @@ where
             "--fsqlite-driver" => {
                 opts.fsqlite_driver = FsqliteDriver::parse(&val).ok_or_else(|| {
                     ParseArgsError::Message(format!(
-                        "invalid --fsqlite-driver: {val}; expected poll or runtime"
+                        "invalid --fsqlite-driver: {val}; expected poll, runtime or poll-txn-api"
                     ))
                 })?;
             }
@@ -5383,7 +5397,13 @@ fn run_fsqlite_one_row_transactions_inner(
             let outcome = drive_fsqlite(driver, async {
                 let begin_started = profile_enabled.then(std::time::Instant::now);
                 let begin_cpu = profile_enabled.then(profile::thread_cpu_ns).flatten();
-                let begin_result = conn.execute("BEGIN CONCURRENT").await;
+                // Under the default `concurrent_mode_default` the API's BEGIN
+                // is the same concurrent transaction as this text (bd-8g3g1).
+                let begin_result = if driver.uses_transaction_api() {
+                    conn.begin_transaction().await.map(|()| 0)
+                } else {
+                    conn.execute("BEGIN CONCURRENT").await
+                };
                 if let Some(started) = begin_started {
                     profile::add_cpu_since(&profile::BEGIN_ON_CPU_NS, begin_cpu);
                     profile::add_since(&profile::BEGIN_NS, started);
@@ -5439,7 +5459,11 @@ fn run_fsqlite_one_row_transactions_inner(
 
                 let commit_started = profile_enabled.then(std::time::Instant::now);
                 let commit_cpu = profile_enabled.then(profile::thread_cpu_ns).flatten();
-                let commit_result = conn.execute("COMMIT").await;
+                let commit_result = if driver.uses_transaction_api() {
+                    conn.commit_transaction().await.map(|()| 0)
+                } else {
+                    conn.execute("COMMIT").await
+                };
                 if let Some(started) = commit_started {
                     profile::add_cpu_since(&profile::COMMIT_ON_CPU_NS, commit_cpu);
                     profile::add_since(&profile::COMMIT_NS, started);
@@ -10039,6 +10063,13 @@ mod tests {
         let poll_explicit =
             parse_args_from(["--fsqlite-driver", "poll"]).expect("explicit poll arg");
         assert_eq!(poll_explicit.fsqlite_driver, FsqliteDriver::Poll);
+
+        let txn_api =
+            parse_args_from(["--fsqlite-driver=poll-txn-api"]).expect("transaction API driver");
+        assert_eq!(txn_api.fsqlite_driver, FsqliteDriver::PollTxnApi);
+        assert!(txn_api.fsqlite_driver.uses_transaction_api());
+        assert!(!txn_api.fsqlite_driver.is_default(), "a diagnostic driver");
+        assert!(!FsqliteDriver::Poll.uses_transaction_api());
 
         let err = parse_args_from(["--fsqlite-driver=bogus"]).expect_err("invalid driver");
         assert!(
