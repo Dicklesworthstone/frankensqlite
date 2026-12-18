@@ -94,6 +94,63 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-18 - KEPT (bd-kw1zu: ordinary WAL appends take only WAL_WRITE_LOCK, BEGIN IMMEDIATE/EXCLUSIVE take it with RESERVED (stock order); 1 writer +4.6% txn/s (0.41x to 0.43x stock), 2 syscalls/txn fewer; stock 3.54.1 live in every run)
+
+- Target: every commit took the main-database RESERVED byte before the shm WAL_WRITE_LOCK
+  (`UnixFile::lock_external_wal_append`): 2 fcntl per one-row transaction (lock and unlock), which stock never
+  makes (its WAL writers take only WAL_WRITE_LOCK). fsqlite's BEGIN IMMEDIATE held only RESERVED until commit and
+  stayed exclusive only because every append also took RESERVED (the pager commits an Immediate transaction on
+  the premise that the write lock serializes writers, bd-dk9ra).
+- Owner decisions: 2026-12-16 "Drop it, stock order"; 2026-12-17 (after the IMMEDIATE dependency surfaced) "Yes,
+  stock order": IMMEDIATE/EXCLUSIVE take WAL_WRITE_LOCK at begin and hold it to commit or rollback.
+- Change (fsqlite-vfs unix.rs only): inside a transaction's shared-snapshot attempt on a WAL database, a main
+  lock that reaches RESERVED from below also takes the WAL WRITE slot (waiting for a foreign holder within the
+  busy budget, refusing at once for a local one) and records it in the attempt; the attempt's restore and an
+  unlock below RESERVED release it. The pager's existing lock(Reserved) for IMMEDIATE/EXCLUSIVE begins and for
+  escalation needed no change. An append takes only WRITE; bd-mc5pp's "refused by a local transaction" signal
+  now reads a local WRITE holder whose RESERVED is transaction-level; append authority accepts a WRITE the
+  handle's own transaction reserved, and no other preowned WRITE. Side effect, as approved: an fsqlite
+  IMMEDIATE transaction now also excludes stock writers.
+- v1 rejected in review, v2 kept: v1's append took WRITE without waiting, so cross-process append contention
+  fell into the pager flush loop, which releases the read claim after its quick retries
+  (bd-reality-check-1022-llk6g.5.7); readmission then refused the generation a peer started on an empty WAL
+  ("WAL generation changed" at seq=0 in `bd_llk6g_5_3_cross_process_eof_renumber_oracle`, 10/10 runs; main 5/5
+  pass). v0 had waited inside lock(RESERVED) with the claim held. v2: the append waits for a foreign WRITE
+  holder within the busy budget (v0's backoff, 1 ms doubling to 100 ms) and returns Busy at once while any other
+  owner holds WAL_CKPT_LOCK: checkpoints, WAL resets and recovery are the only WAL lock holders that wait for
+  readers, and each holds CKPT, so the claim release still serves a stock RESTART/TRUNCATE. v2: 10/10 pass.
+  v2 then failed three tests in `stock_checkpoint_beside_waiting_commit_e2e` (main fails a fourth one there too):
+  it kept the read claim while a plain stock writer held WRITE, and stock's own waiting writer holds no read lock
+  (bd-reality-check-1022-llk6g.5.7). v3 waits with the claim only for WRITE held by another fsqlite process: one
+  F_OFD_GETLK on the WRITE byte, in the contended path only, reports an open-file-description lock (every fsqlite
+  process) with pid -1 and a classic POSIX lock (stock) with its pid. The holder also must hold no CKPT. Every other
+  holder refuses at once, as v0's stock-held WRITE did. The BEGIN IMMEDIATE reservation wait uses the same rule.
+  v3: llk6g 10/10, the stock-checkpoint suite back to main's single failure. The uncontended path, which
+  mt-mvcc-bench measures, is the same code as v2.
+- Measured (mt-mvcc-bench one-row txns, separate tables, tmpfs, synchronous=NORMAL, thinkstation1, base main
+  b113e4bb3 `f794f4464847c023` vs candidate `7d15a4dfc1cfd162`, 3 interleaved rounds per A/B, medians, stock
+  3.54.1 live in every invocation): t1 32,435 to 33,918 txn/s (+4.6%; 0.41x to 0.43x stock), CPU 31.8 to 30.6
+  us/txn; t2 +5.6% / +2.8% / -0.9% over three A/Bs; t4 -2.9% / +6.8% / +6.8%; t8 +5.2% (0.66x to 0.69x).
+  strace (worker thread, 400 txns): 12.56 to 10.56 syscalls/txn (the main-file RESERVED lock and unlock gone).
+  perf per-thread counters back to back at t1: kernel cycles/txn 60.5k to 51.3k; user unchanged.
+- Keepers: VFS unit tests restated for the new order (an append takes no main lock; a sibling's append window
+  is not a local transaction; a sibling's transaction reservation refuses appends as a local transaction and
+  outlives its own appends; the append restore has no main surface) and a new cross-process keeper
+  `wal_append_ignores_foreign_reserved_and_yields_to_a_foreign_write_reservation` (a foreign plain RESERVED
+  never refuses or delays an append; a foreign IMMEDIATE-style reservation refuses it at once until it ends).
+  A mutant whose RESERVED takes no WRITE fails that keeper and two of the restated ones. The append-waits-on-
+  main variants of the GH#519 waiter tests were removed: that wait no longer exists. `bd_k3fi9` N1 restated as
+  `a_stock_peer_cannot_commit_inside_the_vacuum_publication_window`: the VACUUM's reservation now holds WRITE,
+  so a stock peer's commit and TRUNCATE inside its publication window are refused as busy, the VACUUM
+  succeeds, and the peer's row lands after; a mutant whose reservation takes no WRITE lets the peer commit
+  inside the window and fails it.
+- Landed f18ec39c7 (main). Gate (local debug, trunc clone, main b113e4bb3 + v3): vfs/pager/core lib, core_a,
+  core_b, core paths, fsqlite paths, IMMEDIATE/busy extras (core_immediate, e2e_immediate, fsqlite_immediate)
+  green; failures only where main fails (bd-5x2gf; 3 multiprocess_autocommit_busy_timeout_e2e line-974 tests;
+  stock_checkpoint_beside_waiting_commit_e2e::a_waiting_commit_is_admitted_when_a_peer_made_the_new_generations_first_commit_on_other_pages).
+- Retry/extend: on non-Linux hosts the holder probe cannot classify, so every refused append releases the claim
+  (v1 behavior: rare bd_llk6g_5_3-style refusals of a transaction whose snapshot read no WAL frame).
+
 ## 2026-12-18 - KEPT (bd-9fthf: an explicit COMMIT after prepared DML takes the synchronous COMMIT; 1 writer +14.3% txn/s (0.40x to 0.46x stock), CPU/txn -11.5%; stock 3.54.1 live in every run)
 
 - Target: `Connection::try_execute_commit_sync` (bd-ih8ak Lever 5 v10) refused whenever
