@@ -39988,9 +39988,11 @@ impl Connection {
     /// `COMMIT` without allocating the four nested boxed futures
     /// (`execute_statement_after_background_status`,
     /// `execute_commit_with_attached_participants`, `execute_commit_with_cx`,
-    /// `commit_attached_participants`). Falls back cleanly with zero state
-    /// mutation on any schema change, attached DB, live virtual table, deferred
-    /// FK, read-only commit, contention, or non-sole-writer path.
+    /// `commit_attached_participants`). Falls back cleanly, with no
+    /// transaction state changed, on any schema change, attached DB, live
+    /// virtual table, deferred FK, read-only commit, contention, or
+    /// non-sole-writer path; only the prepared-DML micro-batch memo, which the
+    /// async COMMIT clears first as well, may already be gone.
     #[allow(clippy::too_many_lines)]
     fn try_execute_commit_sync(&self) -> SyncExplicitCommitOutcome {
         use SyncExplicitCommitOutcome as Outcome;
@@ -40009,7 +40011,6 @@ impl Connection {
             || self.has_pending_direct_write_runs()
             || self.memdb_rows_owed.get()
             || self.memdb_rows_loaded.get()
-            || self.stmt_microbatch_state.borrow().is_some()
             || !self.deferred_fk_checks.borrow().is_empty()
             || !self.live_vtab_transactions.borrow().is_empty()
             || !self.dropped_vtab_instances.borrow().is_empty()
@@ -40021,6 +40022,12 @@ impl Connection {
         {
             return Outcome::Fallback;
         }
+        // AAC-P6: the micro-batch epoch ends at COMMIT, the first thing the
+        // async COMMIT (`execute_commit_with_cx`) does too. The state is only
+        // the prepared-DML renewal memo, never pending writes, so a COMMIT
+        // after prepared statements still takes this path; a fallback below
+        // reaches the async COMMIT, whose flush then finds nothing.
+        self.stmt_microbatch_flush();
         let current_schema_cookie = *self.schema_cookie.borrow();
         let current_schema_generation = self.schema_generation();
         let snapshot_matches = self.txn_snapshot.borrow().as_ref().is_some_and(|snapshot| {
@@ -40049,6 +40056,25 @@ impl Connection {
             *self.active_txn.borrow_mut() = Some(txn);
             return Outcome::Fallback;
         }
+        // An exhausted busy budget permits one probe and one validation
+        // episode. A refused probe here could only fall back, and the async
+        // COMMIT would validate again: leave both to it.
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let op_cx = self.op_cx_after_background_status();
+        if op_cx
+            .busy_wait_budget()
+            .is_some_and(|budget| budget.remaining().is_zero())
+        {
+            *self.active_txn.borrow_mut() = Some(txn);
+            return Outcome::Fallback;
+        }
+        // The COMMIT's commit evidence names its statement whichever path
+        // runs it; the async COMMIT installs it in `FallbackStatementFuture`.
+        let statement_id = self.allocate_fallback_statement_id();
+        let _statement_scope = FallbackStatementGuard {
+            previous: self.fallback_statement_id.replace(statement_id),
+            slot: &self.fallback_statement_id,
+        };
 
         let mut pending_conflict_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
         txn.fill_pending_conflict_pages_conservative(&mut pending_conflict_pages);
@@ -40108,8 +40134,6 @@ impl Connection {
             (started, begin_seq, lease, registry.release_after_validation())
         };
 
-        let _busy_budget_scope = self.arm_busy_budget_scope();
-        let op_cx = self.op_cx_after_background_status();
         let commit_txn_roundtrip_start = hot_path_profile_enabled().then(Instant::now);
         match try_commit_sole_writer(&mut txn, &op_cx) {
             Some(Ok(())) => {
@@ -271866,6 +271890,56 @@ mod tests {
             assert!(
                 conn.stmt_microbatch_state.borrow().is_none(),
                 "COMMIT must flush the micro-batch epoch"
+            );
+        });
+    }
+
+    /// An explicit file-backed WAL transaction whose writes came from a
+    /// prepared statement leaves the micro-batch memo set at COMMIT. That memo
+    /// holds no pending write, so the COMMIT still takes the synchronous path
+    /// (it once refused on the memo and every such COMMIT went async), ends
+    /// the epoch as the async COMMIT does, and its rows reach other
+    /// connections.
+    #[test]
+    fn prepared_dml_commit_takes_the_sync_commit_and_ends_the_microbatch_epoch() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("microbatch-sync-commit.db");
+            let db_path = db_path.to_string_lossy().into_owned();
+            let conn = Connection::open(&db_path).await.unwrap();
+            conn.execute("PRAGMA journal_mode=WAL;").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            let stmt = conn.prepare("INSERT INTO t VALUES (?1, ?2)").await.unwrap();
+            let sync_commits_before = conn.sync_explicit_commit_completed_count();
+            for id in 0..8_i64 {
+                conn.execute("BEGIN;").await.unwrap();
+                stmt.execute_with_params(&[SqliteValue::Integer(id), SqliteValue::Integer(id * 3)])
+                    .await
+                    .unwrap();
+                assert!(conn.stmt_microbatch_state.borrow().is_some());
+                conn.execute("COMMIT;").await.unwrap();
+                assert!(
+                    conn.stmt_microbatch_state.borrow().is_none(),
+                    "COMMIT must end the micro-batch epoch"
+                );
+            }
+            #[cfg(debug_assertions)]
+            {
+                let sync_commits = conn.sync_explicit_commit_completed_count() - sync_commits_before;
+                assert!(
+                    sync_commits >= 6,
+                    "expected >= 6/8 COMMITs after prepared DML on the sync path, got {sync_commits}"
+                );
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = sync_commits_before;
+            let peer = Connection::open(&db_path).await.unwrap();
+            let rows = peer.query("SELECT count(*), sum(v) FROM t;").await.unwrap();
+            assert_eq!(
+                row_values(&rows[0]),
+                vec![SqliteValue::Integer(8), SqliteValue::Integer(84)]
             );
         });
     }
