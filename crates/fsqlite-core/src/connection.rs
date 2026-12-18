@@ -41833,8 +41833,13 @@ impl Connection {
         // Unwind any abandoned transaction before opening a new one, so the
         // new transaction never inherits an abandoned one's uncommitted state.
         self.settle_pending_transaction_cleanup().await?;
-        self.execute_begin(fsqlite_ast::BeginStatement { mode: None })
-            .await
+        // bd-8g3g1: the same synchronous BEGIN the text `BEGIN` tries first
+        // (`execute_top_level_statement`); it refuses without changing state.
+        let begin = fsqlite_ast::BeginStatement { mode: None };
+        if self.try_execute_begin_sync(begin) {
+            return Ok(());
+        }
+        self.execute_begin(begin).await
     }
 
     /// Commit the active transaction without reparsing a `COMMIT` statement.
@@ -41852,8 +41857,24 @@ impl Connection {
         // An abandoned transaction cannot be committed after the fact: unwind
         // it first so a stale wrapper cannot resurrect uncommitted writes.
         self.settle_pending_transaction_cleanup().await?;
-        let cx = self.op_cx_after_background_status();
-        self.execute_commit_with_attached_participants(&cx).await
+        // bd-8g3g1: the same synchronous COMMIT, and the same continuation for
+        // each of its outcomes, as the text `COMMIT`
+        // (`execute_top_level_statement`).
+        match self.try_execute_commit_sync() {
+            SyncExplicitCommitOutcome::Completed => Ok(()),
+            SyncExplicitCommitOutcome::CommittedNeedsAutocheckpoint => self
+                .finish_sync_autocommit_autocheckpoint_future()
+                .await
+                .map(|_| ()),
+            SyncExplicitCommitOutcome::RefusedError(error) => self
+                .finish_sync_refused_commit_future(error)
+                .await
+                .map(|_| ()),
+            SyncExplicitCommitOutcome::Fallback => {
+                let cx = self.op_cx_after_background_status();
+                self.execute_commit_with_attached_participants(&cx).await
+            }
+        }
     }
 
     /// Roll back the active transaction without reparsing a `ROLLBACK` statement.
@@ -271940,6 +271961,53 @@ mod tests {
             assert_eq!(
                 row_values(&rows[0]),
                 vec![SqliteValue::Integer(8), SqliteValue::Integer(84)]
+            );
+        });
+    }
+
+    /// bd-8g3g1: `begin_transaction` / `commit_transaction`, the entry points
+    /// of the compat Transaction API, take the same synchronous BEGIN and
+    /// COMMIT as the text statements (they once always ran the async ones),
+    /// and their rows reach other connections.
+    #[test]
+    fn transaction_api_takes_the_sync_begin_and_commit() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("transaction-api-sync.db");
+            let db_path = db_path.to_string_lossy().into_owned();
+            let conn = Connection::open(&db_path).await.unwrap();
+            conn.execute("PRAGMA journal_mode=WAL;").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            let stmt = conn.prepare("INSERT INTO t VALUES (?1, ?2)").await.unwrap();
+            let sync_begins_before = conn.sync_explicit_begin_completed_count();
+            let sync_commits_before = conn.sync_explicit_commit_completed_count();
+            for id in 0..8_i64 {
+                conn.begin_transaction().await.unwrap();
+                stmt.execute_with_params(&[SqliteValue::Integer(id), SqliteValue::Integer(id * 5)])
+                    .await
+                    .unwrap();
+                conn.commit_transaction().await.unwrap();
+                assert!(!conn.in_transaction(), "commit_transaction ends the transaction");
+            }
+            #[cfg(debug_assertions)]
+            {
+                let sync_begins = conn.sync_explicit_begin_completed_count() - sync_begins_before;
+                let sync_commits = conn.sync_explicit_commit_completed_count() - sync_commits_before;
+                assert!(
+                    sync_begins >= 6 && sync_commits >= 6,
+                    "expected >= 6/8 sync BEGINs and COMMITs through the transaction API, got \
+                     {sync_begins} and {sync_commits}"
+                );
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = (sync_begins_before, sync_commits_before);
+            let peer = Connection::open(&db_path).await.unwrap();
+            let rows = peer.query("SELECT count(*), sum(v) FROM t;").await.unwrap();
+            assert_eq!(
+                row_values(&rows[0]),
+                vec![SqliteValue::Integer(8), SqliteValue::Integer(140)]
             );
         });
     }
