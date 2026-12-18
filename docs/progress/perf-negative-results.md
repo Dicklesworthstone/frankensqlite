@@ -94,6 +94,38 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-18 - KEPT (bd-9fthf: an explicit COMMIT after prepared DML takes the synchronous COMMIT; 1 writer +14.3% txn/s (0.40x to 0.46x stock), CPU/txn -11.5%; stock 3.54.1 live in every run)
+
+- Target: `Connection::try_execute_commit_sync` (bd-ih8ak Lever 5 v10) refused whenever
+  `stmt_microbatch_state` was set, and every prepared DML statement sets it (the AAC-P6 renewal memo), so every
+  explicit COMMIT after a prepared statement, the normal application API and mt-mvcc-bench's shape, ran the
+  async COMMIT stack (FallbackStatementFuture, execute_statement_* layers,
+  execute_commit_with_attached_participants, execute_commit_with_cx: four boxed futures). Found from callgrind
+  per-line costs: the fallback list stopped exactly at that condition on every transaction.
+- Change (connection.rs): the memo holds no pending write; the async COMMIT's first act is
+  `stmt_microbatch_flush()`. The sync path now flushes it where it takes the commit instead of refusing. Its
+  success branch already resets the cached VDBE engine (through
+  `clear_compilation_reuse_caches_after_write_commit`). Concurrency unchanged: the sync path still requires a
+  sole transaction.
+- Measured (same bench and host as bd-kw1zu, base main b113e4bb3 `f794f4464847c023` vs candidate
+  `88053bf06f0e45e7` (before the two divergence fixes, which add two Cell reads per COMMIT), 3 interleaved rounds, medians, stock 3.54.1 live): t1 31,825 to 36,391 txn/s (+14.3%;
+  0.40x to 0.46x stock), CPU 32.3 to 28.6 us/txn; t2 +0.2%, t4 +0.4% (a COMMIT with an open sibling is not
+  sole and still runs async, as before); t8 +6.0%. perf per-thread counters back to back at t1 (20,000 txns):
+  user instructions 44.5k to 39.6k/txn, user cycles 53.3k to 38.6k, iTLB misses 134 to 40/txn, branch misses
+  257 to 186/txn, kernel unchanged: the async COMMIT stack cost more in code footprint than in instructions.
+- Keeper: `prepared_dml_commit_takes_the_sync_commit_and_ends_the_microbatch_epoch` (file-backed WAL, prepared
+  INSERT in 8 explicit transactions: >= 6/8 sync COMMITs, the memo ends at COMMIT, a second connection reads
+  every row). Main gives 0 sync COMMITs there.
+- Landed c1caed6a9 (main). Gate (local debug, jo clone): core lib 4342 pass (only bd-5x2gf, red on main), core_a,
+  core_b, core paths, fsqlite lib, fsqlite paths, bd_5310l green; e2e only the three multiprocess_autocommit_busy_timeout_e2e
+  line-974 failures that fail on main. The first gate exposed two sync-path divergences that prepared DML now
+  reaches, fixed in the same commit: commit evidence without a statement identity (agent_swarm_explain_concurrency_contract)
+  and a second validation episode after an exhausted busy budget (gh524_cancel_cross_process_busy_wait).
+- Retry/extend: the prepared INSERT still runs ~1.3k Ir of async wrapping (execute_with_params ->
+  with_same_connection_schema_reprepare -> FallbackStatementFuture -> execute_inline_prepared_insert) around its sync
+  inner, and BEGIN/COMMIT text dispatch costs ~2.6k Ir/txn (12% of 1-writer user cycles); both are footprint levers
+  of the same kind.
+
 ## 2026-12-17 - KEPT for lower work (bd-z4zl7, prepared integer-key gap INSERT, still behind SQLite)
 
 - `fsqlite-btree/src/cursor.rs` and `fsqlite-core/src/connection.rs`, G1.
