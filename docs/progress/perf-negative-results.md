@@ -94,6 +94,33 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-18 - KEPT (bd-8g3g1: the Transaction API's begin_transaction/commit_transaction take the synchronous BEGIN/COMMIT; 1 writer +8.4% txn/s (0.43x to 0.46x stock) on the API path; stock 3.54.1 live in every run)
+
+- Target: `Connection::begin_transaction` / `commit_transaction`, the entry points behind the compat Transaction API
+  (`conn.transaction()`, `tx.commit()`), changeset application, `async_api` and the e2e oplog executor, called the
+  async `execute_begin` / `execute_commit_with_attached_participants` directly. The text path tries
+  `try_execute_begin_sync` / `try_execute_commit_sync` first (bd-ih8ak Lever 5 v10, bd-9fthf), so applications using
+  transaction objects never got either sync path. mt-mvcc-bench sends BEGIN/COMMIT text and never saw it.
+- Change (connection.rs): after the same background_status + settle_pending_transaction_cleanup prelude, both entry
+  points try the sync path and continue each outcome exactly as `execute_top_level_statement` does (Completed,
+  CommittedNeedsAutocheckpoint, RefusedError, Fallback). Bench: `--fsqlite-driver=poll-txn-api` (diagnostic; polls
+  like `poll`, issues the one-row BEGIN/COMMIT through the two entry points) so the API path has a stock-live
+  measurement; the default driver is unchanged and a non-default driver marks rows diagnostic.
+- Measured (mt-mvcc-bench --fsqlite-driver=poll-txn-api, one-row txns, separate tables, tmpfs, thinkstation1, base
+  main 3f25b88b2 + the bench driver `9fada044696e3fd9` vs + bd-8g3g1 `6b5e59a84107f18f`, 3 interleaved rounds,
+  medians, stock 3.54.1 live, own gate frozen): t1 34,609 to 37,529 txn/s (+8.4%; 0.43x to 0.46x stock), CPU 30.2
+  to 28.0 us/txn; t2 -3.3% / -4.3% / +1.7% over three A/Bs, t4 -0.4%, t8 -5.6% / -0.6% / +0.1% (a COMMIT beside an
+  open sibling is not sole and falls back after a refused sync attempt of a few hundred instructions, as the text
+  COMMIT already does; read as noise). Counters at t1, base/cand alternated twice: user instructions 41.6k to
+  39.0k/txn, user cycles 45.0k to 36.2k, iTLB misses ~190 to ~85/txn; syscalls unchanged (12.6/txn, strace).
+- Keeper: `transaction_api_takes_the_sync_begin_and_commit` (file-backed WAL, 8 API transactions with a prepared
+  INSERT: >= 6/8 sync BEGINs and COMMITs, rows visible to a second connection); a mutant without the sync attempts
+  gives 0 and 0.
+- Landed b5471640a (bench driver) and 8134ab55e (main). Gate (local debug, jo clone): core lib 4343 pass (only
+  bd-5x2gf, red on main), core_a, core_b, core paths, fsqlite lib, all 135 fsqlite integration targets (async-api),
+  fsqlite-e2e lib, fsqlite paths green; e2e only the 3 multiprocess_autocommit_busy_timeout_e2e line-974 failures that
+  fail on main.
+
 ## 2026-12-18 - KEPT (bd-kw1zu: ordinary WAL appends take only WAL_WRITE_LOCK, BEGIN IMMEDIATE/EXCLUSIVE take it with RESERVED (stock order); 1 writer +4.6% txn/s (0.41x to 0.43x stock), 2 syscalls/txn fewer; stock 3.54.1 live in every run)
 
 - Target: every commit took the main-database RESERVED byte before the shm WAL_WRITE_LOCK
