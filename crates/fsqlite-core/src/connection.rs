@@ -15800,15 +15800,48 @@ struct SavepointEntry {
     rowid_alloc_mark: Option<RowidAllocSavepointMark>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum LiveVtabTxnKey {
+    /// The currently visible live virtual-table instance for this name.
+    Live(String),
+    /// A retiring instance dropped inside the active transaction/savepoint
+    /// stack, tracked separately so a same-name replacement can coexist until
+    /// COMMIT or ROLLBACK settles which instance survives.
+    Dropped { drop_id: u64, table_name: String },
+}
+
+impl LiveVtabTxnKey {
+    fn table_name(&self) -> &str {
+        match self {
+            Self::Live(table_name) | Self::Dropped { table_name, .. } => table_name.as_str(),
+        }
+    }
+}
+
+struct StagedDroppedLiveVtab {
+    table_name: String,
+    instance: Box<dyn ErasedVtabInstance>,
+    created_in_current_txn: bool,
+}
+
 enum LiveVtabRegistryUndo {
-    Created { table_name: String },
-    Dropped { table_name: String },
+    Created {
+        table_name: String,
+    },
+    Dropped {
+        table_name: String,
+        drop_id: u64,
+        created_in_current_txn: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiveVtabRegistryOrigin {
     Live,
-    Dropped,
+    Dropped {
+        drop_id: u64,
+        created_in_current_txn: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18765,16 +18798,20 @@ pub struct Connection {
     /// Each entry is created by `execute_create_virtual_table` and registered
     /// with the VDBE engine before program execution.
     vtab_instances: RefCell<HashMap<String, Box<dyn ErasedVtabInstance>>>,
-    /// Instances dropped by DDL inside the current transaction/savepoint stack.
-    /// They stay hidden from planning/execution but still participate in
-    /// transaction hook dispatch until COMMIT or rollback restoration.
-    dropped_vtab_instances: RefCell<HashMap<String, Box<dyn ErasedVtabInstance>>>,
-    /// Live virtual tables that currently participate in this connection's
-    /// transaction/savepoint stack, mapped to SQLite's `VTable.iSavepoint`
-    /// high-water mark. A table created inside a savepoint is enlisted at zero
-    /// and must not receive an xRelease/xRollbackTo for a savepoint it never
-    /// observed.
-    live_vtab_transactions: RefCell<HashMap<String, usize>>,
+    /// Instances dropped by DDL inside the current transaction/savepoint stack,
+    /// keyed by monotonic staging ID so multiple drops or a same-name
+    /// replacement never collide. They stay hidden from planning/execution but
+    /// still participate in transaction hook dispatch until COMMIT or rollback
+    /// restoration.
+    dropped_vtab_instances: RefCell<BTreeMap<u64, StagedDroppedLiveVtab>>,
+    /// Monotonic identifier assigned to each staged dropped live virtual table.
+    next_staged_dropped_vtab_id: Cell<u64>,
+    /// Live and staged-dropped virtual tables that currently participate in
+    /// this connection's transaction/savepoint stack, mapped to SQLite's
+    /// `VTable.iSavepoint` high-water mark. A table created inside a savepoint
+    /// is enlisted at zero and must not receive an xRelease/xRollbackTo for a
+    /// savepoint it never observed.
+    live_vtab_transactions: RefCell<HashMap<LiveVtabTxnKey, usize>>,
     /// Undo log for connection-local VTAB registry topology changes so
     /// savepoint/statement rollback can restore CREATE/DROP VIRTUAL TABLE.
     live_vtab_registry_undo: RefCell<Vec<LiveVtabRegistryUndo>>,
@@ -19162,11 +19199,12 @@ impl Drop for TakenLiveVtabRestoreGuard<'_> {
         let Some(taken) = self.taken.take() else {
             return;
         };
-        if self
-            .conn
-            .live_vtab_failed_begin_cleanup
-            .borrow_mut()
-            .remove(&self.table_key)
+        if matches!(taken.origin, LiveVtabRegistryOrigin::Live)
+            && self
+                .conn
+                .live_vtab_failed_begin_cleanup
+                .borrow_mut()
+                .remove(&self.table_key)
         {
             let cx = self.conn.teardown_cx();
             let cleanup_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -19212,21 +19250,27 @@ impl Drop for TakenLiveVtabRestoreGuard<'_> {
                         }
                     })
             }
-            LiveVtabRegistryOrigin::Dropped => self
+            LiveVtabRegistryOrigin::Dropped {
+                drop_id,
+                created_in_current_txn,
+            } => self
                 .conn
                 .dropped_vtab_instances
                 .try_borrow_mut()
                 .is_ok_and(|mut registry| {
-                    if registry.contains_key(&self.table_key) {
-                        false
-                    } else {
-                        registry.insert(
-                            self.table_key.clone(),
-                            instance
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        registry.entry(drop_id)
+                    {
+                        entry.insert(StagedDroppedLiveVtab {
+                            table_name: self.table_key.clone(),
+                            instance: instance
                                 .take()
                                 .expect("cancellation restore owns dropped-vtab instance"),
-                        );
+                            created_in_current_txn,
+                        });
                         true
+                    } else {
+                        false
                     }
                 }),
         };
@@ -20937,7 +20981,8 @@ impl Connection {
             vtab_modules: RefCell::new(default_vtab_module_registry()),
             custom_vtab_module_registered: Cell::new(false),
             vtab_instances: RefCell::new(HashMap::new()),
-            dropped_vtab_instances: RefCell::new(HashMap::new()),
+            dropped_vtab_instances: RefCell::new(BTreeMap::new()),
+            next_staged_dropped_vtab_id: Cell::new(1),
             live_vtab_transactions: RefCell::new(HashMap::new()),
             live_vtab_registry_undo: RefCell::new(Vec::new()),
             live_vtab_failed_begin_cleanup: RefCell::new(HashSet::new()),
@@ -21773,7 +21818,8 @@ impl Connection {
             vtab_modules: RefCell::new(default_vtab_module_registry()),
             custom_vtab_module_registered: Cell::new(false),
             vtab_instances: RefCell::new(HashMap::new()),
-            dropped_vtab_instances: RefCell::new(HashMap::new()),
+            dropped_vtab_instances: RefCell::new(BTreeMap::new()),
+            next_staged_dropped_vtab_id: Cell::new(1),
             live_vtab_transactions: RefCell::new(HashMap::new()),
             live_vtab_registry_undo: RefCell::new(Vec::new()),
             live_vtab_failed_begin_cleanup: RefCell::new(HashSet::new()),
@@ -28130,19 +28176,34 @@ impl Connection {
     }
 
     fn take_active_live_vtab_instance(&self, table_name: &str) -> Option<TakenLiveVtabInstance> {
-        if let Some(instance) = self.vtab_instances.borrow_mut().remove(table_name) {
-            return Some(TakenLiveVtabInstance {
-                origin: LiveVtabRegistryOrigin::Live,
-                instance,
-            });
+        self.take_active_live_vtab_instance_by_key(&LiveVtabTxnKey::Live(table_name.to_owned()))
+    }
+
+    fn take_active_live_vtab_instance_by_key(
+        &self,
+        txn_key: &LiveVtabTxnKey,
+    ) -> Option<TakenLiveVtabInstance> {
+        match txn_key {
+            LiveVtabTxnKey::Live(table_name) => self
+                .vtab_instances
+                .borrow_mut()
+                .remove(table_name)
+                .map(|instance| TakenLiveVtabInstance {
+                    origin: LiveVtabRegistryOrigin::Live,
+                    instance,
+                }),
+            LiveVtabTxnKey::Dropped { drop_id, .. } => self
+                .dropped_vtab_instances
+                .borrow_mut()
+                .remove(drop_id)
+                .map(|staged| TakenLiveVtabInstance {
+                    origin: LiveVtabRegistryOrigin::Dropped {
+                        drop_id: *drop_id,
+                        created_in_current_txn: staged.created_in_current_txn,
+                    },
+                    instance: staged.instance,
+                }),
         }
-        self.dropped_vtab_instances
-            .borrow_mut()
-            .remove(table_name)
-            .map(|instance| TakenLiveVtabInstance {
-                origin: LiveVtabRegistryOrigin::Dropped,
-                instance,
-            })
     }
 
     fn cleanup_detached_live_vtab(
@@ -28219,19 +28280,22 @@ impl Connection {
                     return Ok(());
                 }
             }
-            LiveVtabRegistryOrigin::Dropped => {
+            LiveVtabRegistryOrigin::Dropped {
+                drop_id,
+                created_in_current_txn,
+            } => {
                 let mut registry = self.dropped_vtab_instances.borrow_mut();
-                if registry.contains_key(table_name) {
-                    true
-                } else {
-                    registry.insert(
-                        table_name.to_owned(),
-                        instance
+                if let std::collections::btree_map::Entry::Vacant(entry) = registry.entry(drop_id) {
+                    entry.insert(StagedDroppedLiveVtab {
+                        table_name: table_name.to_owned(),
+                        instance: instance
                             .take()
                             .expect("taken dropped-vtab instance is present"),
-                    );
+                        created_in_current_txn,
+                    });
                     return Ok(());
                 }
+                true
             }
         };
         debug_assert!(occupied);
@@ -28294,19 +28358,33 @@ impl Connection {
         callback_name: &str,
         callback: impl FnOnce(&mut dyn ErasedVtabInstance) -> Result<R>,
     ) -> Result<R> {
-        let key = table_name.to_ascii_uppercase();
-        let mut taken = self.take_active_live_vtab_instance(&key).ok_or_else(|| {
-            FrankenError::Internal(format!(
-                "virtual table {table_name} missing for {callback_name}"
-            ))
-        })?;
+        let txn_key = LiveVtabTxnKey::Live(table_name.to_ascii_uppercase());
+        self.with_active_live_vtab_instance_by_key(cx, &txn_key, callback_name, callback)
+    }
+
+    fn with_active_live_vtab_instance_by_key<R>(
+        &self,
+        cx: &Cx,
+        txn_key: &LiveVtabTxnKey,
+        callback_name: &str,
+        callback: impl FnOnce(&mut dyn ErasedVtabInstance) -> Result<R>,
+    ) -> Result<R> {
+        let key = txn_key.table_name().to_owned();
+        let mut taken = self
+            .take_active_live_vtab_instance_by_key(txn_key)
+            .ok_or_else(|| {
+                FrankenError::Internal(format!(
+                    "virtual table {key} missing for {callback_name}"
+                ))
+            })?;
         let callback_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.invoke_taken_live_vtab_instance(&mut taken, callback_name, callback)
         }));
-        let invalidate_after_callback = self
-            .live_vtab_failed_begin_cleanup
-            .borrow_mut()
-            .remove(&key);
+        let invalidate_after_callback = matches!(taken.origin, LiveVtabRegistryOrigin::Live)
+            && self
+                .live_vtab_failed_begin_cleanup
+                .borrow_mut()
+                .remove(&key);
         let registry_result = if invalidate_after_callback {
             self.cleanup_detached_live_vtab(cx, &key, taken, LiveVtabCleanupAction::Disconnect)
         } else {
@@ -28318,7 +28396,7 @@ impl Connection {
                 registry_result?;
                 if invalidate_after_callback {
                     Err(FrankenError::Internal(format!(
-                        "virtual table {table_name} was invalidated after failed xBegin cleanup"
+                        "virtual table {key} was invalidated after failed xBegin cleanup"
                     )))
                 } else {
                     Ok(value)
@@ -28327,45 +28405,83 @@ impl Connection {
             Ok(Err(callback_error)) => match registry_result {
                 Ok(()) => Err(callback_error),
                 Err(registry_error) => Err(FrankenError::Internal(format!(
-                    "virtual table {table_name} {callback_name} failed: {callback_error}; registry reconciliation failed: {registry_error}"
+                    "virtual table {key} {callback_name} failed: {callback_error}; registry reconciliation failed: {registry_error}"
                 ))),
             },
             Err(payload) => {
                 let panic_message = live_vtab_panic_message(payload.as_ref());
                 match registry_result {
                     Ok(()) => Err(FrankenError::Internal(format!(
-                        "virtual table {table_name} {callback_name} panicked: {panic_message}"
+                        "virtual table {key} {callback_name} panicked: {panic_message}"
                     ))),
                     Err(registry_error) => Err(FrankenError::Internal(format!(
-                        "virtual table {table_name} {callback_name} panicked: {panic_message}; registry reconciliation failed: {registry_error}"
+                        "virtual table {key} {callback_name} panicked: {panic_message}; registry reconciliation failed: {registry_error}"
                     ))),
                 }
             }
         }
     }
 
+    #[cfg(test)]
     fn has_staged_dropped_live_vtab(&self, table_name: &str) -> bool {
+        let key = table_name.to_ascii_uppercase();
         self.dropped_vtab_instances
             .borrow()
-            .contains_key(&table_name.to_ascii_uppercase())
+            .values()
+            .any(|staged| staged.table_name == key)
+    }
+
+    #[cfg(test)]
+    fn has_live_vtab_transaction(&self, table_name: &str) -> bool {
+        let key = table_name.to_ascii_uppercase();
+        self.live_vtab_transactions
+            .borrow()
+            .keys()
+            .any(|txn_key| txn_key.table_name() == key)
     }
 
     fn live_vtab_was_created_in_current_transaction(&self, table_name: &str) -> bool {
-        self.live_vtab_registry_undo.borrow().iter().any(|entry| {
-            matches!(
-                entry,
+        self.live_vtab_registry_undo
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
                 LiveVtabRegistryUndo::Created {
-                    table_name: created
-                } if created == table_name
-            )
-        })
+                    table_name: created,
+                } if created == table_name => Some(true),
+                LiveVtabRegistryUndo::Dropped {
+                    table_name: dropped,
+                    ..
+                } if dropped == table_name => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    fn allocate_staged_dropped_vtab_id(&self) -> u64 {
+        let id = self.next_staged_dropped_vtab_id.get();
+        self.next_staged_dropped_vtab_id
+            .set(id.checked_add(1).unwrap_or(1));
+        id
+    }
+
+    fn clear_fts5_content_stamp(&self, table_key: &str) {
+        #[cfg(feature = "ext-fts5")]
+        {
+            self.fts5_instance_content_stamp
+                .borrow_mut()
+                .remove(table_key);
+        }
+        #[cfg(not(feature = "ext-fts5"))]
+        let _ = table_key;
     }
 
     fn note_live_vtab_created(&self, table_name: &str) {
+        let table_name = table_name.to_ascii_uppercase();
+        self.clear_fts5_content_stamp(&table_name);
         if !self.transactional_live_vtab_registry_active() {
             return;
         }
-        let table_name = table_name.to_ascii_uppercase();
         self.live_vtab_registry_undo
             .borrow_mut()
             .push(LiveVtabRegistryUndo::Created {
@@ -28382,7 +28498,7 @@ impl Connection {
         if self.in_transaction.get() {
             self.live_vtab_transactions
                 .borrow_mut()
-                .insert(table_name, 0);
+                .insert(LiveVtabTxnKey::Live(table_name), 0);
         }
     }
 
@@ -28393,8 +28509,11 @@ impl Connection {
         cx: &Cx,
     ) -> Result<()> {
         let key = table_name.to_ascii_uppercase();
+        self.clear_fts5_content_stamp(&key);
         if !self.transactional_live_vtab_registry_active() {
-            self.live_vtab_transactions.borrow_mut().remove(&key);
+            self.live_vtab_transactions
+                .borrow_mut()
+                .remove(&LiveVtabTxnKey::Live(key));
             return self.invoke_live_vtab_callback("xDestroy", move || {
                 let destroy_result = instance.destroy(cx);
                 drop(instance);
@@ -28402,21 +28521,47 @@ impl Connection {
             });
         }
 
-        let mut dropped_instances = self.dropped_vtab_instances.borrow_mut();
-        if dropped_instances.contains_key(&key) {
-            drop(dropped_instances);
-            let callback_guard = self.enter_live_vtab_callback("Drop")?;
-            drop(instance);
-            drop(callback_guard);
-            return Err(FrankenError::Internal(format!(
-                "dropped virtual table registry already contains {table_name}"
-            )));
+        let created_in_current_txn = self.live_vtab_was_created_in_current_transaction(&key);
+        let drop_id = self.allocate_staged_dropped_vtab_id();
+        {
+            let mut dropped_instances = self.dropped_vtab_instances.borrow_mut();
+            if dropped_instances.contains_key(&drop_id) {
+                drop(dropped_instances);
+                let callback_guard = self.enter_live_vtab_callback("Drop")?;
+                drop(instance);
+                drop(callback_guard);
+                return Err(FrankenError::Internal(format!(
+                    "dropped virtual table registry already contains staged id {drop_id} for {table_name}"
+                )));
+            }
+            dropped_instances.insert(
+                drop_id,
+                StagedDroppedLiveVtab {
+                    table_name: key.clone(),
+                    instance,
+                    created_in_current_txn,
+                },
+            );
         }
-        dropped_instances.insert(key.clone(), instance);
-        drop(dropped_instances);
+        {
+            let mut txns = self.live_vtab_transactions.borrow_mut();
+            if let Some(watermark) = txns.remove(&LiveVtabTxnKey::Live(key.clone())) {
+                txns.insert(
+                    LiveVtabTxnKey::Dropped {
+                        drop_id,
+                        table_name: key.clone(),
+                    },
+                    watermark,
+                );
+            }
+        }
         self.live_vtab_registry_undo
             .borrow_mut()
-            .push(LiveVtabRegistryUndo::Dropped { table_name: key });
+            .push(LiveVtabRegistryUndo::Dropped {
+                table_name: key,
+                drop_id,
+                created_in_current_txn,
+            });
         Ok(())
     }
 
@@ -28430,15 +28575,19 @@ impl Connection {
                 .expect("undo length checked above");
             match undo {
                 LiveVtabRegistryUndo::Created { table_name } => {
-                    self.live_vtab_transactions.borrow_mut().remove(&table_name);
+                    self.clear_fts5_content_stamp(&table_name);
+                    self.live_vtab_transactions
+                        .borrow_mut()
+                        .remove(&LiveVtabTxnKey::Live(table_name.clone()));
+                    // Strict LIFO unwinding guarantees any subsequent DROP of
+                    // this same-transaction creation was already undone above
+                    // and moved back into `vtab_instances` (or destroyed if its
+                    // xRollback failed), so never touch `dropped_vtab_instances`
+                    // where an older same-name pre-transaction instance may wait.
                     let removed = {
                         let mut live_instances = self.vtab_instances.borrow_mut();
                         live_instances.remove(&table_name)
-                    }
-                    .or_else(|| {
-                        let mut dropped_instances = self.dropped_vtab_instances.borrow_mut();
-                        dropped_instances.remove(&table_name)
-                    });
+                    };
                     if let Some(instance) = removed
                         && let Err(error) = self.cleanup_detached_live_vtab(
                             cx,
@@ -28456,34 +28605,48 @@ impl Connection {
                         )));
                     }
                 }
-                LiveVtabRegistryUndo::Dropped { table_name } => {
-                    let instance = {
+                LiveVtabRegistryUndo::Dropped {
+                    table_name,
+                    drop_id,
+                    created_in_current_txn,
+                } => {
+                    self.clear_fts5_content_stamp(&table_name);
+                    let staged = {
                         let mut dropped_instances = self.dropped_vtab_instances.borrow_mut();
-                        dropped_instances.remove(&table_name)
+                        dropped_instances.remove(&drop_id)
                     };
-                    let Some(instance) = instance else {
+                    let Some(staged) = staged else {
                         // A table created and then dropped in this transaction
                         // may already have been xDestroyed after its xRollback
                         // failed. Its earlier Created undo entry will finish
                         // draining the topology; there is no pre-transaction
                         // instance to restore.
-                        if self.live_vtab_was_created_in_current_transaction(&table_name) {
+                        if created_in_current_txn {
                             continue;
                         }
                         return Err(FrankenError::Internal(format!(
-                            "dropped virtual table {table_name} missing during rollback restore"
+                            "dropped virtual table {table_name} (drop_id {drop_id}) missing during rollback restore"
                         )));
                     };
                     let mut live_instances = self.vtab_instances.borrow_mut();
                     if live_instances.contains_key(&table_name) {
+                        drop(live_instances);
                         self.dropped_vtab_instances
                             .borrow_mut()
-                            .insert(table_name.clone(), instance);
+                            .insert(drop_id, staged);
                         return Err(FrankenError::Internal(format!(
                             "virtual table {table_name} already exists during rollback restore"
                         )));
                     }
-                    live_instances.insert(table_name, instance);
+                    live_instances.insert(table_name.clone(), staged.instance);
+                    drop(live_instances);
+                    let mut txns = self.live_vtab_transactions.borrow_mut();
+                    if let Some(watermark) = txns.remove(&LiveVtabTxnKey::Dropped {
+                        drop_id,
+                        table_name: table_name.clone(),
+                    }) {
+                        txns.insert(LiveVtabTxnKey::Live(table_name), watermark);
+                    }
                 }
             }
         }
@@ -28493,11 +28656,11 @@ impl Connection {
         Ok(())
     }
 
-    fn take_committed_dropped_live_vtabs(&self) -> HashMap<String, Box<dyn ErasedVtabInstance>> {
+    fn take_committed_dropped_live_vtabs(&self) -> BTreeMap<u64, StagedDroppedLiveVtab> {
         if self.dropped_vtab_instances.borrow().is_empty()
             && self.live_vtab_registry_undo.borrow().is_empty()
         {
-            return HashMap::new();
+            return BTreeMap::new();
         }
         let dropped_instances = {
             let mut registry = self.dropped_vtab_instances.borrow_mut();
@@ -28510,23 +28673,70 @@ impl Connection {
     fn cleanup_committed_dropped_live_vtabs(
         &self,
         cx: &Cx,
-        dropped_instances: HashMap<String, Box<dyn ErasedVtabInstance>>,
+        dropped_instances: BTreeMap<u64, StagedDroppedLiveVtab>,
     ) {
-        for (table_name, instance) in dropped_instances {
+        for (drop_id, staged) in dropped_instances {
+            let table_name = staged.table_name;
             if let Err(error) = self.cleanup_detached_live_vtab(
                 cx,
                 &table_name,
                 TakenLiveVtabInstance {
-                    origin: LiveVtabRegistryOrigin::Dropped,
-                    instance,
+                    origin: LiveVtabRegistryOrigin::Dropped {
+                        drop_id,
+                        created_in_current_txn: staged.created_in_current_txn,
+                    },
+                    instance: staged.instance,
                 },
                 LiveVtabCleanupAction::Destroy,
             ) {
                 tracing::error!(
                     table = %table_name,
+                    drop_id,
                     error = %error,
                     "virtual-table destroy finalizer failed after durable commit"
                 );
+            }
+        }
+    }
+
+    fn cleanup_staged_dropped_live_vtabs_best_effort(
+        &self,
+        cx: &Cx,
+        staged_instances: BTreeMap<u64, StagedDroppedLiveVtab>,
+        action: LiveVtabCleanupAction,
+        context: &str,
+    ) {
+        for (drop_id, staged) in staged_instances {
+            let table_name = staged.table_name;
+            let cleanup_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.cleanup_detached_live_vtab(
+                    cx,
+                    &table_name,
+                    TakenLiveVtabInstance {
+                        origin: LiveVtabRegistryOrigin::Dropped {
+                            drop_id,
+                            created_in_current_txn: staged.created_in_current_txn,
+                        },
+                        instance: staged.instance,
+                    },
+                    action,
+                )
+            }));
+            match cleanup_result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::error!(
+                    table = %table_name,
+                    drop_id,
+                    error = %error,
+                    %context,
+                    "virtual-table cleanup failed"
+                ),
+                Err(_) => tracing::error!(
+                    table = %table_name,
+                    drop_id,
+                    %context,
+                    "virtual-table cleanup panicked"
+                ),
             }
         }
     }
@@ -28572,15 +28782,51 @@ impl Connection {
         self.cleanup_committed_dropped_live_vtabs(cx, dropped_instances);
     }
 
-    fn active_live_vtab_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
+    fn active_live_vtab_txn_keys_forward(&self) -> Vec<LiveVtabTxnKey> {
+        let mut keys: Vec<LiveVtabTxnKey> = self
             .live_vtab_transactions
             .borrow()
             .keys()
             .cloned()
             .collect();
-        names.sort_unstable();
-        names
+        keys.sort_unstable_by(|left, right| {
+            let order = |key: &LiveVtabTxnKey| match key {
+                LiveVtabTxnKey::Dropped { drop_id, .. } => (0_u8, *drop_id),
+                LiveVtabTxnKey::Live(_) => (1_u8, 0_u64),
+            };
+            (left.table_name(), order(left)).cmp(&(right.table_name(), order(right)))
+        });
+        keys
+    }
+
+    fn active_live_vtab_txn_keys_rollback(&self) -> Vec<LiveVtabTxnKey> {
+        let mut keys: Vec<LiveVtabTxnKey> = self
+            .live_vtab_transactions
+            .borrow()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort_unstable_by(|left, right| {
+            let order = |key: &LiveVtabTxnKey| match key {
+                LiveVtabTxnKey::Live(_) => (0_u8, 0_u64),
+                LiveVtabTxnKey::Dropped { drop_id, .. } => (1_u8, u64::MAX - *drop_id),
+            };
+            (left.table_name(), order(left)).cmp(&(right.table_name(), order(right)))
+        });
+        keys
+    }
+
+    fn active_live_vtab_commit_preservation_names(&self) -> Option<HashSet<String>> {
+        let names: HashSet<String> = self
+            .live_vtab_transactions
+            .borrow()
+            .keys()
+            .filter_map(|txn_key| match txn_key {
+                LiveVtabTxnKey::Live(name) => Some(name.clone()),
+                LiveVtabTxnKey::Dropped { .. } => None,
+            })
+            .collect();
+        (!names.is_empty()).then_some(names)
     }
 
     fn current_live_vtab_savepoint_depth(&self) -> usize {
@@ -28614,7 +28860,8 @@ impl Connection {
         cx: &Cx,
     ) -> Result<()> {
         let key = table_name.to_ascii_uppercase();
-        if self.live_vtab_transactions.borrow().contains_key(&key) {
+        let txn_key = LiveVtabTxnKey::Live(key.clone());
+        if self.live_vtab_transactions.borrow().contains_key(&txn_key) {
             return Ok(());
         }
 
@@ -28661,14 +28908,15 @@ impl Connection {
         let savepoint_watermark = self.current_live_vtab_savepoint_depth();
         self.live_vtab_transactions
             .borrow_mut()
-            .insert(key, savepoint_watermark);
+            .insert(txn_key, savepoint_watermark);
         Ok(())
     }
 
     fn live_vtab_sync_all(&self, cx: &Cx) -> Result<()> {
-        let names = self.active_live_vtab_names();
-        for table_name in names {
-            self.with_active_live_vtab_instance(cx, &table_name, "xSync", |instance| {
+        let keys = self.active_live_vtab_txn_keys_forward();
+        for txn_key in keys {
+            let table_name = txn_key.table_name().to_owned();
+            self.with_active_live_vtab_instance_by_key(cx, &txn_key, "xSync", |instance| {
                 instance.sync_txn(cx)
             })
             .map_err(|error| {
@@ -28693,18 +28941,19 @@ impl Connection {
         if self.live_vtab_transactions.borrow().is_empty() {
             return Ok(());
         }
-        let names = self.active_live_vtab_names();
-        for table_name in names {
+        let keys = self.active_live_vtab_txn_keys_forward();
+        for txn_key in keys {
+            let table_name = txn_key.table_name().to_owned();
             if let Some(watermark) = self
                 .live_vtab_transactions
                 .borrow_mut()
-                .get_mut(&table_name)
+                .get_mut(&txn_key)
             {
                 // Match SQLite's VTable.iSavepoint transition: SAVEPOINT_BEGIN
                 // advances the high-water mark before invoking xSavepoint.
                 *watermark = savepoint_watermark;
             }
-            self.with_active_live_vtab_instance(cx, &table_name, "xSavepoint", |instance| {
+            self.with_active_live_vtab_instance_by_key(cx, &txn_key, "xSavepoint", |instance| {
                 instance.savepoint(cx, level)
             })
             .map_err(|error| {
@@ -28725,22 +28974,24 @@ impl Connection {
         if self.live_vtab_transactions.borrow().is_empty() {
             return Ok(());
         }
-        let names = self.active_live_vtab_names();
+        let keys = self.active_live_vtab_txn_keys_forward();
         let mut errors = Vec::new();
-        for table_name in names {
+        for txn_key in keys {
             let should_invoke = self
                 .live_vtab_transactions
                 .borrow()
-                .get(&table_name)
+                .get(&txn_key)
                 .is_some_and(|watermark| *watermark > target);
             if !should_invoke {
                 continue;
             }
-            if let Err(error) =
-                self.with_active_live_vtab_instance(cx, &table_name, "xRelease", |instance| {
-                    instance.release(cx, level)
-                })
-            {
+            let table_name = txn_key.table_name().to_owned();
+            if let Err(error) = self.with_active_live_vtab_instance_by_key(
+                cx,
+                &txn_key,
+                "xRelease",
+                |instance| instance.release(cx, level),
+            ) {
                 errors.push(format!(
                     "virtual table {table_name} release({level}) failed: {error}"
                 ));
@@ -28759,22 +29010,24 @@ impl Connection {
                 "virtual-table rollback_to received negative savepoint level {level}"
             ))
         })?;
-        let names = self.active_live_vtab_names();
+        let keys = self.active_live_vtab_txn_keys_rollback();
         let mut errors = Vec::new();
-        for table_name in names {
+        for txn_key in keys {
             let should_invoke = self
                 .live_vtab_transactions
                 .borrow()
-                .get(&table_name)
+                .get(&txn_key)
                 .is_some_and(|watermark| *watermark > target);
             if !should_invoke {
                 continue;
             }
-            if let Err(error) =
-                self.with_active_live_vtab_instance(cx, &table_name, "xRollbackTo", |instance| {
-                    instance.rollback_to(cx, level)
-                })
-            {
+            let table_name = txn_key.table_name().to_owned();
+            if let Err(error) = self.with_active_live_vtab_instance_by_key(
+                cx,
+                &txn_key,
+                "xRollbackTo",
+                |instance| instance.rollback_to(cx, level),
+            ) {
                 errors.push(format!(
                     "virtual table {table_name} rollback_to({level}) failed: {error}"
                 ));
@@ -28794,14 +29047,17 @@ impl Connection {
         if self.live_vtab_transactions.borrow().is_empty() {
             return (true, Vec::new());
         }
-        let names = self.active_live_vtab_names();
+        let keys = self.active_live_vtab_txn_keys_forward();
         let mut all_succeeded = true;
         let mut invalidated_instances = Vec::new();
-        for table_name in names {
-            let commit_result =
-                self.with_active_live_vtab_instance(cx, &table_name, "xCommit", |instance| {
-                    instance.commit(cx)
-                });
+        for txn_key in keys {
+            let table_name = txn_key.table_name().to_owned();
+            let commit_result = self.with_active_live_vtab_instance_by_key(
+                cx,
+                &txn_key,
+                "xCommit",
+                |instance| instance.commit(cx),
+            );
             if let Err(error) = commit_result {
                 all_succeeded = false;
                 tracing::error!(
@@ -28809,7 +29065,7 @@ impl Connection {
                     error = %error,
                     "virtual-table commit finalizer failed after durable commit"
                 );
-                if let Some(taken) = self.take_active_live_vtab_instance(&table_name) {
+                if let Some(taken) = self.take_active_live_vtab_instance_by_key(&txn_key) {
                     invalidated_instances.push((table_name, taken));
                 }
             }
@@ -28826,7 +29082,7 @@ impl Connection {
         for (table_name, taken) in invalidated_instances {
             let action = match taken.origin {
                 LiveVtabRegistryOrigin::Live => LiveVtabCleanupAction::Disconnect,
-                LiveVtabRegistryOrigin::Dropped => LiveVtabCleanupAction::Destroy,
+                LiveVtabRegistryOrigin::Dropped { .. } => LiveVtabCleanupAction::Destroy,
             };
             if let Err(error) = self.cleanup_detached_live_vtab(cx, &table_name, taken, action) {
                 tracing::error!(
@@ -28839,30 +29095,46 @@ impl Connection {
     }
 
     fn live_vtab_rollback_all(&self, cx: &Cx) -> Result<()> {
-        let names = self.active_live_vtab_names();
+        let keys = self.active_live_vtab_txn_keys_rollback();
         let mut errors = Vec::new();
-        for table_name in names {
-            if let Err(error) =
-                self.with_active_live_vtab_instance(cx, &table_name, "xRollback", |instance| {
-                    instance.rollback(cx)
-                })
-            {
+        for txn_key in keys {
+            let table_name = txn_key.table_name().to_owned();
+            if let Err(error) = self.with_active_live_vtab_instance_by_key(
+                cx,
+                &txn_key,
+                "xRollback",
+                |instance| instance.rollback(cx),
+            ) {
                 errors.push(format!(
                     "virtual table {table_name} rollback failed: {error}"
                 ));
-                let cleanup_action =
-                    if self.live_vtab_was_created_in_current_transaction(&table_name) {
-                        LiveVtabCleanupAction::Destroy
-                    } else {
-                        LiveVtabCleanupAction::Disconnect
+                if let Some(taken) = self.take_active_live_vtab_instance_by_key(&txn_key) {
+                    let cleanup_action = match taken.origin {
+                        LiveVtabRegistryOrigin::Live => {
+                            if self.live_vtab_was_created_in_current_transaction(&table_name) {
+                                LiveVtabCleanupAction::Destroy
+                            } else {
+                                LiveVtabCleanupAction::Disconnect
+                            }
+                        }
+                        LiveVtabRegistryOrigin::Dropped {
+                            created_in_current_txn,
+                            ..
+                        } => {
+                            if created_in_current_txn {
+                                LiveVtabCleanupAction::Destroy
+                            } else {
+                                LiveVtabCleanupAction::Disconnect
+                            }
+                        }
                     };
-                if let Some(taken) = self.take_active_live_vtab_instance(&table_name)
-                    && let Err(cleanup_error) =
+                    if let Err(cleanup_error) =
                         self.cleanup_detached_live_vtab(cx, &table_name, taken, cleanup_action)
-                {
-                    errors.push(format!(
-                        "virtual table {table_name} cleanup after rollback failure failed: {cleanup_error}"
-                    ));
+                    {
+                        errors.push(format!(
+                            "virtual table {table_name} cleanup after rollback failure failed: {cleanup_error}"
+                        ));
+                    }
                 }
             }
         }
@@ -36627,7 +36899,7 @@ impl Connection {
             LiveVtabCleanupAction::Disconnect,
             "connection close",
         );
-        self.cleanup_live_vtab_instances_best_effort(
+        self.cleanup_staged_dropped_live_vtabs_best_effort(
             &cx,
             staged_dropped_vtab_instances,
             LiveVtabCleanupAction::Disconnect,
@@ -52878,6 +53150,9 @@ impl Connection {
                 self.clear_prepared_direct_insert_append_hint();
                 self.clear_pending_direct_write_runs();
 
+                let cleanup_cx = cx.create_child();
+                let _cleanup_mask = cleanup_cx.masked();
+
                 let mut cleanup_errors = Vec::new();
                 let mut pager_rollback_succeeded = false;
                 let mut concurrent_rollback_succeeded = true;
@@ -52918,11 +53193,11 @@ impl Connection {
                 if concurrent_rollback_succeeded
                     && let Some(txn) = self.active_txn.borrow_mut().as_mut()
                 {
-                    match txn.rollback_to_savepoint(cx, &savepoint_name) {
+                    match txn.rollback_to_savepoint(&cleanup_cx, &savepoint_name) {
                         Ok(()) => {
                             cleanup_crossed_savepoint_boundary = true;
                             pager_rollback_succeeded = true;
-                            if let Err(err) = txn.release_savepoint(cx, &savepoint_name) {
+                            if let Err(err) = txn.release_savepoint(&cleanup_cx, &savepoint_name) {
                                 cleanup_errors.push(format!(
                                     "pager release_savepoint('{savepoint_name}') failed: {err}"
                                 ));
@@ -52958,9 +53233,11 @@ impl Connection {
                 }
 
                 if concurrent_rollback_succeeded && pager_rollback_succeeded {
-                    match self.live_vtab_rollback_to_all(cx, live_vtab_level) {
+                    match self.live_vtab_rollback_to_all(&cleanup_cx, live_vtab_level) {
                         Ok(()) => {
-                            if let Err(err) = self.live_vtab_release_all(cx, live_vtab_level) {
+                            if let Err(err) =
+                                self.live_vtab_release_all(&cleanup_cx, live_vtab_level)
+                            {
                                 cleanup_errors.push(format!(
                                     "virtual-table release({live_vtab_level}) failed: {err}"
                                 ));
@@ -52984,7 +53261,7 @@ impl Connection {
                     }
                     return Err(self
                         .rollback_after_savepoint_boundary_failure(
-                            cx,
+                            &cleanup_cx,
                             &format!("statement savepoint cleanup failed after {purpose}"),
                             boundary_error,
                         )
@@ -53002,14 +53279,15 @@ impl Connection {
                     self.clear_pending_memdb_direct_upserts();
                     self.clear_fk_parent_validation_cache();
                     self.invalidate_qfs_on_rollback();
-                    if let Err(restore_error) = self.restore_snapshot(cx, &snapshot).await {
+                    if let Err(restore_error) = self.restore_snapshot(&cleanup_cx, &snapshot).await
+                    {
                         let boundary_error = FrankenError::Internal(format!(
                             "statement savepoint snapshot restore failed after {purpose}: \
                              {statement_error}; restore failed: {restore_error}"
                         ));
                         return Err(self
                             .rollback_after_savepoint_boundary_failure(
-                                cx,
+                                &cleanup_cx,
                                 &format!(
                                     "statement savepoint snapshot restore failed after {purpose}"
                                 ),
@@ -53021,7 +53299,8 @@ impl Connection {
                     // savepoint, and inline this future would size every
                     // statement's that runs under one (bd-go24j).
                     if let Err(reload_error) =
-                        boxed_future(|| self.refresh_memdb_after_savepoint_rollback(cx)).await
+                        boxed_future(|| self.refresh_memdb_after_savepoint_rollback(&cleanup_cx))
+                            .await
                     {
                         let boundary_error = FrankenError::Internal(format!(
                             "statement savepoint MemDatabase reload failed after {purpose}: \
@@ -53029,7 +53308,7 @@ impl Connection {
                         ));
                         return Err(self
                             .rollback_after_savepoint_boundary_failure(
-                                cx,
+                                &cleanup_cx,
                                 &format!(
                                     "statement savepoint MemDatabase reload failed after {purpose}"
                                 ),
@@ -84673,8 +84952,7 @@ impl Connection {
         let txn_has_pending_writes = txn.has_pending_writes();
         let txn_begin_visible_commit_seq = txn.published_visible_commit_seq_hint();
         let has_live_vtab_txns = !self.live_vtab_transactions.borrow().is_empty();
-        let live_vtab_commit_keys: Option<HashSet<String>> = has_live_vtab_txns
-            .then(|| self.active_live_vtab_names().into_iter().collect());
+        let live_vtab_commit_keys = self.active_live_vtab_commit_preservation_names();
 
         // Persistent read-only snapshot: if the autocommit transaction was
         // read-only and succeeded, park it for reuse by the next autocommit
@@ -90023,11 +90301,6 @@ impl Connection {
         if self.create_table_name_check(&create.name, false, create.if_not_exists)? {
             return Ok(());
         }
-        if self.has_staged_dropped_live_vtab(&table_name) {
-            return Err(FrankenError::NotImplemented(format!(
-                "recreating live virtual table {table_name} in the same transaction after DROP is not yet supported",
-            )));
-        }
 
         // Try the registered module registry first, then fall back to FTS5.
         let factory = {
@@ -90045,6 +90318,7 @@ impl Connection {
             full_args.extend(create.args.iter().cloned());
             let full_arg_refs: Vec<&str> = full_args.iter().map(String::as_str).collect();
             let cx = self.op_cx()?;
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
             let declared_columns = parse_declared_virtual_table_column_infos(&create.args);
             let factory_columns = self.invoke_live_vtab_callback("xColumnInfo", || {
                 Ok(factory.column_info(&full_arg_refs))
@@ -93095,17 +93369,22 @@ impl Connection {
         let old_key = old_name.to_ascii_uppercase();
         let new_key = new_name.to_ascii_uppercase();
         if old_key != new_key {
+            self.clear_fts5_content_stamp(&old_key);
+            self.clear_fts5_content_stamp(&new_key);
             let instance = self.vtab_instances.borrow_mut().remove(&old_key);
             if let Some(instance) = instance {
                 self.vtab_instances
                     .borrow_mut()
                     .insert(new_key.clone(), instance);
             }
-            let txn_depth = self.live_vtab_transactions.borrow_mut().remove(&old_key);
+            let txn_depth = self
+                .live_vtab_transactions
+                .borrow_mut()
+                .remove(&LiveVtabTxnKey::Live(old_key));
             if let Some(txn_depth) = txn_depth {
                 self.live_vtab_transactions
                     .borrow_mut()
-                    .insert(new_key, txn_depth);
+                    .insert(LiveVtabTxnKey::Live(new_key), txn_depth);
             }
         }
 
@@ -105795,9 +106074,7 @@ impl Connection {
         // application must ROLLBACK or resolve the violation and COMMIT again).
         self.recheck_deferred_fk_at_commit().await?;
         let commit_pre_txn_start = hot_path_profile_enabled().then(Instant::now);
-        let live_vtab_commit_keys: Option<HashSet<String>> =
-            (!self.live_vtab_transactions.borrow().is_empty())
-                .then(|| self.active_live_vtab_names().into_iter().collect());
+        let live_vtab_commit_keys = self.active_live_vtab_commit_preservation_names();
         if !self.live_vtab_transactions.borrow().is_empty()
             && let Err(sync_error) = self.live_vtab_sync_all(cx)
         {
@@ -143037,7 +143314,7 @@ impl Connection {
             LiveVtabCleanupAction::Disconnect,
             "empty schema reload displacement",
         );
-        self.cleanup_live_vtab_instances_best_effort(
+        self.cleanup_staged_dropped_live_vtabs_best_effort(
             cx,
             displaced_dropped_live_vtabs,
             LiveVtabCleanupAction::Disconnect,
@@ -144414,6 +144691,11 @@ impl Connection {
                 } else {
                     None
                 };
+            let displaced_any_live_vtab = displaced_vtab_instances.as_ref().is_some_and(
+                |(displaced_live, displaced_dropped)| {
+                    !displaced_live.is_empty() || !displaced_dropped.is_empty()
+                },
+            );
             #[allow(clippy::cast_possible_wrap)]
             {
                 *self.next_master_rowid.borrow_mut() = max_master_rowid.saturating_add(1).max(1);
@@ -144432,7 +144714,7 @@ impl Connection {
             let old_schema_cookie = *self.schema_cookie.borrow();
             *self.schema_cookie.borrow_mut() = schema_cookie;
             if old_schema_cookie != schema_cookie {
-                if schema_structure_changed {
+                if schema_structure_changed || displaced_any_live_vtab {
                     self.schema_generation
                         .set(self.schema_generation.get().wrapping_add(1));
                 } else {
@@ -144472,7 +144754,7 @@ impl Connection {
                     LiveVtabCleanupAction::Disconnect,
                     "schema reload displacement",
                 );
-                self.cleanup_live_vtab_instances_best_effort(
+                self.cleanup_staged_dropped_live_vtabs_best_effort(
                     cx,
                     displaced_dropped,
                     LiveVtabCleanupAction::Disconnect,
@@ -144518,7 +144800,7 @@ impl Drop for Connection {
                 LiveVtabCleanupAction::Disconnect,
                 "unawaited connection drop",
             );
-            self.cleanup_live_vtab_instances_best_effort(
+            self.cleanup_staged_dropped_live_vtabs_best_effort(
                 &cx,
                 staged_dropped_vtab_instances,
                 LiveVtabCleanupAction::Disconnect,
@@ -222145,7 +222427,8 @@ mod tests {
         ImplicitAutoindexSlot, InProcessPageLockTable, IoPollStrategy, LiveVtabRegistryUndo,
         MAX_TRIGGER_DEPTH, MAX_TRIGGER_PROGRAM_DEPTH, PagerBackend, PagerPublishedSnapshot,
         PragmaSchemaScope, Row, RuntimeConfig, RuntimeContext, SchemaEpoch, SharedRuntimeState,
-        SimplePager, Snapshot, TriggerDepthLimitOverrideGuard, TriggerFrameGuard,
+        SimplePager, Snapshot, StagedDroppedLiveVtab, TriggerDepthLimitOverrideGuard,
+        TriggerFrameGuard,
         arm_settle_rollback_error_once, arm_trigger_stack_probe, attached_schema_key,
         bind_placeholders_in_select_for_fallback, build_canonical_hash_join_key,
         builtin_table_function_risk, canonical_hash_join_value, canonicalize_select_placeholders,
@@ -222395,7 +222678,9 @@ mod tests {
                     .dropped_vtab_instances
                     .try_borrow()
                     .is_ok_and(|instances| {
-                        !instances.contains_key("STALE") && !instances.contains_key("DROPPED")
+                        !instances
+                            .values()
+                            .any(|staged| staged.table_name == "STALE" || staged.table_name == "DROPPED")
                     });
             let undo_registry_ready = connection
                 .live_vtab_registry_undo
@@ -266299,15 +266584,21 @@ mod tests {
     fn test_vtab_destroy_callback_runs_after_registry_commit_publication() {
         asupersync::test_utils::run_test(|| async {
             let connection = Rc::new(Connection::open(":memory:").await.unwrap());
-            connection
-                .dropped_vtab_instances
-                .borrow_mut()
-                .insert("DROPPED".to_owned(), Box::new(DropReentrantSchemaAwareVtab));
+            connection.dropped_vtab_instances.borrow_mut().insert(
+                1,
+                StagedDroppedLiveVtab {
+                    table_name: "DROPPED".to_owned(),
+                    instance: Box::new(DropReentrantSchemaAwareVtab),
+                    created_in_current_txn: false,
+                },
+            );
             connection
                 .live_vtab_registry_undo
                 .borrow_mut()
                 .push(LiveVtabRegistryUndo::Dropped {
                     table_name: "DROPPED".to_owned(),
+                    drop_id: 1,
+                    created_in_current_txn: false,
                 });
             let _guard = ReentrantVtabConnectionGuard::install(&connection);
             let cx = connection.op_cx().unwrap();
@@ -266343,15 +266634,21 @@ mod tests {
                 .vtab_instances
                 .borrow_mut()
                 .insert("STALE".to_owned(), Box::new(DropReentrantSchemaAwareVtab));
-            connection
-                .dropped_vtab_instances
-                .borrow_mut()
-                .insert("DROPPED".to_owned(), Box::new(DropReentrantSchemaAwareVtab));
+            connection.dropped_vtab_instances.borrow_mut().insert(
+                1,
+                StagedDroppedLiveVtab {
+                    table_name: "DROPPED".to_owned(),
+                    instance: Box::new(DropReentrantSchemaAwareVtab),
+                    created_in_current_txn: false,
+                },
+            );
             connection
                 .live_vtab_registry_undo
                 .borrow_mut()
                 .push(LiveVtabRegistryUndo::Dropped {
                     table_name: "DROPPED".to_owned(),
+                    drop_id: 1,
+                    created_in_current_txn: false,
                 });
             let _guard = ReentrantVtabConnectionGuard::install(&connection);
             connection.force_full_schema_reload_once.set(true);
@@ -266394,15 +266691,21 @@ mod tests {
                 .vtab_instances
                 .borrow_mut()
                 .insert("STALE".to_owned(), Box::new(DropReentrantSchemaAwareVtab));
-            connection
-                .dropped_vtab_instances
-                .borrow_mut()
-                .insert("DROPPED".to_owned(), Box::new(DropReentrantSchemaAwareVtab));
+            connection.dropped_vtab_instances.borrow_mut().insert(
+                1,
+                StagedDroppedLiveVtab {
+                    table_name: "DROPPED".to_owned(),
+                    instance: Box::new(DropReentrantSchemaAwareVtab),
+                    created_in_current_txn: false,
+                },
+            );
             connection
                 .live_vtab_registry_undo
                 .borrow_mut()
                 .push(LiveVtabRegistryUndo::Dropped {
                     table_name: "DROPPED".to_owned(),
+                    drop_id: 1,
+                    created_in_current_txn: false,
                 });
             let _guard = ReentrantVtabConnectionGuard::install(&connection);
 
@@ -266801,11 +267104,11 @@ mod tests {
                 "rolled-back CREATE VIRTUAL TABLE must remove the live instance"
             );
             assert!(
-                !conn.dropped_vtab_instances.borrow().contains_key("VT"),
+                !conn.has_staged_dropped_live_vtab("VT"),
                 "rolled-back CREATE VIRTUAL TABLE must not leave a staged drop"
             );
             assert!(
-                !conn.live_vtab_transactions.borrow().contains_key("VT"),
+                !conn.has_live_vtab_transaction("VT"),
                 "rolled-back CREATE VIRTUAL TABLE must clear enlisted VTAB state"
             );
             assert!(
@@ -266841,7 +267144,7 @@ mod tests {
                 "ROLLBACK TO SAVEPOINT must remove VTABs created after that savepoint"
             );
             assert!(
-                !conn.dropped_vtab_instances.borrow().contains_key("VT"),
+                !conn.has_staged_dropped_live_vtab("VT"),
                 "ROLLBACK TO SAVEPOINT must leave no staged VTAB instance behind"
             );
             assert!(
@@ -267112,7 +267415,7 @@ mod tests {
                 "DROP TABLE should hide the live VTAB immediately"
             );
             assert!(
-                conn.dropped_vtab_instances.borrow().contains_key("VT"),
+                conn.has_staged_dropped_live_vtab("VT"),
                 "DROP TABLE inside a transaction should stage the live VTAB for commit/rollback"
             );
             conn.execute("ROLLBACK;").await.unwrap();
@@ -267163,7 +267466,7 @@ mod tests {
                 "DROP TABLE inside savepoint should hide the live VTAB immediately"
             );
             assert!(
-                conn.dropped_vtab_instances.borrow().contains_key("VT"),
+                conn.has_staged_dropped_live_vtab("VT"),
                 "DROP TABLE inside savepoint should stage the live VTAB for restore/finalize"
             );
 
@@ -267195,7 +267498,7 @@ mod tests {
     }
 
     #[test]
-    fn test_live_vtab_recreate_same_name_after_drop_in_transaction_is_rejected() {
+    fn test_live_vtab_recreate_same_name_after_drop_in_transaction_rollback_restores_original() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
             conn.register_module(
@@ -267211,19 +267514,36 @@ mod tests {
 
             conn.execute("BEGIN;").await.unwrap();
             conn.execute("DROP TABLE vt;").await.unwrap();
-            let err = conn
-                .execute("CREATE VIRTUAL TABLE vt USING txn_test(value);")
+            conn.execute("CREATE VIRTUAL TABLE vt USING txn_test(value);")
                 .await
-                .expect_err(
-                    "same-name recreate should be rejected while the dropped VTAB is staged",
-                );
-            assert!(matches!(err, FrankenError::NotImplemented(_)));
+                .unwrap();
+            conn.execute("INSERT INTO vt(value) VALUES ('replacement');")
+                .await
+                .unwrap();
             assert!(
-                conn.dropped_vtab_instances.borrow().contains_key("VT"),
-                "rejected same-name recreate must keep the dropped VTAB staged for rollback/commit"
+                conn.vtab_instances.borrow().contains_key("VT"),
+                "replacement VTAB must be live under the recreated name"
+            );
+            assert!(
+                conn.has_staged_dropped_live_vtab("VT"),
+                "retiring VTAB must stay staged separately until COMMIT or ROLLBACK"
+            );
+            let mid_rows = conn
+                .query("SELECT rowid, value FROM vt ORDER BY rowid;")
+                .await
+                .unwrap();
+            assert_eq!(
+                mid_rows.iter().map(row_values).collect::<Vec<_>>(),
+                vec![vec![
+                    SqliteValue::Integer(1),
+                    SqliteValue::Text("replacement".into()),
+                ]],
+                "queries inside the transaction must observe only the replacement instance",
             );
 
             conn.execute("ROLLBACK;").await.unwrap();
+            assert!(conn.vtab_instances.borrow().contains_key("VT"));
+            assert!(conn.dropped_vtab_instances.borrow().is_empty());
             let rows = conn
                 .query("SELECT rowid, value FROM vt ORDER BY rowid;")
                 .await
@@ -267234,13 +267554,13 @@ mod tests {
                     SqliteValue::Integer(1),
                     SqliteValue::Text("keep".into()),
                 ]],
-                "ROLLBACK must restore the original VTAB after a rejected same-name recreate",
+                "ROLLBACK must destroy the replacement and restore the original VTAB",
             );
         });
     }
 
     #[test]
-    fn test_live_vtab_recreate_rejection_commit_finalizes_drop() {
+    fn test_live_vtab_recreate_same_name_after_drop_in_transaction_commit_retains_replacement() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
             conn.register_module(
@@ -267256,23 +267576,33 @@ mod tests {
 
             conn.execute("BEGIN;").await.unwrap();
             conn.execute("DROP TABLE vt;").await.unwrap();
-            let err = conn
-            .execute("CREATE VIRTUAL TABLE vt USING txn_test(value);").await
-            .expect_err("same-name recreate should remain rejected until staged-drop replacement is implemented");
-            assert!(matches!(err, FrankenError::NotImplemented(_)));
+            conn.execute("CREATE VIRTUAL TABLE vt USING txn_test(value);")
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO vt(value) VALUES ('replacement');")
+                .await
+                .unwrap();
 
             conn.execute("COMMIT;").await.unwrap();
             assert!(
-                !conn.vtab_instances.borrow().contains_key("VT"),
-                "COMMIT after rejected same-name recreate must finalize the drop"
+                conn.vtab_instances.borrow().contains_key("VT"),
+                "COMMIT after transactional DROP + recreate must retain the replacement instance"
             );
             assert!(
                 conn.dropped_vtab_instances.borrow().is_empty(),
-                "COMMIT after rejected same-name recreate must drain staged dropped VTAB instances"
+                "COMMIT after transactional DROP + recreate must destroy and drain staged dropped instances"
             );
-            assert!(
-                conn.query("SELECT rowid, value FROM vt;").await.is_err(),
-                "dropped VTAB must stay absent after COMMIT"
+            let rows = conn
+                .query("SELECT rowid, value FROM vt ORDER BY rowid;")
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.iter().map(row_values).collect::<Vec<_>>(),
+                vec![vec![
+                    SqliteValue::Integer(1),
+                    SqliteValue::Text("replacement".into()),
+                ]],
+                "COMMIT must retain only the replacement VTAB contents"
             );
         });
     }
@@ -267301,7 +267631,7 @@ mod tests {
                 "committed DROP TABLE must destroy staged VTAB instances"
             );
             assert!(
-                !conn.live_vtab_transactions.borrow().contains_key("VT"),
+                !conn.has_live_vtab_transaction("VT"),
                 "committed DROP TABLE must clear VTAB transaction enlistment"
             );
             assert!(
@@ -267933,8 +268263,8 @@ mod tests {
             );
             assert!(conn.in_transaction());
             assert!(!conn.vtab_instances.borrow().contains_key("VT"));
-            assert!(!conn.dropped_vtab_instances.borrow().contains_key("VT"));
-            assert!(!conn.live_vtab_transactions.borrow().contains_key("VT"));
+            assert!(!conn.has_staged_dropped_live_vtab("VT"));
+            assert!(!conn.has_live_vtab_transaction("VT"));
             assert!(
                 conn.query("SELECT sql FROM sqlite_master WHERE name = 'vt';")
                     .await
@@ -267986,7 +268316,7 @@ mod tests {
             );
             assert!(conn.in_transaction());
             assert!(conn.vtab_instances.borrow().contains_key("VT"));
-            assert!(!conn.dropped_vtab_instances.borrow().contains_key("VT"));
+            assert!(!conn.has_staged_dropped_live_vtab("VT"));
             let rows = conn.query("SELECT value FROM vt;").await.unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].values(), &[SqliteValue::Text("still-live".into())]);
