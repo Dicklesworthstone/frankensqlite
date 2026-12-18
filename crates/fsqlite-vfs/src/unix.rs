@@ -1997,6 +1997,20 @@ fn apply_create_file_mode(file: &File, create_mode: CreateFileMode) -> Option<In
 // bd-sz9j5: foreign WAL-participation probe
 // ---------------------------------------------------------------------------
 
+/// bd-kw1zu: the holder of a WAL WRITE slot an append was refused
+/// ([`UnixFile::foreign_wal_write_holder`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForeignWalWriteHolder {
+    /// Another fsqlite process: an append or a reserved transaction, neither
+    /// of which waits for readers while it holds WRITE.
+    FsqliteProcess,
+    /// Nobody holds it any longer.
+    Released,
+    /// Stock SQLite, this process's own lock manager, or a holder the query
+    /// cannot classify.
+    Other,
+}
+
 /// Outcome of one lock-neutral `F_GETLK` probe through a retained descriptor.
 enum PeerLockProbe {
     /// Another process holds a lock conflicting with a write lock on the range.
@@ -2681,6 +2695,12 @@ fn inode_key_from_file(file: &File) -> Result<InodeKey> {
 #[derive(Debug, Clone, Copy)]
 struct UnixExternalSharedSnapshotAttempt {
     prior_main_level: LockLevel,
+    /// bd-kw1zu (owner decision 2026-12-17, stock order): the WAL WRITE slot
+    /// this attempt took when its transaction reserved the write. In WAL mode
+    /// a writer's RESERVED also takes WRITE, as stock's BEGIN IMMEDIATE takes
+    /// WAL_WRITE_LOCK, because ordinary appends take only WRITE; it is
+    /// released with RESERVED.
+    writer_wal_write: bool,
 }
 
 /// Exact ownership of the physical append's WRITE and main-file fences.
@@ -3421,6 +3441,188 @@ impl UnixFile {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.release_shm_exclusive_slot(&mut info, slot)
+    }
+
+    /// bd-kw1zu (owner decision 2026-12-17, stock order): once a main-file
+    /// lock has reached RESERVED from below inside a transaction's shared
+    /// snapshot attempt on a WAL database, take the WAL WRITE slot as well, as
+    /// stock's BEGIN IMMEDIATE takes WAL_WRITE_LOCK. Ordinary appends take
+    /// only WRITE, so a transaction-level RESERVED alone would no longer
+    /// exclude them. A WRITE held by another handle of this process refuses at
+    /// once (its owner has to run on its executor to release it); a foreign
+    /// holder is waited for within the busy budget, as the main lock is. A
+    /// refusal returns the main lock to `prior_level`.
+    fn reserve_wal_writer_after_main_lock(
+        &mut self,
+        cx: &Cx,
+        prior_level: LockLevel,
+        level: LockLevel,
+    ) -> Result<()> {
+        if prior_level >= LockLevel::Reserved
+            || level < LockLevel::Reserved
+            || self.external_append_attempt.is_some()
+            || self.external_maintenance_attempt.is_some()
+            || self
+                .external_shared_snapshot_attempt
+                .is_none_or(|attempt| attempt.writer_wal_write)
+            || !(self.shm_info.is_some()
+                || self.wal_lifetime_claim == WalLifetimeClaim::Held
+                || self.main_header_is_wal())
+        {
+            return Ok(());
+        }
+        let timeout = Duration::from_millis(self.busy_timeout_ms);
+        let started = Instant::now();
+        let mut backoff = Duration::from_millis(1);
+        let mut retried_released = false;
+        loop {
+            let error = match self.acquire_external_wal_slot(cx, WAL_WRITE_LOCK) {
+                Ok(newly_acquired) => {
+                    if let Some(attempt) = self.external_shared_snapshot_attempt.as_mut() {
+                        attempt.writer_wal_write = newly_acquired;
+                    }
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            // As in `lock_external_wal_append`: only another fsqlite process's
+            // WRITE, with no checkpoint, reset or recovery holding CKPT, is
+            // waited for here with the transaction's read claim held. Every
+            // other holder refuses at once, so the begin can retry without the
+            // claim a checkpointer may be waiting for, as stock's
+            // `BEGIN IMMEDIATE` waits without its read lock.
+            let holder = if matches!(error, FrankenError::Busy) && !self.wal_write_held_in_process()
+            {
+                self.foreign_wal_write_holder()
+            } else {
+                ForeignWalWriteHolder::Other
+            };
+            if holder == ForeignWalWriteHolder::Released && !retried_released {
+                retried_released = true;
+                continue;
+            }
+            retried_released = false;
+            if holder == ForeignWalWriteHolder::Other || self.wal_checkpoint_slot_held_elsewhere() {
+                return self.restore_failed_main_lock_wait(prior_level, error);
+            }
+            let remaining = self.main_lock_wait_remaining(cx, started, timeout);
+            if remaining.is_zero() {
+                return self.restore_failed_main_lock_wait(prior_level, FrankenError::Busy);
+            }
+            if let Err(error) = checkpoint_or_abort(cx) {
+                return self.restore_failed_main_lock_wait(prior_level, error);
+            }
+            std::thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(Duration::from_millis(100));
+        }
+    }
+
+    /// bd-kw1zu: release the WAL WRITE slot a transaction's reservation took
+    /// (see [`Self::reserve_wal_writer_after_main_lock`]). A failed release
+    /// keeps the record for the retry.
+    fn release_snapshot_writer_wal_write(&mut self) -> Result<()> {
+        if !self
+            .external_shared_snapshot_attempt
+            .is_some_and(|attempt| attempt.writer_wal_write)
+        {
+            return Ok(());
+        }
+        self.release_external_wal_slot(WAL_WRITE_LOCK)?;
+        if let Some(attempt) = self.external_shared_snapshot_attempt.as_mut() {
+            attempt.writer_wal_write = false;
+        }
+        Ok(())
+    }
+
+    /// Whether another handle of this process holds the WAL WRITE slot.
+    fn wal_write_held_in_process(&self) -> bool {
+        self.shm_info.as_ref().is_some_and(|shm| {
+            let info = shm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            info.slots[usize::try_from(WAL_WRITE_LOCK).expect("WRITE slot fits")]
+                .exclusive_owner
+                .is_some_and(|owner| owner != self.shm_owner_id)
+        })
+    }
+
+    /// bd-kw1zu: whether any owner other than this handle, in this process or
+    /// another, holds WAL_CKPT_LOCK: a checkpoint, WAL reset or recovery, the
+    /// only WAL lock holders that may wait for readers. `true` when the
+    /// lock-neutral probe cannot tell.
+    fn wal_checkpoint_slot_held_elsewhere(&self) -> bool {
+        let Some(shm) = self.shm_info.as_ref() else {
+            return true;
+        };
+        let info = shm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = &info.slots[usize::try_from(WAL_CKPT_LOCK).expect("CKPT slot fits")];
+        if slot
+            .exclusive_owner
+            .is_some_and(|owner| owner != self.shm_owner_id)
+            || slot
+                .shared_holders
+                .iter()
+                .any(|(owner, count)| *owner != self.shm_owner_id && *count != 0)
+        {
+            return true;
+        }
+        let Some(lock_byte) = wal_lock_byte(WAL_CKPT_LOCK) else {
+            return true;
+        };
+        // OFD queries through the canonical descriptor report only other
+        // descriptions' locks: those of other processes.
+        foreign_lock_on_range(&info.file, lock_byte, 1).unwrap_or(true)
+    }
+
+    /// bd-kw1zu: who holds the WAL WRITE slot another owner refused to this
+    /// handle, by one lock-neutral query. Linux reports an open-file-
+    /// description lock, which every fsqlite process takes, with pid -1, and a
+    /// classic POSIX lock, which stock SQLite takes, with its owner's pid.
+    /// Elsewhere, and when the query fails, the holder is [`Other`].
+    ///
+    /// [`Other`]: ForeignWalWriteHolder::Other
+    fn foreign_wal_write_holder(&self) -> ForeignWalWriteHolder {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(shm) = self.shm_info.as_ref() else {
+                return ForeignWalWriteHolder::Other;
+            };
+            let info = shm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(lock_byte) = wal_lock_byte(WAL_WRITE_LOCK) else {
+                return ForeignWalWriteHolder::Other;
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let unlocked = libc::F_UNLCK as libc::c_short;
+            match posix_getlk(&*info.file, libc::F_WRLCK, lock_byte, 1) {
+                Ok(flock) if flock.l_type == unlocked => ForeignWalWriteHolder::Released,
+                Ok(flock) if flock.l_pid == -1 => ForeignWalWriteHolder::FsqliteProcess,
+                Ok(_) | Err(_) => ForeignWalWriteHolder::Other,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            ForeignWalWriteHolder::Other
+        }
+    }
+
+    /// bd-mc5pp under bd-kw1zu: whether a refused WRITE is held by another
+    /// handle of this process as a transaction-level reservation (its RESERVED
+    /// came from no append or maintenance attempt), which such a holder keeps
+    /// across statements; a sibling's own append or maintenance window is not
+    /// one, and neither is another process.
+    fn wal_write_held_by_local_transaction(&self) -> bool {
+        if !self.wal_write_held_in_process() {
+            return false;
+        }
+        let info = self
+            .inode_info_ref()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        info.n_reserved > 0 && !info.reserved_by_attempt
     }
 
     fn acquire_checkpoint_reader_slot(&mut self, cx: &Cx, reader: u32) -> Result<()> {
@@ -5799,7 +6001,7 @@ impl VfsFile for UnixFile {
                 Ok(())
             })();
             let Err(error) = result else {
-                return Ok(());
+                return self.reserve_wal_writer_after_main_lock(cx, prior_level, level);
             };
             let Some((lock_start, lock_len)) = native_contention else {
                 // Local owners must run on their executor to make progress. A
@@ -5852,11 +6054,16 @@ impl VfsFile for UnixFile {
             return Ok(());
         }
 
+        let target = level.min(self.lock_level);
+        // bd-kw1zu: a writer's WAL WRITE leaves with its RESERVED, before the
+        // main lock (reverse acquisition order).
+        if target < LockLevel::Reserved {
+            self.release_snapshot_writer_wal_write()?;
+        }
         let inode_info = Arc::clone(self.inode_info_ref());
         let mut info = inode_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let target = level.min(self.lock_level);
         Self::rollback_main_lock_state(
             &mut info,
             &mut self.lock_level,
@@ -5888,6 +6095,7 @@ impl VfsFile for UnixFile {
         // Arm the exact prior baseline before the first raw side effect.
         self.external_shared_snapshot_attempt = Some(UnixExternalSharedSnapshotAttempt {
             prior_main_level: self.lock_level,
+            writer_wal_write: false,
         });
         self.lock(cx, LockLevel::Shared)
     }
@@ -5904,6 +6112,9 @@ impl VfsFile for UnixFile {
         let Some(attempt) = self.external_shared_snapshot_attempt else {
             return Ok(());
         };
+        // bd-kw1zu: release a writer's WAL WRITE before its main lock; a failed
+        // release keeps the attempt (and the flag) for the retry.
+        self.release_snapshot_writer_wal_write()?;
         let inode_info = Arc::clone(self.inode_info_ref());
         let mut info = inode_info
             .lock()
@@ -5932,23 +6143,67 @@ impl VfsFile for UnixFile {
         // Publish the attempt before that operation or any raw lock change.
         self.external_append_attempt = Some(UnixExternalAppendAttempt {
             prior_main_level: self.lock_level,
-            main_restore_pending: true,
+            main_restore_pending: false,
             write_acquired: false,
             acquisition_complete: false,
         });
-        // Concurrent commits use the same main-before-WAL order as
-        // IMMEDIATE transactions and every maintenance/checkpoint path.
-        // Waiting here must leave WRITE available to the RESERVED owner.
+        // bd-kw1zu (owner decision 2026-12-17, stock order): an append takes
+        // only the WAL WRITE slot, as stock's writers do, never the main-file
+        // RESERVED byte. A transaction that reserved the write (BEGIN
+        // IMMEDIATE/EXCLUSIVE, an escalated writer) took WRITE with its
+        // RESERVED and keeps it to its end, so it still excludes every append.
+        //
+        // Another fsqlite process's WRITE is waited for here, within the busy
+        // budget and with the caller's read claim still held, as the RESERVED
+        // wait this replaces did: an fsqlite append or reserved transaction
+        // never waits for readers while it holds WRITE. Every other holder
+        // refuses at once so the caller can give up its read claim while it
+        // waits, as stock's own writer holds no read lock while it waits for
+        // WRITE (bd-reality-check-1022-llk6g.5.7): a stock writer (classic
+        // POSIX locks), a checkpoint, WAL reset or recovery (any holder of
+        // WAL_CKPT_LOCK, the only lock holders that wait for readers), a holder
+        // the probe cannot classify, and another handle of this process, whose
+        // owner has to run on its executor to release it.
         self.external_append_blocked_by_local_transaction = false;
-        if let Err(error) = self.lock(cx, LockLevel::Reserved) {
-            self.external_append_blocked_by_local_transaction =
-                self.main_lock_refused_by_local_transaction;
-            return Err(error);
-        }
-        if self.acquire_external_wal_slot(cx, WAL_WRITE_LOCK)?
-            && let Some(attempt) = self.external_append_attempt.as_mut()
-        {
-            attempt.write_acquired = true;
+        let timeout = Duration::from_millis(self.busy_timeout_ms);
+        let started = Instant::now();
+        let mut backoff = Duration::from_millis(1);
+        let mut retried_released = false;
+        loop {
+            let error = match self.acquire_external_wal_slot(cx, WAL_WRITE_LOCK) {
+                Ok(newly_acquired) => {
+                    if newly_acquired && let Some(attempt) = self.external_append_attempt.as_mut() {
+                        attempt.write_acquired = true;
+                    }
+                    break;
+                }
+                Err(error) => error,
+            };
+            let holder = if matches!(error, FrankenError::Busy) && !self.wal_write_held_in_process()
+            {
+                self.foreign_wal_write_holder()
+            } else {
+                ForeignWalWriteHolder::Other
+            };
+            // Released since the refusal: retry once at once, then wait.
+            if holder == ForeignWalWriteHolder::Released && !retried_released {
+                retried_released = true;
+                continue;
+            }
+            retried_released = false;
+            if holder == ForeignWalWriteHolder::Other || self.wal_checkpoint_slot_held_elsewhere() {
+                self.external_append_blocked_by_local_transaction =
+                    matches!(error, FrankenError::Busy)
+                        && self.wal_write_held_by_local_transaction();
+                return Err(error);
+            }
+            let remaining = self.main_lock_wait_remaining(cx, started, timeout);
+            if remaining.is_zero() {
+                return Err(FrankenError::Busy);
+            }
+            checkpoint_or_abort(cx)?;
+            std::thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(Duration::from_millis(100));
         }
         self.external_append_attempt
             .as_mut()
@@ -5966,11 +6221,15 @@ impl VfsFile for UnixFile {
         let Some(attempt) = self.external_append_attempt else {
             return Ok(false);
         };
+        // bd-kw1zu: the append owns WRITE when it took the slot itself, or when
+        // it runs inside this handle's transaction that reserved the write and
+        // holds it from its begin. Any other preowned WRITE is no authority.
+        let reserved_by_this_transaction = self
+            .external_shared_snapshot_attempt
+            .is_some_and(|snapshot| snapshot.writer_wal_write);
         if self.closed
             || !attempt.acquisition_complete
-            || !attempt.write_acquired
-            || !attempt.main_restore_pending
-            || self.lock_level < LockLevel::Reserved
+            || !(attempt.write_acquired || reserved_by_this_transaction)
         {
             return Ok(false);
         }
@@ -6096,10 +6355,11 @@ impl VfsFile for UnixFile {
         if self.takes_no_locks() {
             return Err(FrankenError::ReadOnly);
         }
-        // FrankenSQLite appends under the main-file RESERVED byte; stock
-        // SQLite appends under WAL_WRITE_LOCK. Hold both, plus CKPT, while
-        // allowing foreign idle WAL-lifetime SHARED claims. The caller must
-        // still acquire the backfill/reset reader gates before page writes.
+        // Appends, FrankenSQLite's (bd-kw1zu) and stock's, take
+        // WAL_WRITE_LOCK; a transaction that reserved the write holds main
+        // RESERVED with it. Hold both, plus CKPT, while allowing foreign idle
+        // WAL-lifetime SHARED claims. The caller must still acquire the
+        // backfill/reset reader gates before page writes.
         self.acquire_external_maintenance_fence(cx, true, LockLevel::Reserved, false)
     }
 
@@ -9648,13 +9908,117 @@ mod tests {
         }
     }
 
+    /// bd-kw1zu (owner decision 2026-12-17, stock order): an append takes only
+    /// WAL WRITE, so a foreign plain RESERVED never refuses it and it never
+    /// waits on the main file; a foreign transaction that reserved the write
+    /// (RESERVED inside its snapshot attempt, which takes WRITE as stock's
+    /// BEGIN IMMEDIATE does) refuses it at once, as another process's lock,
+    /// until that transaction ends. A build that dropped RESERVED from appends
+    /// without the reservation's WRITE would let the second append through.
     #[test]
-    fn wal_fence_append_waiter_preserves_reserved_owner_progress() {
-        check_wal_fence_waiter_order(
-            "append",
-            "unix::tests::wal_fence_append_waiter_preserves_reserved_owner_progress",
-            false,
+    fn wal_append_ignores_foreign_reserved_and_yields_to_a_foreign_write_reservation() {
+        const CHILD_PATH: &str = "FSQLITE_WAL_APPEND_RESERVATION_CHILD_PATH";
+        const TEST: &str = "unix::tests::wal_append_ignores_foreign_reserved_and_yields_to_a_foreign_write_reservation";
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let (mut file, _) = vfs
+                .open(&cx, Some(Path::new(&path)), open_flags_create())
+                .expect("open appending peer");
+            file.lock(&cx, LockLevel::Shared).unwrap();
+            file.set_busy_timeout_ms(10_000);
+            RESERVED_LOCK_WAIT_OBSERVER.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|| {
+                    panic!("an append must never wait on the main file");
+                }));
+            });
+            let mut command = String::new();
+            for expected in ["plain-reserved", "write-reservation", "released"] {
+                command.clear();
+                assert_ne!(std::io::stdin().read_line(&mut command).unwrap(), 0);
+                assert_eq!(command.trim(), expected);
+                let result = file.lock_external_wal_append(&cx);
+                if expected == "write-reservation" {
+                    assert!(
+                        matches!(result, Err(FrankenError::Busy)),
+                        "a foreign write reservation refuses the append: {result:?}"
+                    );
+                    assert!(
+                        !file.external_wal_append_blocked_by_local_transaction(),
+                        "another process's reservation is not a local transaction"
+                    );
+                    assert!(!file.owns_external_wal_append_write(&cx).unwrap());
+                } else {
+                    result.expect("nothing holds WRITE, so the append proceeds");
+                    assert!(file.owns_external_wal_append_write(&cx).unwrap());
+                }
+                assert_eq!(
+                    file.lock_level,
+                    LockLevel::Shared,
+                    "an append takes no main lock"
+                );
+                file.restore_external_wal_append_attempt(&cx).unwrap();
+                println!("{expected}-checked");
+                std::io::stdout().flush().unwrap();
+            }
+            RESERVED_LOCK_WAIT_OBSERVER.with(|slot| {
+                assert!(slot.borrow_mut().take().is_some());
+            });
+            file.close(&cx).unwrap();
+            return;
+        }
+
+        let (_dir, path) = make_temp_path("wal-append-foreign-reservation.db");
+        let (mut owner, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        // Map SHM so the owner's RESERVED inside a snapshot attempt is a WAL
+        // writer reservation.
+        owner.lock_external_wal_append(&cx).unwrap();
+        owner.restore_external_wal_append_attempt(&cx).unwrap();
+        let mut child = MvccTransportChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([TEST, "--exact", "--nocapture"])
+                .env(CHILD_PATH, &path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn appending peer"),
         );
+        let mut input = child.0.stdin.take().unwrap();
+        let mut output = BufReader::new(child.0.stdout.take().unwrap());
+        let mut step = |command: &str, input: &mut std::process::ChildStdin| {
+            writeln!(input, "{command}").unwrap();
+            input.flush().unwrap();
+            let witness = format!("{command}-checked");
+            loop {
+                let mut line = String::new();
+                assert_ne!(output.read_line(&mut line).unwrap(), 0, "missing {witness}");
+                if line.trim() == witness {
+                    break;
+                }
+            }
+        };
+
+        owner.lock(&cx, LockLevel::Reserved).unwrap();
+        step("plain-reserved", &mut input);
+        owner.unlock(&cx, LockLevel::None).unwrap();
+
+        owner.lock_external_shared_snapshot(&cx).unwrap();
+        owner.lock(&cx, LockLevel::Reserved).unwrap();
+        assert!(
+            owner
+                .external_shared_snapshot_attempt
+                .is_some_and(|attempt| attempt.writer_wal_write),
+            "RESERVED inside a WAL snapshot attempt reserves WRITE"
+        );
+        step("write-reservation", &mut input);
+        owner.restore_external_shared_snapshot_attempt(&cx).unwrap();
+        assert_eq!(owner.lock_level, LockLevel::None);
+
+        step("released", &mut input);
+        drop(input);
+        assert!(child.0.wait().unwrap().success());
+        owner.close(&cx).unwrap();
     }
 
     #[test]
@@ -9681,15 +10045,6 @@ mod tests {
             "maintenance",
             "unix::tests::wal_fence_maintenance_waiter_preserves_reserved_owner_progress",
             false,
-        );
-    }
-
-    #[test]
-    fn wal_fence_cancelled_append_waiter_restores_main_only() {
-        check_wal_fence_waiter_order(
-            "append",
-            "unix::tests::wal_fence_cancelled_append_waiter_restores_main_only",
-            true,
         );
     }
 
@@ -9739,19 +10094,21 @@ mod tests {
                             "maintenance" => file.lock_external_maintenance(&cx, true),
                             _ => unreachable!(),
                         };
-                        if blocked {
+                        // bd-kw1zu (stock order): an append takes no main-file
+                        // lock, so the parent's RESERVED never refuses it.
+                        if blocked && operation != "append" {
                             assert!(matches!(result, Err(FrankenError::Busy)), "{operation}");
                             assert_eq!(file.lock_level, LockLevel::Shared);
                         } else {
                             result.expect("try-once may succeed when the main fence is free");
                         }
                         if operation == "append" {
-                            // bd-mc5pp: RESERVED is held by the parent process,
-                            // so a refusal here is native, never a local
-                            // transaction.
+                            // bd-mc5pp: nothing of this process holds the write,
+                            // so the append is never classified as refused by a
+                            // local transaction.
                             assert!(
                                 !file.external_wal_append_blocked_by_local_transaction(),
-                                "a refusal by another process is not a local transaction's"
+                                "no local transaction holds the write"
                             );
                         }
                         assert_eq!(file.busy_timeout_ms, 10_000, "preserve configured policy");
@@ -9850,7 +10207,11 @@ mod tests {
         assert!(!file.owns_external_wal_append_write(&cx).unwrap());
         file.lock_external_wal_append(&cx).unwrap();
         assert!(file.owns_external_wal_append_write(&cx).unwrap());
-        assert_eq!(file.lock_level, LockLevel::Reserved);
+        assert_eq!(
+            file.lock_level,
+            LockLevel::Shared,
+            "an append takes no main-file lock (bd-kw1zu, stock order)"
+        );
         assert!(file.lock_external_wal_append(&cx).is_err());
         assert!(file.lock_external_maintenance(&cx, true).is_err());
         assert!(file.restore_external_shared_snapshot_attempt(&cx).is_err());
@@ -9905,15 +10266,16 @@ mod tests {
         file.close(&cx).unwrap();
     }
 
-    /// bd-mc5pp: an append refused at RESERVED is classified by the holder's
-    /// kind, both ways. A sibling holding RESERVED for its own append attempt
-    /// is not a local transaction, so the flush keeps waiting for it; a sibling
-    /// holding RESERVED as a transaction-level lock is, so the flush fails its
-    /// epoch. The inode records the kind with the claim and clears it with the
-    /// claim, and an attempt that finds RESERVED already held does not relabel
-    /// it.
+    /// bd-mc5pp under bd-kw1zu (stock order): an append takes only the WAL
+    /// WRITE slot, and a refusal there is classified by the holder's kind,
+    /// both ways. A sibling holding WRITE for its own append window is not a
+    /// local transaction, so the flush keeps waiting for it; a sibling that
+    /// reserved the write as a transaction (RESERVED inside its snapshot
+    /// attempt, which takes WRITE with it, as stock's BEGIN IMMEDIATE does) is,
+    /// so the flush fails its epoch. The reservation outlives the holder's own
+    /// appends and leaves with its snapshot attempt.
     #[test]
-    fn bd_mc5pp_append_refusal_is_classified_by_reserved_holder_kind() {
+    fn bd_mc5pp_append_refusal_is_classified_by_write_holder_kind() {
         let cx = Cx::new();
         let vfs = UnixVfs::new();
         let (_dir, path) = make_temp_path("wal-append-holder-kind.db");
@@ -9925,9 +10287,14 @@ mod tests {
         };
         file.lock_external_shared_snapshot(&cx).unwrap();
 
-        // The sibling holds RESERVED only for its own append window.
+        // The sibling holds WRITE only for its own append window.
         peer.lock_external_wal_append(&cx).expect("sibling append");
-        assert_eq!(reserved_kind(&peer), (1, true));
+        assert_eq!(
+            reserved_kind(&peer),
+            (0, false),
+            "an append takes no RESERVED"
+        );
+        assert!(peer.owns_external_wal_append_write(&cx).unwrap());
         assert!(matches!(
             file.lock_external_wal_append(&cx),
             Err(FrankenError::Busy)
@@ -9938,13 +10305,9 @@ mod tests {
         );
         file.restore_external_wal_append_attempt(&cx).unwrap();
         peer.restore_external_wal_append_attempt(&cx).unwrap();
-        assert_eq!(
-            reserved_kind(&peer),
-            (0, false),
-            "the kind leaves with the claim"
-        );
 
-        // The sibling holds RESERVED as a transaction-level lock.
+        // The sibling reserves the write as a transaction.
+        peer.lock_external_shared_snapshot(&cx).unwrap();
         peer.lock(&cx, LockLevel::Reserved).unwrap();
         assert_eq!(reserved_kind(&peer), (1, false));
         assert!(matches!(
@@ -9953,22 +10316,28 @@ mod tests {
         ));
         assert!(
             file.external_wal_append_blocked_by_local_transaction(),
-            "a sibling's transaction-level RESERVED blocks the append"
+            "a sibling's transaction-level write reservation blocks the append"
         );
         file.restore_external_wal_append_attempt(&cx).unwrap();
-        // The holder's own append finds RESERVED already held and keeps its kind.
+        // The holder's own append runs under its reservation and owns WRITE.
         peer.lock_external_wal_append(&cx)
             .expect("holder's own append");
-        assert_eq!(reserved_kind(&peer), (1, false));
+        assert!(peer.owns_external_wal_append_write(&cx).unwrap());
         peer.restore_external_wal_append_attempt(&cx).unwrap();
         assert_eq!(peer.lock_level, LockLevel::Reserved);
+        assert!(
+            matches!(file.lock_external_wal_append(&cx), Err(FrankenError::Busy)),
+            "the reservation outlives the holder's own append"
+        );
+        file.restore_external_wal_append_attempt(&cx).unwrap();
 
-        peer.unlock(&cx, LockLevel::None).unwrap();
+        peer.restore_external_shared_snapshot_attempt(&cx).unwrap();
         assert_eq!(reserved_kind(&peer), (0, false));
         file.lock_external_wal_append(&cx)
-            .expect("append once the sibling released RESERVED");
+            .expect("append once the sibling's transaction ended");
         assert!(!file.external_wal_append_blocked_by_local_transaction());
         file.restore_external_wal_append_attempt(&cx).unwrap();
+        file.restore_external_shared_snapshot_attempt(&cx).unwrap();
         peer.close(&cx).unwrap();
     }
 
@@ -10011,7 +10380,11 @@ mod tests {
             .expect("retain refused attempt");
         assert!(!refused.write_acquired);
         assert_eq!(refused.prior_main_level, LockLevel::Shared);
-        assert_eq!(file.lock_level, LockLevel::Reserved);
+        assert_eq!(
+            file.lock_level,
+            LockLevel::Shared,
+            "an append takes no main-file lock (bd-kw1zu)"
+        );
         file.restore_external_wal_append_attempt(&cx).unwrap();
         assert!(file.external_append_attempt.is_none());
         assert_eq!(file.lock_level, LockLevel::Shared);
@@ -10033,6 +10406,9 @@ mod tests {
         )
         .unwrap();
 
+        // A transaction-level write reservation: RESERVED inside the sibling's
+        // snapshot attempt takes WRITE with it (bd-kw1zu, stock order).
+        peer.lock_external_shared_snapshot(&cx).unwrap();
         peer.lock(&cx, LockLevel::Reserved).unwrap();
         assert!(matches!(
             file.lock_external_wal_append(&cx),
@@ -10040,31 +10416,22 @@ mod tests {
         ));
         assert!(
             file.external_wal_append_blocked_by_local_transaction(),
-            "bd-mc5pp: a sibling's transaction-level RESERVED blocks the append"
+            "bd-mc5pp: a sibling's transaction-level write reservation blocks the append"
         );
         assert!(!file.external_append_attempt.unwrap().write_acquired);
         assert!(
             !file.owns_external_wal_append_write(&cx).unwrap(),
-            "failed RESERVED must not acquire WRITE or append authority"
+            "a refused append has no WRITE or append authority"
         );
         file.restore_external_wal_append_attempt(&cx).unwrap();
         assert_eq!(file.lock_level, LockLevel::Shared);
         assert_eq!(peer.lock_level, LockLevel::Reserved);
-        peer.shm_lock(
-            &cx,
-            WAL_WRITE_LOCK,
-            1,
-            SQLITE_SHM_LOCK | SQLITE_SHM_EXCLUSIVE,
-        )
-        .expect("failed append released only its newly acquired WRITE");
-        peer.shm_lock(
-            &cx,
-            WAL_WRITE_LOCK,
-            1,
-            SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE,
-        )
-        .unwrap();
-        peer.unlock(&cx, LockLevel::None).unwrap();
+        peer.restore_external_shared_snapshot_attempt(&cx).unwrap();
+        assert_eq!(
+            peer.lock_level,
+            LockLevel::None,
+            "the reservation's WRITE and RESERVED leave with its snapshot attempt"
+        );
         peer.close(&cx).unwrap();
         file.lock_external_wal_append(&cx)
             .expect("retry after blocker leaves");
@@ -10092,26 +10459,31 @@ mod tests {
         assert!(!inode.lock().unwrap().has_lock_claims());
     }
 
+    /// bd-kw1zu (stock order): an append takes no main-file lock, so its
+    /// restore has no main surface. Even while the published main prefix
+    /// disagrees with the raw locks, it releases exactly its newly acquired
+    /// WRITE and leaves the main lock alone.
     #[test]
-    fn wal_append_restore_retries_main_failure_without_retaining_write() {
+    fn wal_append_restore_releases_write_without_a_main_surface() {
         let cx = Cx::new();
         let vfs = UnixVfs::new();
         let (_dir, path) = make_temp_path("wal-append-restore-retry.db");
         let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
         file.lock_external_shared_snapshot(&cx).unwrap();
         file.lock_external_wal_append(&cx).unwrap();
-        // Isolate independent restoration scheduling using the existing VFS
-        // test technique: raw locks/counters remain intact while the published
-        // prefix temporarily disagrees. This is not an OS syscall fault.
+        let armed = file.external_append_attempt.expect("armed append");
+        assert!(!armed.main_restore_pending, "an append takes no main lock");
+        assert!(armed.write_acquired);
+        // Controlled prefix disagreement (the existing VFS test technique,
+        // not an OS syscall fault): the append restore must not consult it.
         file.lock_level = LockLevel::None;
-        assert!(file.restore_external_wal_append_attempt(&cx).is_err());
-        assert!(!file.owns_external_wal_append_write(&cx).unwrap());
-        let retained = file
-            .external_append_attempt
-            .expect("retain failed main surface");
-        assert!(retained.main_restore_pending);
-        assert!(!retained.write_acquired);
-        assert!(file.restore_external_shared_snapshot_attempt(&cx).is_err());
+        file.restore_external_wal_append_attempt(&cx).unwrap();
+        assert!(file.external_append_attempt.is_none());
+        assert_eq!(
+            file.lock_level,
+            LockLevel::None,
+            "the append restore leaves the main lock alone"
+        );
         let (mut peer, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
         peer.shm_lock(
             &cx,
@@ -10119,7 +10491,7 @@ mod tests {
             1,
             SQLITE_SHM_LOCK | SQLITE_SHM_EXCLUSIVE,
         )
-        .expect("WRITE restoration is independent of failed main restoration");
+        .expect("the append restore released its WRITE");
         peer.shm_lock(
             &cx,
             WAL_WRITE_LOCK,
@@ -10127,9 +10499,7 @@ mod tests {
             SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE,
         )
         .unwrap();
-        file.lock_level = LockLevel::Reserved;
-        file.restore_external_wal_append_attempt(&cx).unwrap();
-        assert_eq!(file.lock_level, LockLevel::Shared);
+        file.lock_level = LockLevel::Shared;
         file.restore_external_shared_snapshot_attempt(&cx).unwrap();
         peer.close(&cx).unwrap();
         file.close(&cx).unwrap();
@@ -10815,7 +11185,11 @@ mod tests {
             return;
         }
 
-        for kind in ["append", "checkpoint", "recovery", "maintenance"] {
+        // An append takes no main-file lock since bd-kw1zu (stock order), so a
+        // plain RESERVED never makes it wait; its interplay with a transaction
+        // that reserved the write is pinned by
+        // `wal_append_ignores_foreign_reserved_and_yields_to_a_foreign_write_reservation`.
+        for kind in ["checkpoint", "recovery", "maintenance"] {
             for timeout in [0_u64, 25] {
                 let (_dir, path) = make_temp_path("gh519-main-contention.db");
                 let (mut immediate, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();

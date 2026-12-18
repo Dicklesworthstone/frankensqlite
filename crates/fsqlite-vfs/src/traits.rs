@@ -1742,11 +1742,12 @@ pub trait VfsFile: Send + Sync {
     fn lock_external_wal_append(&mut self, cx: &Cx) -> Result<()>;
 
     /// Whether the last [`Self::lock_external_wal_append`] on this handle was
-    /// refused because another handle of this process holds RESERVED as a
-    /// transaction-level lock (`BEGIN IMMEDIATE`/`EXCLUSIVE`, an escalated or
-    /// serialized writer), which its owner keeps across statements. A sibling
-    /// holding RESERVED or the WAL WRITE slot only for its own append or
-    /// maintenance window is not one, and neither is another process.
+    /// refused because another handle of this process holds the write as a
+    /// transaction-level reservation (`BEGIN IMMEDIATE`/`EXCLUSIVE`, an
+    /// escalated or serialized writer: its RESERVED and, since bd-kw1zu, the
+    /// WAL WRITE slot taken with it), which its owner keeps across statements.
+    /// A sibling holding WRITE only for its own append or maintenance window
+    /// is not one, and neither is another process.
     ///
     /// bd-mc5pp: the group-commit flush may run under a caller's commit
     /// registry guard, and a transaction-level holder can be waiting for that
@@ -1761,10 +1762,12 @@ pub trait VfsFile: Send + Sync {
     /// Whether this handle owns a complete, fresh physical append WRITE claim.
     ///
     /// This query never acquires a lock, maps SHM, or creates a file. True
-    /// requires the exact append attempt to have newly acquired native WRITE
-    /// and completed its main-file fence, with the live ownership ledger still
-    /// naming this handle. Preowned WRITE, partial acquisition, restoration in
-    /// progress, and cleanup-only descriptor transfer are not append authority.
+    /// requires the exact append attempt to have completed, with native WRITE
+    /// newly acquired by it or held by this handle's own transaction-level
+    /// write reservation since its begin (bd-kw1zu), and the live ownership
+    /// ledger still naming this handle. Any other preowned WRITE, partial
+    /// acquisition, restoration in progress, and cleanup-only descriptor
+    /// transfer are not append authority.
     /// Unsupported backends must explicitly refuse this native capability.
     fn owns_external_wal_append_write(&self, cx: &Cx) -> Result<bool>;
 

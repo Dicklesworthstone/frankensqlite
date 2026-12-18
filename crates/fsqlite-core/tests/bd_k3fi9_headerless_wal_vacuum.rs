@@ -22,21 +22,22 @@
 //!   read, and died. The next `VACUUM`, the first write after an fsqlite open,
 //!   succeeds; stock reads the result with integrity ok.
 //! - N1 (negative)
-//!   `a_peer_commit_inside_the_vacuum_publication_window_still_refuses_it`:
-//!   the same fixture as K1, and inside the `VACUUM`'s publication window
-//!   (after its transaction re-verified the source, before its commit takes
-//!   the append gate) the stock peer commits a row, writing the WAL's header,
-//!   and then asks for `wal_checkpoint(TRUNCATE)`. That is a real peer reset
-//!   of the generation the `VACUUM` read, and only the gate's whole-image
-//!   check can see it: the `VACUUM` is refused, the peer's row survives, and a
-//!   second `VACUUM` then compacts the database with it.
+//!   `a_stock_peer_cannot_commit_inside_the_vacuum_publication_window`: the
+//!   same fixture as K1, and inside the `VACUUM`'s publication window (after
+//!   its transaction re-verified the source, before its commit appends) the
+//!   stock peer tries to commit a row, which would write the WAL's header, and
+//!   then asks for `wal_checkpoint(TRUNCATE)`, a reset of the generation the
+//!   `VACUUM` read. The `VACUUM`'s reservation holds WAL_WRITE_LOCK to its end
+//!   as stock's `VACUUM` does (bd-kw1zu, owner decision 2026-12-17: stock
+//!   order), so both are refused as busy, nothing changes under the `VACUUM`,
+//!   and it compacts the database; the peer then commits its row, which
+//!   survives. A reservation without WRITE lets the peer commit there.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use fsqlite_core::connection::{Connection, Row};
-use fsqlite_error::FrankenError;
 use fsqlite_types::value::SqliteValue;
 
 const KEPT_ROWS: i64 = 10;
@@ -313,7 +314,7 @@ impl Drop for ObserverGuard {
 }
 
 #[test]
-fn a_peer_commit_inside_the_vacuum_publication_window_still_refuses_it() {
+fn a_stock_peer_cannot_commit_inside_the_vacuum_publication_window() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("k3fi9_n1.db");
     let stock = stock_peer_after_truncate(&db);
@@ -322,12 +323,12 @@ fn a_peer_commit_inside_the_vacuum_publication_window_still_refuses_it() {
     // The peer acts once, on this test's database only (other tests of this
     // binary VACUUM in parallel).
     let fired = Arc::new(AtomicBool::new(false));
-    let peer_committed = Arc::new(AtomicBool::new(false));
+    let peer_refused = Arc::new(AtomicBool::new(false));
     let peer_report = Arc::new(std::sync::Mutex::new(String::new()));
     let observer_db = db.clone();
-    let (observer_fired, observer_committed, observer_report) = (
+    let (observer_fired, observer_refused, observer_report) = (
         Arc::clone(&fired),
-        Arc::clone(&peer_committed),
+        Arc::clone(&peer_refused),
         Arc::clone(&peer_report),
     );
     let _guard = ObserverGuard;
@@ -337,14 +338,23 @@ fn a_peer_commit_inside_the_vacuum_publication_window_still_refuses_it() {
             return;
         }
         let peer = rusqlite::Connection::open(&observer_db).expect("window peer open");
-        peer.busy_timeout(std::time::Duration::from_secs(2))
+        peer.busy_timeout(std::time::Duration::from_millis(250))
             .expect("window peer busy_timeout");
         let insert = peer.execute("INSERT INTO t VALUES (9003, 'peer inside the window');", []);
-        observer_committed.store(insert.is_ok(), Ordering::SeqCst);
         let checkpoint: rusqlite::Result<(i64, i64, i64)> =
             peer.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             });
+        // A refused TRUNCATE reports busy as its first column (SQLite's
+        // `wal_checkpoint` returns rows, not SQLITE_BUSY).
+        let busy = |error: &rusqlite::Error| {
+            error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+        };
+        observer_refused.store(
+            insert.as_ref().is_err_and(busy)
+                && checkpoint.as_ref().is_ok_and(|(busy_flag, _, _)| *busy_flag == 1),
+            Ordering::SeqCst,
+        );
         *observer_report
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -356,61 +366,48 @@ fn a_peer_commit_inside_the_vacuum_publication_window_still_refuses_it() {
             .await
             .expect("fsqlite open");
         assert_header_less(&db, "after the fsqlite open");
-        let refused = conn.execute("VACUUM;").await;
+        let vacuum = conn.execute("VACUUM;").await;
         let report = peer_report
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         assert!(
-            fired.load(Ordering::SeqCst) && peer_committed.load(Ordering::SeqCst),
-            "the negative needs a peer commit inside the publication window: fired {}, peer \
-             {report}",
+            fired.load(Ordering::SeqCst) && peer_refused.load(Ordering::SeqCst),
+            "inside the VACUUM's publication window the stock peer's commit and TRUNCATE \
+             must both be refused as busy: fired {}, peer {report}",
             fired.load(Ordering::SeqCst)
         );
-        assert!(
-            matches!(
-                refused,
-                Err(FrankenError::BusySnapshot { .. } | FrankenError::Busy)
-            ),
-            "a VACUUM whose WAL a peer committed into inside its publication window must be \
-             refused: {refused:?} (peer {report})"
-        );
-        assert_eq!(
-            frank_int(&conn, "SELECT count(*) FROM t WHERE id = 9003;").await,
-            1,
-            "the peer's row survives the refused VACUUM (peer {report})"
-        );
-
-        // With the window closed, the next VACUUM compacts the database with
-        // the peer's row in it.
-        fsqlite_pager::pager::set_whole_image_publish_observer(None);
-        conn.execute("VACUUM;")
-            .await
-            .expect("a VACUUM after the peer's commit");
+        vacuum.unwrap_or_else(|error| {
+            panic!("the VACUUM nothing could write under must succeed: {error} (peer {report})")
+        });
         let (pages, free, rows) = frank_shape(&conn).await;
         assert_eq!(
             (free, rows),
-            (0, KEPT_ROWS + 1),
-            "after the second VACUUM (pages {pages})"
+            (0, KEPT_ROWS),
+            "after the VACUUM (pages {pages}, peer {report})"
         );
         assert!(
             (pages - stock_pages_before).abs() <= 2,
-            "the second VACUUM compacts: {pages} pages, stock's VACUUM of the image before the \
-             peer's row {stock_pages_before}"
+            "the VACUUM compacts: {pages} pages, stock's VACUUM of the same image \
+             {stock_pages_before}"
         );
         conn.close().await.expect("close");
     });
+    // With the window closed, the peer commits its row after the VACUUM.
+    stock
+        .execute("INSERT INTO t VALUES (9003, 'peer after the window');", [])
+        .expect("the peer's commit after the VACUUM");
     assert_eq!(
         stock_integrity_and_rows(&stock),
         ("ok".to_owned(), KEPT_ROWS + 1),
-        "the open stock peer after the refused and the second VACUUM"
+        "the open stock peer after the VACUUM and its own commit"
     );
     drop(stock);
     let stock = rusqlite::Connection::open(&db).expect("stock reopen");
     let peer_row: String = stock
         .query_row("SELECT payload FROM t WHERE id = 9003;", [], |r| r.get(0))
         .expect("the peer's row");
-    assert_eq!(peer_row, "peer inside the window");
+    assert_eq!(peer_row, "peer after the window");
     assert_eq!(
         stock_integrity_and_rows(&stock),
         ("ok".to_owned(), KEPT_ROWS + 1),
