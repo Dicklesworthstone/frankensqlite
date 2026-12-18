@@ -265,20 +265,6 @@ enclosing_item = "compile_and_wrap"
 payload = "prepare() supports SELECT, INSERT, UPDATE, DELETE, and PRAGMA statements only"
 
 [[runtime_stubs]]
-stub_id = "RSTUB-ACTIVE-0112"
-file = "crates/fsqlite-core/src/connection.rs"
-line = 49105
-kind = "not_implemented"
-kind_description = "FrankenError::NotImplemented runtime fallback"
-severity = "critical"
-feature_id = "SURF-SQL-CORE-001"
-owner = "track-d-engine-runtime"
-closure_strategy = "implement"
-anchor = "return Err(FrankenError::NotImplemented("
-enclosing_item = "materialize_update_limit_scope"
-payload = "UPDATE ... FROM with ORDER BY/LIMIT is not yet supported"
-
-[[runtime_stubs]]
 stub_id = "RSTUB-ACTIVE-0113"
 file = "crates/fsqlite-core/src/connection.rs"
 line = 49199
@@ -2636,3 +2622,6 @@ stub_id = "RSTUB-ACTIVE-0125"
 
 [[resolved_runtime_stubs]]
 stub_id = "RSTUB-ACTIVE-0123"
+
+[[resolved_runtime_stubs]]
+stub_id = "RSTUB-ACTIVE-0112"

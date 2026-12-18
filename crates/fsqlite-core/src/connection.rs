@@ -56230,29 +56230,32 @@ impl Connection {
                     renumbered_update = canonicalize_update_placeholders(update)?;
                     &renumbered_update
                 };
-                let (mut effective_update, _limited_row_count_hint) =
-                    lean_future(|| self.materialize_update_limit_scope(canonical_update, params))
-                        .await?;
+                let (mut effective_update, precomputed_from_limit_replay) = lean_future(|| {
+                    self.materialize_update_limit_scope(cx, canonical_update, params)
+                })
+                .await?;
                 // A correlated subquery inside `IN (...)` in the WHERE cannot be
                 // lowered by VDBE codegen; resolve the matching rowids via the
                 // interpreted SELECT path and rewrite to `rowid IN (...)` so the
-                // UPDATE executes by rowid. Live virtual tables route through their
-                // module below, so they are skipped here. (bd-t7m7y)
-                let corr_in_rewrite =
-                    if self.has_live_vtab_instance(&effective_update.table.name.name) {
-                        None
-                    } else {
-                        lean_future(|| {
-                            self.rewrite_correlated_in_where_to_rowids(
-                                &effective_update.table,
-                                effective_update.where_clause.as_ref(),
-                                &effective_update.order_by,
-                                effective_update.limit.as_ref(),
-                                params,
-                            )
-                        })
-                        .await?
-                    };
+                // UPDATE executes by rowid. Live virtual tables and already-
+                // materialized joined UPDATE ... ORDER BY/LIMIT scopes are
+                // skipped here. (bd-t7m7y)
+                let corr_in_rewrite = if precomputed_from_limit_replay.is_some()
+                    || self.has_live_vtab_instance(&effective_update.table.name.name)
+                {
+                    None
+                } else {
+                    lean_future(|| {
+                        self.rewrite_correlated_in_where_to_rowids(
+                            &effective_update.table,
+                            effective_update.where_clause.as_ref(),
+                            &effective_update.order_by,
+                            effective_update.limit.as_ref(),
+                            params,
+                        )
+                    })
+                    .await?
+                };
                 if let Some(rewritten) = corr_in_rewrite {
                     effective_update.order_by.clear();
                     effective_update.limit = None;
@@ -56285,6 +56288,21 @@ impl Connection {
                         return Err(FrankenError::NotImplemented(
                             "RETURNING is not supported for live virtual-table UPDATE".to_owned(),
                         ));
+                    }
+                    if let Some(MaterializedUpdateFromLimitReplay {
+                        locator_columns,
+                        set_columns,
+                        rows,
+                    }) = precomputed_from_limit_replay
+                    {
+                        let replay = DmlRowReplay::UpdateFrom {
+                            update: &effective_update,
+                            set_columns: &set_columns,
+                        };
+                        return boxed_future(|| {
+                            self.execute_dml_row_by_row(replay, params, &locator_columns, &rows)
+                        })
+                        .await;
                     }
                     let affected =
                         boxed_future(|| self.execute_live_vtab_update(&effective_update, params))
@@ -56330,6 +56348,25 @@ impl Connection {
                     return Err(FrankenError::NotImplemented(format!(
                         "UPDATE of the implicit rowid ({alias}) on a table with UPDATE triggers"
                     )));
+                }
+                if let Some(MaterializedUpdateFromLimitReplay {
+                    locator_columns,
+                    set_columns,
+                    rows,
+                }) = precomputed_from_limit_replay
+                {
+                    self.log_mem_execution_fallback(
+                        "update",
+                        "update_row_by_row_from_limit_select_fallback",
+                    )?;
+                    let replay = DmlRowReplay::UpdateFrom {
+                        update: &effective_update,
+                        set_columns: &set_columns,
+                    };
+                    return boxed_future(|| {
+                        self.execute_dml_row_by_row(replay, params, &locator_columns, &rows)
+                    })
+                    .await;
                 }
                 // bd-h7hox: the codegen compiles a SET subquery it cannot
                 // answer to a wrong value, so such an UPDATE runs row by row,
@@ -75319,16 +75356,20 @@ impl Connection {
                 };
 
                 self.set_statement_change_count(previous_changes);
-                let row_result = match evaluation_error {
-                    Some(error) => Err(error),
-                    None => {
-                        self.execute_statement_impl_after_background_status(
-                            row_statement,
-                            row_statement_params,
-                            None,
-                            false,
-                        )
-                        .await
+                let row_result = if self.root_cx.is_cancel_requested() {
+                    Err(FrankenError::Abort)
+                } else {
+                    match evaluation_error {
+                        Some(error) => Err(error),
+                        None => {
+                            self.execute_statement_impl_after_background_status(
+                                row_statement,
+                                row_statement_params,
+                                None,
+                                false,
+                            )
+                            .await
+                        }
                     }
                 };
                 match row_result {
@@ -75488,24 +75529,163 @@ impl Connection {
             .map(|rows| rows.len())
     }
 
-    /// Materialize the target row-set for `UPDATE ... ORDER BY/LIMIT` into a
-    /// deterministic key-filter expression so VDBE execution mutates only the
-    /// selected rows.
+    fn resolve_dml_limit_key(
+        &self,
+        table_ref: &fsqlite_ast::QualifiedTableRef,
+        limit: Option<&LimitClause>,
+        statement_kind: &str,
+    ) -> Result<Vec<String>> {
+        let locator_columns = self.dml_replay_locator_columns(table_ref)?;
+        if limit.is_none() {
+            return Err(FrankenError::FunctionError(format!(
+                "ORDER BY without LIMIT on {statement_kind}"
+            )));
+        }
+        let table_name = &table_ref.name.name;
+        locator_columns.ok_or_else(|| {
+            FrankenError::NotImplemented(format!(
+                "ORDER BY/LIMIT for UPDATE/DELETE requires rowid or INTEGER PRIMARY KEY on table `{table_name}`"
+            ))
+        })
+    }
+
+    async fn eval_dml_limit_and_offset(
+        &self,
+        clause: &LimitClause,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<(i64, i64)> {
+        let mut bound = clause.clone();
+        let mut bind_state = BindParamState::default();
+        let param_slice = params.unwrap_or_default();
+        for expr in bound.expressions_in_sql_order_mut() {
+            bind_placeholders_in_expr(expr, &mut bind_state, param_slice)?;
+        }
+        rewrite_in_expr(&mut bound.limit, self, true, params).await?;
+        let limit_val =
+            self.with_fallback_function_registry(|| eval_limit_expr_checked(&bound.limit))?;
+        if limit_val == 0 {
+            return Ok((0, 0));
+        }
+        let offset_val = if let Some(offset_expr) = bound.offset.as_mut() {
+            rewrite_in_expr(offset_expr, self, true, params).await?;
+            self.with_fallback_function_registry(|| eval_limit_expr_checked(offset_expr))?
+                .max(0)
+        } else {
+            0
+        };
+        Ok((limit_val, offset_val))
+    }
+
+    /// Materialize the target row-set for `UPDATE ... ORDER BY/LIMIT`.
+    ///
+    /// For single-table updates this rewrites the statement to a deterministic
+    /// key-filter expression. For joined `UPDATE ... FROM ... ORDER BY/LIMIT`,
+    /// it selects eligible joined targets with their aliases, bound parameters,
+    /// and ordering before mutation, deduplicating duplicate join matches so
+    /// each distinct target row is updated at most once with its matched source
+    /// values preserved intact.
     async fn materialize_update_limit_scope(
         &self,
+        cx: &Cx,
         update: &fsqlite_ast::UpdateStatement,
         params: Option<&[SqliteValue]>,
-    ) -> Result<(fsqlite_ast::UpdateStatement, Option<usize>)> {
+    ) -> Result<(
+        fsqlite_ast::UpdateStatement,
+        Option<MaterializedUpdateFromLimitReplay>,
+    )> {
         if update.order_by.is_empty() && update.limit.is_none() {
             return Ok((update.clone(), None));
         }
         if update.from.is_some() {
-            return Err(FrankenError::NotImplemented(
-                "UPDATE ... FROM with ORDER BY/LIMIT is not yet supported".to_owned(),
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            let locator_columns =
+                self.resolve_dml_limit_key(&update.table, update.limit.as_ref(), "UPDATE")?;
+            let limit_clause = update
+                .limit
+                .as_ref()
+                .expect("resolve_dml_limit_key verified LIMIT presence");
+            self.with_dml_target_table(&update.table, |table| {
+                Self::validate_update_target_columns(table, &update.assignments)
+            })??;
+            let set_pairs = Self::update_set_pairs(update)?;
+            let set_columns: Vec<String> = set_pairs
+                .iter()
+                .map(|(column, _)| (*column).to_owned())
+                .collect();
+            let projections = locator_columns
+                .iter()
+                .map(|column| Self::update_from_target_column(&update.table, column))
+                .chain(set_pairs.iter().map(|(_, value)| (*value).clone()))
+                .map(|expr| ResultColumn::Expr { expr, alias: None })
+                .collect();
+            let mut select = Self::build_update_from_target_select(
+                update,
+                projections,
+                update.where_clause.as_ref(),
+            );
+            select.order_by.clone_from(&update.order_by);
+            let (limit_val, offset_val) =
+                self.eval_dml_limit_and_offset(limit_clause, params).await?;
+            let mut rows: Vec<Vec<SqliteValue>> = Vec::new();
+            if limit_val == 0 {
+                // Keep zero-limit execution side-effect-free while still validating
+                // table/column/alias resolution and ORDER BY bindings.
+                select.limit = Some(LimitClause {
+                    limit: Expr::Literal(Literal::Integer(0), Span::ZERO),
+                    offset: None,
+                });
+                let _ = self
+                    .execute_statement(&Statement::Select(select), params)
+                    .await?;
+            } else {
+                let offset_usize = usize::try_from(offset_val).unwrap_or(usize::MAX);
+                let limit_usize =
+                    (limit_val >= 0).then(|| usize::try_from(limit_val).unwrap_or(usize::MAX));
+                let mut seen_locators: BTreeSet<Vec<SqliteValue>> = BTreeSet::new();
+                let mut skipped_targets = 0_usize;
+                for row in self
+                    .execute_statement(&Statement::Select(select), params)
+                    .await?
+                {
+                    if cx.checkpoint().is_err() || self.root_cx.is_cancel_requested() {
+                        return Err(FrankenError::Abort);
+                    }
+                    let values = row.values().to_vec();
+                    if values[..locator_columns.len()]
+                        .iter()
+                        .any(|value| matches!(value, SqliteValue::Null))
+                    {
+                        continue;
+                    }
+                    let locator = values[..locator_columns.len()].to_vec();
+                    if !seen_locators.insert(locator) {
+                        continue;
+                    }
+                    if skipped_targets < offset_usize {
+                        skipped_targets = skipped_targets.saturating_add(1);
+                        continue;
+                    }
+                    rows.push(values);
+                    if limit_usize.is_some_and(|limit| rows.len() >= limit) {
+                        break;
+                    }
+                }
+            }
+
+            let mut effective = update.clone();
+            effective.order_by.clear();
+            effective.limit = None;
+            return Ok((
+                effective,
+                Some(MaterializedUpdateFromLimitReplay {
+                    locator_columns,
+                    set_columns,
+                    rows,
+                }),
             ));
         }
 
-        let (filter, selected_rows) = self
+        let (filter, _selected_rows) = self
             .limit_scope_filter(
                 &update.table,
                 update.where_clause.as_ref(),
@@ -75520,7 +75700,7 @@ impl Connection {
         effective.where_clause = Some(filter);
         effective.order_by.clear();
         effective.limit = None;
-        Ok((effective, Some(selected_rows)))
+        Ok((effective, None))
     }
 
     /// Materialize the target row-set for `DELETE ... ORDER BY/LIMIT` into a
@@ -75571,18 +75751,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         statement_kind: &str,
     ) -> Result<(Expr, usize)> {
-        let locator_columns = self.dml_replay_locator_columns(table_ref)?;
-        if limit.is_none() {
-            return Err(FrankenError::FunctionError(format!(
-                "ORDER BY without LIMIT on {statement_kind}"
-            )));
-        }
-        let Some(locator_columns) = locator_columns else {
-            return Err(FrankenError::NotImplemented(format!(
-                "ORDER BY/LIMIT for UPDATE/DELETE requires rowid or INTEGER PRIMARY KEY on table `{}`",
-                table_ref.name.name
-            )));
-        };
+        let locator_columns = self.resolve_dml_limit_key(table_ref, limit, statement_kind)?;
         let projections = locator_columns
             .iter()
             .map(|column| ResultColumn::Expr {
@@ -215854,6 +216023,17 @@ fn push_hidden_rowid_eval_column(
         eval_row.push(SqliteValue::Integer(rowid));
         col_map.push((table.name.clone(), alias.to_owned(), true));
     }
+}
+
+/// Frozen joined target rows selected for `UPDATE ... FROM ... ORDER BY ... LIMIT`.
+///
+/// Each entry in `rows` holds `locator_columns` values followed by the matched
+/// source-bound values for `set_columns`, deduplicated to at most one update
+/// per target row before mutation begins.
+struct MaterializedUpdateFromLimitReplay {
+    locator_columns: Vec<String>,
+    set_columns: Vec<String>,
+    rows: Vec<Vec<SqliteValue>>,
 }
 
 /// The statement a row-by-row DML replay re-runs once per frozen row locator.
