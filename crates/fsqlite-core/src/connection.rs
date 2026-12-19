@@ -227,8 +227,7 @@ use fsqlite_pager::{
     PageCipherSlot, PagerCommitProfileSnapshot, PagerCommitState, PagerPublishedSnapshot,
     ReconfigureEmptyPageSizeOutcome, RollbackCleanup, SimplePager, SyncBeginSnapshot,
     TransactionKind, WalCommitSyncPolicy, page_buffer_pool_metrics_snapshot,
-    pager_commit_profile_snapshot,
-    reset_page_buffer_pool_metrics, reset_pager_commit_profile,
+    pager_commit_profile_snapshot, reset_page_buffer_pool_metrics, reset_pager_commit_profile,
 };
 use fsqlite_parser::lexer::Lexer;
 use fsqlite_parser::{Parser, StatementParseScratch, parse_statements_with_scratch};
@@ -19051,6 +19050,13 @@ pub struct Connection {
     /// paid toward the next row rebuild (see
     /// [`Connection::memdb_row_rebuild_paid_for`], bd-956o7).
     memdb_row_rebuild_rent: Cell<u64>,
+    /// Prepared fast-path reads the mirror's rows have served since they were
+    /// last rebuilt for one (see [`Connection::note_memdb_row_rebuild`],
+    /// bd-9l2du). Starts at the maximum: no rebuild has failed to pay yet.
+    memdb_rows_served: Cell<u64>,
+    /// How often the rent of the last rebuild was doubled (see
+    /// [`Connection::memdb_row_rebuild_doublings`]).
+    memdb_row_rebuild_backoff: Cell<u32>,
     /// When true, `execute_join_select` reads table data directly from
     /// `self.db` (the MemDatabase) instead of calling `self.query()` which
     /// would go through the pager and return current data.
@@ -21075,6 +21081,8 @@ impl Connection {
             memdb_hydrate_at_next_read: Cell::new(false),
             memdb_rows_owed: Cell::new(false),
             memdb_row_rebuild_rent: Cell::new(0),
+            memdb_rows_served: Cell::new(u64::MAX),
+            memdb_row_rebuild_backoff: Cell::new(0),
             time_travel_active: Cell::new(false),
             time_travel_capture_enabled: Cell::new(true),
             time_travel_commit_delta: RefCell::new(None),
@@ -21916,6 +21924,8 @@ impl Connection {
             memdb_hydrate_at_next_read: Cell::new(false),
             memdb_rows_owed: Cell::new(false),
             memdb_row_rebuild_rent: Cell::new(0),
+            memdb_rows_served: Cell::new(u64::MAX),
+            memdb_row_rebuild_backoff: Cell::new(0),
             time_travel_active: Cell::new(false),
             time_travel_capture_enabled: Cell::new(true),
             time_travel_commit_delta: RefCell::new(None),
@@ -35055,24 +35065,83 @@ impl Connection {
     /// page, which keeps any mix of reads and writes within about twice the
     /// better of the two. Images of at most 16 pages rebuild at once (under
     /// half a millisecond).
+    ///
+    /// Twice is what a reader beside a steady writer paid: the next commit
+    /// threw each rebuilt mirror away (bd-9l2du). So every rebuild in a row
+    /// whose rows served fewer reads than its rent doubles the rent of the
+    /// next, and one whose rows served as many resets it.
     fn memdb_row_rebuild_paid_for(&self, db_size: u32) -> bool {
-        const FREE_PAGES: u64 = 16;
+        let rent = Self::memdb_row_rebuild_base_rent(db_size);
+        self.memdb_row_rebuild_rent.get() >= rent << self.memdb_row_rebuild_doublings(rent)
+    }
+
+    /// The prepared fast-path reads that pay for one rebuild of the mirror's
+    /// rows, for an image of `db_size` pages.
+    fn memdb_row_rebuild_base_rent(db_size: u32) -> u64 {
+        const FREE_PAGES: u32 = 16;
         const READS_PER_PAGE: u64 = 2;
-        let rent_due = u64::from(db_size)
-            .saturating_sub(FREE_PAGES)
-            .saturating_mul(READS_PER_PAGE);
-        self.memdb_row_rebuild_rent.get() >= rent_due
+        u64::from(db_size.saturating_sub(FREE_PAGES)) * READS_PER_PAGE
+    }
+
+    /// How often the rent of the next rebuild is doubled, given what the last
+    /// rebuilt rows served. At the limit of 16 times the rent, rebuilds cost
+    /// about a sixteenth of the pager reads between them.
+    fn memdb_row_rebuild_doublings(&self, rent: u64) -> u32 {
+        const MAX_DOUBLINGS: u32 = 4;
+        if self.memdb_rows_served.get() >= rent {
+            0
+        } else {
+            (self.memdb_row_rebuild_backoff.get() + 1).min(MAX_DOUBLINGS)
+        }
     }
 
     /// Account one prepared fast-path read: rent accrues while the mirror's
-    /// rows are unloaded and is cleared by a read that finds them loaded.
+    /// rows are unloaded; a read that finds them loaded is one they served.
     fn note_memdb_row_rebuild_rent(&self) {
         if self.memdb_rows_loaded.get() {
-            self.memdb_row_rebuild_rent.set(0);
+            self.memdb_rows_served
+                .set(self.memdb_rows_served.get().saturating_add(1));
         } else {
             self.memdb_row_rebuild_rent
                 .set(self.memdb_row_rebuild_rent.get().saturating_add(1));
         }
+    }
+
+    /// Account one rebuild of the mirror's rows for a prepared fast-path read
+    /// (bd-9l2du): what the new rows serve from here on decides the rent of the
+    /// next one.
+    fn note_memdb_row_rebuild(&self, db_size: u32) {
+        let rent = Self::memdb_row_rebuild_base_rent(db_size);
+        self.memdb_row_rebuild_backoff
+            .set(self.memdb_row_rebuild_doublings(rent));
+        self.memdb_rows_served.set(0);
+    }
+
+    /// Record that a reload of the mirror did or did not load its tables' rows.
+    /// Loading them spends the rent paid so far, whichever statement asked.
+    fn set_memdb_rows_loaded(&self, loaded: bool) {
+        self.memdb_rows_loaded.set(loaded);
+        if loaded {
+            self.memdb_row_rebuild_rent.set(0);
+        }
+    }
+
+    /// Whether a prepared fast-path read leaves the row mirror alone
+    /// (bd-9l2du): its rows are unloaded and their rebuild is not paid for, so
+    /// refreshing the mirror could not serve the read. The begin of the read's
+    /// own transaction then finds a newer commit and reloads the schema, as it
+    /// does for an image over the hydration budget (bd-05xlf).
+    ///
+    /// Only in WAL mode: a rollback-journal connection notices a switch to WAL
+    /// when it binds the publication (bd-cf0be). Only where reads answer from
+    /// the pager (`reject_mem_fallback`): elsewhere that begin loads the rows.
+    fn file_backed_fast_path_skips_mirror(&self) -> bool {
+        if self.memdb_rows_loaded.get() || !*self.reject_mem_fallback.borrow() {
+            return false;
+        }
+        let published = self.pager.published_snapshot();
+        published.journal_mode == JournalMode::Wal
+            && !self.memdb_row_rebuild_paid_for(published.db_size)
     }
 
     #[inline]
@@ -36098,6 +36167,9 @@ impl Connection {
                         continue;
                     }
                     result => result?,
+                }
+                if hydrate_rows && matches!(mode, MemdbRowHydrationMode::PreparedFastPath) {
+                    self.note_memdb_row_rebuild(publication.snapshot.db_size);
                 }
             }
             self.remember_autocommit_publication(scenario_id, publication);
@@ -43977,6 +44049,10 @@ impl Connection {
         self.refresh_memdb_from_cached_write_txn_if_stale(cx)
             .await?;
         if !self.clean_file_backed_prepared_memdb_fast_path_candidate(stmt) {
+            return Ok(false);
+        }
+        if self.file_backed_fast_path_skips_mirror() {
+            self.note_memdb_row_rebuild_rent();
             return Ok(false);
         }
 
@@ -83637,7 +83713,8 @@ impl Connection {
                 && stmt
                     .prepared_query_fast_path
                     .as_ref()
-                    .is_some_and(PreparedQueryFastPath::can_use_clean_file_backed_memdb);
+                    .is_some_and(PreparedQueryFastPath::can_use_clean_file_backed_memdb)
+                && !self.file_backed_fast_path_skips_mirror();
             if hydrate_file_backed_fast_path {
                 let _ = self
                     .refresh_memdb_if_stale_with_publication_and_mode(
@@ -142699,7 +142776,7 @@ impl Connection {
         // bd-#70 wedge extension: raise the finalized commit clock floor so
         // the plan-cache epoch lookup observes this cross-process refresh.
         self.set_memdb_visible_commit_seq_from_publication(bound_visible_commit_seq);
-        self.memdb_rows_loaded.set(true);
+        self.set_memdb_rows_loaded(true);
         self.memdb_requires_active_txn_reload.set(false);
         self.memdb_storage_count_shortcuts_safe.set(true);
         self.clear_pending_memdb_direct_upserts();
@@ -143687,7 +143764,7 @@ impl Connection {
         *self.change_counter.borrow_mut() = 0;
         // bd-#70 wedge extension: raise the finalized commit clock floor.
         self.set_memdb_visible_commit_seq_from_publication(bound_visible_commit_seq);
-        self.memdb_rows_loaded.set(hydrate_rows);
+        self.set_memdb_rows_loaded(hydrate_rows);
         self.memdb_requires_active_txn_reload.set(false);
         self.memdb_storage_count_shortcuts_safe.set(hydrate_rows);
         self.clear_pending_local_live_vtab_preservation();
@@ -145123,7 +145200,7 @@ impl Connection {
             *self.change_counter.borrow_mut() = change_counter;
             // bd-#70 wedge extension: raise the finalized commit clock floor.
             self.set_memdb_visible_commit_seq_from_publication(bound_visible_commit_seq);
-            self.memdb_rows_loaded.set(hydrate_rows);
+            self.set_memdb_rows_loaded(hydrate_rows);
             self.memdb_requires_active_txn_reload.set(false);
             self.memdb_storage_count_shortcuts_safe.set(hydrate_rows);
             self.clear_pending_local_live_vtab_preservation();
@@ -237681,7 +237758,7 @@ mod tests {
 
             // The read that pays the last of the rent rebuilds the rows (in
             // the prepared read's own refresh, after its fast-path check found
-            // them unloaded); the next read finds them loaded and clears it.
+            // them unloaded) and spends it; the next read finds them loaded.
             for read in 1..=rent_due + 1 {
                 let id = i64::try_from(read % 801).unwrap() + 1;
                 let rows = stmt
@@ -237694,10 +237771,10 @@ mod tests {
                     vec![vec![SqliteValue::Text(expected.into())]],
                     "read {read} of id {id}"
                 );
-                let expected_state = match read.cmp(&rent_due) {
-                    std::cmp::Ordering::Less => (false, read),
-                    std::cmp::Ordering::Equal => (true, read),
-                    std::cmp::Ordering::Greater => (true, 0),
+                let expected_state = if read < rent_due {
+                    (false, read)
+                } else {
+                    (true, 0)
                 };
                 assert_eq!(
                     (conn.memdb_rows_loaded.get(), conn.memdb_row_rebuild_rent.get()),
@@ -237738,6 +237815,316 @@ mod tests {
                 vec![vec![SqliteValue::Text("three".into())]]
             );
             assert!(small.memdb_rows_loaded.get());
+        });
+    }
+
+    #[test]
+    fn test_mirror_rebuilds_back_off_while_commits_discard_them() {
+        /// Commit `n` to row 200 on `writer`, then look the row up on `reader`
+        /// until a lookup rebuilds the mirror's rows; how many that took.
+        async fn lookups_until_rebuilt(
+            writer: &Connection,
+            reader: &Connection,
+            stmt: &super::PreparedStatement<'_>,
+            n: i64,
+        ) -> u64 {
+            writer
+                .execute(&format!("UPDATE back_t SET n = {n} WHERE id = 200;"))
+                .await
+                .unwrap();
+            let mut lookups = 0_u64;
+            loop {
+                lookups += 1;
+                let rows = stmt
+                    .query_with_params(&[SqliteValue::Integer(200)])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rows.iter().map(row_values).collect::<Vec<_>>(),
+                    vec![vec![SqliteValue::Integer(n)]],
+                    "lookup {lookups} after commit {n}"
+                );
+                if reader.memdb_rows_loaded.get() {
+                    return lookups;
+                }
+            }
+        }
+
+        async fn serve(stmt: &super::PreparedStatement<'_>, lookups: u64) {
+            for _ in 0..lookups {
+                stmt.query_with_params(&[SqliteValue::Integer(200)])
+                    .await
+                    .unwrap();
+            }
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            // bd-9l2du: beside a steady writer the next commit threw away every
+            // rebuilt mirror, and the reader paid for another one as soon as
+            // its lookups had been worth one rebuild.
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir
+                .path()
+                .join("back-off.db")
+                .to_string_lossy()
+                .into_owned();
+            let writer = Connection::open(path.clone()).await.unwrap();
+            writer.execute("PRAGMA journal_mode=WAL;").await.unwrap();
+            writer
+                .execute("CREATE TABLE back_t (id INTEGER PRIMARY KEY, n INTEGER, b TEXT);")
+                .await
+                .unwrap();
+            let pad = "b".repeat(200);
+            writer.execute("BEGIN;").await.unwrap();
+            for id in 1..=450 {
+                writer
+                    .execute(&format!("INSERT INTO back_t VALUES ({id}, 1000, '{pad}');"))
+                    .await
+                    .unwrap();
+            }
+            writer.execute("COMMIT;").await.unwrap();
+            let reader = Connection::open(path).await.unwrap();
+            let stmt = reader
+                .prepare("SELECT n FROM back_t WHERE id = ?1;")
+                .await
+                .unwrap();
+            let pages = reader.query_row("PRAGMA page_count;").await.unwrap();
+            let pages = match row_values(&pages)[0] {
+                SqliteValue::Integer(pages) => u64::try_from(pages).unwrap(),
+                ref other => panic!("page_count: {other:?}"),
+            };
+            assert!(pages > 20, "the image must be past the free pages: {pages}");
+            let rent = (pages - 16) * 2;
+
+            // No rebuilt mirror serves a lookup: each makes the next dearer.
+            for (round, times) in [1, 2, 4, 8, 16, 16].into_iter().enumerate() {
+                let n = 1001 + i64::try_from(round).unwrap();
+                assert_eq!(
+                    lookups_until_rebuilt(&writer, &reader, &stmt, n).await,
+                    rent * times,
+                    "rebuild {round}; rent {rent}"
+                );
+            }
+            // One that serves as many lookups as its rent resets it.
+            serve(&stmt, rent).await;
+            assert_eq!(
+                lookups_until_rebuilt(&writer, &reader, &stmt, 1010).await,
+                rent
+            );
+            // One lookup short of that, the rent doubles again.
+            serve(&stmt, rent - 1).await;
+            assert_eq!(
+                lookups_until_rebuilt(&writer, &reader, &stmt, 1011).await,
+                rent * 2
+            );
+        });
+    }
+
+    #[test]
+    fn test_prepared_lookups_see_a_siblings_commits_with_and_without_mirror_rows() {
+        const COMMITS: [&str; 7] = [
+            "UPDATE sib_t SET b = 'changed' WHERE id = 200;",
+            "INSERT INTO sib_t VALUES (1000, 7, 'inserted');",
+            "DELETE FROM sib_t WHERE id = 200;",
+            // Splits leaves of the table and of its index.
+            "INSERT INTO sib_t SELECT id + 2000, k, b FROM sib_t WHERE id <= 120;",
+            "UPDATE sib_t SET k = 7 WHERE id = 300;",
+            "CREATE TABLE sib_other (x);",
+            "ALTER TABLE sib_t ADD COLUMN extra;",
+        ];
+
+        /// The answers of the held statements and of the same queries run
+        /// afresh on the connection that made the commits.
+        async fn compare(
+            writer: &Connection,
+            by_id: &super::PreparedStatement<'_>,
+            by_key: &super::PreparedStatement<'_>,
+            in_range: &super::PreparedStatement<'_>,
+            label: &str,
+        ) {
+            for id in [1, 200, 300, 450, 1000, 2001, 2120] {
+                assert_eq!(
+                    by_id
+                        .query_with_params(&[SqliteValue::Integer(id)])
+                        .await
+                        .unwrap()
+                        .iter()
+                        .map(row_values)
+                        .collect::<Vec<_>>(),
+                    writer
+                        .query(&format!("SELECT b FROM sib_t WHERE id = {id};"))
+                        .await
+                        .unwrap()
+                        .iter()
+                        .map(row_values)
+                        .collect::<Vec<_>>(),
+                    "{label}: id {id}"
+                );
+            }
+            for key in [7, 20, 30] {
+                assert_eq!(
+                    by_key
+                        .query_with_params(&[SqliteValue::Integer(key)])
+                        .await
+                        .unwrap()
+                        .iter()
+                        .map(row_values)
+                        .collect::<Vec<_>>(),
+                    writer
+                        .query(&format!("SELECT id FROM sib_t WHERE k = {key};"))
+                        .await
+                        .unwrap()
+                        .iter()
+                        .map(row_values)
+                        .collect::<Vec<_>>(),
+                    "{label}: key {key}"
+                );
+            }
+            assert_eq!(
+                in_range
+                    .query_with_params(&[SqliteValue::Integer(150), SqliteValue::Integer(2060)])
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(row_values)
+                    .collect::<Vec<_>>(),
+                writer
+                    .query("SELECT COUNT(*) FROM sib_t WHERE id >= 150 AND id < 2060;")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(row_values)
+                    .collect::<Vec<_>>(),
+                "{label}: range"
+            );
+        }
+
+        /// Leave the reader's mirror rows loaded, or unloaded with no rent
+        /// paid toward their rebuild.
+        async fn set_rows(
+            writer: &Connection,
+            reader: &Connection,
+            by_id: &super::PreparedStatement<'_>,
+            loaded: bool,
+        ) {
+            if loaded {
+                reader.memdb_row_rebuild_rent.set(u64::MAX);
+            } else {
+                writer
+                    .execute("UPDATE sib_t SET b = b WHERE id = 1;")
+                    .await
+                    .unwrap();
+                reader.memdb_row_rebuild_rent.set(0);
+            }
+            by_id
+                .query_with_params(&[SqliteValue::Integer(1)])
+                .await
+                .unwrap();
+            assert_eq!(reader.memdb_rows_loaded.get(), loaded);
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            // bd-9l2du: while the rows are unloaded and their rebuild is not
+            // paid for, a prepared lookup no longer refreshes the mirror before
+            // the begin of its own read transaction.
+            let _profile_guard =
+                super::pager_routing_tests::StatementReuseHotPathProfileGuard::new();
+            let pad = "s".repeat(200);
+            for loaded in [true, false] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let path = dir
+                    .path()
+                    .join("siblings.db")
+                    .to_string_lossy()
+                    .into_owned();
+                let writer = Connection::open(path.clone()).await.unwrap();
+                writer.execute("PRAGMA journal_mode=WAL;").await.unwrap();
+                writer
+                    .execute("CREATE TABLE sib_t (id INTEGER PRIMARY KEY, k INTEGER, b TEXT);")
+                    .await
+                    .unwrap();
+                writer
+                    .execute("CREATE INDEX sib_k ON sib_t(k);")
+                    .await
+                    .unwrap();
+                writer.execute("BEGIN;").await.unwrap();
+                for id in 1..=450 {
+                    let key = id % 90;
+                    writer
+                        .execute(&format!("INSERT INTO sib_t VALUES ({id}, {key}, '{pad}');"))
+                        .await
+                        .unwrap();
+                }
+                writer.execute("COMMIT;").await.unwrap();
+
+                let reader = Connection::open(path).await.unwrap();
+                let by_id = reader
+                    .prepare("SELECT b FROM sib_t WHERE id = ?1;")
+                    .await
+                    .unwrap();
+                let by_key = reader
+                    .prepare("SELECT id FROM sib_t WHERE k = ?1;")
+                    .await
+                    .unwrap();
+                let in_range = reader
+                    .prepare("SELECT COUNT(*) FROM sib_t WHERE id >= ?1 AND id < ?2;")
+                    .await
+                    .unwrap();
+                for stmt in [&by_id, &by_key, &in_range] {
+                    assert!(stmt.prepared_query_fast_path.as_ref().is_some_and(
+                        super::PreparedQueryFastPath::can_use_clean_file_backed_memdb
+                    ));
+                }
+
+                for commit in COMMITS {
+                    set_rows(&writer, &reader, &by_id, loaded).await;
+                    writer.execute(commit).await.unwrap();
+                    compare(
+                        &writer,
+                        &by_id,
+                        &by_key,
+                        &in_range,
+                        &format!("rows loaded {loaded}, after {commit}"),
+                    )
+                    .await;
+                }
+
+                // An open transaction keeps its snapshot across a commit.
+                set_rows(&writer, &reader, &by_id, loaded).await;
+                let last = [SqliteValue::Integer(450)];
+                let b_of = |rows: Vec<Row>| rows.iter().map(row_values).collect::<Vec<_>>();
+                reader.execute("BEGIN;").await.unwrap();
+                let before = b_of(by_id.query_with_params(&last).await.unwrap());
+                assert_eq!(before, vec![vec![SqliteValue::Text(pad.as_str().into())]]);
+                writer
+                    .execute("UPDATE sib_t SET b = 'later' WHERE id = 450;")
+                    .await
+                    .unwrap();
+                assert_eq!(b_of(by_id.query_with_params(&last).await.unwrap()), before);
+                reader.execute("COMMIT;").await.unwrap();
+                assert_eq!(
+                    b_of(by_id.query_with_params(&last).await.unwrap()),
+                    vec![vec![SqliteValue::Text("later".into())]]
+                );
+
+                // Only rows that may serve the lookup are worth a refresh of
+                // their own after a commit.
+                set_rows(&writer, &reader, &by_id, loaded).await;
+                writer
+                    .execute("UPDATE sib_t SET b = 'last' WHERE id = 450;")
+                    .await
+                    .unwrap();
+                super::reset_hot_path_profile();
+                assert_eq!(
+                    b_of(by_id.query_with_params(&last).await.unwrap()),
+                    vec![vec![SqliteValue::Text("last".into())]]
+                );
+                assert_eq!(
+                    super::hot_path_profile_snapshot().pager_publication_refreshes > 0,
+                    loaded,
+                    "a separate mirror refresh, rows loaded {loaded}"
+                );
+            }
         });
     }
 
