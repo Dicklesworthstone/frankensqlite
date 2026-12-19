@@ -34,6 +34,8 @@ const CHILD_KIND: &str = "FSQLITE_GH519_NATIVE_KIND";
 const PREFIX: &str = "GH519-NATIVE|";
 const RESERVED: u64 = 0x4000_0001;
 const SHARED: u64 = 0x4000_0002;
+/// `WAL_WRITE_LOCK`'s byte in the `-shm` file.
+const WRITE: u64 = 120;
 const WATCHDOG: Duration = Duration::from_secs(30);
 const PROMPT_PROGRESS: Duration = Duration::from_secs(5);
 static SCENARIOS: Mutex<()> = Mutex::new(());
@@ -111,9 +113,15 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Witness {
                 sibling.send(true).unwrap();
                 return;
             }
+        }
+        if start == RESERVED || start == WRITE {
             let cancelled = self.0.cancel.lock().unwrap().take();
             if let Some(cx) = cancelled {
-                emit("cancel-at-reserved");
+                emit(if start == RESERVED {
+                    "cancel-at-reserved"
+                } else {
+                    "cancel-at-write"
+                });
                 assert_eq!(input(), "cancel");
                 cx.cancel();
                 return;
@@ -285,7 +293,22 @@ fn run_actor(path: &Path, map_shm: bool) {
                 fence.restore(&mut file, &cx);
                 fence.restore(&mut file, &cx);
             }
-            ["sibling", mapping, kind] => {
+            // bd-kw1zu: an append takes only WAL_WRITE, so a foreign RESERVED
+            // neither blocks nor delays it, whatever WAL slot it borrows.
+            ["append-ignores-main"] => {
+                file.set_busy_timeout_ms(30000);
+                let started = Instant::now();
+                file.lock_external_wal_append(&cx)
+                    .expect("an append takes no main lock");
+                assert!(
+                    started.elapsed() < PROMPT_PROGRESS,
+                    "{command} waited for the main file"
+                );
+                file.set_busy_timeout_ms(0);
+                Fence::Append.restore(&mut file, &cx);
+                Fence::Append.restore(&mut file, &cx);
+            }
+            ["sibling", mapping, kind, outcome] => {
                 let fence = Fence::parse(kind);
                 let (mut sibling, _) = vfs.open(&cx, Some(path), flags).unwrap();
                 let sibling_region = if *mapping == "unmapped" {
@@ -296,10 +319,14 @@ fn run_actor(path: &Path, map_shm: bool) {
                 };
                 sibling.set_busy_timeout_ms(30000);
                 let started = Instant::now();
-                let error = fence
-                    .acquire(&mut sibling, &cx)
-                    .expect_err("sibling WAL forbids main wait");
-                assert_eq!(error.error_code(), ErrorCode::Busy);
+                let result = fence.acquire(&mut sibling, &cx);
+                if *outcome == "acquires" {
+                    result.expect("no other handle holds the slot this fence takes");
+                } else {
+                    assert_eq!(*outcome, "busy");
+                    let error = result.expect_err("sibling WAL forbids waiting");
+                    assert_eq!(error.error_code(), ErrorCode::Busy);
+                }
                 assert!(
                     started.elapsed() < PROMPT_PROGRESS,
                     "{command} waited with sibling WAL"
@@ -354,10 +381,14 @@ fn run_siblings(path: &Path) {
         emit("sibling-holds-write");
         assert!(commands.recv_timeout(WATCHDOG).unwrap());
         sibling.set_busy_timeout_ms(30000);
-        let error = sibling
+        let started = Instant::now();
+        sibling
             .lock_external_wal_append(&sibling_cx)
-            .expect_err("borrowed WRITE forbids main wait");
-        assert_eq!(error.error_code(), ErrorCode::Busy);
+            .expect("an append that borrows WRITE takes no main lock");
+        assert!(
+            started.elapsed() < PROMPT_PROGRESS,
+            "an append waited while retaining WRITE"
+        );
         sibling
             .restore_external_wal_append_attempt(&sibling_cx)
             .unwrap();
@@ -515,7 +546,20 @@ fn main_contention_never_retains_wal_and_all_fences_progress() {
         return;
     }
     let _scenario = serial_scenario();
-    for kind in ["append", "checkpoint", "recovery", "whole-image"] {
+    {
+        // bd-kw1zu: an append has no main lock to contend for, so it completes
+        // while a foreign owner keeps RESERVED.
+        let (_directory, path) = setup();
+        let mut holder = Actor::spawn(&path, "wal", "immediate main owner");
+        let mut appender = Actor::spawn(&path, "wal", "append");
+        holder.command("reserved");
+        appender.command("append-ignores-main");
+        holder.command("fence append");
+        holder.finish();
+        appender.finish();
+        assert_unchanged(&path);
+    }
+    for kind in ["checkpoint", "recovery", "whole-image"] {
         let (_directory, path) = setup();
         let mut holder = Actor::spawn(&path, "wal", "immediate main owner");
         let mut waiter = Actor::spawn(&path, "wal", kind);
@@ -550,15 +594,17 @@ fn borrowed_and_unmapped_sibling_claims_never_wait_for_main() {
         } else {
             "write"
         };
+        // A sibling's WRITE refuses an append at once; its CKPT does not.
+        let sibling_append = if slot == "write" { "busy" } else { "acquires" };
         for command in [
-            "borrowed append",
+            "append-ignores-main",
             "borrowed checkpoint",
             "borrowed recovery",
             "borrowed whole-image",
-            "sibling mapped append",
-            "sibling mapped checkpoint",
-            "sibling unmapped append",
-            "sibling unmapped checkpoint",
+            &format!("sibling mapped append {sibling_append}"),
+            "sibling mapped checkpoint busy",
+            &format!("sibling unmapped append {sibling_append}"),
+            "sibling unmapped checkpoint busy",
         ] {
             borrower.command(command);
             observer.command(&format!("busy-{slot}"));
@@ -650,21 +696,42 @@ fn exclusive_backoff_retains_pending_until_the_original_reader_exits() {
 fn cancellation_and_timeouts_restore_every_external_attempt_family() {
     let _scenario = serial_scenario();
     let (_directory, path) = setup();
-    let mut holder = Actor::spawn(&path, "main", "foreign RESERVED owner");
+    let mut main_owner = Actor::spawn(&path, "main", "foreign RESERVED owner");
+    let mut write_owner = Actor::spawn(&path, "wal", "foreign WRITE owner");
     let mut waiter = Actor::spawn(&path, "wal", "cancellable waiter");
     let mut observer = Actor::spawn(&path, "wal", "foreign ownership oracle");
     for kind in ["append", "checkpoint", "recovery", "whole-image"] {
-        holder.command("reserved");
+        // bd-kw1zu: an append waits for another process's WRITE, and every
+        // maintenance fence for the main file's RESERVED.
+        let (holder, hold, release, boundary, uncontended) = if kind == "append" {
+            (
+                &mut write_owner,
+                "hold-write",
+                "release-write",
+                "cancel-at-write",
+                "probe-main",
+            )
+        } else {
+            (
+                &mut main_owner,
+                "reserved",
+                "release-main",
+                "cancel-at-reserved",
+                "probe-write",
+            )
+        };
+        holder.command(hold);
         waiter.send(&format!("cancel {kind}"));
-        waiter.expect("cancel-at-reserved");
+        waiter.expect(boundary);
         waiter.send("cancel");
         assert_eq!(waiter.receive_for(PROMPT_PROGRESS), "ok");
-        observer.command("probe-write");
+        observer.command(uncontended);
         observer.command("probe-checkpoint");
-        holder.command("release-main");
+        holder.command(release);
+        observer.command("probe-write");
         observer.command("probe-main");
         for (timeout, shared_budget) in [(0_u64, false), (200, false), (0, true), (200, true)] {
-            holder.command("reserved");
+            holder.command(hold);
             if shared_budget {
                 waiter.command("timeout 30000");
                 waiter.send(&format!("busy-budget-fence {kind} {timeout}"));
@@ -686,9 +753,10 @@ fn cancellation_and_timeouts_restore_every_external_attempt_family() {
                 elapsed < u128::from(timeout.saturating_mul(4).max(400)),
                 "native budget multiplied: {response}"
             );
-            observer.command("probe-write");
+            observer.command(uncontended);
             observer.command("probe-checkpoint");
-            holder.command("release-main");
+            holder.command(release);
+            observer.command("probe-write");
             observer.command("probe-main");
         }
     }
@@ -696,7 +764,8 @@ fn cancellation_and_timeouts_restore_every_external_attempt_family() {
     waiter.command("fence append");
     observer.finish();
     waiter.finish();
-    holder.finish();
+    write_owner.finish();
+    main_owner.finish();
     assert_unchanged(&path);
 }
 

@@ -1997,6 +1997,20 @@ fn apply_create_file_mode(file: &File, create_mode: CreateFileMode) -> Option<In
 // bd-sz9j5: foreign WAL-participation probe
 // ---------------------------------------------------------------------------
 
+/// bd-kw1zu: the contention event of a wait for another process's WAL WRITE
+/// slot, the counterpart of the one a main-file lock wait emits. Subscribers
+/// may coordinate other processes, so no SHM mutex may be held here.
+fn trace_contended_wal_write(remaining: Duration) {
+    tracing::trace!(
+        target: "fsqlite_vfs::unix",
+        event = "unix_lock_busy",
+        lock_start = wal_lock_byte(WAL_WRITE_LOCK),
+        lock_len = 1_u64,
+        timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+        "native WAL WRITE slot is contended"
+    );
+}
+
 /// bd-kw1zu: the holder of a WAL WRITE slot an append was refused
 /// ([`UnixFile::foreign_wal_write_holder`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3509,6 +3523,7 @@ impl UnixFile {
             if remaining.is_zero() {
                 return self.restore_failed_main_lock_wait(prior_level, FrankenError::Busy);
             }
+            trace_contended_wal_write(remaining);
             if let Err(error) = checkpoint_or_abort(cx) {
                 return self.restore_failed_main_lock_wait(prior_level, error);
             }
@@ -6201,6 +6216,7 @@ impl VfsFile for UnixFile {
             if remaining.is_zero() {
                 return Err(FrankenError::Busy);
             }
+            trace_contended_wal_write(remaining);
             checkpoint_or_abort(cx)?;
             std::thread::sleep(backoff.min(remaining));
             backoff = (backoff * 2).min(Duration::from_millis(100));
@@ -13822,11 +13838,15 @@ mod tests {
             file.main_file_attached_elsewhere(&cx).unwrap(),
             "another owner's SHARED claim is an attachment"
         );
-        drop(other);
+        // Unlock rather than close: a child another test of this process is
+        // forking shares the open file description, and with it the lock,
+        // until it execs.
+        posix_unlock(&other, SHARED_FIRST, SHARED_SIZE).unwrap();
         assert!(
             !file.main_file_attached_elsewhere(&cx).unwrap(),
-            "the other owner's claim ends with its descriptor"
+            "a released claim is no attachment"
         );
+        drop(other);
         sibling.unlock(&cx, LockLevel::None).unwrap();
         file.unlock(&cx, LockLevel::None).unwrap();
     }
