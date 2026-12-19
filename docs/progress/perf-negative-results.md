@@ -94,6 +94,47 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-18 - KEPT (bd-r919y: a single commit after its generation's record writes no -wal-cert record; the -shm notUsed0 word carries an fsqlite commit witness; 1 writer +17-19% txn/s (0.48x to 0.57-0.59x stock); stock 3.54.1 live in every run)
+
+- Target: the sole sync commit path (`try_commit_wal_sole_writer_sync`, pager.rs). Every one-row autocommit appended
+  a `-wal-cert` record before its frames: a pread boundary probe, the frame payload digest, and a pwrite, although
+  readers already count record-less commit markers after a generation's newest record (stock commits carry none).
+- Change: when the backend proves the append path and knows an authorized record of the current WAL generation (its
+  own, or one in the process cache), the commit skips digest, probe and record; the combiner publishes it without
+  spending a certificate epoch (`finalize_uncertified_summary`). Group commits, commits that grow the file, rewrite
+  page 1 or dirty the freelist, and every first commit of a generation still write a record. Owner decision
+  2026-12-18: each such commit moves a two-phase counter in `-shm` WalCkptInfo.notUsed0 (offset 132, unused by
+  stock); a COMMIT that released its read claim for the WRITE wait readmits across a WAL reset only with that witness
+  unchanged as well as the sidecar (an unchanged sidecar no longer proves no fsqlite commit hid behind the reset).
+  Readers keep in-process record-less horizons and a per-backend tail-count memo. Certificate clocks across
+  processes: a group commit seeded from the sidecar starts at the newest record's sequence plus the WAL commit markers
+  after it (counted under the gate), and `reconcile_authorized_seed` imports a newer epoch even from a seed below its
+  clock. Without that, the first gate run failed 62 COMMITs of 8 explicit-transaction processes with "parallel WAL
+  certificate epoch 204 is not newer than 205" / "publication cs#734 is not newer than cs#734": a record allocated
+  from the BEGIN-time sequence repeated a peer's record-less commit numbers.
+- Prediction: ~+15% at t1 (two syscalls of ~11 total per txn plus the digest); t2+ unchanged.
+- Measured (mt-mvcc-bench --one-row-per-transaction --separate-tables --threads=1,2,4,8 --rows-per-thread=500
+  --iters=5, tmpfs, thinkstation1, base main 7bf3ffe12 `69c5b44b4b143287` vs candidate `e7d70c283feb7e23`, two
+  interleaved A/B rounds, stock 3.54.1 live, own gate frozen; logs pt/ab_r919y_{1,2}.{log,summary}): t1 39,279 to
+  46,873 txn/s (+19.3%) and +17.3%, 0.48x to 0.59x / 0.57x stock, CPU 26.9 to 23.1 us/txn; t2 -5.4% / -0.1%, t4
+  +0.1% / +0.9%, t8 +2.3% / -0.6% (noise). strace over 2000 one-row txns: pread64 -1.02/txn, pwrite64 -0.99/txn,
+  fsync/fdatasync/fcntl unchanged. The final build with the clock fix (`42f757938bb29c8e`, 3 interleaved rounds,
+  pt/ab_r919y2_1.{log,summary}): t1 38,832 to 45,381 txn/s (+16.9%, 0.49x to 0.57x stock), CPU 27.0 to 23.3 us/txn;
+  t2 -1.1%, t4 +0.9%, t8 +0.7%. Beat the prediction.
+- Keepers: parallel_wal `bd_r919y_uncertified_sole_publication_keeps_certificate_clocks` and
+  `bd_r919y_seed_below_the_clock_with_a_newer_epoch_advances_the_epoch`; e2e
+  `bd_r919y_records_after_record_less_peer_commits_continue_their_sequence` (cross-process; consecutive records
+  advance by exactly the commit markers between them); multiprocess
+  `cross_process_explicit_writers_on_own_tables_account_busy_commits_at_a_short_busy_timeout`; wal_index
+  `fsqlite_commit_witness_is_odd_in_flight_and_new_per_commit`; e2e
+  `a_concurrent_transaction_that_read_is_refused_when_only_the_witness_moved_during_the_wait` (a readmission that
+  ignores the witness commits the stale BEGIN CONCURRENT: Ok(1) after 382 ms on the mutant). Four record-count core
+  keepers (bd_ih8ak, bd_qyekq, gh416, sidecar compaction) restated with growing commits where they need records.
+- Retry/extend: t2+ do not move because the multi-writer path is the group/combiner path, which still writes a record
+  per batch; extending record-less publication to a single-member combiner batch is the follow-up if t2 profiles
+  show the record there.
+- Landed: 8857d585c (2026-12-19); gate at 23b1a9d93 (same tree), only the known reds (bd-5x2gf, the three multiprocess stock-oracle rows, bd_p9wzl x2, bd-6hdwo.41); clippy -D warnings clean on wal/pager/core lib+tests and e2e all-targets.
+
 ## 2026-12-19 - REJECTED (bd-l8bmb: spin on the per-inode -shm state mutex before parking; its premise, ~3.8 parks per transaction at 2 writers, was an strace artifact: the real count is ~0.0075)
 
 - Target: two in-process writers, one-row transactions (`mt-mvcc-bench --one-row-per-transaction
