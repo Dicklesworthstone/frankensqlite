@@ -12961,7 +12961,15 @@ impl PreparedStatement<'_> {
         self.conn.settle_pending_transaction_cleanup().await?;
         self.with_same_connection_schema_reprepare(async |stmt| {
             stmt.conn
-                .query_prepared_with_params_after_background_status(stmt, None)
+                .query_prepared_with_autocommit_conflict_retry(
+                    stmt,
+                    async || {
+                        stmt.conn
+                            .query_prepared_with_params_after_background_status(stmt, None)
+                            .await
+                    },
+                    || true,
+                )
                 .await
         })
         .await
@@ -12994,7 +13002,15 @@ impl PreparedStatement<'_> {
                 return Ok(rows);
             }
             stmt.conn
-                .query_prepared_with_params_after_background_status(stmt, Some(params))
+                .query_prepared_with_autocommit_conflict_retry(
+                    stmt,
+                    async || {
+                        stmt.conn
+                            .query_prepared_with_params_after_background_status(stmt, Some(params))
+                            .await
+                    },
+                    || true,
+                )
                 .await
         })
         .await
@@ -13024,13 +13040,21 @@ impl PreparedStatement<'_> {
         self.with_same_connection_schema_reprepare_if(
             async |stmt| {
                 stmt.conn
-                    .query_prepared_with_params_for_each_after_background_status(
+                    .query_prepared_with_autocommit_conflict_retry(
                         stmt,
-                        params,
-                        &mut |row: &Row| {
-                            emitted.set(emitted.get() + 1);
-                            f(row)
+                        async || {
+                            stmt.conn
+                                .query_prepared_with_params_for_each_after_background_status(
+                                    stmt,
+                                    params,
+                                    &mut |row: &Row| {
+                                        emitted.set(emitted.get() + 1);
+                                        f(row)
+                                    },
+                                )
+                                .await
                         },
+                        || emitted.get() == 0,
                     )
                     .await
             },
@@ -13098,7 +13122,15 @@ impl PreparedStatement<'_> {
                 return Ok(direct_query_row_result(row));
             }
             stmt.conn
-                .query_prepared_row_after_background_status(stmt, params)
+                .query_prepared_with_autocommit_conflict_retry(
+                    stmt,
+                    async || {
+                        stmt.conn
+                            .query_prepared_row_after_background_status(stmt, params)
+                            .await
+                    },
+                    || true,
+                )
                 .await
         })
         .await
@@ -41154,7 +41186,18 @@ impl Connection {
             return prepared
                 .with_same_connection_schema_reprepare(async |stmt| {
                     stmt.conn
-                        .query_prepared_with_params_after_background_status(stmt, Some(params))
+                        .query_prepared_with_autocommit_conflict_retry(
+                            stmt,
+                            async || {
+                                stmt.conn
+                                    .query_prepared_with_params_after_background_status(
+                                        stmt,
+                                        Some(params),
+                                    )
+                                    .await
+                            },
+                            || true,
+                        )
                         .await
                 })
                 .await;
@@ -41223,13 +41266,21 @@ impl Connection {
                 .with_same_connection_schema_reprepare_if(
                     async |stmt| {
                         stmt.conn
-                            .query_prepared_with_params_for_each_after_background_status(
+                            .query_prepared_with_autocommit_conflict_retry(
                                 stmt,
-                                params,
-                                &mut |row: &Row| {
-                                    emitted.set(emitted.get() + 1);
-                                    f(row)
+                                async || {
+                                    stmt.conn
+                                        .query_prepared_with_params_for_each_after_background_status(
+                                            stmt,
+                                            params,
+                                            &mut |row: &Row| {
+                                                emitted.set(emitted.get() + 1);
+                                                f(row)
+                                            },
+                                        )
+                                        .await
                                 },
+                                || emitted.get() == 0,
                             )
                             .await
                     },
@@ -41296,7 +41347,15 @@ impl Connection {
             return prepared
                 .with_same_connection_schema_reprepare(async |stmt| {
                     stmt.conn
-                        .query_prepared_row_after_background_status(stmt, None)
+                        .query_prepared_with_autocommit_conflict_retry(
+                            stmt,
+                            async || {
+                                stmt.conn
+                                    .query_prepared_row_after_background_status(stmt, None)
+                                    .await
+                            },
+                            || true,
+                        )
                         .await
                 })
                 .await;
@@ -41365,7 +41424,18 @@ impl Connection {
             return prepared
                 .with_same_connection_schema_reprepare(async |stmt| {
                     stmt.conn
-                        .query_prepared_row_after_background_status(stmt, Some(params))
+                        .query_prepared_with_autocommit_conflict_retry(
+                            stmt,
+                            async || {
+                                stmt.conn
+                                    .query_prepared_row_after_background_status(
+                                        stmt,
+                                        Some(params),
+                                    )
+                                    .await
+                            },
+                            || true,
+                        )
                         .await
                 })
                 .await;
@@ -42480,6 +42550,91 @@ impl Connection {
                 .execute_prepared_with_params_after_background_status(stmt, params, false)
                 .await;
             if !matches!(&result, Err(error) if before.account_rolled_back_conflict(self, error)) {
+                break;
+            }
+        }
+        if matches!(&result, Err(error) if autocommit_statement_conflict_is_retryable(error)) {
+            retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        }
+        result
+    }
+
+    /// bd-qlggy: the prepared-read twin of the autocommit statement retry.
+    ///
+    /// A prepared `SELECT` at an autocommit boundary opens its own read
+    /// transaction, and that open binds the current pager publication before
+    /// the admission that owns the `busy_timeout` budget. While a writer in
+    /// another connection commits and checkpoints, the bind can see the same
+    /// transients the text-statement retry absorbs: plain `Busy`, and the
+    /// `BusySnapshot` raised when the publication advances between the
+    /// metadata bind and the reload. The text path has re-run reads on those
+    /// since GH #335 and prepared DML since GH #333, but prepared reads had no
+    /// retry, so a reader beside one committing writer failed with "database
+    /// is busy" inside a 5 s `busy_timeout` (mt-oltp-bench 1R/1W, three runs
+    /// out of three).
+    ///
+    /// A read has no side effects to repeat, and a failed attempt hands no
+    /// rows to the caller, so re-running it on a fresh snapshot is safe. Two
+    /// exceptions surface the transient instead: a statement that may call an
+    /// application function (`prepared_retry_is_idempotent`), and a streaming
+    /// read that already delivered rows (`can_retry`). DML and schema
+    /// statements keep their own paths and are passed straight through.
+    async fn query_prepared_with_autocommit_conflict_retry<T, Op, Guard>(
+        &self,
+        stmt: &PreparedStatement<'_>,
+        mut attempt: Op,
+        can_retry: Guard,
+    ) -> Result<T>
+    where
+        Op: std::ops::AsyncFnMut() -> Result<T>,
+        Guard: Fn() -> bool,
+    {
+        if stmt.dml_dispatch.is_some()
+            || stmt.prepared_schema_statement().is_some()
+            || !self.autocommit_conflict_retry_boundary()
+        {
+            return attempt().await;
+        }
+        let before = self.retry_change_state();
+        // GH#423 / bd-4qocc: the first attempt's pager waits and every retry
+        // draw on one busy budget, as the statement dispatch path arms it.
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        // bd-irmuw: a read that flushes the retained autocommit batch re-arms
+        // this marker if the flush dropped acknowledged writes.
+        self.retained_flush_dropped_pending_writes.set(false);
+        let mut result = attempt().await;
+        if self.retained_flush_dropped_pending_writes.get()
+            || !matches!(&result, Err(error) if before.account_rolled_back_conflict(self, error))
+            || !can_retry()
+            || !self.prepared_retry_is_idempotent(stmt)
+        {
+            return result;
+        }
+        let retry_cx = self.op_cx_after_background_status();
+        retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        let budget = self.busy_retry_budget(&retry_cx);
+        let deadline = budget.timeout();
+        let started = budget.start();
+        let mut handoff = BeginBusyRetryHandoff::default();
+        while let Some(wait) = handoff.next_wait(started, deadline) {
+            retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            if !self
+                .conformal_retry_budget
+                .borrow()
+                .retry_allowed(started.elapsed())
+            {
+                break;
+            }
+            perform_begin_busy_retry_handoff(&retry_cx, wait).await?;
+            if !self.autocommit_conflict_retry_boundary() {
+                break;
+            }
+            before.restore(self);
+            result = attempt().await;
+            if self.retained_flush_dropped_pending_writes.get()
+                || !matches!(&result, Err(error) if before.account_rolled_back_conflict(self, error))
+                || !can_retry()
+            {
                 break;
             }
         }
