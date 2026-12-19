@@ -94,6 +94,35 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - REJECTED (bd-w4pr1.8 follow-up: a BEGIN keeps its reader slot and adopts a header published while it took it; 2.9 to 5.5 times fewer full refreshes, no measurable throughput at 1, 2, 4 or 8 writers; not landed)
+
+- Target: one-row transactions on separate tables. After the 2026-12-19 bd-w4pr1.8 entry below, 24.6% of BEGINs at 4 writers
+  and 25.7% at 8 still started over. A local diagnostic build showed why: a sibling published a commit between the
+  BEGIN's read of the shared WAL-index header and its reader-slot lock (1,632 of 1,969 at 4 writers, 3,037 of 4,108 at 8).
+- Candidate (28fb67a2d, never on main; fsqlite-wal `wal_index.rs`, fsqlite-pager `pager.rs`): when the recheck under the
+  slot lock refuses the header, read the header again under the same lock, apply the same rules to it and recheck it, at
+  most 8 times, instead of releasing the slot.
+- The mechanism worked: full refreshes 146 to 38 of 4,000 BEGINs at 2 writers, 1,969 to 358 of 8,000 at 4, 4,108 to 1,433
+  of 16,000 at 8 (2000 rows per thread, diagnostic builds).
+- The throughput did not follow. `mt-mvcc-bench --one-row-per-transaction --separate-tables`, tmpfs, thinkstation1,
+  performance governor, stock 3.54.1 live in every run, base 363cb6fc6dffe079 (main's code) vs candidate
+  e0c826801c0c0e75, arm order swapped in half the logs (pt/ab_w4pr18c_*.log), paired median with 95% bootstrap CI over
+  18 pairs (6 at 20000 rows per thread, 12 at 2000): t1 -0.9% [-1.3, +0.5]; t2 -1.4% [-4.0, +2.7]; t4 -1.1% [-3.9, +3.8];
+  t8 +1.8% [-1.6, +5.6]. CPU per transaction: t4 -1.0% [-4.1, +4.0], t8 -1.6% [-6.7, +5.1].
+- fsqlite/stock, base to candidate: 20000 rows t1 0.526x to 0.526x, t2 0.399x to 0.390x, t4 0.391x to 0.391x, t8 0.460x to
+  0.455x; 2000 rows t1 0.565x to 0.566x, t2 0.465x to 0.468x, t4 0.445x to 0.436x, t8 0.533x to 0.554x.
+- Prediction (t4 +3% to +6%, t8 +2% to +5%): missed at t4, not shown at t8. The kill line (t4 and t8 both under +1%, or a
+  row down over 2% clear of zero) was not reached to the letter, because t8's median is +1.8%. Rejected anyway: no row
+  shows a gain, and it adds a second way to bind a reader slot.
+- Why the estimate was wrong: it scaled the gain of following three quarters of the BEGINs to the last quarter. Not
+  established what absorbs the saving; a full refresh at 4 writers was not timed on its own.
+- Gates passed apart from the failures main already has (core lib bd-5x2gf, the two bd_p9wzl keepers of bd-mjl9z).
+- Provenance: the base binary 363cb6fc6dffe079 links a fsqlite-vfs that carries one relaxed test counter beside the `-shm`
+  statx, because two clones shared a build directory. So does 2e563e23c90b201d. Those two are both arms of the bd-w4pr1.8
+  entry and the candidate of the bd-b1tcv entry. It costs one relaxed add next to a system call.
+- Retry condition: a profile in which the awaited BEGIN is at least 5% of fsqlite CPU at 4 or more writers, or a read-only
+  BEGIN beside writers that leaves the synchronous path because the header moved in at least 10% of reads.
+
 ## 2026-12-19 - KEPT (bd-w4pr1.8: BEGIN follows the commits of sibling connections instead of starting over; 4 writers +11% to +13% txn/s, 0.34x to 0.38x stock 3.54.1 live at 20000 rows, 8 writers +9%, 0.40x to 0.44x, 2 writers +5%, 0.37x to 0.39x; every row still a loss to stock)
 
 - Target: one-row transactions on separate tables, synchronous=NORMAL. After any sibling commit the next BEGIN dropped
