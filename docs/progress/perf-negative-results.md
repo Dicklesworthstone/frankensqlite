@@ -94,6 +94,34 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - REJECTED (bd-l8bmb: spin on the per-inode -shm state mutex before parking; its premise, ~3.8 parks per transaction at 2 writers, was an strace artifact: the real count is ~0.0075)
+
+- Target: two in-process writers, one-row transactions (`mt-mvcc-bench --one-row-per-transaction
+  --separate-tables --threads=2`, tmpfs). The bd-rll50 attribution (strace -f -k, 2026-12-19) counted 8.5 futex
+  calls per transaction, 7.2 of them blocking waits, about 3.8 at `Mutex<ShmInfo>` sites in
+  `crates/fsqlite-vfs/src/unix.rs`, whose holder runs every `-shm` fcntl (about 1.7 us here) under it.
+- Change tried (not landed): `ShmInfoMutex` in unix.rs, a `try_lock` loop with 16 `spin_loop` hints between tries
+  for up to 10 us before `Mutex::lock`; PAUSE measured at 15.4 ns on this Zen 3, so std's 100-hint spin lasts
+  about 1.5 us.
+- Instrument added (kept): `--stage-profile` reports `writer_voluntary_switches` and
+  `writer_involuntary_switches` per commit (getrusage RUSAGE_THREAD at the start and end of each writer).
+- Measured: release-perf builds of 23b1a9d93 + the instrument (0002e7c7b717302f) and + the spin
+  (a45e9df7521d4481), 5000 rows per thread, 3 interleaved rounds, host loaded by a local test gate (load 25-32).
+  Voluntary switches per commit: base 0.60 / 0.54 / 0.45, candidate 0.50 / 0.62 / 0.58 (unchanged). Commit CPU
+  us/txn base 82.4 / 91.3 / 77.1, candidate 84.0 / 85.1 / 90.1. txn/s base 15,281 / 13,821 / 15,051, candidate
+  15,341 / 15,045 / 13,576: a tie.
+- Why: `perf record -e sched:sched_switch --call-graph dwarf` over the same workload (10,000 fsqlite commits)
+  puts only about 75 blocking switches at `ShmInfo` sites (0.0075 per commit). Under strace every syscall is
+  slowed by ptrace, so the mutex is held many times longer and the contention it reports is manufactured. The
+  real blocks per commit are about 0.19 in `fsqlite::blocking::block_on` (the group-commit epoch wait) and 0.11
+  on the MVCC `ConcurrentRegistry` mutex; each epoch wait also arms a 200 ms safety timeout on asupersync's
+  global fallback timer, whose arming unparks the timer thread every time (2,332 wakes per 10,000 commits).
+- Lesson: count blocking with `--stage-profile` switches or perf sched_switch/sched_waking stacks
+  (`--call-graph dwarf`: std is built without frame pointers, so fp stacks break inside park and lock), never with
+  strace futex counts.
+- Retry condition: a workload where the `-shm` mutex shows up in perf sched_switch stacks at > 0.1 blocks per
+  transaction.
+
 ## 2026-12-18 - KEPT (bd-8g3g1: the Transaction API's begin_transaction/commit_transaction take the synchronous BEGIN/COMMIT; 1 writer +8.4% txn/s (0.43x to 0.46x stock) on the API path; stock 3.54.1 live in every run)
 
 - Target: `Connection::begin_transaction` / `commit_transaction`, the entry points behind the compat Transaction API
