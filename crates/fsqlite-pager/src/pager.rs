@@ -17865,6 +17865,18 @@ pub fn relocated_growth_batches_total() -> u64 {
     RELOCATED_GROWTH_BATCHES.load(AtomicOrdering::Relaxed)
 }
 
+/// bd-hf8r0: group flushes that read the certified database size from the
+/// files before the append gate, process-wide (a test vacuity count; one
+/// relaxed add per such read).
+static PRE_GATE_DB_SIZE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of group flushes of this process that read the certified
+/// database size from the files before the append gate (bd-hf8r0).
+#[must_use]
+pub fn pre_gate_db_size_reads_total() -> u64 {
+    PRE_GATE_DB_SIZE_READS.load(AtomicOrdering::Relaxed)
+}
+
 /// Page-1 header bytes a growing commit sets itself: the change counter and
 /// page count (24..32), the freelist head and count (32..40, promoted to the
 /// durable header for every batch without a freelist publication), and
@@ -35480,6 +35492,9 @@ where
                     .iter()
                     .flat_map(|batch| batch.frames.iter())
                     .any(|frame| frame.page_number == 1);
+                // bd-hf8r0: whether this flush may leave the database size it
+                // certifies to the append gate (see the floor read below).
+                let gate_settles_db_size = !has_relocatable_batches && !carries_page_one;
                 // Coalesce the initial `inner_arc` reads (db_size, floor,
                 // db_file, cipher, commit_seq, checkpoint_active, and BEGIN
                 // `region_zero`) into a single lock acquisition on attempt 0
@@ -35490,7 +35505,6 @@ where
                     gate_floor,
                     db_file,
                     wal_encryption_active,
-                    skip_pre_gate_shm_probe,
                     prefetched_initial_commit_seq,
                     prefetched_checkpoint_active,
                     mut prefetched_begin_region_zero,
@@ -35519,21 +35533,17 @@ where
                     let shared_floor = (!inner.image_replaced_by_peer())
                         .then(|| queue.published_db_size_floor(inner.image_generation))
                         .flatten();
-                    let refreshed_header = inner.wal_refresh_signature.map(|sig| sig.shm_header);
-                    let remembered_floor = shared_floor
-                        .clone()
-                        .filter(|shared| Some(shared.shm_header) == refreshed_header)
-                        .or_else(|| own_floor.clone());
+                    let remembered_floor = if gate_settles_db_size {
+                        None
+                    } else {
+                        let refreshed_header =
+                            inner.wal_refresh_signature.map(|sig| sig.shm_header);
+                        shared_floor
+                            .clone()
+                            .filter(|shared| Some(shared.shm_header) == refreshed_header)
+                            .or_else(|| own_floor.clone())
+                    };
                     let gate_floor = shared_floor.or(own_floor);
-                    let floor_matches_begin_signature =
-                        remembered_floor.as_ref().is_some_and(|remembered| {
-                            inner
-                                .wal_refresh_signature
-                                .is_some_and(|sig| sig.shm_header == remembered.shm_header)
-                        });
-                    let skip_pre_gate_shm_probe = !has_relocatable_batches
-                        && !carries_page_one
-                        && floor_matches_begin_signature;
                     let cached_begin_region_zero = match inner.wal_reader.as_ref() {
                         Some(WalReaderWindow::Native(reader)) if reader.main_wal_lifetime_held => {
                             reader.region_zero.clone()
@@ -35546,7 +35556,6 @@ where
                         gate_floor,
                         Arc::clone(&inner.db_file),
                         inner.page_cipher.is_enabled(),
-                        skip_pre_gate_shm_probe,
                         inner.commit_seq,
                         inner.checkpoint_active,
                         cached_begin_region_zero,
@@ -35571,36 +35580,36 @@ where
                 // header some other publisher has moved sends this back to the
                 // WAL and the certificate sidecar.
                 //
-                // bd-ih8ak: when this connection's begin already observed our
-                // own last publication as the shared WAL-index header and this
-                // group neither relocates EOF pages nor rewrites page 1 before
-                // the append gate, use `remembered.db_size` directly without an
-                // extra pre-gate `-shm` map/statx. Any peer growth landing
-                // between begin and WAL_WRITE_LOCK is detected authoritatively
-                // under HeldAppendGate (`bd-vnxjd` / `bd-9inpb`) and certified
-                // in place without aborting.
-                let durable_certified_db_size = if skip_pre_gate_shm_probe
-                    && let Some(remembered) = remembered_floor.as_ref()
-                {
-                    remembered.db_size
+                // bd-hf8r0: a group that neither relocates EOF pages nor
+                // rewrites page 1 uses the size for nothing before the append
+                // gate, and takes no floor here: its base is this connection's
+                // begin-time size. The gate reads the certified size under
+                // WAL_WRITE_LOCK and raises a smaller one (bd-vnxjd), at the
+                // cost of digesting the group's frames again when a peer grew
+                // the file since. It never lowers a larger one, so a size from
+                // outside these transactions must not stand in: after another
+                // process shrank the file, this process's last published size
+                // is too large, and would be certified.
+                let durable_certified_db_size = if gate_settles_db_size {
+                    0
                 } else {
                     Box::pin(async {
-                        let published_header =
-                            if !skip_pre_gate_shm_probe && remembered_floor.is_some() {
-                                observe_vouched_wal_index_header(cx, wal_backend, &db_file)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .map(|(header, _)| header)
-                            } else {
-                                None
-                            };
+                        let published_header = if remembered_floor.is_some() {
+                            observe_vouched_wal_index_header(cx, wal_backend, &db_file)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|(header, _)| header)
+                        } else {
+                            None
+                        };
                         if let Some(remembered) = remembered_floor
                             .as_ref()
                             .filter(|remembered| Some(remembered.shm_header) == published_header)
                         {
                             remembered.db_size
                         } else {
+                            PRE_GATE_DB_SIZE_READS.fetch_add(1, AtomicOrdering::Relaxed);
                             match wal_backend_handle(wal_backend) {
                                 Ok(backend) => {
                                     match async_rwlock_write(&backend, cx, "WAL backend").await {

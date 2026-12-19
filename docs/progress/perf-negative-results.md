@@ -94,6 +94,43 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-hf8r0: a group flush reads no database size before the append gate unless it needs one; 4 writers +12% to +14% txn/s, 0.30x to 0.35x stock 3.54.1 live, 8 writers +11%, 0.38x to 0.42x, all still losses; 1 and 2 writers unchanged)
+
+- Target: in-process writers, one-row transactions on separate tables, synchronous=NORMAL. Before the append gate every
+  group flush read the size the latest durable commit certified, from the WAL and the certificate sidecar, to floor its
+  own base size (bd-vnxjd). Past a sibling's commit the remembered floor does not apply, so at 8 writers this was about
+  23 us of CPU per transaction (diagnostic build, not citable), inside the serial part of the flush.
+- Change: a flush that relocates no grown pages and writes no page 1 starts from the size its own BEGIN saw. The append
+  gate, which holds the published header, already raises that size to the published one, so nothing is read first. The
+  size the process last published is not used as a floor: it is too large once another process shrank the file, and the
+  gate raises a size but never lowers one.
+- Measured (`mt-mvcc-bench --one-row-per-transaction --separate-tables`, tmpfs, thinkstation1, performance governor,
+  base 74f5fd3ff17fead1 (main with bd-umr9l) vs candidate 6ace93818863fbe4, arm order swapped in half the logs, stock
+  live in every run; logs pt/ab_hf8r0g_*.log). Paired median with 95% bootstrap CI, then fsqlite/stock:
+  - 20000 rows per thread (6 pairs): t1 +0.7% [-3.6, +2.5], 0.51x to 0.50x; t2 -0.8% [-4.0, +4.9], 0.33x to 0.33x;
+    t4 +13.7% [+10.2, +19.1], 0.30x to 0.35x, CPU 110.4 to 103.9 us/txn; t8 +11.1% [+9.3, +17.1], 0.38x to 0.42x
+  - 2000 rows per thread (12 pairs): t1 -1.1% [-2.4, +0.2], 0.55x to 0.55x; t2 -0.6% [-4.7, +12.0], 0.39x to 0.39x;
+    t4 +12.1% [+8.0, +17.2], 0.37x to 0.39x; t8 +10.9% [+4.5, +16.7], 0.48x to 0.51x
+  - An earlier set on 9a82b957afb28272, the same change without the two fixes below, agrees: t4 +12.7% [+6.3, +20.9]
+    and +12.0% [+10.3, +14.3], t8 +18.9% [+10.4, +21.6] and +10.8% [+6.0, +16.6] (pt/ab_hf8r0_*.log).
+- Prediction (t4 +3% to +8%, t8 +5% to +15%, t2 0 to +3%, t1 unchanged): t4 above its band, t8 inside, t1 and t2
+  undecided around zero. Kill line not reached.
+- Two bugs that main already had came up while testing the size after another process shrank the file, fixed in their own
+  commits:
+  - bd-867qy: the handle's index of the appended tail kept the frames of pages a later shrink had cut off, so the next
+    growth passed over those page numbers. Each shrink and growth left pages that no tree and no freelist owned (24 to 46
+    pages at 400 rows after one stock VACUUM, also with the CLI of 2026-12-15).
+  - bd-szhfo: a group flush compared only the flusher's own snapshot size with the published one, so a member from before
+    a shrink could be written past the end of the shrunk file. It now compares the largest one in the group.
+- Keepers, in bd_ih8ak_flush_floor_after_peer_growth: `a_flush_past_other_commits_leaves_the_size_to_the_append_gate`
+  (counter `pre_gate_db_size_reads_total`; main reads once per commit),
+  `a_flush_after_another_process_shrank_the_file_keeps_the_small_size` (fails if the process's last size is the floor),
+  `growth_after_another_process_shrank_the_file_takes_the_same_pages_again` (bd-867qy),
+  `a_flush_after_the_wal_restarted_since_its_begin_commits`. Two wal_adapter unit tests for bd-867qy, and pager
+  `test_group_commit_flush_refuses_a_member_from_before_a_peer_shrink` for bd-szhfo.
+- Next: BEGIN after a sibling's commit, about 20% of fsqlite CPU at 4 and 8 writers (bd-w4pr1.8).
+- Retry condition: none; kept.
+
 ## 2026-12-19 - KEPT (bd-umr9l: the synchronous append is no longer limited to the first WAL-index segment, frames 1..=4062; 2 writers on a long WAL +33% txn/s, 0.26x to 0.33x stock 3.54.1 live, still a loss; 1, 4 and 8 writers unchanged)
 
 - Target: two in-process writers, one-row transactions on separate tables, synchronous=NORMAL, on a WAL that cannot

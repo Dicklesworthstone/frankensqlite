@@ -25,10 +25,18 @@
 //! their locks and would checkpoint the WAL away under them.
 
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
 use rusqlite::fallible_iterator::FallibleIterator as _;
+
+/// `pre_gate_db_size_reads_total` counts for the whole process, so the tests
+/// of this file that flush run one at a time.
+fn one_test_at_a_time() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 const SEED_ROWS: i64 = 2_000;
 const PEER_ROWS_PER_ROUND: i64 = 400;
@@ -81,6 +89,7 @@ fn stock_view(path: &str) -> (String, i64, i64, i64) {
 
 #[test]
 fn stale_writer_with_a_remembered_floor_commits_after_peer_growth() {
+    let _one = one_test_at_a_time();
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("floor.db");
@@ -237,6 +246,182 @@ fn run_stock(path: &str, sql: &str) {
     );
 }
 
+/// `t` with `SEED_ROWS` rows over many leaves, so that ids 1, 1000 and 2000
+/// are on leaves of their own.
+async fn seed_t(conn: &Connection) {
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)")
+        .await
+        .expect("ddl");
+    conn.execute("BEGIN").await.expect("seed begin");
+    for id in 1..=SEED_ROWS {
+        conn.execute(&format!(
+            "INSERT INTO t(id, v, pad) VALUES ({id}, 0, '{}')",
+            "x".repeat(200)
+        ))
+        .await
+        .expect("seed row");
+    }
+    conn.execute("COMMIT").await.expect("seed commit");
+}
+
+/// bd-hf8r0: a group flush that grows nothing and writes no page 1 reads no
+/// size from the files before the append gate, although a sibling and another
+/// process have both committed since its BEGIN. The foreign commit sends the
+/// commit to the group path; the sibling's, the last of this process, leaves
+/// a published floor that is not the one this connection's BEGIN saw, which
+/// is what used to cost the read.
+#[test]
+fn a_flush_past_other_commits_leaves_the_size_to_the_append_gate() {
+    let _one = one_test_at_a_time();
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("no_read.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        seed_t(&a).await;
+        let b = open(&path).await;
+        for round in 1..=ROUNDS {
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits before a begins");
+            a.execute("BEGIN").await.expect("a begin");
+            a.execute("UPDATE t SET v = v + 1 WHERE id = 1")
+                .await
+                .expect("a writes an existing page");
+            run_stock(&path, "UPDATE t SET v = v + 1 WHERE id = 2000");
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits past the foreign commit");
+
+            let reads = fsqlite_pager::pre_gate_db_size_reads_total();
+            a.execute("COMMIT").await.expect("a commit");
+            assert_eq!(
+                fsqlite_pager::pre_gate_db_size_reads_total() - reads,
+                0,
+                "round {round}: the commit read the size before the append gate"
+            );
+            for (name, conn) in [("A", &a), ("B", &b)] {
+                assert_eq!(
+                    scalar(conn, "SELECT sum(v) FROM t").await,
+                    4 * round,
+                    "round {round}: {name} reads all four commits of every round"
+                );
+            }
+        }
+        drop(b);
+        drop(a);
+        let (integrity, count, first, _) = stock_view(&path);
+        assert_eq!(
+            (integrity.as_str(), count, first),
+            ("ok", SEED_ROWS, ROUNDS)
+        );
+    });
+}
+
+/// bd-hf8r0 negative case: the last size this process published is too large
+/// once another process shrank the file. Here B publishes the large size, a
+/// stock process vacuums the freed pages away, and A begins on the small file
+/// and commits a write to an existing page through the group path. A floor
+/// taken from this process without reading the files would make A certify the
+/// large size again, and the append gate raises a size that is too small but
+/// never lowers one that is too large: the next growth would start past it,
+/// and the file would gain those pages in every round.
+#[test]
+fn a_flush_after_another_process_shrank_the_file_keeps_the_small_size() {
+    let _one = one_test_at_a_time();
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shrunk.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+        run_stock(
+            &path,
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;\
+             CREATE TABLE junk(id INTEGER PRIMARY KEY, pad TEXT);",
+        );
+
+        let a = open(&path).await;
+        seed_t(&a).await;
+        let b = open(&path).await;
+        let mut first_large = None;
+        for round in 1..=ROUNDS {
+            b.execute("BEGIN").await.expect("b begin");
+            for id in 1..=PEER_ROWS_PER_ROUND {
+                b.execute(&format!(
+                    "INSERT INTO junk(id, pad) VALUES ({id}, '{}')",
+                    "j".repeat(200)
+                ))
+                .await
+                .expect("junk row");
+            }
+            b.execute("COMMIT").await.expect("junk commit");
+            b.execute("DELETE FROM junk").await.expect("free the junk");
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b publishes the large size");
+            let large = scalar(&a, "PRAGMA page_count").await;
+            // `page_count` answers from the page-1 header, which A's commit
+            // does not write. A size too large in its commit marker shows
+            // here, one round later: the growth starts past it.
+            assert_eq!(
+                large,
+                *first_large.get_or_insert(large),
+                "round {round}: the same rows grow the file to the same size"
+            );
+
+            run_stock(&path, "PRAGMA incremental_vacuum;");
+            let small = scalar(&a, "PRAGMA page_count").await;
+            assert!(
+                small < large,
+                "round {round}: the stock process shrank the file ({large} -> {small})"
+            );
+
+            a.execute("BEGIN").await.expect("a begin");
+            a.execute("UPDATE t SET v = v + 1 WHERE id = 1")
+                .await
+                .expect("a writes an existing page");
+            // Another process's commit past A's BEGIN: the group path.
+            run_stock(&path, "UPDATE t SET v = v + 1 WHERE id = 2000");
+            a.execute("COMMIT").await.expect("a commit");
+
+            for (name, conn) in [("A", &a), ("B", &b)] {
+                assert_eq!(
+                    scalar(conn, "PRAGMA page_count").await,
+                    small,
+                    "round {round}: {name} sees the size the stock process left"
+                );
+                assert_eq!(
+                    scalar(conn, "SELECT sum(v) FROM t").await,
+                    3 * round,
+                    "round {round}: {name} reads all three commits of every round"
+                );
+            }
+            assert_eq!(
+                text(&a, "PRAGMA integrity_check").await,
+                "ok",
+                "round {round}: integrity_check"
+            );
+            run_stock(
+                &path,
+                &format!(
+                    "CREATE TEMP TABLE small(pages INTEGER CHECK (pages = {small}));\
+                     INSERT INTO small SELECT page_count FROM pragma_page_count;\
+                     CREATE TEMP TABLE sound(verdict TEXT CHECK (verdict = 'ok'));\
+                     INSERT INTO sound SELECT integrity_check FROM pragma_integrity_check;"
+                ),
+            );
+        }
+        drop(b);
+        drop(a);
+        let (integrity, count, first, _) = stock_view(&path);
+        assert_eq!(
+            (integrity.as_str(), count, first),
+            ("ok", SEED_ROWS, ROUNDS)
+        );
+    });
+}
+
 /// bd-867qy: once another process made the file smaller, the pages it cut off
 /// still have frames in the WAL. Growing the file again must take exactly
 /// those page numbers: passing over them leaves pages that no tree and no
@@ -244,6 +429,7 @@ fn run_stock(path: &str, sql: &str) {
 /// the file's integrity before and after each shrink.
 #[test]
 fn growth_after_another_process_shrank_the_file_takes_the_same_pages_again() {
+    let _one = one_test_at_a_time();
     for (setup, shrink) in [
         ("PRAGMA journal_mode=WAL;", "VACUUM;"),
         (
@@ -297,6 +483,76 @@ fn growth_after_another_process_shrank_the_file_takes_the_same_pages_again() {
     }
 }
 
+/// bd-hf8r0: the size read before the append gate also moved the flusher's
+/// WAL handle on to a newer WAL generation. Without it the append gate binds
+/// the handle first. A begins on a fully checkpointed WAL, which its claim
+/// does not keep from being restarted; a stock process restarts it and a
+/// sibling commits on the new generation before A commits.
+#[test]
+fn a_flush_after_the_wal_restarted_since_its_begin_commits() {
+    let _one = one_test_at_a_time();
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("restarted.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        seed_t(&a).await;
+        let b = open(&path).await;
+        for round in 1..=ROUNDS {
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits on the old generation");
+            b.query("PRAGMA wal_checkpoint(RESTART)")
+                .await
+                .expect("checkpoint every frame");
+            let salts = wal_salts(&path);
+
+            a.execute("BEGIN").await.expect("a begin");
+            a.execute("UPDATE t SET v = v + 1 WHERE id = 1")
+                .await
+                .expect("a writes an existing page");
+            run_stock(&path, "UPDATE t SET v = v + 1 WHERE id = 2000");
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits on the new generation");
+            assert_ne!(
+                wal_salts(&path),
+                salts,
+                "round {round}: the WAL was restarted between A's BEGIN and its COMMIT"
+            );
+            a.execute("COMMIT").await.expect("a commit");
+
+            for (name, conn) in [("A", &a), ("B", &b)] {
+                assert_eq!(
+                    scalar(conn, "SELECT sum(v) FROM t").await,
+                    4 * round,
+                    "round {round}: {name} reads all four commits of every round"
+                );
+            }
+            assert_eq!(
+                text(&a, "PRAGMA integrity_check").await,
+                "ok",
+                "round {round}: integrity_check"
+            );
+        }
+        drop(b);
+        drop(a);
+        let (integrity, count, first, _) = stock_view(&path);
+        assert_eq!(
+            (integrity.as_str(), count, first),
+            ("ok", SEED_ROWS, ROUNDS)
+        );
+    });
+}
+
+/// The salts in the WAL file's header, which every restart changes.
+fn wal_salts(path: &str) -> [u8; 8] {
+    let wal = std::fs::read(format!("{path}-wal")).expect("read the WAL");
+    wal[16..24].try_into().expect("WAL header salts")
+}
+
 /// bd-w4pr1.7: a flusher takes the floor of the last flush any connection of
 /// its process published, not only its own, while that flush's WAL-index
 /// header is still the published one. Another process's commit is the
@@ -332,6 +588,7 @@ fn process_floor_is_not_reused_after_another_process_grows_the_file() {
         return;
     }
 
+    let _one = one_test_at_a_time();
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("process_floor.db");
