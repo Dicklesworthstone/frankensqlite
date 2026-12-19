@@ -28,6 +28,7 @@ use std::process::Command;
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
+use rusqlite::fallible_iterator::FallibleIterator as _;
 
 const SEED_ROWS: i64 = 2_000;
 const PEER_ROWS_PER_ROUND: i64 = 400;
@@ -185,6 +186,115 @@ fn stale_writer_with_a_remembered_floor_commits_after_peer_growth() {
             "after both connections close"
         );
     });
+}
+
+/// Database and SQL of the stock process below; unset in an ordinary test run.
+const STOCK_DB_ENV: &str = "FSQLITE_BD_HF8R0_STOCK_DB";
+const STOCK_SQL_ENV: &str = "FSQLITE_BD_HF8R0_STOCK_SQL";
+
+/// Not a test of its own: the stock process of the tests below.
+#[test]
+fn stock_statements_child() {
+    let Some(path) = std::env::var_os(STOCK_DB_ENV) else {
+        return;
+    };
+    let sql = std::env::var(STOCK_SQL_ENV).expect("stock SQL");
+    let stock = rusqlite::Connection::open(path).expect("stock opens the live database");
+    stock
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .expect("busy_timeout");
+    let check = |when: &str| {
+        let verdict: String = stock
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("stock integrity_check");
+        assert_eq!(verdict, "ok", "stock integrity_check {when} {sql}");
+    };
+    check("before");
+    // `execute_batch` steps a statement once, and `incremental_vacuum` gives
+    // back one page per step.
+    let mut batch = rusqlite::Batch::new(&stock, &sql);
+    while let Some(mut statement) = batch.next().expect("stock prepares a statement") {
+        let mut rows = statement.query([]).expect("stock runs a statement");
+        while rows.next().expect("stock finishes a statement").is_some() {}
+    }
+    check("after");
+}
+
+/// Run `sql` on a stock connection in another process, which finds the
+/// database sound before and after it.
+fn run_stock(path: &str, sql: &str) {
+    let child = Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["stock_statements_child", "--exact", "--test-threads=1"])
+        .env(STOCK_DB_ENV, path)
+        .env(STOCK_SQL_ENV, sql)
+        .output()
+        .expect("run the stock process");
+    assert!(
+        child.status.success(),
+        "stock process failed on {sql}: stdout={} stderr={}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+/// bd-867qy: once another process made the file smaller, the pages it cut off
+/// still have frames in the WAL. Growing the file again must take exactly
+/// those page numbers: passing over them leaves pages that no tree and no
+/// freelist owns, and the file larger than before. The stock process checks
+/// the file's integrity before and after each shrink.
+#[test]
+fn growth_after_another_process_shrank_the_file_takes_the_same_pages_again() {
+    for (setup, shrink) in [
+        ("PRAGMA journal_mode=WAL;", "VACUUM;"),
+        (
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;",
+            "PRAGMA incremental_vacuum;",
+        ),
+    ] {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("regrown.db");
+            let path = path.to_str().expect("utf-8 path").to_owned();
+            run_stock(
+                &path,
+                &format!("{setup} CREATE TABLE junk(id INTEGER PRIMARY KEY, pad TEXT);"),
+            );
+            let conn = open(&path).await;
+            let small = scalar(&conn, "PRAGMA page_count").await;
+            let mut first_growth = None;
+            for round in 1..=ROUNDS {
+                conn.execute("BEGIN").await.expect("begin");
+                for id in 1..=PEER_ROWS_PER_ROUND {
+                    conn.execute(&format!(
+                        "INSERT INTO junk(id, pad) VALUES ({id}, '{}')",
+                        "j".repeat(200)
+                    ))
+                    .await
+                    .expect("row");
+                }
+                conn.execute("COMMIT").await.expect("commit");
+                let grown = scalar(&conn, "PRAGMA page_count").await;
+                assert!(
+                    grown > small,
+                    "{shrink} round {round}: the rows grow the file"
+                );
+                assert_eq!(
+                    grown,
+                    *first_growth.get_or_insert(grown),
+                    "{shrink} round {round}: the same rows take the same number of pages"
+                );
+                conn.execute("DELETE FROM junk")
+                    .await
+                    .expect("free the rows");
+                run_stock(&path, shrink);
+                assert_eq!(
+                    scalar(&conn, "PRAGMA page_count").await,
+                    small,
+                    "{shrink} round {round}: the stock process gave every page back"
+                );
+            }
+        });
+    }
 }
 
 /// bd-w4pr1.7: a flusher takes the floor of the last flush any connection of

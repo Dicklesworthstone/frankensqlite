@@ -31,7 +31,9 @@ use fsqlite_types::{CommitSeq, PageNumber, PageSize};
 use fsqlite_vfs::DatabaseNamespaceBinding;
 use fsqlite_vfs::{SyncKind, Vfs, VfsFile, VfsWriteCompletion, VfsWriteCompletionState};
 use fsqlite_wal::checkpoint_executor::CheckpointTargetFuture;
-use fsqlite_wal::checksum::{SqliteWalChecksum, WAL_FRAME_HEADER_SIZE, WalChecksumTransform};
+use fsqlite_wal::checksum::{
+    SqliteWalChecksum, WAL_FRAME_HEADER_SIZE, WalChecksumTransform, WalFrameHeader,
+};
 use fsqlite_wal::wal::WalAppendFrameRef;
 use fsqlite_wal::wal_index::{
     SharedWalIndexAppendPlan, SharedWalIndexResetPlan, WalIndexFrameLocation, WalIndexHdr,
@@ -337,8 +339,30 @@ struct AppendedTailIndex {
     generation: WalGenerationIdentity,
     frame_count: usize,
     tail_checksum: SqliteWalChecksum,
-    /// Newest frame index per page within the appended tail.
+    /// Newest frame index per page within the appended tail, without the
+    /// frames a later commit cut off by making the database smaller.
     latest_frame_by_page: HashMap<u32, usize>,
+    /// No key of `latest_frame_by_page` is above this page.
+    highest_page: u32,
+}
+
+impl AppendedTailIndex {
+    /// Take in the next frame of the tail (bd-867qy).
+    ///
+    /// A commit that makes the database smaller (incremental_vacuum,
+    /// auto_vacuum, VACUUM) ends every page above its size: what older frames
+    /// hold for those pages is not part of the database any more. A later
+    /// growth may pass such a page without writing it, and counting the old
+    /// frame then would call the page live and leave it without an owner.
+    fn note_frame(&mut self, header: &WalFrameHeader, frame_index: usize) {
+        self.latest_frame_by_page.insert(header.page_number, frame_index);
+        self.highest_page = self.highest_page.max(header.page_number);
+        if header.is_commit() && header.db_size < self.highest_page {
+            let db_size = header.db_size;
+            self.latest_frame_by_page.retain(|&page, _| page <= db_size);
+            self.highest_page = db_size;
+        }
+    }
 }
 
 struct NativeCheckpointView<F: VfsFile> {
@@ -1428,8 +1452,10 @@ impl<F: VfsFile> WalBackendAdapter<F> {
     /// Newest frame for `page_number` within the appended tail `0..=tail_frame`.
     ///
     /// Same answer as [`Self::scan_backwards_for_page`] over that range (the
-    /// newest frame wins), but the tail is indexed once and the index is
-    /// reused while the tail is provably unchanged — same generation
+    /// newest frame wins), except that a frame does not count once a later
+    /// commit made the database too small for its page
+    /// ([`AppendedTailIndex::note_frame`]). The tail is indexed once and the
+    /// index is reused while the tail is provably unchanged — same generation
     /// identity, same frame count, same checksum on the last frame. A
     /// changed tail costs one fresh pass; a stable tail costs one header
     /// read (the checksum probe) per lookup.
@@ -1496,7 +1522,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 for frame_index in from_frame..frame_count {
                     let header = self.wal.read_frame_header(cx, frame_index).await?;
                     if let Some(index) = self.appended_tail_index.as_mut() {
-                        index.latest_frame_by_page.insert(header.page_number, frame_index);
+                        index.note_frame(&header, frame_index);
                     }
                 }
                 if let Some(index) = self.appended_tail_index.as_mut() {
@@ -1506,17 +1532,18 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 self.appended_tail_index_folds = self.appended_tail_index_folds.saturating_add(1);
             }
             TailIndexPlan::Rebuild => {
-                let mut latest_frame_by_page = HashMap::new();
-                for frame_index in 0..frame_count {
-                    let header = self.wal.read_frame_header(cx, frame_index).await?;
-                    latest_frame_by_page.insert(header.page_number, frame_index);
-                }
-                self.appended_tail_index = Some(AppendedTailIndex {
+                let mut index = AppendedTailIndex {
                     generation,
                     frame_count,
                     tail_checksum,
-                    latest_frame_by_page,
-                });
+                    latest_frame_by_page: HashMap::new(),
+                    highest_page: 0,
+                };
+                for frame_index in 0..frame_count {
+                    let header = self.wal.read_frame_header(cx, frame_index).await?;
+                    index.note_frame(&header, frame_index);
+                }
+                self.appended_tail_index = Some(index);
                 self.appended_tail_index_builds = self.appended_tail_index_builds.saturating_add(1);
             }
         }
@@ -4051,6 +4078,23 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         Ok(Some(frame_buf))
     }
 
+    /// Whether the appended tail holds a frame of `page_number` that no later
+    /// commit cut off by making the database smaller
+    /// ([`AppendedTailIndex::note_frame`]).
+    async fn page_has_live_frame_at_appended_tail(
+        &mut self,
+        cx: &Cx,
+        page_number: u32,
+    ) -> Result<bool> {
+        let Some(tail_frame) = self.wal.frame_count().checked_sub(1) else {
+            return Ok(false);
+        };
+        Ok(self
+            .appended_tail_frame_for_page(cx, page_number, tail_frame)
+            .await?
+            .is_some())
+    }
+
     async fn read_page_at_appended_tail_inner(
         &mut self,
         cx: &Cx,
@@ -4256,6 +4300,10 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                         WalPageLookupResolution::AuthoritativeMiss
                             | WalPageLookupResolution::PartialIndexFallbackMiss
                     )
+                    // A frame from before a commit that made the database too
+                    // small for the page is nobody's: the page is free to
+                    // grow into again.
+                    && self.page_has_live_frame_at_appended_tail(cx, page).await?
                 {
                     tracing::debug!(
                         target: "fsqlite.wal.conflict",
@@ -19628,6 +19676,123 @@ mod tests {
         assert_eq!(
             adapter.appended_tail_index_folds, 1,
             "the appended frame is folded in incrementally exactly once"
+        );
+    }
+
+    /// A commit that makes the database smaller ends the pages above its size,
+    /// so a frame from before it must not make such a page look live after a
+    /// later commit grew past the page without writing it. The answer is the
+    /// same whether the commits are folded in one by one or read in one pass.
+    #[test]
+    fn appended_tail_forgets_frames_a_later_shrink_cut_off() {
+        init_wal_publication_test_tracing();
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut folded = make_adapter(&vfs, &cx);
+
+        // (page, database size if this frame commits)
+        let commits: [&[(u32, u32)]; 4] = [
+            // Pages 1 to 5 are live.
+            &[(1, 0), (2, 0), (3, 0), (4, 0), (5, 5)],
+            // The database shrinks to 3 pages.
+            &[(1, 3)],
+            // It grows to 6: page 5 is written again, page 4 is passed over.
+            &[(5, 0), (6, 6)],
+            // A commit that changes no size changes no answer.
+            &[(2, 6)],
+        ];
+        // Newest frame of pages 1 to 6 after each commit.
+        let expected: [[Option<usize>; 6]; 4] = [
+            [Some(0), Some(1), Some(2), Some(3), Some(4), None],
+            [Some(5), Some(1), Some(2), None, None, None],
+            [Some(5), Some(1), Some(2), None, Some(6), Some(7)],
+            [Some(5), Some(8), Some(2), None, Some(6), Some(7)],
+        ];
+        for (commit, want) in commits.iter().zip(expected) {
+            for &(page, db_size) in *commit {
+                let image = sample_page(u8::try_from(page).expect("small page number"));
+                folded
+                    .append_frame(&cx, page, &image, db_size)
+                    .expect("append");
+            }
+            folded.sync(&cx).expect("publish");
+            let tail = folded.wal.frame_count() - 1;
+            for (page, want) in (1..).zip(want) {
+                let got = folded
+                    .appended_tail_frame_for_page(&cx, page, tail)
+                    .expect("folded lookup");
+                assert_eq!(got, want, "page {page} after frame {tail}");
+            }
+        }
+        assert_eq!(folded.appended_tail_index_builds, 1);
+        assert_eq!(folded.appended_tail_index_folds, 3);
+
+        // One pass over the finished tail gives the same answers.
+        folded.appended_tail_index = None;
+        let tail = folded.wal.frame_count() - 1;
+        for (page, want) in (1..).zip(expected[3]) {
+            let got = folded
+                .appended_tail_frame_for_page(&cx, page, tail)
+                .expect("rebuilt lookup");
+            assert_eq!(got, want, "page {page} in one pass");
+        }
+        assert_eq!(folded.appended_tail_index_builds, 2);
+        assert!(
+            folded
+                .read_page_at_appended_tail(&cx, 4)
+                .expect("tail read")
+                .is_none()
+        );
+    }
+
+    /// A transaction that grew the file from 3 pages took page 4. A visible
+    /// frame for page 4 means that a peer already grew into it, so the commit
+    /// must be refused (bd-o81ov), unless a later commit made the database
+    /// smaller than 4 pages again: then the frame is nobody's. The snapshots
+    /// are current, so only the fresh-page check can answer.
+    #[test]
+    fn a_fresh_page_conflicts_with_a_live_frame_but_not_with_one_a_shrink_cut_off() {
+        init_wal_publication_test_tracing();
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut adapter = make_adapter(&vfs, &cx);
+
+        let mut conflicts_after = |commit: &[(u32, u32)]| {
+            for &(page, db_size) in commit {
+                let image = sample_page(u8::try_from(page).expect("small page number"));
+                adapter
+                    .append_frame(&cx, page, &image, db_size)
+                    .expect("append");
+            }
+            adapter.sync(&cx).expect("publish");
+            let latest = adapter.published_snapshot();
+            let snapshot = TransactionConflictSnapshot {
+                generation: latest.generation,
+                last_commit_frame: latest.last_commit_frame,
+                commit_count: latest.commit_count,
+                snapshot_db_size: 3,
+            };
+            adapter
+                .conflicting_pages_since_snapshot(&cx, snapshot, &[2, 4, 5], &[])
+                .expect("conflict check")
+        };
+        assert_eq!(
+            conflicts_after(&[(1, 0), (2, 0), (4, 4)]),
+            vec![4],
+            "a peer's committed page 4 refuses a fresh page 4"
+        );
+        assert!(
+            conflicts_after(&[(1, 3)]).is_empty(),
+            "a shrink to 3 pages gives page 4 up"
+        );
+        assert!(
+            conflicts_after(&[(5, 0), (1, 3)]).is_empty(),
+            "a frame the shrinking commit itself wrote above its size is cut off too"
+        );
+        assert_eq!(
+            conflicts_after(&[(4, 4)]),
+            vec![4],
+            "a peer that grew into page 4 after the shrink owns it"
         );
     }
 
