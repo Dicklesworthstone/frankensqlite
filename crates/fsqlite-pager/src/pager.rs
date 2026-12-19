@@ -1462,6 +1462,15 @@ impl KeyedWaitSlot {
         // `signal`) so any signal after our check observes `active_async_waiters > 0`
         // and calls `self.notify.notify_waiters()`.
         let _active_waiter = ActiveAsyncKeyedWaiter::new(&self.active_async_waiters);
+        // An asupersync `notified()` future starts waiting at its first poll,
+        // so a `notify_waiters()` between the re-check below and that poll
+        // reached no one and this waiter slept out the whole fallback timeout
+        // (bd-z9yf7: 12 waits of 200 ms in 16,000 commits at eight writers once
+        // waiters arrived late in a flush). Enabled before the re-check, the
+        // future keeps the broadcast generation it was created at, so that
+        // broadcast completes it at its first poll.
+        let mut notified = std::pin::pin!(self.notify.notified());
+        notified.as_mut().enable();
         if self.generation() != observed_generation {
             return KeyedWaitResult::Signaled;
         }
@@ -1488,7 +1497,7 @@ impl KeyedWaitSlot {
         let wait_result = asupersync::time::timeout(
             asupersync::time::wall_now(),
             GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK,
-            self.notify.notified(),
+            notified,
         )
         .await;
         match wait_result {
@@ -71375,6 +71384,51 @@ mod tests {
             );
             assert_eq!(slot.active_async_waiter_count(), 0);
         });
+    }
+
+    /// bd-z9yf7 (race first described as KW1 on bd-rll50): a signal that lands
+    /// after the async waiter re-checked the generation but before its notify
+    /// future was first polled wakes it at once. Before the future was enabled
+    /// ahead of the re-check, that broadcast reached no one and the waiter
+    /// slept out the 200 ms fallback, returning `RecoveredAfterTimeout`.
+    #[test]
+    fn test_keyed_wait_slot_async_signal_between_recheck_and_first_poll_wakes_promptly() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(1, 1)
+            .build()
+            .expect("async keyed-wait test runtime should build");
+        let slot = Arc::new(KeyedWaitSlot::default());
+        let observed_generation = slot.generation();
+        let rendezvous = Arc::new(KeyedWaitTestRendezvous::default());
+        slot.arm_async_wait_rendezvous(Arc::clone(&rendezvous));
+        let signaller = {
+            let slot = Arc::clone(&slot);
+            let rendezvous = Arc::clone(&rendezvous);
+            std::thread::spawn(move || {
+                let entered = rendezvous.wait_until_entered(Duration::from_secs(10));
+                if entered {
+                    slot.signal();
+                }
+                rendezvous.release();
+                entered
+            })
+        };
+        let started = Instant::now();
+        let result = runtime.block_on(slot.wait_for_change_async(observed_generation));
+        let elapsed = started.elapsed();
+        assert!(
+            signaller.join().expect("signaller thread should not panic"),
+            "the async waiter never reached the re-check boundary"
+        );
+        assert_eq!(
+            result,
+            KeyedWaitResult::Signaled,
+            "bead_id={BEAD_ID} case=async_keyed_wait_lost_broadcast_between_recheck_and_first_poll \
+             elapsed={elapsed:?}"
+        );
+        assert!(elapsed < GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK / 2);
+        assert_eq!(slot.timeout_recovery_count(), 0);
+        assert_eq!(slot.active_async_waiter_count(), 0);
     }
 
     #[test]
