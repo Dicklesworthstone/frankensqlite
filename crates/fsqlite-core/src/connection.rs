@@ -286227,16 +286227,14 @@ mod autocommit_txn_tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn latest_authorized_parallel_wal_commit_certificate<'a>(
+        fn latest_authorized_parallel_wal_commit_seed<'a>(
             &'a mut self,
             cx: &'a Cx,
-        ) -> fsqlite_pager::traits::WalFuture<'a, Option<fsqlite_wal::ParallelWalCommitCertificate>>
-        {
-            Box::pin(async move {
-                self.inner
-                    .latest_authorized_parallel_wal_commit_certificate(cx)
-                    .await
-            })
+        ) -> fsqlite_pager::traits::WalFuture<
+            'a,
+            Option<fsqlite_pager::traits::AuthorizedParallelWalSeed>,
+        > {
+            Box::pin(async move { self.inner.latest_authorized_parallel_wal_commit_seed(cx).await })
         }
 
         fn current_parallel_wal_db_size_floor<'a>(
@@ -286572,16 +286570,14 @@ mod autocommit_txn_tests {
             })
         }
 
-        fn latest_authorized_parallel_wal_commit_certificate<'a>(
+        fn latest_authorized_parallel_wal_commit_seed<'a>(
             &'a mut self,
             cx: &'a Cx,
-        ) -> fsqlite_pager::traits::WalFuture<'a, Option<fsqlite_wal::ParallelWalCommitCertificate>>
-        {
-            Box::pin(async move {
-                self.inner
-                    .latest_authorized_parallel_wal_commit_certificate(cx)
-                    .await
-            })
+        ) -> fsqlite_pager::traits::WalFuture<
+            'a,
+            Option<fsqlite_pager::traits::AuthorizedParallelWalSeed>,
+        > {
+            Box::pin(async move { self.inner.latest_authorized_parallel_wal_commit_seed(cx).await })
         }
 
         fn current_parallel_wal_db_size_floor<'a>(

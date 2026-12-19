@@ -881,6 +881,67 @@ pub fn reset_shared_wal_index_recovery_marks(region: &ShmRegion, maximum_frame: 
     Ok(())
 }
 
+/// Byte offset of FrankenSQLite's commit witness in the first `-shm` segment.
+///
+/// It is the `WalCkptInfo.notUsed0` word, which stock SQLite declares unused
+/// and never writes (bd-r919y, owner decision 2026-12-18). Index recovery
+/// rewrites only page words, hash slots and the other checkpoint fields, and
+/// a fresh or first-attach-truncated `-shm` reads zero.
+pub const WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET: usize = 2 * WAL_INDEX_HDR_BYTES + 36;
+
+/// Read the FrankenSQLite commit witness.
+///
+/// A commit that writes no certificate sidecar record makes the witness odd
+/// before its first frame is written and even again after its commit marker
+/// is published ([`begin_fsqlite_commit_witness`],
+/// [`finish_fsqlite_commit_witness`]). A reader that must prove that no such
+/// commit landed after some point reads the witness BEFORE it reads the WAL
+/// horizon it will compare with, refuses an odd value (a commit in flight may
+/// publish past that horizon), and requires the same value later. A commit
+/// published before the first read is inside that horizon; one that began
+/// after it changed the witness. A writer that dies in flight leaves it odd,
+/// which only refuses such proofs until the next record-less commit.
+///
+/// # Errors
+///
+/// Returns an error when `region` is not a live 32 KiB WAL-index segment.
+pub fn read_fsqlite_commit_witness(region: &ShmRegion) -> Result<u32> {
+    validate_shared_segment(region)?;
+    region.atomic_load_u32_ne(WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET, Ordering::SeqCst)
+}
+
+/// Mark a record-less commit in flight; the caller holds `WAL_WRITE_LOCK`.
+/// Returns the odd in-flight value for [`finish_fsqlite_commit_witness`].
+///
+/// # Errors
+///
+/// Returns an error when `region` is not a live 32 KiB WAL-index segment.
+pub fn begin_fsqlite_commit_witness(region: &ShmRegion) -> Result<u32> {
+    let current = read_fsqlite_commit_witness(region)?;
+    let in_flight = (current | 1).wrapping_add(2);
+    region.atomic_store_u32_ne(
+        WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET,
+        in_flight,
+        Ordering::SeqCst,
+    )?;
+    Ok(in_flight)
+}
+
+/// End the record-less commit [`begin_fsqlite_commit_witness`] marked, after
+/// its commit marker is published, still under `WAL_WRITE_LOCK`.
+///
+/// # Errors
+///
+/// Returns an error when `region` is not a live 32 KiB WAL-index segment.
+pub fn finish_fsqlite_commit_witness(region: &ShmRegion, in_flight: u32) -> Result<()> {
+    validate_shared_segment(region)?;
+    region.atomic_store_u32_ne(
+        WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET,
+        in_flight.wrapping_add(1),
+        Ordering::SeqCst,
+    )
+}
+
 fn validate_shared_segment(region: &ShmRegion) -> Result<()> {
     if region.len() != WAL_SHM_SEGMENT_BYTES {
         return Err(FrankenError::WalCorrupt {
@@ -5100,5 +5161,55 @@ mod tests {
             hints.extend_from_slice(fast_plan.installed_hash_slots());
             header = target;
         }
+    }
+
+    /// bd-r919y: the commit witness lives in `WalCkptInfo.notUsed0`, is odd
+    /// exactly while a record-less commit is in flight, takes a new value
+    /// for every commit (also after a writer died in flight), and survives
+    /// index recovery's checkpoint-field reset.
+    #[test]
+    fn fsqlite_commit_witness_is_odd_in_flight_and_new_per_commit() {
+        let region = ShmRegion::from_vec(vec![0; WAL_SHM_SEGMENT_BYTES]);
+        assert_eq!(read_fsqlite_commit_witness(&region).unwrap(), 0);
+
+        let in_flight = begin_fsqlite_commit_witness(&region).unwrap();
+        assert_eq!(
+            in_flight % 2,
+            1,
+            "a commit in flight leaves the witness odd"
+        );
+        assert_eq!(read_fsqlite_commit_witness(&region).unwrap(), in_flight);
+        finish_fsqlite_commit_witness(&region, in_flight).unwrap();
+        let first = read_fsqlite_commit_witness(&region).unwrap();
+        assert_eq!(first % 2, 0, "a published commit leaves it even");
+        assert_ne!(first, 0, "a published commit changes it");
+
+        // A writer that died in flight left it odd; the next commit still
+        // moves it to a value no earlier reader captured.
+        let died = begin_fsqlite_commit_witness(&region).unwrap();
+        let next = begin_fsqlite_commit_witness(&region).unwrap();
+        assert_eq!(next % 2, 1);
+        assert!(next != died && next != first);
+        finish_fsqlite_commit_witness(&region, next).unwrap();
+        let after = read_fsqlite_commit_witness(&region).unwrap();
+        assert_eq!(after % 2, 0);
+        assert!(after != first && after != died);
+
+        let ckpt = WalCkptInfo::from_bytes(
+            &region.lock()[2 * WAL_INDEX_HDR_BYTES..WAL_SHM_FIRST_HEADER_BYTES],
+        )
+        .unwrap();
+        assert_eq!(ckpt.not_used0, after, "the witness is the notUsed0 word");
+
+        reset_shared_wal_index_recovery_marks(&region, 0).unwrap();
+        assert_eq!(
+            read_fsqlite_commit_witness(&region).unwrap(),
+            after,
+            "index recovery leaves the witness alone"
+        );
+        assert!(
+            read_fsqlite_commit_witness(&ShmRegion::from_vec(vec![0; 4096])).is_err(),
+            "only a live 32 KiB segment carries the witness"
+        );
     }
 }

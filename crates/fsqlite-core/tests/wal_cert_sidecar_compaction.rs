@@ -293,9 +293,15 @@ fn every_crash_image_of_the_compaction_reopens_with_all_rows() {
             .await
             .expect("create table");
         for i in 1..=COMMITS_PER_GENERATION {
-            conn.execute(&format!("INSERT INTO t(v) VALUES ('row-{i}');"))
-                .await
-                .expect("autocommit insert");
+            // bd-r919y: a one-row commit after its generation's record appends
+            // none, so every fifth row grows the database to leave the reset
+            // generation several records.
+            let sql = if i % 5 == 0 {
+                format!("INSERT INTO t(v) VALUES ('row-{i}-' || hex(zeroblob(4500)));")
+            } else {
+                format!("INSERT INTO t(v) VALUES ('row-{i}');")
+            };
+            conn.execute(&sql).await.expect("autocommit insert");
         }
         assert!(truncate_checkpoint(&conn).await, "TRUNCATE checkpoint");
         let before_compaction = read_sidecar(&db);
@@ -337,8 +343,10 @@ fn every_crash_image_of_the_compaction_reopens_with_all_rows() {
                 "{crash:?}: every FULL-acknowledged row must survive"
             );
             assert_integrity_ok(&reopened, &format!("{crash:?}")).await;
+            // A growing write, which appends a record whatever the image's
+            // sidecar already authorizes (bd-r919y).
             reopened
-                .execute("INSERT INTO t(v) VALUES ('after-reopen');")
+                .execute("INSERT INTO t(v) VALUES ('after-reopen-' || hex(zeroblob(4500)));")
                 .await
                 .unwrap_or_else(|e| panic!("{crash:?}: write after reopen: {e}"));
             assert_eq!(scalar(&reopened, "SELECT count(*) FROM t;").await, rows + 1);

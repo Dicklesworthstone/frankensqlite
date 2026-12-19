@@ -197,10 +197,15 @@ fn corrupt_certificate_suffix_fails_closed_without_wedging_the_writer() {
                 .expect("append garbage");
         }
 
+        // The writes that must fail grow the database, so each appends a
+        // record. bd-r919y: a one-row commit after the generation's authorized
+        // record appends none and never reads the sidecar's tail; the corrupt
+        // tail then fails the next record-bearing commit instead.
+        const GROWING_INSERT: &str = "INSERT INTO t VALUES (zeroblob(9000));";
         {
             let _guard = watchdog("first write after the sidecar tail was corrupted");
             let error = conn
-                .execute("INSERT INTO t VALUES (2);")
+                .execute(GROWING_INSERT)
                 .await
                 .expect_err("a corrupt certificate tail must fail the write closed");
             let message = error.to_string();
@@ -212,7 +217,7 @@ fn corrupt_certificate_suffix_fails_closed_without_wedging_the_writer() {
         {
             // A repeated attempt must still refuse the same corruption.
             let _guard = watchdog("second write on the same connection");
-            let error = conn.execute("INSERT INTO t VALUES (3);").await.unwrap_err();
+            let error = conn.execute(GROWING_INSERT).await.unwrap_err();
             assert!(error.to_string().contains("record boundary"), "{error}");
         }
         #[cfg(all(unix, feature = "native"))]
@@ -234,7 +239,7 @@ fn corrupt_certificate_suffix_fails_closed_without_wedging_the_writer() {
             let _guard = watchdog("peer connection while the failed writer is alive");
             match Connection::open(db.to_str().expect("utf-8 path")).await {
                 Ok(peer) => {
-                    let error = peer.execute("INSERT INTO t VALUES (3);").await.unwrap_err();
+                    let error = peer.execute(GROWING_INSERT).await.unwrap_err();
                     assert!(error.to_string().contains("record boundary"), "{error}");
                     let _ = peer.close_without_checkpoint().await;
                 }

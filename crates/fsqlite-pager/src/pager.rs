@@ -16225,6 +16225,32 @@ struct ReleasedCommitReadClaim {
     /// claim on an empty WAL does not stop that).
     horizon: u64,
     horizon_generation: WalGenerationIdentity,
+    /// bd-r919y: region 0 and the even FrankenSQLite commit witness read
+    /// from it before `horizon` was. A commit that writes no certificate
+    /// record changes the witness instead of the sidecar, so a WAL reset is
+    /// accepted only with the witness unchanged too. `None`: no such proof.
+    fsqlite_commit_witness: Option<(fsqlite_vfs::ShmRegion, u32)>,
+}
+
+/// bd-r919y: read the FrankenSQLite commit witness for a read claim about to
+/// be released, before the horizon it will be compared with is read. `None`
+/// when a record-less commit is in flight (the witness is odd: its frames may
+/// land past that horizon) or the index cannot be mapped.
+async fn capture_fsqlite_commit_witness<F: VfsFile>(
+    cx: &Cx,
+    db_file: &SharedDbFile<F>,
+    region_zero: Option<fsqlite_vfs::ShmRegion>,
+) -> Option<(fsqlite_vfs::ShmRegion, u32)> {
+    let region = match region_zero {
+        Some(region) => region,
+        None => shared_db_file_write(db_file, cx)
+            .await
+            .ok()?
+            .shm_map(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, false)
+            .ok()?,
+    };
+    let witness = fsqlite_wal::wal_index::read_fsqlite_commit_witness(&region).ok()?;
+    (witness % 2 == 0).then_some((region, witness))
 }
 
 /// Where a committing transaction's read claim is during its flush loop.
@@ -16272,7 +16298,7 @@ async fn release_commit_read_claim_for_write_wait<F: VfsFile + 'static>(
     let Some(snapshot) = batch.conflict_snapshot else {
         return Ok(None);
     };
-    let original = {
+    let (original, region_zero) = {
         let inner = inner_arc
             .lock()
             .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
@@ -16288,12 +16314,20 @@ async fn release_commit_read_claim_for_write_wait<F: VfsFile + 'static>(
                 if reader.claim.is_some() && reader.backend_pin.is_some() =>
             {
                 match reader.validated.clone() {
-                    Some(binding) => binding,
+                    Some(binding) => (binding, reader.region_zero.clone()),
                     None => return Ok(None),
                 }
             }
             _ => return Ok(None),
         }
+    };
+    // bd-r919y: the witness is read before the conflict check refreshes the
+    // published horizon below, so every record-less commit either published
+    // inside that horizon or changes the witness afterwards.
+    let Some(fsqlite_commit_witness) =
+        capture_fsqlite_commit_witness(cx, db_file, region_zero).await
+    else {
+        return Ok(None);
     };
     let backend = wal_backend_handle(wal_backend)?;
     let (horizon, horizon_generation) = {
@@ -16383,6 +16417,7 @@ async fn release_commit_read_claim_for_write_wait<F: VfsFile + 'static>(
         generation: snapshot.generation,
         horizon,
         horizon_generation,
+        fsqlite_commit_witness: Some(fsqlite_commit_witness),
     }))
 }
 
@@ -16546,6 +16581,13 @@ async fn readmit_commit_read_claim<F: VfsFile + 'static>(
             )
             .await
             .unwrap_or(false)
+            && released
+                .fsqlite_commit_witness
+                .as_ref()
+                .is_some_and(|(region, captured)| {
+                    fsqlite_wal::wal_index::read_fsqlite_commit_witness(region)
+                        .is_ok_and(|current| current == *captured)
+                })
         {
             // bd-30ip9: a fresh peer can start the reset generation at
             // certificate epoch 1 while this process's combiner retains an
@@ -16760,6 +16802,10 @@ async fn release_commit_read_claim_for_recovery<F: VfsFile + 'static>(
         generation: snapshot.generation,
         horizon,
         horizon_generation,
+        // bd-r919y: this horizon is the backend's last published snapshot,
+        // not one refreshed after a witness read, so a record-less commit
+        // published between the two would be missed: no reset is accepted.
+        fsqlite_commit_witness: None,
     }))
 }
 
@@ -36306,15 +36352,39 @@ where
                                     Some(own) => Some(own.db_size),
                                     None => wal.current_parallel_wal_db_size_floor(cx).await?,
                                 };
-                                let authorized_seed = match own_publication
-                                    .and_then(|own| own.certificate.as_ref().map(Arc::clone))
-                                {
-                                    Some(certificate) => Some(certificate),
-                                    None => wal
-                                        .latest_authorized_parallel_wal_commit_certificate(cx)
-                                        .await?
-                                        .map(Arc::new),
-                                };
+                                // bd-r919y: a seed read from the sidecar can
+                                // trail the committed horizon by commits that
+                                // wrote no record, made by any process since
+                                // this transaction's BEGIN. The certificate
+                                // clock then starts past all of them, or this
+                                // commit's record would repeat their sequence
+                                // numbers. This process's own publication is
+                                // its combiner's last, and needs no count.
+                                let (authorized_seed, initial_visible_commit_seq) =
+                                    match own_publication
+                                        .and_then(|own| own.certificate.as_ref().map(Arc::clone))
+                                    {
+                                        Some(certificate) => {
+                                            (Some(certificate), initial_visible_commit_seq)
+                                        }
+                                        None => {
+                                            match wal
+                                                .latest_authorized_parallel_wal_commit_seed(cx)
+                                                .await?
+                                            {
+                                                Some(seed) => (
+                                                    Some(Arc::new(seed.certificate)),
+                                                    seed.logical_commit_seq.map_or(
+                                                        initial_visible_commit_seq,
+                                                        |logical| {
+                                                            logical.max(initial_visible_commit_seq)
+                                                        },
+                                                    ),
+                                                ),
+                                                None => (None, initial_visible_commit_seq),
+                                            }
+                                        }
+                                    };
                                 // bd-kvfbb: if a peer shrunk the database (e.g.,
                                 // in-place WAL VACUUM or auto_vacuum) below this
                                 // transaction's begin snapshot, every page from
@@ -38861,6 +38931,9 @@ where
                     return None;
                 };
                 let mut append_gate = HeldAppendGate::enter(wal_guard.as_mut());
+                // bd-r919y: a commit that writes no certificate record moves
+                // the commit witness in this region instead.
+                let witness_region = pre_mapped_region_zero.clone();
                 if let Some(region_zero) = pre_mapped_region_zero {
                     append_gate.note_append_gate_region_zero(region_zero);
                 }
@@ -38942,7 +39015,15 @@ where
                     return None;
                 }
 
-                let wal_frame_payload_digest = if let [only] = frame_refs.as_slice() {
+                // bd-r919y (owner decisions 2026-12-16 and 2026-12-18): this
+                // commit's marker carries it alone, so once the generation has
+                // an authorized record the marker is its own proof and no
+                // record (nor the payload digest it would carry) is written.
+                let uncertified =
+                    witness_region.is_some() && wal.can_publish_without_certificate_record();
+                let wal_frame_payload_digest = if uncertified {
+                    Default::default()
+                } else if let [only] = frame_refs.as_slice() {
                     fsqlite_wal::single_frame_xxh3_128_digest(
                         PageNumber::new(only.page_number)
                             .expect("validated nonzero WAL page number"),
@@ -39031,15 +39112,18 @@ where
                     return restored.err().map(Err);
                 }
                 let durability_mask = durability_cx.masked();
-                match wal.try_prepare_certificate_append_sync(&durability_cx) {
-                    Some(Ok(())) => {}
-                    Some(Err(_)) | None => {
-                        drop(sole_pub);
-                        drop(append_gate);
-                        drop(wal_guard);
-                        let _ = unlock_append_gate_already_masked(&self.db_file, &durability_cx);
-                        abort_sole_flush(&self.group_commit_queue);
-                        return None;
+                if !uncertified {
+                    match wal.try_prepare_certificate_append_sync(&durability_cx) {
+                        Some(Ok(())) => {}
+                        Some(Err(_)) | None => {
+                            drop(sole_pub);
+                            drop(append_gate);
+                            drop(wal_guard);
+                            let _ =
+                                unlock_append_gate_already_masked(&self.db_file, &durability_cx);
+                            abort_sole_flush(&self.group_commit_queue);
+                            return None;
+                        }
                     }
                 }
 
@@ -39047,9 +39131,28 @@ where
                 fsqlite_wal::metrics::GLOBAL_WAL_METRICS
                     .record_logical_page_write(frame_count as u64 * page_size as u64);
 
-                let cert_arc = sole_pub.certificate_arc();
                 let mut certificate_is_in_sidecar = false;
-                if let Some((persist_res, _completion)) = wal
+                let mut cert_arc = None;
+                let mut witness_in_flight = None;
+                if uncertified {
+                    // Odd from before the first frame until the marker is
+                    // published: a commit waiting on its released read claim
+                    // cannot then miss this one across a WAL reset.
+                    match witness_region
+                        .as_ref()
+                        .map(fsqlite_wal::wal_index::begin_fsqlite_commit_witness)
+                    {
+                        Some(Ok(in_flight)) => witness_in_flight = Some(in_flight),
+                        Some(Err(_)) | None => {
+                            drop(sole_pub);
+                            drop(append_gate);
+                            drop(wal_guard);
+                            let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                            abort_sole_flush(&self.group_commit_queue);
+                            return None;
+                        }
+                    }
+                } else if let Some((persist_res, _completion)) = wal
                     .try_persist_parallel_wal_commit_certificate_tracked_sync(
                         &durability_cx,
                         sole_pub.certificate(),
@@ -39058,7 +39161,10 @@ where
                     )
                 {
                     match persist_res {
-                        Ok(()) => certificate_is_in_sidecar = true,
+                        Ok(()) => {
+                            certificate_is_in_sidecar = true;
+                            cert_arc = Some(sole_pub.certificate_arc());
+                        }
                         Err(FrankenError::Unsupported) => {}
                         Err(error) => {
                             drop(sole_pub);
@@ -39136,12 +39242,29 @@ where
                 if certificate_is_in_sidecar {
                     wal.note_own_certificate_published(frames_written_start, frames_written_end);
                 }
+                if let (Some(region), Some(in_flight)) = (witness_region.as_ref(), witness_in_flight)
+                {
+                    // The region was validated when the witness began.
+                    let _ = fsqlite_wal::wal_index::finish_fsqlite_commit_witness(region, in_flight);
+                }
                 let published_header = wal.native_header_and_bytes_under_append_gate();
-                let receipt = sole_pub.finalize_summary();
+                let (receipt, seed_certificate) = if uncertified {
+                    let receipt = sole_pub.finalize_uncertified_summary();
+                    wal.note_own_uncertified_commit_published(
+                        frames_written_start,
+                        frames_written_end,
+                        receipt.commit_seq_hi.get(),
+                    );
+                    // The floor keeps naming the newest persisted certificate,
+                    // the combiner's last published one (bd-r919y).
+                    (receipt, remembered_floor.certificate.clone())
+                } else {
+                    (sole_pub.finalize_summary(), cert_arc)
+                };
                 (
                     durability_mask,
                     receipt,
-                    certificate_is_in_sidecar.then_some(cert_arc),
+                    seed_certificate,
                     published_header,
                     frames_written_end,
                 )

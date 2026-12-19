@@ -1441,3 +1441,313 @@ fn bd_3wop3_1_3_parallel_wal_publication_performance_child_entrypoint() {
         .expect("write performance child summary");
     });
 }
+
+// bd-r919y: a single commit after its own generation's record writes no
+// `-wal-cert` record; its WAL commit marker is its own proof, as in stock
+// SQLite. Every other process must then take the commit sequence of its next
+// record past those commits, which it learns only from the WAL. Here a peer
+// process makes three commits, the last two record-less, while this process
+// holds a snapshot from before all three. This process's COMMIT then writes a
+// record, the peer commits once more (a record, since this process wrote the
+// newest), and this process commits again.
+//
+// Before the fix this process seeded its clock from the peer's first record
+// and its own BEGIN-time sequence: its record repeated the sequence number of
+// the peer's first record-less commit. The peer's combiner, already past that
+// number, skipped the record's epoch, so its next record reused it, and this
+// process's last commit failed with "parallel WAL authorized tail
+// reconciliation failed: parallel WAL certificate epoch 3 is not newer than
+// 3". The keeper checks both: every commit succeeds, and between two
+// consecutive records the sequence advances by exactly the WAL commit markers
+// between them (every commit here is a single transaction, one marker each).
+
+const R919Y_PEER_CHILD: &str = "bd_r919y_record_less_peer_child";
+const R919Y_PEER_DB_ENV: &str = "FSQLITE_BD_R919Y_PEER_DB";
+const R919Y_WAIT: Duration = Duration::from_secs(120);
+
+fn r919y_sidecar(db: &Path) -> PathBuf {
+    let mut path = db.as_os_str().to_owned();
+    path.push("-wal-cert");
+    PathBuf::from(path)
+}
+
+fn r919y_wal(db: &Path) -> PathBuf {
+    let mut path = db.as_os_str().to_owned();
+    path.push("-wal");
+    PathBuf::from(path)
+}
+
+fn r919y_sidecar_len(db: &Path) -> u64 {
+    fs::metadata(r919y_sidecar(db)).map_or(0, |meta| meta.len())
+}
+
+/// Every record of the `-wal-cert` sidecar, oldest first: records are laid
+/// end to end, each ending in its own little-endian length.
+fn r919y_sidecar_records(db: &Path) -> Vec<fsqlite_wal::ParallelWalDurableCertificateRecord> {
+    let bytes = fs::read(r919y_sidecar(db)).expect("read -wal-cert");
+    let footer = fsqlite_wal::ParallelWalDurableCertificateRecord::LENGTH_FOOTER_SIZE;
+    let mut records = Vec::new();
+    let mut end = bytes.len();
+    while end > 0 {
+        assert!(end >= footer, "torn -wal-cert footer at byte {end}");
+        let len = usize::try_from(u32::from_le_bytes(
+            bytes[end - footer..end]
+                .try_into()
+                .expect("four footer bytes"),
+        ))
+        .expect("record length fits usize");
+        assert!(
+            len > footer && len <= end,
+            "-wal-cert record ending at byte {end} declares length {len}"
+        );
+        records.push(
+            fsqlite_wal::ParallelWalDurableCertificateRecord::from_bytes(&bytes[end - len..end])
+                .unwrap_or_else(|error| panic!("decode -wal-cert record ending at {end}: {error}")),
+        );
+        end -= len;
+    }
+    records.reverse();
+    records
+}
+
+/// The one-based numbers of the `-wal` frames that are commit markers (a
+/// nonzero database size), through the last frame carrying the header's
+/// salts.
+fn r919y_wal_commit_frames(db: &Path) -> Vec<u64> {
+    let wal = fs::read(r919y_wal(db)).expect("read -wal");
+    assert!(wal.len() >= 32, "the -wal has a header");
+    let page_size = usize::try_from(u32::from_be_bytes(
+        wal[8..12].try_into().expect("page size bytes"),
+    ))
+    .expect("page size fits usize");
+    let salts = &wal[16..24];
+    let frame_len = 24 + page_size;
+    let mut commits = Vec::new();
+    let mut frame = 0_u64;
+    let mut offset = 32;
+    while offset + frame_len <= wal.len() && &wal[offset + 8..offset + 16] == salts {
+        frame += 1;
+        if wal[offset + 4..offset + 8] != [0, 0, 0, 0] {
+            commits.push(frame);
+        }
+        offset += frame_len;
+    }
+    commits
+}
+
+fn r919y_wait_for(marker: &Path, peer: &mut std::process::Child) {
+    let started = Instant::now();
+    while !marker.exists() {
+        assert!(
+            peer.try_wait().expect("peer status").is_none(),
+            "the peer exited before writing {}",
+            marker.display()
+        );
+        assert!(
+            started.elapsed() < R919Y_WAIT,
+            "the peer never wrote {}",
+            marker.display()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Kills the peer however the parent's run ends.
+struct R919yPeer(Option<std::process::Child>);
+
+impl Drop for R919yPeer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take()
+            && child.try_wait().ok().flatten().is_none()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The peer process: three autocommit rows into `b` (the first writes a
+/// record, the next two none), then `phase1`; after `go`, one more row, then
+/// `phase2`; it closes after `done`. It reports the sidecar's length after its
+/// first and its third commit.
+#[test]
+#[ignore = "helper entrypoint for the bd-r919y keeper; not meant to run directly"]
+fn bd_r919y_record_less_peer_child() {
+    let Ok(db) = env::var(R919Y_PEER_DB_ENV) else {
+        return;
+    };
+    let db = PathBuf::from(db);
+    let dir = db.parent().expect("database directory").to_path_buf();
+    asupersync::test_utils::run_test(|| async move {
+        let conn = open_connection(&db).await;
+        for id in 1..=3 {
+            conn.execute(&format!("INSERT INTO b VALUES ({id}, 'peer-{id}')"))
+                .await
+                .unwrap_or_else(|error| panic!("peer commit {id}: {error}"));
+            if id == 1 {
+                fs::write(
+                    dir.join("len_after_first"),
+                    r919y_sidecar_len(&db).to_string(),
+                )
+                .expect("write len_after_first");
+            }
+        }
+        fs::write(
+            dir.join("len_after_third"),
+            r919y_sidecar_len(&db).to_string(),
+        )
+        .expect("write len_after_third");
+        fs::write(dir.join("phase1"), b"").expect("write phase1");
+        let started = Instant::now();
+        while !dir.join("go").exists() {
+            assert!(started.elapsed() < R919Y_WAIT, "the parent never said go");
+            thread::sleep(Duration::from_millis(1));
+        }
+        conn.execute("INSERT INTO b VALUES (4, 'peer-4')")
+            .await
+            .unwrap_or_else(|error| panic!("peer commit after the parent's record: {error}"));
+        fs::write(dir.join("phase2"), b"").expect("write phase2");
+        while !dir.join("done").exists() {
+            assert!(started.elapsed() < R919Y_WAIT, "the parent never finished");
+            thread::sleep(Duration::from_millis(1));
+        }
+        conn.close_without_checkpoint()
+            .await
+            .expect("peer close without checkpoint");
+    });
+}
+
+#[test]
+fn bd_r919y_records_after_record_less_peer_commits_continue_their_sequence() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("r919y.db");
+    rusqlite::Connection::open(&db)
+        .expect("seed open")
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT NOT NULL);",
+        )
+        .expect("seed");
+    let work = dir.path().to_path_buf();
+    let db_in = db.clone();
+    let mut outcome = None;
+    let outcome_slot = &mut outcome;
+    asupersync::test_utils::run_test(|| async move {
+        let conn = open_connection(&db_in).await;
+        conn.execute("INSERT INTO a VALUES (1, 'parent-1')")
+            .await
+            .expect("parent's first commit");
+        conn.execute("BEGIN").await.expect("BEGIN");
+        conn.query("SELECT count(*) FROM a")
+            .await
+            .expect("the read that pins the snapshot");
+        let mut peer = R919yPeer(Some(
+            Command::new(env::current_exe().expect("test binary path"))
+                .args([
+                    "--exact",
+                    R919Y_PEER_CHILD,
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(R919Y_PEER_DB_ENV, &db_in)
+                .spawn()
+                .expect("spawn peer"),
+        ));
+        let child = peer.0.as_mut().expect("peer spawned");
+        r919y_wait_for(&work.join("phase1"), child);
+        let len = |name: &str| -> u64 {
+            fs::read_to_string(work.join(name))
+                .unwrap_or_else(|error| panic!("read {name}: {error}"))
+                .parse()
+                .expect("a sidecar length")
+        };
+        let lens = (len("len_after_first"), len("len_after_third"));
+        conn.execute("INSERT INTO a VALUES (2, 'parent-2')")
+            .await
+            .expect("parent's write in the open transaction");
+        let first = conn.execute("COMMIT").await.map(|_| ());
+        fs::write(work.join("go"), b"").expect("write go");
+        r919y_wait_for(&work.join("phase2"), child);
+        let second = conn
+            .execute("INSERT INTO a VALUES (3, 'parent-3')")
+            .await
+            .map(|_| ());
+        let records = r919y_sidecar_records(&db_in);
+        let commit_frames = r919y_wal_commit_frames(&db_in);
+        fs::write(work.join("done"), b"").expect("write done");
+        let status = peer
+            .0
+            .take()
+            .expect("peer spawned")
+            .wait()
+            .expect("peer exit");
+        conn.close_without_checkpoint()
+            .await
+            .expect("parent close without checkpoint");
+        *outcome_slot = Some((lens, first, second, records, commit_frames, status));
+    });
+    let ((len_after_first, len_after_third), first, second, records, commit_frames, status) =
+        outcome.expect("the parent ran to completion");
+    assert!(status.success(), "the peer failed: {status}");
+    assert!(
+        len_after_first > 0 && len_after_third == len_after_first,
+        "the peer's second and third commits write no record (non-vacuity): sidecar \
+         {len_after_first} bytes after its first commit, {len_after_third} after its third"
+    );
+    first.unwrap_or_else(|error| {
+        panic!("the parent's COMMIT after the peer's record-less commits: {error}")
+    });
+    second.unwrap_or_else(|error| {
+        panic!("the parent's commit after the peer's next record: {error}")
+    });
+    assert_eq!(
+        commit_frames.len(),
+        7,
+        "seven single-transaction commits, one marker each: {commit_frames:?}"
+    );
+    assert_eq!(
+        records.len(),
+        5,
+        "a record for every commit but the peer's second and third: {records:?}"
+    );
+    for pair in records.windows(2) {
+        let (older, newer) = (&pair[0], &pair[1]);
+        assert_eq!(
+            older.wal_generation, newer.wal_generation,
+            "one WAL generation"
+        );
+        let markers_between = commit_frames
+            .iter()
+            .filter(|&&frame| frame > older.wal_frame_end && frame <= newer.wal_frame_end)
+            .count();
+        assert_eq!(
+            newer.certificate.commit_seq_hi.get() - older.certificate.commit_seq_hi.get(),
+            u64::try_from(markers_between).expect("count fits u64"),
+            "the record ending at frame {} continues the sequence of the one ending at frame {} \
+             past every commit marker between them; commit frames {commit_frames:?}",
+            newer.wal_frame_end,
+            older.wal_frame_end,
+        );
+        assert!(
+            newer.certificate.certificate_epoch > older.certificate.certificate_epoch,
+            "epochs rise record by record: {} then {}",
+            older.certificate.certificate_epoch,
+            newer.certificate.certificate_epoch
+        );
+    }
+    let stock = rusqlite::Connection::open(&db).expect("stock open");
+    let integrity: String = stock
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity_check");
+    assert_eq!(integrity, "ok");
+    let counts: (i64, i64) = stock
+        .query_row(
+            "SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("row counts");
+    assert_eq!(counts, (3, 4));
+}

@@ -127,6 +127,11 @@ enum Script {
     /// As `HoldWriteEmptySidecar`, but the peer died part-way through writing
     /// the anchor: the sidecar holds the first half of its newest record.
     HoldWriteTearAnchor,
+    /// As `HoldWriteThenRollBack` (no stock row), and while still holding
+    /// WRITE, advance the `-shm` commit witness by one commit and leave the
+    /// sidecar alone: what an fsqlite single commit that appends no record
+    /// does (bd-r919y).
+    HoldWriteMoveWitness,
     /// Take WRITE and say `held`; after `HOLD_MS`, roll back (no stock row),
     /// then checkpoint: only the reset is stock's (bd-30ip9).
     HoldWriteThenRollBack,
@@ -153,6 +158,7 @@ impl StockRun {
             Script::HoldWriteCreateSidecar => "hold-create",
             Script::HoldWriteEmptySidecar => "hold-empty",
             Script::HoldWriteTearAnchor => "hold-tear",
+            Script::HoldWriteMoveWitness => "hold-witness",
             Script::HoldWriteThenRollBack => "hold-rollback",
         };
         let child = Command::new(std::env::current_exe().expect("test binary path"))
@@ -258,7 +264,36 @@ fn stock_checkpointer_child() {
             .expect("stock takes WRITE");
         std::fs::write(dir.join("held"), b"").expect("held");
         std::thread::sleep(Duration::from_millis(HOLD_MS));
-        if script == "hold-rollback" {
+        let rolls_back = matches!(script, "hold-rollback" | "hold-witness");
+        if script == "hold-witness" {
+            // Still holding WRITE, as an fsqlite writer does: it makes the
+            // witness odd before its frames and even again once its marker
+            // is published, two steps in all.
+            use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+            let mut shm_path = PathBuf::from(db).into_os_string();
+            shm_path.push("-shm");
+            let offset =
+                u64::try_from(fsqlite_wal::wal_index::WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET)
+                    .expect("witness offset");
+            let mut shm = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shm_path)
+                .expect("open -shm");
+            let mut word = [0_u8; 4];
+            shm.seek(SeekFrom::Start(offset)).expect("seek witness");
+            shm.read_exact(&mut word).expect("read witness");
+            let witness = u32::from_ne_bytes(word);
+            assert_eq!(witness % 2, 0, "no fsqlite commit is in flight");
+            shm.seek(SeekFrom::Start(offset)).expect("seek witness");
+            shm.write_all(&witness.wrapping_add(2).to_ne_bytes())
+                .expect("advance witness");
+            // Closing any descriptor of a file drops every POSIX lock this
+            // process holds on it, the stock connection's WRITE included;
+            // keep this one open until the process exits.
+            std::mem::forget(shm);
+        }
+        if rolls_back {
             stock.execute_batch("ROLLBACK").expect("stock rollback");
         } else {
             stock.execute_batch(&insert).expect("stock insert");
@@ -299,7 +334,7 @@ fn stock_checkpointer_child() {
             // In place, as the peer's truncate and write: same file identity.
             std::fs::write(&cert, rewritten).expect("rewrite -wal-cert in place");
         }
-        if script != "hold-rollback" {
+        if !rolls_back {
             stock.execute_batch("COMMIT").expect("stock commit");
         }
     }
@@ -327,6 +362,7 @@ fn seed(dir: &Path) -> PathBuf {
             "PRAGMA journal_mode=WAL;
              CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE s(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE pad(b BLOB);
              INSERT INTO t(v) VALUES ('seed');
              INSERT INTO s(v) VALUES ('seed');",
         )
@@ -355,6 +391,10 @@ fn stock_integrity(db: &Path) -> String {
 /// `fsqlite_seeds`: commit that many rows through fsqlite first, so the
 /// `-wal-cert` sidecar holds that many records of this file; with none no
 /// sidecar exists yet.
+///
+/// The first seed is the generation's first fsqlite commit, which always
+/// appends a record. A later one-row commit appends none (bd-r919y), so each
+/// later seed also grows the database through `pad`, which always does.
 async fn open_frank(db: &Path, fsqlite_seeds: usize) -> Connection {
     let conn = Connection::open(db.to_str().expect("utf8 path"))
         .await
@@ -362,10 +402,21 @@ async fn open_frank(db: &Path, fsqlite_seeds: usize) -> Connection {
     conn.execute(&format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MS}"))
         .await
         .expect("busy_timeout");
-    for _ in 0..fsqlite_seeds {
+    for seed in 0..fsqlite_seeds {
+        if seed == 0 {
+            conn.execute("INSERT INTO s(v) VALUES ('frank-seed')")
+                .await
+                .expect("fsqlite seed commit");
+            continue;
+        }
+        conn.execute("BEGIN").await.expect("fsqlite seed BEGIN");
         conn.execute("INSERT INTO s(v) VALUES ('frank-seed')")
             .await
-            .expect("fsqlite seed commit");
+            .expect("fsqlite seed row");
+        conn.execute("INSERT INTO pad(b) VALUES (zeroblob(9000))")
+            .await
+            .expect("fsqlite seed growth");
+        conn.execute("COMMIT").await.expect("fsqlite seed commit");
     }
     conn
 }
@@ -380,6 +431,16 @@ enum Txn {
     /// t`: the count it returned is the one a refused snapshot changes, so
     /// no replay can keep it, and the COMMIT is refused.
     ReadsStockTable,
+    /// As `ReadsStockTable`, opened with an explicit `BEGIN CONCURRENT`,
+    /// which bd-q4o7z never records or replays: a refused snapshot is
+    /// answered `BusySnapshot` even when a replay would read the same.
+    ReadsConcurrently,
+}
+
+impl Txn {
+    const fn reads(self) -> bool {
+        matches!(self, Self::ReadsStockTable | Self::ReadsConcurrently)
+    }
 }
 
 /// One shape's outcome on the fsqlite side.
@@ -493,8 +554,12 @@ async fn frank_transaction_body(
     table: &str,
     txn: Txn,
 ) -> Result<(), FrankenError> {
-    frank.execute("BEGIN").await?;
-    if txn == Txn::ReadsStockTable {
+    if txn == Txn::ReadsConcurrently {
+        frank.execute("BEGIN CONCURRENT").await?;
+    } else {
+        frank.execute("BEGIN").await?;
+    }
+    if txn.reads() {
         frank
             .query_row(&format!("SELECT count(*) FROM {table}"))
             .await?;
@@ -557,10 +622,11 @@ async fn run_shape(
         let _ = frank.execute("ROLLBACK").await;
     }
     // A refused snapshot of a transaction that read: the application runs
-    // the transaction again.
-    let retry = if txn == Txn::ReadsStockTable
+    // the transaction again (an explicit BEGIN CONCURRENT one after the
+    // ROLLBACK above, when the refusal left it open).
+    let retry = if txn.reads()
         && matches!(commit, Err(FrankenError::BusySnapshot { .. }))
-        && !open_after
+        && (!open_after || txn == Txn::ReadsConcurrently)
     {
         let outcome = match frank_transaction_body(&frank, table, txn).await {
             Ok(()) => frank.execute("COMMIT").await,
@@ -619,11 +685,7 @@ fn stock_shape(
     parent
         .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
         .expect("busy_timeout");
-    let read_table = if txn == Txn::ReadsStockTable {
-        table
-    } else {
-        "t"
-    };
+    let read_table = if txn.reads() { table } else { "t" };
     let read = format!("SELECT count(*) FROM {read_table}");
     parent.execute_batch("BEGIN").expect("stock BEGIN");
     let _: i64 = parent
@@ -815,7 +877,7 @@ fn refused_snapshot_shape(shape: &RefusedShape, txn: Txn) {
         shape.what,
         match txn {
             Txn::WriteOnly => "write-only transaction",
-            Txn::ReadsStockTable => "transaction that read",
+            Txn::ReadsStockTable | Txn::ReadsConcurrently => "transaction that read",
         }
     );
     let limit = if shape.script == Script::CommitAtGo {
@@ -840,7 +902,7 @@ fn refused_snapshot_shape(shape: &RefusedShape, txn: Txn) {
             }
             assert!(took < limit, "{context}: COMMIT took {took:?}");
         }
-        Txn::ReadsStockTable => {
+        Txn::ReadsStockTable | Txn::ReadsConcurrently => {
             assert!(
                 matches!(outcome.commit, Err(FrankenError::BusySnapshot { .. })),
                 "{context}: COMMIT answered {:?} after {took:?}",
@@ -1007,6 +1069,88 @@ fn a_transaction_that_read_is_refused_when_the_sidecar_appeared_during_the_wait(
         return;
     }
     refused_snapshot_shape(&SIDECAR_CREATED, Txn::ReadsStockTable);
+}
+
+/// bd-r919y (owner decision 2026-12-18): an fsqlite single commit that
+/// appends no sidecar record moves only the `-shm` commit witness. The stock
+/// child holds WRITE, moves the witness as such a commit would, rolls back
+/// (no stock row) and TRUNCATE resets the WAL: every page compares equal and
+/// the sidecar is byte-identical, so the witness alone shows that a commit
+/// may have hidden behind the reset, and the snapshot is refused.
+///
+/// A plain BEGIN hides that refusal: its replay (bd-q4o7z) reads the same
+/// rows on the fresh snapshot, since nothing really changed, and commits. An
+/// explicit BEGIN CONCURRENT that read `s` is never replayed, so it is the
+/// negative: a readmission that ignored the witness commits it on the old
+/// snapshot (seen on a mutant, 2026-12-18), the witness refuses it. No stock
+/// oracle runs: with no stock row the stock writer is never refused, and the
+/// rows are those of the fsqlite transaction alone.
+fn witness_moved_shape(txn: Txn) {
+    let context = match txn {
+        Txn::WriteOnly => "TRUNCATE, the commit witness moved during the wait, write-only",
+        Txn::ReadsStockTable | Txn::ReadsConcurrently => {
+            "TRUNCATE, the commit witness moved during the wait, BEGIN CONCURRENT that read"
+        }
+    };
+    let limit = PROMPT + Duration::from_millis(HOLD_MS);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = shape_with(
+        dir.path(),
+        Script::HoldWriteMoveWitness,
+        "s",
+        "TRUNCATE",
+        1,
+        txn,
+    );
+    let took = outcome.took;
+    match txn {
+        Txn::WriteOnly => {
+            if let Err(error) = &outcome.commit {
+                panic!("{context}: COMMIT failed after {took:?}: {error}");
+            }
+        }
+        Txn::ReadsStockTable | Txn::ReadsConcurrently => {
+            assert!(
+                matches!(outcome.commit, Err(FrankenError::BusySnapshot { .. })),
+                "{context}: COMMIT answered {:?} after {took:?}",
+                outcome.commit
+            );
+            assert!(
+                matches!(outcome.retry, Some(Ok(_))),
+                "{context}: the application's retry answered {:?}",
+                outcome.retry
+            );
+        }
+    }
+    assert!(took < limit, "{context}: COMMIT answered after {took:?}");
+    assert_checkpoint_finished(context, outcome.checkpoint);
+    assert_eq!(
+        stock_values(&outcome.db, "t"),
+        ["seed", "frank"],
+        "{context}"
+    );
+    assert_eq!(
+        stock_values(&outcome.db, "s"),
+        ["seed", "frank-seed"],
+        "{context}"
+    );
+    assert_eq!(stock_integrity(&outcome.db), "ok", "{context}");
+}
+
+#[test]
+fn a_write_only_transaction_commits_once_when_the_witness_moved_during_the_wait() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return;
+    }
+    witness_moved_shape(Txn::WriteOnly);
+}
+
+#[test]
+fn a_concurrent_transaction_that_read_is_refused_when_only_the_witness_moved_during_the_wait() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return;
+    }
+    witness_moved_shape(Txn::ReadsConcurrently);
 }
 
 // bd-kcua5 (c9c513a65, bd-5eult): an fsqlite peer's first append of a new

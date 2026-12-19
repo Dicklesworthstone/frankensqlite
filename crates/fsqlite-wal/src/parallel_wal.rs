@@ -2064,6 +2064,75 @@ impl SoleSyncParallelWalPublication<'_> {
         summary
     }
 
+    /// Commit the staged combiner state for a commit that wrote no certificate
+    /// sidecar record (bd-r919y, owner decision 2026-12-16: a WAL commit
+    /// marker that carries one logical commit is its own proof, as in stock
+    /// SQLite), after its WAL interval is durable and published.
+    ///
+    /// The commit sequence, size and process-local publication clocks advance.
+    /// The certificate clocks (`certificate_epoch`, `durable_segment_epoch`,
+    /// the last checksum and the last published certificate) stay those of
+    /// the newest certificate this combiner persisted or imported: another
+    /// process seeds its combiner from the newest record it can read, so an
+    /// epoch spent on a record nobody can read would make that process's next
+    /// record look stale here (`StaleCertificateEpoch`). The prepared
+    /// certificate is recycled.
+    #[must_use]
+    pub fn finalize_uncertified_summary(self) -> SoleSyncParallelWalSummary {
+        let Self {
+            combiner,
+            _ordered_residue,
+            request,
+            mut staged_state,
+            prepared,
+            ordered_start: _,
+        } = self;
+        let PreparedParallelWalPublication {
+            certificate: prepared_arc,
+            durability_seq,
+            publication_generation,
+            lookup_mode,
+            ..
+        } = prepared;
+        let summary = SoleSyncParallelWalSummary {
+            certificate_epoch: staged_state.visibility.certificate_epoch,
+            commit_seq_lo: prepared_arc.commit_seq_lo,
+            commit_seq_hi: prepared_arc.commit_seq_hi,
+            db_size_pages: prepared_arc.db_size_pages,
+        };
+        staged_state.visibility.visible_commit_seq = summary.commit_seq_hi;
+        staged_state.visibility.durability_seq = durability_seq;
+        staged_state.visibility.publication_generation = publication_generation;
+        staged_state.visibility.db_size_pages = summary.db_size_pages;
+        staged_state.visibility.page_set_size = prepared_arc.page_set_size;
+        staged_state.visibility.lookup_mode = lookup_mode;
+        staged_state.metrics.commits_published = staged_state
+            .metrics
+            .commits_published
+            .saturating_add(u64::from(request.batch_size));
+        if prepared_arc.fallback_active {
+            staged_state.metrics.fallback_entries =
+                staged_state.metrics.fallback_entries.saturating_add(1);
+        }
+
+        let mut state = combiner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        staged_state.last_published_certificate = state.last_published_certificate.take();
+        let prev_recycled = state.recycled_certificate.take();
+        *state = staged_state;
+        state.recycled_certificate = prev_recycled.or_else(|| {
+            let mut prepared_arc = prepared_arc;
+            Arc::get_mut(&mut prepared_arc)
+                .is_some()
+                .then_some(prepared_arc)
+        });
+        drop(state);
+        drop(_ordered_residue);
+        summary
+    }
+
     /// Commit the staged combiner state after durable WAL persistence succeeds
     /// and release the ordered-residue claim.
     #[must_use]
@@ -2506,8 +2575,14 @@ impl ParallelWalDurabilityCombiner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if certificate.commit_seq_hi <= state.visibility.visible_commit_seq {
+            // An older record this combiner already passed. A record with a
+            // newer epoch is never one: commits that wrote no record
+            // (bd-r919y) can carry this clock past the sequence of a record
+            // another process wrote after them, and its epoch is imported
+            // below so the next record does not reuse it.
             if certificate.commit_seq_hi < state.visibility.visible_commit_seq
                 && state.last_certificate_crc32c != 0
+                && certificate.certificate_epoch <= state.visibility.certificate_epoch
             {
                 return Ok(());
             }
@@ -8422,5 +8497,149 @@ mod tests {
         assert!(combiner.is_last_published_certificate(&cert3_arc));
         assert_eq!(r3.certificate.commit_seq_hi, CommitSeq::new(6));
         assert_ne!(Arc::as_ptr(&cert2_arc), Arc::as_ptr(&cert3_arc));
+    }
+
+    /// bd-r919y: a sole commit that writes no sidecar record advances the
+    /// commit sequence but not the certificate clocks, so a second process
+    /// that seeded its combiner from the newest readable record (and the
+    /// logical clock past it) issues the next epoch, and this combiner accepts
+    /// that record as newer. Spending an epoch per record-less commit (the
+    /// certified finalize) makes the same reconciliation fail with
+    /// `StaleCertificateEpoch`.
+    #[test]
+    fn bd_r919y_uncertified_sole_publication_keeps_certificate_clocks() {
+        let a = ParallelWalDurabilityCombiner::default();
+        let anchor = a
+            .try_prepare_sole_sync_publication(durability_request(ParallelWalOperatingMode::Auto))
+            .expect("uncontended anchor")
+            .expect("prepare anchor");
+        let anchor_arc = anchor.certificate_arc();
+        let anchor_receipt = anchor.finalize();
+        assert_eq!(anchor_receipt.certificate.certificate_epoch, 1);
+        assert_eq!(anchor_receipt.certificate.commit_seq_hi, CommitSeq::new(2));
+
+        for expected_hi in [4_u64, 6] {
+            let uncertified = a
+                .try_prepare_sole_sync_publication(durability_request(
+                    ParallelWalOperatingMode::Auto,
+                ))
+                .expect("uncontended uncertified commit")
+                .expect("prepare uncertified commit");
+            let summary = uncertified.finalize_uncertified_summary();
+            assert_eq!(summary.commit_seq_hi, CommitSeq::new(expected_hi));
+            assert_eq!(
+                summary.certificate_epoch, 1,
+                "a record-less commit reports the retained certificate epoch"
+            );
+            assert!(
+                a.is_last_published_certificate(&anchor_arc),
+                "the newest persisted certificate stays the last published one"
+            );
+        }
+        let visibility = a.visibility_snapshot();
+        assert_eq!(visibility.visible_commit_seq, CommitSeq::new(6));
+        assert_eq!(visibility.certificate_epoch, 1);
+        assert_eq!(visibility.durability_seq, 3);
+        assert_eq!(visibility.publication_generation, 3);
+        let metrics = a.metrics_snapshot();
+        assert_eq!(metrics.certificates_published, 1);
+        assert_eq!(metrics.commits_published, 6);
+
+        // Process B reads only the anchor record, and the three commit markers
+        // up to sequence 6 from the WAL.
+        let b = ParallelWalDurabilityCombiner::default();
+        b.reconcile_authorized_seed(&anchor_receipt.certificate)
+            .expect("B seeds from the anchor");
+        b.reconcile_durable_visibility_floor(CommitSeq::new(6));
+        let b_receipt = b
+            .certify_and_publish(durability_request(ParallelWalOperatingMode::Auto), |_| {
+                Ok(())
+            })
+            .expect("B certifies a group commit");
+        assert_eq!(b_receipt.certificate.certificate_epoch, 2);
+        assert_eq!(b_receipt.certificate.commit_seq_lo, CommitSeq::new(7));
+
+        // A, still at sequence 6, imports B's newer record before its next
+        // certificate.
+        a.reconcile_authorized_seed(&b_receipt.certificate)
+            .expect("B's record is newer than every certificate A persisted");
+        let next = a
+            .certify_and_publish(durability_request(ParallelWalOperatingMode::Auto), |_| {
+                Ok(())
+            })
+            .expect("A certifies after B");
+        assert_eq!(next.certificate.certificate_epoch, 3);
+        assert_eq!(next.certificate.commit_seq_lo, CommitSeq::new(9));
+    }
+
+    /// bd-r919y: commits that wrote no record carry this combiner's clock
+    /// past a record another process wrote after them when that process
+    /// allocated from too old a floor. The record is still the newest: its
+    /// epoch must be imported, or this combiner's next record reuses it and
+    /// a third process that read the record first refuses the next one
+    /// (`StaleCertificateEpoch`). The rule before skipped every seed below
+    /// the clock.
+    #[test]
+    fn bd_r919y_seed_below_the_clock_with_a_newer_epoch_advances_the_epoch() {
+        let a = ParallelWalDurabilityCombiner::default();
+        let anchor = a
+            .certify_and_publish(durability_request(ParallelWalOperatingMode::Auto), |_| {
+                Ok(())
+            })
+            .expect("A's record");
+        assert_eq!(anchor.certificate.certificate_epoch, 1);
+        for _ in 0..2 {
+            let _ = a
+                .try_prepare_sole_sync_publication(durability_request(
+                    ParallelWalOperatingMode::Auto,
+                ))
+                .expect("uncontended uncertified commit")
+                .expect("prepare uncertified commit")
+                .finalize_uncertified_summary();
+        }
+        assert_eq!(
+            a.visibility_snapshot().visible_commit_seq,
+            CommitSeq::new(6)
+        );
+
+        // B allocates from A's record alone: its record ends below A's clock.
+        let b = ParallelWalDurabilityCombiner::default();
+        b.reconcile_authorized_seed(&anchor.certificate)
+            .expect("B seeds from A's record");
+        let b_receipt = b
+            .certify_and_publish(durability_request(ParallelWalOperatingMode::Auto), |_| {
+                Ok(())
+            })
+            .expect("B's record");
+        assert_eq!(b_receipt.certificate.certificate_epoch, 2);
+        assert_eq!(b_receipt.certificate.commit_seq_hi, CommitSeq::new(4));
+
+        a.reconcile_authorized_seed(&b_receipt.certificate)
+            .expect("A imports B's record");
+        let next = a
+            .certify_and_publish(durability_request(ParallelWalOperatingMode::Auto), |_| {
+                Ok(())
+            })
+            .expect("A's next record");
+        assert_eq!(
+            next.certificate.certificate_epoch, 3,
+            "A's next record follows B's epoch"
+        );
+        assert_eq!(next.certificate.commit_seq_lo, CommitSeq::new(7));
+
+        let c = ParallelWalDurabilityCombiner::default();
+        c.reconcile_authorized_seed(&b_receipt.certificate)
+            .expect("C seeds from B's record");
+        c.reconcile_authorized_seed(&next.certificate)
+            .expect("A's next record is newer than B's to a process that read B's");
+
+        // An older record below the clock is still skipped.
+        a.reconcile_authorized_seed(&b_receipt.certificate)
+            .expect("B's record again is a no-op");
+        assert_eq!(a.visibility_snapshot().certificate_epoch, 3);
+        assert_eq!(
+            a.visibility_snapshot().visible_commit_seq,
+            CommitSeq::new(8)
+        );
     }
 }

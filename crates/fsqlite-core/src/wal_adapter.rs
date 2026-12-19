@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_pager::traits::{
-    PreparedWalChecksumSeed, PreparedWalFinalizationState, PreparedWalFrameBatch,
+    AuthorizedParallelWalSeed, PreparedWalChecksumSeed, PreparedWalFinalizationState,
+    PreparedWalFrameBatch,
     PreparedWalFrameMeta, WalFrameRef, WalFuture, WalLogicalReadSnapshot,
     WalNativeReadBinding, WalNativeReadOutcome, WalNativeReadToken, WalNativeRecoveryReason,
 };
@@ -5370,10 +5371,29 @@ impl ObservedCertificateHorizon {
 /// followed probes that newest tail ([`PathRefreshingWalBackend::certificate_append_boundary`])
 /// instead of re-scanning the sidecar; the probe still reads the file, so a
 /// tail another process changed fails it and the scan runs.
+///
+/// bd-r919y: it also keeps the newest commits of this process published
+/// without a record (a single-commit WAL marker): their generation, the frame
+/// their marker ends at and their commit sequence, so a sibling whose horizon
+/// ends at one takes its sequence from memory, like a held record's.
 #[derive(Debug, Default)]
 struct InProcessAuthorizedCertificate {
     records: std::sync::Mutex<VecDeque<ParallelWalDurableCertificateRecord>>,
+    uncertified: std::sync::Mutex<VecDeque<(WalGenerationIdentity, u64, u64)>>,
     newest_append: std::sync::Mutex<Option<(WalGenerationIdentity, Vec<u8>, u64)>>,
+}
+
+/// bd-r919y: commit markers counted after one sidecar record
+/// ([`PathRefreshingWalBackend::logical_tail_memo`]).
+#[derive(Debug, Clone, Copy)]
+struct LogicalTailMemo {
+    generation: WalGenerationIdentity,
+    /// The record's last frame (one-based), the count's base.
+    record_frame_end: u64,
+    /// Zero-based frame index just past the last frame counted.
+    counted_end: usize,
+    /// Commit markers among the frames counted.
+    tail_commit_count: u64,
 }
 
 /// How many of the newest authorized records [`InProcessAuthorizedCertificate`]
@@ -5429,13 +5449,48 @@ impl InProcessAuthorizedCertificate {
         last_commit_frame: usize,
     ) -> Option<u64> {
         let frame_end = u64::try_from(last_commit_frame).ok()?.checked_add(1)?;
-        self.records
+        let uncertified = self
+            .uncertified
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .rev()
-            .find(|held| held.wal_generation == generation && held.wal_frame_end == frame_end)
-            .map(|held| held.certificate.commit_seq_hi.get())
+            .find(|(held_generation, held_end, _)| {
+                *held_generation == generation && *held_end == frame_end
+            })
+            .map(|(_, _, commit_seq_hi)| *commit_seq_hi);
+        uncertified.or_else(|| {
+            self.records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .rev()
+                .find(|held| held.wal_generation == generation && held.wal_frame_end == frame_end)
+                .map(|held| held.certificate.commit_seq_hi.get())
+        })
+    }
+
+    /// bd-r919y: a backend of this process published logical commit
+    /// `commit_seq_hi` without a record, its single commit marker ending at
+    /// one-based frame `frame_end` of `generation`.
+    fn store_uncertified(&self, generation: WalGenerationIdentity, frame_end: u64, commit_seq_hi: u64) {
+        let mut uncertified = self
+            .uncertified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if uncertified.len() == IN_PROCESS_AUTHORIZED_RECORDS {
+            uncertified.pop_front();
+        }
+        uncertified.push_back((generation, frame_end, commit_seq_hi));
+    }
+
+    /// Whether a held authorized record belongs to `generation`.
+    fn holds_generation(&self, generation: WalGenerationIdentity) -> bool {
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|held| held.wal_generation == generation)
     }
 
     /// Record that a backend of this process appended `record_bytes` to the
@@ -5581,6 +5636,12 @@ where
     /// with exactly the frames its digest was computed over; any other append
     /// replaces it, and a failed one clears it.
     own_certificate_record: std::sync::Mutex<Option<ParallelWalDurableCertificateRecord>>,
+    /// bd-r919y: the commit markers [`WalBackend::pinned_logical_read_snapshot`]
+    /// last counted after a sidecar record. Single-commit markers carry no
+    /// record, so the tail after a generation's newest record grows with
+    /// every such commit; a generation's committed frames never change, so
+    /// the next count starts where this one ended.
+    logical_tail_memo: std::sync::Mutex<Option<LogicalTailMemo>>,
     /// The sidecar horizon a commit waiting for WAL WRITE captured before it
     /// released its read claim (bd-reality-check-1022-llk6g.5.7); consumed by
     /// [`WalBackend::certificate_sidecar_unchanged_since_capture`].
@@ -5676,6 +5737,7 @@ where
             authorized_certificate_record: std::sync::Mutex::new(None),
             in_process_authorized_certificate,
             own_certificate_record: std::sync::Mutex::new(None),
+            logical_tail_memo: std::sync::Mutex::new(None),
             certificate_sidecar_capture: None,
             append_gate_proof: None,
             path_probe_salts: None,
@@ -8286,6 +8348,78 @@ where
         }
     }
 
+    /// The logical commit sequence at zero-based commit frame
+    /// `last_commit_frame` of `record`'s WAL generation, which must be at or
+    /// past the record's own commit marker: the record's sequence plus every
+    /// commit marker after it (bd-r919y: a single-commit marker may carry no
+    /// record, and a stock SQLite commit never does).
+    ///
+    /// The count resumes where the last one after the same record ended
+    /// ([`Self::logical_tail_memo`]), when that is not past
+    /// `last_commit_frame`: counted frames all lie at or below an earlier
+    /// commit marker of the same generation, and the committed frames of a
+    /// generation never change.
+    async fn logical_commit_seq_after_record(
+        &self,
+        cx: &Cx,
+        record: &ParallelWalDurableCertificateRecord,
+        last_commit_frame: usize,
+    ) -> Result<CommitSeq> {
+        let first_tail_frame =
+            usize::try_from(record.wal_frame_end).map_err(|_| FrankenError::WalCorrupt {
+                detail: "logical WAL tail frame exceeds usize".to_owned(),
+            })?;
+        let memo = *self
+            .logical_tail_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut frame_index, mut tail_commit_count) = memo
+            .filter(|memo| {
+                (memo.generation, memo.record_frame_end)
+                    == (record.wal_generation, record.wal_frame_end)
+                    && (first_tail_frame..=last_commit_frame.saturating_add(1))
+                        .contains(&memo.counted_end)
+            })
+            .map_or((first_tail_frame, 0_u64), |memo| {
+                (memo.counted_end, memo.tail_commit_count)
+            });
+        while frame_index <= last_commit_frame {
+            if self
+                .inner
+                .inner()
+                .read_frame_header(cx, frame_index)
+                .await?
+                .is_commit()
+            {
+                tail_commit_count =
+                    tail_commit_count
+                        .checked_add(1)
+                        .ok_or_else(|| FrankenError::WalCorrupt {
+                            detail: "logical WAL tail commit count overflow".to_owned(),
+                        })?;
+            }
+            frame_index += 1;
+        }
+        *self
+            .logical_tail_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LogicalTailMemo {
+            generation: record.wal_generation,
+            record_frame_end: record.wal_frame_end,
+            counted_end: frame_index,
+            tail_commit_count,
+        });
+        record
+            .certificate
+            .commit_seq_hi
+            .get()
+            .checked_add(tail_commit_count)
+            .map(CommitSeq::new)
+            .ok_or_else(|| FrankenError::WalCorrupt {
+                detail: "logical WAL visible commit sequence overflow".to_owned(),
+            })
+    }
+
     /// One pass of [`Self::latest_authorized_durable_certificate_record`]
     /// over the sidecar as it was `file_size` bytes long.
     async fn read_latest_authorized_certificate(
@@ -9145,6 +9279,52 @@ where
         }
     }
 
+    fn can_publish_without_certificate_record(&self) -> bool {
+        if !self.inner.native_reader_required()
+            || !self.append_gate_proof.is_some_and(|proof| proof.path)
+        {
+            return false;
+        }
+        // A record of this generation that a backend of this process proved
+        // committed: every reader of the generation finds it (or a newer
+        // one) and counts this commit's marker after it.
+        let generation = self.inner.inner().generation_identity();
+        self.authorized_certificate_record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|record| record.wal_generation == generation)
+            || self
+                .in_process_authorized_certificate
+                .holds_generation(generation)
+    }
+
+    fn note_own_uncertified_commit_published(
+        &mut self,
+        wal_frame_start: u64,
+        wal_frame_end: u64,
+        commit_seq_hi: u64,
+    ) {
+        // As for an own record: only a commit this backend's published
+        // horizon now ends at, in the WAL generation it was appended to.
+        let published = &self.inner.published_snapshot;
+        let published_end = published
+            .last_commit_frame
+            .and_then(|frame_index| u64::try_from(frame_index).ok())
+            .map(|frame_index| frame_index.saturating_add(1));
+        let generation = self.inner.inner().generation_identity();
+        if wal_frame_start <= wal_frame_end
+            && published_end == Some(wal_frame_end)
+            && published.generation == generation
+        {
+            self.in_process_authorized_certificate.store_uncertified(
+                generation,
+                wal_frame_end,
+                commit_seq_hi,
+            );
+        }
+    }
+
     fn capture_certificate_sidecar_horizon<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, bool> {
         Box::pin(async move {
             self.certificate_sidecar_capture = None;
@@ -9357,38 +9537,9 @@ where
                 });
             }
 
-            let first_tail_frame =
-                usize::try_from(record.wal_frame_end).map_err(|_| FrankenError::WalCorrupt {
-                    detail: "logical WAL tail frame exceeds usize".to_owned(),
-                })?;
-            let mut tail_commit_count = 0_u64;
-            if first_tail_frame <= last_commit_frame {
-                for frame_index in first_tail_frame..=last_commit_frame {
-                    if self
-                        .inner
-                        .inner()
-                        .read_frame_header(cx, frame_index)
-                        .await?
-                        .is_commit()
-                    {
-                        tail_commit_count = tail_commit_count.checked_add(1).ok_or_else(|| {
-                            FrankenError::WalCorrupt {
-                                detail: "logical WAL tail commit count overflow".to_owned(),
-                            }
-                        })?;
-                    }
-                }
-            }
-            let visible_commit_seq = CommitSeq::new(
-                record
-                    .certificate
-                    .commit_seq_hi
-                    .get()
-                    .checked_add(tail_commit_count)
-                    .ok_or_else(|| FrankenError::WalCorrupt {
-                        detail: "logical WAL visible commit sequence overflow".to_owned(),
-                    })?,
-            );
+            let visible_commit_seq = self
+                .logical_commit_seq_after_record(cx, &record, last_commit_frame)
+                .await?;
             Ok(Some(WalLogicalReadSnapshot {
                 generation: pinned.generation,
                 last_commit_frame: pinned.last_commit_frame,
@@ -9847,17 +9998,37 @@ where
         })
     }
 
-    fn latest_authorized_parallel_wal_commit_certificate<'a>(
+    fn latest_authorized_parallel_wal_commit_seed<'a>(
         &'a mut self,
         cx: &'a Cx,
-    ) -> WalFuture<'a, Option<ParallelWalCommitCertificate>> {
+    ) -> WalFuture<'a, Option<AuthorizedParallelWalSeed>> {
         Box::pin(async move {
             self.ensure_current_wal_path(cx).await?;
             if let Some(record) = self
                 .latest_authorized_durable_certificate_record(cx, None)
                 .await?
             {
-                return Ok(Some(record.certificate));
+                // The horizon this handle caught up to under the gate. A
+                // record past it (never expected there) leaves the clock to
+                // the caller's own floor.
+                let published = self.inner.published_snapshot();
+                let logical_commit_seq = match published.last_commit_frame {
+                    Some(last_commit_frame)
+                        if published.generation == record.wal_generation
+                            && u64::try_from(last_commit_frame)
+                                .is_ok_and(|frame| frame >= record.wal_frame_end.saturating_sub(1)) =>
+                    {
+                        Some(
+                            self.logical_commit_seq_after_record(cx, &record, last_commit_frame)
+                                .await?,
+                        )
+                    }
+                    _ => None,
+                };
+                return Ok(Some(AuthorizedParallelWalSeed {
+                    certificate: record.certificate,
+                    logical_commit_seq,
+                }));
             }
             // bd-30ip9: the clock continues from whichever reset-generation
             // certificate is newer. fsqlite's own reset writes the handoff;
@@ -9865,14 +10036,18 @@ where
             // anchor the next append keeps) is then the only one.
             let handoff = self.checkpoint_certificate_handoff(cx).await?;
             let retained = self.retained_prior_generation_certificate(cx).await;
-            Ok(match (handoff, retained) {
+            let certificate = match (handoff, retained) {
                 (Some(handoff), Some(retained))
                     if retained.certificate_epoch > handoff.certificate_epoch =>
                 {
                     Some(retained)
                 }
                 (handoff, retained) => handoff.or(retained),
-            })
+            };
+            Ok(certificate.map(|certificate| AuthorizedParallelWalSeed {
+                certificate,
+                logical_commit_seq: None,
+            }))
         })
     }
 

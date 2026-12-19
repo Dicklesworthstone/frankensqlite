@@ -141,6 +141,19 @@ impl WalPublicationSnapshot {
     }
 }
 
+/// The newest authorized certificate that seeds a writer's clocks
+/// ([`WalBackend::latest_authorized_parallel_wal_commit_seed`]).
+#[derive(Debug, Clone)]
+pub struct AuthorizedParallelWalSeed {
+    /// The seed certificate.
+    pub certificate: ParallelWalCommitCertificate,
+    /// The certificate's commit sequence plus the commit markers after its
+    /// record up to the backend's committed horizon. `None` when the
+    /// certificate is not a record of that horizon's generation (a
+    /// checkpoint handoff seeds the clock only).
+    pub logical_commit_seq: Option<CommitSeq>,
+}
+
 /// Logical commit horizon bound to one already-pinned WAL read snapshot.
 ///
 /// A physical WAL commit marker may represent more than one logical parallel
@@ -517,18 +530,48 @@ pub trait WalBackend: Send + Sync {
     /// Backends without a certificate sidecar ignore it.
     fn note_own_certificate_published(&mut self, _wal_frame_start: u64, _wal_frame_end: u64) {}
 
+    /// bd-r919y (owner decisions 2026-12-16 and 2026-12-18): whether a commit
+    /// whose WAL commit marker carries it alone may be appended inside the
+    /// held append gate without a certificate sidecar record. Such a marker
+    /// is its own proof, as in stock SQLite: readers count it after the
+    /// newest record of its WAL generation. True only when this backend
+    /// knows an authorized record of the current WAL generation (so every
+    /// reader of the generation has a certified base) and the gate proved
+    /// the WAL path. The caller then moves the `-shm` commit witness
+    /// (`fsqlite_wal::wal_index::begin_fsqlite_commit_witness`) around the
+    /// append and publication. Backends without a sidecar return `false`.
+    fn can_publish_without_certificate_record(&self) -> bool {
+        false
+    }
+
+    /// The commit the pager just published through this backend covered WAL
+    /// frames `wal_frame_start..=wal_frame_end` without a certificate record
+    /// ([`Self::can_publish_without_certificate_record`]) and is logical
+    /// commit `commit_seq_hi`. Readers in this process whose pinned horizon
+    /// ends at that commit marker may take the sequence from memory, as for
+    /// a published own record. Backends without a sidecar ignore it.
+    fn note_own_uncertified_commit_published(
+        &mut self,
+        _wal_frame_start: u64,
+        _wal_frame_end: u64,
+        _commit_seq_hi: u64,
+    ) {
+    }
+
     /// bd-reality-check-1022-llk6g.5.7: record where this backend's
     /// certificate sidecar ends now (the open file, its length and its last
     /// complete record), keeping that file open so its identity cannot be
     /// reused, for [`Self::certificate_sidecar_unchanged_since_capture`].
     ///
-    /// Every fsqlite commit appends its record to the sidecar before it
-    /// appends a WAL frame. The first append of a new WAL generation compacts
-    /// the sidecar to its newest complete prior-generation record before
-    /// appending current-generation records (bd-5eult). That retained record
-    /// can anchor the later continuity proof. A stock SQLite commit or
-    /// checkpoint never touches the sidecar. This assumes every fsqlite
-    /// writer of the file writes certificate records.
+    /// Every fsqlite commit that writes a certificate record appends it to
+    /// the sidecar before it appends a WAL frame. The first append of a new
+    /// WAL generation compacts the sidecar to its newest complete
+    /// prior-generation record before appending current-generation records
+    /// (bd-5eult). That retained record can anchor the later continuity
+    /// proof. A stock SQLite commit or checkpoint never touches the sidecar.
+    /// An fsqlite commit that writes no record (bd-r919y) moves the `-shm`
+    /// commit witness instead, which the pager captures and checks beside
+    /// this proof.
     ///
     /// An absent sidecar is captured as absent (every fsqlite commit creates
     /// it, and nothing removes it). An empty sidecar can be captured, but
@@ -989,8 +1032,29 @@ pub trait WalBackend: Send + Sync {
     /// seed.
     fn latest_authorized_parallel_wal_commit_certificate<'a>(
         &'a mut self,
-        _cx: &'a Cx,
+        cx: &'a Cx,
     ) -> WalFuture<'a, Option<ParallelWalCommitCertificate>> {
+        Box::pin(async move {
+            Ok(self
+                .latest_authorized_parallel_wal_commit_seed(cx)
+                .await?
+                .map(|seed| seed.certificate))
+        })
+    }
+
+    /// [`Self::latest_authorized_parallel_wal_commit_certificate`], with the
+    /// logical commit sequence of the committed horizon this handle has
+    /// caught up to, read under the held append gate (bd-r919y).
+    ///
+    /// A single-commit WAL marker may carry no certificate record, so the
+    /// newest record can trail the horizon by any number of commits. The
+    /// next certificate's sequence must follow every one of them, whichever
+    /// process wrote them: a clock taken at BEGIN misses those made since,
+    /// and its record would repeat their sequence numbers.
+    fn latest_authorized_parallel_wal_commit_seed<'a>(
+        &'a mut self,
+        _cx: &'a Cx,
+    ) -> WalFuture<'a, Option<AuthorizedParallelWalSeed>> {
         Box::pin(async { Ok(None) })
     }
 

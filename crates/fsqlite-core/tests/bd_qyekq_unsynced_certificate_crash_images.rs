@@ -1,7 +1,8 @@
 #![recursion_limit = "512"]
 
 //! bd-qyekq: a `synchronous=FULL` commit fsyncs only the WAL, as stock SQLite
-//! does. The `-wal-cert` certificate record that precedes each commit marker
+//! does. The `-wal-cert` certificate record that precedes a commit marker (one
+//! that grows the database or is the first of its WAL generation; bd-r919y)
 //! is no longer fsynced on its own, so a power loss may keep the durable WAL
 //! commit while dropping any suffix of the sidecar (the state
 //! `synchronous=NORMAL` could already leave behind).
@@ -19,6 +20,8 @@ use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
 
 const ROWS: i64 = 40;
+/// Every this-many rows, one INSERT grows the database.
+const GROWING_EVERY: i64 = 8;
 
 fn integer(conn_rows: &[fsqlite_core::connection::Row]) -> i64 {
     match conn_rows[0].values()[0] {
@@ -70,10 +73,15 @@ fn crash_image(source_dir: &Path, image_dir: &Path, loss: SidecarLoss) -> PathBu
     }
     let sidecar = std::fs::read(source_dir.join("live.db-wal-cert")).expect("read live sidecar");
     let ends = certificate_record_ends(&sidecar);
+    // The CREATE TABLE and every growing INSERT append a record; bd-r919y:
+    // the one-row INSERTs after it append none, so the WAL ends in commits
+    // that only their markers certify.
+    let records = i64::try_from(ends.len()).expect("record count fits i64");
     assert!(
-        i64::try_from(ends.len()).expect("record count fits i64") > ROWS,
-        "every autocommit INSERT appends one certificate record (got {})",
-        ends.len()
+        records > ROWS / GROWING_EVERY && records <= ROWS,
+        "growing commits append records and one-row commits append none \
+         (got {records} records for {} commits)",
+        ROWS + 1
     );
     let half = ends[ends.len() / 2 - 1];
     let kept: Option<&[u8]> = match loss {
@@ -106,9 +114,14 @@ fn full_commits_survive_every_loss_of_the_unsynced_certificate_suffix() {
             .await
             .expect("create table");
         for i in 1..=ROWS {
-            conn.execute(&format!("INSERT INTO t(v) VALUES ('row-{i}');"))
-                .await
-                .expect("autocommit insert");
+            // Every GROWING_EVERY-th row needs overflow pages, so its commit
+            // grows the database and appends a record; the last rows do not.
+            let sql = if i % GROWING_EVERY == 1 {
+                format!("INSERT INTO t(v) VALUES ('row-{i}-' || hex(zeroblob(4500)));")
+            } else {
+                format!("INSERT INTO t(v) VALUES ('row-{i}');")
+            };
+            conn.execute(&sql).await.expect("autocommit insert");
         }
         assert_eq!(scalar(&conn, "SELECT count(*) FROM t;").await, ROWS);
 
