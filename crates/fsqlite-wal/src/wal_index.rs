@@ -889,7 +889,52 @@ pub fn reset_shared_wal_index_recovery_marks(region: &ShmRegion, maximum_frame: 
 /// a fresh or first-attach-truncated `-shm` reads zero.
 pub const WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET: usize = 2 * WAL_INDEX_HDR_BYTES + 36;
 
-/// Read the FrankenSQLite commit witness.
+/// The append mark: the top bit of the commit witness word (bd-nga3r).
+///
+/// A WAL append sets it before its first frame and clears it once every frame
+/// it appended is published, both under `WAL_WRITE_LOCK`. A writer that dies
+/// in between loses the lock but not the mark, so a clear mark under the lock
+/// proves that no FrankenSQLite writer left a frame past `mxFrame`. Stock
+/// SQLite never sets it: a tail that a killed stock writer left is written
+/// over, as by stock's own next writer.
+const WAL_APPEND_MARK: u32 = 1 << 31;
+
+/// Whether a FrankenSQLite append began and was never fully published.
+///
+/// The caller holds `WAL_WRITE_LOCK`, so the append is not a live peer's: its
+/// writer died or gave up, and frames past `mxFrame` may be a whole commit.
+///
+/// # Errors
+///
+/// Returns an error when `region` is not a live 32 KiB WAL-index segment.
+pub fn wal_append_left_in_flight(region: &ShmRegion) -> Result<bool> {
+    Ok(load_fsqlite_commit_witness_word(region)? & WAL_APPEND_MARK != 0)
+}
+
+fn set_wal_append_mark(region: &ShmRegion, in_flight: bool) -> Result<()> {
+    let word = load_fsqlite_commit_witness_word(region)?;
+    let marked = if in_flight {
+        word | WAL_APPEND_MARK
+    } else {
+        word & !WAL_APPEND_MARK
+    };
+    store_fsqlite_commit_witness_word(region, marked)
+}
+
+fn load_fsqlite_commit_witness_word(region: &ShmRegion) -> Result<u32> {
+    validate_shared_segment(region)?;
+    region.atomic_load_u32_ne(WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET, Ordering::SeqCst)
+}
+
+fn store_fsqlite_commit_witness_word(region: &ShmRegion, word: u32) -> Result<()> {
+    region.atomic_store_u32_ne(
+        WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET,
+        word,
+        Ordering::SeqCst,
+    )
+}
+
+/// Read the FrankenSQLite commit witness, without the append mark.
 ///
 /// A commit that writes no certificate sidecar record makes the witness odd
 /// before its first frame is written and even again after its commit marker
@@ -906,8 +951,7 @@ pub const WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET: usize = 2 * WAL_INDEX_HDR_BYTES
 ///
 /// Returns an error when `region` is not a live 32 KiB WAL-index segment.
 pub fn read_fsqlite_commit_witness(region: &ShmRegion) -> Result<u32> {
-    validate_shared_segment(region)?;
-    region.atomic_load_u32_ne(WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET, Ordering::SeqCst)
+    Ok(load_fsqlite_commit_witness_word(region)? & !WAL_APPEND_MARK)
 }
 
 /// Mark a record-less commit in flight; the caller holds `WAL_WRITE_LOCK`.
@@ -917,13 +961,9 @@ pub fn read_fsqlite_commit_witness(region: &ShmRegion) -> Result<u32> {
 ///
 /// Returns an error when `region` is not a live 32 KiB WAL-index segment.
 pub fn begin_fsqlite_commit_witness(region: &ShmRegion) -> Result<u32> {
-    let current = read_fsqlite_commit_witness(region)?;
-    let in_flight = (current | 1).wrapping_add(2);
-    region.atomic_store_u32_ne(
-        WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET,
-        in_flight,
-        Ordering::SeqCst,
-    )?;
+    let word = load_fsqlite_commit_witness_word(region)?;
+    let in_flight = ((word & !WAL_APPEND_MARK) | 1).wrapping_add(2) & !WAL_APPEND_MARK;
+    store_fsqlite_commit_witness_word(region, in_flight | (word & WAL_APPEND_MARK))?;
     Ok(in_flight)
 }
 
@@ -934,11 +974,10 @@ pub fn begin_fsqlite_commit_witness(region: &ShmRegion) -> Result<u32> {
 ///
 /// Returns an error when `region` is not a live 32 KiB WAL-index segment.
 pub fn finish_fsqlite_commit_witness(region: &ShmRegion, in_flight: u32) -> Result<()> {
-    validate_shared_segment(region)?;
-    region.atomic_store_u32_ne(
-        WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET,
-        in_flight.wrapping_add(1),
-        Ordering::SeqCst,
+    let mark = load_fsqlite_commit_witness_word(region)? & WAL_APPEND_MARK;
+    store_fsqlite_commit_witness_word(
+        region,
+        (in_flight.wrapping_add(1) & !WAL_APPEND_MARK) | mark,
     )
 }
 
@@ -1950,6 +1989,27 @@ impl SharedWalIndexAppendPlan {
     #[must_use]
     pub const fn generation(&self) -> WalGenerationIdentity {
         self.generation
+    }
+
+    /// Set the append mark before the first of this plan's frames is written,
+    /// so that a writer killed before it publishes them leaves it set
+    /// (bd-nga3r). The caller holds `WAL_WRITE_LOCK` until publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when region zero is not a live WAL-index segment.
+    pub fn mark_append_in_flight(&self) -> Result<()> {
+        set_wal_append_mark(&self.regions[0].1, true)
+    }
+
+    /// Clear the append mark: every frame of this plan is published and the
+    /// caller still holds `WAL_WRITE_LOCK`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when region zero is not a live WAL-index segment.
+    pub fn clear_append_mark(&self) -> Result<()> {
+        set_wal_append_mark(&self.regions[0].1, false)
     }
 
     /// A partial shared publication must finish before another append starts.
@@ -5288,5 +5348,61 @@ mod tests {
             read_fsqlite_commit_witness(&ShmRegion::from_vec(vec![0; 4096])).is_err(),
             "only a live 32 KiB segment carries the witness"
         );
+    }
+
+    /// bd-nga3r: the append mark shares the witness word but neither moves
+    /// the witness nor is moved by it. Commit readmission compares witnesses,
+    /// so a group flush that only sets and clears the mark must not look like
+    /// a record-less commit to it, and a dead writer's mark must outlive the
+    /// witness steps of the commit that finds it.
+    #[test]
+    fn append_mark_and_commit_witness_do_not_disturb_each_other() {
+        let region = ShmRegion::from_vec(vec![0; WAL_SHM_SEGMENT_BYTES]);
+        assert!(!wal_append_left_in_flight(&region).unwrap());
+
+        let in_flight = begin_fsqlite_commit_witness(&region).unwrap();
+        finish_fsqlite_commit_witness(&region, in_flight).unwrap();
+        let captured = read_fsqlite_commit_witness(&region).unwrap();
+
+        set_wal_append_mark(&region, true).unwrap();
+        assert!(wal_append_left_in_flight(&region).unwrap());
+        assert_eq!(
+            read_fsqlite_commit_witness(&region).unwrap(),
+            captured,
+            "a marked append does not change the witness"
+        );
+        reset_shared_wal_index_recovery_marks(&region, 0).unwrap();
+        assert!(
+            wal_append_left_in_flight(&region).unwrap(),
+            "index recovery leaves a dead writer's mark to the next commit"
+        );
+        let in_flight = begin_fsqlite_commit_witness(&region).unwrap();
+        assert!(
+            wal_append_left_in_flight(&region).unwrap(),
+            "beginning a commit keeps the mark"
+        );
+        finish_fsqlite_commit_witness(&region, in_flight).unwrap();
+        assert!(
+            wal_append_left_in_flight(&region).unwrap(),
+            "finishing the witness keeps the mark"
+        );
+        set_wal_append_mark(&region, false).unwrap();
+        assert!(!wal_append_left_in_flight(&region).unwrap());
+        assert_ne!(read_fsqlite_commit_witness(&region).unwrap(), captured);
+
+        // The witness wraps below the mark instead of carrying into it.
+        let last = WAL_APPEND_MARK - 2;
+        store_fsqlite_commit_witness_word(&region, last).unwrap();
+        assert_eq!(read_fsqlite_commit_witness(&region).unwrap(), last);
+        let in_flight = begin_fsqlite_commit_witness(&region).unwrap();
+        assert_eq!(in_flight % 2, 1);
+        assert!(!wal_append_left_in_flight(&region).unwrap());
+        finish_fsqlite_commit_witness(&region, in_flight).unwrap();
+        assert!(!wal_append_left_in_flight(&region).unwrap());
+        let wrapped = read_fsqlite_commit_witness(&region).unwrap();
+        assert_eq!(wrapped % 2, 0);
+        assert_ne!(wrapped, last);
+
+        assert!(wal_append_left_in_flight(&ShmRegion::from_vec(vec![0; 4096])).is_err());
     }
 }

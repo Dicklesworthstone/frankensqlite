@@ -40,7 +40,7 @@ use fsqlite_wal::wal_index::{
     publish_shared_wal_index_backfill, publish_shared_wal_index_backfill_same_generation,
     read_shared_wal_index_backfill, read_shared_wal_index_backfill_same_generation,
     read_shared_wal_index_header, validate_shared_wal_index_wal_binding,
-    validate_shared_wal_index_wal_binding_prevalidated,
+    validate_shared_wal_index_wal_binding_prevalidated, wal_append_left_in_flight,
 };
 use fsqlite_wal::{
     CheckpointMode as WalCheckpointMode, CheckpointState, CheckpointTarget,
@@ -1880,6 +1880,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             });
         }
         let prepared_native_publication = self.prepare_native_publication(cx, frames.clone()).await?;
+        if let Some(plan) = &prepared_native_publication {
+            plan.mark_append_in_flight()?;
+        }
         self.pending_append_attempt = Some(PendingWalAppendAttempt {
             previous_native_publication: std::mem::replace(
                 &mut self.native_publication,
@@ -2309,8 +2312,12 @@ impl<F: VfsFile> WalBackendAdapter<F> {
     fn finish_native_publication(&mut self) {
         if self.native_publication.as_mut()
             .is_some_and(|plan| !plan.finish_private_publication())
+            && let Some(plan) = self.native_publication.take()
+            && let Err(error) = plan.clear_append_mark()
         {
-            self.native_publication = None;
+            // The commit is published. A mark left set only makes the next
+            // commit check the file for a dead writer's tail (bd-nga3r).
+            warn!(%error, "published WAL append left its in-flight mark set");
         }
     }
 
@@ -3666,6 +3673,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         // Stage the attempt identically to `stage_append_attempt`, using
         // `already_errored()` so any failure leaves exact reconciliation state
         // without allocating an `Arc<VfsWriteCompletionShared>`.
+        if let Err(err) = plan.mark_append_in_flight() {
+            return Some((Err(err), VfsWriteCompletion::already_errored()));
+        }
         let previous_native_publication = self.native_publication.replace(plan);
         self.pending_append_attempt = Some(PendingWalAppendAttempt {
             previous_native_publication,
@@ -9050,6 +9060,7 @@ where
                 Ok(None) => return Some(Err(FrankenError::BusyRecovery)),
                 Err(err) => return Some(Err(err)),
             };
+        let append_left_in_flight = wal_append_left_in_flight(region_zero).unwrap_or(true);
         if baseline.is_unindexed_empty() || baseline.mx_frame == 0 {
             return None;
         }
@@ -9120,60 +9131,69 @@ where
             {
                 return Some(Err(err));
             }
-            let expected_size = u64::try_from(WAL_HEADER_SIZE)
-                .expect("WAL header size fits u64")
-                .saturating_add(
-                    u64::try_from(frame_count)
-                        .unwrap_or(u64::MAX)
-                        .saturating_mul(
-                            u64::try_from(self.inner.wal.frame_size()).unwrap_or(u64::MAX),
-                        ),
-                );
-            // The size still comes from the file on every commit: an
-            // unadvertised committed tail a crashed peer left must reach
-            // `classify_unpublished_native_tail`, not be overwritten. With the
-            // paths proven, the descriptor's own size is that file's size.
-            let path_size = if paths_proven {
-                match self.inner.wal.file().file_size(cx) {
-                    Ok(size) => Some(size),
-                    Err(err) => return Some(Err(err)),
-                }
-            } else {
-                let (path_identity, path_size) =
-                    match self.vfs.path_file_identity_and_size(cx, &self.wal_path) {
-                        Ok(Some((identity, size))) => (identity, size),
+            // A committed tail that a dead FrankenSQLite writer never
+            // published must reach `classify_unpublished_native_tail`, not be
+            // written over. Every append marks `-shm` from before its first
+            // frame until it is published, and this backend holds WAL_WRITE,
+            // so with the mark clear there is no such tail and the file need
+            // not be asked (bd-nga3r). What else can lie past `mxFrame` is an
+            // older generation's frame, or one that a stock writer spilled
+            // and rolled back or was killed over; stock writes over them too.
+            if !paths_proven || append_left_in_flight {
+                let expected_size = u64::try_from(WAL_HEADER_SIZE)
+                    .expect("WAL header size fits u64")
+                    .saturating_add(
+                        u64::try_from(frame_count)
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(
+                                u64::try_from(self.inner.wal.frame_size()).unwrap_or(u64::MAX),
+                            ),
+                    );
+                // With the paths proven, the descriptor's own size is the
+                // named file's size.
+                let path_size = if paths_proven {
+                    match self.inner.wal.file().file_size(cx) {
+                        Ok(size) => Some(size),
+                        Err(err) => return Some(Err(err)),
+                    }
+                } else {
+                    let (path_identity, path_size) =
+                        match self.vfs.path_file_identity_and_size(cx, &self.wal_path) {
+                            Ok(Some((identity, size))) => (identity, size),
+                            Ok(None) => return None,
+                            Err(err) => return Some(Err(err)),
+                        };
+                    let current_identity = match self.inner.wal.file().file_identity() {
+                        Ok(Some(identity)) => identity,
                         Ok(None) => return None,
                         Err(err) => return Some(Err(err)),
                     };
-                let current_identity = match self.inner.wal.file().file_identity() {
-                    Ok(Some(identity)) => identity,
-                    Ok(None) => return None,
-                    Err(err) => return Some(Err(err)),
+                    if path_identity != current_identity {
+                        return None;
+                    }
+                    path_size
                 };
-                if path_identity != current_identity {
-                    return None;
-                }
-                path_size
-            };
-            if path_size != Some(expected_size) {
-                // Non-truncating checkpoint resets leave prior-generation frames
-                // past `frame_count` so `path_size > expected_size` for the next
-                // cycle. When the WAL handle already recorded that exact stale
-                // tail size and a synchronous 24-byte probe at `frame_count`
-                // confirms a salt mismatch (proving no crashed peer wrote an
-                // unpublished current-generation frame in place), keep the
-                // synchronous preflight without repeating statx/header reads
-                // (`bd-ih8ak` Lever 5).
-                let stale_tail_ok = path_size
-                    .filter(|&size| size > expected_size)
-                    .and_then(|size| {
-                        self.inner
-                            .wal
-                            .probe_stale_tail_frame_salt_mismatch_sync(cx, size)
-                    })
-                    == Some(true);
-                if !stale_tail_ok {
-                    return None;
+                if path_size != Some(expected_size) {
+                    // Non-truncating checkpoint resets leave prior-generation
+                    // frames past `frame_count` so `path_size > expected_size`
+                    // for the next cycle. When the WAL handle already recorded
+                    // that exact stale tail size and a synchronous 24-byte
+                    // probe at `frame_count` confirms a salt mismatch (proving
+                    // no crashed peer wrote an unpublished current-generation
+                    // frame in place), keep the synchronous preflight without
+                    // repeating statx/header reads (`bd-ih8ak` Lever 5).
+                    let stale_tail_ok =
+                        path_size
+                            .filter(|&size| size > expected_size)
+                            .and_then(|size| {
+                                self.inner
+                                    .wal
+                                    .probe_stale_tail_frame_salt_mismatch_sync(cx, size)
+                            })
+                            == Some(true);
+                    if !stale_tail_ok {
+                        return None;
+                    }
                 }
             }
             self.path_probe_salts = Some(baseline.a_salt);
@@ -15964,11 +15984,28 @@ mod tests {
     #[cfg(all(feature = "native", unix))]
     #[test]
     fn test_shared_publication_transport_failed_sync_two_markers_and_suffix_retry() {
-        use fsqlite_wal::wal_index::lookup_native_wal_index_frame;
+        use fsqlite_wal::wal_index::{
+            WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET, lookup_native_wal_index_frame,
+        };
 
+        // bd-nga3r: while a frame of this writer is unpublished, `-shm` must
+        // carry the append mark; every other byte is compared as it stands.
+        let in_flight = |region: &fsqlite_vfs::ShmRegion| {
+            assert!(
+                wal_append_left_in_flight(region).unwrap(),
+                "append mark is set"
+            );
+            let mut bytes = region.lock().to_vec();
+            let word = WAL_SHM_FSQLITE_COMMIT_WITNESS_OFFSET;
+            let unmarked =
+                u32::from_ne_bytes(bytes[word..word + 4].try_into().unwrap()) & !(1 << 31);
+            bytes[word..word + 4].copy_from_slice(&unmarked.to_ne_bytes());
+            bytes
+        };
         let cx = test_cx();
         let vfs = CheckpointHandoffFaultVfs::new();
         let mut fixture = synthetic_shared_publication(&vfs, &cx);
+        assert!(!wal_append_left_in_flight(&fixture.region).unwrap());
         let before = fixture.region.lock().to_vec();
         let page = sample_page(0x67);
         let frames = [
@@ -15977,12 +16014,12 @@ mod tests {
             WalFrameRef { page_number: 3, page_data: &page, db_size_if_commit: 0 },
         ];
         fixture.adapter.append_frames(&cx, &frames).expect("append two markers and suffix");
-        assert_eq!(fixture.region.lock().to_vec(), before, "append only stages shared publication");
+        assert_eq!(in_flight(&fixture.region), before, "append only stages shared publication");
         assert!(fixture.adapter.pending_append_attempt.is_none());
         assert!(fixture.adapter.native_publication.is_some());
         vfs.fail_next_wal_sync();
         fixture.adapter.sync(&cx).expect_err("injected physical sync refusal");
-        assert_eq!(fixture.region.lock().to_vec(), before);
+        assert_eq!(in_flight(&fixture.region), before);
         assert_eq!(fixture.adapter.published_snapshot.last_commit_frame, None);
         fixture.adapter.refresh_published_snapshot(&cx)
             .expect_err("refresh cannot trim the owned uncommitted suffix");
@@ -15990,7 +16027,7 @@ mod tests {
         // bd-alyrn: a plain retry cannot vouch for frames the failed sync
         // covered; they publish once rewritten and synced.
         fixture.adapter.sync(&cx).expect_err("retry refuses until the frames are rewritten");
-        assert_eq!(fixture.region.lock().to_vec(), before);
+        assert_eq!(in_flight(&fixture.region), before);
         fixture.adapter.wal.rewrite_frames_after_failed_sync(&cx)
             .expect("rewrite the frames the failed sync covered");
         fixture.adapter.sync(&cx).expect("publish after successful retry");
@@ -16002,11 +16039,12 @@ mod tests {
         assert_ne!(marker.checksum, fixture.adapter.wal.running_checksum(), "physical suffix has a later checksum");
         assert_eq!(fixture.adapter.published_snapshot.commit_count, 2);
         assert_eq!(fixture.adapter.pending_publication_frames.len(), 1);
-        let published = fixture.region.lock().to_vec();
+        // The suffix is still unpublished, so the mark outlives the prefix.
+        let published = in_flight(&fixture.region);
         assert_eq!(&published[96..136], &before[96..136]);
         assert_eq!(lookup_native_wal_index_frame(&published, 0, 3, 3).unwrap(), None);
         fixture.adapter.sync(&cx).expect("no marker means no second publication");
-        assert_eq!(fixture.region.lock().to_vec(), published);
+        assert_eq!(in_flight(&fixture.region), published);
         fixture.adapter.append_frame(&cx, 4, &page, 4).expect("extend retained suffix");
         fixture.adapter.publish_authorized_deferred_commit(&cx).expect("explicit deferred authority");
         let next = read_shared_wal_index_header(&fixture.region).unwrap().unwrap();

@@ -614,6 +614,83 @@ fn a_transaction_that_read_before_the_crash_gets_a_prompt_retryable_conflict() {
     });
 }
 
+/// bd-nga3r: a connection whose own commit was the last one published keeps
+/// its snapshot and its append baseline while the shared header stays put,
+/// so neither its BEGIN nor its COMMIT reads the WAL file. A peer that dies
+/// in the very next commit moves no header: only the append mark it left in
+/// `-shm` tells this connection that a durable commit lies past `mxFrame`.
+/// Without the mark the COMMIT writes over it and the dead writer's rows are
+/// lost.
+///
+/// The peer dies in its first commit, in a later one, and in one too large
+/// for a single inline write, which takes the asynchronous append: each must
+/// leave the mark.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn the_last_committer_does_not_write_over_a_peer_that_died_in_the_next_commit() {
+    for (earlier_commits, last_rows) in [(0_i64, 1_i64), (3, 1), (3, 60_000)] {
+        asupersync::test_utils::run_test(|| async move {
+            let context = format!("{earlier_commits} earlier commits, {last_rows} rows");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = create(dir.path()).await;
+            let mut writer = ChildProcess::spawn(
+                "stepped_writer",
+                &db,
+                &[
+                    (CRASH_POINT_ENV, SYNC_BEFORE_PUBLISH),
+                    (CRASH_AFTER_ENV, &(earlier_commits + 1).to_string()),
+                ],
+            );
+            writer.witness("ready");
+            let mut expected = vec![1];
+            for id in 2..2 + earlier_commits {
+                writer.signal(&format!("{id} {id}"));
+                writer.witness("committed");
+                expected.push(id);
+            }
+            let survivor = open(&db).await;
+            for id in 100..104 {
+                let (result, _) = commit_one(&survivor, id).await;
+                result.expect("the survivor commits beside an idle peer");
+                expected.push(id);
+            }
+            let (first, last) = (10_000, 9_999 + last_rows);
+            writer.signal(&format!("{first} {last}"));
+            writer.wait_aborted();
+
+            let started = Instant::now();
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                match commit_one(&survivor, 500).await.0 {
+                    Ok(_) => break,
+                    Err(FrankenError::BusySnapshot { .. }) if attempts < 3 => {
+                        let _ = survivor.execute("ROLLBACK").await;
+                    }
+                    Err(error) => panic!("{context}, attempt {attempts}: {error}"),
+                }
+            }
+            assert!(
+                started.elapsed() < PROMPT,
+                "{context}: took {:?}",
+                started.elapsed()
+            );
+            expected.push(500);
+            expected.extend(first..=last);
+            assert!(
+                ids(&survivor).await == expected,
+                "{context}: the dead writer's durable commit survives"
+            );
+            assert_eq!(integrity(&survivor).await, "ok", "{context}");
+            survivor.close_without_checkpoint().await.expect("close");
+            assert!(
+                stock_ids_of_copy(&db, &dir.path().join("stock")) == expected,
+                "{context}: stock reads the same rows"
+            );
+        });
+    }
+}
+
 /// Child roles; a no-op unless the parent set the role environment.
 #[test]
 fn gh534_child_process() {
@@ -643,6 +720,24 @@ fn gh534_child_process() {
                 }
                 witness("done", &(last - 1).to_string());
                 expect_line("exit");
+            }
+            // One transaction per `<first id> <last id>` line from the parent.
+            "stepped_writer" => {
+                let conn = open(&db).await;
+                witness("ready", "");
+                loop {
+                    let line = parent_line();
+                    let (first, last) = line.split_once(' ').expect("first and last id");
+                    conn.execute("BEGIN").await.expect("begin");
+                    conn.execute(&format!(
+                        "INSERT INTO items WITH RECURSIVE n(i) AS (VALUES({first}) \
+                         UNION ALL SELECT i + 1 FROM n WHERE i < {last}) SELECT i FROM n"
+                    ))
+                    .await
+                    .expect("insert");
+                    conn.execute("COMMIT").await.expect("stepped commit");
+                    witness("committed", last);
+                }
             }
             "peer_writer" => {
                 let _peer_conn = open(&db.with_file_name("peer.db")).await;
@@ -693,10 +788,14 @@ fn witness(tag: &str, value: &str) {
     stdout.flush().expect("flush witness");
 }
 
-fn expect_line(expected: &str) {
+fn parent_line() -> String {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).expect("read parent line");
-    assert_eq!(line.trim(), expected);
+    line.trim().to_owned()
+}
+
+fn expect_line(expected: &str) {
+    assert_eq!(parent_line(), expected);
 }
 
 /// One child running [`gh534_child_process`], killed if still alive on drop.
