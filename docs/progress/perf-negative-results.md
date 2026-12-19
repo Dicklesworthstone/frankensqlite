@@ -126,7 +126,7 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
   Its negative control is an open write-capable transaction, which must still take the group path. A mutant that
   counts read-only transactions as writers fails it.
 
-## 2026-12-19 - REJECTED v1 (bd-mh7cs R1-lite: a sync COMMIT beside an open in-process sibling transaction; two writers 17.7k -> 16.8k txn/s, because the sole path still declined at a certificate-identity check for 97% of the commits that reached it)
+## 2026-12-19 - REJECTED v1 (bd-mh7cs R1-lite: a sync COMMIT beside an open in-process sibling transaction; two writers 17.7k -> 16.8k txn/s, because a sibling had published a newer commit by the time 97% of the sole-path attempts held the append gate)
 
 - Target: two in-process writers, one-row transactions on separate tables (`mt-mvcc-bench --one-row-per-transaction
   --separate-tables --threads=2 --rows-per-thread=4000 --stage-profile`, tmpfs). Every COMMIT beside an open
@@ -140,14 +140,18 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
   3.54.1 live in each. fsqlite txn/s: base 17,664 / 17,748 / 17,762, candidate 17,429 / 16,797 / 16,163 (-5%).
   Commit us per transaction: base 82.3 / 80.9 / 81.5, candidate 82.8 / 86.2 / 89.6. Stock: 81.5k-91.4k txn/s.
 - Why: diagnostic counters (local commit aea51f5ae, never pushed) show that 2,852 commits reached the sole path's
-  `combiner.is_last_published_certificate(remembered_cert)` check and only 88 passed it. The check compares `Arc`
-  identity, but `PendingGroupCommitPublication::certificate()` returns `Arc::new(receipt.certificate.clone())` in
-  its receipt branch. A floor seeded from a group flush therefore never matches, and each declined attempt is pure
-  overhead on top of the group path that follows.
-- Kept for v2 (no-discard): d2e1bd87a and its keepers 52d289fe6 in frankensqlite-jo.
-- Retry condition: make the last-published certificate comparable (keep the `Arc` the combiner published, or
-  compare by value), then re-measure t2. Re-measure after bd-dc6a3 as well, since readers no longer count as peers
-  there.
+  `combiner.is_last_published_certificate(remembered_cert)` check and only 88 passed it. In 2,761 of the 2,764
+  declines the combiner's last certificate had a higher commit sequence than the remembered one; in none did the two
+  have the same sequence. The remembered certificate was stale, and declining was correct. The likely window, read from
+  the code and not timed: the path copies the shared floor before it waits for `WAL_WRITE_LOCK`, and a sibling's flush
+  completes during that wait. Each declined attempt is pure overhead on top of the group path that follows.
+- Corrected on 2026-12-19: this entry first blamed the check's `Arc` identity (a certificate copied in the receipt
+  branch of `PendingGroupCommitPublication::certificate()`). The zero same-sequence count rules that out, and a
+  mutant that restores the copy passes every keeper.
+- Kept (no-discard): d2e1bd87a and its keepers 52d289fe6 in frankensqlite-jo.
+- Retry condition: a sole path that holds the append gate first, then adopts the floor published at that moment and
+  runs the page-level conflict check over the siblings' commits since its BEGIN, as the group path does. Comparing
+  certificates by value, or sharing the `Arc`, changes nothing at two writers.
 
 ## 2026-12-18 - KEPT (bd-r919y: a single commit after its generation's record writes no -wal-cert record; the -shm notUsed0 word carries an fsqlite commit witness; 1 writer +17-19% txn/s (0.48x to 0.57-0.59x stock); stock 3.54.1 live in every run)
 
