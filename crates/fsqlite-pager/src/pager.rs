@@ -36618,19 +36618,28 @@ where
                                         }
                                     };
                                 // bd-kvfbb: if a peer shrunk the database (e.g.,
-                                // in-place WAL VACUUM or auto_vacuum) below this
-                                // transaction's begin snapshot, every page from
+                                // in-place WAL VACUUM or auto_vacuum) below the
+                                // begin snapshot of any member, every page from
                                 // the pre-shrink layout — even pages above the
                                 // shrunk extent that the shrink commit did not
                                 // rewrite — is obsolete. Fail closed.
+                                // bd-szhfo: the flusher may have begun after
+                                // the shrink and another member before it;
+                                // that member's commit frame carries the old
+                                // size, which the epoch would certify.
+                                let largest_snapshot_db_size = batches
+                                    .iter()
+                                    .filter_map(|batch| batch.conflict_snapshot)
+                                    .map(|snapshot| snapshot.snapshot_db_size)
+                                    .fold(flush_snapshot_db_size, u32::max);
                                 if !group_explicit_shrink
                                     && let Some(durable_db_size_floor) = durable_db_size_floor
-                                    && flush_snapshot_db_size > 0
-                                    && durable_db_size_floor < flush_snapshot_db_size
+                                    && largest_snapshot_db_size > 0
+                                    && durable_db_size_floor < largest_snapshot_db_size
                                 {
                                     tracing::warn!(
                                         target: "fsqlite.pager.commit",
-                                        snapshot_db_size = flush_snapshot_db_size,
+                                        snapshot_db_size = largest_snapshot_db_size,
                                         durable_db_size = durable_db_size_floor,
                                         "commit refused: durable db_size shrunk below transaction snapshot (bd-kvfbb)"
                                     );
@@ -57766,6 +57775,10 @@ mod tests {
         /// plane). Only tests that need a WAL generation at commit time set it.
         static MOCK_WAL_PUBLISHES_SNAPSHOTS: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Opt-in: the durable database size `MockWalBackend` reports under
+        /// the append gate (default `None`, like a backend without one).
+        static MOCK_WAL_DB_SIZE_FLOOR: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
     }
 
     /// Derive a publication snapshot from the shared mock frame log: commit
@@ -59091,6 +59104,13 @@ mod tests {
             MOCK_WAL_PUBLISHES_SNAPSHOTS
                 .with(std::cell::Cell::get)
                 .then(|| mock_wal_publication_snapshot(&self.frames.lock().unwrap()))
+        }
+
+        fn current_parallel_wal_db_size_floor<'a>(
+            &'a mut self,
+            _cx: &'a Cx,
+        ) -> WalFuture<'a, Option<u32>> {
+            Box::pin(async { Ok(MOCK_WAL_DB_SIZE_FLOOR.with(std::cell::Cell::get)) })
         }
 
         fn conflicting_pages_since_snapshot<'a>(
@@ -62897,6 +62917,137 @@ mod tests {
             assert_eq!(*sync_calls.lock().unwrap(), 0);
             reader.rollback(&cx).await.unwrap();
         });
+    }
+
+    /// bd-szhfo, bd-kvfbb for a group: a member whose snapshot predates a peer's shrink
+    /// is refused under the append gate although the flusher's own snapshot
+    /// is of the shrunk database. The member writes page 2, which the shrink
+    /// did not touch, so no page conflict catches it, and its commit frame
+    /// carries the size from before the shrink, which the whole epoch would
+    /// certify. The control is the same epoch with a member from after it.
+    #[test]
+    fn test_group_commit_flush_refuses_a_member_from_before_a_peer_shrink() {
+        struct RestoreFloor;
+        impl Drop for RestoreFloor {
+            fn drop(&mut self) {
+                MOCK_WAL_DB_SIZE_FLOOR.with(|floor| floor.set(None));
+            }
+        }
+        for (path, member_db_size) in [
+            ("/group-commit-member-after-shrink.db", 3),
+            ("/group-commit-member-before-shrink.db", 5),
+        ] {
+            asupersync::test_utils::run_test(|| async {
+                let vfs = ObservedLockVfs::new();
+                let pager = vfs.open_file_backed_pager(Path::new(path)).await.unwrap();
+                let cx = Cx::new();
+                let (backend, frames, _begin_calls, batch_calls, _sync_calls) =
+                    MockWalBackend::new_with_sync_tracking();
+                pager.set_wal_backend(Box::new(backend)).unwrap();
+                pager.set_journal_mode(&cx, JournalMode::Wal).await.unwrap();
+                pager.set_vfs_busy_timeout_ms(&cx, 30_000).await;
+
+                // The member's snapshot: five pages, or the three a peer's
+                // commit to page 1 then leaves.
+                let page_size = PageSize::DEFAULT.as_usize();
+                frames.lock().unwrap().push((4, vec![0x44; page_size], 5));
+                let before_shrink = mock_wal_publication_snapshot(&frames.lock().unwrap());
+                frames.lock().unwrap().push((1, vec![0x11; page_size], 3));
+                let after_shrink = mock_wal_publication_snapshot(&frames.lock().unwrap());
+                let _restore_floor = RestoreFloor;
+                MOCK_WAL_DB_SIZE_FLOOR.with(|floor| floor.set(Some(3)));
+                pager
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .db_size = 3;
+                let frames_before = frames.lock().unwrap().len();
+
+                let mut member = TransactionFrameBatch::new(vec![FrameSubmission {
+                    page_number: 2,
+                    page_data: sample_page(0x55).into(),
+                    db_size_if_commit: member_db_size,
+                }]);
+                member.conflict_pages.push(2);
+                member.conflict_snapshot = Some(transaction_conflict_snapshot_from_wal(
+                    if member_db_size == 5 {
+                        before_shrink
+                    } else {
+                        after_shrink
+                    },
+                    member_db_size,
+                ));
+                let queue = Arc::clone(&pager.group_commit_queue);
+                {
+                    let mut consolidator = queue
+                        .consolidator
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let first = consolidator
+                        .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
+                            page_number: 2,
+                            page_data: sample_page(0x52).into(),
+                            db_size_if_commit: 3,
+                        }]))
+                        .unwrap();
+                    assert_eq!(first.outcome, SubmitOutcome::Flusher);
+                    let _ = consolidator.begin_flush().unwrap();
+                    assert_eq!(consolidator.submit_batch(member).unwrap().target_epoch, 2);
+                    assert!(consolidator.complete_flush().unwrap());
+                }
+                queue.publish_completed_epoch(1, true);
+
+                // The flusher: a commit to page 3 on the shrunk database.
+                let page = PageNumber::new(3).unwrap();
+                let mut write_set = HashMap::new();
+                write_set.insert(
+                    page,
+                    StagedPage::from_bytes(&pager.pool, &vec![0x33; page_size]).unwrap(),
+                );
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(10),
+                    SimpleTransaction::<ObservedLockVfs>::commit_wal_group_commit(
+                        &cx,
+                        &pager.wal_backend,
+                        &pager.inner,
+                        &write_set,
+                        &[page],
+                        &[page],
+                        &queue,
+                    ),
+                )
+                .await
+                .expect("the epoch must finish");
+                let written = frames.lock().unwrap();
+                if member_db_size == 5 {
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(FrankenError::BusySnapshot { conflicting_pages })
+                                if conflicting_pages == "1"
+                        ),
+                        "the epoch must be refused like a lone stale commit, got {result:?}, \
+                         commit size {:?}",
+                        written.last().map(|frame| frame.2)
+                    );
+                    assert_eq!(
+                        written.len(),
+                        frames_before,
+                        "a refused epoch appends no member"
+                    );
+                    assert_eq!(*batch_calls.lock().unwrap(), 0);
+                } else {
+                    result.expect("both members began after the shrink");
+                    assert_eq!(written.len(), frames_before + 2);
+                    assert_eq!(
+                        written.last().map(|frame| frame.2),
+                        Some(3),
+                        "the epoch certifies the shrunk size"
+                    );
+                }
+            });
+        }
     }
 
     #[test]
