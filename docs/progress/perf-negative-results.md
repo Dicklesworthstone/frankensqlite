@@ -94,6 +94,57 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-9l2du, bd-05xlf: a reader beside a busy writer stops rebuilding its row mirror, and a point read that misses the cache stays synchronous; 1 reader beside 1 writer 0.24x to 0.85x to 1.96x stock 3.54.1 live in reads/s, point reads of 300,000 rows 0.43x to 0.55x at 1 thread)
+
+- Target: prepared point reads through the pager. (a) Beside a writer each commit threw the rebuilt row mirror away and
+  the next reads paid for another one, for ever: 43-47% of reader cycles. (b) A read whose page the cache lacked left the
+  synchronous path, so the VDBE repeated the descent on the asynchronous one to make the same blocking pread; read-only
+  transactions always began and ended asynchronously.
+- Change (a, bd-9l2du): a rebuild whose rows served fewer reads than its rent doubles the rent of the next, at most 16
+  times; one that served as many resets it. While the rows are unloaded and the rent is not due, a prepared read goes
+  straight to its own transaction. Change (b, bd-05xlf): `try_get_published_or_cached_page_sync` reads a missed page
+  itself, through the same reader under the same lock, when nothing has to be waited for; `try_begin_boxed_reusing_sync`
+  accepts read-only transactions; `try_commit_sync` ends a sole reader.
+- Files: fsqlite-core `connection.rs` (a, and a test of b); fsqlite-pager `pager.rs`, `traits.rs`, fsqlite-btree
+  `cursor.rs` (doc) (b).
+- Measured (tmpfs, thinkstation1, performance governor, load 6 to 9, stock live in every run, arms alternating; logs
+  pt/ab_v2_*.log and pt/ab_st_*.log). Median, fsqlite/stock in brackets, then the paired change with its 95% bootstrap
+  interval:
+  - (a) main d239c7a2a61c0aba / 5eedc7e2c175e808 against 25453026fd9b19d9 / 46b544e7b24024f5:
+    - `mt-oltp-bench --readers=1 --writers=1`, 5,000 rows: reads/s 15,072 (0.24x) to 52,890 (0.85x), +249.7% [+235.3,
+      +269.1]; writes/s 18,685 to 19,194, +2.8% [-1.0, +5.9]
+    - `mt-read-bench`, 10,000 rows: t1 5.65x to 5.77x, +0.8% [-2.2, +17.0]; t4 1.73x to 1.67x, +1.6% [-26.9, +11.6]
+    - `mt-read-bench`, 300,000 rows: t1 0.43x to 0.43x, +0.8% [-1.5, +2.9]; t4 0.36x to 0.41x, +8.1% [-3.1, +18.7]
+  - (b) on top of (a), against 6cd978d1cf4b1980 / 4e35f858bfdea035:
+    - 300,000 rows: t1 84,750 (0.43x) to 110,454 (0.55x) reads/s, +30.2% [+26.4, +35.3]; t4 473,799 (0.46x) to 564,350
+      (0.52x), +29.6% [-5.5, +44.6]
+    - 10,000 rows: t1 5.73x to 5.57x, -1.9% [-4.8, +3.2]; t4 1.76x to 1.69x, -2.5% [-22.6, +9.7]
+    - 1 reader / 1 writer: reads/s 53,462 (0.84x) to 123,691 (1.96x), +131.0% [+120.9, +141.5]; writes/s 19,292 to
+      19,175, -0.5% [-2.7, +4.6]
+  - Read the 1.96x with its conditions: our reader runs beside our own writer, which commits 19,000 rows/s against
+    stock's 54,000, so it has fewer commits to follow. Three of four candidate rounds ended early with "benchmark
+    invalid: reader 0 sample ... has no actual interval overlap", so it rests on 23 of 32 samples. The harness labels
+    its own output a non-citable diagnostic.
+  - Writers-only control: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, main 363cb6fc6dffe079 against both levers
+    c0a3bf2ecc367421, 36 pairs over two sets (logs pt/ab_05xlf_ctl_*.log, pt/ab_05xlf_ctl2_*.log): t1 +0.4% [-0.4, +1.5],
+    t2 -1.5% [-6.0, +3.3], t4 -0.4% [-2.4, +0.9], t8 +0.6% [-0.4, +3.8]. The first set alone read t4 -2.2% [-5.9, -0.2],
+    so it was run again before landing; the second read +0.6% [-2.4, +3.3]
+- Prediction. (a) 1R/1W reads +80% to +130%, kill under +30%: exceeded. Every mt-read row within 2%: held at t1; t4 is
+  too noisy to say. rw_point_rowid (blocking_vs_rusqlite) -10% to -30% time: NOT measured. (b) 300,000 rows up, 10,000
+  rows unchanged: met at t1, the t4 interval includes zero; the 1R/1W gain was not predicted. No kill line was reached.
+- Not as registered: (a)'s yardstick is the base rent of the rebuild, not 2 reads per page, and images of at most 16
+  pages are exempt. Those small images still rebuild after every sibling commit, up to about 0.46 ms per read.
+- (a) had a first version that cleared the rent on every served read. It lost 3.2% on 10,000 rows at t1 (kill line 3%);
+  v2 clears it where the rows are loaded (instructions per read: main 9,160, v1 9,181, v2 9,173).
+- Keepers: `test_mirror_rebuilds_back_off_while_commits_discard_them`,
+  `test_prepared_lookups_see_a_siblings_commits_with_and_without_mirror_rows`,
+  `test_a_read_only_transaction_begins_misses_and_ends_synchronously`. Mutants, each caught: no back-off; back-off never
+  reset; the mirror skipped while its rows are loaded (fails both bd-9l2du tests); read-only begin refused; the missed
+  page left to the async path; the sole-reader exit off (these three fail the new test and the bd_ci4kt oracle). Serving
+  a missed page without the snapshot check fails four older pager tests, not the new one.
+- Next: at 300,000 rows the loss is the pager read itself: begin, descent and commit of one transaction per lookup.
+- Retry condition: none; kept.
+
 ## 2026-12-19 - REJECTED (bd-w4pr1.8 follow-up: a BEGIN keeps its reader slot and adopts a header published while it took it; 2.9 to 5.5 times fewer full refreshes, no measurable throughput at 1, 2, 4 or 8 writers; not landed)
 
 - Target: one-row transactions on separate tables. After the 2026-12-19 bd-w4pr1.8 entry below, 24.6% of BEGINs at 4 writers
