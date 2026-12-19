@@ -94,6 +94,72 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-3gu63: connections of one process learn each other's new WAL frames from memory; frame reads per transaction -48% / -76% / -63% at 2 / 4 / 8 writers; txn/s +2.4% at 4 writers, +5.2% at 8, 1 and 2 writers unchanged; every row still loses to stock 3.54.1 live)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`. Every connection read every sibling's whole frames
+  back from `-wal`, 4,120 bytes each, at BEGIN and before its append, only to learn their page numbers and check them.
+  An AMD IBS profile put 30% of all load-miss latency of the writer threads at 4 writers in that copy.
+- Change: the slot a process already shares per `-wal` path also keeps the last 256 frame headers its appenders wrote, as
+  one unbroken checksum chain in one WAL generation. A sibling takes them from memory only if the generation is its own,
+  the chain value at its own prefix equals its running checksum, and the entry at the shared header's `mxFrame` is a
+  commit marker with the header's checksum. Anything else (a foreign commit, a gap, a reset, a longer range) is read
+  and checked from the file as before. Owner decision 2026-12-15.
+- Files: fsqlite-wal `wal.rs`, `lib.rs`; fsqlite-core `wal_adapter.rs`.
+- Measured (tmpfs, thinkstation1, performance governor, load 6 to 9, stock live in every run, arms alternating; base
+  main's code 8d4d81376 c0a3bf2ecc367421, candidate a814eb430 5b13e3ab931b296a; 36 pairs, 18 in each of two sets):
+
+  | writers | txn/s, paired median | 95% CI | CPU per txn | vs stock, 20,000 rows/thread | vs stock, 2,000 rows/thread |
+  |---|---|---|---|---|---|
+  | 1 | +0.3% | [-1.7, +0.9] | 0.0% | 0.534x -> 0.534x | 0.572x -> 0.570x |
+  | 2 | +0.4% | [-3.3, +3.1] | +2.3% [-2.7, +6.8] | 0.401x -> 0.393x | 0.457x -> 0.466x |
+  | 4 | +2.4% | [+1.3, +6.1] | -0.6% [-5.7, +1.7] | 0.383x -> 0.378x | 0.432x -> 0.450x |
+  | 8 | +5.2% | [+3.8, +7.9] | -1.7% [-3.8, +0.3] | 0.461x -> 0.468x | 0.520x -> 0.568x |
+
+  The second set was run to replicate the first. By set, 4 writers +3.7% then +2.4% (both intervals include zero),
+  8 writers +4.9% (includes zero) then +6.8% [+4.2, +8.7].
+
+  `-wal` frame reads per transaction (kernel tracepoint on pread64, 4 alternating rounds): 1.324 -> 0.692, 1.243 -> 0.295,
+  1.631 -> 0.601 at 2, 4 and 8 writers. strace showed only -21% to -23%: it slows the calls and changes the interleaving,
+  so do not count reads with it.
+- Prediction and kill line: reads -70% was met at 4 writers and missed at 8 (-63%). Throughput missed all three
+  predicted ranges on the median (2 writers +3% to +8%, 4 writers +4% to +10%, 8 writers +6% to +14%). The kill line (4
+  and 8 writers both under +2%, or a clear loss above 2%) was not reached.
+- Refuted: the copies were also meant to evict the connection's own pages from L1, so INSERT's CPU should have fallen by
+  15%. It rose: +10.6% at 4 writers and +7.8% at 8 (8 rounds). BEGIN's CPU at 8 writers fell by 17.2%.
+- Keepers and mutants: adopted frames equal read frames and need the exact chain; the chain keeps the newest frames and
+  restarts at a rewritten tail; a sibling's commit is absorbed unread and a foreign one is still checked. Seven mutants
+  (prefix or terminal checksum skipped, commit marker not required, gap accepted, stale seed after eviction, sharing
+  dropped on either publication route) each fail one of them; the control passes.
+- Next: of the frame reads that remain, most are a writer reading its own rightmost leaf back from the WAL: 0.314 / 0.172 /
+  0.468 per transaction at 2 / 4 / 8 writers. After a commit that landed behind siblings' commits, the next BEGIN evicts
+  every page named since the old baseline, the connection's own included.
+- Retry condition: none, kept.
+
+## 2026-12-19 - REJECTED on its kill line (bd-z9yf7: a group-commit waiter and a contended registry lock spin before they sleep), and the lost wake-up it exposed is FIXED (200 ms stall when a flush ends between a waiter's re-check and its first poll)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 2 to 8 writers. A writer that waits for a sibling's
+  flush sleeps, wakes asupersync's timer thread, and resumes on a cold core.
+- Change (rejected): on a dedicated thread the epoch wait watched its slot, and the registry lock retried, for a short
+  budget before sleeping. Never landed.
+- Measured (tmpfs, thinkstation1, stock 3.54.1 live, base 98b9005e3 0002e7c7b717302f; few runs, enough for the kill line
+  only):
+  - 2 writers, 3 pairs at 500 rows/thread: +0.6%, +3.0%, +4.8% txn/s. The kill line was under +5%.
+  - 8 writers without the fix below: 14,403 / 13,418 / 13,784 against 30,483 / 31,079 / 31,100 txn/s. That was not the
+    spinning: two stage-profile runs of 16,000 commits counted 12 and 14 waits that slept out 200 ms (the base: none),
+    and one iteration here lasts about 130 ms.
+  - 8 writers with the fix (candidate 023ac2329956e3a9, 2 stage-profile pairs at 2000 rows/thread): 32,776 / 32,048 against
+    29,055 / 29,678 txn/s, but COMMIT CPU 141 / 144 against 92 / 89 us per transaction. The kill line was CPU per
+    transaction over +10% at 4 or 8 writers.
+- The bug: `KeyedWaitSlot::wait_for_change_async` re-checked the slot's generation and then polled `notified()` for the
+  first time. A broadcast between the two was lost, and the waiter slept until its 200 ms fallback. Every build since the
+  asynchronous epoch wait had it; spinning made the window easy to hit. The waiter now enables its notification before the
+  re-check. Files: fsqlite-pager `pager.rs`. Keeper:
+  `test_keyed_wait_slot_async_signal_between_recheck_and_first_poll_wakes_promptly` (with the fix taken out it fails, and
+  the five other keyed-wait tests pass). BlackThrush found and reproduced the same race on 2026-12-17 (bd-rll50, KW1).
+- Not measured: how often main's benchmark runs hit the lost wake-up. Two 8-writer runs of the base showed no timeout.
+- Retry condition: spinning that does not raise COMMIT CPU at 8 writers, such as a budget adapted to the measured flush
+  time, measured on a base that has the fix.
+
 ## 2026-12-19 - KEPT (bd-9l2du, bd-05xlf: a reader beside a busy writer stops rebuilding its row mirror, and a point read that misses the cache stays synchronous; 1 reader beside 1 writer 0.24x to 0.85x to 1.96x stock 3.54.1 live in reads/s, point reads of 300,000 rows 0.43x to 0.55x at 1 thread)
 
 - Target: prepared point reads through the pager. (a) Beside a writer each commit threw the rebuilt row mirror away and
