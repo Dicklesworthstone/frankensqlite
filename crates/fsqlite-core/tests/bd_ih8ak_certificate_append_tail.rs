@@ -20,9 +20,21 @@
 //! one record, ending at the WAL's last frame, and the records stay decodable,
 //! in WAL order and without overlap.
 
+use std::sync::{Arc, Barrier};
+
+use asupersync::runtime::RuntimeBuilder;
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
 use fsqlite_wal::parallel_wal::ParallelWalDurableCertificateRecord;
+
+/// Run `future` to completion on a fresh current-thread runtime and return
+/// its output (`run_test` discards it).
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    RuntimeBuilder::current_thread()
+        .build()
+        .expect("build runtime")
+        .block_on(future)
+}
 
 const WAL_HEADER_BYTES: u64 = 32;
 const WAL_FRAME_BYTES: u64 = 24 + 4096;
@@ -173,5 +185,134 @@ fn alternating_writers_append_one_certificate_record_per_growing_commit() {
                 "connection {name} sees every commit's row"
             );
         }
+    });
+}
+
+async fn count_rows(conn: &Connection) -> i64 {
+    let rows = conn.query("SELECT count(*) FROM t").await.expect("count");
+    match rows[0].values() {
+        [SqliteValue::Integer(count)] => *count,
+        other => panic!("expected one integer, got {other:?}"),
+    }
+}
+
+/// bd-dc6a3: a one-row commit beside a sibling connection's open READ
+/// transaction takes the synchronous path, as it does with no sibling at all.
+/// A read-only transaction never commits, so it can neither join nor
+/// interleave the commit. Only that path is record-less after the generation's
+/// first record, so the commit appends no record; and the reader, paused
+/// inside its streaming read, keeps its snapshot. A sibling whose open
+/// transaction can write (an explicit BEGIN, promoted to CONCURRENT) still
+/// sends the commit to the group path, which appends one.
+#[test]
+fn a_one_row_commit_beside_an_open_read_transaction_keeps_the_sync_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("reader.db");
+    let path = path.to_str().expect("utf-8 path").to_owned();
+
+    let reader_open = Arc::new(Barrier::new(2));
+    let writer_done = Arc::new(Barrier::new(2));
+    let reader = {
+        let (path, reader_open, writer_done) = (
+            path.clone(),
+            Arc::clone(&reader_open),
+            Arc::clone(&writer_done),
+        );
+        std::thread::spawn(move || -> Vec<i64> {
+            block_on(async move {
+                // Wait for the writer's setup before opening.
+                reader_open.wait();
+                let conn = open(&path).await;
+                let stmt = conn
+                    .prepare("SELECT id FROM t WHERE id >= ?1 ORDER BY id")
+                    .await
+                    .expect("prepare");
+                let mut seen = Vec::new();
+                stmt.query_with_params_for_each(&[SqliteValue::Integer(1)], |row| {
+                    if seen.is_empty() {
+                        // The read transaction is open: let the writer commit.
+                        reader_open.wait();
+                        writer_done.wait();
+                    }
+                    match row.values() {
+                        [SqliteValue::Integer(id)] => seen.push(*id),
+                        other => panic!("expected an id, got {other:?}"),
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("streaming read");
+                seen
+            })
+        })
+    };
+
+    let seen_by_reader = block_on(async {
+        let w = open(&path).await;
+        w.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        w.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, who TEXT, pad BLOB)")
+            .await
+            .expect("ddl");
+        w.execute("INSERT INTO t(who, pad) VALUES ('w', zeroblob(9000))")
+            .await
+            .expect("growing row");
+        w.execute("INSERT INTO t(who) VALUES ('w')")
+            .await
+            .expect("one row");
+        let alone = assert_ordered_records(&path, "alone").len();
+        assert!(alone >= 1, "the setup commits left records");
+        w.execute("INSERT INTO t(who) VALUES ('w')")
+            .await
+            .expect("one row alone");
+        assert_eq!(
+            assert_ordered_records(&path, "one row alone").len(),
+            alone,
+            "a one-row commit with no sibling takes the record-less sync path"
+        );
+
+        reader_open.wait();
+        reader_open.wait();
+        w.execute("INSERT INTO t(who) VALUES ('beside the reader')")
+            .await
+            .expect("one row beside the open read transaction");
+        assert_eq!(
+            assert_ordered_records(&path, "beside the reader").len(),
+            alone,
+            "bd-dc6a3: a one-row commit beside an open read transaction takes the \
+             record-less sync path"
+        );
+        writer_done.wait();
+        w
+    });
+    let seen = reader.join().expect("reader thread");
+    assert_eq!(
+        seen,
+        vec![1, 2, 3],
+        "the reader's streaming read keeps the snapshot it opened with"
+    );
+
+    block_on(async {
+        let w = seen_by_reader;
+        assert_eq!(count_rows(&w).await, 4);
+        let r = open(&path).await;
+        assert_eq!(count_rows(&r).await, 4, "a fresh read sees the commit");
+
+        // Negative control: an explicit transaction can write, so the commit
+        // beside it is not the sole writer's and goes through the group path.
+        let records = assert_ordered_records(&path, "before the control").len();
+        r.execute("BEGIN").await.expect("begin");
+        assert_eq!(count_rows(&r).await, 4);
+        w.execute("INSERT INTO t(who) VALUES ('beside a writer')")
+            .await
+            .expect("one row beside an open write-capable transaction");
+        assert_eq!(
+            assert_ordered_records(&path, "beside a write-capable transaction").len(),
+            records + 1,
+            "a commit beside an open write-capable transaction takes the group path, \
+             which appends a record"
+        );
+        assert_eq!(count_rows(&r).await, 4, "the open transaction keeps its snapshot");
+        r.execute("COMMIT").await.expect("commit");
+        assert_eq!(count_rows(&r).await, 5);
     });
 }

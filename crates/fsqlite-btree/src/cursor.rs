@@ -746,12 +746,13 @@ pub trait PageWriter: PageReader {
         None
     }
 
-    /// Whether this writer belongs to the sole active same-process transaction
-    /// on its database file.
+    /// Whether this writer belongs to the only write-capable same-process
+    /// transaction on its database file (read-only transactions beside it do
+    /// not count: they never conflict with its pages, bd-dc6a3).
     ///
     /// Conservative default is `false` so multi-writer / mock contexts never
     /// widen write sets onto sibling pages.
-    fn is_sole_transaction(&self) -> bool {
+    fn is_sole_writing_transaction(&self) -> bool {
         false
     }
 
@@ -1103,8 +1104,8 @@ impl<T: TransactionHandle + ?Sized> PageWriter for TransactionPageIo<'_, T> {
         self.txn.pointer_map_page_sizes()
     }
 
-    fn is_sole_transaction(&self) -> bool {
-        self.txn.is_sole_transaction()
+    fn is_sole_writing_transaction(&self) -> bool {
+        self.txn.is_sole_writing_transaction()
     }
 
     fn read_ptrmap_entry<'a>(
@@ -12463,10 +12464,10 @@ impl<P: PageWriter> BtCursor<P> {
                 outcome
             } else if leaf_page_type == cell::BtreePageType::LeafTable {
                 // bd-5qnn4: when a row-growing UPDATE overflows a table leaf
-                // while we are the sole transaction on this database, pack
-                // into an underfull adjacent leaf before splitting 1->2 so
+                // while we are the sole writing transaction on this database,
+                // pack into an underfull adjacent leaf before splitting 1->2 so
                 // left/right leaves do not stay stranded half-empty.
-                let repacked = if allow_sibling_repack && self.pager.is_sole_transaction() {
+                let repacked = if allow_sibling_repack && self.pager.is_sole_writing_transaction() {
                     balance::balance_table_leaf_sibling_repack(
                         cx,
                         &mut self.pager,

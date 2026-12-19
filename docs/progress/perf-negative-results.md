@@ -94,6 +94,38 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-dc6a3: a read-only transaction no longer makes the sole writer a "peer"; a writer beside one in-process reader +46% writes/s (0.24x to 0.34x stock), with reads -30% beside it: total operations are flat; stock 3.54.1 live)
+
+- Target: one writer beside in-process readers (`mt-oltp-bench --seed-rows=5000 --ops-per-thread=5000 --iters=8`,
+  8 ABBA pairs per run, tmpfs). The maintenance gate counted every admitted transaction, so one open autocommit
+  SELECT on a sibling connection sent every one-row commit down the group-commit path.
+- Change: the gate counts `TransactionMode::ReadOnly` transactions separately. The sync-commit gates, the
+  group-commit peer and join checks and the B-tree sibling repack ask `is_sole_writing_transaction`. Recovery's
+  `is_sole_transaction` still counts every admission. Files: fsqlite-pager pager.rs and traits.rs, fsqlite-btree
+  cursor.rs, fsqlite-vdbe engine.rs, fsqlite-core connection.rs.
+- Measured on 2026-12-19, base a3aaafc2 (main's code) vs candidate dbc878b52fc44057, up to 3 rounds per arm. One
+  base 1R/1W round was lost to the bench's own overlap check, which aborts in the stock arm:
+
+  | shape | arm | fsqlite reads/s | fsqlite writes/s | read p50 us | stock reads/s | stock writes/s |
+  |---|---|---|---|---|---|---|
+  | 1R/1W | base (n=2) | 19.5k | 12.2k | 16 | 60k | 51k |
+  | 1R/1W | cand (n=3) | 13.4k | 18.0k | 42 | 61k | 52k |
+  | 4R/1W | base (n=3) | 54.1k | 9.0k | 38 | 336k | 24k |
+  | 4R/1W | cand (n=3) | 52.5k | 10.2k | 44 | 319k | 24k |
+
+- The reads fall because the writer commits more often, not because a read got slower at the same commit rate. Cycle
+  profiles put 67-70% of reader cycles in `refresh_memdb_if_stale`, most of it a full rebuild of the in-memory row
+  mirror after each sibling commit seen. Reader cycles per commit seen fell from 80k to 58k. That cost is the next
+  lever; this change exposes it.
+- Writers only (`mt-mvcc-bench --one-row-per-transaction --separate-tables --threads=1,2,4,8 --rows-per-thread=2000
+  --iters=3`, 15 pairs, arm order swapped in 6 of them, base 988a8356818ca235 vs b0bca0242d50a1fc), paired median
+  with 95% bootstrap CI: t1 -1.4% [-2.6, -0.1], t2 +0.9% [-0.8, +4.5], t4 +2.7% [-1.7, +8.9], t8 +2.9%
+  [-2.3, +5.9]. The kill line was a writers-only row down more than 2%. The t1 cost is small but probably real
+  (14 of 15 pairs negative). A first 3-round look read -3.3% at t4, which the pooled data did not bear out.
+- Keeper: `a_one_row_commit_beside_an_open_read_transaction_keeps_the_sync_path` (bd_ih8ak_certificate_append_tail).
+  Its negative control is an open write-capable transaction, which must still take the group path. A mutant that
+  counts read-only transactions as writers fails it.
+
 ## 2026-12-19 - REJECTED v1 (bd-mh7cs R1-lite: a sync COMMIT beside an open in-process sibling transaction; two writers 17.7k -> 16.8k txn/s, because the sole path still declined at a certificate-identity check for 97% of the commits that reached it)
 
 - Target: two in-process writers, one-row transactions on separate tables (`mt-mvcc-bench --one-row-per-transaction

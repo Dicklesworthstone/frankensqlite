@@ -598,9 +598,10 @@ fn bd_5qnn4_growing_update_leaf_density_stays_near_stock() {
             );
         }
 
-        // Negative control: when another transaction is active on the same
-        // file-backed database (`is_sole_transaction() == false`), growing
-        // updates stay isolated and pass stock integrity_check.
+        // Negative control: when another write-capable transaction (an
+        // explicit BEGIN, promoted to CONCURRENT) is active on the same
+        // file-backed database (`is_sole_writing_transaction() == false`),
+        // growing updates stay isolated and pass stock integrity_check.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("concurrent_grow.db");
         let path_str = path.to_str().unwrap().to_owned();

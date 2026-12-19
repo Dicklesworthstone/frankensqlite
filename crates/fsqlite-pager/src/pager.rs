@@ -8703,6 +8703,10 @@ impl Drop for OrphanedRollbackRecoveryOpenClaim {
 struct PagerMaintenanceState {
     active_openers: usize,
     active_transactions: usize,
+    /// bd-dc6a3: the transactions among `active_transactions` that began
+    /// `ReadOnly`. Such a transaction can never commit, so a writer beside
+    /// any number of them is still this file's only same-process committer.
+    read_only_transactions: usize,
     maintenance_active: bool,
     /// Last exact rollback-recovery owner issued for this file identity.
     /// Zero is reserved for the clean/no-owner atomic representation.
@@ -8789,6 +8793,10 @@ struct PagerMaintenanceLease {
     /// gate fail closed, while a later retry must still know which admission
     /// count to restore after terminal recovery.
     exclusive_upgrade_prior: Option<PagerMaintenanceLeaseKind>,
+    /// bd-dc6a3: this transaction lease is counted in the gate's
+    /// `read_only_transactions`. Set once, when the transaction is assembled
+    /// in `TransactionMode::ReadOnly`; the drop releases it.
+    read_only: bool,
 }
 
 /// Restore an admission lease after a bounded format transition, including
@@ -8949,6 +8957,7 @@ impl PagerMaintenanceGate {
             kind: PagerMaintenanceLeaseKind::Open,
             counted_snapshot: false,
             exclusive_upgrade_prior: None,
+            read_only: false,
         })
     }
 
@@ -9029,6 +9038,7 @@ impl PagerMaintenanceGate {
                 kind: PagerMaintenanceLeaseKind::Open,
                 counted_snapshot: false,
                 exclusive_upgrade_prior: None,
+                read_only: false,
             },
             recovery_claim,
         ))
@@ -9072,6 +9082,7 @@ impl PagerMaintenanceGate {
             kind: PagerMaintenanceLeaseKind::Transaction,
             counted_snapshot: false,
             exclusive_upgrade_prior: None,
+            read_only: false,
         })
     }
 
@@ -9093,6 +9104,7 @@ impl PagerMaintenanceGate {
             kind: PagerMaintenanceLeaseKind::Exclusive,
             counted_snapshot: false,
             exclusive_upgrade_prior: None,
+            read_only: false,
         })
     }
 }
@@ -9123,19 +9135,62 @@ impl PagerMaintenanceLease {
                 .is_sole_owner(PagerMaintenanceLeaseKind::Transaction)
     }
 
-    /// Same-process transactions admitted on this lease's file, this one
-    /// included; 0 for a lease that is not a transaction's (bd-6a8a5). Read
-    /// transactions count too, so a target built from it can only overstate
-    /// who may join a commit; the wait it bounds stops at its budget.
-    fn same_file_transactions(&self) -> usize {
+    /// bd-dc6a3: count this transaction lease among the gate's read-only
+    /// transactions. Called once, when a transaction is assembled in
+    /// `TransactionMode::ReadOnly`, which can never write or commit.
+    fn mark_read_only_transaction(&mut self) {
+        if self.read_only || !matches!(self.kind, PagerMaintenanceLeaseKind::Transaction) {
+            return;
+        }
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.read_only_transactions = state.read_only_transactions.saturating_add(1);
+        self.read_only = true;
+    }
+
+    /// bd-dc6a3: whether this is a write-capable transaction lease and the
+    /// only one on its file in this process, with no opener and no
+    /// maintenance. Read-only transactions do not count: they never commit,
+    /// so no commit of this process can interleave with this one's. A writer
+    /// beside readers keeps the sole-writer commit paths, as a stock SQLite
+    /// writer is unaffected by its readers.
+    fn is_sole_writing_transaction(&self) -> bool {
+        if self.read_only || !matches!(self.kind, PagerMaintenanceLeaseKind::Transaction) {
+            return false;
+        }
+        let state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.maintenance_active
+            && state.active_openers == 0
+            && state
+                .active_transactions
+                .saturating_sub(state.read_only_transactions)
+                == 1
+    }
+
+    /// Same-process write-capable transactions admitted on this lease's file,
+    /// this one included; 0 for a lease that is not a transaction's
+    /// (bd-6a8a5). Read-only transactions never join a commit, so they are
+    /// left out (bd-dc6a3): counting them made a writer beside readers wait
+    /// for joiners that could not come.
+    fn same_file_write_transactions(&self) -> usize {
         if !matches!(self.kind, PagerMaintenanceLeaseKind::Transaction) {
             return 0;
         }
-        self.gate
+        let state = self
+            .gate
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
             .active_transactions
+            .saturating_sub(state.read_only_transactions)
     }
 
     /// Temporarily turn this lease into the sole same-process maintenance
@@ -9203,7 +9258,12 @@ impl PagerMaintenanceLease {
 
         match prior {
             PagerMaintenanceLeaseKind::Open => state.active_openers = 0,
-            PagerMaintenanceLeaseKind::Transaction => state.active_transactions = 0,
+            PagerMaintenanceLeaseKind::Transaction => {
+                // Sole ownership means this lease is the only transaction, so
+                // the only read-only count can be its own.
+                state.active_transactions = 0;
+                state.read_only_transactions = 0;
+            }
             PagerMaintenanceLeaseKind::Exclusive => unreachable!(),
         }
         state.maintenance_active = true;
@@ -9256,6 +9316,9 @@ impl PagerMaintenanceLease {
             }
             PagerMaintenanceLeaseKind::Transaction => {
                 state.active_transactions = state.active_transactions.saturating_add(1);
+                if self.read_only {
+                    state.read_only_transactions = state.read_only_transactions.saturating_add(1);
+                }
             }
             PagerMaintenanceLeaseKind::Exclusive => unreachable!(),
         }
@@ -9310,6 +9373,9 @@ impl Drop for PagerMaintenanceLease {
             }
             PagerMaintenanceLeaseKind::Transaction => {
                 state.active_transactions = state.active_transactions.saturating_sub(1);
+                if self.read_only {
+                    state.read_only_transactions = state.read_only_transactions.saturating_sub(1);
+                }
             }
             PagerMaintenanceLeaseKind::Exclusive => {
                 state.maintenance_active = false;
@@ -21265,6 +21331,11 @@ where
         inner: &PagerInner<V::File>,
         mut state: BegunTransactionState<V::File>,
     ) -> Box<SimpleTransaction<V>> {
+        // bd-dc6a3: every begin path assembles here, and a transaction's mode
+        // is fixed from this point on.
+        if state.mode == TransactionMode::ReadOnly {
+            state.maintenance_lease.mark_read_only_transaction();
+        }
         if recycled
             .as_ref()
             .is_some_and(|tx| tx.can_reuse_for_pager(&self.inner))
@@ -33248,26 +33319,27 @@ where
 
     /// Whether another same-process transaction on this file could join a
     /// group commit this transaction flushes. False only when this
-    /// transaction's lease is the file's sole admission; without a lease the
+    /// transaction's lease is the file's only write-capable admission
+    /// (read-only transactions never commit, bd-dc6a3); without a lease the
     /// answer stays the conservative `true`.
     fn group_commit_peers_may_arrive(&self) -> bool {
         !self
             .maintenance_lease
             .as_ref()
-            .is_some_and(PagerMaintenanceLease::is_sole_transaction)
+            .is_some_and(PagerMaintenanceLease::is_sole_writing_transaction)
     }
 
     /// How many batches a commit-sync epoch this transaction joins can hope
-    /// to hold: the same-process transactions on its file, this one included.
-    /// Zero when the commit does not sync (nothing to share) or the
-    /// transaction holds no lease (bd-6a8a5).
+    /// to hold: the same-process write-capable transactions on its file, this
+    /// one included. Zero when the commit does not sync (nothing to share) or
+    /// the transaction holds no lease (bd-6a8a5).
     fn group_commit_durable_join_target(&self, sync_policy: WalCommitSyncPolicy) -> usize {
         if !sync_policy.should_sync_on_commit() {
             return 0;
         }
         self.maintenance_lease
             .as_ref()
-            .map_or(0, PagerMaintenanceLease::same_file_transactions)
+            .map_or(0, PagerMaintenanceLease::same_file_write_transactions)
     }
 
     fn publish_committed_state(&self, cx: &Cx, update: PublishedPagerUpdate) {
@@ -43929,10 +44001,10 @@ where
         Some((usable_size, full_page_size))
     }
 
-    fn is_sole_transaction(&self) -> bool {
+    fn is_sole_writing_transaction(&self) -> bool {
         self.maintenance_lease
             .as_ref()
-            .is_some_and(PagerMaintenanceLease::is_sole_transaction)
+            .is_some_and(PagerMaintenanceLease::is_sole_writing_transaction)
     }
 
     /// bd-emim5 (b) step 1: `allocate_page` pushes a page it takes from end of
@@ -71327,16 +71399,82 @@ mod tests {
     fn test_maintenance_lease_same_file_transactions_counts_the_gates_transactions() {
         let gate = Arc::new(PagerMaintenanceGate::default());
         let txn = gate.enter_transaction().unwrap();
-        assert_eq!(txn.same_file_transactions(), 1);
+        assert_eq!(txn.same_file_write_transactions(), 1);
         let peer = gate.enter_transaction().unwrap();
         let other_gate = Arc::new(PagerMaintenanceGate::default());
         let other = other_gate.enter_transaction().unwrap();
-        assert_eq!(txn.same_file_transactions(), 2);
-        assert_eq!(other.same_file_transactions(), 1);
+        assert_eq!(txn.same_file_write_transactions(), 2);
+        assert_eq!(other.same_file_write_transactions(), 1);
         drop(peer);
-        assert_eq!(txn.same_file_transactions(), 1);
+        assert_eq!(txn.same_file_write_transactions(), 1);
         let opener = gate.enter_open().unwrap();
-        assert_eq!(opener.same_file_transactions(), 0);
+        assert_eq!(opener.same_file_write_transactions(), 0);
+    }
+
+    /// bd-dc6a3: read-only transactions never commit, so a writer beside any
+    /// number of them is still the sole writing transaction, and they are not
+    /// counted as joiners. A second writer, or an opener, still is a peer.
+    #[test]
+    fn test_maintenance_lease_read_only_transactions_do_not_make_a_writer_a_peer() {
+        let gate = Arc::new(PagerMaintenanceGate::default());
+        let writer = gate.enter_transaction().unwrap();
+        assert!(writer.is_sole_writing_transaction());
+
+        let mut reader = gate.enter_transaction().unwrap();
+        assert!(
+            !writer.is_sole_writing_transaction(),
+            "an unmarked transaction may write"
+        );
+        reader.mark_read_only_transaction();
+        reader.mark_read_only_transaction();
+        assert!(
+            writer.is_sole_writing_transaction(),
+            "a read-only transaction never commits"
+        );
+        assert!(
+            !reader.is_sole_writing_transaction(),
+            "a read-only transaction is never the sole writer"
+        );
+        assert!(
+            !writer.is_sole_transaction(),
+            "recovery still counts every transaction"
+        );
+        assert_eq!(writer.same_file_write_transactions(), 1);
+
+        let mut second_reader = gate.enter_transaction().unwrap();
+        second_reader.mark_read_only_transaction();
+        assert!(writer.is_sole_writing_transaction());
+        assert_eq!(writer.same_file_write_transactions(), 1);
+
+        let peer_writer = gate.enter_transaction().unwrap();
+        assert!(
+            !writer.is_sole_writing_transaction(),
+            "a second writer can commit"
+        );
+        assert_eq!(writer.same_file_write_transactions(), 2);
+        drop(peer_writer);
+        assert!(writer.is_sole_writing_transaction());
+
+        let opener = gate.enter_open().unwrap();
+        assert!(
+            !writer.is_sole_writing_transaction(),
+            "an opener can begin a writing transaction"
+        );
+        drop(opener);
+
+        drop(reader);
+        drop(second_reader);
+        assert!(writer.is_sole_writing_transaction());
+        assert!(writer.is_sole_transaction());
+        drop(writer);
+
+        // The read-only count left with its leases: a fresh writer beside a
+        // fresh unmarked transaction is not sole.
+        let writer = gate.enter_transaction().unwrap();
+        let unmarked = gate.enter_transaction().unwrap();
+        assert!(!writer.is_sole_writing_transaction());
+        drop(unmarked);
+        assert!(writer.is_sole_writing_transaction());
     }
 
     /// bd-w4pr1.7: only a transaction lease with no other transaction, opener

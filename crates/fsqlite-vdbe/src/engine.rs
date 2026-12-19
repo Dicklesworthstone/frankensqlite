@@ -7447,8 +7447,8 @@ impl PageWriter for SharedTxnPageIo {
         self.inner.txn.borrow().pointer_map_page_sizes()
     }
 
-    fn is_sole_transaction(&self) -> bool {
-        self.inner.txn.borrow().is_sole_transaction()
+    fn is_sole_writing_transaction(&self) -> bool {
+        self.inner.txn.borrow().is_sole_writing_transaction()
     }
 
     #[allow(clippy::await_holding_lock)]

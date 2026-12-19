@@ -2139,12 +2139,14 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         None
     }
 
-    /// Whether this transaction is the sole active same-process admission on
-    /// its database file (no other transaction, opener, or maintenance active).
+    /// Whether this transaction is the only write-capable same-process
+    /// admission on its database file: no other transaction that can write,
+    /// no opener, no maintenance. Read-only transactions beside it do not
+    /// count, since they never commit (bd-dc6a3).
     ///
     /// Conservative default is `false` so test/mock transactions never widen
     /// structural write sets onto sibling pages when peers might exist.
-    fn is_sole_transaction(&self) -> bool {
+    fn is_sole_writing_transaction(&self) -> bool {
         false
     }
 
@@ -3441,8 +3443,8 @@ impl TransactionHandle for TransactionKind {
         dispatch_transaction_kind!(self, txn => txn.pointer_map_page_sizes())
     }
 
-    fn is_sole_transaction(&self) -> bool {
-        dispatch_transaction_kind!(self, txn => txn.is_sole_transaction())
+    fn is_sole_writing_transaction(&self) -> bool {
+        dispatch_transaction_kind!(self, txn => txn.is_sole_writing_transaction())
     }
 
     fn allocated_page_is_private_eof(&self, page_no: PageNumber) -> bool {
