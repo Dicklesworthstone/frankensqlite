@@ -109,8 +109,8 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
     CPU 65.8 to 59.6 us/txn; t4 +0.8% [-5.9, +6.1], 0.34x to 0.33x; t8 -0.2% [-3.4, +4.8], 0.42x to 0.43x
   - 2000 rows per thread (12 pairs): t1 +4.6% [+3.3, +6.3], 0.54x to 0.57x; t2 +3.2% [-6.3, +10.7], 0.39x to 0.40x;
     t4 -3.4% [-4.4, +2.0], 0.38x to 0.39x; t8 -0.7% [-2.0, +1.7], 0.53x to 0.50x
-  - Syscalls per transaction (strace, 1000 rows per thread): `statx` on `-shm` 1.03 to 0 at one writer and 1.61 to 0 at
-    four; total 11.4 to 10.7 at one writer.
+  - Syscalls per transaction (strace, 1000 rows per thread): `statx` on `-shm` 1.03 to 0.03 at one writer and 1.61 to
+    0.13 at four; total 11.4 to 10.7 at one writer and 30.0 to 28.1 at four.
 - Prediction (1 writer -1.0 statx and +4% to +9%, 2, 4 and 8 writers 0 to +4%): 1 writer inside its band, 2 writers above
   it on the long WAL, 4 and 8 undecided. Kill line (1 writer under +2%, or a loss past 2% with its CI clear of zero): not
   reached. The t4 row at 2000 rows is the one to watch: -3.4%, with zero inside its interval.
