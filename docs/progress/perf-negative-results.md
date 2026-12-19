@@ -94,6 +94,29 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - REJECTED v1 (bd-mh7cs R1-lite: a sync COMMIT beside an open in-process sibling transaction; two writers 17.7k -> 16.8k txn/s, because the sole path still declined at a certificate-identity check for 97% of the commits that reached it)
+
+- Target: two in-process writers, one-row transactions on separate tables (`mt-mvcc-bench --one-row-per-transaction
+  --separate-tables --threads=2 --rows-per-thread=4000 --stage-profile`, tmpfs). Every COMMIT beside an open
+  sibling transaction takes `commit_wal_group_commit_with_snapshot` (`group_commit_peers_may_arrive`): 72-86 us of
+  commit CPU per transaction, against 16-17 us with one writer.
+- Change tried (clone frankensqlite-jo, commit d2e1bd87a, not landed): `try_commit_wal_sole_writer_sync` stops
+  refusing on `group_commit_peers_may_arrive` when the commit does not sync. It seeds its floor from the
+  process-shared floor (`queue.published_db_size_floor`, under the bd-n38h3 header rule) and publishes its own floor
+  to the queue after the flush.
+- Measured on 2026-12-19 03:28Z: base 0002e7c7b717302f vs candidate fcb3a334ab6c4c63, 3 interleaved rounds, stock
+  3.54.1 live in each. fsqlite txn/s: base 17,664 / 17,748 / 17,762, candidate 17,429 / 16,797 / 16,163 (-5%).
+  Commit us per transaction: base 82.3 / 80.9 / 81.5, candidate 82.8 / 86.2 / 89.6. Stock: 81.5k-91.4k txn/s.
+- Why: diagnostic counters (local commit aea51f5ae, never pushed) show that 2,852 commits reached the sole path's
+  `combiner.is_last_published_certificate(remembered_cert)` check and only 88 passed it. The check compares `Arc`
+  identity, but `PendingGroupCommitPublication::certificate()` returns `Arc::new(receipt.certificate.clone())` in
+  its receipt branch. A floor seeded from a group flush therefore never matches, and each declined attempt is pure
+  overhead on top of the group path that follows.
+- Kept for v2 (no-discard): d2e1bd87a and its keepers 52d289fe6 in frankensqlite-jo.
+- Retry condition: make the last-published certificate comparable (keep the `Arc` the combiner published, or
+  compare by value), then re-measure t2. Re-measure after bd-dc6a3 as well, since readers no longer count as peers
+  there.
+
 ## 2026-12-18 - KEPT (bd-r919y: a single commit after its generation's record writes no -wal-cert record; the -shm notUsed0 word carries an fsqlite commit witness; 1 writer +17-19% txn/s (0.48x to 0.57-0.59x stock); stock 3.54.1 live in every run)
 
 - Target: the sole sync commit path (`try_commit_wal_sole_writer_sync`, pager.rs). Every one-row autocommit appended
