@@ -225,8 +225,9 @@ use fsqlite_pager::{
 use fsqlite_pager::{
     ActivePageCipher, CheckpointMode, JournalMode, PageCacheMetricsSnapshot, PageCachePageSnapshot,
     PageCipherSlot, PagerCommitProfileSnapshot, PagerCommitState, PagerPublishedSnapshot,
-    ReconfigureEmptyPageSizeOutcome, RollbackCleanup, SimplePager, TransactionKind,
-    WalCommitSyncPolicy, page_buffer_pool_metrics_snapshot, pager_commit_profile_snapshot,
+    ReconfigureEmptyPageSizeOutcome, RollbackCleanup, SimplePager, SyncBeginSnapshot,
+    TransactionKind, WalCommitSyncPolicy, page_buffer_pool_metrics_snapshot,
+    pager_commit_profile_snapshot,
     reset_page_buffer_pool_metrics, reset_pager_commit_profile,
 };
 use fsqlite_parser::lexer::Lexer;
@@ -6153,11 +6154,13 @@ impl PagerBackend {
     /// Attempt to begin a steady-state file-backed WAL concurrent transaction
     /// synchronously, reusing a clean finished shell when available (`bd-ih8ak`
     /// Lever 5 v7). Restores any compatible shell to `recycled` on `None` or `Err`.
+    /// `snapshot` says whether it may bind past what this pager has published.
     fn try_begin_reusing_sync(
         &self,
         cx: &Cx,
         mode: TransactionMode,
         recycled: &mut Option<TransactionKind>,
+        snapshot: SyncBeginSnapshot,
     ) -> Option<Result<TransactionKind>> {
         match self {
             Self::Memory(_) => None,
@@ -6170,7 +6173,7 @@ impl PagerBackend {
                         None
                     }
                 };
-                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell) {
+                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell, snapshot) {
                     Some(Ok(tx)) => Some(Ok(TransactionKind::IoUring(tx))),
                     Some(Err(err)) => {
                         if let Some(tx) = shell {
@@ -6195,7 +6198,7 @@ impl PagerBackend {
                         None
                     }
                 };
-                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell) {
+                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell, snapshot) {
                     Some(Ok(tx)) => Some(Ok(TransactionKind::Unix(tx))),
                     Some(Err(err)) => {
                         if let Some(tx) = shell {
@@ -6220,7 +6223,7 @@ impl PagerBackend {
                         None
                     }
                 };
-                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell) {
+                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell, snapshot) {
                     Some(Ok(tx)) => Some(Ok(TransactionKind::Windows(tx))),
                     Some(Err(err)) => {
                         if let Some(tx) = shell {
@@ -36344,7 +36347,15 @@ impl Connection {
         // `BusyRecovery` vs plain `Busy` so an exhausted retry can surface that
         // identity (extended code SQLITE_BUSY_RECOVERY = 261) instead of
         // collapsing every exhaustion to plain `Busy` (5).
-        let first_attempt = match pager.try_begin_reusing_sync(cx, mode, &mut recycled) {
+        // Callers take the snapshot from the transaction returned here, so it
+        // may bind commits published since (bd-w4pr1.8), as the awaited begin
+        // does.
+        let first_attempt = match pager.try_begin_reusing_sync(
+            cx,
+            mode,
+            &mut recycled,
+            SyncBeginSnapshot::Latest,
+        ) {
             Some(result) => result,
             None => pager.begin_reusing(cx, mode, &mut recycled).await,
         };
@@ -39530,6 +39541,8 @@ impl Connection {
         }
 
         // Both callers hold the statement's busy budget through any handoff.
+        // The mirror and the append hint below are as of `pub_seq`, so the
+        // pager transaction must bind exactly that.
         let op_cx = self.op_cx_after_background_status();
         self.concurrent_begin_write_generation
             .set(self.concurrent_write_generation.load(AtomicOrdering::Acquire));
@@ -39539,6 +39552,7 @@ impl Connection {
             &op_cx,
             TransactionMode::Concurrent,
             &mut recycled,
+            SyncBeginSnapshot::Published,
         ) {
             Some(Ok(txn)) => {
                 if let Some(leftover) = recycled {
@@ -39955,10 +39969,13 @@ impl Connection {
         let _busy_budget_scope = self.arm_busy_budget_scope();
         let op_cx = self.op_cx_after_background_status();
         let mut recycled = self.recycled_txn.borrow_mut().take();
+        // The session above is registered at `pub_seq`, so the pager
+        // transaction must bind exactly that.
         let mut txn = match self.pager.try_begin_reusing_sync(
             &op_cx,
             TransactionMode::Concurrent,
             &mut recycled,
+            SyncBeginSnapshot::Published,
         ) {
             Some(Ok(txn)) => {
                 if let Some(leftover) = recycled {

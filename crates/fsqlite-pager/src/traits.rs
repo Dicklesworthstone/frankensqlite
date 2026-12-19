@@ -506,6 +506,30 @@ pub trait WalBackend: Send + Sync {
         Err(binding)
     }
 
+    /// Catch this backend up with the commits published past it, without
+    /// suspending, for a begin that holds a reader claim at `header`.
+    ///
+    /// `from_frame` is the `mxFrame` at which the pager's committed state was
+    /// last complete. On success the next [`Self::try_begin_native_read_sync`]
+    /// at `header` needs no further read, `pages` names the page of every
+    /// frame past `from_frame`, and the result is the commit sequence visible
+    /// at `header`. Each frame not yet held is read from the WAL and checked
+    /// as a refresh checks it.
+    ///
+    /// `None` is not an error: the commit sequence is not known without
+    /// reading the certificate sidecar, the range is too long, or something
+    /// did not check. The asynchronous begin then finds out which, and
+    /// `pages` must not be used.
+    fn try_follow_published_commits_sync(
+        &mut self,
+        _cx: &Cx,
+        _header: fsqlite_wal::wal_index::WalIndexHdr,
+        _from_frame: u32,
+        _pages: &mut smallvec::SmallVec<[PageNumber; 16]>,
+    ) -> Option<CommitSeq> {
+        None
+    }
+
     /// The identity of the file at the pager's `<database path>-wal` as the
     /// pager stated it during the begin now in progress, for the next
     /// [`Self::begin_native_read`] to use instead of stating the path again

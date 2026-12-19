@@ -11099,10 +11099,15 @@ pub(crate) struct PagerInner<F: VfsFile> {
     /// only refuse durable-origin pops.
     durable_freelist_view: HashSet<u32>,
     /// The commit clock alone cannot vouch for the cached allocator metadata
-    /// after an own commit jumped over a peer, or before a writable WAL open
-    /// has loaded the freelist through a pinned snapshot. Clear only after
-    /// the entire committed-state refresh succeeds.
+    /// before a writable WAL open has loaded the freelist through a pinned
+    /// snapshot. Clear only after the entire committed-state refresh succeeds.
     committed_metadata_needs_refresh: bool,
+    /// bd-iay3d: an own commit jumped over peer commits, so the commit clock
+    /// cannot vouch for the cached allocator metadata either. Unlike the flag
+    /// above, `wal_refresh_signature` still says where the state was last
+    /// complete, so a begin that finds that no frame since touched the
+    /// metadata may clear this one too (bd-w4pr1.8).
+    own_commit_jumped_peers: bool,
     /// Identity-wide image generation this handle last adopted.
     image_generation: u64,
     /// GH#410: the durable page-1 freelist metadata names more entries than
@@ -11502,7 +11507,7 @@ struct VisibleCommitProbe {
     wal_visible_commit_count: u64,
     native_db_size: Option<u32>,
     disk_header_requests_wal: bool,
-    /// When `committed_metadata_needs_refresh` already guarantees a full page-1
+    /// When `committed_metadata_may_be_behind` already guarantees a full page-1
     /// read and the WAL has no visible frames, read page 1 once here and reuse
     /// its first 100 bytes as the base header (`bd-w4pr1.13.10`).
     preloaded_page1: Option<Vec<u8>>,
@@ -13484,13 +13489,13 @@ impl<F: VfsFile> PagerInner<F> {
                 None,
             )
         } else {
-            // When `committed_metadata_needs_refresh` already forces a full
-            // page-1 refresh and the WAL has no visible frames (e.g. cold open
-            // of a cleanly closed WAL database), read page 1 once and extract
-            // its 100-byte header instead of issuing pread(100) + pread(4096)
-            // back to back (`bd-w4pr1.13.10`).
+            // When a full page-1 refresh is already certain
+            // (`committed_metadata_may_be_behind`) and the WAL has no visible
+            // frames (e.g. cold open of a cleanly closed WAL database), read
+            // page 1 once and extract its 100-byte header instead of issuing
+            // pread(100) + pread(4096) back to back (`bd-w4pr1.13.10`).
             let page_size = self.page_size.as_usize();
-            let (base_header_bytes, preloaded_page1) = if self.committed_metadata_needs_refresh
+            let (base_header_bytes, preloaded_page1) = if self.committed_metadata_may_be_behind()
                 && self.journal_mode == JournalMode::Wal
                 && physical_wal_visible_commit_count == 0
                 && !self.serves_zero_length_main_file(file_size)
@@ -13671,8 +13676,42 @@ impl<F: VfsFile> PagerInner<F> {
                 commit_seq = self.commit_seq.get(),
                 "own WAL commit jumped past peer commits"
             );
-            self.committed_metadata_needs_refresh = true;
+            self.own_commit_jumped_peers = true;
         }
+    }
+
+    /// Whether the freelist and the other committed metadata held here may be
+    /// older than `commit_seq`.
+    const fn committed_metadata_may_be_behind(&self) -> bool {
+        self.committed_metadata_needs_refresh || self.own_commit_jumped_peers
+    }
+
+    /// Whether a begin bound at `header` can bring this pager there by
+    /// following the commits published since `complete`, the header its
+    /// committed state was last complete at (bd-w4pr1.8): same WAL
+    /// generation, same database size, and nothing else outstanding.
+    ///
+    /// The frames themselves decide the rest. The freelist and every other
+    /// cached field come from page 1, so they still hold while no frame since
+    /// `complete` wrote it; the begin declines when one did. An unchanged size
+    /// keeps the volatile freelist entries, which lie above it, out of the
+    /// committed image (bd-ivhow).
+    fn may_follow_published_commits(
+        &self,
+        complete: &fsqlite_wal::wal_index::WalIndexHdr,
+        header: &fsqlite_wal::wal_index::WalIndexHdr,
+    ) -> bool {
+        if self.committed_metadata_needs_refresh
+            || self.image_replaced_by_peer()
+            || self.db_size != complete.n_page
+        {
+            return false;
+        }
+        header.a_salt == complete.a_salt
+            && header.sz_page == complete.sz_page
+            && header.big_end_cksum == complete.big_end_cksum
+            && header.mx_frame > complete.mx_frame
+            && header.n_page == complete.n_page
     }
 
     /// Catch this pager up to an already-certified WAL group horizon without
@@ -13786,7 +13825,7 @@ impl<F: VfsFile> PagerInner<F> {
             && probe.visible_commit_seq == self.commit_seq
             && probe.file_size == self.committed_db_file_size_bytes
             && !probe.durable_identity_changed
-            && !self.committed_metadata_needs_refresh
+            && !self.committed_metadata_may_be_behind()
             && !image_replaced
         {
             // Nothing was committed since this pager's view, so its extent is
@@ -14040,6 +14079,7 @@ impl<F: VfsFile> PagerInner<F> {
         self.committed_db_file_size_bytes = probe.file_size;
         self.committed_db_change_counter = probe.db_change_counter;
         self.committed_metadata_needs_refresh = false;
+        self.own_commit_jumped_peers = false;
         let generation_moved = self.committed_wal_generation != probe.wal_generation;
         self.committed_wal_generation = probe.wal_generation;
         if generation_moved {
@@ -17877,6 +17917,18 @@ pub fn pre_gate_db_size_reads_total() -> u64 {
     PRE_GATE_DB_SIZE_READS.load(AtomicOrdering::Relaxed)
 }
 
+/// bd-w4pr1.8: transaction begins that re-derived the whole committed state,
+/// process-wide (a test vacuity count; one relaxed add per such begin).
+static FULL_BEGIN_REFRESHES: AtomicU64 = AtomicU64::new(0);
+
+/// The number of transaction begins of this process that re-derived the whole
+/// committed state (page cache, page 1, freelist) instead of following the
+/// commits published since (bd-w4pr1.8).
+#[must_use]
+pub fn full_begin_refreshes_total() -> u64 {
+    FULL_BEGIN_REFRESHES.load(AtomicOrdering::Relaxed)
+}
+
 /// Page-1 header bytes a growing commit sets itself: the change counter and
 /// page count (24..32), the freelist head and count (32..40, promoted to the
 /// durable header for every batch without a freelist publication), and
@@ -21409,6 +21461,19 @@ fn bootstrap_header_from_stale_main_file(
     }
 }
 
+/// Which committed state [`SimplePager::try_begin_boxed_reusing_sync`] may
+/// bind (bd-w4pr1.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncBeginSnapshot {
+    /// Only the one this pager has already published. For a caller that
+    /// derived state from it before beginning, such as its MVCC snapshot or
+    /// an append hint.
+    Published,
+    /// The latest one, also when other connections committed since. For a
+    /// caller that takes its snapshot from the transaction it gets.
+    Latest,
+}
+
 struct BegunTransactionState<F> {
     #[cfg(all(feature = "native", any(unix, windows)))]
     path_proof: Option<TransactionPathProof>,
@@ -21623,15 +21688,23 @@ where
     /// (`statx(-shm)`), read-mark slot acquisition (`fcntl(-shm)`), header
     /// revalidation, and `wal.try_begin_native_read_sync` steps as
     /// [`Self::begin_boxed_reusing`]. Returns `None` with zero retained lock or
-    /// state mutation whenever the shared WAL header changed, a lock is
-    /// contended, recovery/refresh is needed, or any precondition is unmet so
-    /// the caller falls back cleanly to [`Self::begin_boxed_reusing`].
+    /// state mutation whenever a lock is contended, recovery/refresh is needed,
+    /// or any precondition is unmet so the caller falls back cleanly to
+    /// [`Self::begin_boxed_reusing`].
+    ///
+    /// When other connections committed since this pager's state was last
+    /// complete, [`SyncBeginSnapshot::Published`] declines, and
+    /// [`SyncBeginSnapshot::Latest`] follows those commits (bd-w4pr1.8): the
+    /// backend checks their frames, and only the pages they name leave the
+    /// cache. It declines too when one of them wrote page 1 or changed the
+    /// database size, or the WAL began a new generation.
     #[allow(clippy::too_many_lines)]
     pub fn try_begin_boxed_reusing_sync(
         &self,
         cx: &Cx,
         mode: TransactionMode,
         recycled: &mut Option<Box<SimpleTransaction<V>>>,
+        snapshot: SyncBeginSnapshot,
     ) -> Option<Result<Box<SimpleTransaction<V>>>> {
         use fsqlite_vfs::shm::{
             SHM_READ_MARK_OFFSET, SQLITE_SHM_LOCK, SQLITE_SHM_SHARED, WAL_NREADER,
@@ -21684,7 +21757,12 @@ where
             return None;
         }
         let prev_sig = inner.wal_refresh_signature?;
-        if inner.commit_seq != prev_sig.commit_seq {
+        // An own commit that jumped over sibling commits leaves the signature
+        // at the last complete state, behind `commit_seq`.
+        let state_is_complete = inner.commit_seq == prev_sig.commit_seq;
+        if !state_is_complete
+            && (snapshot == SyncBeginSnapshot::Published || inner.commit_seq < prev_sig.commit_seq)
+        {
             return None;
         }
         let published_snapshot = self.published.snapshot();
@@ -21709,11 +21787,12 @@ where
             GroupCommitLogicalExitClaim::try_register(&self.group_commit_queue, handle_key)?;
         // bd-todm5 (owner decision 2026-12-16): the pathnames are probed only
         // on a signal. This begin binds only while the shared WAL-index header
-        // is still exactly `prev_sig`'s (checked below under the snapshot
-        // lock), and every signature carries a `-wal` identity that a full
-        // begin or refresh probed, together with the database path, in that
-        // same WAL generation: an own flush carries it forward only within the
-        // salts it was probed at. No generation changed since that probe, so
+        // is still exactly `prev_sig`'s, or a later one of the same WAL
+        // generation (checked below under the snapshot lock), and every
+        // signature carries a `-wal` identity that a full begin or refresh
+        // probed, together with the database path, in that same generation:
+        // an own flush or a begin that follows commits carries it forward only
+        // within the salts it was probed at. No generation changed, so
         // neither path is probed again, as stock never probes them. A
         // provisional binding still probes: GH#416's adoption needs it.
         #[cfg(all(feature = "native", any(unix, windows)))]
@@ -21751,7 +21830,7 @@ where
         };
 
         let cleanup_cx = cx.clone().without_busy_wait_budget();
-        let (region, header, header_bytes, slot, read_mark, claim) = {
+        let (region, header, header_bytes, follows_commits, slot, read_mark, claim) = {
             let Ok(mut file) = inner.db_file.try_write() else {
                 return None;
             };
@@ -21798,7 +21877,11 @@ where
                 rollback_snapshot(&mut file, None);
                 return None;
             };
-            if header != prev_sig.shm_header {
+            let follows_commits = !state_is_complete || header != prev_sig.shm_header;
+            if follows_commits
+                && (snapshot == SyncBeginSnapshot::Published
+                    || !inner.may_follow_published_commits(&prev_sig.shm_header, &header))
+            {
                 rollback_snapshot(&mut file, None);
                 return None;
             }
@@ -21909,7 +21992,7 @@ where
                 });
             }
             let claim = active_claim?;
-            (region, header, header_bytes, slot, selected_mark, claim)
+            (region, header, header_bytes, follows_commits, slot, selected_mark, claim)
         };
 
         let release_acquired_claim = |inner: &PagerInner<V::File>, claim: PendingExternalUnlockTarget| {
@@ -21944,6 +22027,8 @@ where
             boundary,
         };
 
+        let mut followed_pages = SmallVec::<[PageNumber; 16]>::new();
+        let mut followed_commit_seq = None;
         let (wal_conflict_snapshot, wal_snapshot_page_index) = {
             let Ok(mut wal) = backend.try_write() else {
                 release_acquired_claim(&inner, claim);
@@ -21956,6 +22041,23 @@ where
                 drop(wal);
                 release_acquired_claim(&inner, claim);
                 return None;
+            }
+            if follows_commits {
+                followed_commit_seq = wal
+                    .try_follow_published_commits_sync(
+                        cx,
+                        header,
+                        prev_sig.shm_header.mx_frame,
+                        &mut followed_pages,
+                    )
+                    .filter(|&commit_seq| {
+                        commit_seq >= inner.commit_seq && !followed_pages.contains(&PageNumber::ONE)
+                    });
+                if followed_commit_seq.is_none() {
+                    drop(wal);
+                    release_acquired_claim(&inner, claim);
+                    return None;
+                }
             }
             wal.note_begin_wal_path_identity(wal_identity);
             let outcome = match wal.try_begin_native_read_sync(cx, binding.clone()) {
@@ -22004,6 +22106,18 @@ where
             region_zero: Some(region),
             begin_snapshot: None,
         }));
+        if let Some(commit_seq) = followed_commit_seq {
+            self.adopt_followed_commits(
+                cx,
+                &mut inner,
+                WalRefreshSignature {
+                    shm_header: header,
+                    wal_identity: prev_sig.wal_identity,
+                    commit_seq,
+                },
+                &followed_pages,
+            );
+        }
         inner.active_transactions = 1;
         inner.shared_allocator_window = false;
         // bd-63bdn: this path binds the snapshot without a BeginAdmission, so
@@ -22039,6 +22153,41 @@ where
             },
         );
         Some(Ok(tx))
+    }
+
+    /// Bring this pager to the commits a begin just bound by following them
+    /// (bd-w4pr1.8; see [`PagerInner::may_follow_published_commits`]).
+    ///
+    /// None of their frames wrote page 1 and the size is unchanged, so the
+    /// freelist and the header fields held here are still the committed ones.
+    /// A page they did write is read from the WAL while that holds its frame;
+    /// its cached image goes, so that the cache holds none older than the
+    /// commits adopted here, and [`Self::page_image_epoch`] moves.
+    fn adopt_followed_commits(
+        &self,
+        cx: &Cx,
+        inner: &mut PagerInner<V::File>,
+        signature: WalRefreshSignature,
+        pages: &[PageNumber],
+    ) {
+        self.cache.evict_changed(pages);
+        let advanced = signature.commit_seq > inner.commit_seq;
+        inner.record_local_wal_commit_at(signature.commit_seq);
+        inner.own_commit_jumped_peers = false;
+        inner.wal_refresh_signature = Some(signature);
+        if advanced {
+            self.published.publish_clear_if(
+                cx,
+                PublishedPagerUpdate {
+                    visible_commit_seq: inner.commit_seq,
+                    db_size: inner.db_size,
+                    journal_mode: inner.journal_mode,
+                    freelist_count: inner.freelist.len(),
+                    checkpoint_active: inner.checkpoint_active,
+                },
+                true,
+            );
+        }
     }
 
     /// Begin a boxed transaction, reusing a clean finished shell from the same
@@ -25935,6 +26084,7 @@ where
                 page_cache_invalidated: false,
             });
         }
+        FULL_BEGIN_REFRESHES.fetch_add(1, AtomicOrdering::Relaxed);
         if let Some(reader) = external_lock.native_reader.as_mut() {
             reader.begin_snapshot = None;
         }
@@ -28842,6 +28992,7 @@ where
                 access_mode: PagerAccessMode::Writable,
                 durable_freelist_view: freelist.iter().map(|page| page.get()).collect(),
                 committed_metadata_needs_refresh: defer_wal_freelist,
+                own_commit_jumped_peers: false,
                 freelist,
                 abandoned_eof_reservations: Vec::new(),
                 // GH#410: the durable chain named entries this load could not
@@ -29412,6 +29563,7 @@ where
                     .map(|page: &PageNumber| page.get())
                     .collect(),
                 committed_metadata_needs_refresh: false,
+                own_commit_jumped_peers: false,
                 freelist,
                 abandoned_eof_reservations: Vec::new(),
                 freelist_repair_pending: false,
@@ -29833,6 +29985,7 @@ where
             inner.durable_freelist_view = freelist.iter().map(|page| page.get()).collect();
             inner.freelist = freelist;
             inner.committed_metadata_needs_refresh = defer_wal_freelist;
+            inner.own_commit_jumped_peers = false;
             inner.wal_refresh_signature = None;
             inner.freelist_repair_pending = dropped > 0;
             inner.freelist_repair_dropped = dropped;
@@ -89608,7 +89761,12 @@ mod tests {
             // cleanly (`None`) without mutating transaction state.
             assert!(
                 pager
-                    .try_begin_boxed_reusing_sync(&cx, TransactionMode::Concurrent, &mut shell)
+                    .try_begin_boxed_reusing_sync(
+                        &cx,
+                        TransactionMode::Concurrent,
+                        &mut shell,
+                        SyncBeginSnapshot::Latest,
+                    )
                     .is_none(),
                 "MemoryVfs must decline file-backed WAL sync begin"
             );

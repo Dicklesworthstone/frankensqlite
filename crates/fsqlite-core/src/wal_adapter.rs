@@ -157,6 +157,10 @@ impl Drop for WalWriteCompletionPreflight<'_> {
 /// to exercise the bounded fallback path.
 const PAGE_INDEX_MAX_ENTRIES: usize = usize::MAX;
 
+/// The most frames a begin follows page by page (bd-w4pr1.8): past it,
+/// dropping the whole page cache in the awaited refresh costs no more.
+const FOLLOWED_FRAMES_MAX: usize = 256;
+
 /// `BusySnapshot` detail for a commit that finds a dead writer's durable
 /// commit beyond the shared index (GH#534).
 pub const UNPUBLISHED_WAL_TAIL_DETAIL: &str =
@@ -3171,7 +3175,8 @@ impl<F: VfsFile> WalBackendAdapter<F> {
 
     /// bd-mh7cs: catch this handle and its published snapshot up, without
     /// suspending, with the commits `baseline` (the shared index header, read
-    /// under the append gate) has published past them.
+    /// under the append gate or a reader claim at it) has published past them.
+    /// Either keeps the frames up to `baseline.mx_frame` from being reset.
     ///
     /// The frames are read and checked as a refresh checks them, and advance
     /// the snapshot as this handle's own appends do; a pinned read snapshot
@@ -9317,6 +9322,72 @@ where
                 outcome => Ok(outcome),
             }
         })
+    }
+
+    /// bd-w4pr1.8: the caller's reader claim keeps the frames up to
+    /// `header.mx_frame` from being reset, and every commit in them is
+    /// published, so they are complete and no longer change. Their salts and
+    /// the checksum chain from this handle's own prefix to the terminal marker
+    /// bind the file to `header`, as they do for the append preflight
+    /// (bd-mh7cs), so the path and the WAL header are not read again.
+    fn try_follow_published_commits_sync(
+        &mut self,
+        cx: &Cx,
+        header: WalIndexHdr,
+        from_frame: u32,
+        pages: &mut smallvec::SmallVec<[PageNumber; 16]>,
+    ) -> Option<CommitSeq> {
+        if self.inner.has_pending_publication()
+            || self.inner.native_read_binding.is_some()
+            || self.inner.native_recovery_requested.is_some()
+            || header.validate().is_err()
+        {
+            return None;
+        }
+        let start = usize::try_from(from_frame).ok()?;
+        let end = usize::try_from(header.mx_frame).ok()?;
+        let terminal_index = end.checked_sub(1)?;
+        if end.checked_sub(start)? > FOLLOWED_FRAMES_MAX {
+            return None;
+        }
+        if end > self.inner.wal.frame_count()
+            && !self.inner.try_absorb_published_commits_sync(cx, header)
+        {
+            return None;
+        }
+        // A handle that holds frames past the published end holds a tail no
+        // live publisher advertised; classifying it is the awaited path's.
+        let generation = self.inner.wal.generation_identity();
+        if self.inner.wal.frame_count() != end
+            || self.inner.published_snapshot.generation != generation
+            || self.inner.published_snapshot.last_commit_frame != Some(terminal_index)
+        {
+            return None;
+        }
+        let (marker_index, marker) = self.inner.wal.last_commit_frame_header()?;
+        if marker_index != terminal_index
+            || validate_shared_wal_index_wal_binding_prevalidated(
+                &header,
+                self.inner.wal.header(),
+                Some((header.mx_frame, marker)),
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let commit_seq = self
+            .in_process_authorized_certificate
+            .commit_seq_ending_at(generation, terminal_index)?;
+        for frame_index in start..end {
+            let page = self.inner.wal.recorded_frame_page_number(frame_index)?;
+            pages.push(PageNumber::new(page)?);
+        }
+        self.inner.native_read_proof = Some(NativeReadProof {
+            header,
+            frame_count: end,
+            salts: self.inner.wal.header().salts,
+        });
+        Some(CommitSeq::new(commit_seq))
     }
 
     fn try_begin_native_read_sync(

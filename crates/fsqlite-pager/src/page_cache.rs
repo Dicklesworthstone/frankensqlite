@@ -4119,13 +4119,13 @@ pub struct ShardedPageCache {
     /// skip the 128-shard mutex walk that previously fired on every
     /// `refresh_committed_state` from `Connection::open_with_env_and_pager`.
     shards_dirty: AtomicBool,
-    /// Counts full [`Self::clear`]s. The pager clears the whole cache only
-    /// when the committed image may have changed under it (another
-    /// connection's or process's commit, a WAL reset, a recovery or VACUUM),
-    /// so a change of this count tells a cache built over the image, such as
-    /// a connection's row mirror, that the image moved even when the commit
-    /// sequence did not (bd-2mpxx: a stock writer's commit after a WAL reset
-    /// can leave the WAL-derived sequence where it was).
+    /// Counts full [`Self::clear`]s and [`Self::evict_changed`] calls. The
+    /// pager makes either only when the committed image may have changed under
+    /// the cache (another connection's or process's commit, a WAL reset, a
+    /// recovery or VACUUM), so a change of this count tells a cache built over
+    /// the image, such as a connection's row mirror, that the image moved even
+    /// when the commit sequence did not (bd-2mpxx: a stock writer's commit
+    /// after a WAL reset can leave the WAL-derived sequence where it was).
     image_epoch: AtomicU64,
     shard_mask: usize,
     shard_shift: u32,
@@ -5722,8 +5722,18 @@ impl ShardedPageCache {
         self.clear_eviction_history();
     }
 
-    /// How many full [`Self::clear`]s this cache has had: an epoch of the
-    /// committed image the cache was filled from (bd-2mpxx).
+    /// Evict `pages`, the only ones other connections' commits changed, and
+    /// advance [`Self::image_epoch`] as a [`Self::clear`] for those commits
+    /// would (bd-w4pr1.8).
+    pub fn evict_changed(&self, pages: &[PageNumber]) {
+        self.image_epoch.fetch_add(1, Ordering::AcqRel);
+        for &page in pages {
+            self.evict(page);
+        }
+    }
+
+    /// How often the committed image this cache was filled from has moved: by
+    /// a full [`Self::clear`] or by [`Self::evict_changed`] (bd-2mpxx).
     #[must_use]
     pub fn image_epoch(&self) -> u64 {
         self.image_epoch.load(Ordering::Acquire)
@@ -13063,6 +13073,35 @@ mod tests {
             0,
             "bead_id={BEAD_FZR07} case=clear_resets_all_tiers"
         );
+    }
+
+    /// bd-w4pr1.8: adopting other connections' commits drops the pages they
+    /// changed, keeps the others and moves the image epoch, also when none of
+    /// the changed pages was cached.
+    #[test]
+    fn evict_changed_drops_only_the_named_pages_and_moves_the_epoch() {
+        for fast_path in [false, true] {
+            let mut cache = ShardedPageCache::new(PageSize::DEFAULT);
+            if fast_path {
+                cache.enable_fast_path();
+            }
+            let page = |number: u32| PageNumber::new(number).unwrap();
+            for number in 1..=4 {
+                cache.insert_fresh(page(number), |_| {}).unwrap();
+            }
+            let epoch = cache.image_epoch();
+
+            cache.evict_changed(&[page(2), page(4), page(9)]);
+            assert_eq!(
+                [1, 2, 3, 4].map(|number| cache.contains(page(number))),
+                [true, false, true, false],
+                "fast_path={fast_path}"
+            );
+            assert_eq!(cache.image_epoch(), epoch + 1, "fast_path={fast_path}");
+
+            cache.evict_changed(&[page(9)]);
+            assert_eq!(cache.image_epoch(), epoch + 2, "fast_path={fast_path}");
+        }
     }
 
     #[test]

@@ -94,6 +94,45 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-w4pr1.8: BEGIN follows the commits of sibling connections instead of starting over; 4 writers +11% to +13% txn/s, 0.34x to 0.38x stock 3.54.1 live at 20000 rows, 8 writers +9%, 0.40x to 0.44x, 2 writers +5%, 0.37x to 0.39x; every row still a loss to stock)
+
+- Target: one-row transactions on separate tables, synchronous=NORMAL. After any sibling commit the next BEGIN dropped
+  the whole page cache, read page 1 again, walked the freelist and checked the WAL path and header, although the sibling
+  wrote two or three pages. That BEGIN was 19.1% of fsqlite CPU at 4 writers and 20.8% at 8 (symbolized profile of main
+  with bd-umr9l).
+- Change: `try_begin_boxed_reusing_sync` no longer declines because a sibling committed. While it holds its reader claim,
+  the WAL backend reads and checks the frames published since the pager's state was last complete
+  (`try_follow_published_commits_sync`, at most 256), names their pages, and takes the commit sequence from the
+  certificates this process authorized. Only those pages leave the cache. It declines, and the awaited BEGIN runs as
+  before, when a frame wrote page 1, the size changed, the WAL restarted, a peer replaced the image, the last commit is
+  another process's, or a frame, checksum or lock did not check. The two callers that fix their snapshot before they
+  begin (sync autocommit insert, sync explicit BEGIN) pass `SyncBeginSnapshot::Published` and keep the old rule.
+- Files: fsqlite-pager `pager.rs`, `page_cache.rs`, `traits.rs`, `lib.rs`; fsqlite-core `wal_adapter.rs`,
+  `connection.rs`.
+- Measured (`mt-mvcc-bench --one-row-per-transaction --separate-tables`, tmpfs, thinkstation1, performance governor, base
+  2e563e23c90b201d (main with bd-b1tcv) vs candidate 363cb6fc6dffe079, arm order swapped in half the logs, stock live in
+  every run; logs pt/ab_w4pr18b_*.log). Paired median with 95% bootstrap CI, then fsqlite/stock:
+  - 20000 rows per thread (6 pairs): t1 -0.2% [-3.5, +1.9], 0.541x to 0.530x; t2 +5.2% [+2.1, +12.1], 0.374x to 0.388x;
+    t4 +11.3% [+5.9, +24.2], 0.336x to 0.377x; t8 +8.7% [+6.8, +14.6], 0.403x to 0.445x. CPU per transaction: t4 109.6
+    to 93.3 us, t8 137.8 to 118.5 us
+  - 2000 rows per thread (12 pairs): t1 +2.0% [+0.5, +3.8], 0.560x to 0.571x; t2 +8.0% [-3.4, +24.4], 0.398x to 0.443x;
+    t4 +12.7% [+8.5, +19.1], 0.367x to 0.421x; t8 +2.6% [-2.3, +7.8], 0.515x to 0.506x
+  - BEGINs that still start over (counter `full_begin_refreshes_total`, 2000 rows per thread, one run each, candidate
+    only): 5 of 2000 at one writer, 108 of 4000 at 2, 1908 of 8000 at 4, 3778 of 16000 at 8
+- Prediction (t1 -1% to +1%, t2 +15% to +20%, t4 and t8 +10% to +15%, full refreshes under 10% of BEGINs): t4 inside its
+  band; t2 and t8 below theirs; full refreshes 2.7% at 2 writers but about 24% at 4 and 8, so that part is missed. Kill
+  line (t2 under +5% and t4 and t8 under +3%, any row losing over 2% clear of zero, or a keeper changing outcome): not
+  reached.
+- Keepers: bd_ih8ak_flush_floor_after_peer_growth `a_begin_follows_sibling_commits_to_existing_pages`,
+  `a_begin_starts_over_when_more_than_existing_pages_changed` and
+  `a_transaction_that_followed_a_commit_conflicts_with_the_next_one`. With the first caller on `Published` (the old rule)
+  the first and third fail; with page-1 frames followed the second fails. Two further mutants fail nothing, because no
+  reader can observe them today: not evicting the followed pages, and not moving `page_image_epoch`. Both stay because
+  the cache and the epoch are documented to follow adopted commits.
+- Next: the 24% of BEGINs that still start over at 4 and 8 writers, by the reason each one declined. Read-only
+  transactions never take this path.
+- Retry condition: none; kept.
+
 ## 2026-12-19 - KEPT (bd-b1tcv: BEGIN and COMMIT use the attached -shm region without checking its length again; 1 writer +5% to +6% txn/s, 0.51x to 0.53x stock 3.54.1 live at 20000 rows, still a loss; 2 writers +9.0% on the long WAL; 4 and 8 writers undecided)
 
 - Target: one-row transactions, synchronous=NORMAL. BEGIN, the reader-mark admission and the WAL-index mapping before a

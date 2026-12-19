@@ -18,6 +18,10 @@
 //! certify the smaller size, which the append gate refuses (`BusySnapshot`), so
 //! a commit that succeeds today would start failing.
 //!
+//! The same holds for the rest of the state a connection keeps between
+//! transactions. The last tests here check which commits a BEGIN may follow
+//! and which make it start over (bd-w4pr1.8).
+//!
 //! Every round checks the row count on both connections and `integrity_check`.
 //! After both connections close, stock SQLite (rusqlite) reads the file:
 //! `integrity_check`, the row count and both counters. Stock is not opened
@@ -544,6 +548,264 @@ fn a_flush_after_the_wal_restarted_since_its_begin_commits() {
             (integrity.as_str(), count, first),
             ("ok", SEED_ROWS, ROUNDS)
         );
+    });
+}
+
+/// `BEGIN` on `conn`, and how many full refreshes of the committed state it
+/// cost (bd-w4pr1.8).
+async fn begin_refreshes(conn: &Connection, begin: &str) -> u64 {
+    let before = fsqlite_pager::full_begin_refreshes_total();
+    conn.execute(begin).await.expect("begin");
+    fsqlite_pager::full_begin_refreshes_total() - before
+}
+
+/// Rows `first..first + rows` of `junk`, in one transaction.
+async fn insert_junk(conn: &Connection, first: i64, rows: i64) {
+    for id in first..first + rows {
+        conn.execute(&format!(
+            "INSERT INTO junk(id, pad) VALUES ({id}, '{}')",
+            "j".repeat(200)
+        ))
+        .await
+        .expect("junk row");
+    }
+}
+
+/// bd-w4pr1.8: a BEGIN after a sibling's commit to existing pages follows that
+/// commit instead of re-deriving the committed state, and reads it. So does a
+/// BEGIN after an own commit that jumped over a sibling's.
+#[test]
+fn a_begin_follows_sibling_commits_to_existing_pages() {
+    let _one = one_test_at_a_time();
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("followed.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        seed_t(&a).await;
+        let b = open(&path).await;
+        for conn in [&a, &b] {
+            assert_eq!(scalar(conn, "SELECT sum(v) FROM t").await, 0);
+        }
+        for round in 0..ROUNDS {
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits before a begins");
+            assert_eq!(
+                begin_refreshes(&a, "BEGIN").await,
+                0,
+                "round {round}: the BEGIN after a sibling's commit started over"
+            );
+            assert_eq!(
+                scalar(&a, "SELECT sum(v) FROM t").await,
+                4 * round + 1,
+                "round {round}: A reads the commit it followed"
+            );
+            a.execute("UPDATE t SET v = v + 1 WHERE id = 1")
+                .await
+                .expect("a writes another page");
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 2000")
+                .await
+                .expect("b commits during a's transaction");
+            assert_eq!(
+                scalar(&a, "SELECT sum(v) FROM t").await,
+                4 * round + 2,
+                "round {round}: A keeps its snapshot"
+            );
+            a.execute("COMMIT").await.expect("a commits past b");
+
+            assert_eq!(
+                begin_refreshes(&a, "BEGIN").await,
+                0,
+                "round {round}: the BEGIN after an own commit past a sibling's started over"
+            );
+            assert_eq!(
+                scalar(&a, "SELECT sum(v) FROM t").await,
+                4 * round + 3,
+                "round {round}: A reads the commit its own jumped over"
+            );
+            a.execute("UPDATE t SET v = v + 1 WHERE id = 1")
+                .await
+                .expect("a writes again");
+            a.execute("COMMIT").await.expect("a commits again");
+            assert_eq!(
+                scalar(&b, "SELECT sum(v) FROM t").await,
+                4 * round + 4,
+                "round {round}: B reads all four commits"
+            );
+        }
+        drop(b);
+        drop(a);
+        let (integrity, count, first, _) = stock_view(&path);
+        assert_eq!(
+            (integrity.as_str(), count, first),
+            ("ok", SEED_ROWS, 2 * ROUNDS)
+        );
+    });
+}
+
+/// bd-w4pr1.8 negative cases: what a BEGIN may not follow page by page. A
+/// freelist kept across a sibling's commit that took pages from it would hand
+/// out the same pages twice, although the size did not change; a size, another
+/// process's commit and a restarted WAL are as much outside what A holds.
+#[test]
+fn a_begin_starts_over_when_more_than_existing_pages_changed() {
+    let _one = one_test_at_a_time();
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("not_followed.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        seed_t(&a).await;
+        a.execute("CREATE TABLE junk(id INTEGER PRIMARY KEY, pad TEXT)")
+            .await
+            .expect("junk table");
+        a.execute("BEGIN").await.expect("begin");
+        insert_junk(&a, 1, PEER_ROWS_PER_ROUND).await;
+        a.execute("COMMIT").await.expect("commit");
+        a.execute("DELETE FROM junk").await.expect("free pages");
+        let b = open(&path).await;
+        for round in 1..=ROUNDS {
+            // B takes pages from the freelist; the size stays.
+            let pages = scalar(&b, "PRAGMA page_count").await;
+            let free = scalar(&a, "PRAGMA freelist_count").await;
+            b.execute("BEGIN").await.expect("b begin");
+            insert_junk(&b, 1, PEER_ROWS_PER_ROUND / 4).await;
+            b.execute("COMMIT").await.expect("b takes free pages");
+            assert_eq!(
+                (
+                    scalar(&b, "PRAGMA page_count").await,
+                    scalar(&b, "PRAGMA freelist_count").await < free
+                ),
+                (pages, true),
+                "round {round}: B's rows went into free pages"
+            );
+            assert!(
+                begin_refreshes(&a, "BEGIN").await > 0,
+                "round {round}: A kept a freelist B took pages from"
+            );
+            insert_junk(&a, 10_000, PEER_ROWS_PER_ROUND / 4).await;
+            a.execute("COMMIT").await.expect("a takes other free pages");
+            for conn in [&a, &b] {
+                assert_eq!(
+                    (
+                        scalar(conn, "SELECT count(*) FROM junk").await,
+                        text(conn, "PRAGMA integrity_check").await
+                    ),
+                    (PEER_ROWS_PER_ROUND / 2, "ok".to_owned()),
+                    "round {round}: both connections' rows are on pages of their own"
+                );
+            }
+            a.execute("DELETE FROM junk").await.expect("free pages");
+
+            // B grows the file.
+            let pages = scalar(&a, "PRAGMA page_count").await;
+            let rows = PEER_ROWS_PER_ROUND * (round + 1);
+            b.execute("BEGIN").await.expect("b begin");
+            insert_junk(&b, 1, rows).await;
+            b.execute("COMMIT").await.expect("b grows the file");
+            assert!(
+                scalar(&b, "PRAGMA page_count").await > pages,
+                "round {round}: B's rows grew the file"
+            );
+            assert!(
+                begin_refreshes(&a, "BEGIN").await > 0,
+                "round {round}: A kept the size from before B's growth"
+            );
+            assert_eq!(scalar(&a, "SELECT count(*) FROM junk").await, rows);
+            a.execute("COMMIT").await.expect("a commit");
+            b.execute("DELETE FROM junk").await.expect("free pages");
+
+            // Another process commits to an existing page.
+            assert_eq!(scalar(&a, "SELECT sum(v) FROM t").await, 2 * round - 2);
+            run_stock(&path, "UPDATE t SET v = v + 1 WHERE id = 2000");
+            assert!(
+                begin_refreshes(&a, "BEGIN").await > 0,
+                "round {round}: A followed a commit this process did not check"
+            );
+            assert_eq!(scalar(&a, "SELECT sum(v) FROM t").await, 2 * round - 1);
+            a.execute("COMMIT").await.expect("a commit");
+
+            // B's commit is the first of a new WAL generation.
+            let salts = wal_salts(&path);
+            b.query("PRAGMA wal_checkpoint(RESTART)")
+                .await
+                .expect("checkpoint every frame");
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits on the new generation");
+            assert_ne!(wal_salts(&path), salts, "round {round}: the WAL restarted");
+            assert!(
+                begin_refreshes(&a, "BEGIN").await > 0,
+                "round {round}: A followed a commit into another WAL generation"
+            );
+            assert_eq!(scalar(&a, "SELECT sum(v) FROM t").await, 2 * round);
+            a.execute("COMMIT").await.expect("a commit");
+        }
+        drop(b);
+        drop(a);
+        let (integrity, count, _, _) = stock_view(&path);
+        assert_eq!((integrity.as_str(), count), ("ok", SEED_ROWS));
+    });
+}
+
+/// bd-w4pr1.8 negative case: a transaction that followed a sibling's commit
+/// is bound there and no later. The sibling's next commit to the page it then
+/// writes must refuse it, or an update is lost.
+#[test]
+fn a_transaction_that_followed_a_commit_conflicts_with_the_next_one() {
+    let _one = one_test_at_a_time();
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lost_update.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        seed_t(&a).await;
+        let b = open(&path).await;
+        for round in 0..ROUNDS {
+            assert_eq!(scalar(&a, "SELECT sum(v) FROM t").await, 2 * round);
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits before a begins");
+            assert_eq!(
+                begin_refreshes(&a, "BEGIN CONCURRENT").await,
+                0,
+                "round {round}: A follows B's commit"
+            );
+            assert_eq!(
+                scalar(&a, "SELECT v FROM t WHERE id = 1000").await,
+                2 * round + 1
+            );
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits after a began");
+            let refused = match a.execute("UPDATE t SET v = v + 1 WHERE id = 1000").await {
+                Ok(_) => a.execute("COMMIT").await.err(),
+                Err(error) => Some(error),
+            };
+            assert!(
+                matches!(
+                    refused,
+                    Some(fsqlite_error::FrankenError::BusySnapshot { .. })
+                ),
+                "round {round}: A overwrote a commit it had not read: {refused:?}"
+            );
+            // The refused COMMIT may already have ended the transaction.
+            let _ = a.execute("ROLLBACK").await;
+            for conn in [&a, &b] {
+                assert_eq!(
+                    scalar(conn, "SELECT v FROM t WHERE id = 1000").await,
+                    2 * round + 2,
+                    "round {round}: both of B's updates are there"
+                );
+            }
+        }
     });
 }
 
