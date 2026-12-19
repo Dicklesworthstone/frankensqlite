@@ -147,8 +147,8 @@ pub use telemetry::{
     WalTelemetrySnapshot, wal_telemetry_snapshot,
 };
 pub use wal::{
-    WalFile, WalGenerationIdentity, WalScanStopKind, read_wal_header_torn_tolerant,
-    read_wal_header_torn_tolerant_with_lock_policy,
+    InProcessFrameChain, WalFile, WalGenerationIdentity, WalScanStopKind,
+    read_wal_header_torn_tolerant, read_wal_header_torn_tolerant_with_lock_policy,
 };
 /// WAL-FEC generation is opt-in (bd-71vt5); see the native definition.
 #[cfg(target_arch = "wasm32")]

@@ -19,6 +19,7 @@ use fsqlite_types::cx::Cx;
 use fsqlite_types::flags::SyncFlags;
 use fsqlite_types::sync_primitives::Instant;
 use fsqlite_vfs::{FileIdentity, SyncKind, VfsFile, VfsWriteCompletion};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use tracing::{debug, error, warn};
 
@@ -399,6 +400,54 @@ impl From<&WalFrameHeader> for RecordedFrameHeader {
             page_number: header.page_number,
             db_size: header.db_size,
             checksum: header.checksum,
+        }
+    }
+}
+
+/// How many frames an [`InProcessFrameChain`] holds: 4 KiB of headers.
+const IN_PROCESS_FRAME_CHAIN_MAX: usize = 256;
+
+/// The headers of the newest frames this process appended to one WAL file,
+/// shared by its handles on that file (bd-3gu63).
+///
+/// A handle whose siblings commit has to learn which pages their frames hold.
+/// From the file that costs a read and a checksum of every frame, page
+/// included, and the bytes still sit in the writing core's cache. At four
+/// writers those reads held 30% of all load-miss latency.
+///
+/// The frames form one unbroken stretch of one generation's checksum chain,
+/// each written or checked by a handle of this process. An appender adds its
+/// frames before it publishes them ([`WalFile::extend_in_process_chain`]), so
+/// a frame held here proves nothing alone: a reader takes frames only between
+/// its own prefix and a published commit marker, and only when the chain has
+/// its value at both ([`WalFile::try_adopt_in_process_frames`]).
+#[derive(Debug, Default)]
+pub struct InProcessFrameChain {
+    state: Mutex<FrameChainState>,
+}
+
+#[derive(Debug, Default)]
+struct FrameChainState {
+    generation: Option<WalGenerationIdentity>,
+    /// Zero-based index of the oldest frame held.
+    first: usize,
+    /// The running checksum just before that frame.
+    seed: SqliteWalChecksum,
+    frames: VecDeque<RecordedFrameHeader>,
+}
+
+impl FrameChainState {
+    /// The frame count the newest frame held ends at.
+    fn end(&self) -> usize {
+        self.first + self.frames.len()
+    }
+
+    /// The running checksum after `frame_count` frames, if this stretch
+    /// reaches that boundary.
+    fn checksum_at(&self, frame_count: usize) -> Option<SqliteWalChecksum> {
+        match frame_count.checked_sub(self.first)? {
+            0 => Some(self.seed),
+            held => self.frames.get(held - 1).map(|frame| frame.checksum),
         }
     }
 }
@@ -859,20 +908,32 @@ impl<F: VfsFile> WalFile<F> {
         let wanted = count
             .checked_mul(frame_size)
             .filter(|&bytes| bytes <= WAL_REPLAY_READ_BYTES)?;
-        if self.headerless_observation.is_some()
-            || self.last_commit.map_or(0, |(index, _)| index + 1) != prefix
-        {
+        if !self.prefix_is_committed() {
             return None;
         }
         let mut buffer = take_wal_frame_reader_buffer(wanted);
         let absorbed = self.check_published_frames_sync(cx, &mut buffer[..wanted]);
         return_wal_frame_reader_buffer(buffer);
         let headers = absorbed?;
+        self.install_absorbed_frames(&headers)?;
+        Some(headers)
+    }
+
+    /// Whether this handle holds a WAL header and no frame past the last
+    /// commit marker.
+    fn prefix_is_committed(&self) -> bool {
+        self.headerless_observation.is_none()
+            && self.last_commit.map_or(0, |(index, _)| index + 1) == self.frame_count
+    }
+
+    /// Advance this handle past `headers`, checked frames that follow its
+    /// prefix and end at a commit marker.
+    fn install_absorbed_frames(&mut self, headers: &[WalFrameHeader]) -> Option<()> {
         let last = *headers.last()?;
         let header_room = self.remaining_frame_header_slots();
-        self.frame_count = published_frames;
+        self.frame_count += headers.len();
         self.running_checksum = last.checksum;
-        self.last_commit = Some((published_frames - 1, last));
+        self.last_commit = Some((self.frame_count - 1, last));
         self.extend_recorded_frame_headers(
             headers
                 .iter()
@@ -880,6 +941,108 @@ impl<F: VfsFile> WalFile<F> {
                 .map(RecordedFrameHeader::from)
                 .collect(),
         );
+        Some(())
+    }
+
+    /// Add the frames this handle holds past the end of `chain` to it
+    /// (bd-3gu63).
+    ///
+    /// The caller holds the WAL write lock, so its prefix reaches the end of
+    /// the WAL and no other handle adds frames meanwhile. A chain this
+    /// handle's frames do not continue (another generation, a tail that was
+    /// rewritten, a gap too long to fill) starts over at them.
+    pub fn extend_in_process_chain(&self, chain: &InProcessFrameChain) {
+        let end = self.frame_count;
+        if self.headerless_observation.is_some() || self.frame_headers.len() != end {
+            return;
+        }
+        let checksum_at = |frame_count: usize| {
+            frame_count
+                .checked_sub(1)
+                .map_or(self.header.checksum, |last| {
+                    self.frame_headers[last].checksum
+                })
+        };
+        let generation = self.generation_identity();
+        let mut state = chain
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held_end = state.end();
+        let continues = state.generation == Some(generation)
+            && held_end <= end
+            && end - held_end <= IN_PROCESS_FRAME_CHAIN_MAX
+            && state.checksum_at(held_end) == Some(checksum_at(held_end));
+        if !continues {
+            state.generation = Some(generation);
+            state.first = end.saturating_sub(IN_PROCESS_FRAME_CHAIN_MAX);
+            state.seed = checksum_at(state.first);
+            state.frames.clear();
+        }
+        let from = state.end();
+        state
+            .frames
+            .extend(self.frame_headers[from..end].iter().copied());
+        let excess = state
+            .frames
+            .len()
+            .saturating_sub(IN_PROCESS_FRAME_CHAIN_MAX);
+        if excess > 0 {
+            state.first += excess;
+            state.seed = state.frames[excess - 1].checksum;
+            state.frames.drain(..excess);
+        }
+    }
+
+    /// [`Self::try_absorb_published_frames_sync`] without reading the file,
+    /// for frames that handles of this process appended (bd-3gu63; owner
+    /// decision 2026-12-15: siblings trust a commit a sibling verified).
+    ///
+    /// `published_frames` and `terminal` are the `mxFrame` and `aFrameCksum`
+    /// of a shared WAL index header of this handle's own generation, which the
+    /// caller keeps from being reset. The chain must hold this handle's
+    /// running checksum at its prefix and `terminal` at the published end, so
+    /// the frames between are the ones the file holds. `None` changes
+    /// nothing: the frames came from another process, or are no longer held.
+    #[must_use]
+    pub fn try_adopt_in_process_frames(
+        &mut self,
+        chain: &InProcessFrameChain,
+        published_frames: usize,
+        terminal: SqliteWalChecksum,
+    ) -> Option<smallvec::SmallVec<[WalFrameHeader; 4]>> {
+        let prefix = self.frame_count;
+        if published_frames <= prefix || !self.prefix_is_committed() {
+            return None;
+        }
+        let generation = self.generation_identity();
+        let salts = self.header.salts;
+        let headers: smallvec::SmallVec<[WalFrameHeader; 4]> = {
+            let state = chain
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != Some(generation)
+                || state.checksum_at(prefix) != Some(self.running_checksum)
+                || state.checksum_at(published_frames) != Some(terminal)
+            {
+                return None;
+            }
+            state
+                .frames
+                .range(prefix - state.first..published_frames - state.first)
+                .map(|frame| WalFrameHeader {
+                    page_number: frame.page_number,
+                    db_size: frame.db_size,
+                    salts,
+                    checksum: frame.checksum,
+                })
+                .collect()
+        };
+        if !headers.last().is_some_and(WalFrameHeader::is_commit) {
+            return None;
+        }
+        self.install_absorbed_frames(&headers)?;
         Some(headers)
     }
 
@@ -10021,14 +10184,7 @@ mod tests {
                 .append_frame(&cx, u32::from(page), &sample_page(page), db_size)
                 .expect("append");
         }
-        let state = |wal: &WalFile<_>| {
-            (
-                wal.frame_count(),
-                wal.running_checksum(),
-                wal.last_commit_frame_header(),
-                wal.frame_headers.clone(),
-            )
-        };
+        let state = handle_state::<<fsqlite_vfs::UnixVfs as Vfs>::File>;
         let before = state(&reader);
         for (frames, why) in [
             (2, "the range ends inside a transaction"),
@@ -10069,6 +10225,214 @@ mod tests {
             state(&reader) == state(&refreshed),
             "the absorbed state is the one a refresh reaches"
         );
+    }
+
+    /// Frame count, running checksum, last commit marker and recorded headers.
+    #[cfg(unix)]
+    type HandleState = (
+        usize,
+        SqliteWalChecksum,
+        Option<(usize, WalFrameHeader)>,
+        Vec<RecordedFrameHeader>,
+    );
+
+    #[cfg(unix)]
+    fn handle_state<F: VfsFile>(wal: &WalFile<F>) -> HandleState {
+        (
+            wal.frame_count(),
+            wal.running_checksum(),
+            wal.last_commit_frame_header(),
+            wal.frame_headers.clone(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bd_3gu63_adopted_frames_equal_read_frames_and_need_the_exact_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cx = test_cx();
+        let vfs = fsqlite_vfs::UnixVfs::new();
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            vfs.open(&cx, Some(&path), flags).expect("open wal").0
+        };
+        let wal_with_prefix = |name: &str, salts: WalSalts, first_page: u8| {
+            let mut wal =
+                WalFile::create(&cx, open(name), PAGE_SIZE, 0, salts).expect("create wal");
+            wal.append_frame(&cx, 1, &sample_page(first_page), 5)
+                .expect("the prefix commit");
+            wal
+        };
+        let mut writer = wal_with_prefix("shared.db-wal", test_salts(), 1);
+        let mut sibling = WalFile::open(&cx, open("shared.db-wal")).expect("open sibling");
+        let mut foreign = WalFile::open(&cx, open("shared.db-wal")).expect("open control");
+
+        // A two-frame commit, a one-frame commit, then a frame with no marker.
+        let mut after = vec![writer.header().checksum, writer.running_checksum()];
+        for (page, db_size) in [(2_u8, 0), (3, 5), (4, 5), (5, 0)] {
+            writer
+                .append_frame(&cx, u32::from(page), &sample_page(page), db_size)
+                .expect("append");
+            after.push(writer.running_checksum());
+        }
+        let chain = InProcessFrameChain::default();
+        let before = handle_state(&sibling);
+        assert!(
+            sibling
+                .try_adopt_in_process_frames(&chain, 4, after[4])
+                .is_none(),
+            "no appender of this process has shared anything"
+        );
+        writer.extend_in_process_chain(&chain);
+        for (frames, terminal, why) in [
+            (1, after[1], "nothing lies past the prefix"),
+            (2, after[2], "the range ends inside a transaction"),
+            (5, after[5], "the range ends with no commit marker"),
+            (4, after[3], "the published marker has another checksum"),
+            (6, after[5], "the chain ends before the range does"),
+        ] {
+            assert!(
+                sibling
+                    .try_adopt_in_process_frames(&chain, frames, terminal)
+                    .is_none(),
+                "{why}"
+            );
+            assert!(
+                handle_state(&sibling) == before,
+                "a refusal changes nothing: {why}"
+            );
+        }
+
+        // Handles whose own prefix is not the one the chain continues.
+        let other_salts = WalSalts {
+            salt1: test_salts().salt1.wrapping_add(1),
+            ..test_salts()
+        };
+        for (mut stranger, why) in [
+            (
+                wal_with_prefix("prefix.db-wal", test_salts(), 9),
+                "another first commit in a WAL with the same salts",
+            ),
+            (
+                wal_with_prefix("salts.db-wal", other_salts, 1),
+                "another generation",
+            ),
+        ] {
+            let before = handle_state(&stranger);
+            assert!(
+                stranger
+                    .try_adopt_in_process_frames(&chain, 4, after[4])
+                    .is_none(),
+                "{why}"
+            );
+            assert!(handle_state(&stranger) == before, "{why}");
+        }
+
+        // One flipped payload byte on disk: a handle that has to read the
+        // frames refuses them, and adoption does not read them.
+        let raw = open("shared.db-wal");
+        let flipped = writer.frame_offset(2) + WAL_FRAME_HEADER_SIZE as u64 + 100;
+        let mut byte = [0_u8; 1];
+        raw.read(&cx, &mut byte, flipped).expect("read a byte");
+        raw.write(&cx, &[byte[0] ^ 1], flipped).expect("flip it");
+        assert!(foreign.try_absorb_published_frames_sync(&cx, 4).is_none());
+        let adopted = sibling
+            .try_adopt_in_process_frames(&chain, 4, after[4])
+            .expect("two whole commits of a sibling");
+        raw.write(&cx, &byte, flipped).expect("restore it");
+        let read = foreign
+            .try_absorb_published_frames_sync(&cx, 4)
+            .expect("the same commits from the file");
+        assert_eq!(adopted, read);
+        assert!(
+            handle_state(&sibling) == handle_state(&foreign),
+            "adoption reaches the state a read reaches"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bd_3gu63_the_chain_keeps_the_newest_frames_and_restarts_at_a_rewritten_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("window.db-wal");
+        let cx = test_cx();
+        let vfs = fsqlite_vfs::UnixVfs::new();
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+        let open = || vfs.open(&cx, Some(&path), flags).expect("open wal").0;
+        let reopen = || WalFile::open(&cx, open()).expect("reopen wal");
+        let mut writer =
+            WalFile::create(&cx, open(), PAGE_SIZE, 0, test_salts()).expect("create wal");
+        let commit = |wal: &mut WalFile<_>, page: u8| {
+            wal.append_frame(&cx, u32::from(page), &sample_page(page), 5)
+                .expect("append a commit");
+        };
+        let chain = InProcessFrameChain::default();
+
+        // A chain can start at the WAL header itself.
+        let mut at_header = reopen();
+        commit(&mut writer, 1);
+        writer.extend_in_process_chain(&chain);
+        assert!(
+            at_header
+                .try_adopt_in_process_frames(&chain, 1, writer.running_checksum())
+                .is_some()
+        );
+        assert_eq!(handle_state(&at_header), handle_state(&writer));
+
+        // One frame more than the chain holds, shared at once: it starts over
+        // at the newest frames, and the one before them is out of reach.
+        let mut too_old = reopen();
+        commit(&mut writer, 2);
+        let mut at_first = reopen();
+        commit(&mut writer, 3);
+        let mut at_second = reopen();
+        for _ in 1..IN_PROCESS_FRAME_CHAIN_MAX {
+            commit(&mut writer, 4);
+        }
+        writer.extend_in_process_chain(&chain);
+        let (end, terminal) = (writer.frame_count(), writer.running_checksum());
+        assert_eq!(end, at_first.frame_count() + IN_PROCESS_FRAME_CHAIN_MAX);
+        assert!(
+            too_old
+                .try_adopt_in_process_frames(&chain, end, terminal)
+                .is_none()
+        );
+        assert!(
+            at_first
+                .try_adopt_in_process_frames(&chain, end, terminal)
+                .is_some()
+        );
+        assert_eq!(handle_state(&at_first), handle_state(&writer));
+
+        // One more commit pushes the oldest frame out; the next prefix now
+        // starts the chain.
+        let mut rewriter = reopen();
+        commit(&mut writer, 5);
+        writer.extend_in_process_chain(&chain);
+        let (end, terminal) = (writer.frame_count(), writer.running_checksum());
+        assert!(
+            at_second
+                .try_adopt_in_process_frames(&chain, end, terminal)
+                .is_some()
+        );
+        assert_eq!(handle_state(&at_second), handle_state(&writer));
+
+        // That commit was never published, and another handle wrote a
+        // different one in its place: only the second can be adopted.
+        commit(&mut rewriter, 6);
+        rewriter.extend_in_process_chain(&chain);
+        assert_eq!(rewriter.frame_count(), end);
+        assert!(
+            at_first
+                .try_adopt_in_process_frames(&chain, end, terminal)
+                .is_none()
+        );
+        let adopted = at_first
+            .try_adopt_in_process_frames(&chain, end, rewriter.running_checksum())
+            .expect("the commit that replaced it");
+        assert_eq!(adopted[0].page_number, 6);
+        assert_eq!(handle_state(&at_first), handle_state(&rewriter));
     }
 
     #[cfg(unix)]

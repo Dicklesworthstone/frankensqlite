@@ -3178,14 +3178,16 @@ impl<F: VfsFile> WalBackendAdapter<F> {
     /// under the append gate or a reader claim at it) has published past them.
     /// Either keeps the frames up to `baseline.mx_frame` from being reset.
     ///
-    /// The frames are read and checked as a refresh checks them, and advance
-    /// the snapshot as this handle's own appends do; a pinned read snapshot
-    /// keeps its horizon. `false` changes nothing and leaves the catch-up to
-    /// [`Self::preflight_native_append_inner`].
+    /// Frames that handles of this process appended come from `siblings`
+    /// (bd-3gu63); any others are read and checked as a refresh checks them.
+    /// Either way they advance the snapshot as this handle's own appends do; a
+    /// pinned read snapshot keeps its horizon. `false` changes nothing and
+    /// leaves the catch-up to [`Self::preflight_native_append_inner`].
     fn try_absorb_published_commits_sync(
         &mut self,
         cx: &Cx,
         baseline: fsqlite_wal::wal_index::WalIndexHdr,
+        siblings: &fsqlite_wal::InProcessFrameChain,
     ) -> bool {
         let prefix = self.wal.frame_count();
         let salts = self.wal.header().salts;
@@ -3199,7 +3201,17 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         {
             return false;
         }
-        let Some(absorbed) = self.wal.try_absorb_published_frames_sync(cx, published_frames)
+        let terminal = SqliteWalChecksum {
+            s1: baseline.a_frame_cksum[0],
+            s2: baseline.a_frame_cksum[1],
+        };
+        let Some(absorbed) = self
+            .wal
+            .try_adopt_in_process_frames(siblings, published_frames, terminal)
+            .or_else(|| {
+                self.wal
+                    .try_absorb_published_frames_sync(cx, published_frames)
+            })
         else {
             return false;
         };
@@ -5509,11 +5521,15 @@ impl ObservedCertificateHorizon {
 /// without a record (a single-commit WAL marker): their generation, the frame
 /// their marker ends at and their commit sequence, so a sibling whose horizon
 /// ends at one takes its sequence from memory, like a held record's.
+///
+/// bd-3gu63: and the headers of the newest frames its backends appended, so a
+/// sibling learns which pages they hold without reading them back.
 #[derive(Debug, Default)]
 struct InProcessAuthorizedCertificate {
     records: std::sync::Mutex<VecDeque<ParallelWalDurableCertificateRecord>>,
     uncertified: std::sync::Mutex<VecDeque<(WalGenerationIdentity, u64, u64)>>,
     newest_append: std::sync::Mutex<Option<(WalGenerationIdentity, Vec<u8>, u64)>>,
+    frames: fsqlite_wal::InProcessFrameChain,
 }
 
 /// bd-r919y: commit markers counted after one sidecar record
@@ -5976,6 +5992,18 @@ where
         }))
     }
 
+    /// bd-3gu63: hand the frames of the commit about to be published to this
+    /// process's other backends on the file. They take them only once the
+    /// shared index header names their marker, so doing this first leaves no
+    /// window in which a sibling sees the commit and still has to read it.
+    fn share_appended_frames(&self) {
+        if self.inner.pending_publication_commit.is_some() {
+            self.inner
+                .wal
+                .extend_in_process_chain(&self.in_process_authorized_certificate.frames);
+        }
+    }
+
     /// Shared durability boundary for ordinary publication and in-doubt
     /// reconciliation. Recovery sync leaves staged metadata intact until its
     /// exact certificate proof permits the separate publication step.
@@ -5999,6 +6027,7 @@ where
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         let deferred = wants_repair && permit.is_none();
         let result = if publish_pending {
+            self.share_appended_frames();
             self.inner.sync(cx)
         } else {
             self.inner.wal.sync(cx, SyncFlags::NORMAL)
@@ -9033,7 +9062,12 @@ where
         // the file to `baseline` as the read proof does when nothing moved.
         // An unadvertised tail (`mx_frame < start`) stays the async path's.
         let absorbed = baseline.mx_frame > start;
-        if absorbed && !self.inner.try_absorb_published_commits_sync(cx, baseline) {
+        let siblings = &self.in_process_authorized_certificate.frames;
+        if absorbed
+            && !self
+                .inner
+                .try_absorb_published_commits_sync(cx, baseline, siblings)
+        {
             return None;
         }
         let frame_count = self.inner.wal.frame_count();
@@ -9350,8 +9384,11 @@ where
         if end.checked_sub(start)? > FOLLOWED_FRAMES_MAX {
             return None;
         }
+        let siblings = &self.in_process_authorized_certificate.frames;
         if end > self.inner.wal.frame_count()
-            && !self.inner.try_absorb_published_commits_sync(cx, header)
+            && !self
+                .inner
+                .try_absorb_published_commits_sync(cx, header, siblings)
         {
             return None;
         }
@@ -9804,6 +9841,7 @@ where
     }
 
     fn publish_authorized_deferred_commit(&mut self, cx: &Cx) -> Result<()> {
+        self.share_appended_frames();
         self.inner.publish_authorized_deferred_commit(cx)
     }
 
@@ -12745,6 +12783,130 @@ mod tests {
             "an altered newest record is never taken as the boundary unread: {:?}",
             altered.as_ref().map(|(_, boundary)| *boundary)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_siblings_commit_is_absorbed_unread_and_a_foreign_one_is_still_checked() {
+        // bd-3gu63 (owner decision 2026-12-15): either way a commit is
+        // published, the other backends of this process learn its pages from
+        // memory. The same frames, damaged in the file, show who reads them: a
+        // backend that shares nothing with the writer, as one in another
+        // process would, refuses them.
+        use std::os::unix::fs::FileExt;
+
+        use fsqlite_vfs::UnixVfs;
+        use fsqlite_wal::wal_index::WAL_INDEX_VERSION;
+
+        let cx = test_cx();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let wal_path = directory.path().join("frames.db-wal");
+        let backend = |create: bool| {
+            let mut flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
+            if create {
+                flags |= VfsOpenFlags::CREATE;
+            }
+            let (file, _) = UnixVfs::new()
+                .open(&cx, Some(&wal_path), flags)
+                .expect("open WAL file");
+            let wal = if create {
+                WalFile::create(&cx, file, PAGE_SIZE, 0, test_salts()).expect("create WAL")
+            } else {
+                WalFile::open(&cx, file).expect("open WAL")
+            };
+            PathRefreshingWalBackend::new(
+                UnixVfs::new(),
+                directory.path().join("frames.db"),
+                wal_path.clone(),
+                PAGE_SIZE,
+                wal,
+                true,
+                None,
+            )
+        };
+        let mut writer = backend(true);
+        writer
+            .append_frame(&cx, 1, &sample_page(0x81), 1)
+            .expect("append the prefix");
+        writer.sync(&cx).expect("publish the prefix");
+        let mut sibling = backend(false);
+        let mut foreign = backend(false);
+        foreign.in_process_authorized_certificate =
+            Arc::new(InProcessAuthorizedCertificate::default());
+        for peer in [&mut sibling, &mut foreign] {
+            peer.inner
+                .refresh_published_snapshot(&cx)
+                .wait()
+                .expect("hold the prefix");
+        }
+
+        for (page_number, synced) in [(2_u32, true), (3, false)] {
+            let page = sample_page(0x80 + u8::try_from(page_number).expect("small"));
+            writer
+                .append_frame(&cx, page_number, &page, page_number)
+                .expect("append a commit");
+            if synced {
+                writer.sync(&cx).expect("publish after a sync");
+            } else {
+                writer
+                    .publish_authorized_deferred_commit(&cx)
+                    .expect("publish with the sync deferred");
+            }
+            let wal = writer.inner.inner();
+            let checksum = wal.running_checksum();
+            let salts = wal.header().salts;
+            let mut published = WalIndexHdr {
+                i_version: WAL_INDEX_VERSION,
+                unused: 0,
+                i_change: page_number,
+                is_init: 1,
+                big_end_cksum: u8::from(wal.header().big_endian_checksum()),
+                sz_page: u16::try_from(PAGE_SIZE).expect("page size fits"),
+                mx_frame: page_number,
+                n_page: page_number,
+                a_frame_cksum: [checksum.s1, checksum.s2],
+                a_salt: [salts.salt1, salts.salt2],
+                a_cksum: [0, 0],
+            };
+            published.update_checksum().expect("index header checksum");
+
+            let payload = u64::try_from(WAL_HEADER_SIZE).expect("fits")
+                + u64::from(page_number - 1)
+                    * u64::try_from(wal.frame_size()).expect("frame size fits")
+                + 200;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&wal_path)
+                .expect("open the WAL bytes");
+            let mut byte = [0_u8; 1];
+            file.read_exact_at(&mut byte, payload).expect("read a byte");
+            file.write_all_at(&[byte[0] ^ 1], payload)
+                .expect("damage it");
+            let absorb = |peer: &mut PathRefreshingWalBackend<UnixVfs>| {
+                let frames = &peer.in_process_authorized_certificate.frames;
+                peer.inner
+                    .try_absorb_published_commits_sync(&cx, published, frames)
+            };
+            assert!(!absorb(&mut foreign), "a damaged foreign frame is refused");
+            assert!(absorb(&mut sibling), "a sibling's frame is not read");
+            file.write_all_at(&byte, payload).expect("restore it");
+            assert!(absorb(&mut foreign), "an intact foreign frame is read");
+
+            let frame_index = usize::try_from(page_number - 1).expect("fits");
+            for peer in [&sibling, &foreign] {
+                assert_eq!(peer.inner.inner().frame_count(), frame_index + 1);
+                assert_eq!(peer.inner.inner().running_checksum(), checksum);
+                assert_eq!(
+                    peer.inner.inner().recorded_frame_page_number(frame_index),
+                    Some(page_number)
+                );
+                assert_eq!(
+                    peer.inner.published_snapshot.last_commit_frame,
+                    Some(frame_index)
+                );
+            }
+        }
     }
 
     #[test]
