@@ -1988,7 +1988,8 @@ pub trait VfsFile: Send + Sync {
     fn shm_map(&mut self, cx: &Cx, region: u32, size: u32, extend: bool) -> Result<ShmRegion>;
 
     /// `shm_map(cx, region, size, false)` for a caller that maps on every
-    /// transaction, such as a reader observing the WAL-index header.
+    /// transaction, such as a reader observing the WAL-index header or a
+    /// commit appending to the index's last segment.
     ///
     /// A handle may return an alias that it validated against the `-shm`
     /// file's length (as `shm_map` does) without a system call, while it has

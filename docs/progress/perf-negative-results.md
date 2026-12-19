@@ -94,6 +94,42 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-umr9l: the synchronous append is no longer limited to the first WAL-index segment, frames 1..=4062; 2 writers on a long WAL +33% txn/s, 0.26x to 0.33x stock 3.54.1 live, still a loss; 1, 4 and 8 writers unchanged)
+
+- Target: two in-process writers, one-row transactions on separate tables, synchronous=NORMAL, on a WAL that cannot
+  restart because their transactions overlap. `WalBackendAdapter::can_try_append_frames_sync` accepted a synchronous
+  append only when every frame landed in WAL-index region 0. Past frame 4062 each COMMIT planned, claimed the flush,
+  took the append lock, ran the preflight, was refused there, and ran the awaited group commit instead: 38% of COMMITs
+  at 20000 rows per thread, 6% at 2000 (diagnostic build, not citable).
+- Change: under the append lock the pager maps the segments the new frames fall in (`map_append_later_regions`) and
+  hands them to the backend beside region 0. `UnixFile::shm_map_attached` (bd-w5de1) now also keeps the last later
+  segment under the same claims, so an ordinary commit makes no mapping call. The segment numbers come from the shared
+  header only when both its copies agree and its checksum holds: a missing segment is created, and a damaged `mxFrame`
+  must not grow the `-shm`. The backend declines as before without every segment the frames need. Same locks, same
+  order.
+- Measured (`mt-mvcc-bench --one-row-per-transaction --separate-tables`, tmpfs, thinkstation1, performance governor,
+  base d883ac19fa595c7c (8f4941f93) vs candidate 74f5fd3ff17fead1, arm order swapped in half the logs, stock live in
+  every run, own gate frozen; logs pt/ab_umr9lq_*.log). Paired median with 95% bootstrap CI, then fsqlite/stock:
+  - 20000 rows per thread (6 pairs): t1 -1.2% [-3.8, +3.3], 0.52x to 0.51x; t2 +33.0% [+19.4, +38.0], 0.26x to 0.33x,
+    CPU 82.1 to 63.5 us/txn; t4 +2.2% [-0.8, +6.0], 0.29x to 0.29x; t8 +1.7% [-3.7, +3.0], 0.37x to 0.36x
+  - 2000 rows per thread (12 pairs): t1 +0.3% [-1.1, +1.7], 0.55x to 0.55x; t2 +12.4% [-4.9, +24.7], 0.36x to 0.39x;
+    t4 -2.6% [-5.2, +4.8], 0.33x to 0.34x; t8 +2.3% [-1.5, +6.6], 0.44x to 0.45x
+  - Two earlier sets agree on t2 at 20000 rows: +24.7% [+21.2, +31.4] on 83bcfe78695eeb31, which lacked the header
+    check, and +16.2% [+4.3, +32.1] on the final binary while this host compiled (load 8-18, pt/ab_umr9lb_*.log).
+- Prediction (t2 +10% to +25% at 20000 rows, 0 to +3% at 2000, the rest within 2%): t2 at 20000 above its band, the
+  rest inside their intervals. Kill line (t2 under 5%, or a loss past 2% with its CI clear of zero): not reached.
+- Correction to the bd-mh7cs entry below: its "about 30% of commits still take the group path" at t2 is partly this
+  limit, and the 92-93% success share quoted in that bead's notes came from a counter placed before this check.
+- Keepers: bd_ih8ak_certificate_append_tail `commits_past_the_first_wal_index_segment_keep_the_sync_path` (frames
+  4062-4064 beside a sibling's open transaction, frame 8159 alone, and a segment with stale hash slots after a
+  TRUNCATE, each read by a stock process; with no later segment mapped, as on main, it fails); fsqlite-wal
+  `append_regions_follow_the_live_maximum_frame` (torn copy, stale checksum); fsqlite-vfs
+  `shm_map_attached_keeps_the_last_later_region_under_the_same_claims`; wal_adapter
+  `append_gate_needs_every_region_its_frames_fall_in`.
+- Next: at t4 and t8 most commits share flushes and each flush is serial: about 82 us of CPU at t8, of which 23 us is a
+  size read made before the append gate (bd-hf8r0). BEGIN after a sibling's commit costs 28-40 us against 6 us alone.
+- Retry condition: none; kept. Revisit only if a profile shows mapping calls in `map_append_later_regions`.
+
 ## 2026-12-19 - KEPT (bd-mh7cs v3b: a COMMIT beside one open in-process writer takes the sync path past that writer's unrelated commits; 2 writers +40.7% txn/s, 0.28x to 0.41x stock 3.54.1 live, still a loss; 1, 4 and 8 writers unchanged, 3 writers undecided at -2.5%)
 
 - Target: two in-process writers, one-row transactions on separate tables, synchronous=NORMAL. Every COMMIT beside an

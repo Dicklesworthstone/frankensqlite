@@ -385,11 +385,32 @@ struct ObservedAppendGateWalState {
 struct AppendGateInnerCache {
     observed_wal: Option<ObservedAppendGateWalState>,
     region_zero: Option<fsqlite_vfs::ShmRegion>,
+    /// The later regions, ascending, that the pager mapped under this gate for
+    /// the commit's own frames (bd-umr9l).
+    later_regions: smallvec::SmallVec<[(u32, fsqlite_vfs::ShmRegion); 1]>,
     /// The pager supplied a region 0 for this gate, which it does only while
     /// its handle holds the main-file WAL-lifetime read lock (bd-todm5: no
     /// stock close can unlink the `-wal` meanwhile, so the gate may rely on
     /// a path probe made earlier in the same WAL generation).
     wal_lifetime_held: bool,
+}
+
+impl AppendGateInnerCache {
+    /// Whether this gate holds the mapping of every WAL-index region that
+    /// frames `first..=last` fall in. The synchronous append maps nothing, so
+    /// without all of them the awaited append has to run (bd-umr9l).
+    fn holds_regions_of(&self, first: u32, last: u32) -> bool {
+        let (Ok(first), Ok(last)) = (
+            WalIndexFrameLocation::new(first),
+            WalIndexFrameLocation::new(last),
+        ) else {
+            return false;
+        };
+        self.region_zero.is_some()
+            && (first.region..=last.region).all(|number| {
+                number == 0 || self.later_regions.iter().any(|(held, _)| *held == number)
+            })
+    }
 }
 
 /// Outcome of comparing an on-disk WAL header against the attached handle.
@@ -3080,6 +3101,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         if let Some(cache) = self.append_gate_cache.as_mut() {
             cache.observed_wal = None;
             cache.region_zero = None;
+            cache.later_regions.clear();
         }
         let Some(reset) = self.pending_checkpoint_reset.as_mut() else {
             return Ok(());
@@ -3454,13 +3476,6 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         {
             return false;
         }
-        let Some(_) = self
-            .append_gate_cache
-            .as_ref()
-            .and_then(|cache| cache.region_zero.as_ref())
-        else {
-            return false;
-        };
         let Ok(start) = u32::try_from(self.wal.frame_count()) else {
             return false;
         };
@@ -3484,8 +3499,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         let Some(last_frame) = start.checked_add(frame_len_u32) else {
             return false;
         };
-        WalIndexFrameLocation::new(first_frame).is_ok_and(|loc| loc.region == 0)
-            && WalIndexFrameLocation::new(last_frame).is_ok_and(|loc| loc.region == 0)
+        self.append_gate_cache
+            .as_ref()
+            .is_some_and(|cache| cache.holds_regions_of(first_frame, last_frame))
     }
 
     fn try_append_frames_tracked_sync_inner(
@@ -3502,10 +3518,19 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 return Some((Err(err), VfsWriteCompletion::already_errored()));
             }
         }
-        let region_zero = self
-            .append_gate_cache
-            .as_ref()
-            .and_then(|cache| cache.region_zero.clone())?;
+        // Region 0 for the header, then each later region the pager mapped for
+        // this commit. One that a frame turns out not to need only costs the
+        // plan an empty pass over it.
+        let mut regions: smallvec::SmallVec<[(u32, fsqlite_vfs::ShmRegion); 2]> =
+            smallvec::SmallVec::new();
+        let cache = self.append_gate_cache.as_ref()?;
+        regions.push((0, cache.region_zero.clone()?));
+        regions.extend(
+            cache
+                .later_regions
+                .iter()
+                .map(|(number, region)| (*number, region.clone())),
+        );
         let baseline = self.baseline_verified_for_next_prepare.take()?;
         let baseline_bytes = self.baseline_bytes_verified_for_next_prepare.take();
         let generation = self.wal.generation_identity();
@@ -3569,9 +3594,6 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             multi_wal_frames = frames_buf;
             multi_wal_frames.as_slice()
         };
-        let mut regions: smallvec::SmallVec<[(u32, fsqlite_vfs::ShmRegion); 2]> =
-            smallvec::SmallVec::with_capacity(1);
-        regions.push((0, region_zero));
         let hash_hints: &[(u32, u32, usize)] = self
             .last_published_hash_hints
             .as_ref()
@@ -9128,6 +9150,16 @@ where
         if let Some(cache) = self.inner.append_gate_cache.as_mut() {
             cache.region_zero = Some(region_zero);
             cache.wal_lifetime_held = true;
+        }
+    }
+
+    fn note_append_gate_later_region(&mut self, number: u32, region: fsqlite_vfs::ShmRegion) {
+        if let Some(cache) = self.inner.append_gate_cache.as_mut() {
+            debug_assert!(
+                number > cache.later_regions.last().map_or(0, |(held, _)| *held),
+                "later WAL-index regions are supplied in ascending order"
+            );
+            cache.later_regions.push((number, region));
         }
     }
 
@@ -15015,6 +15047,35 @@ mod tests {
     }
 
     // -- WalBackendAdapter tests --
+
+    /// bd-umr9l: region 0 ends at frame 4062 and each later one holds 4096.
+    #[test]
+    fn append_gate_needs_every_region_its_frames_fall_in() {
+        let region = || fsqlite_vfs::ShmRegion::new(fsqlite_wal::wal_index::WAL_SHM_SEGMENT_BYTES);
+        let gate = |zero: bool, later: &[u32]| AppendGateInnerCache {
+            region_zero: zero.then(region),
+            later_regions: later.iter().map(|number| (*number, region())).collect(),
+            ..AppendGateInnerCache::default()
+        };
+        let only_zero = gate(true, &[]);
+        assert!(only_zero.holds_regions_of(1, 4_062));
+        assert!(!only_zero.holds_regions_of(4_063, 4_063));
+        assert!(!only_zero.holds_regions_of(4_062, 4_063), "one frame past region 0");
+        assert!(!only_zero.holds_regions_of(0, 1), "frames start at one");
+
+        let second = gate(true, &[1]);
+        assert!(second.holds_regions_of(4_062, 8_158));
+        assert!(!second.holds_regions_of(8_158, 8_159), "one frame past region 1");
+        let third = gate(true, &[2]);
+        assert!(third.holds_regions_of(8_159, 12_254));
+        assert!(!third.holds_regions_of(8_158, 8_159), "region 1 is not region 2");
+        assert!(gate(true, &[1, 2]).holds_regions_of(8_158, 8_159));
+
+        assert!(
+            !gate(false, &[1]).holds_regions_of(4_063, 4_063),
+            "the header lives in region 0"
+        );
+    }
 
     /// Heap-backed transport fixture: exercises the actual adapter and fault
     /// VFS, but supplies an initialized index explicitly. This does not prove

@@ -1038,6 +1038,32 @@ impl WalIndexFrameLocation {
     }
 }
 
+/// The SHM regions, first to last, that hold the mappings of `frame_count`
+/// frames appended after the live header's `mxFrame`.
+///
+/// For the owner of the WAL write lock, which no other commit can move the
+/// header under (bd-umr9l). The caller creates the regions named here, so
+/// only a header [`read_shared_wal_index_header`] accepts names any: a torn
+/// or damaged `mxFrame` would size the index file. `None` for such a header,
+/// for no frames, and for frames that do not fit a WAL.
+pub fn shared_wal_index_append_regions(
+    region_zero: &ShmRegion,
+    frame_count: usize,
+) -> Result<Option<std::ops::RangeInclusive<u32>>> {
+    let Some(header) = read_shared_wal_index_header(region_zero)? else {
+        return Ok(None);
+    };
+    let Some(last) = u32::try_from(frame_count)
+        .ok()
+        .filter(|count| *count > 0)
+        .and_then(|count| header.mx_frame.checked_add(count))
+    else {
+        return Ok(None);
+    };
+    let first = WalIndexFrameLocation::new(header.mx_frame + 1)?.region;
+    Ok(Some(first..=WalIndexFrameLocation::new(last)?.region))
+}
+
 fn native_region_base(region: u32) -> Result<u64> {
     if region == 0 {
         return Ok(0);
@@ -4600,6 +4626,57 @@ mod tests {
 
         let dbg = format!("{a:?}");
         assert!(dbg.contains("WalHashLookup"));
+    }
+
+    /// bd-umr9l: the regions follow the live `mxFrame`, across both a region's
+    /// last frame and the next one's first, and frames no WAL can hold name
+    /// none.
+    #[test]
+    fn append_regions_follow_the_live_maximum_frame() {
+        let region = ShmRegion::new(WAL_SHM_SEGMENT_BYTES);
+        let regions_after = |mx_frame: u32, frame_count: usize| {
+            let mut header = shared_header_fixture(4096, 1);
+            header.mx_frame = mx_frame;
+            header.update_checksum().unwrap();
+            publish_shared_wal_index_header(&region, &header).unwrap();
+            shared_wal_index_append_regions(&region, frame_count).unwrap()
+        };
+        for (mx_frame, frame_count, expected) in [
+            (0, 1, 0..=0),
+            (4_061, 1, 0..=0),
+            (4_061, 2, 0..=1),
+            (4_062, 1, 1..=1),
+            (8_157, 1, 1..=1),
+            (8_157, 2, 1..=2),
+            (4_062, 4_097, 1..=2),
+            (0, 8_159, 0..=2),
+        ] {
+            assert_eq!(
+                regions_after(mx_frame, frame_count),
+                Some(expected),
+                "{frame_count} frames after frame {mx_frame}"
+            );
+        }
+        assert_eq!(regions_after(7, 0), None);
+        assert_eq!(regions_after(u32::MAX, 1), None);
+        assert_eq!(regions_after(u32::MAX - 1, 2), None);
+
+        // A damaged `mxFrame` would have the caller create regions up to it:
+        // neither one torn copy nor two equal ones with a stale checksum pass.
+        assert_eq!(regions_after(5, 1), Some(0..=0));
+        for copy in [0, WAL_INDEX_HDR_BYTES] {
+            region
+                .atomic_store_u32_ne(copy + 16, 0x7fff_0000, Ordering::Release)
+                .unwrap();
+            assert_eq!(shared_wal_index_append_regions(&region, 1).unwrap(), None);
+        }
+        assert_eq!(
+            WalIndexHdr::from_bytes(&region.lock()[..WAL_INDEX_HDR_BYTES])
+                .unwrap()
+                .mx_frame,
+            0x7fff_0000,
+            "the damage above hit `mxFrame` in the first copy"
+        );
     }
 
     /// A first region whose frames `1..=pages.len()` map to `pages`.

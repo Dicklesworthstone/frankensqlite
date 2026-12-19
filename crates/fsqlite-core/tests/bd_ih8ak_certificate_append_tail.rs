@@ -787,3 +787,217 @@ fn a_commit_after_a_sibling_wrote_its_page_since_begin_keeps_the_siblings_row() 
         }
     });
 }
+
+/// The live `-shm` maps exactly the WAL's frames, in stock's layout: every
+/// segment in use equals one rebuilt from the WAL's own frame headers.
+fn assert_wal_index_maps_the_wal(db_path: &str, context: &str) {
+    use fsqlite_wal::wal_index::{
+        WAL_SHM_FIRST_HEADER_BYTES, WAL_SHM_SEGMENT_BYTES, WalIndexFrameLocation,
+        append_native_wal_index_entry,
+    };
+
+    let wal = std::fs::read(format!("{db_path}-wal")).expect("read the WAL");
+    let shm = std::fs::read(format!("{db_path}-shm")).expect("read the WAL-index");
+    let mx_frame = u32::from_ne_bytes(shm[16..20].try_into().expect("mxFrame"));
+    assert_eq!(
+        u64::from(mx_frame),
+        wal_frame_count(db_path),
+        "{context}: the header publishes the WAL's last frame"
+    );
+    let region_of = |frame: u32| {
+        let location = WalIndexFrameLocation::new(frame).expect("frame location");
+        usize::try_from(location.region).expect("region number")
+    };
+    let mut rebuilt = vec![vec![0_u8; WAL_SHM_SEGMENT_BYTES]; region_of(mx_frame) + 1];
+    let frame_bytes = usize::try_from(WAL_FRAME_BYTES).expect("frame size");
+    let frames = wal[usize::try_from(WAL_HEADER_BYTES).expect("header size")..].chunks(frame_bytes);
+    for (frame, bytes) in (1..=mx_frame).zip(frames) {
+        let page = u32::from_be_bytes(bytes[..4].try_into().expect("page number"));
+        append_native_wal_index_entry(&mut rebuilt[region_of(frame)], frame, page)
+            .expect("rebuild the mapping");
+    }
+    for (number, expected) in rebuilt.iter().enumerate() {
+        let start = if number == 0 {
+            WAL_SHM_FIRST_HEADER_BYTES
+        } else {
+            0
+        };
+        let live = &shm[number * WAL_SHM_SEGMENT_BYTES..][..WAL_SHM_SEGMENT_BYTES];
+        assert!(
+            live[start..] == expected[start..],
+            "{context}: segment {number} differs from the one the WAL's frames build"
+        );
+    }
+}
+
+/// Database and expected `sum(n)` the child process below reads; unset in an
+/// ordinary test run.
+const STOCK_READER_DB: &str = "BD_UMR9L_STOCK_READER_DB";
+const STOCK_READER_SUM: &str = "BD_UMR9L_STOCK_READER_SUM";
+
+/// Not a test of its own: the stock reader process of
+/// `commits_past_the_first_wal_index_segment_keep_the_sync_path`, which finds
+/// every page through the live `-shm`.
+#[test]
+fn stock_reader_child() {
+    let (Some(path), Ok(expected)) = (
+        std::env::var_os(STOCK_READER_DB),
+        std::env::var(STOCK_READER_SUM),
+    ) else {
+        return;
+    };
+    let stock = rusqlite::Connection::open(path).expect("stock opens the live database");
+    let sum: i64 = stock
+        .query_row(
+            "SELECT (SELECT sum(n) FROM s) + (SELECT sum(n) FROM t)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("stock sums the rows");
+    assert_eq!(sum.to_string(), expected);
+    let verdict: String = stock
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity_check");
+    assert_eq!(verdict, "ok");
+}
+
+/// bd-umr9l: a WAL that does not restart outgrows the WAL-index's first
+/// segment at frame 4062, and commits keep the synchronous path past it. On
+/// that path a commit appends no certificate record; the group path, which
+/// took them all from there on, appends one each. Three crossings: a commit
+/// whose frames straddle the end of the first segment, beside a sibling's open
+/// transaction; one whose single frame is the third segment's first; and one
+/// that starts a segment still holding the mappings of a WAL generation since
+/// truncated. After each, the live index is stock's, byte
+/// for byte, and a stock process reads the newest rows through it.
+#[test]
+fn commits_past_the_first_wal_index_segment_keep_the_sync_path() {
+    const PAD: &str = "zeroblob(3000)";
+    const FILLER_ROWS: u32 = 3_900;
+
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("segments.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        // Every row fills a leaf of its own and keeps its size, so an UPDATE
+        // of k rows is k frames and never grows the database.
+        let a = open_normal(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        a.execute("BEGIN").await.expect("begin the fixture");
+        for (table, rows) in [("s", 4), ("t", 4), ("filler", FILLER_ROWS)] {
+            a.execute(&format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, pad BLOB)"
+            ))
+            .await
+            .expect("ddl");
+            for id in 1..=rows {
+                a.execute(&format!(
+                    "INSERT INTO {table} VALUES ({id}, 1000, {PAD})"
+                ))
+                .await
+                .expect("fixture row");
+            }
+        }
+        a.execute("COMMIT").await.expect("commit the fixture");
+        let b = open_normal(&path).await;
+        let mut sum = 8 * 1000_i64;
+        assert_eq!(count(&b, "SELECT sum(n) FROM s").await, 4000);
+
+        let update_one = "UPDATE s SET n = n + 1 WHERE id = 1";
+        // One-frame commits until the WAL ends at `last`.
+        macro_rules! commit_up_to {
+            ($last:expr) => {{
+                let start = wal_frame_count(&path);
+                assert!(start <= $last, "the WAL already ends at frame {start}");
+                for _ in start..$last {
+                    a.execute(update_one).await.expect("one-frame commit");
+                    sum += 1;
+                }
+                assert_eq!(wal_frame_count(&path), $last, "one frame per commit");
+            }};
+        }
+        let check = |context: &str, sum: i64| {
+            assert_wal_index_maps_the_wal(&path, context);
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["stock_reader_child", "--exact", "--test-threads=1"])
+                .env(STOCK_READER_DB, &path)
+                .env(STOCK_READER_SUM, sum.to_string())
+                .output()
+                .expect("run the stock reader");
+            assert!(child.status.success(), "{context}: the stock reader failed: {child:?}");
+        };
+
+        // Frames 4062 to 4064, with a sibling's transaction open over them.
+        commit_up_to!(4_061);
+        let records = assert_ordered_records(&path, "below the first crossing").len();
+        b.execute("BEGIN").await.expect("begin b");
+        b.execute("UPDATE t SET n = n + 1 WHERE id = 1")
+            .await
+            .expect("b writes its own page");
+        a.execute("UPDATE s SET n = n + 1 WHERE id <= 3")
+            .await
+            .expect("the straddling commit");
+        assert_eq!(wal_frame_count(&path), 4_064, "it wrote three frames");
+        b.execute("COMMIT").await.expect("commit b past it");
+        sum += 4;
+        assert_eq!(wal_frame_count(&path), 4_065);
+        commit_up_to!(4_070);
+        assert_eq!(
+            assert_ordered_records(&path, "past the first crossing").len(),
+            records,
+            "commits past the first segment append no record: they took the sync path"
+        );
+        check("past the first crossing", sum);
+
+        // Frame 8159 alone is the third segment's first.
+        a.execute("UPDATE filler SET n = n + 1")
+            .await
+            .expect("rewrite the filler");
+        commit_up_to!(8_158);
+        let records = assert_ordered_records(&path, "below the second crossing").len();
+        commit_up_to!(8_165);
+        assert_eq!(
+            assert_ordered_records(&path, "past the second crossing").len(),
+            records,
+            "commits past the second segment took the sync path"
+        );
+        check("past the second crossing", sum);
+
+        // The next generation reaches a segment that maps the previous one.
+        a.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            .await
+            .expect("truncate the WAL");
+        assert_eq!(
+            wal_frame_count(&path),
+            0,
+            "the checkpoint truncated the WAL"
+        );
+        a.execute("UPDATE filler SET n = n + 1")
+            .await
+            .expect("rewrite the filler in the new generation");
+        commit_up_to!(4_062);
+        // Counted alone: the sidecar still holds the old generation's records,
+        // whose frame numbers do not order against these.
+        let records = sidecar_intervals(&path).len();
+        commit_up_to!(4_070);
+        assert_eq!(
+            sidecar_intervals(&path).len(),
+            records,
+            "commits over a stale segment took the sync path"
+        );
+        check("in the stale segment", sum);
+
+        for (name, conn) in [("a", &a), ("b", &b)] {
+            assert_eq!(
+                count(conn, "SELECT (SELECT sum(n) FROM s) + (SELECT sum(n) FROM t)").await,
+                sum,
+                "connection {name} reads every commit"
+            );
+        }
+        assert_stock_reads_a_copy(
+            &path,
+            &[("s", 4), ("t", 4), ("filler", i64::from(FILLER_ROWS))],
+        );
+    });
+}

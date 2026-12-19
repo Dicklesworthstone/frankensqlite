@@ -384,6 +384,13 @@ pub trait WalBackend: Send + Sync {
     /// during the gate (bd-todm5). Ignored outside a held append gate.
     fn note_append_gate_region_zero(&mut self, _region_zero: fsqlite_vfs::ShmRegion) {}
 
+    /// Supply a later WAL-index region that the commit's frames fall in, mapped
+    /// under the same append-lock guard as region 0 and after it, in ascending
+    /// order. The synchronous append maps nothing itself: it declines when it
+    /// holds a frame's region neither as region 0 nor from here (bd-umr9l).
+    /// Ignored outside a held append gate.
+    fn note_append_gate_later_region(&mut self, _number: u32, _region: fsqlite_vfs::ShmRegion) {}
+
     /// Under the held append gate, before a commit's durability boundary:
     /// verify that the certificate sidecar ends at a record boundary the
     /// commit's certificate can be appended at, for that commit's append to

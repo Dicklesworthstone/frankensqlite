@@ -2539,6 +2539,7 @@ impl Vfs for UnixVfs {
             shm_info: None,
             shm_dms_lifetime_claim: false,
             attached_shm_region0: None,
+            attached_shm_tail: None,
             first_attach_dms: FirstAttachDms::Idle,
             private_reader_shm: None,
             busy_timeout_ms: 0,
@@ -3105,6 +3106,10 @@ pub struct UnixFile {
     /// and inode mutex) before either claim is released, so it never
     /// outlives the hold it was validated under.
     attached_shm_region0: Option<crate::shm::ShmRegion>,
+    /// bd-umr9l: the same, for the last region past the first that
+    /// `shm_map_attached` returned, with its number: the segment a WAL longer
+    /// than region 0 covers is appended to.
+    attached_shm_tail: Option<(u32, crate::shm::ShmRegion)>,
     /// bd-ioq6x: whether the first attachment tries the DMS byte EXCLUSIVE,
     /// and whether that try is held. The held claim lives in the SHM table's
     /// DMS slot (`exclusive_owner` plus this owner's SHARED count), so close
@@ -3876,6 +3881,7 @@ impl UnixFile {
     fn release_wal_lifetime_claim(&mut self) -> Result<()> {
         // bd-w5de1: before the claim goes, and before the inode mutex.
         self.attached_shm_region0 = None;
+        self.attached_shm_tail = None;
         if self.wal_lifetime_claim == WalLifetimeClaim::Unclaimed {
             return Ok(());
         }
@@ -4005,6 +4011,7 @@ impl UnixFile {
         // bd-w5de1: before the DMS claim goes, and before any SHM mutex is
         // taken (the alias's mapping lifetime reenters SHM state on drop).
         self.attached_shm_region0 = None;
+        self.attached_shm_tail = None;
         let Some(info_arc) = self.shm_info.as_ref().map(Arc::clone) else {
             if delete {
                 return Err(FrankenError::Busy);
@@ -5083,6 +5090,7 @@ impl UnixFile {
             shm_info: Some(Arc::clone(shm_info)),
             shm_dms_lifetime_claim: false,
             attached_shm_region0: None,
+            attached_shm_tail: None,
             first_attach_dms: FirstAttachDms::Idle,
             private_reader_shm: None,
             busy_timeout_ms: self.busy_timeout_ms,
@@ -5151,6 +5159,7 @@ impl UnixFile {
             shm_dms_lifetime_claim: self.shm_dms_lifetime_claim,
             // The shell keeps no hold, so it keeps no alias (cleared below).
             attached_shm_region0: None,
+            attached_shm_tail: None,
             first_attach_dms: FirstAttachDms::Idle,
             private_reader_shm: self.private_reader_shm.take(),
             busy_timeout_ms: self.busy_timeout_ms,
@@ -5161,6 +5170,7 @@ impl UnixFile {
         self.wal_lifetime_claim = WalLifetimeClaim::Unclaimed;
         self.shm_dms_lifetime_claim = false;
         self.attached_shm_region0 = None;
+        self.attached_shm_tail = None;
         self.transient_shared_pending_gate = false;
         self.delete_on_close = false;
         self.closed = true;
@@ -5201,6 +5211,7 @@ impl UnixFile {
             shm_info: None,
             shm_dms_lifetime_claim: false,
             attached_shm_region0: None,
+            attached_shm_tail: None,
             first_attach_dms: FirstAttachDms::Idle,
             private_reader_shm: None,
             busy_timeout_ms: 0,
@@ -5344,6 +5355,7 @@ impl VfsFile for UnixFile {
         // bd-w5de1: the alias never outlives the handle's claims, and is
         // dropped before any SHM or inode mutex is taken.
         self.attached_shm_region0 = None;
+        self.attached_shm_tail = None;
         if self.closed {
             return Ok(());
         }
@@ -7019,23 +7031,35 @@ impl VfsFile for UnixFile {
         // since. The first-attach EXCLUSIVE window is excluded: that holder
         // is the one attacher entitled to reset the file.
         let attached = |file: &Self| {
-            region == 0
-                && file.wal_lifetime_claim == WalLifetimeClaim::Held
+            file.wal_lifetime_claim == WalLifetimeClaim::Held
                 && file.shm_dms_lifetime_claim
                 && file.first_attach_dms == FirstAttachDms::Idle
         };
         let wanted = usize::try_from(size).unwrap_or(usize::MAX);
-        if attached(self)
-            && let Some(alias) = &self.attached_shm_region0
-            && alias.len() >= wanted
-        {
-            return Ok(alias.share());
+        if attached(self) {
+            let alias = if region == 0 {
+                self.attached_shm_region0.as_ref()
+            } else {
+                self.attached_shm_tail
+                    .as_ref()
+                    .filter(|(number, _)| *number == region)
+                    .map(|(_, alias)| alias)
+            };
+            if let Some(alias) = alias
+                && alias.len() >= wanted
+            {
+                return Ok(alias.share());
+            }
         }
         let mapped = self.shm_map(cx, region, size, false)?;
         if attached(self) {
             // No SHM or inode mutex is held here, so the alias this replaces
             // may run its destructor.
-            self.attached_shm_region0 = Some(mapped.share());
+            if region == 0 {
+                self.attached_shm_region0 = Some(mapped.share());
+            } else {
+                self.attached_shm_tail = Some((region, mapped.share()));
+            }
         }
         Ok(mapped)
     }
@@ -14169,6 +14193,60 @@ mod tests {
         last.shm_unmap(&cx, true)
             .expect("the handle's own alias does not refuse the deleting unmap");
         last.close(&cx).unwrap();
+    }
+
+    /// bd-umr9l: the alias of the last later region follows region 0's rules,
+    /// and is only ever returned for the region it maps.
+    #[test]
+    fn shm_map_attached_keeps_the_last_later_region_under_the_same_claims() {
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let (_dir, path) = make_temp_path("shm-attached-tail.db");
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        drop(file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap());
+        assert!(
+            file.shm_map_attached(&cx, 1, SHM_SEGMENT_SIZE).is_err(),
+            "an attached map never creates a segment"
+        );
+        assert!(file.attached_shm_tail.is_none());
+        for region in [1_u32, 2] {
+            let created = file.shm_map(&cx, region, SHM_SEGMENT_SIZE, true).unwrap();
+            created
+                .atomic_store_u32_ne(0, 100 + region, Ordering::Release)
+                .unwrap();
+        }
+        let info = Arc::clone(file.shm_info.as_ref().unwrap());
+
+        for region in [1_u32, 2, 1] {
+            let mapped = file
+                .shm_map_attached(&cx, region, SHM_SEGMENT_SIZE)
+                .unwrap();
+            assert_eq!(
+                mapped.atomic_load_u32_ne(0, Ordering::Acquire).unwrap(),
+                100 + region,
+                "the alias of another region is never returned"
+            );
+            assert_eq!(
+                file.attached_shm_tail.as_ref().map(|(number, _)| *number),
+                Some(region)
+            );
+        }
+        assert!(
+            file.attached_shm_region0.is_none(),
+            "a later region does not stand in for region 0"
+        );
+
+        // Behind the held claims the kept region is returned without a probe;
+        // any other later region is still checked against the file.
+        info.lock().unwrap().file.set_len(12).unwrap();
+        drop(file.shm_map_attached(&cx, 1, SHM_SEGMENT_SIZE).unwrap());
+        assert!(file.shm_map_attached(&cx, 2, SHM_SEGMENT_SIZE).is_err());
+
+        file.shm_unmap(&cx, false).unwrap();
+        assert!(file.attached_shm_tail.is_none());
+        assert!(file.shm_map_attached(&cx, 1, SHM_SEGMENT_SIZE).is_err());
+        assert!(file.attached_shm_tail.is_none());
+        file.close(&cx).unwrap();
     }
 
     #[test]

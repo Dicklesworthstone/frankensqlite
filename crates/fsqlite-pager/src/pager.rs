@@ -15740,6 +15740,40 @@ fn attach_group_commit_conflict_metadata(
     batch
 }
 
+/// Map the WAL-index regions past region 0 that `frame_count` more frames fall
+/// in, for the holder of the append lock, which keeps them where they are
+/// (bd-umr9l). A WAL that cannot restart, because transactions overlap or a
+/// reader is pinned, soon outgrows region 0's 4062 frames, and the synchronous
+/// append maps nothing itself.
+///
+/// The region being filled comes from the handle's own alias; the first frame
+/// of a new one creates it. Nothing is mapped for a header that is torn or
+/// fails its checksum, and a region that cannot be mapped is left out: the
+/// backend then declines the synchronous append, and the awaited one maps it
+/// and reports why it could not.
+fn map_append_later_regions<F: VfsFile>(
+    cx: &Cx,
+    file: &mut F,
+    region_zero: &fsqlite_vfs::ShmRegion,
+    frame_count: usize,
+) -> smallvec::SmallVec<[(u32, fsqlite_vfs::ShmRegion); 1]> {
+    let mut mapped = smallvec::SmallVec::new();
+    if let Ok(Some(regions)) =
+        fsqlite_wal::wal_index::shared_wal_index_append_regions(region_zero, frame_count)
+    {
+        for number in regions.filter(|number| *number > 0) {
+            let Ok(region) = file
+                .shm_map_attached(cx, number, fsqlite_vfs::shm::SHM_SEGMENT_SIZE)
+                .or_else(|_| file.shm_map(cx, number, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, true))
+            else {
+                break;
+            };
+            mapped.push((number, region));
+        }
+    }
+    mapped
+}
+
 /// Tells a WAL backend, for as long as this lives, that the cross-process
 /// append gate and the backend's write guard are held (see
 /// [`WalBackend::note_append_gate_held`]). Dropping it, on every exit path
@@ -36240,6 +36274,20 @@ where
                                 } else {
                                     None
                                 };
+                            // Prepared frames never take the synchronous
+                            // append these are mapped for.
+                            let pre_mapped_later_regions = pre_mapped_region_zero
+                                .as_ref()
+                                .filter(|_| prepared_batch.is_none())
+                                .map(|region_zero| {
+                                    map_append_later_regions(
+                                        cx,
+                                        &mut *append_handle,
+                                        region_zero,
+                                        frame_count,
+                                    )
+                                })
+                                .unwrap_or_default();
                             drop(append_handle);
                             write_acquired = true;
                             exclusive_lock_us = elapsed_profile_us(t_excl_start);
@@ -36310,6 +36358,9 @@ where
                             let mut append_gate = HeldAppendGate::enter(wal_guard.as_mut());
                             if let Some(region_zero) = pre_mapped_region_zero {
                                 append_gate.note_append_gate_region_zero(region_zero);
+                            }
+                            for (number, region) in pre_mapped_later_regions {
+                                append_gate.note_append_gate_later_region(number, region);
                             }
                             let wal = &mut *append_gate;
                                 // A connection-local WAL backend can lag a
@@ -39051,7 +39102,7 @@ where
 
             // Acquire external WAL append lock (`WAL_WRITE_LOCK`).
             let durability_cx = cx.clone().without_busy_wait_budget();
-            let pre_mapped_region_zero = {
+            let (pre_mapped_region_zero, pre_mapped_later_regions) = {
                 let Ok(mut append_handle) = self.db_file.try_write() else {
                     abort_sole_flush(&self.group_commit_queue);
                     return None;
@@ -39070,11 +39121,18 @@ where
                     abort_sole_flush(&self.group_commit_queue);
                     return None;
                 }
-                cached_begin_region_zero.or_else(|| {
+                let region_zero = cached_begin_region_zero.or_else(|| {
                     append_handle
                         .shm_map(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, false)
                         .ok()
-                })
+                });
+                let later_regions = region_zero
+                    .as_ref()
+                    .map(|region_zero| {
+                        map_append_later_regions(cx, &mut *append_handle, region_zero, frame_count)
+                    })
+                    .unwrap_or_default();
+                (region_zero, later_regions)
             };
 
             let unlock_append_gate_already_masked =
@@ -39131,6 +39189,9 @@ where
                 let witness_region = pre_mapped_region_zero.clone();
                 if let Some(region_zero) = pre_mapped_region_zero {
                     append_gate.note_append_gate_region_zero(region_zero);
+                }
+                for (number, region) in pre_mapped_later_regions {
+                    append_gate.note_append_gate_later_region(number, region);
                 }
                 let wal = &mut *append_gate;
 
