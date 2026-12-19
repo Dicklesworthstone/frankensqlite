@@ -94,6 +94,45 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-nga3r: COMMIT asks the `-wal` file for a dead writer's tail only when an append left its in-flight mark in `-shm`; 1 writer 7.78 -> 6.19 syscalls per transaction, txn/s +10.4%; every row still loses to stock 3.54.1 live)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, one writer first. Every COMMIT ran an fstat of
+  `-wal` and, for 0.40 of them, a 24-byte pread past the end, about 10% of that writer's cycles. Both exist for one
+  case, GH#534: a FrankenSQLite writer killed between its last WAL frame and its `-shm` publication, seen by a
+  connection that was already open.
+- Change: every append sets a mark in shared memory (the top bit of `WalCkptInfo.notUsed0`, beside the commit witness of
+  bd-r919y) under WAL_WRITE_LOCK before its first frame and clears it once the append is published. The kernel drops a
+  killed writer's lock but not its mark. The preflight runs the fstat and the probe only when the mark is set or the
+  paths are not yet proven in this WAL generation. This is the argument the bd-todm5 and 2026-12-18 entries ask for
+  before that fstat may go.
+- Behavior change: a killed STOCK writer sets no mark. If it died after writing frames it had not published, the next
+  commit of an already open FrankenSQLite connection may write over them, as stock's own next writer does. That commit
+  was never acknowledged. A killed FrankenSQLite writer, a failed append and a failed fsync leave the mark set, so the
+  next commit runs the full check as before.
+- Files: fsqlite-wal `wal_index.rs`; fsqlite-core `wal_adapter.rs`, `tests/gh534_sigkill_unpublished_wal_tail.rs`.
+- Measured (tmpfs, thinkstation1, performance governor, stock live in every run, arms alternating; base 30fbdecac
+  2a887edb764973b5, candidate cd21ca20b 6c8bd17a5c17c256, which differs from the landed commit by formatting only;
+  36 pairs, 12 at 20,000 rows per thread and 24 at 2,000):
+
+  | writers | txn/s, paired median | 95% CI | CPU per txn | vs stock, 20,000 rows/thread | vs stock, 2,000 rows/thread |
+  |---|---|---|---|---|---|
+  | 1 | +10.4% | [+9.1, +13.8] | -9.2% [-12.4, -7.8] | 0.532x -> 0.626x | 0.568x -> 0.621x |
+  | 2 | +5.8% | [+1.0, +10.9] | -4.7% [-9.2, +3.0] | 0.385x -> 0.430x | 0.461x -> 0.478x |
+  | 4 | +2.9% | [+0.1, +4.4] | -3.8% [-5.6, +1.3] | 0.392x -> 0.407x | 0.453x -> 0.451x |
+  | 8 | +2.9% | [+1.3, +6.1] | -3.0% [-4.2, -0.4] | 0.482x -> 0.494x | 0.558x -> 0.575x |
+
+  The gain is larger at 20,000 rows per thread (1 writer +17.2%, 2 writers +12.0%) than at 2,000 (+9.1%, and +1.0% with
+  an interval that includes zero). Syscalls of one writer over 3,000 transactions (strace): `-wal` fstat 3,029 -> 40,
+  `-wal` pread 2,241 -> 432, everything else unchanged.
+- Prediction and kill line: 6.4 or fewer syscalls, met (6.19). 1 writer +6% to +11%, met. 2 writers +1% to +4%,
+  exceeded. 4 and 8 writers 0% to +3%, met. The kill line (1 writer under +3%, any row clearly down over 2%, a crash
+  keeper red) was not reached.
+- Keepers and mutants: the SIGKILL keeper (`--features fault-injection`) now also has a survivor that was open and had
+  committed in the same generation before the crash; unit tests cover the mark beside the witness. Three mutants (the
+  async append sets no mark, the sync append sets no mark, the preflight ignores the mark) each fail the SIGKILL keeper;
+  the control passes. The first version of that keeper let the first mutant pass, which is why it was widened.
+- Retry condition: none, kept.
+
 ## 2026-12-19 - KEPT (bd-3gu63: connections of one process learn each other's new WAL frames from memory; frame reads per transaction -48% / -76% / -63% at 2 / 4 / 8 writers; txn/s +2.4% at 4 writers, +5.2% at 8, 1 and 2 writers unchanged; every row still loses to stock 3.54.1 live)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`. Every connection read every sibling's whole frames
