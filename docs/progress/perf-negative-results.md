@@ -94,6 +94,33 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-b1tcv: BEGIN and COMMIT use the attached -shm region without checking its length again; 1 writer +5% to +6% txn/s, 0.51x to 0.53x stock 3.54.1 live at 20000 rows, still a loss; 2 writers +9.0% on the long WAL; 4 and 8 writers undecided)
+
+- Target: one-row transactions, synchronous=NORMAL. BEGIN, the reader-mark admission and the WAL-index mapping before a
+  COMMIT all called `shm_map`, which asks the file system for the `-shm` length each time (one `statx` per transaction
+  with one writer, 1.6 with four), although the region was already attached.
+- Change: those four sites call `shm_map_attached` (bd-w5de1), which returns the region attached under the DMS claim this
+  connection still holds. While that claim is held no process truncates the file, so the length cannot have changed
+  (owner decision 2026-12-16, "Trust DMS while held"). Without an attached region the call checks as before.
+- Measured (`mt-mvcc-bench --one-row-per-transaction --separate-tables`, tmpfs, thinkstation1, performance governor, base
+  6ace93818863fbe4 (main with bd-hf8r0) vs candidate 2e563e23c90b201d, arm order swapped in half the logs, stock live in
+  every run; logs pt/ab_b1tcv2_*.log). Paired median with 95% bootstrap CI, then fsqlite/stock:
+  - 20000 rows per thread (6 pairs): t1 +5.8% [+3.6, +9.4], 0.51x to 0.53x; t2 +9.0% [+1.7, +12.6], 0.33x to 0.36x,
+    CPU 65.8 to 59.6 us/txn; t4 +0.8% [-5.9, +6.1], 0.34x to 0.33x; t8 -0.2% [-3.4, +4.8], 0.42x to 0.43x
+  - 2000 rows per thread (12 pairs): t1 +4.6% [+3.3, +6.3], 0.54x to 0.57x; t2 +3.2% [-6.3, +10.7], 0.39x to 0.40x;
+    t4 -3.4% [-4.4, +2.0], 0.38x to 0.39x; t8 -0.7% [-2.0, +1.7], 0.53x to 0.50x
+  - Syscalls per transaction (strace, 1000 rows per thread): `statx` on `-shm` 1.03 to 0 at one writer and 1.61 to 0 at
+    four; total 11.4 to 10.7 at one writer.
+- Prediction (1 writer -1.0 statx and +4% to +9%, 2, 4 and 8 writers 0 to +4%): 1 writer inside its band, 2 writers above
+  it on the long WAL, 4 and 8 undecided. Kill line (1 writer under +2%, or a loss past 2% with its CI clear of zero): not
+  reached. The t4 row at 2000 rows is the one to watch: -3.4%, with zero inside its interval.
+- Keeper: bd_ih8ak_path_identity_once_per_transaction `transactions_of_an_attached_connection_do_not_check_the_shm_length`
+  (counter `shm_length_checks_total`; on main 1000 transactions checked 1028 times). The truncated `-shm` cases stay with
+  gh528_truncated_shm_first_attacher and bd_qgdzb_torn_shm_commit_recovery_oracle.
+- Next: BEGIN after a sibling's commit (bd-w4pr1.8). The `statx` on `-wal` at COMMIT, about one per transaction, finds a
+  crashed peer's unadvertised tail and may go only with an argument that keeps that protection.
+- Retry condition: none; kept.
+
 ## 2026-12-19 - KEPT (bd-hf8r0: a group flush reads no database size before the append gate unless it needs one; 4 writers +12% to +14% txn/s, 0.30x to 0.35x stock 3.54.1 live, 8 writers +11%, 0.38x to 0.42x, all still losses; 1 and 2 writers unchanged)
 
 - Target: in-process writers, one-row transactions on separate tables, synchronous=NORMAL. Before the append gate every

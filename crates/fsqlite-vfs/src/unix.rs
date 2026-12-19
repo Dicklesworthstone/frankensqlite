@@ -1922,6 +1922,19 @@ fn retire_orphaned_shm_entry(stale: Arc<Mutex<ShmInfo>>) {
 
 static SHM_OWNER_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// bd-b1tcv: how often this process checked the length of a `-shm` file
+/// before handing out a mapping (a test vacuity count; one relaxed add beside
+/// each check's system call).
+static SHM_LENGTH_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// How often this process checked the length of a `-shm` file before handing
+/// out a mapping. A connection that keeps its attachment adds none per
+/// transaction (bd-b1tcv).
+#[must_use]
+pub fn shm_length_checks_total() -> u64 {
+    SHM_LENGTH_CHECKS.load(Ordering::Relaxed)
+}
+
 fn next_shm_owner_id() -> u64 {
     SHM_OWNER_SEQ.fetch_add(1, Ordering::Relaxed)
 }
@@ -6933,6 +6946,7 @@ impl VfsFile for UnixFile {
             .ok_or_else(|| FrankenError::LockFailed {
                 detail: "shm_map file length overflow".to_string(),
             })?;
+        SHM_LENGTH_CHECKS.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_os = "linux")]
         let current_len = statx_fd_len(&info.file).map_err(FrankenError::Io)?;
         #[cfg(not(target_os = "linux"))]

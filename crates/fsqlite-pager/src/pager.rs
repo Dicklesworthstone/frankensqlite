@@ -6792,7 +6792,7 @@ impl<F: VfsFile + 'static> WalIndexShmSource<F> {
         }
         owner.native_reader.as_mut().expect("reader attempt is installed").main_wal_lifetime_held =
             file.holds_main_wal_lifetime_read_lock();
-        let region = match file.shm_map(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, false) {
+        let region = match file.shm_map_attached(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE) {
             Ok(region) => region,
             Err(FrankenError::CannotOpen { .. }) => {
                 return Ok(Admitted(WalNativeReadOutcome::RecoveryRequired(
@@ -21770,7 +21770,10 @@ where
                 }
                 let _ = file.restore_external_shared_snapshot_attempt(&cleanup_cx);
             };
-            let Ok(region) = file.shm_map(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, false) else {
+            // bd-b1tcv: the claims checked above have kept the region this
+            // handle validated valid, so a BEGIN does not stat the `-shm`.
+            let Ok(region) = file.shm_map_attached(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE)
+            else {
                 rollback_snapshot(&mut file, None);
                 return None;
             };
@@ -36272,11 +36275,10 @@ where
                                 if holds_wal_lifetime_under_gate == Some(true) {
                                     cached_begin_region_zero.or_else(|| {
                                         append_handle
-                                            .shm_map(
+                                            .shm_map_attached(
                                                 cx,
                                                 0,
                                                 fsqlite_vfs::shm::SHM_SEGMENT_SIZE,
-                                                false,
                                             )
                                             .ok()
                                     })
@@ -39141,7 +39143,7 @@ where
                 }
                 let region_zero = cached_begin_region_zero.or_else(|| {
                     append_handle
-                        .shm_map(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, false)
+                        .shm_map_attached(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE)
                         .ok()
                 });
                 let later_regions = region_zero

@@ -121,6 +121,52 @@ fn within_one_wal_generation_a_replaced_database_is_trusted_like_stock() {
     });
 }
 
+/// bd-b1tcv (owner decision 2026-12-16): the `-shm` file is as steady as the
+/// pathnames. A connection checks its length when it attaches, and not again
+/// at each BEGIN and COMMIT: neither alone, nor when a sibling's commit sends
+/// its BEGIN through the full admission path. The count is the process's, so
+/// the bound leaves room for the attachments of the tests beside this one.
+/// `gh528_truncated_shm_first_attacher` holds the other half: a new
+/// attachment checks the length again.
+#[test]
+fn transactions_of_an_attached_connection_do_not_check_the_shm_length() {
+    const TRANSACTIONS: i64 = 1_000;
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("steady.db");
+        let conn = open_wal_table(&db).await;
+        insert_in_transaction(&conn, 0).await;
+
+        let before = fsqlite_vfs::shm_length_checks_total();
+        for value in 1..=TRANSACTIONS {
+            insert_in_transaction(&conn, value).await;
+        }
+        let alone = fsqlite_vfs::shm_length_checks_total() - before;
+        assert!(
+            alone < 100,
+            "{TRANSACTIONS} transactions of one connection checked the -shm length {alone} times"
+        );
+
+        let peer = open_wal_table(&db).await;
+        insert_in_transaction(&peer, TRANSACTIONS + 1).await;
+        let before = fsqlite_vfs::shm_length_checks_total();
+        for value in 0..TRANSACTIONS / 2 {
+            insert_in_transaction(&conn, TRANSACTIONS + 2 + 2 * value).await;
+            insert_in_transaction(&peer, TRANSACTIONS + 3 + 2 * value).await;
+        }
+        let alternating = fsqlite_vfs::shm_length_checks_total() - before;
+        assert!(
+            alternating < 100,
+            "{TRANSACTIONS} alternating transactions checked the -shm length {alternating} times"
+        );
+        let rows = conn
+            .query("SELECT count(*) FROM t")
+            .await
+            .expect("count the rows");
+        assert_eq!(count(&rows), 2 * TRANSACTIONS + 2);
+    });
+}
+
 #[test]
 fn a_new_wal_generation_makes_the_next_statement_probe_and_refuse_a_replaced_database() {
     asupersync::test_utils::run_test(|| async {

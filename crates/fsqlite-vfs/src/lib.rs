@@ -1169,7 +1169,7 @@ pub use traits::{
     active_database_mmap_count,
 };
 #[cfg(all(feature = "native", unix))]
-pub use unix::{UnixFile, UnixVfs};
+pub use unix::{UnixFile, UnixVfs, shm_length_checks_total};
 #[cfg(all(feature = "native", target_os = "linux"))]
 pub use uring::{IoUringFile, IoUringVfs};
 #[cfg(all(feature = "native", target_os = "windows"))]
