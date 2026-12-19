@@ -681,6 +681,18 @@ pub trait WalBackend: Send + Sync {
         None
     }
 
+    /// bd-mh7cs: whether `matches` holds for the page of any frame from
+    /// `first_frame` (0-based) through the published snapshot's last commit,
+    /// answered from the frame headers this handle holds in memory. `None`
+    /// when it does not hold one of them, or the backend keeps none.
+    fn any_published_page_since(
+        &self,
+        _first_frame: usize,
+        _matches: &mut dyn FnMut(u32) -> bool,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Capture the currently pinned read snapshot for this handle, if any.
     ///
     /// Backends that do not pin generation-stamped read snapshots may return
@@ -2150,6 +2162,19 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         false
     }
 
+    /// bd-mh7cs: whether [`try_commit_sync`](Self::try_commit_sync) may take
+    /// this commit although another write-capable transaction of this process
+    /// is open on its file: there is only one (from two on, commits share
+    /// group flushes instead), the commit does not sync, and this process's
+    /// last commit left a size and certificate it can follow. A cheap
+    /// pre-check that lets a caller skip planning for a synchronous attempt
+    /// that would only give up; under the append gate that attempt proves the
+    /// rest, that every commit since this transaction's BEGIN is this
+    /// process's and touched nothing it read or writes.
+    fn sync_commit_may_run_beside_siblings(&self) -> bool {
+        false
+    }
+
     /// bd-emim5 (b) step 1: whether `page_no`, which
     /// [`allocate_page`](Self::allocate_page) has just returned, is a fresh
     /// end-of-file page private to this transaction until it commits.
@@ -3445,6 +3470,10 @@ impl TransactionHandle for TransactionKind {
 
     fn is_sole_writing_transaction(&self) -> bool {
         dispatch_transaction_kind!(self, txn => txn.is_sole_writing_transaction())
+    }
+
+    fn sync_commit_may_run_beside_siblings(&self) -> bool {
+        dispatch_transaction_kind!(self, txn => txn.sync_commit_may_run_beside_siblings())
     }
 
     fn allocated_page_is_private_eof(&self, page_no: PageNumber) -> bool {

@@ -94,6 +94,42 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT (bd-mh7cs v3b: a COMMIT beside one open in-process writer takes the sync path past that writer's unrelated commits; 2 writers +40.7% txn/s, 0.28x to 0.41x stock 3.54.1 live, still a loss; 1, 4 and 8 writers unchanged, 3 writers undecided at -2.5%)
+
+- Target: two in-process writers, one-row transactions on separate tables, synchronous=NORMAL. Every COMMIT beside an
+  open sibling transaction took `commit_wal_group_commit_with_snapshot`: 72-86 us of commit CPU against 16-17 us with
+  one writer, although 99% of its flushes held one transaction.
+- Change: `try_commit_wal_sole_writer_sync` (pager.rs) may run beside one other write-capable transaction when the
+  commit does not sync. It waits up to ~40 us (4,096 spin hints) for a flush in progress, takes the append gate, and
+  only then picks the floor published at the gate's own header. The WAL adapter absorbs the sibling's frames with one
+  checked synchronous read (`WalFile::try_absorb_published_frames_sync`). If commits landed since BEGIN, all of them
+  must be this process's, and none may have written page 1, a page this transaction writes, or any page it read;
+  otherwise the commit goes to the group path, which decides as before. The new floor is published before the gate
+  opens. v1 failed because it copied the floor before waiting for the gate (entry below).
+- Measured (`mt-mvcc-bench --one-row-per-transaction --separate-tables --rows-per-thread=2000 --iters=3`, tmpfs,
+  thinkstation1, performance governor, base 3a772191ffe5c134 vs candidate d883ac19fa595c7c, arm order swapped in half
+  the logs, stock live in every run, own gate frozen; logs pt/ab_mh7v3b{1..6}.log). Paired median with 95% bootstrap
+  CI, then fsqlite/stock:
+  - t1 (6 pairs) +0.4% [-1.8, +2.8], 0.55x to 0.56x
+  - t2 (6 pairs) +40.7% [+28.7, +43.3], 0.28x to 0.41x; CPU 89.9 to 69.1 us/txn; context switches per bench process
+    (all arms) 11.7-14.4k to 3.5-4.4k (measured on this candidate, 3 runs each)
+  - t3 (18 pairs) -2.5% [-7.1, +3.4], 12 of 18 pairs negative: undecided, not shown to be free
+  - t4 (18 pairs) +2.1% [-3.0, +6.8], 0.32x to 0.33x
+  - t8 (18 pairs) -1.9% [-3.0, +3.7], 0.44x to 0.44x
+  t3 was not in the bead's kill rule; the 12 extra pairs at t3/t4/t8 and the rule for reading them (a regression is a
+  pooled median below -2% whose CI excludes 0) were fixed after the first 6 pairs and before the rest.
+- REJECTED on the way, v3a (5cbf52df629e616e): the same path with any number of open siblings. t2 +39.1%, but t8
+  -19.1% [-23.6, -13.6] and CPU +41.5% (6 of 6 pairs). Commits that each flush alone cannot share a flush: the mean
+  batch at t8 fell from 2.93 to 0.98 and flushes rose from 5,458 to 14,696. Do not widen this path past one sibling
+  without a way to keep batches forming.
+- Left: at t2 about 30% of commits still take the group path (v3a stage profile, taken under load), and BEGIN costs
+  23 us against 7 us at t1, a full refresh after each sibling commit.
+- Keepers (bd_ih8ak_certificate_append_tail, 7 tests): disjoint tables stay on the sync path and a stale cached leaf is
+  not served afterwards; a page the transaction read, a grown database, a second open sibling, and a stock process's
+  commit since BEGIN each go to the group path; 2 and 4 threads lose nothing and stock reads the files. Mutants that
+  skip the page scan or the own-process check each fail one. fsqlite-wal
+  `bd_mh7cs_sync_absorb_equals_a_refresh_and_refuses_unchecked_or_uncommitted_frames`.
+
 ## 2026-12-19 - KEPT, WIN on point reads beside a WAL (bd-w5de1: a read stops re-validating the -shm mapping it already holds attached; mt-read-bench t1 1.81-1.85x to 4.50-5.21x stock, t4 0.40-0.44x to 1.93-2.16x; stock 3.54.1 live in every run)
 
 - Target: autocommit point reads on a WAL database (`mt-read-bench`, tmpfs). Each read vouches for the WAL index

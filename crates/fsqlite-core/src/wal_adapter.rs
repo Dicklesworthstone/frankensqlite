@@ -3120,6 +3120,47 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         self.finish_checkpoint_reset()
     }
 
+    /// bd-mh7cs: catch this handle and its published snapshot up, without
+    /// suspending, with the commits `baseline` (the shared index header, read
+    /// under the append gate) has published past them.
+    ///
+    /// The frames are read and checked as a refresh checks them, and advance
+    /// the snapshot as this handle's own appends do; a pinned read snapshot
+    /// keeps its horizon. `false` changes nothing and leaves the catch-up to
+    /// [`Self::preflight_native_append_inner`].
+    fn try_absorb_published_commits_sync(
+        &mut self,
+        cx: &Cx,
+        baseline: fsqlite_wal::wal_index::WalIndexHdr,
+    ) -> bool {
+        let prefix = self.wal.frame_count();
+        let salts = self.wal.header().salts;
+        let Ok(published_frames) = usize::try_from(baseline.mx_frame) else {
+            return false;
+        };
+        if baseline.a_salt != [salts.salt1, salts.salt2]
+            || self.has_pending_publication()
+            || self.published_snapshot.generation != self.wal.generation_identity()
+            || self.published_snapshot.last_commit_frame != prefix.checked_sub(1)
+        {
+            return false;
+        }
+        let Some(absorbed) = self.wal.try_absorb_published_frames_sync(cx, published_frames)
+        else {
+            return false;
+        };
+        self.pending_publication_frames
+            .extend(absorbed.iter().enumerate().map(|(offset, header)| {
+                PendingPublicationFrame {
+                    page_number: header.page_number,
+                    frame_index: prefix + offset,
+                    is_commit: header.is_commit(),
+                }
+            }));
+        self.publish_pending_commit_snapshot(cx, published_frames - 1, "append_gate_absorb");
+        true
+    }
+
     async fn preflight_native_append_inner(&mut self, cx: &Cx) -> Result<()> {
         self.passive_checkpoint_view = None;
         if self.wal_index_shm_source.is_none() {
@@ -4406,6 +4447,23 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
 
     fn published_snapshot(&self) -> Option<WalPublicationSnapshot> {
         Some(Self::published_snapshot(self))
+    }
+
+    fn any_published_page_since(
+        &self,
+        first_frame: usize,
+        matches: &mut dyn FnMut(u32) -> bool,
+    ) -> Option<bool> {
+        let end = self
+            .published_snapshot
+            .last_commit_frame
+            .map_or(0, |last| last.saturating_add(1));
+        for frame_index in first_frame..end {
+            if matches(self.wal.recorded_frame_page_number(frame_index)?) {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     fn pinned_read_snapshot(&self) -> Option<WalPublicationSnapshot> {
@@ -8891,20 +8949,28 @@ where
         if baseline.is_unindexed_empty() || baseline.mx_frame == 0 {
             return None;
         }
-        let frame_count = self.inner.wal.frame_count();
-        let Ok(start) = u32::try_from(frame_count) else {
+        let Ok(start) = u32::try_from(self.inner.wal.frame_count()) else {
             return Some(Err(FrankenError::DatabaseFull));
         };
-        if baseline.mx_frame != start {
+        // bd-mh7cs: a peer published commits since this handle looked. Absorb
+        // them here; their salts and the checksum chain from this handle's
+        // own prefix to the published terminal marker (checked below) bind
+        // the file to `baseline` as the read proof does when nothing moved.
+        // An unadvertised tail (`mx_frame < start`) stays the async path's.
+        let absorbed = baseline.mx_frame > start;
+        if absorbed && !self.inner.try_absorb_published_commits_sync(cx, baseline) {
             return None;
         }
-        if self.inner.native_read_proof
-            != Some(NativeReadProof {
-                header: baseline,
-                frame_count,
-                salts: self.inner.wal.header().salts,
-            })
-        {
+        let frame_count = self.inner.wal.frame_count();
+        if u32::try_from(frame_count) != Ok(baseline.mx_frame) {
+            return None;
+        }
+        let proven = NativeReadProof {
+            header: baseline,
+            frame_count,
+            salts: self.inner.wal.header().salts,
+        };
+        if !absorbed && self.inner.native_read_proof != Some(proven) {
             return None;
         }
         let horizon = usize::try_from(baseline.mx_frame)
@@ -9012,6 +9078,7 @@ where
             return Some(Err(err));
         }
 
+        self.inner.native_read_proof = Some(proven);
         self.inner.passive_checkpoint_view = None;
         if let Some(cache) = self.inner.append_gate_cache.as_mut() {
             cache.observed_wal = None;
@@ -9463,6 +9530,14 @@ where
 
     fn published_snapshot(&self) -> Option<WalPublicationSnapshot> {
         Some(self.inner.published_snapshot())
+    }
+
+    fn any_published_page_since(
+        &self,
+        first_frame: usize,
+        matches: &mut dyn FnMut(u32) -> bool,
+    ) -> Option<bool> {
+        WalBackend::any_published_page_since(&self.inner, first_frame, matches)
     }
 
     fn pinned_read_snapshot(&self) -> Option<WalPublicationSnapshot> {

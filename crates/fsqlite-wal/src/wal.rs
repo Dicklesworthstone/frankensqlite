@@ -834,6 +834,94 @@ impl<F: VfsFile> WalFile<F> {
         Ok(())
     }
 
+    /// Absorb, without suspending, the frames a peer published past this
+    /// handle's prefix, up to frame count `published_frames` (bd-mh7cs).
+    ///
+    /// The caller holds the WAL write lock and read `published_frames` (the
+    /// shared WAL index's `mxFrame`) under it, from a header of this handle's
+    /// own generation, so the range is complete and nobody extends it. Each
+    /// frame passes the salt and rolling payload checksum checks that
+    /// [`Self::refresh`] makes, and the last one must be a commit marker.
+    ///
+    /// Returns the absorbed frames' headers in order. `None` leaves this handle
+    /// exactly as it was: the range is empty or longer than one inline read,
+    /// the VFS has no synchronous read, or a frame did not check. The caller
+    /// then takes the asynchronous path, which classifies what it finds.
+    #[must_use]
+    pub fn try_absorb_published_frames_sync(
+        &mut self,
+        cx: &Cx,
+        published_frames: usize,
+    ) -> Option<smallvec::SmallVec<[WalFrameHeader; 4]>> {
+        let prefix = self.frame_count;
+        let count = published_frames.checked_sub(prefix).filter(|&n| n > 0)?;
+        let frame_size = self.frame_size();
+        let wanted = count
+            .checked_mul(frame_size)
+            .filter(|&bytes| bytes <= WAL_REPLAY_READ_BYTES)?;
+        if self.headerless_observation.is_some()
+            || self.last_commit.map_or(0, |(index, _)| index + 1) != prefix
+        {
+            return None;
+        }
+        let mut buffer = take_wal_frame_reader_buffer(wanted);
+        let absorbed = self.check_published_frames_sync(cx, &mut buffer[..wanted]);
+        return_wal_frame_reader_buffer(buffer);
+        let headers = absorbed?;
+        let last = *headers.last()?;
+        let header_room = self.remaining_frame_header_slots();
+        self.frame_count = published_frames;
+        self.running_checksum = last.checksum;
+        self.last_commit = Some((published_frames - 1, last));
+        self.extend_recorded_frame_headers(
+            headers
+                .iter()
+                .take(header_room)
+                .map(RecordedFrameHeader::from)
+                .collect(),
+        );
+        Some(headers)
+    }
+
+    /// Read the frames that follow this handle's prefix into `bytes`, whole
+    /// frames, and check them as [`Self::refresh`] does.
+    fn check_published_frames_sync(
+        &self,
+        cx: &Cx,
+        bytes: &mut [u8],
+    ) -> Option<smallvec::SmallVec<[WalFrameHeader; 4]>> {
+        let read = self
+            .file
+            .try_read_once_regular_sync(cx, bytes, self.frame_offset(self.frame_count))?
+            .ok()?;
+        if read != bytes.len() {
+            return None;
+        }
+        let mut checksum = self.running_checksum;
+        let mut headers = smallvec::SmallVec::new();
+        for frame in bytes.chunks_exact(self.frame_size()) {
+            let header = WalFrameHeader::from_bytes(&frame[..WAL_FRAME_HEADER_SIZE]).ok()?;
+            checksum = compute_wal_frame_checksum(
+                frame,
+                self.page_size,
+                checksum,
+                self.big_endian_checksum,
+            )
+            .ok()?;
+            if header.page_number == 0
+                || header.salts != self.header.salts
+                || header.checksum != checksum
+            {
+                return None;
+            }
+            headers.push(header);
+        }
+        headers
+            .last()
+            .is_some_and(WalFrameHeader::is_commit)
+            .then_some(headers)
+    }
+
     /// Append `headers`, the frames that follow the remembered prefix, up to
     /// the bound. A caller passes them only while the prefix reached the
     /// frame count the frames were appended or validated at.
@@ -1317,7 +1405,7 @@ impl<F: VfsFile> WalFile<F> {
     /// header for that frame. Memory only: a caller that needs the file's own
     /// header reads it.
     #[must_use]
-    pub(crate) fn recorded_frame_page_number(&self, frame_index: usize) -> Option<u32> {
+    pub fn recorded_frame_page_number(&self, frame_index: usize) -> Option<u32> {
         self.frame_headers
             .get(frame_index)
             .filter(|_| frame_index < self.frame_count)
@@ -9903,6 +9991,84 @@ mod tests {
         assert_eq!(wal4.frame_count(), 3);
         assert_eq!(wal4.last_commit_frame_header(), Some((2, terminal_3)));
         wal4.close(&cx).expect("close wal4");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bd_mh7cs_sync_absorb_equals_a_refresh_and_refuses_unchecked_or_uncommitted_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = dir.path().join("absorb.db-wal");
+        let cx = test_cx();
+        let vfs = fsqlite_vfs::UnixVfs::new();
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+        let open = || vfs.open(&cx, Some(&wal_path), flags).expect("open wal").0;
+        let mut writer =
+            WalFile::create(&cx, open(), PAGE_SIZE, 0, test_salts()).expect("create wal");
+        writer
+            .append_frame(&cx, 1, &sample_page(1), 5)
+            .expect("the shared prefix");
+        let mut reader = WalFile::open(&cx, open()).expect("open reader");
+        let mut refreshed = WalFile::open(&cx, open()).expect("open control");
+        assert_eq!(reader.frame_count(), 1);
+        assert!(
+            reader.try_absorb_published_frames_sync(&cx, 1).is_none(),
+            "nothing past the prefix"
+        );
+
+        // A two-frame commit, a one-frame commit, then a frame with no marker.
+        for (page, db_size) in [(2_u8, 0), (3, 5), (4, 5), (5, 0)] {
+            writer
+                .append_frame(&cx, u32::from(page), &sample_page(page), db_size)
+                .expect("append");
+        }
+        let state = |wal: &WalFile<_>| {
+            (
+                wal.frame_count(),
+                wal.running_checksum(),
+                wal.last_commit_frame_header(),
+                wal.frame_headers.clone(),
+            )
+        };
+        let before = state(&reader);
+        for (frames, why) in [
+            (2, "the range ends inside a transaction"),
+            (5, "the range ends in a frame with no commit marker"),
+            (6, "the file ends before the range does"),
+        ] {
+            assert!(
+                reader
+                    .try_absorb_published_frames_sync(&cx, frames)
+                    .is_none(),
+                "{why}"
+            );
+            assert!(state(&reader) == before, "a refusal changes nothing: {why}");
+        }
+
+        // One flipped payload byte in the middle frame breaks the chain.
+        let raw = open();
+        let flipped = writer.frame_offset(2) + WAL_FRAME_HEADER_SIZE as u64 + 100;
+        let mut byte = [0_u8; 1];
+        raw.read(&cx, &mut byte, flipped).expect("read a byte");
+        raw.write(&cx, &[byte[0] ^ 1], flipped).expect("flip it");
+        assert!(
+            reader.try_absorb_published_frames_sync(&cx, 4).is_none(),
+            "a payload that does not match its checksum must not be absorbed"
+        );
+        assert!(state(&reader) == before, "a refusal changes nothing");
+        raw.write(&cx, &byte, flipped).expect("restore it");
+
+        let pages: Vec<(u32, bool)> = reader
+            .try_absorb_published_frames_sync(&cx, 4)
+            .expect("two whole commits")
+            .iter()
+            .map(|header| (header.page_number, header.is_commit()))
+            .collect();
+        assert_eq!(pages, [(2, false), (3, true), (4, true)]);
+        refreshed.refresh(&cx).expect("refresh the control");
+        assert!(
+            state(&reader) == state(&refreshed),
+            "the absorbed state is the one a refresh reaches"
+        );
     }
 
     #[cfg(unix)]

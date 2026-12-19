@@ -645,6 +645,12 @@ const FLUSH_BUSY_HANDOFF_YIELD_EVERY: u32 = 4;
 /// guard.
 const FLUSH_LOCAL_TRANSACTION_REFUSAL_RETRIES: u32 = 9;
 
+/// bd-mh7cs: spin hints a synchronous commit beside one open sibling spends
+/// waiting for the flush in progress, about 40 microseconds (four such
+/// commits) on current x86-64, before it joins the group path.
+#[cfg(not(feature = "fault-injection"))]
+const SOLE_SYNC_FLUSH_WAIT_SPINS: u32 = 4_096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FlushBusyRetryWait {
     attempt: u32,
@@ -2245,6 +2251,21 @@ impl GroupCommitQueue {
             .map(|(_, floor)| floor.clone())
     }
 
+    /// bd-mh7cs: whether this process's last published flush, under
+    /// `image_generation`, left a floor of `db_size` pages that names a
+    /// certificate to follow, without cloning it.
+    fn published_db_size_floor_seeds(&self, image_generation: u64, db_size: u32) -> bool {
+        self.published_db_size_floor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(published_under, floor)| {
+                *published_under == image_generation
+                    && floor.db_size == db_size
+                    && floor.certificate.is_some()
+            })
+    }
+
     fn publish_db_size_floor(&self, image_generation: u64, floor: Option<DurableDbSizeFloor>) {
         *self
             .published_db_size_floor
@@ -3281,6 +3302,45 @@ impl GroupCommitQueue {
         };
         self.reclaim_epoch_metadata_if_unowned(epoch);
         Ok((epoch, has_promoted))
+    }
+
+    /// Claim the consolidator for one synchronous flush of a single
+    /// transaction (`bd-ih8ak` Lever 5 v7).
+    ///
+    /// bd-mh7cs: beside one open sibling the flush in progress is usually
+    /// that sibling's own such commit, over in about ten microseconds. It is
+    /// waited for on the completed epoch, within
+    /// [`SOLE_SYNC_FLUSH_WAIT_SPINS`], since the group path costs a lone
+    /// batch several times that. A queued batch declines: a group is forming,
+    /// and this commit joins it.
+    #[cfg(not(feature = "fault-injection"))]
+    fn claim_sole_sync_flush(&self, sibling_open: bool) -> Option<u64> {
+        let mut spins_left = if sibling_open {
+            SOLE_SYNC_FLUSH_WAIT_SPINS
+        } else {
+            0
+        };
+        loop {
+            let observed_epoch = self.completed_epoch.load(AtomicOrdering::Acquire);
+            {
+                #[cfg(test)]
+                record_commit_fast_path_lock(CommitFastPathLockClass::QueueConsolidator);
+                let mut consolidator = self
+                    .consolidator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(epoch) = consolidator.try_begin_sole_sync_flush() {
+                    return Some(epoch);
+                }
+                if consolidator.pending_batch_count() > 0 || consolidator.has_pipelined_batches() {
+                    return None;
+                }
+            }
+            while self.completed_epoch.load(AtomicOrdering::Acquire) == observed_epoch {
+                spins_left = spins_left.checked_sub(1)?;
+                std::hint::spin_loop();
+            }
+        }
     }
 
     /// Complete a sole-writer synchronous WAL flush started with
@@ -33255,6 +33315,40 @@ where
         pages
     }
 
+    /// bd-mh7cs: whether the commits published since this transaction's
+    /// snapshot leave its commit nothing to decide: all of them are this
+    /// process's, whose SSI graph has already judged this transaction's reads
+    /// against them, and none wrote a page it writes or read, or page 1 (so
+    /// neither the header nor the freelist or schema it read moved either).
+    ///
+    /// A superset of what the group path checks (its conflict, route-watch
+    /// and header candidates): any hit sends the commit there to be decided.
+    /// `latest` is the backend's published snapshot and `floor` the one
+    /// published at its header, both read under the append gate.
+    #[cfg(not(feature = "fault-injection"))]
+    fn only_unrelated_local_commits_since(
+        &self,
+        wal: &dyn WalBackend,
+        snapshot: TransactionConflictSnapshot,
+        latest: traits::WalPublicationSnapshot,
+        floor: &DurableDbSizeFloor,
+    ) -> bool {
+        if self.txn_read_cache_incomplete.get() || !floor.covers_reads_since(snapshot, latest, None)
+        {
+            return false;
+        }
+        let first_frame = snapshot
+            .last_commit_frame
+            .map_or(0, |frame| frame.saturating_add(1));
+        let read = self.txn_read_cache.borrow();
+        wal.any_published_page_since(first_frame, &mut |page| {
+            page == 1
+                || PageNumber::new(page).is_none_or(|page_no| {
+                    self.write_set.contains_key(&page_no) || read.contains_key(&page_no)
+                })
+        }) == Some(false)
+    }
+
     /// Capture exact, snapshot-bound full-page images for conflict candidates.
     ///
     /// The transaction read cache is the only safe source here: it is pinned
@@ -33330,6 +33424,18 @@ where
             .maintenance_lease
             .as_ref()
             .is_some_and(PagerMaintenanceLease::is_sole_writing_transaction)
+    }
+
+    /// bd-mh7cs: whether at most one other write-capable transaction of this
+    /// process is open on the file. Two cannot share a flush, since one waits
+    /// while the other's runs. From three on, the commits that queue behind a
+    /// flush share the next one, which costs each of them less than a
+    /// synchronous flush of its own (eight writers: 2.9 commits per flush,
+    /// and a fifth less throughput without it).
+    fn has_at_most_one_writing_sibling(&self) -> bool {
+        self.maintenance_lease
+            .as_ref()
+            .is_some_and(|lease| matches!(lease.same_file_write_transactions(), 1 | 2))
     }
 
     /// How many batches a commit-sync epoch this transaction joins can hope
@@ -38726,8 +38832,10 @@ where
     ///
     /// Returns `None` with zero durable or transaction mutation whenever any
     /// slow-path condition holds (DB growth / synthetic Page 1, freelist change,
-    /// peer commit since `BEGIN`, contention, fault injection, shadow compare,
-    /// encryption, or same-process peers), falling back cleanly to
+    /// contention, fault injection, shadow compare, encryption, a commit since
+    /// `BEGIN` by another process or one that touched what this transaction
+    /// read or writes, more than one open same-process writer beside it, or
+    /// one when the commit syncs, bd-mh7cs), falling back cleanly to
     /// [`TransactionHandle::commit`].
     #[allow(clippy::too_many_lines)]
     fn try_commit_wal_sole_writer_sync(&mut self, cx: &Cx) -> Option<Result<()>> {
@@ -38764,7 +38872,6 @@ where
                 || !self.vacuum_relocated_conflict_pages.is_empty()
                 || self.pointer_map.uses_pointer_map()
                 || self.page_space_edits.is_some()
-                || self.group_commit_peers_may_arrive()
                 || self
                     .group_commit_queue
                     .has_process_root_finalization_attempt()
@@ -38774,6 +38881,17 @@ where
                 )
                 || race_amplify_window_us().is_some()
             {
+                return None;
+            }
+            // bd-mh7cs: one open sibling transaction of this file no longer
+            // sends a commit that does not sync to the group path. A group
+            // commit then shares nothing (no sync to amortize, and 99% of its
+            // epochs held one batch), while it cost two in-process writers
+            // four times the instructions of one. The commit still proves,
+            // under the append gate, that the commits since its BEGIN, if
+            // any, are this process's and touch nothing it read or writes.
+            let peers_may_arrive = self.group_commit_peers_may_arrive();
+            if peers_may_arrive && !self.has_at_most_one_writing_sibling() {
                 return None;
             }
             let expected_snapshot = self.wal_conflict_snapshot?;
@@ -38805,7 +38923,8 @@ where
             let (
                 wal_current_db_size,
                 wal_sync_policy,
-                remembered_floor,
+                own_floor,
+                shared_floor_generation,
                 initial_visible_commit_seq,
                 signature_before_publish,
                 cached_begin_region_zero,
@@ -38823,6 +38942,7 @@ where
                     || inner.rollback_journal_recovery_state.is_pending()
                     || !inner.abandoned_eof_reservations.is_empty()
                     || inner.committed_wal_visible_commit_count == 0
+                    || (peers_may_arrive && inner.wal_commit_sync_policy.should_sync_on_commit())
                 {
                     return None;
                 }
@@ -38860,8 +38980,23 @@ where
                 {
                     return None;
                 }
-                let remembered = inner.durable_db_size_floor.clone()?;
-                if remembered.db_size != inner.db_size || remembered.certificate.is_none() {
+                // bd-mh7cs: the floor this commit follows is chosen under the
+                // append gate, by the header published there: this
+                // connection's own, or the one the process's last flush left
+                // for every connection (bd-w4pr1.7). Without a usable one
+                // nothing below can succeed.
+                let own_floor = inner
+                    .durable_db_size_floor
+                    .clone()
+                    .filter(|own| own.db_size == inner.db_size && own.certificate.is_some());
+                let shared_floor_generation =
+                    (!inner.image_replaced_by_peer()).then_some(inner.image_generation);
+                if own_floor.is_none()
+                    && !shared_floor_generation.is_some_and(|generation| {
+                        self.group_commit_queue
+                            .published_db_size_floor_seeds(generation, inner.db_size)
+                    })
+                {
                     return None;
                 }
                 let Some(WalReaderWindow::Native(reader)) = inner.wal_reader.as_ref() else {
@@ -38876,7 +39011,8 @@ where
                 (
                     inner.db_size,
                     inner.wal_commit_sync_policy,
-                    remembered,
+                    own_floor,
+                    shared_floor_generation,
                     inner.commit_seq,
                     sig,
                     reader.region_zero.clone(),
@@ -38906,16 +39042,9 @@ where
                 GroupCommitPhysicalLockWindow::try_register(&self.group_commit_queue, handle_key)?;
 
             // Claim sole flush epoch on the consolidator without allocating a batch.
-            let flush_epoch = {
-                #[cfg(test)]
-                record_commit_fast_path_lock(CommitFastPathLockClass::QueueConsolidator);
-                let mut consolidator = self
-                    .group_commit_queue
-                    .consolidator
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                consolidator.try_begin_sole_sync_flush()?
-            };
+            let flush_epoch = self
+                .group_commit_queue
+                .claim_sole_sync_flush(peers_may_arrive)?;
             let abort_sole_flush = |queue: &GroupCommitQueue| {
                 let _ = queue.complete_sole_sync_flush();
             };
@@ -38980,15 +39109,6 @@ where
             let combiner = self
                 .group_commit_queue
                 .durability_combiner(initial_visible_commit_seq, wal_current_db_size);
-            let remembered_cert = remembered_floor
-                .certificate
-                .as_ref()
-                .expect("checked remembered certificate above");
-            if !combiner.is_last_published_certificate(remembered_cert) {
-                let _ = unlock_append_gate(&self.db_file, &durability_cx);
-                abort_sole_flush(&self.group_commit_queue);
-                return None;
-            }
 
             let batch_id = self.group_commit_queue.next_parallel_wal_batch_id();
             let lane_id = self.group_commit_queue.current_parallel_wal_lane_id();
@@ -38997,7 +39117,7 @@ where
             // the WAL backend write lock. Keep one `MaskGuard` across durability, append-gate
             // unlock, and Phase C reader-slot retirement so steady-state sync commits enter and
             // drop `Cx::masked` once instead of three times (`bd-ih8ak` Lever 5 v12).
-            let (durability_mask, receipt, seed_certificate, published_header, frames_written_end) = {
+            let (durability_mask, receipt, new_floor, published_header) = {
                 #[cfg(test)]
                 record_commit_fast_path_lock(CommitFastPathLockClass::WalBackendWrite);
                 let Ok(mut wal_guard) = backend.try_write() else {
@@ -39026,28 +39146,51 @@ where
                     }
                 }
 
-                // Confirm zero peer commits landed since `BEGIN` and the published header still
-                // matches our remembered floor & seed certificate.
-                let Some(current_snapshot) = wal.published_snapshot() else {
+                // The floor published at the gate's own header names the size
+                // and the certificate this commit follows; a commit of any
+                // process since would have moved that header. Nothing may
+                // have landed since `BEGIN`, or only commits of this process
+                // that leave this one nothing to decide (bd-mh7cs).
+                let gate_floor = wal
+                    .native_header_under_append_gate()
+                    .and_then(|gate_header| {
+                        own_floor
+                            .filter(|own| own.shm_header == gate_header)
+                            .or_else(|| {
+                                self.group_commit_queue
+                                    .published_db_size_floor(shared_floor_generation?)
+                                    .filter(|shared| shared.shm_header == gate_header)
+                            })
+                    })
+                    .filter(|floor| {
+                        floor.db_size == wal_current_db_size
+                            && floor.certificate.as_ref().is_some_and(|certificate| {
+                                combiner.is_last_published_certificate(certificate)
+                            })
+                            && wal.frame_count() != 0
+                            && wal.published_snapshot().is_some_and(|current| {
+                                current.generation == expected_snapshot.generation
+                                    && ((current.commit_count <= expected_snapshot.commit_count
+                                        && current.last_commit_frame
+                                            <= expected_snapshot.last_commit_frame)
+                                        || self.only_unrelated_local_commits_since(
+                                            &*wal,
+                                            transaction_conflict_snapshot_from_wal(
+                                                expected_snapshot,
+                                                self.original_db_size,
+                                            ),
+                                            current,
+                                            floor,
+                                        ))
+                            })
+                    });
+                let Some(remembered_floor) = gate_floor else {
                     drop(append_gate);
                     drop(wal_guard);
                     let _ = unlock_append_gate(&self.db_file, &durability_cx);
                     abort_sole_flush(&self.group_commit_queue);
                     return None;
                 };
-                let gate_header = wal.native_header_under_append_gate();
-                if current_snapshot.generation != expected_snapshot.generation
-                    || current_snapshot.commit_count > expected_snapshot.commit_count
-                    || current_snapshot.last_commit_frame > expected_snapshot.last_commit_frame
-                    || gate_header != Some(remembered_floor.shm_header)
-                    || wal.frame_count() == 0
-                {
-                    drop(append_gate);
-                    drop(wal_guard);
-                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
-                    abort_sole_flush(&self.group_commit_queue);
-                    return None;
-                }
 
                 // Build frame references directly from `self.write_set` without cloning pages or
                 // allocating a `TransactionFrameBatch`.
@@ -39332,17 +39475,29 @@ where
                     );
                     // The floor keeps naming the newest persisted certificate,
                     // the combiner's last published one (bd-r919y).
-                    (receipt, remembered_floor.certificate.clone())
+                    (receipt, remembered_floor.certificate)
                 } else {
                     (sole_pub.finalize_summary(), cert_arc)
                 };
-                (
-                    durability_mask,
-                    receipt,
-                    seed_certificate,
-                    published_header,
-                    frames_written_end,
-                )
+                // bd-mh7cs: the next commit of any connection of this process
+                // follows this floor, so it is published before the gate
+                // opens, as a group flush publishes its own
+                // (`carry_refresh_state_past_own_flush`).
+                let new_floor = published_header
+                    .as_ref()
+                    .filter(|(header, _)| u64::from(header.mx_frame) == frames_written_end)
+                    .map(|&(header, _)| DurableDbSizeFloor {
+                        shm_header: header,
+                        db_size: wal_current_db_size,
+                        certificate: seed_certificate,
+                        local_base: remembered_floor.local_base,
+                        local_empty_header: remembered_floor.local_empty_header,
+                    });
+                if let Some(generation) = shared_floor_generation {
+                    self.group_commit_queue
+                        .publish_db_size_floor(generation, new_floor.clone());
+                }
+                (durability_mask, receipt, new_floor, published_header)
             };
 
             let unlock_res = unlock_append_gate_already_masked(&self.db_file, &durability_cx);
@@ -39459,14 +39614,7 @@ where
                         .durable_db_size_floor
                         .take()
                         .and_then(|floor| floor.certificate);
-                    inner.durable_db_size_floor = (u64::from(header.mx_frame) == frames_written_end)
-                        .then_some(DurableDbSizeFloor {
-                            shm_header: header,
-                            db_size: wal_current_db_size,
-                            certificate: seed_certificate,
-                            local_base: remembered_floor.local_base,
-                            local_empty_header: remembered_floor.local_empty_header,
-                        });
+                    inner.durable_db_size_floor = new_floor;
                     if let Some(previous) = signature_before_publish
                         && visible_commit_seq == previous.commit_seq.next()
                         && header.a_salt == previous.shm_header.a_salt
@@ -39517,7 +39665,6 @@ where
             };
             drop(durability_mask);
             if let Some(old_cert) = replaced_floor_certificate {
-                drop(remembered_floor);
                 combiner.recycle_certificate(old_cert);
             }
 
@@ -44008,6 +44155,23 @@ where
         self.maintenance_lease
             .as_ref()
             .is_some_and(PagerMaintenanceLease::is_sole_writing_transaction)
+    }
+
+    fn sync_commit_may_run_beside_siblings(&self) -> bool {
+        if self.journal_mode != JournalMode::Wal
+            || self.mode != TransactionMode::Concurrent
+            || !self.has_at_most_one_writing_sibling()
+        {
+            return false;
+        }
+        let Ok(inner) = self.inner.try_lock() else {
+            return false;
+        };
+        if inner.wal_commit_sync_policy.should_sync_on_commit() || inner.image_replaced_by_peer() {
+            return false;
+        }
+        self.group_commit_queue
+            .published_db_size_floor_seeds(inner.image_generation, inner.db_size)
     }
 
     /// bd-emim5 (b) step 1: `allocate_page` pushes a page it takes from end of

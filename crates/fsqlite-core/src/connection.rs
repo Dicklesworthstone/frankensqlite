@@ -39680,11 +39680,12 @@ impl Connection {
             });
         };
         // As in `try_execute_commit_sync`: with another write-capable
-        // transaction of this process active, `try_commit_sync` gives up, so
-        // plan once, on the resolve path (bd-2irws). Read-only transactions
-        // never commit and do not count (bd-dc6a3).
+        // transaction of this process active (read-only ones never commit and
+        // do not count, bd-dc6a3), `try_commit_sync` gives up on a commit that
+        // syncs, or that has no commit of this process to follow (bd-mh7cs),
+        // so then plan once, on the resolve path (bd-2irws).
         if !txn.has_pending_writes()
-            || !txn.is_sole_writing_transaction()
+            || !(txn.is_sole_writing_transaction() || txn.sync_commit_may_run_beside_siblings())
             || (!self.suppress_auto_vacuum_commit.get()
                 && txn.auto_vacuum_mode() == fsqlite_types::AutoVacuumMode::Full)
         {
@@ -40076,15 +40077,15 @@ impl Connection {
         let Some(mut txn) = self.active_txn.borrow_mut().take() else {
             return Outcome::Fallback;
         };
-        // `try_commit_sync` gives up whenever another write-capable
-        // transaction of this process is active on the file (read-only ones
-        // never commit and do not count, bd-dc6a3). Ask before planning: the
-        // plan below records its SSI outcome and commit execution, so planning
-        // here and again on the fallback path would record every concurrent
-        // COMMIT twice and validate it twice under the registry lock
-        // (bd-2irws).
+        // `try_commit_sync` gives up when another write-capable transaction of
+        // this process is active on the file (read-only ones never commit and
+        // do not count, bd-dc6a3), unless the commit does not sync and follows
+        // a commit of this process (bd-mh7cs). Ask before planning: the plan
+        // below records its SSI outcome and commit execution, so planning here
+        // and again on the fallback path would record every concurrent COMMIT
+        // twice and validate it twice under the registry lock (bd-2irws).
         if !txn.has_pending_writes()
-            || !txn.is_sole_writing_transaction()
+            || !(txn.is_sole_writing_transaction() || txn.sync_commit_may_run_beside_siblings())
             || (!self.suppress_auto_vacuum_commit.get()
                 && txn.auto_vacuum_mode() == fsqlite_types::AutoVacuumMode::Full)
         {
@@ -105964,8 +105965,10 @@ impl Connection {
         // above — without routing through the LAB_UNSAFE audit gate.
         // A process with no local contenders can elide its prepared read
         // summary. Carry the live witnesses to WAL validation before that
-        // decision. The two synchronous probes only accept an unchanged
-        // WAL under WRITE and re-plan here with a transaction on fallback.
+        // decision. The two synchronous probes pass none: they only accept,
+        // under WRITE, a WAL that is unchanged or that commits of this process
+        // alone moved (bd-mh7cs), whose reads and writes this registry judges,
+        // and re-plan here with a transaction on fallback.
         let begin_time_serializable = registry.get(session_id).is_none_or(|handle| {
             if handle.serializable()
                 && let Some(txn) = wal_txn

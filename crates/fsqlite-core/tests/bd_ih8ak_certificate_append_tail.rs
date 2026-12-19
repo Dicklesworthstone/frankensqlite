@@ -20,6 +20,7 @@
 //! one record, ending at the WAL's last frame, and the records stay decodable,
 //! in WAL order and without overlap.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Barrier};
 
 use asupersync::runtime::RuntimeBuilder;
@@ -188,12 +189,16 @@ fn alternating_writers_append_one_certificate_record_per_growing_commit() {
     });
 }
 
-async fn count_rows(conn: &Connection) -> i64 {
-    let rows = conn.query("SELECT count(*) FROM t").await.expect("count");
+async fn count(conn: &Connection, sql: &str) -> i64 {
+    let rows = conn.query(sql).await.expect("count");
     match rows[0].values() {
         [SqliteValue::Integer(count)] => *count,
-        other => panic!("expected one integer, got {other:?}"),
+        other => panic!("{sql}: expected one integer, got {other:?}"),
     }
+}
+
+async fn count_rows(conn: &Connection) -> i64 {
+    count(conn, "SELECT count(*) FROM t").await
 }
 
 /// bd-dc6a3: a one-row commit beside a sibling connection's open READ
@@ -203,7 +208,9 @@ async fn count_rows(conn: &Connection) -> i64 {
 /// first record, so the commit appends no record; and the reader, paused
 /// inside its streaming read, keeps its snapshot. A sibling whose open
 /// transaction can write (an explicit BEGIN, promoted to CONCURRENT) still
-/// sends the commit to the group path, which appends one.
+/// sends the commit to the group path, which appends one. The writer runs at
+/// synchronous=FULL, where that choice depends on what the sibling can do; a
+/// commit that does not sync may go beside a writer as well (bd-mh7cs).
 #[test]
 fn a_one_row_commit_beside_an_open_read_transaction_keeps_the_sync_path() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -250,6 +257,9 @@ fn a_one_row_commit_beside_an_open_read_transaction_keeps_the_sync_path() {
     let seen_by_reader = block_on(async {
         let w = open(&path).await;
         w.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        w.execute("PRAGMA synchronous=FULL")
+            .await
+            .expect("synchronous");
         w.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, who TEXT, pad BLOB)")
             .await
             .expect("ddl");
@@ -314,5 +324,466 @@ fn a_one_row_commit_beside_an_open_read_transaction_keeps_the_sync_path() {
         assert_eq!(count_rows(&r).await, 4, "the open transaction keeps its snapshot");
         r.execute("COMMIT").await.expect("commit");
         assert_eq!(count_rows(&r).await, 5);
+    });
+}
+
+async fn open_normal(path: &str) -> Connection {
+    let conn = open(path).await;
+    conn.execute("PRAGMA synchronous=NORMAL")
+        .await
+        .expect("synchronous");
+    conn
+}
+
+/// bd-mh7cs: at synchronous=NORMAL a one-row commit takes the synchronous
+/// path beside a sibling connection's open transaction, and also when a
+/// sibling committed since its BEGIN, as long as that commit touched nothing
+/// it read or writes. Only that path appends no record after the generation's
+/// first one. Commits that a sibling's commit may concern go to the group
+/// path, which appends one record per batch: here after a sibling rewrote a
+/// page this transaction read, and after a sibling grew the database. So does
+/// a commit beside two open transactions, which can share its flush.
+#[test]
+fn a_commit_beside_siblings_takes_the_sync_path_unless_their_commits_concern_it() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sibling.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open_normal(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        a.execute("CREATE TABLE s(id INTEGER PRIMARY KEY, who TEXT)")
+            .await
+            .expect("ddl s");
+        a.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, who TEXT)")
+            .await
+            .expect("ddl t");
+        let b = open_normal(&path).await;
+        b.execute("INSERT INTO t(who) VALUES ('b0')")
+            .await
+            .expect("b0");
+        a.execute("INSERT INTO s(who) VALUES ('a0')")
+            .await
+            .expect("a0");
+
+        // a holds t's leaf in its caches, as b0 left it, when b1 rewrites it.
+        assert_eq!(count_rows(&a).await, 1, "a reads b0");
+        assert_eq!(
+            count(&a, "SELECT count(*) FROM t WHERE id = 2").await,
+            0,
+            "a looks for b1 before it exists"
+        );
+        a.execute("BEGIN").await.expect("begin a");
+        a.execute("INSERT INTO s(who) VALUES ('a1')")
+            .await
+            .expect("a1");
+        let before = assert_ordered_records(&path, "before b1").len();
+        b.execute("INSERT INTO t(who) VALUES ('b1')")
+            .await
+            .expect("b1 beside the open transaction");
+        let after_b = assert_ordered_records(&path, "after b1").len();
+        assert_eq!(
+            after_b, before,
+            "bd-mh7cs: a one-row commit beside an open sibling transaction, with nothing \
+             committed since its BEGIN, takes the sync path and appends no record"
+        );
+
+        // a1's BEGIN predates b1's commit, which wrote only t's leaf.
+        a.execute("COMMIT").await.expect("commit a1");
+        assert_eq!(
+            assert_ordered_records(&path, "after a1").len(),
+            before,
+            "bd-mh7cs: a commit whose BEGIN predates a sibling's unrelated commit absorbs \
+             it under the append gate and stays on the sync path"
+        );
+
+        // a's commit went past b1's without refreshing first, so the leaf of t
+        // it had cached is one commit old: neither read may serve it.
+        assert_eq!(
+            count(&a, "SELECT count(*) FROM t WHERE id = 2").await,
+            1,
+            "a finds b1 by key after its own commit went past it"
+        );
+        assert_eq!(count_rows(&a).await, 2, "a counts b1 as well");
+
+        // b2 rewrites t's leaf after a2's transaction read it.
+        a.execute("BEGIN").await.expect("begin a2");
+        assert_eq!(count_rows(&a).await, 2, "a reads b0 and b1");
+        a.execute("INSERT INTO s(who) VALUES ('a2')")
+            .await
+            .expect("a2");
+        b.execute("INSERT INTO t(who) VALUES ('b2')")
+            .await
+            .expect("b2 over the page a2 read");
+        a.execute("COMMIT").await.expect("commit a2");
+        let after_read = assert_ordered_records(&path, "after a2").len();
+        assert_eq!(
+            after_read,
+            before + 1,
+            "a commit that read a page a sibling rewrote since its BEGIN is left to the \
+             group path, which appends a record"
+        );
+
+        // The commit after a group flush follows that flush's certificate.
+        a.execute("BEGIN").await.expect("begin a3");
+        a.execute("INSERT INTO s(who) VALUES ('a3')")
+            .await
+            .expect("a3");
+        b.execute("INSERT INTO t(who) VALUES ('b3')")
+            .await
+            .expect("b3 after a group flush");
+        assert_eq!(
+            assert_ordered_records(&path, "after b3").len(),
+            after_read,
+            "a one-row commit that follows a group flush is back on the sync path"
+        );
+
+        // b4 grows the database: a3's staged size is not the current one.
+        b.execute("INSERT INTO t(who) VALUES (zeroblob(20000))")
+            .await
+            .expect("b4 grows the database");
+        let after_growth = assert_ordered_records(&path, "after b4").len();
+        assert_eq!(
+            after_growth,
+            after_read + 1,
+            "a growing commit appends a record"
+        );
+        a.execute("COMMIT").await.expect("commit a3");
+        assert_eq!(
+            assert_ordered_records(&path, "after a3").len(),
+            after_growth + 1,
+            "a commit whose BEGIN predates a sibling's growth is left to the group path"
+        );
+
+        // With two transactions open beside it a commit may share its flush.
+        let c = open_normal(&path).await;
+        for conn in [&a, &c] {
+            conn.execute("BEGIN").await.expect("begin beside b5");
+            assert_eq!(count_rows(conn).await, 5, "b0 to b4");
+        }
+        b.execute("INSERT INTO t(who) VALUES ('b5')")
+            .await
+            .expect("b5 beside two open transactions");
+        assert_eq!(
+            assert_ordered_records(&path, "after b5").len(),
+            after_growth + 2,
+            "a commit beside two open write-capable transactions takes the group path"
+        );
+        for conn in [&a, &c] {
+            conn.execute("COMMIT").await.expect("commit beside b5");
+        }
+
+        for (name, conn) in [("a", &a), ("b", &b), ("c", &c)] {
+            assert_eq!(
+                count(conn, "SELECT count(*) FROM s").await,
+                4,
+                "connection {name} sees a0 to a3"
+            );
+            assert_eq!(
+                count_rows(conn).await,
+                6,
+                "connection {name} sees b0 to b5"
+            );
+        }
+        assert_stock_reads_a_copy(&path, &[("s", 4), ("t", 6)]);
+    });
+}
+
+/// Stock SQLite opens a copy of the live database and `-wal`, recovers the
+/// WAL, finds the b-trees sound and counts `tables`' rows.
+fn assert_stock_reads_a_copy(db_path: &str, tables: &[(&str, i64)]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let copy = dir.path().join("copy.db");
+    let copy = copy.to_str().expect("utf-8 path");
+    std::fs::copy(db_path, copy).expect("copy the database");
+    std::fs::copy(format!("{db_path}-wal"), format!("{copy}-wal")).expect("copy the WAL");
+    let stock = rusqlite::Connection::open(copy).expect("stock opens the copy");
+    let verdict: String = stock
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity_check");
+    assert_eq!(verdict, "ok");
+    for &(table, expected) in tables {
+        let rows: i64 = stock
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("stock count");
+        assert_eq!(rows, expected, "stock counts {table}");
+    }
+}
+
+/// Database the child process below writes to; unset in an ordinary test run.
+const FOREIGN_WRITER_DB: &str = "BD_MH7CS_FOREIGN_WRITER_DB";
+
+/// Not a test of its own: the stock writer process of
+/// `a_commit_past_another_process_commit_is_left_to_the_group_path`.
+#[test]
+fn foreign_writer_child() {
+    let Some(path) = std::env::var_os(FOREIGN_WRITER_DB) else {
+        return;
+    };
+    let stock = rusqlite::Connection::open(path).expect("stock opens the live database");
+    stock
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .expect("busy_timeout");
+    let changed = stock
+        .execute("INSERT INTO t(who) VALUES ('foreign')", [])
+        .expect("stock commits beside the open transaction");
+    assert_eq!(changed, 1);
+}
+
+/// bd-mh7cs negative case: another process's commit since BEGIN was never
+/// judged by this process's SSI graph, so a commit past it is left to the
+/// group path (which appends a record), although a sibling has committed
+/// since and the newest commit is this process's again.
+#[test]
+fn a_commit_past_another_process_commit_is_left_to_the_group_path() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("foreign.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open_normal(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        for table in ["s", "t"] {
+            a.execute(&format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY, who TEXT)"
+            ))
+            .await
+            .expect("ddl");
+        }
+        let b = open_normal(&path).await;
+        b.execute("INSERT INTO t(who) VALUES ('b0')")
+            .await
+            .expect("b0");
+        a.execute("INSERT INTO s(who) VALUES ('a0')")
+            .await
+            .expect("a0");
+
+        a.execute("BEGIN").await.expect("begin a");
+        a.execute("INSERT INTO s(who) VALUES ('a1')")
+            .await
+            .expect("a1");
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["foreign_writer_child", "--exact", "--test-threads=1"])
+            .env(FOREIGN_WRITER_DB, &path)
+            .output()
+            .expect("run the stock writer");
+        assert!(child.status.success(), "the stock writer failed: {child:?}");
+        b.execute("INSERT INTO t(who) VALUES ('b1')")
+            .await
+            .expect("b1 after the foreign commit");
+        let before = assert_ordered_records(&path, "before a1").len();
+        a.execute("COMMIT").await.expect("commit a1");
+        assert_eq!(
+            assert_ordered_records(&path, "after a1").len(),
+            before + 1,
+            "a commit whose BEGIN predates another process's commit is left to the group path"
+        );
+
+        // With the foreign commit behind every snapshot, the path is back.
+        a.execute("BEGIN").await.expect("begin a2");
+        a.execute("INSERT INTO s(who) VALUES ('a2')")
+            .await
+            .expect("a2");
+        b.execute("INSERT INTO t(who) VALUES ('b2')")
+            .await
+            .expect("b2 beside the open transaction");
+        a.execute("COMMIT").await.expect("commit a2");
+        assert_eq!(
+            assert_ordered_records(&path, "after a2").len(),
+            before + 1,
+            "commits past only this process's commits are back on the sync path"
+        );
+        for (name, conn) in [("a", &a), ("b", &b)] {
+            assert_eq!(
+                count(conn, "SELECT count(*) FROM s").await,
+                3,
+                "connection {name} sees a0 to a2"
+            );
+            assert_eq!(
+                count_rows(conn).await,
+                4,
+                "connection {name} sees b0 to b2 and the foreign row"
+            );
+        }
+        assert_stock_reads_a_copy(&path, &[("s", 3), ("t", 4)]);
+    });
+}
+
+/// bd-mh7cs: connections on their own threads, each committing one-row
+/// transactions to its own table with checkpoints on, lose nothing: a read
+/// sees every commit, its own connection's or another's, that returned before
+/// the read began, and stock finds every row in the files. Two threads commit
+/// mostly on the synchronous path, four mostly through group flushes, and
+/// each run mixes both.
+#[test]
+fn threads_committing_to_their_own_tables_lose_nothing() {
+    commit_from_threads::<2>();
+    commit_from_threads::<4>();
+}
+
+fn commit_from_threads<const THREADS: usize>() {
+    const ROWS: i64 = 500;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("threads.db");
+    let path = path.to_str().expect("utf-8 path").to_owned();
+    let keeper = block_on(async {
+        let conn = Connection::open(&path).await.expect("open");
+        conn.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        for table in 0..THREADS {
+            conn.execute(&format!(
+                "CREATE TABLE t{table}(id INTEGER PRIMARY KEY, pad TEXT)"
+            ))
+            .await
+            .expect("ddl");
+        }
+        conn
+    });
+
+    let start = Arc::new(Barrier::new(THREADS));
+    // Rows of each table whose COMMIT has returned.
+    let committed: Arc<[AtomicI64; THREADS]> = Arc::new(std::array::from_fn(|_| AtomicI64::new(0)));
+    let writers: Vec<_> = (0..THREADS)
+        .map(|own| {
+            let (path, start, committed) =
+                (path.clone(), Arc::clone(&start), Arc::clone(&committed));
+            std::thread::spawn(move || {
+                block_on(async move {
+                    let conn = Connection::open(&path).await.expect("open");
+                    for pragma in ["PRAGMA busy_timeout=20000", "PRAGMA synchronous=NORMAL"] {
+                        conn.execute(pragma).await.expect("pragma");
+                    }
+                    let neighbour = (own + 1) % THREADS;
+                    start.wait();
+                    for row in 1..=ROWS {
+                        // The tables share no page, but a commit that grows
+                        // the database may still be refused and retried.
+                        loop {
+                            conn.execute("BEGIN").await.expect("begin");
+                            let written = match conn
+                                .execute(&format!(
+                                    "INSERT INTO t{own}(id, pad) VALUES ({row}, 'row {row}')"
+                                ))
+                                .await
+                            {
+                                Ok(_) => conn.execute("COMMIT").await.map(|_| ()),
+                                Err(error) => Err(error),
+                            };
+                            match written {
+                                Ok(()) => break,
+                                Err(error) => {
+                                    assert!(
+                                        error.is_transient()
+                                            || error.to_string().contains("snapshot"),
+                                        "t{own} row {row}: {error}"
+                                    );
+                                    let _ = conn.execute("ROLLBACK").await;
+                                }
+                            }
+                        }
+                        committed[own].store(row, Ordering::Release);
+                        if row % 10 == 0 {
+                            assert_eq!(
+                                count(&conn, &format!("SELECT count(*) FROM t{own}")).await,
+                                row,
+                                "t{own}: a connection sees each of its own commits"
+                            );
+                            let returned = committed[neighbour].load(Ordering::Acquire);
+                            let seen =
+                                count(&conn, &format!("SELECT count(*) FROM t{neighbour}")).await;
+                            assert!(
+                                seen >= returned,
+                                "t{neighbour}: {returned} commits had returned, a later read \
+                                 sees {seen}"
+                            );
+                            let returned = committed[neighbour].load(Ordering::Acquire);
+                            let found = count(
+                                &conn,
+                                &format!("SELECT count(*) FROM t{neighbour} WHERE id = {returned}"),
+                            )
+                            .await;
+                            assert_eq!(
+                                found,
+                                i64::from(returned > 0),
+                                "t{neighbour}: row {returned} was committed before this lookup"
+                            );
+                        }
+                    }
+                });
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().expect("writer thread");
+    }
+
+    block_on(async {
+        for table in 0..THREADS {
+            assert_eq!(
+                count(&keeper, &format!("SELECT count(*) FROM t{table}")).await,
+                ROWS,
+                "t{table}: every commit is present"
+            );
+        }
+    });
+    let names: Vec<String> = (0..THREADS).map(|table| format!("t{table}")).collect();
+    let expected: Vec<(&str, i64)> = names.iter().map(|name| (name.as_str(), ROWS)).collect();
+    assert_stock_reads_a_copy(&path, &expected);
+}
+
+/// bd-mh7cs negative case: a transaction that read a page a sibling then
+/// committed must not take the synchronous path, which appends the page
+/// image its transaction staged without checking the commits since BEGIN.
+/// Whatever the general path decides (refuse, or carry the sibling's row
+/// into its write), the sibling's row survives.
+#[test]
+fn a_commit_after_a_sibling_wrote_its_page_since_begin_keeps_the_siblings_row() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lost_update.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open_normal(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        a.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, who TEXT)")
+            .await
+            .expect("ddl");
+        a.execute("INSERT INTO t(who) VALUES ('a0')")
+            .await
+            .expect("a0");
+        let b = open_normal(&path).await;
+        b.execute("INSERT INTO t(who) VALUES ('b0')")
+            .await
+            .expect("b0");
+
+        a.execute("BEGIN").await.expect("begin a");
+        assert_eq!(count_rows(&a).await, 2);
+        b.execute("INSERT INTO t(who) VALUES ('b1')")
+            .await
+            .expect("b1 beside the open reader");
+        let a_insert = a.execute("INSERT INTO t(who) VALUES ('a1')").await;
+        let a_commit = match a_insert {
+            Ok(_) => a.execute("COMMIT").await,
+            Err(error) => Err(error),
+        };
+        if a_commit.is_err() {
+            let _ = a.execute("ROLLBACK").await;
+        }
+
+        let expected = if a_commit.is_ok() { 4 } else { 3 };
+        for (name, conn) in [("a", &a), ("b", &b)] {
+            assert_eq!(
+                count(conn, "SELECT count(*) FROM t WHERE who = 'b1'").await,
+                1,
+                "connection {name}: the sibling's committed row survives ({a_commit:?})"
+            );
+            assert_eq!(
+                count_rows(conn).await,
+                expected,
+                "connection {name}: every committed row is present ({a_commit:?})"
+            );
+        }
     });
 }
