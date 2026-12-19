@@ -187,11 +187,13 @@ impl SynchronousMode {
 /// `Deferred` is a plain `BEGIN`: the write lock is taken by the first INSERT.
 /// `Immediate` takes it at `BEGIN IMMEDIATE`, as SQLite's documentation advises
 /// for writers, so a writer waits in the busy handler before its first
-/// statement instead of at it.
+/// statement instead of at it. `Autocommit` sends no BEGIN at all; its `sql`
+/// is only what the report names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StockBegin {
     Deferred,
     Immediate,
+    Autocommit,
 }
 
 impl StockBegin {
@@ -199,6 +201,7 @@ impl StockBegin {
         match self {
             Self::Deferred => "BEGIN",
             Self::Immediate => "BEGIN IMMEDIATE",
+            Self::Autocommit => "none (autocommit)",
         }
     }
 
@@ -206,6 +209,7 @@ impl StockBegin {
         match self {
             Self::Deferred => "deferred",
             Self::Immediate => "immediate",
+            Self::Autocommit => "autocommit",
         }
     }
 }
@@ -511,12 +515,15 @@ const fn splitmix64(seed: u64) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShortTransactionShape {
     rows_per_transaction: usize,
+    /// Each INSERT commits itself: neither engine is sent BEGIN or COMMIT.
+    autocommit: bool,
 }
 
 impl Default for ShortTransactionShape {
     fn default() -> Self {
         Self {
             rows_per_transaction: 1,
+            autocommit: false,
         }
     }
 }
@@ -2066,7 +2073,7 @@ fn print_usage_and_exit(code: i32) -> ! {
          [--json-output=PATH] [--json-stdout] [--summary-md=PATH] [--history-json=PATH] \\\n\
          [--apples-to-apples] \\\n\
          [--separate-tables] [--one-row-per-transaction] [--retry-timeout-secs=N] \\\n\
-         [--synchronous=normal|full] [--rows-per-transaction=K] \\\n\
+         [--synchronous=normal|full] [--rows-per-transaction=K] [--autocommit] \\\n\
          [--stock-begin=deferred|immediate] [--stock-writer-lock=app-mutex|none] \\\n\
          [--fsqlite-retry=legacy|immediate|exp-50us] \\\n\
          [--fsqlite-driver=poll|runtime|poll-txn-api] [--stage-profile]\n\
@@ -2081,6 +2088,8 @@ fn print_usage_and_exit(code: i32) -> ! {
          non-citable v10 report; the default bulk transaction retains the v7 analyzer contract.\n\
          note: --rows-per-transaction=K (one-row mode only; K divides --rows-per-thread) makes every\n\
          transaction insert K consecutive rows (bd-acuhw OLTP shape). K = 1 is the v10 contract.\n\
+         note: --autocommit (one-row mode only) sends neither engine BEGIN or COMMIT: each INSERT\n\
+         commits itself.\n\
          note: the stock arm's writers default to the best stock configuration measured on bd-hu85x\n\
          for the transaction shape, busy_timeout=5000 in both: bulk mode takes BEGIN IMMEDIATE under\n\
          one in-process writer mutex held through COMMIT (--stock-writer-lock=app-mutex); one-row\n\
@@ -2148,6 +2157,10 @@ where
         }
         if arg == "--one-row-per-transaction" {
             opts.transaction_granularity = TransactionGranularity::OneRow;
+            continue;
+        }
+        if arg == "--autocommit" {
+            opts.short_transaction.autocommit = true;
             continue;
         }
         if arg == "--json-stdout" {
@@ -2287,8 +2300,16 @@ where
     if opts.short_transaction != ShortTransactionShape::default() {
         if opts.transaction_granularity != TransactionGranularity::OneRow {
             return Err(ParseArgsError::Message(
-                "--rows-per-transaction needs --one-row-per-transaction".to_owned(),
+                "--rows-per-transaction and --autocommit need --one-row-per-transaction".to_owned(),
             ));
+        }
+        if opts.short_transaction.autocommit {
+            if opts.short_transaction.rows_per_transaction != 1 || stock_begin.is_some() {
+                return Err(ParseArgsError::Message(
+                    "--autocommit has one row per transaction and no BEGIN".to_owned(),
+                ));
+            }
+            opts.stock_writers.begin = StockBegin::Autocommit;
         }
         if !opts
             .rows_per_thread
@@ -5316,7 +5337,7 @@ fn run_fsqlite_one_row_transactions(
     tid: usize,
     base: i64,
     rows_per_thread: usize,
-    rows_per_transaction: usize,
+    short_transaction: ShortTransactionShape,
     worker_retry_deadline: OneRowWorkerRetryDeadline,
     retry_policy: FsqliteRetryPolicy,
     driver: FsqliteDriver,
@@ -5335,7 +5356,7 @@ fn run_fsqlite_one_row_transactions(
         tid,
         base,
         rows_per_thread,
-        rows_per_transaction,
+        short_transaction,
         worker_retry_deadline,
         retry_policy,
         driver,
@@ -5362,7 +5383,7 @@ fn run_fsqlite_one_row_transactions_inner(
     tid: usize,
     base: i64,
     rows_per_thread: usize,
-    rows_per_transaction: usize,
+    short_transaction: ShortTransactionShape,
     worker_retry_deadline: OneRowWorkerRetryDeadline,
     retry_policy: FsqliteRetryPolicy,
     driver: FsqliteDriver,
@@ -5372,7 +5393,8 @@ fn run_fsqlite_one_row_transactions_inner(
     statements_executed: &mut u64,
 ) -> Result<(), String> {
     use one_row_stage_profile as profile;
-    let rows_per_transaction = rows_per_transaction.max(1);
+    let rows_per_transaction = short_transaction.rows_per_transaction.max(1);
+    let autocommit = short_transaction.autocommit;
     for first_row in (0..rows_per_thread).step_by(rows_per_transaction) {
         // `id` is the transaction's first row, named in its error messages.
         let id = i64::try_from(first_row)
@@ -5399,7 +5421,9 @@ fn run_fsqlite_one_row_transactions_inner(
                 let begin_cpu = profile_enabled.then(profile::thread_cpu_ns).flatten();
                 // Under the default `concurrent_mode_default` the API's BEGIN
                 // is the same concurrent transaction as this text (bd-8g3g1).
-                let begin_result = if driver.uses_transaction_api() {
+                let begin_result = if autocommit {
+                    Ok(0)
+                } else if driver.uses_transaction_api() {
                     conn.begin_transaction().await.map(|()| 0)
                 } else {
                     conn.execute("BEGIN CONCURRENT").await
@@ -5449,8 +5473,14 @@ fn run_fsqlite_one_row_transactions_inner(
                                 })?;
                         }
                         Err(error) => {
+                            // An INSERT that commits itself fails as a COMMIT
+                            // does: with its transaction rolled back.
                             return Ok(OneRowAttempt::RollbackRequired {
-                                stage: OneRowRetryStage::Insert,
+                                stage: if autocommit {
+                                    OneRowRetryStage::Commit
+                                } else {
+                                    OneRowRetryStage::Insert
+                                },
                                 error,
                             });
                         }
@@ -5459,7 +5489,9 @@ fn run_fsqlite_one_row_transactions_inner(
 
                 let commit_started = profile_enabled.then(std::time::Instant::now);
                 let commit_cpu = profile_enabled.then(profile::thread_cpu_ns).flatten();
-                let commit_result = if driver.uses_transaction_api() {
+                let commit_result = if autocommit {
+                    Ok(0)
+                } else if driver.uses_transaction_api() {
                     conn.commit_transaction().await.map(|()| 0)
                 } else {
                     conn.execute("COMMIT").await
@@ -5599,6 +5631,15 @@ fn run_rusqlite_one_row_transactions(
     let mut statements_executed = 0u64;
     let worker_retry_deadline = OneRowWorkerRetryDeadline::new(retry_timeout);
     let rows_per_transaction = short_transaction.rows_per_transaction.max(1);
+    // Without BEGIN and COMMIT each INSERT commits itself, and one that fails
+    // has no transaction left to roll back.
+    let execute_unless_autocommit = |sql: &str| {
+        if short_transaction.autocommit {
+            Ok(())
+        } else {
+            conn.execute_batch(sql)
+        }
+    };
     let begin_sql = stock_begin.sql();
     for first_row in (0..rows_per_thread).step_by(rows_per_transaction) {
         let mut rows = Vec::with_capacity(rows_per_transaction);
@@ -5617,7 +5658,7 @@ fn run_rusqlite_one_row_transactions(
         'attempt: loop {
             // Held from BEGIN through COMMIT; released before any retry sleep.
             let writer_guard = lock_stock_writer(writer_lock, tid)?;
-            if let Err(error) = conn.execute_batch(begin_sql) {
+            if let Err(error) = execute_unless_autocommit(begin_sql) {
                 if one_row_failure_disposition(
                     OneRowRetryStage::Begin,
                     csqlite_error_is_retryable(&error),
@@ -5656,7 +5697,7 @@ fn run_rusqlite_one_row_transactions(
                             })?;
                     }
                     Err(error) => {
-                        conn.execute_batch("ROLLBACK").map_err(|rollback_error| {
+                        execute_unless_autocommit("ROLLBACK").map_err(|rollback_error| {
                             format!(
                                 "[sqlite t{tid}] one-row INSERT failed for id {id}: {error}; \
                                  mandatory rollback also failed: {rollback_error}"
@@ -5686,7 +5727,7 @@ fn run_rusqlite_one_row_transactions(
                 }
             }
 
-            match conn.execute_batch("COMMIT") {
+            match execute_unless_autocommit("COMMIT") {
                 Ok(()) => {
                     drop(writer_guard);
                     break;
@@ -5856,7 +5897,7 @@ fn run_fsqlite(
                         tid,
                         base,
                         rows_per_thread,
-                        short_transaction.rows_per_transaction,
+                        short_transaction,
                         worker_retry_deadline,
                         retry_policy,
                         driver,
@@ -9678,15 +9719,36 @@ mod tests {
     /// accounting sees K INSERTs per transaction.
     #[test]
     fn short_transactions_commit_exact_shared_table_state_on_both_engines() {
+        check_exact_shared_table_state_on_both_engines(
+            ShortTransactionShape {
+                rows_per_transaction: 4,
+                autocommit: false,
+            },
+            StockWriterConfig {
+                begin: StockBegin::Immediate,
+                lock: StockWriterLock::AppMutex,
+            },
+        );
+    }
+
+    /// The same state when no transaction is opened at all: every INSERT
+    /// commits itself on both engines.
+    #[test]
+    fn autocommit_inserts_commit_exact_shared_table_state_on_both_engines() {
+        let options = parse_args_from(["--one-row-per-transaction", "--autocommit"])
+            .expect("the autocommit shape parses");
+        check_exact_shared_table_state_on_both_engines(
+            options.short_transaction,
+            options.stock_writers,
+        );
+    }
+
+    fn check_exact_shared_table_state_on_both_engines(
+        shape: ShortTransactionShape,
+        stock_writers: StockWriterConfig,
+    ) {
         let threads = 3;
         let rows_per_thread = 12;
-        let shape = ShortTransactionShape {
-            rows_per_transaction: 4,
-        };
-        let stock_writers = StockWriterConfig {
-            begin: StockBegin::Immediate,
-            lock: StockWriterLock::AppMutex,
-        };
         let retry_timeout = fsqlite_retry_timeout(threads, rows_per_thread);
         let sqlite = run_rusqlite(
             threads,
@@ -9742,8 +9804,13 @@ mod tests {
             parsed.short_transaction,
             ShortTransactionShape {
                 rows_per_transaction: 4,
+                autocommit: false,
             }
         );
+        let autocommit = parse_args_from(["--one-row-per-transaction", "--autocommit"])
+            .expect("the autocommit shape parses");
+        assert!(autocommit.short_transaction.autocommit);
+        assert_eq!(autocommit.stock_writers.begin.sql(), "none (autocommit)");
         assert_eq!(
             parse_args_from(["--one-row-per-transaction"])
                 .expect("the v10 defaults parse")
@@ -9758,6 +9825,18 @@ mod tests {
                 "--rows-per-transaction=4",
             ],
             vec!["--one-row-per-transaction", "--rows-per-transaction=0"],
+            vec!["--autocommit"],
+            vec![
+                "--one-row-per-transaction",
+                "--autocommit",
+                "--rows-per-thread=12",
+                "--rows-per-transaction=4",
+            ],
+            vec![
+                "--one-row-per-transaction",
+                "--autocommit",
+                "--stock-begin=deferred",
+            ],
         ] {
             assert!(parse_args_from(bad.clone()).is_err(), "{bad:?}");
         }
