@@ -285330,6 +285330,62 @@ mod sqlite_master_btree_tests {
         });
     }
 
+    /// bd-jf6xg: a BEGIN that follows a sibling's commit keeps the published
+    /// page images that commit did not write, but not more of them than
+    /// `cache_size` allows. Otherwise every reader beside a writer ends up
+    /// holding each page it ever read.
+    #[cfg(all(target_os = "linux", feature = "native"))]
+    #[test]
+    fn a_begin_beside_a_writer_keeps_no_more_page_images_than_cache_size() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("held.db").to_string_lossy().into_owned();
+            let writer = Connection::open(db_path.clone()).await.unwrap();
+            writer.execute("PRAGMA journal_mode=WAL").await.unwrap();
+            writer
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, pad BLOB)")
+                .await
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO t WITH RECURSIVE n(i) AS \
+                     (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 900) \
+                     SELECT i, 0, zeroblob(1200) FROM n",
+                )
+                .await
+                .unwrap();
+            writer
+                .query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .await
+                .unwrap();
+            let reader = Connection::open(db_path).await.unwrap();
+            let held = || reader.pager.published_snapshot().page_set_size;
+            for (cache_size, kept) in [(2000, true), (50, false)] {
+                reader
+                    .execute(&format!("PRAGMA cache_size = {cache_size}"))
+                    .await
+                    .unwrap();
+                let bump = "UPDATE t SET v = v + 1 WHERE id = 1";
+                writer.execute(bump).await.unwrap();
+                reader
+                    .query("SELECT sum(length(pad) + v) FROM t")
+                    .await
+                    .unwrap();
+                let read = held();
+                assert!(read > 250, "the scan left {read} page images");
+                writer.execute(bump).await.unwrap();
+                reader.execute("BEGIN").await.unwrap();
+                let left = held();
+                reader.execute("COMMIT").await.unwrap();
+                assert_eq!(
+                    left > 250,
+                    kept,
+                    "cache_size {cache_size}: {left} of {read} page images outlived the BEGIN"
+                );
+            }
+        });
+    }
+
     #[test]
     fn test_sqlite_schema_alias_matches_sqlite_master_results() {
         asupersync::test_utils::run_test(|| async {

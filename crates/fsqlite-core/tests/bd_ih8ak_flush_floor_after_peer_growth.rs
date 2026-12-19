@@ -646,6 +646,129 @@ fn a_begin_follows_sibling_commits_to_existing_pages() {
     });
 }
 
+/// Bytes the read syscalls of this process have returned.
+#[cfg(target_os = "linux")]
+fn bytes_read() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .expect("/proc/self/io")
+        .lines()
+        .find_map(|line| line.strip_prefix("rchar: "))
+        .and_then(|count| count.trim().parse().ok())
+        .expect("rchar")
+}
+
+/// bd-jf6xg: a BEGIN that follows a sibling's commit keeps the page images
+/// that commit did not write. The leaf this connection wrote itself one
+/// transaction earlier is one of them; it used to be read back from the WAL.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_begin_keeps_the_page_images_a_followed_commit_did_not_write() {
+    let _one = one_test_at_a_time();
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kept.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        seed_t(&a).await;
+        let b = open(&path).await;
+        let mut read = Vec::new();
+        for _ in 0..=ROUNDS {
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 2000")
+                .await
+                .expect("b writes its page");
+            let before = bytes_read();
+            a.execute("BEGIN").await.expect("a follows b's commit");
+            a.execute("UPDATE t SET v = v + 1 WHERE id = 1")
+                .await
+                .expect("a writes its page");
+            a.execute("COMMIT").await.expect("a commits");
+            read.push(bytes_read() - before);
+        }
+        // The first round is A's first after B opened the file.
+        assert!(
+            read[1..].iter().all(|&bytes| bytes < 4096),
+            "A read a whole page again after B's commit to another one: {read:?}"
+        );
+        assert_eq!(
+            scalar(&a, "SELECT sum(v) FROM t").await,
+            2 * (ROUNDS + 1),
+            "A reads every commit"
+        );
+    });
+}
+
+/// bd-jf6xg negative case: the image of a page a followed commit wrote goes,
+/// although this connection wrote the page itself just before. A writer that
+/// kept it would lose the sibling's update. The same holds when the sibling
+/// has committed so often since that nothing records any more at which frame
+/// this connection's images were complete, and past an own commit that jumped
+/// over a sibling's.
+#[test]
+fn a_begin_drops_the_page_images_a_followed_commit_wrote() {
+    let _one = one_test_at_a_time();
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dropped.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+
+        let a = open(&path).await;
+        a.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+        seed_t(&a).await;
+        let b = open(&path).await;
+        let bump = "UPDATE t SET v = v + 1 WHERE id = 1";
+        let mut v = 0;
+        for sibling_commits in [1, 1, 2, 20, 1] {
+            a.execute(bump).await.expect("a writes the page");
+            for _ in 0..sibling_commits {
+                b.execute(bump).await.expect("b writes the page after a");
+            }
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 2000")
+                .await
+                .expect("b writes another page last");
+            assert_eq!(
+                begin_refreshes(&a, "BEGIN").await,
+                0,
+                "{sibling_commits} sibling commits: the BEGIN started over"
+            );
+            a.execute(bump).await.expect("a writes the page again");
+            a.execute("COMMIT").await.expect("a commits");
+            v += sibling_commits + 2;
+            assert_eq!(
+                scalar(&a, "SELECT v FROM t WHERE id = 1").await,
+                v,
+                "{sibling_commits} sibling commits: A wrote over an update it had not read"
+            );
+
+            a.execute("BEGIN").await.expect("a begins");
+            a.execute(bump).await.expect("a writes the page");
+            b.execute("UPDATE t SET v = v + 1 WHERE id = 1000")
+                .await
+                .expect("b commits during a's transaction");
+            a.execute("COMMIT").await.expect("a commits past b");
+            b.execute(bump).await.expect("b writes the page after a");
+            assert_eq!(
+                begin_refreshes(&a, "BEGIN").await,
+                0,
+                "{sibling_commits} sibling commits: the BEGIN past a jump started over"
+            );
+            a.execute(bump).await.expect("a writes the page again");
+            a.execute("COMMIT").await.expect("a commits");
+            v += 3;
+            assert_eq!(
+                scalar(&a, "SELECT v FROM t WHERE id = 1").await,
+                v,
+                "{sibling_commits} sibling commits: A lost an update behind its jump"
+            );
+        }
+        drop(b);
+        drop(a);
+        let (integrity, count, first, _) = stock_view(&path);
+        assert_eq!((integrity.as_str(), count, first), ("ok", SEED_ROWS, v));
+    });
+}
+
 /// bd-w4pr1.8 negative cases: what a BEGIN may not follow page by page. A
 /// freelist kept across a sibling's commit that took pages from it would hand
 /// out the same pages twice, although the size did not change; a size, another

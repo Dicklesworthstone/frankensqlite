@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_pager::traits::{
-    AuthorizedParallelWalSeed, PreparedWalChecksumSeed, PreparedWalFinalizationState,
-    PreparedWalFrameBatch,
-    PreparedWalFrameMeta, WalFrameRef, WalFuture, WalLogicalReadSnapshot,
-    WalNativeReadBinding, WalNativeReadOutcome, WalNativeReadToken, WalNativeRecoveryReason,
+    AuthorizedParallelWalSeed, FollowedCommits, PreparedWalChecksumSeed,
+    PreparedWalFinalizationState, PreparedWalFrameBatch, PreparedWalFrameMeta, WalFrameRef,
+    WalFuture, WalLogicalReadSnapshot, WalNativeReadBinding, WalNativeReadOutcome,
+    WalNativeReadToken, WalNativeRecoveryReason,
 };
 use fsqlite_pager::{
     CheckpointMode, CheckpointPageWriter, CheckpointResult, PageCipherSlot,
@@ -5629,6 +5629,38 @@ impl InProcessAuthorizedCertificate {
         })
     }
 
+    /// The reverse of [`Self::commit_seq_ending_at`] (bd-jf6xg): the one-based
+    /// final frame in `generation` of the commit, or of the group of commits,
+    /// that ends at `commit_seq`, if this process still holds it.
+    fn frame_end_of_commit(
+        &self,
+        generation: WalGenerationIdentity,
+        commit_seq: CommitSeq,
+    ) -> Option<u64> {
+        let uncertified = self
+            .uncertified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(held_generation, _, commit_seq_hi)| {
+                *held_generation == generation && *commit_seq_hi == commit_seq.get()
+            })
+            .map(|(_, held_end, _)| *held_end);
+        uncertified.or_else(|| {
+            self.records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .rev()
+                .find(|held| {
+                    held.wal_generation == generation
+                        && held.certificate.commit_seq_hi == commit_seq
+                })
+                .map(|held| held.wal_frame_end)
+        })
+    }
+
     /// bd-r919y: a backend of this process published logical commit
     /// `commit_seq_hi` without a record, its single commit marker ending at
     /// one-based frame `frame_end` of `generation`.
@@ -9389,8 +9421,9 @@ where
         cx: &Cx,
         header: WalIndexHdr,
         from_frame: u32,
+        plane_commit_seq: CommitSeq,
         pages: &mut smallvec::SmallVec<[PageNumber; 16]>,
-    ) -> Option<CommitSeq> {
+    ) -> Option<FollowedCommits> {
         if self.inner.has_pending_publication()
             || self.inner.native_read_binding.is_some()
             || self.inner.native_recovery_requested.is_some()
@@ -9439,12 +9472,20 @@ where
             let page = self.inner.wal.recorded_frame_page_number(frame_index)?;
             pages.push(PageNumber::new(page)?);
         }
+        let pages_in_plane = self
+            .in_process_authorized_certificate
+            .frame_end_of_commit(generation, plane_commit_seq)
+            .and_then(|plane_end| usize::try_from(plane_end).ok()?.checked_sub(start))
+            .filter(|&count| count <= pages.len());
         self.inner.native_read_proof = Some(NativeReadProof {
             header,
             frame_count: end,
             salts: self.inner.wal.header().salts,
         });
-        Some(CommitSeq::new(commit_seq))
+        Some(FollowedCommits {
+            commit_seq: CommitSeq::new(commit_seq),
+            pages_in_plane,
+        })
     }
 
     fn try_begin_native_read_sync(

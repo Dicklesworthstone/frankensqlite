@@ -20001,6 +20001,41 @@ impl PublishedPagerState {
         self.finalize_publish(cx, update, page_set_size, start, should_clear);
     }
 
+    /// Publish commits after `plane_commit_seq`, the commit the resident page
+    /// images are complete at, which wrote exactly `changed`: those images go,
+    /// the others are still the committed ones (bd-jf6xg). Every image goes if
+    /// the page plane is no longer at `plane_commit_seq`.
+    fn publish_removing_changed(
+        &self,
+        cx: &Cx,
+        update: PublishedPagerUpdate,
+        plane_commit_seq: CommitSeq,
+        changed: &[PageNumber],
+    ) {
+        let _publish_guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.should_skip_stale_publish(cx, update, "stale_changed_publish_skip") {
+            return;
+        }
+
+        let start = Self::snapshot_publication_trace_start();
+        let publish_start_sequence = self.sequence.fetch_add(1, AtomicOrdering::SeqCst);
+        self.signal_sequence_waiters(publish_start_sequence, "publish_begin");
+
+        if self.page_plane_visible_commit_seq() == plane_commit_seq {
+            for &page_no in changed {
+                self.pages.remove(page_no);
+            }
+        } else {
+            self.pages.clear();
+        }
+        let page_set_size = self.pages.len();
+
+        self.finalize_publish(cx, update, page_set_size, start, true);
+    }
+
     /// Publish metadata and remove a single page.
     fn publish_remove_page(&self, cx: &Cx, update: PublishedPagerUpdate, page_no: PageNumber) {
         let _publish_guard = self
@@ -22043,7 +22078,8 @@ where
         };
 
         let mut followed_pages = SmallVec::<[PageNumber; 16]>::new();
-        let mut followed_commit_seq = None;
+        let mut followed_commits = None;
+        let plane_commit_seq = self.published.page_plane_visible_commit_seq();
         let (wal_conflict_snapshot, wal_snapshot_page_index) = {
             let Ok(mut wal) = backend.try_write() else {
                 release_acquired_claim(&inner, claim);
@@ -22058,17 +22094,19 @@ where
                 return None;
             }
             if follows_commits {
-                followed_commit_seq = wal
+                followed_commits = wal
                     .try_follow_published_commits_sync(
                         cx,
                         header,
                         prev_sig.shm_header.mx_frame,
+                        plane_commit_seq,
                         &mut followed_pages,
                     )
-                    .filter(|&commit_seq| {
-                        commit_seq >= inner.commit_seq && !followed_pages.contains(&PageNumber::ONE)
+                    .filter(|followed| {
+                        followed.commit_seq >= inner.commit_seq
+                            && !followed_pages.contains(&PageNumber::ONE)
                     });
-                if followed_commit_seq.is_none() {
+                if followed_commits.is_none() {
                     drop(wal);
                     release_acquired_claim(&inner, claim);
                     return None;
@@ -22121,16 +22159,19 @@ where
             region_zero: Some(region),
             begin_snapshot: None,
         }));
-        if let Some(commit_seq) = followed_commit_seq {
+        if let Some(followed) = followed_commits {
             self.adopt_followed_commits(
                 cx,
                 &mut inner,
                 WalRefreshSignature {
                     shm_header: header,
                     wal_identity: prev_sig.wal_identity,
-                    commit_seq,
+                    commit_seq: followed.commit_seq,
                 },
                 &followed_pages,
+                followed
+                    .pages_in_plane
+                    .map(|count| (plane_commit_seq, &followed_pages[count..])),
             );
         }
         inner.active_transactions = 1;
@@ -22178,12 +22219,20 @@ where
     /// A page they did write is read from the WAL while that holds its frame;
     /// its cached image goes, so that the cache holds none older than the
     /// commits adopted here, and [`Self::page_image_epoch`] moves.
+    ///
+    /// The published page images are complete at a commit of their own, often
+    /// one of this connection's. `plane_changes` names that commit and the
+    /// pages written after it: only those images go (bd-jf6xg). Without it
+    /// they all do, and also once there are more of them than `cache_size`
+    /// allows: beside a writer, a begin is what keeps a reader of many pages
+    /// from holding every one of them.
     fn adopt_followed_commits(
         &self,
         cx: &Cx,
         inner: &mut PagerInner<V::File>,
         signature: WalRefreshSignature,
         pages: &[PageNumber],
+        plane_changes: Option<(CommitSeq, &[PageNumber])>,
     ) {
         self.cache.evict_changed(pages);
         let advanced = signature.commit_seq > inner.commit_seq;
@@ -22191,17 +22240,22 @@ where
         inner.own_commit_jumped_peers = false;
         inner.wal_refresh_signature = Some(signature);
         if advanced {
-            self.published.publish_clear_if(
-                cx,
-                PublishedPagerUpdate {
-                    visible_commit_seq: inner.commit_seq,
-                    db_size: inner.db_size,
-                    journal_mode: inner.journal_mode,
-                    freelist_count: inner.freelist.len(),
-                    checkpoint_active: inner.checkpoint_active,
-                },
-                true,
-            );
+            let update = PublishedPagerUpdate {
+                visible_commit_seq: inner.commit_seq,
+                db_size: inner.db_size,
+                journal_mode: inner.journal_mode,
+                freelist_count: inner.freelist.len(),
+                checkpoint_active: inner.checkpoint_active,
+            };
+            let within_cache_size =
+                self.published.pages.len() <= self.transaction_read_cache_page_budget();
+            match plane_changes.filter(|_| within_cache_size) {
+                Some((plane_commit_seq, changed)) => {
+                    self.published
+                        .publish_removing_changed(cx, update, plane_commit_seq, changed);
+                }
+                None => self.published.publish_clear_if(cx, update, true),
+            }
         }
     }
 
@@ -88380,6 +88434,53 @@ mod tests {
             Some(current_page)
         );
         assert_eq!(published.page_plane_visible_commit_seq(), CommitSeq::new(3));
+    }
+
+    /// bd-jf6xg: commits that wrote page 2 take its image and leave page 3's.
+    /// The list of changed pages counts from one commit only. Images complete
+    /// at any other commit may be older than a change the list leaves out, so
+    /// none of them stays.
+    #[test]
+    fn publication_of_changed_pages_keeps_the_others_only_from_the_named_commit() {
+        let cx = Cx::new();
+        let changed_page = PageNumber::new(2).unwrap();
+        let other_page = PageNumber::new(3).unwrap();
+        let update_at = |commit_seq| PublishedPagerUpdate {
+            visible_commit_seq: CommitSeq::new(commit_seq),
+            db_size: 3,
+            journal_mode: JournalMode::Wal,
+            freelist_count: 0,
+            checkpoint_active: false,
+        };
+        for (counted_from, kept) in [(5, true), (4, false), (6, false)] {
+            let published = PublishedPagerState::new(3, CommitSeq::new(5), JournalMode::Wal, 0);
+            let other_image = PageData::from_vec(sample_page(0x33));
+            published.publish_insert_single(
+                &cx,
+                update_at(5),
+                changed_page,
+                PageData::from_vec(sample_page(0x22)),
+            );
+            published.publish_insert_single(&cx, update_at(5), other_page, other_image.clone());
+
+            published.publish_removing_changed(
+                &cx,
+                update_at(7),
+                CommitSeq::new(counted_from),
+                &[changed_page],
+            );
+            assert_eq!(
+                published.try_get_page(changed_page),
+                None,
+                "from {counted_from}"
+            );
+            assert_eq!(
+                published.try_get_page(other_page),
+                kept.then_some(other_image),
+                "from {counted_from}"
+            );
+            assert_eq!(published.page_plane_visible_commit_seq(), CommitSeq::new(7));
+        }
     }
 
     #[test]

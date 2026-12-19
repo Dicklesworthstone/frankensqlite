@@ -206,6 +206,20 @@ pub enum WalNativeReadOutcome {
     RecoveryRequired(WalNativeRecoveryReason),
 }
 
+/// What [`WalBackend::try_follow_published_commits_sync`] learned besides the
+/// pages the followed frames wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowedCommits {
+    /// The commit sequence visible at the header followed to.
+    pub commit_seq: CommitSeq,
+    /// How many of the named pages, from the first, were written by commits no
+    /// later than the published page images. Those images already show them;
+    /// only the pages after them changed since (bd-jf6xg). `None` when the
+    /// frame that commit ended at is not known, or lies before the first frame
+    /// followed, so that nothing can be said of any image.
+    pub pages_in_plane: Option<usize>,
+}
+
 /// Identity of one reader attempt, distinct even for identical WAL horizons.
 ///
 /// Uses a process-monotonic `u64` rather than `Arc<()>` so binding/releasing
@@ -512,9 +526,12 @@ pub trait WalBackend: Send + Sync {
     /// `from_frame` is the `mxFrame` at which the pager's committed state was
     /// last complete. On success the next [`Self::try_begin_native_read_sync`]
     /// at `header` needs no further read, `pages` names the page of every
-    /// frame past `from_frame`, and the result is the commit sequence visible
-    /// at `header`. Each frame not yet held is read from the WAL and checked
-    /// as a refresh checks it.
+    /// frame past `from_frame` in frame order, and the result carries the
+    /// commit sequence visible at `header`. Each frame not yet held is read
+    /// from the WAL and checked as a refresh checks it.
+    ///
+    /// `plane_commit_seq` is the commit sequence the pager's published page
+    /// images are complete at; see [`FollowedCommits::pages_in_plane`].
     ///
     /// `None` is not an error: the commit sequence is not known without
     /// reading the certificate sidecar, the range is too long, or something
@@ -525,8 +542,9 @@ pub trait WalBackend: Send + Sync {
         _cx: &Cx,
         _header: fsqlite_wal::wal_index::WalIndexHdr,
         _from_frame: u32,
+        _plane_commit_seq: CommitSeq,
         _pages: &mut smallvec::SmallVec<[PageNumber; 16]>,
-    ) -> Option<CommitSeq> {
+    ) -> Option<FollowedCommits> {
         None
     }
 
