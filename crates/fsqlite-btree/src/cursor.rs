@@ -481,9 +481,10 @@ pub trait PageReader {
     }
 
     /// [`Self::read_btree_page_data`]'s answer when the reader has it
-    /// without a storage read: a transaction-backed reader answers from the
+    /// without awaiting: a transaction-backed reader answers from the
     /// transaction's own staged writes and the images it already read
-    /// (bd-w4pr1.13.18). `None` leaves the page to `read_btree_page_data`.
+    /// (bd-w4pr1.13.18), and the pager's may read the page where that would
+    /// not wait (bd-05xlf). `None` leaves the page to `read_btree_page_data`.
     /// An implementation returns only what `read_btree_page_data` would return
     /// at this point, errors included, with the same effects.
     ///

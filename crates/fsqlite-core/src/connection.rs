@@ -222939,7 +222939,7 @@ mod tests {
         TransactionalVtabState, VirtualTable, VirtualTableCursor, VtabModuleFactory,
         module_factory_from,
     };
-    use fsqlite_pager::{PageCacheQueueKind, TransactionHandle, TransactionMode};
+    use fsqlite_pager::{PageCacheQueueKind, SyncBeginSnapshot, TransactionHandle, TransactionMode};
     use fsqlite_types::cx::{CancelReason, Cx};
     use fsqlite_types::flags::{AccessFlags, SyncFlags, VfsOpenFlags};
     use fsqlite_types::opcode::{Opcode, P4};
@@ -272574,6 +272574,108 @@ mod tests {
                 row_values(&rows[0]),
                 vec![SqliteValue::Integer(8), SqliteValue::Integer(140)]
             );
+        });
+    }
+
+    /// bd-05xlf: the transaction of an autocommit SELECT on a pager-backed
+    /// table begins, reads the pages it lacks and ends without the async
+    /// paths. The pages are its snapshot's, from the WAL where that holds
+    /// them, and its reader claim is gone afterwards.
+    #[test]
+    fn test_a_read_only_transaction_begins_misses_and_ends_synchronously() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("sync-read-only.db");
+            let path = db_path.to_string_lossy().into_owned();
+            let writer = Connection::open(&path).await.unwrap();
+            for sql in [
+                "PRAGMA journal_mode=WAL",
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) \
+                 INSERT INTO t SELECT i, printf('%0200d', i) FROM n",
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+                // The WAL now holds this row's leaf and nothing else.
+                "UPDATE t SET v = 'in the WAL' WHERE id = 1000",
+            ] {
+                writer
+                    .execute(sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+
+            let reader = Connection::open(&path).await.unwrap();
+            reader.query("SELECT v FROM t WHERE id = 1").await.unwrap();
+            let cx = reader.op_cx().unwrap();
+            let begin = || {
+                reader.pager.try_begin_reusing_sync(
+                    &cx,
+                    TransactionMode::ReadOnly,
+                    &mut None,
+                    SyncBeginSnapshot::Latest,
+                )
+            };
+
+            let mut expected = Vec::new();
+            let mut snapshot = writer
+                .pager
+                .begin(&cx, TransactionMode::ReadOnly)
+                .await
+                .unwrap();
+            for page in 1..=snapshot.snapshot_db_size() {
+                let page = PageNumber::new(page).unwrap();
+                let image = snapshot.get_page(&cx, page).await.unwrap();
+                expected.push((page, image.as_bytes().to_vec()));
+            }
+            snapshot.commit(&cx).await.unwrap();
+            assert!(expected.len() > 100, "{} pages", expected.len());
+
+            let mut txn = begin().expect("a synchronous begin").unwrap();
+            // A peer's commit and checkpoint after the begin change nothing
+            // the open snapshot reads.
+            let changes = "UPDATE t SET v = 'after the begin' WHERE id % 400 = 0";
+            writer.execute(changes).await.unwrap();
+            let passive = "PRAGMA wal_checkpoint(PASSIVE)";
+            writer.query(passive).await.unwrap();
+            let file = std::fs::read(&db_path).unwrap();
+            let mut waited = 0;
+            let mut newer_than_the_file = 0;
+            for (page, expected) in &expected {
+                let image = match txn.try_get_published_or_cached_page_sync(&cx, *page) {
+                    Some(image) => image.unwrap(),
+                    None => {
+                        waited += 1;
+                        txn.get_page(&cx, *page).await.unwrap()
+                    }
+                };
+                assert!(image.as_bytes() == expected.as_slice(), "page {page}");
+                let offset = (page.get() as usize - 1) * expected.len();
+                newer_than_the_file +=
+                    usize::from(file[offset..offset + expected.len()] != expected[..]);
+            }
+            assert!(waited <= 2, "{waited} pages left the synchronous path");
+            assert!(newer_than_the_file > 0, "no page only the WAL has");
+
+            // The log cannot restart under the open reader, and can once the
+            // synchronous ends have released their claims. The second end is
+            // one only if the first left no transaction counted.
+            let truncated = |rows: Vec<Row>| rows[0].values()[0] == SqliteValue::Integer(0);
+            let truncate = "PRAGMA wal_checkpoint(TRUNCATE)";
+            assert!(!writer.query(truncate).await.is_ok_and(truncated));
+            txn.try_commit_sync(&cx)
+                .expect("a synchronous end")
+                .unwrap();
+            drop(txn);
+            let mut next = begin().expect("a synchronous begin after it").unwrap();
+            next.try_commit_sync(&cx)
+                .expect("a second synchronous end")
+                .unwrap();
+            drop(next);
+            assert!(writer.query(truncate).await.is_ok_and(truncated));
+            let rows = reader
+                .query("SELECT count(*) FROM t WHERE v = 'after the begin'")
+                .await
+                .unwrap();
+            assert_eq!(row_values(&rows[0]), vec![SqliteValue::Integer(5)]);
         });
     }
 

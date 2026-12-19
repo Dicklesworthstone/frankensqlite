@@ -1711,14 +1711,16 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     }
 
     /// Synchronous read through the transaction's own resident state first,
-    /// then any already-published or in-memory cached snapshot page without
-    /// awaiting or performing storage I/O (`bd-ih8ak` Lever 4 v3).
+    /// then any already-published or in-memory cached snapshot page, without
+    /// awaiting (`bd-ih8ak` Lever 4 v3).
     ///
     /// Unlike [`Self::get_resident_page`], which intentionally consults only
     /// this transaction's own state, this helper may also answer from the
     /// pager's lock-free published page plane, shared page cache, or pinned
     /// in-memory WAL frame cache when snapshot invariants hold, populating
-    /// the transaction's local read cache just like [`Self::get_page`].
+    /// the transaction's local read cache just like [`Self::get_page`]. A page
+    /// none of them holds may be read from the database file here, where
+    /// [`Self::get_page`] would block on the same read (bd-05xlf).
     /// `None` means the caller must fall back to [`Self::get_nonresident_page`]
     /// or [`Self::get_page`] (resident checks already passed).
     fn try_get_published_or_cached_page_sync(
@@ -1929,7 +1931,8 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     fn commit<'a>(&'a mut self, cx: &'a Cx) -> impl Future<Output = Result<()>> + 'a;
 
     /// Attempt a synchronous uncontended commit on the sole-writer steady-state
-    /// WAL fast path (`bd-ih8ak` Lever 5 v7).
+    /// WAL fast path (`bd-ih8ak` Lever 5 v7), or the exit of a transaction
+    /// that never wrote (bd-05xlf).
     ///
     /// Returns `None` with zero durable or transaction state mutation whenever
     /// contention, database growth, freelist metadata changes, peer commits,

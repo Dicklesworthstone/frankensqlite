@@ -21679,9 +21679,10 @@ where
         })
     }
 
-    /// Attempt to begin a steady-state file-backed WAL concurrent transaction
-    /// synchronously with zero async future state machine or `BeginAdmission`
-    /// heap churn (`bd-ih8ak` Lever 5 v7).
+    /// Attempt to begin a steady-state file-backed WAL concurrent or read-only
+    /// transaction synchronously with zero async future state machine or
+    /// `BeginAdmission` heap churn (`bd-ih8ak` Lever 5 v7; read-only since
+    /// bd-05xlf).
     ///
     /// Executes the exact same namespace-binding (`statx(.db)`), WAL-path
     /// (`statx(-wal)`), external snapshot lock (`fcntl(.db)`), `-shm` map
@@ -21716,7 +21717,12 @@ where
         };
         use traits::{WalNativeReadBinding, WalNativeReadOutcome, WalNativeReadToken};
 
-        if self.vfs.is_memory() || mode != TransactionMode::Concurrent {
+        if self.vfs.is_memory()
+            || !matches!(
+                mode,
+                TransactionMode::Concurrent | TransactionMode::ReadOnly
+            )
+        {
             return None;
         }
         if self
@@ -39047,6 +39053,91 @@ where
         Ok(())
     }
 
+    /// The image of a page the page cache lacks, read through the positional
+    /// reader as [`TransactionHandle::get_nonresident_page`] reads it, when
+    /// that needs no waiting (bd-05xlf).
+    ///
+    /// `None` when another reader has the page in flight, or when the read
+    /// failed or was cancelled: that path then waits, recovers or reports.
+    fn read_missed_page_now(
+        &self,
+        cx: &Cx,
+        db_reader: &SnapshotDbFileReader,
+        page_no: PageNumber,
+    ) -> Option<PageData> {
+        let read = std::pin::pin!(self.cache.read_page_copy(cx, db_reader, page_no));
+        match read.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(Ok(image)) => Some(PageData::from_fetch_copy(image)),
+            std::task::Poll::Ready(Err(_)) | std::task::Poll::Pending => None,
+        }
+    }
+
+    /// End a transaction that never wrote, when it is the only one open on
+    /// its pager and holds a native WAL reader claim: the COMMIT of an
+    /// autocommit SELECT, without the async exit (bd-05xlf).
+    ///
+    /// `None` leaves the transaction to [`TransactionHandle::commit`]. When a
+    /// release failed here, that resumes at the first step still open.
+    fn try_exit_sole_reader_sync(&mut self, cx: &Cx) -> Option<Result<()>> {
+        #[cfg(feature = "fault-injection")]
+        {
+            let _ = cx;
+            None
+        }
+        #[cfg(not(feature = "fault-injection"))]
+        {
+            if self.finished
+                || self.is_writer
+                || self.memory_commit_finalization_pending
+                || self.rollback_commit_finalization_pending
+                || self.owned_rollback_recovery.is_some()
+                || self.pending_group_commit_attempt.is_some()
+                || self.identity_rollback_recovery_pending()
+                || self
+                    .group_commit_queue
+                    .has_process_root_finalization_attempt()
+                || !self.savepoint_stack.is_empty()
+                || !self.page_lease.is_empty()
+                || cx.is_cancel_requested()
+            {
+                return None;
+            }
+            let exit_claim = GroupCommitLogicalExitClaim::try_register(
+                &self.group_commit_queue,
+                shared_db_file_key(&self.db_file),
+            )?;
+            let mut inner = self.inner.try_lock().ok()?;
+            if inner.active_transactions != 1
+                || !matches!(inner.wal_reader, Some(WalReaderWindow::Native(_)))
+                || !self.exact_recovery_owner_matches_inner(&inner)
+            {
+                return None;
+            }
+            self.invalidate_snapshot_readers();
+            let exit_cx = cx.clone().without_busy_wait_budget();
+            let exit_mask = exit_cx.masked();
+            release_sole_wal_reader_slot(&mut inner, &self.db_file, &exit_cx).ok()?;
+            drop(exit_mask);
+            inner.active_transactions = 0;
+            drop(inner);
+            drop(exit_claim);
+            self.finish_reader_exit();
+            Some(Ok(()))
+        }
+    }
+
+    /// The end of a transaction that never wrote, once its claims on the file
+    /// are released.
+    fn finish_reader_exit(&mut self) {
+        self.committed = true;
+        self.reclaimed_abandoned_reservations.clear();
+        self.maintenance_lease.take();
+        self.reset_current_write_set_accounting();
+        self.clear_savepoints();
+        self.finished = true;
+        self.reset_scratch_arena();
+    }
+
     /// Attempt to commit a steady-state sole-writer file-backed WAL transaction
     /// synchronously with zero group-commit `Arc` allocations (`PendingGroupCommitTxnAttempt`,
     /// `Arc<[TransactionFrameBatch]>`, `PendingGroupCommitPublication`,
@@ -40566,11 +40657,11 @@ where
         }
 
         if self.journal_mode == JournalMode::Wal {
-            let pinned_wal_miss = if self
+            let index_miss = self
                 .wal_snapshot_page_index
                 .as_ref()
-                .is_some_and(|page_index| !page_index.contains_key(&page_no.get()))
-            {
+                .is_some_and(|page_index| !page_index.contains_key(&page_no.get()));
+            let pinned_wal_miss = if index_miss {
                 true
             } else {
                 if cx.checkpoint().is_err() {
@@ -40606,9 +40697,7 @@ where
                 }
             };
 
-            if pinned_wal_miss
-                && let Ok(inner) = self.inner.try_lock()
-            {
+            if pinned_wal_miss && let Ok(mut inner) = self.inner.try_lock() {
                 if let Err(error) =
                     self.ensure_uncached_snapshot_sequence(page_no, inner.commit_seq)
                 {
@@ -40618,9 +40707,16 @@ where
                     && !(page_no == PageNumber::ONE
                         && inner.serves_zero_length_main_file(inner.committed_db_file_size_bytes))
                     && !inner.page_cipher.is_enabled()
-                    && let Some(shared) = self.cache.get_shared_bytes(page_no)
                 {
-                    let page = PageData::from_shared(shared);
+                    let page = if let Some(shared) = self.cache.get_shared_bytes(page_no) {
+                        PageData::from_shared(shared)
+                    } else {
+                        // bd-05xlf: the async miss reads this page through the
+                        // same reader under the same lock, so leaving here
+                        // would only repeat the caller's descent.
+                        let db_reader = index_miss.then(|| inner.positional_db_reader())??;
+                        self.read_missed_page_now(cx, &db_reader, page_no)?
+                    };
                     let publish_update = PublishedPagerUpdate {
                         visible_commit_seq: inner.commit_seq,
                         db_size: inner.db_size,
@@ -41559,7 +41655,11 @@ where
     }
 
     fn try_commit_sync(&mut self, cx: &Cx) -> Option<Result<()>> {
-        self.try_commit_wal_sole_writer_sync(cx)
+        if self.is_writer {
+            self.try_commit_wal_sole_writer_sync(cx)
+        } else {
+            self.try_exit_sole_reader_sync(cx)
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -41569,7 +41669,7 @@ where
     #[allow(clippy::await_holding_lock)]
     fn commit<'a>(&'a mut self, cx: &'a Cx) -> impl Future<Output = Result<()>> + 'a {
         async move {
-            if let Some(result) = self.try_commit_wal_sole_writer_sync(cx) {
+            if let Some(result) = self.try_commit_sync(cx) {
                 return result;
             }
             self.invalidate_snapshot_readers();
@@ -41659,14 +41759,7 @@ where
                 // Keep reservations private until the fallible exit completes.
                 return_pages_to_freelist(&mut inner.freelist, self.page_lease.drain(..));
                 drop(inner);
-                self.committed = true;
-                self.reclaimed_abandoned_reservations.clear();
-                self.maintenance_lease.take();
-                self.reset_current_write_set_accounting();
-                self.clear_savepoints();
-                self.finished = true;
-                // IMPL-3 / AG-4B: reset scratch arena on read-only commit path.
-                self.reset_scratch_arena();
+                self.finish_reader_exit();
                 return Ok(());
             }
             self.validate_namespace_binding_at_commit_entry()?;
