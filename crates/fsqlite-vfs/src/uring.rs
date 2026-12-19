@@ -1936,6 +1936,10 @@ impl VfsFile for IoUringFile {
         self.inner.shm_map(cx, region, size, extend)
     }
 
+    fn shm_map_attached(&mut self, cx: &Cx, region: u32, size: u32) -> Result<ShmRegion> {
+        self.inner.shm_map_attached(cx, region, size)
+    }
+
     fn holds_main_wal_lifetime_read_lock(&self) -> bool {
         self.inner.holds_main_wal_lifetime_read_lock()
     }

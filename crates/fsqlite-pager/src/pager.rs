@@ -10784,7 +10784,10 @@ async fn vouched_wal_index_header_of_file<F: VfsFile>(
     if !file.holds_main_wal_lifetime_read_lock() {
         return Ok(None);
     }
-    let Ok(region) = file.shm_map(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE, false) else {
+    // bd-w5de1: every statement boundary observes the header, so map the way
+    // stock reads it: through an alias validated once per held attachment,
+    // not with a length probe under the process-wide SHM mutex each time.
+    let Ok(region) = file.shm_map_attached(cx, 0, fsqlite_vfs::shm::SHM_SEGMENT_SIZE) else {
         return Ok(None);
     };
     Ok(fsqlite_wal::wal_index::read_shared_wal_index_header(&region)?

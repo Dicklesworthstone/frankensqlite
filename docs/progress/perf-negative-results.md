@@ -94,6 +94,37 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-19 - KEPT, WIN on point reads beside a WAL (bd-w5de1: a read stops re-validating the -shm mapping it already holds attached; mt-read-bench t1 1.81-1.85x to 4.50-5.21x stock, t4 0.40-0.44x to 1.93-2.16x; stock 3.54.1 live in every run)
+
+- Target: autocommit point reads on a WAL database (`mt-read-bench`, tmpfs). Each read vouches for the WAL index
+  header through `shm_map(region 0)`, which makes an `fstat` of the -shm file and takes the per-inode -shm state
+  mutex every time. At four threads that mutex is shared by all readers.
+- Change: `VfsFile::shm_map_attached`, which defaults to `shm_map(.., false)`. The Unix VFS validates once per held
+  attachment and then hands out its region-0 alias, only while the handle holds its WAL lifetime claim and its DMS
+  claim and no first-attach DMS work is pending (owner decision 2026-12-16, "trust DMS while held"). Every path that
+  gives a claim up clears the alias. Files: fsqlite-vfs traits.rs, unix.rs, uring.rs, metrics.rs; fsqlite-pager
+  pager.rs (`vouched_wal_index_header_of_file`).
+- Measured on 2026-12-19, host thinkstation1, base 8b9c04a7 vs candidate d82ab542, 4 alternating rounds:
+
+  | threads | base reads/s | base vs stock | candidate reads/s | candidate vs stock |
+  |---|---|---|---|---|
+  | 1 | 509-522k | 1.81-1.85x | 1.30-1.45M | 4.50-5.21x |
+  | 4 | 614-644k | 0.40-0.44x | 3.2-3.96M | 1.93-2.16x |
+
+  The prediction was t1 +15-40% and t4 at least 0.9x stock.
+- Scope of the win: point reads with no writer running. Beside a writer, fsqlite still loses to stock
+  (`mt-oltp-bench`, base a3aaafc2 vs e2ecf096): 1R/1W reads 18.6-20.5k to 21.2-22.3k/s with writes flat; 4R/1W reads
+  52-55k to 72k/s (one valid candidate run only); 4R/4W reads 24k to 30k/s with writes flat. 6 of those 18 runs
+  aborted in the stock arm's own overlap check, on both arms.
+- Writers only (`mt-mvcc-bench`, t1/2/4/8, 12 pairs, half with the arms swapped, base b0bca0242d50a1fc vs
+  3a772191ffe5c134), paired median with 95% bootstrap CI: t1 -1.9% [-5.4, +2.0], t2 +0.8% [-9.5, +6.2], t4 +0.2%
+  [-2.9, +5.2], t8 +2.8% [-3.8, +8.7]. The kill line was a median below -2%, so t1 passed narrowly. `perf stat` on a
+  longer t1 run (4 alternating rounds) shows no writer cost: 7.07B against 9.05B user instructions for the whole
+  process, and 48.1-48.9k against 46.3-47.9k txn/s.
+- Keeper: `shm_map_attached_validates_once_per_held_attachment` (unix.rs), which also checks that a deleting unmap
+  succeeds while the handle holds its own alias. Two mutants fail it: one skips the claim checks, the other leaves the
+  alias behind on release.
+
 ## 2026-12-19 - KEPT (bd-dc6a3: a read-only transaction no longer makes the sole writer a "peer"; a writer beside one in-process reader +46% writes/s (0.24x to 0.34x stock), with reads -30% beside it: total operations are flat; stock 3.54.1 live)
 
 - Target: one writer beside in-process readers (`mt-oltp-bench --seed-rows=5000 --ops-per-thread=5000 --iters=8`,

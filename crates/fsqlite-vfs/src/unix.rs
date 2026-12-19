@@ -2538,6 +2538,7 @@ impl Vfs for UnixVfs {
             shm_path,
             shm_info: None,
             shm_dms_lifetime_claim: false,
+            attached_shm_region0: None,
             first_attach_dms: FirstAttachDms::Idle,
             private_reader_shm: None,
             busy_timeout_ms: 0,
@@ -3098,6 +3099,12 @@ pub struct UnixFile {
     /// One DMS SHARED claim for this attachment, independent of compatibility
     /// helper nesting. Retained through failed unmap/close and deferred cleanup.
     shm_dms_lifetime_claim: bool,
+    /// bd-w5de1: an alias of SHM region 0 that `shm_map` validated against
+    /// the file's length while this handle held its WAL-lifetime and DMS
+    /// claims, which `shm_map_attached` reuses. Dropped (outside every SHM
+    /// and inode mutex) before either claim is released, so it never
+    /// outlives the hold it was validated under.
+    attached_shm_region0: Option<crate::shm::ShmRegion>,
     /// bd-ioq6x: whether the first attachment tries the DMS byte EXCLUSIVE,
     /// and whether that try is held. The held claim lives in the SHM table's
     /// DMS slot (`exclusive_owner` plus this owner's SHARED count), so close
@@ -3867,6 +3874,8 @@ impl UnixFile {
     }
 
     fn release_wal_lifetime_claim(&mut self) -> Result<()> {
+        // bd-w5de1: before the claim goes, and before the inode mutex.
+        self.attached_shm_region0 = None;
         if self.wal_lifetime_claim == WalLifetimeClaim::Unclaimed {
             return Ok(());
         }
@@ -3993,6 +4002,9 @@ impl UnixFile {
     }
 
     fn release_shm_owner_state(&mut self, delete: bool) -> Result<()> {
+        // bd-w5de1: before the DMS claim goes, and before any SHM mutex is
+        // taken (the alias's mapping lifetime reenters SHM state on drop).
+        self.attached_shm_region0 = None;
         let Some(info_arc) = self.shm_info.as_ref().map(Arc::clone) else {
             if delete {
                 return Err(FrankenError::Busy);
@@ -5070,6 +5082,7 @@ impl UnixFile {
             shm_path: self.shm_path.clone(),
             shm_info: Some(Arc::clone(shm_info)),
             shm_dms_lifetime_claim: false,
+            attached_shm_region0: None,
             first_attach_dms: FirstAttachDms::Idle,
             private_reader_shm: None,
             busy_timeout_ms: self.busy_timeout_ms,
@@ -5136,6 +5149,8 @@ impl UnixFile {
             shm_path: std::mem::take(&mut self.shm_path),
             shm_info: self.shm_info.take(),
             shm_dms_lifetime_claim: self.shm_dms_lifetime_claim,
+            // The shell keeps no hold, so it keeps no alias (cleared below).
+            attached_shm_region0: None,
             first_attach_dms: FirstAttachDms::Idle,
             private_reader_shm: self.private_reader_shm.take(),
             busy_timeout_ms: self.busy_timeout_ms,
@@ -5145,6 +5160,7 @@ impl UnixFile {
         self.lock_level = LockLevel::None;
         self.wal_lifetime_claim = WalLifetimeClaim::Unclaimed;
         self.shm_dms_lifetime_claim = false;
+        self.attached_shm_region0 = None;
         self.transient_shared_pending_gate = false;
         self.delete_on_close = false;
         self.closed = true;
@@ -5184,6 +5200,7 @@ impl UnixFile {
             shm_path: self.shm_path.clone(),
             shm_info: None,
             shm_dms_lifetime_claim: false,
+            attached_shm_region0: None,
             first_attach_dms: FirstAttachDms::Idle,
             private_reader_shm: None,
             busy_timeout_ms: 0,
@@ -5324,6 +5341,9 @@ fn retry_deferred_unix_cleanups() {
 
 impl VfsFile for UnixFile {
     fn close(&mut self, cx: &Cx) -> Result<()> {
+        // bd-w5de1: the alias never outlives the handle's claims, and is
+        // dropped before any SHM or inode mutex is taken.
+        self.attached_shm_region0 = None;
         if self.closed {
             return Ok(());
         }
@@ -6985,6 +7005,39 @@ impl VfsFile for UnixFile {
         // reenters SHM state to retire its independent native lifetime.
         drop(replaced);
         Ok(new_region)
+    }
+
+    fn shm_map_attached(
+        &mut self,
+        cx: &Cx,
+        region: u32,
+        size: u32,
+    ) -> Result<crate::shm::ShmRegion> {
+        // bd-w5de1: `shm_map` checked this alias against the file's length
+        // (bd-7do1d) after this handle took the DMS claim it still holds, so
+        // no attacher following the protocol can have truncated the file
+        // since. The first-attach EXCLUSIVE window is excluded: that holder
+        // is the one attacher entitled to reset the file.
+        let attached = |file: &Self| {
+            region == 0
+                && file.wal_lifetime_claim == WalLifetimeClaim::Held
+                && file.shm_dms_lifetime_claim
+                && file.first_attach_dms == FirstAttachDms::Idle
+        };
+        let wanted = usize::try_from(size).unwrap_or(usize::MAX);
+        if attached(self)
+            && let Some(alias) = &self.attached_shm_region0
+            && alias.len() >= wanted
+        {
+            return Ok(alias.share());
+        }
+        let mapped = self.shm_map(cx, region, size, false)?;
+        if attached(self) {
+            // No SHM or inode mutex is held here, so the alias this replaces
+            // may run its destructor.
+            self.attached_shm_region0 = Some(mapped.share());
+        }
+        Ok(mapped)
     }
 
     fn shm_lock(&mut self, cx: &Cx, offset: u32, n: u32, flags: u32) -> Result<()> {
@@ -14019,6 +14072,104 @@ mod tests {
     }
 
     // -- mmap-backed SHM region tests --
+
+    /// bd-w5de1: `shm_map_attached` returns the alias a handle validated
+    /// while it keeps its WAL-lifetime and DMS claims, without probing the
+    /// file again. A new attachment, and the same handle once it released
+    /// its claims and attached again, validate (bd-7do1d) as `shm_map` does.
+    /// A first-attach EXCLUSIVE holder, which may reset the file, keeps no
+    /// alias. No test touches a mapping past the truncated file's first page.
+    #[test]
+    fn shm_map_attached_validates_once_per_held_attachment() {
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let segment = u64::from(SHM_SEGMENT_SIZE);
+        let (_dir, path) = make_temp_path("shm-attached.db");
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        let created = file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        let info = Arc::clone(file.shm_info.as_ref().unwrap());
+        let shm_len = || info.lock().unwrap().file.metadata().unwrap().len();
+        assert!(
+            file.attached_shm_region0.is_none(),
+            "shm_map keeps no alias"
+        );
+
+        let first = file.shm_map_attached(&cx, 0, SHM_SEGMENT_SIZE).unwrap();
+        assert!(
+            file.attached_shm_region0.is_some(),
+            "a validated map under held claims keeps its alias"
+        );
+        // Shrink the file behind the held claims, which no attacher following
+        // the protocol can do: the attached map neither probes nor repairs.
+        info.lock().unwrap().file.set_len(12).unwrap();
+        let trusted = file.shm_map_attached(&cx, 0, SHM_SEGMENT_SIZE).unwrap();
+        assert_eq!(trusted.len(), first.len());
+        assert_eq!(shm_len(), 12, "the held alias is returned without a probe");
+
+        // A new attachment validates its first map: without extending, it
+        // refuses the short file, and caches nothing.
+        let (mut peer, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        assert!(peer.shm_map_attached(&cx, 0, SHM_SEGMENT_SIZE).is_err());
+        assert!(peer.attached_shm_region0.is_none());
+        peer.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        assert_eq!(shm_len(), segment, "the extending map restored the backing");
+        drop(peer.shm_map_attached(&cx, 0, SHM_SEGMENT_SIZE).unwrap());
+        assert!(peer.attached_shm_region0.is_some());
+
+        // Releasing the claims drops the alias, and the same handle attached
+        // again validates: the shrink it no longer excludes is refused.
+        drop((created, first, trusted));
+        file.shm_unmap(&cx, false).unwrap();
+        assert!(file.attached_shm_region0.is_none());
+        peer.shm_unmap(&cx, false).unwrap();
+        assert!(peer.attached_shm_region0.is_none());
+        info.lock().unwrap().file.set_len(12).unwrap();
+        assert!(file.shm_map_attached(&cx, 0, SHM_SEGMENT_SIZE).is_err());
+        assert!(file.attached_shm_region0.is_none());
+        assert_eq!(shm_len(), 12);
+        peer.close(&cx).unwrap();
+        file.close(&cx).unwrap();
+
+        // The first attacher's EXCLUSIVE window keeps no alias; the SHARED
+        // claim it downgrades to does.
+        let (_dir, path) = make_temp_path("shm-attached-first.db");
+        let (mut first_attacher, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        first_attacher.request_first_attach_exclusive();
+        drop(
+            first_attacher
+                .shm_map(&cx, 0, SHM_SEGMENT_SIZE, true)
+                .unwrap(),
+        );
+        assert!(first_attacher.holds_first_attach_exclusive());
+        drop(
+            first_attacher
+                .shm_map_attached(&cx, 0, SHM_SEGMENT_SIZE)
+                .unwrap(),
+        );
+        assert!(first_attacher.attached_shm_region0.is_none());
+        first_attacher.end_first_attach_exclusive(&cx).unwrap();
+        drop(
+            first_attacher
+                .shm_map_attached(&cx, 0, SHM_SEGMENT_SIZE)
+                .unwrap(),
+        );
+        assert!(first_attacher.attached_shm_region0.is_some());
+        first_attacher.close(&cx).unwrap();
+        assert!(first_attacher.attached_shm_region0.is_none());
+
+        // The alias is this handle's own mapping, so it must go before a
+        // deleting unmap looks for mappings that would refuse it.
+        let (_dir, path) = make_temp_path("shm-attached-delete.db");
+        let (mut last, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        last.write(&cx, b"x", 0).unwrap();
+        drop(last.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap());
+        drop(last.shm_map_attached(&cx, 0, SHM_SEGMENT_SIZE).unwrap());
+        assert!(last.attached_shm_region0.is_some());
+        last.lock(&cx, LockLevel::Exclusive).unwrap();
+        last.shm_unmap(&cx, true)
+            .expect("the handle's own alias does not refuse the deleting unmap");
+        last.close(&cx).unwrap();
+    }
 
     #[test]
     fn shm_cached_mapping_recovers_after_backing_is_truncated() {

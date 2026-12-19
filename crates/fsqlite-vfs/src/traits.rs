@@ -1987,6 +1987,20 @@ pub trait VfsFile: Send + Sync {
     /// (Equivalent to sqlite3_io_methods.xShmMap)
     fn shm_map(&mut self, cx: &Cx, region: u32, size: u32, extend: bool) -> Result<ShmRegion>;
 
+    /// `shm_map(cx, region, size, false)` for a caller that maps on every
+    /// transaction, such as a reader observing the WAL-index header.
+    ///
+    /// A handle may return an alias that it validated against the `-shm`
+    /// file's length (as `shm_map` does) without a system call, while it has
+    /// held its WAL-lifetime and DMS claims continuously since. Under the
+    /// SQLite protocol nothing shrinks a `-shm` whose DMS byte any process
+    /// holds SHARED: only a first attacher holding it EXCLUSIVE truncates.
+    /// Stock maps a region once per connection and reads it through a cached
+    /// pointer after that (bd-w5de1). The default always maps.
+    fn shm_map_attached(&mut self, cx: &Cx, region: u32, size: u32) -> Result<ShmRegion> {
+        self.shm_map(cx, region, size, false)
+    }
+
     /// Map a dedicated MVCC payload bound to this admitted main-file identity.
     ///
     /// This is separate from SQLite's WAL-index `-shm` regions. The native
