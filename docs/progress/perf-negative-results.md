@@ -94,6 +94,46 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - KEPT AS MAINTENANCE (bd-umf4y: each concurrent commit summarizes its witness sets once; -3.7k Ir per transaction at 8 writers, txn/s within noise at every writer count, timing kill line met, kept on the deterministic instruction count)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 1 to 8 writers. Callgrind at 8 writers x 400
+  rows: `summarize_witness_keys` cost 3.75k Ir per transaction. One commit summarized the same witness keys about ten
+  times: the view-parts build of every peer, hydrate, prepare again right after hydrate, the pending-publication check,
+  and the committed-history record.
+- Ledger preflight: bd-i0tn6 (indexes, view-parts cache) caches the view parts only. No entry cached the summaries or
+  removed the double summary in prepare. This replaced bd-f9git (prune horizon, NOT BUILT: its premise was wrong).
+- Change (fsqlite-mvcc `begin_concurrent.rs`): `ConcurrentHandle` caches `WitnessSummaries { read, write }`, two
+  Arc-shared `SharedWitnessKeySummary` values. A read or write witness, or reuse, drops them along with the view parts.
+  The view parts are built from the cache, hydrate fills it from its own sorted keys, prepare reuses hydrate's
+  summaries, and the pending-publication check reads the cache. `CommittedHistory::push_summarized` indexes a record
+  with the shared summaries and, in debug builds, checks them against the record's keys.
+- Keepers: `test_one_commit_summarizes_each_witness_set_once_bd_umf4y` (a two-writer pipeline builds 4 summaries, then 0
+  for the peer's commit; red under "the cache is never filled" and "hydrate bypasses the cache"). The view-parts cache
+  keeper now also compares the cached summaries after every mutation (red under "a read witness leaves the summaries
+  stale").
+- Instruction counts (callgrind, separate threads, 8 writers x 400 rows, two runs per arm): whole process -11.8M and
+  -12.0M Ir against 2.2M base run-to-run noise. fsqlite worker threads 519.7M -> 507.8M Ir, 162.4k -> 158.7k per
+  transaction (-3.7k, -2.3%), the predicted share. Main thread unchanged (-73k).
+- Measured (tmpfs, thinkstation1, NORMAL, stock 3.54.1 live in every run; base 2338f7d26bc041ee, candidate
+  787666130cf5c28d, 18 pairs with arms swapped, logs pt/ab_umf4y_*.log). Paired median change in txn/s with its 95%
+  bootstrap interval, then CPU per transaction, then fsqlite/stock base to candidate:
+  - 1 writer: +0.7% [-0.8, +2.4]; CPU -0.6%; 0.625x to 0.630x
+  - 2 writers: +0.7% [-6.2, +8.0]; CPU +1.3%; 0.498x to 0.494x
+  - 4 writers: -1.1% [-4.2, +2.2]; CPU +2.2%; 0.477x to 0.475x
+  - 8 writers: +0.5% [-3.0, +5.4]; CPU -1.9%; 0.638x to 0.638x
+- Prediction (bead): 8 writers CPU per transaction -2% to -5% and txn/s +1% to +4%; 4 writers CPU -2% to -4%; 1 and 2
+  writers CPU -1% to -3%. MISSED on time at every count: the 2.3% worker instruction cut does not show above timing
+  noise. The 8-writer CPU point estimate came closest (-1.9%).
+- Kill line (no count gains 1.5% txn/s or loses 2% CPU, or any count down more than 3%): MET on timing; no count lost
+  more than 3%. Kept under the no-discard rule (owner, 2026-12-01). The instruction cut is deterministic and repeatable,
+  the change only removes repeated work, and nothing regressed. Recorded as maintenance, not a win.
+- Gate (on 3c2840849 + the change): clippy clean. wal and pager libs passed. core lib 4353 passed, 2 failed: bd-5x2gf,
+  and bd-ykqmi (process-wide rchar flake, passes 5/5 alone). Keepers passed. e2e int failures: the known bd-mjl9z pair
+  and bd-szck8 (non-vacuity flake). Readers 622 passed.
+- Landed: 0456cd3fc.
+- Retry condition: none; this is landed. Bigger multi-writer gains need the wake and coherence costs cut
+  (bd-nvbzo), not instruction trims of this size.
+
 ## 2026-12-20 - NOT BUILT (bd-f9git: committed-history prune horizon from the registry's gc multiset instead of locking every active handle; the horizon was 225 Ir of the prune's 2.1k per transaction, and a doomed transaction must not pin history)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 8 writers. Earlier attribution put the prune at
