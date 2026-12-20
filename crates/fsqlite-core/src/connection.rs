@@ -33894,8 +33894,9 @@ impl Connection {
         snapshot: Snapshot,
         serializable: bool,
     ) -> std::result::Result<u64, MvccError> {
-        let (session_id, handle) = lock_unpoisoned(&self.concurrent_registry)
-            .begin_concurrent_with_isolation_and_handle(snapshot, serializable)?;
+        let (session_id, handle) =
+            lock_spin_then_block(&self.concurrent_registry, REGISTRY_LOCK_SPIN_BUDGET)
+                .begin_concurrent_with_isolation_and_handle(snapshot, serializable)?;
         *self.cached_concurrent_handle.borrow_mut() = Some((session_id, handle));
         Ok(session_id)
     }
@@ -168644,6 +168645,177 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// How long a contended `ConcurrentRegistry` acquisition keeps retrying
+/// before it blocks (bd-xp1e4). A commit holds the registry for a few
+/// microseconds to validate or publish, and a BEGIN for less.
+const REGISTRY_LOCK_SPIN_BUDGET: Duration = Duration::from_micros(10);
+
+/// `lock_unpoisoned`, except that a held mutex is retried for up to `budget`
+/// before the thread blocks (bd-xp1e4).
+fn lock_spin_then_block<T>(mutex: &Mutex<T>, budget: Duration) -> std::sync::MutexGuard<'_, T> {
+    match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => lock_contended_spin_then_block(mutex, budget),
+    }
+}
+
+/// The contended half of [`lock_spin_then_block`], for a caller whose own
+/// `try_lock` found the mutex held.
+///
+/// std's futex mutex spins only while no waiter has marked it contended, so
+/// once one thread sleeps on it every later arrival sleeps at once. Each
+/// sleep costs two futex calls, and the thread often resumes on a core whose
+/// caches went cold in a deep idle state. At 8 writers that was 2.07 registry
+/// sleeps per commit. Here a waiter retries `try_lock` between growing runs
+/// of spin hints for up to `budget`, which covers a typical registry hold,
+/// then blocks as before. On a single CPU the holder cannot run while the
+/// waiter spins, so it blocks at once.
+#[cold]
+#[inline(never)]
+fn lock_contended_spin_then_block<T>(
+    mutex: &Mutex<T>,
+    budget: Duration,
+) -> std::sync::MutexGuard<'_, T> {
+    if crate::available_parallelism_or_one() > 1 {
+        let started = Instant::now();
+        let mut hints: u32 = 1;
+        loop {
+            for _ in 0..hints {
+                std::hint::spin_loop();
+            }
+            match mutex.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if started.elapsed() >= budget {
+                break;
+            }
+            hints = (hints * 2).min(64);
+        }
+    }
+    lock_unpoisoned(mutex)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod registry_lock_spin_tests {
+    use super::{lock_spin_then_block, lock_unpoisoned};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// A field of `/proc/thread-self/status` for the calling thread.
+    fn thread_status_counter(field: &str) -> u64 {
+        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|rest| rest.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no {field} in /proc/thread-self/status"))
+    }
+
+    /// User plus system CPU time of the calling thread, in clock ticks.
+    fn thread_cpu_ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        // Fields after the parenthesised command name; utime and stime are
+        // fields 14 and 15 of the whole line.
+        let after_comm = &stat[stat.rfind(')').unwrap() + 2..];
+        let fields: Vec<&str> = after_comm.split_whitespace().collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    }
+
+    /// Holds `mutex` on another thread for `hold`, then adds one to it.
+    /// Returns once the holder has the lock.
+    fn hold_on_another_thread(mutex: &Arc<Mutex<u64>>, hold: Duration) -> thread::JoinHandle<()> {
+        let held = Arc::new(AtomicBool::new(false));
+        let holder = {
+            let mutex = Arc::clone(mutex);
+            let held = Arc::clone(&held);
+            thread::spawn(move || {
+                let mut guard = mutex.lock().unwrap();
+                held.store(true, Ordering::Release);
+                let started = Instant::now();
+                while started.elapsed() < hold {
+                    std::hint::spin_loop();
+                }
+                *guard += 1;
+            })
+        };
+        while !held.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        holder
+    }
+
+    #[test]
+    fn a_short_hold_is_waited_out_without_sleeping() {
+        let mutex = Arc::new(Mutex::new(0_u64));
+        let holder = hold_on_another_thread(&mutex, Duration::from_micros(200));
+        let sleeps_before = thread_status_counter("voluntary_ctxt_switches:");
+        let guard = lock_spin_then_block(&mutex, Duration::from_millis(500));
+        let sleeps_after = thread_status_counter("voluntary_ctxt_switches:");
+        assert_eq!(*guard, 1, "the lock was taken before the holder let go");
+        drop(guard);
+        holder.join().unwrap();
+        // A plain `lock` spins about 1.5 us and then sleeps on the futex.
+        assert_eq!(
+            sleeps_after, sleeps_before,
+            "the waiter slept although the hold was far shorter than its budget"
+        );
+    }
+
+    #[test]
+    fn a_hold_past_the_budget_blocks_instead_of_spinning() {
+        let mutex = Arc::new(Mutex::new(0_u64));
+        let holder = hold_on_another_thread(&mutex, Duration::from_millis(300));
+        let ticks_before = thread_cpu_ticks();
+        let guard = lock_spin_then_block(&mutex, Duration::from_micros(10));
+        let ticks_after = thread_cpu_ticks();
+        assert_eq!(*guard, 1, "the lock was taken before the holder let go");
+        drop(guard);
+        holder.join().unwrap();
+        // Spinning through the hold would cost about 30 ticks at 100 Hz.
+        assert!(
+            ticks_after - ticks_before <= 5,
+            "the waiter burned {} ticks of CPU through a 300 ms hold",
+            ticks_after - ticks_before
+        );
+    }
+
+    #[test]
+    fn a_poisoned_mutex_is_taken_on_every_path() {
+        let mutex = Arc::new(Mutex::new(7_u64));
+        let poisoner = Arc::clone(&mutex);
+        let _ = thread::spawn(move || {
+            let guard = poisoner.lock().unwrap();
+            assert_ne!(*guard, 7, "poison the mutex");
+        })
+        .join();
+        assert!(mutex.is_poisoned());
+        assert_eq!(*lock_spin_then_block(&mutex, Duration::from_micros(10)), 7);
+
+        // Poisoned while the waiter is already past its own `try_lock`.
+        let mutex = Arc::new(Mutex::new(9_u64));
+        let barrier = Arc::new(Barrier::new(2));
+        let holder = {
+            let mutex = Arc::clone(&mutex);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                let guard = mutex.lock().unwrap();
+                barrier.wait();
+                thread::sleep(Duration::from_millis(20));
+                assert_ne!(*guard, 9, "poison the mutex while it is waited on");
+            })
+        };
+        barrier.wait();
+        assert_eq!(*lock_spin_then_block(&mutex, Duration::from_micros(10)), 9);
+        assert!(holder.join().is_err());
+        assert_eq!(*lock_unpoisoned(&mutex), 9);
+    }
+}
+
 /// Registry guard for the validate → physical write → publish commit window.
 ///
 /// The wait sample is recorded immediately after lock acquisition. The hold
@@ -168782,7 +168954,7 @@ fn lock_registry_for_commit(registry: &Mutex<ConcurrentRegistry>) -> TimedRegist
         }
         Err(std::sync::TryLockError::WouldBlock) => {
             let wait_started = Instant::now();
-            let guard = lock_unpoisoned(registry);
+            let guard = lock_contended_spin_then_block(registry, REGISTRY_LOCK_SPIN_BUDGET);
             let acquired_at = Instant::now();
             let wait_ns = u64::try_from(acquired_at.duration_since(wait_started).as_nanos())
                 .unwrap_or(u64::MAX);
@@ -168815,7 +168987,7 @@ fn lock_registry_for_publication(
         }
         Err(std::sync::TryLockError::WouldBlock) => {
             let wait_started = Instant::now();
-            let guard = lock_unpoisoned(registry);
+            let guard = lock_contended_spin_then_block(registry, REGISTRY_LOCK_SPIN_BUDGET);
             let acquired_at = Instant::now();
             let wait_ns = u64::try_from(acquired_at.duration_since(wait_started).as_nanos())
                 .unwrap_or(u64::MAX);
