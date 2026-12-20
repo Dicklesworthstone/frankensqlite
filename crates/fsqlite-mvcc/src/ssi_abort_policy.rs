@@ -1146,11 +1146,15 @@ impl SsiReadSetSummary {
         let mut sorted = read_set_pages.to_vec();
         sorted.sort_by_key(|page| page.get());
         sorted.dedup();
-        let top_k_pages = sorted.iter().copied().take(top_k.max(1)).collect();
+        Self::from_sorted_pages(&sorted, top_k)
+    }
+
+    /// The summary of pages already sorted and free of duplicates.
+    fn from_sorted_pages(sorted: &[PageNumber], top_k: usize) -> Self {
         Self {
             page_count: sorted.len(),
-            top_k_pages,
-            bloom_fingerprint: read_set_fingerprint(&sorted),
+            top_k_pages: sorted.iter().copied().take(top_k.max(1)).collect(),
+            bloom_fingerprint: read_set_fingerprint(sorted),
         }
     }
 }
@@ -1312,7 +1316,7 @@ impl SsiEvidenceLedgerState {
         let mut read_set_pages = draft.read_set_pages;
         read_set_pages.sort_by_key(|page| page.get());
         read_set_pages.dedup();
-        let read_set_summary = SsiReadSetSummary::from_pages(&read_set_pages, 8);
+        let read_set_summary = SsiReadSetSummary::from_sorted_pages(&read_set_pages, 8);
 
         let decision_epoch = self.next_epoch;
         self.next_epoch = self.next_epoch.saturating_add(1);
@@ -1607,12 +1611,58 @@ fn now_unix_ns() -> u64 {
     u64::try_from(nanos).unwrap_or(u64::MAX)
 }
 
-fn read_set_fingerprint(read_set_pages: &[PageNumber]) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"fsqlite:ssi_read_set_fingerprint:v1");
-    for page in read_set_pages {
-        hasher.update(&page.get().to_le_bytes());
+/// A BLAKE3 hasher fed through a stack buffer, so that a card's many small
+/// fields cost one `update` call per [`BufferedHasher::CAPACITY`] bytes
+/// instead of one each. BLAKE3 hashes the byte stream, so the digest is the
+/// same as feeding every field directly.
+struct BufferedHasher {
+    hasher: blake3::Hasher,
+    buffer: [u8; Self::CAPACITY],
+    len: usize,
+}
+
+impl BufferedHasher {
+    const CAPACITY: usize = 512;
+
+    fn new() -> Self {
+        Self {
+            hasher: blake3::Hasher::new(),
+            buffer: [0_u8; Self::CAPACITY],
+            len: 0,
+        }
     }
+
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) {
+        if bytes.len() > Self::CAPACITY - self.len {
+            self.hasher.update(&self.buffer[..self.len]);
+            self.len = 0;
+            if bytes.len() > Self::CAPACITY {
+                self.hasher.update(bytes);
+                return;
+            }
+        }
+        self.buffer[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    #[inline]
+    fn put_pages(&mut self, pages: &[PageNumber]) {
+        for page in pages {
+            self.put(&page.get().to_le_bytes());
+        }
+    }
+
+    fn finalize(mut self) -> blake3::Hash {
+        self.hasher.update(&self.buffer[..self.len]);
+        self.hasher.finalize()
+    }
+}
+
+fn read_set_fingerprint(read_set_pages: &[PageNumber]) -> u64 {
+    let mut hasher = BufferedHasher::new();
+    hasher.put(b"fsqlite:ssi_read_set_fingerprint:v1");
+    hasher.put_pages(read_set_pages);
     let hash = hasher.finalize();
     let mut bytes = [0_u8; 8];
     bytes.copy_from_slice(&hash.as_bytes()[..8]);
@@ -1635,35 +1685,28 @@ fn compute_chain_hash(
     write_set: &[PageNumber],
     rationale: &str,
 ) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"fsqlite:ssi_evidence_ledger:v1");
-    hasher.update(&previous_hash);
-    hasher.update(&decision_id.to_le_bytes());
-    hasher.update(decision_type.as_str().as_bytes());
-    hasher.update(&txn.id.get().to_le_bytes());
-    hasher.update(&txn.epoch.get().to_le_bytes());
-    hasher.update(&snapshot_seq.get().to_le_bytes());
-    hasher.update(&commit_seq.map_or(0_u64, CommitSeq::get).to_le_bytes());
-    hasher.update(&decision_epoch.to_le_bytes());
-    hasher.update(&timestamp_unix_ns.to_le_bytes());
+    let mut hasher = BufferedHasher::new();
+    hasher.put(b"fsqlite:ssi_evidence_ledger:v1");
+    hasher.put(&previous_hash);
+    hasher.put(&decision_id.to_le_bytes());
+    hasher.put(decision_type.as_str().as_bytes());
+    hasher.put(&txn.id.get().to_le_bytes());
+    hasher.put(&txn.epoch.get().to_le_bytes());
+    hasher.put(&snapshot_seq.get().to_le_bytes());
+    hasher.put(&commit_seq.map_or(0_u64, CommitSeq::get).to_le_bytes());
+    hasher.put(&decision_epoch.to_le_bytes());
+    hasher.put(&timestamp_unix_ns.to_le_bytes());
 
     for token in conflicting_txns {
-        hasher.update(&token.id.get().to_le_bytes());
-        hasher.update(&token.epoch.get().to_le_bytes());
+        hasher.put(&token.id.get().to_le_bytes());
+        hasher.put(&token.epoch.get().to_le_bytes());
     }
-    for page in conflict_pages {
-        hasher.update(&page.get().to_le_bytes());
-    }
-    for page in read_set_pages {
-        hasher.update(&page.get().to_le_bytes());
-    }
-    for page in write_set {
-        hasher.update(&page.get().to_le_bytes());
-    }
-    hasher.update(rationale.as_bytes());
+    hasher.put_pages(conflict_pages);
+    hasher.put_pages(read_set_pages);
+    hasher.put_pages(write_set);
+    hasher.put(rationale.as_bytes());
 
-    let hash = hasher.finalize();
-    *hash.as_bytes()
+    *hasher.finalize().as_bytes()
 }
 
 fn hex_encode(bytes: [u8; 32]) -> String {
@@ -2229,6 +2272,126 @@ mod tests {
         assert_ne!(
             cards[0].chain_hash, cards[1].chain_hash,
             "bead_id={BEAD_ID} chain_hash_must_advance"
+        );
+    }
+
+    /// The chain hash and the read-set fingerprint of the v1 evidence format:
+    /// BLAKE3 over the fields in order, here streamed one field at a time.
+    /// They must equal what the ledger computes, for inputs short and long,
+    /// and the pinned v1 digests.
+    #[test]
+    fn test_ssi_evidence_hashes_equal_the_v1_field_stream() {
+        fn streamed_chain_hash(
+            previous_hash: [u8; 32],
+            conflicting_txns: &[TxnToken],
+            pages: [&[PageNumber]; 3],
+            rationale: &str,
+        ) -> [u8; 32] {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"fsqlite:ssi_evidence_ledger:v1");
+            hasher.update(&previous_hash);
+            hasher.update(&41_u64.to_le_bytes());
+            hasher.update(b"ABORT_WRITE_SKEW");
+            hasher.update(&7_u64.to_le_bytes());
+            hasher.update(&3_u32.to_le_bytes());
+            hasher.update(&100_u64.to_le_bytes());
+            hasher.update(&101_u64.to_le_bytes());
+            hasher.update(&5_u64.to_le_bytes());
+            hasher.update(&1_234_567_u64.to_le_bytes());
+            for txn in conflicting_txns {
+                hasher.update(&txn.id.get().to_le_bytes());
+                hasher.update(&txn.epoch.get().to_le_bytes());
+            }
+            for page in pages.into_iter().flatten() {
+                hasher.update(&page.get().to_le_bytes());
+            }
+            hasher.update(rationale.as_bytes());
+            *hasher.finalize().as_bytes()
+        }
+        fn streamed_fingerprint(pages: &[PageNumber]) -> u64 {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"fsqlite:ssi_read_set_fingerprint:v1");
+            for page in pages {
+                hasher.update(&page.get().to_le_bytes());
+            }
+            let mut low = [0_u8; 8];
+            low.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+            u64::from_le_bytes(low)
+        }
+
+        assert_eq!(
+            SsiDecisionType::AbortWriteSkew.as_str(),
+            "ABORT_WRITE_SKEW",
+            "the reference streams this decision type's name"
+        );
+        let short_pages = [vec![page(7)], vec![page(1), page(2)], vec![page(9)]];
+        let long_pages = [
+            (1..=40).map(page).collect::<Vec<_>>(),
+            (100..=260).map(page).collect::<Vec<_>>(),
+            (300..=340).map(page).collect::<Vec<_>>(),
+        ];
+        let long_rationale = "r".repeat(700);
+        let cases = [
+            (&short_pages, vec![token(2, 1)], "pivot_in_out_rw"),
+            (
+                &long_pages,
+                (1..=30).map(|id| token(id, 2)).collect::<Vec<_>>(),
+                long_rationale.as_str(),
+            ),
+        ];
+        let mut previous = [0x5a_u8; 32];
+        let mut digests = Vec::new();
+        for (pages, conflicting, rationale) in &cases {
+            let ledger_hash = compute_chain_hash(
+                previous,
+                41,
+                SsiDecisionType::AbortWriteSkew,
+                token(7, 3),
+                CommitSeq::new(100),
+                Some(CommitSeq::new(101)),
+                5,
+                1_234_567,
+                conflicting,
+                &pages[0],
+                &pages[1],
+                &pages[2],
+                rationale,
+            );
+            assert_eq!(
+                ledger_hash,
+                streamed_chain_hash(
+                    previous,
+                    conflicting,
+                    [&pages[0], &pages[1], &pages[2]],
+                    rationale
+                ),
+                "chain hash of a {}-byte rationale",
+                rationale.len()
+            );
+            assert_eq!(
+                read_set_fingerprint(&pages[1]),
+                streamed_fingerprint(&pages[1]),
+                "fingerprint of {} pages",
+                pages[1].len()
+            );
+            digests.push(hex_encode(ledger_hash));
+            previous = ledger_hash;
+        }
+        assert_eq!(
+            digests,
+            [
+                "02be1ef877b00c2bc3e53fd4a26fa0d8a09260b598eae2a4bdc8cc055226c3f2",
+                "1ae813e4ab6c37f835862bc49fbc99d7e5d6f0dd78be39171bd96dbed2b2d3ed"
+            ],
+            "the pinned v1 chain digests"
+        );
+        assert_eq!(
+            [
+                read_set_fingerprint(&short_pages[1]),
+                read_set_fingerprint(&long_pages[1])
+            ],
+            [744_087_675_109_726_148, 2_618_443_641_783_464_951],
+            "the pinned v1 fingerprints"
         );
     }
 
