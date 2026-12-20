@@ -94,6 +94,48 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - KEPT AS MAINTENANCE (bd-bi51y v2: SSI evidence BLAKE3 hashing goes through a 512-byte stack buffer and the read-set summary is built from the already sorted pages; evidence work -23% to -60% Ir at 4 writers, txn/s within noise at 1, 2, 4 and 8 writers; v1, which also built the decision card after releasing the registry guard, REJECTED: 2 writers -3.3% [-7.8, -0.4] pinned to one CCX)
+
+- Target: the SSI evidence path under and after the `ConcurrentRegistry` guard (`mt-mvcc-bench --one-row-per-transaction
+  --separate-tables`, 4 writers). Callgrind on main put `SsiEvidenceLedger::record_async` at 5,548 Ir per transaction,
+  `drain_pending_into` at 5,216 and `blake3::Hasher::update` at 3,120: every evidence field was fed to the hasher as its
+  own small `update`, and `SsiReadSetSummary::from_pages` sorted a copy of pages the caller already had sorted.
+- Change v2 (fsqlite-mvcc `ssi_abort_policy.rs`): `BufferedHasher` packs the fields of `read_set_fingerprint` and
+  `compute_chain_hash` into a 512-byte stack buffer and hashes it in large updates, in the same field order, so every
+  digest is unchanged; `SsiReadSetSummary::from_sorted_pages` takes the sorted, deduplicated page list and `append`
+  uses it. v1 also moved `build_ssi_commit_decision_draft` (the decision card, 1,879 Ir) out of the registry guard in
+  `connection.rs` (`finalize_concurrent_commit_with_registry` returned whether to build it; its four callers built it
+  after dropping the guard).
+- Measured on 2026-12-20, thinkstation1, tmpfs, stock 3.54.1 live in every run. Base 1c2b48e4749550d2 (main with
+  bd-zc8di), v1 7b0050131412824b, v2 702d72a5c6486345; symbolized callgrind builds af89c4b7a2120725 (base) and
+  e93ef04f96180d84 (v1).
+  - Callgrind, 4 writers, per fsqlite transaction, base to v1: `record_async` 5,548 to 4,254 (-23%),
+    `drain_pending_into` 5,216 to 3,921 (-25%), `Hasher::update` 3,120 to 1,234 (-60%), driver 95,471 to 94,241
+    (-1.3%). cg_selfdiff found no hot helper newly out of line. v2 carries the same hashing change.
+  - v1 timed, `pt/ab_set.sh`, 18 interleaved pairs per row (logs `pt/ab_bi51y_*.log`): 1w -0.1% [-0.7, +0.7],
+    2w -3.6% [-9.1, +0.3], 4w -1.5% [-5.3, +0.6], 8w +3.6% [-1.5, +5.5]. A focused 2-writer set (12 pairs) gave -4.8%;
+    over all 30 pairs 2w was -3.9% [-8.4, +0.3], 20 of 30 negative. Pinned to one CCX (CPUs 16-23, whole process under
+    taskset, 12 pairs): 2w -3.3% [-7.8, -0.4] with CPU per transaction +2.8%; 4w +0.2% [-0.5, +1.3].
+  - Attribution: v2 (hashing only, card built under the guard as before), pinned the same way: 2w +0.3% [-5.7, +4.8],
+    4w +0.7% [-0.2, +1.5], CPU flat. The 2-writer loss came from building the card after the guard: the two writers
+    overlap more, and the card reads registry-adjacent state the other core just wrote.
+  - v2 timed, `pt/ab_set.sh`, 18 pairs per row (logs `pt/ab_bi51yh_*.log`, 18:58-19:04Z): 1w +0.7% [-0.2, +1.8],
+    2w +1.5% [-2.0, +6.1], 4w +1.3% [-2.5, +5.3], 8w +1.0% [-3.3, +5.7]; CPU per transaction at 8w -4.8% [-7.5, +3.2].
+    fsqlite/stock medians, base to v2: 1w 0.619 to 0.632, 2w 0.501 to 0.504, 4w 0.461 to 0.489, 8w 0.627 to 0.661.
+    Every row still loses to stock.
+- Prediction misses: evidence path -23%/-25% against a predicted -40..-60% (only `Hasher::update` reached it); driver
+  -1.3% against -2.5..-4%; v1 at 2 writers lost where a gain was predicted. v2's timed rows fell inside their bands
+  (1w +-1, 2w 0..+3, 4w +1..+4, 8w +1..+4) but no interval excludes zero, hence maintenance, not a win.
+- Keeper (fsqlite-mvcc lib): `test_ssi_evidence_hashes_equal_the_v1_field_stream` pins two chain digests and two
+  read-set fingerprints computed field by field, for a short page list and one long enough to spill the buffer. Hand
+  mutants, each red: the spill path drops the buffered bytes; an oversized field skips the hasher.
+- Gate (local, v2 on d4bf0d73d): clippy (wal, pager, core; all targets) clean; libs pass apart from bd-5x2gf; keepers
+  415 passed; integration 147 passed, 2 failed (the bd-mjl9z pair, red on main); readers 689 passed. ubs: no critical;
+  the added direct-indexing findings are the buffer slices, bounded by construction (`len <= 512`), and test asserts.
+- Landed: 1074b2db2.
+- Retry condition for the card move: only with a change that keeps the card's inputs off the lines the other writer
+  writes (or a measurement on a host with one writer per CCD showing no loss); 2 writers on one CCX lost 3.3%.
+
 ## 2026-12-20 - KEPT (bd-zc8di: small committed SSI histories are scanned, not indexed, and a commit builds no history record its own prune drops; 8 writers +3.0% txn/s, 16 writers +11.5%, CPU/txn -6.4% at 8; 1, 2 and 4 writers within noise; still a loss against stock 3.54.1 live at every writer count)
 
 - Target: the committed SSI history under the `ConcurrentRegistry` guard (`mt-mvcc-bench --one-row-per-transaction
@@ -1012,6 +1054,11 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
   strace futex counts.
 - Retry condition: a workload where the `-shm` mutex shows up in perf sched_switch stacks at > 0.1 blocks per
   transaction.
+- Retry check 2026-12-20, after bd-mh7cs v3b put two writers on the sole sync path (main 941, symbolized
+  13807900901b5cd6, 2 writers x 10,000 one-row transactions, bpftrace on sched_switch only): 0.047 blocking switches
+  per transaction in all, 0.024 at the `-shm` mutex under `release_wal_reader_claim` and 0.005 under
+  `try_wal_reader_mark_downgrade_to_shared`, about 1.5% of wall time off CPU. Below the line. Futex syscall stacks of the
+  same run show 0.21 waits per transaction at that site: most return at once, so futex counts overstate blocking.
 
 ## 2026-12-18 - KEPT (bd-8g3g1: the Transaction API's begin_transaction/commit_transaction take the synchronous BEGIN/COMMIT; 1 writer +8.4% txn/s (0.43x to 0.46x stock) on the API path; stock 3.54.1 live in every run)
 
