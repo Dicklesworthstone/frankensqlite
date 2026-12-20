@@ -94,6 +94,61 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - KEPT (bd-jf6xg: a begin that follows siblings' commits removes only the pages their frames wrote from its published page plane, so a writer stops reading its own leaf back from -wal; 2 writers +11.5% txn/s, CPU per transaction -4% to -10% at 2 to 8 writers, every row still a loss against stock 3.54.1)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 2 to 8 writers. A begin that followed
+  siblings' commits (`SimplePager::adopt_followed_commits`, bd-w4pr1.8) cleared the whole published page plane.
+  The writer then read its own rightmost leaf, written one transaction earlier, back from -wal with a pread, and
+  repeated the descent on the asynchronous path.
+- Change: at a follow, the plane drops only the pages that frames after its own commit wrote. The commit
+  numbering comes from the in-process certificate slot (`InProcessAuthorizedCertificate::commit_seq_ending_at`).
+  When that slot does not hold the commit, the plane is older than the followed frames, or the plane moved, the
+  whole plane is cleared as before. The page cache still evicts every followed page. Files: fsqlite-pager
+  `pager.rs`. Keepers in the commit.
+- Measured (thinkstation1, tmpfs, NORMAL, stock 3.54.1 live in every run; base b3247700d 5ad440be68caa970,
+  candidate 92b204b6f 8e34e2c6d01359e1; 36 pairs per writer count, 2026-12-20 05:49-06:09Z, logs
+  `ab_jf6xg_*.log`, `ab_jf6xg2_*.log`):
+
+  | writers | txn/s B/A (95% CI) | CPU per txn B/A (95% CI) | stock ratio A -> B |
+  |---|---|---|---|
+  | 1 | -1.1% [-2.2, +0.4] | +1.1% [-0.3, +2.0] | 0.626 -> 0.622 |
+  | 2 | +11.5% [+6.5, +19.4] | -9.8% [-16.5, -2.5] | 0.432 -> 0.516 |
+  | 4 | +0.3% [-3.1, +3.7] | -3.9% [-7.2, -1.2] | 0.428 -> 0.432 |
+  | 8 | -1.2% [-7.4, +1.5] | -5.1% [-7.8, -1.7] (117.8 -> 110.8 us) | 0.536 -> 0.508 |
+
+- Reads per transaction (sys_enter_pread64 with frame-pointer stacks, symbolized builds of the same commits
+  c084be687cd027a1 / 1bbec48677ef7ce7, 2,000 rows per writer, one run per arm):
+  - own-leaf re-reads (`move_to_rightmost_leaf` -> `lookup_page_in_wal_backend`): 0.356 -> 0.155 (2 writers),
+    0.120 -> 0.042 (4), 0.450 -> 0.052 (8);
+  - all preads: 0.728 -> 0.643, 0.966 -> 0.884, 1.189 -> 0.839. The rest are certificate sidecar tail checks
+    (0.60 per transaction at 4 writers), checkpoint validation (0.08) and begin-time header refreshes. The
+    header refreshes rose at 2 writers in this run, 0.194 -> 0.312.
+- Predictions missed:
+  - frame reads at least halved: all preads fell 12%, 8% and 29%; only the page-load reads halved;
+  - own-leaf re-reads under 0.05: 0.155 at 2 writers, 0.052 at 8;
+  - txn/s +1% to +3% at 4 and +2% to +4% at 8: flat at both;
+  - 2 writers came in far above its +1% to +3%.
+- Kill line passed: own-leaf re-reads at least halved; 2 writers up, clear of zero; no row down more than 2%
+  clear of zero.
+- Readers (mt-read-bench, 300,000 rows, 100,000 reads per thread, 4 pairs, base 8c2cc25b9aaa1cc3 / candidate
+  449244bec0e8f4ff): 1 thread 1.001 (0.997 to 1.009); 4 threads median 0.994 (0.79 to 1.33, noisy).
+  One reader beside one writer (mt-oltp-bench, 4 pairs per shape, base e5841fe981dbccb8 / candidate
+  57b5283d11fd5ec5, logs `ab_jf6xg_1r1w_{5k,20k}_oltp.log`):
+  - reads +9.7% [+0.6, +15.6] (5,000 ops) and +4.2% [-5.3, +10.5] (20,000 ops), 0.38x to 0.41x and 0.40x to 0.41x
+    stock;
+  - writes +1.4% [-4.5, +4.7] and -1.2% [-3.1, +0.8].
+  - In the 20,000-op shape, 2 of 4 candidate rounds and 1 of 4 base rounds stopped early on the bench's overlap
+    check (bd-v39s2: a reader sample overlapped no writer call).
+- Gate (local, thinkstation1, on c5038c9b9 = this change on cd880b5a3, 2026-12-20, logs `gate_jf6xg_*.log`): clippy
+  -D warnings on fsqlite-wal, fsqlite-pager and fsqlite-core, all targets, clean; wal, pager and core libraries 6,788
+  passed, 2 failed (`test_and_or_three_valued_truth_table_both_consumers`, red on main as bd-5x2gf, and
+  `test_sqlite_master_query_on_schema_only_file_does_not_scan_every_page`, which counts the process's read bytes and
+  passes alone 3 of 3); core keepers 417 passed, 0 failed; harness and e2e concurrency set 146 passed, 3 failed, all
+  red on main (the two bd-p9wzl stock-merge leaf inserts, bd-mjl9z, and the 50 ms busy-timeout non-vacuity check,
+  bd-szck8); readers 743 passed, 1 failed (keeper P's peer-first shape in
+  `stock_checkpoint_beside_waiting_commit_e2e`, flaky under load as bd-9e768); gh534 SIGKILL fault-injection keeper 13
+  passed.
+
 ## 2026-12-20 - NOT MEASURED (bd-w4pr1.7 retry check: flusher chaining was written but not run; the promoted-handoff gap is 13.3 us of a 72.5 us epoch at 8 writers, 18.4%, under the 25% retry line, and a chaining flusher spends a whole flush to save its successors one wake)
 
 - Retry check of the 2026-12-11 NOT BUILT entry for bd-w4pr1.7, on the bd-nga3r build (be313845a,
