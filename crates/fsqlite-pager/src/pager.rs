@@ -617,6 +617,10 @@ impl WaitPathMode {
 const GROUP_COMMIT_WAIT_PATH_MODE: WaitPathMode = WaitPathMode::KeyedEventcount;
 const PUBLISHED_SEQUENCE_WAIT_PATH_MODE: WaitPathMode = WaitPathMode::KeyedEventcount;
 const GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK: Duration = Duration::from_millis(200);
+/// How often [`KeyedWaitFallbackTicker`] fires expired deadlines (bd-he9n0).
+/// A parked async keyed wait that is never signaled resumes after
+/// [`GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK`] and less than one tick more.
+const KEYED_WAIT_FALLBACK_TICK: Duration = Duration::from_millis(50);
 const LEGACY_GROUP_COMMIT_ARRIVAL_WAIT: Duration = Duration::from_micros(20);
 const GROUP_COMMIT_SPARSE_ARRIVAL_WAIT: Duration = Duration::from_micros(8);
 const GROUP_COMMIT_BALANCED_ARRIVAL_WAIT: Duration = LEGACY_GROUP_COMMIT_ARRIVAL_WAIT;
@@ -1399,6 +1403,138 @@ impl Drop for ActiveAsyncKeyedWaiter<'_> {
     }
 }
 
+/// Deadlines fired in this process, for tests that a wait went through the
+/// ticker (bd-he9n0).
+#[cfg(test)]
+static KEYED_WAIT_FALLBACK_FIRES: AtomicUsize = AtomicUsize::new(0);
+
+/// The safety-net deadline of one parked async keyed wait (bd-he9n0).
+///
+/// [`KeyedWaitFallbackTicker`] fires it once the deadline has passed. Firing
+/// records that and wakes the waiter if one is parked.
+#[derive(Debug)]
+struct KeyedWaitFallbackDeadline {
+    deadline: Instant,
+    /// One lock covers `fired` and the parked waker, so a fire cannot slip
+    /// between a waiter's check and its park.
+    state: Mutex<KeyedWaitFallbackState>,
+}
+
+#[derive(Debug)]
+struct KeyedWaitFallbackState {
+    fired: bool,
+    waker: Option<std::task::Waker>,
+}
+
+impl KeyedWaitFallbackDeadline {
+    const fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            state: Mutex::new(KeyedWaitFallbackState {
+                fired: false,
+                waker: None,
+            }),
+        }
+    }
+
+    /// Park `waker` until the deadline fires. Returns `false` once it has.
+    fn park(&self, waker: &std::task::Waker) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.fired {
+            return false;
+        }
+        if !state
+            .waker
+            .as_ref()
+            .is_some_and(|parked| parked.will_wake(waker))
+        {
+            state.waker = Some(waker.clone());
+        }
+        true
+    }
+
+    fn fire(&self) {
+        let waker = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.fired = true;
+            state.waker.take()
+        };
+        #[cfg(test)]
+        KEYED_WAIT_FALLBACK_FIRES.fetch_add(1, AtomicOrdering::SeqCst);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// A process-wide thread that fires the deadlines of parked async keyed waits
+/// (bd-he9n0).
+///
+/// An asupersync timeout on its process-global fallback driver unparks that
+/// driver's thread each time it is armed. At one arm per epoch wait this came
+/// to about ten microseconds of CPU per transaction at eight writers. This
+/// ticker is never woken by a registration while it watches deadlines. It
+/// sleeps one [`KEYED_WAIT_FALLBACK_TICK`] at a time, and blocks on its channel
+/// only while it watches none.
+struct KeyedWaitFallbackTicker {
+    deadlines: std::sync::mpsc::Sender<Weak<KeyedWaitFallbackDeadline>>,
+}
+
+impl KeyedWaitFallbackTicker {
+    /// The ticker, started on first use. `None` where no thread can be
+    /// spawned (wasm32); waits there keep the asupersync timeout.
+    fn get() -> Option<&'static Self> {
+        static TICKER: OnceLock<Option<KeyedWaitFallbackTicker>> = OnceLock::new();
+        TICKER
+            .get_or_init(|| {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("fsqlite-wait-fb".to_owned())
+                    .spawn(move || Self::run(&receiver))
+                    .ok()?;
+                Some(Self { deadlines: sender })
+            })
+            .as_ref()
+    }
+
+    /// Watch `deadline` until it fires or its wait ends. `false` if the
+    /// ticker is gone.
+    fn watch(&self, deadline: &Arc<KeyedWaitFallbackDeadline>) -> bool {
+        self.deadlines.send(Arc::downgrade(deadline)).is_ok()
+    }
+
+    fn run(incoming: &std::sync::mpsc::Receiver<Weak<KeyedWaitFallbackDeadline>>) {
+        let mut watched: Vec<Weak<KeyedWaitFallbackDeadline>> = Vec::new();
+        loop {
+            if watched.is_empty() {
+                match incoming.recv() {
+                    Ok(deadline) => watched.push(deadline),
+                    Err(_) => return,
+                }
+            }
+            std::thread::sleep(KEYED_WAIT_FALLBACK_TICK);
+            watched.extend(incoming.try_iter());
+            let now = Instant::now();
+            watched.retain(|deadline| {
+                let Some(deadline) = deadline.upgrade() else {
+                    return false;
+                };
+                if deadline.deadline > now {
+                    return true;
+                }
+                deadline.fire();
+                false
+            });
+        }
+    }
+}
+
 impl Default for KeyedWaitSlot {
     fn default() -> Self {
         Self {
@@ -1494,20 +1630,42 @@ impl KeyedWaitSlot {
                 "keyed-wait test rendezvous must be released within its watchdog"
             );
         }
-        let wait_result = asupersync::time::timeout(
-            asupersync::time::wall_now(),
-            GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK,
-            notified,
-        )
-        .await;
+        // bd-he9n0: the fallback deadline goes to the keyed-wait ticker, so
+        // arming it wakes no thread.
+        let fallback = KeyedWaitFallbackTicker::get().and_then(|ticker| {
+            let deadline = Arc::new(KeyedWaitFallbackDeadline::new(
+                Instant::now() + GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK,
+            ));
+            ticker.watch(&deadline).then_some(deadline)
+        });
+        let wait_result: std::result::Result<(), ()> = if let Some(deadline) = fallback {
+            std::future::poll_fn(|task| {
+                if notified.as_mut().poll(task).is_ready() {
+                    std::task::Poll::Ready(Ok(()))
+                } else if deadline.park(task.waker()) {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(Err(()))
+                }
+            })
+            .await
+        } else {
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK,
+                notified,
+            )
+            .await
+            .map_err(|_| ())
+        };
         match wait_result {
             Ok(()) => KeyedWaitResult::Signaled,
-            Err(_) if self.generation() != observed_generation => {
+            Err(()) if self.generation() != observed_generation => {
                 #[cfg(test)]
                 self.timeout_recoveries.fetch_add(1, AtomicOrdering::AcqRel);
                 KeyedWaitResult::RecoveredAfterTimeout
             }
-            Err(_) => KeyedWaitResult::TimedOut,
+            Err(()) => KeyedWaitResult::TimedOut,
         }
     }
 
@@ -71725,6 +71883,93 @@ mod tests {
             );
             assert_eq!(slot.active_async_waiter_count(), 0);
         });
+    }
+
+    /// bd-he9n0: a fallback deadline wakes its parked waiter once when it
+    /// fires and refuses any park after that. A deadline that never woke its
+    /// waiter, or let one park after the fire, would hang a wait whose notify
+    /// was lost.
+    #[test]
+    fn test_keyed_wait_fallback_deadline_wakes_its_parked_waiter_once() {
+        struct CountingWake(AtomicUsize);
+        impl std::task::Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }
+        let wakes = Arc::new(CountingWake(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let deadline = KeyedWaitFallbackDeadline::new(Instant::now());
+        assert!(
+            deadline.park(&waker),
+            "an unfired deadline parks its waiter"
+        );
+        assert!(
+            deadline.park(&waker),
+            "parking the same waiter again is allowed"
+        );
+        assert_eq!(
+            wakes.0.load(AtomicOrdering::SeqCst),
+            0,
+            "a park wakes no one"
+        );
+        deadline.fire();
+        assert_eq!(
+            wakes.0.load(AtomicOrdering::SeqCst),
+            1,
+            "bead_id=bd-he9n0 case=fire_wakes_the_parked_waiter"
+        );
+        assert!(
+            !deadline.park(&waker),
+            "bead_id=bd-he9n0 case=fired_deadline_refuses_a_park"
+        );
+        deadline.fire();
+        assert_eq!(
+            wakes.0.load(AtomicOrdering::SeqCst),
+            1,
+            "a second fire finds no parked waiter"
+        );
+    }
+
+    /// bd-he9n0: an async keyed wait that is never signaled ends through the
+    /// fallback ticker, no sooner than the fallback and within a bound after
+    /// it. A wait still on an asupersync timer would leave the ticker's fire
+    /// count unchanged.
+    #[test]
+    fn test_keyed_wait_slot_async_unsignaled_wait_times_out_through_the_ticker() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(1, 1)
+            .build()
+            .expect("async keyed-wait test runtime should build");
+        assert!(
+            KeyedWaitFallbackTicker::get().is_some(),
+            "native targets run the keyed-wait fallback ticker"
+        );
+        let slot = KeyedWaitSlot::default();
+        let observed_generation = slot.generation();
+        let fires_before = KEYED_WAIT_FALLBACK_FIRES.load(AtomicOrdering::SeqCst);
+        let started = Instant::now();
+        let result = runtime.block_on(slot.wait_for_change_async(observed_generation));
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result,
+            KeyedWaitResult::TimedOut,
+            "bead_id=bd-he9n0 case=unsignaled_async_wait_times_out elapsed={elapsed:?}"
+        );
+        assert!(
+            KEYED_WAIT_FALLBACK_FIRES.load(AtomicOrdering::SeqCst) > fires_before,
+            "bead_id=bd-he9n0 case=timeout_came_from_the_ticker"
+        );
+        assert!(
+            elapsed >= GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK,
+            "bead_id=bd-he9n0 case=no_early_timeout elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < GROUP_COMMIT_WAIT_TIMEOUT_FALLBACK + Duration::from_secs(2),
+            "bead_id=bd-he9n0 case=bounded_timeout elapsed={elapsed:?}"
+        );
+        assert_eq!(slot.timeout_recovery_count(), 0);
+        assert_eq!(slot.active_async_waiter_count(), 0);
     }
 
     /// bd-z9yf7 (race first described as KW1 on bd-rll50): a signal that lands
