@@ -94,6 +94,46 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - REJECTED (bd-nvbzo: a group-commit waiter whose epoch a flusher is already writing spins up to 50 us instead of re-parking; re-parks did not fall, 8-writer CPU per transaction +25%, txn/s -3% to -7%)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 4 and 8 writers. `--stage-profile` wake reasons
+  on 3e56b4beb + bd-umf4y: at 8 writers, notify 47,722, flusher_takeover 29,768 and busy_retry 43,340 over 80,000
+  commits; at 4 writers busy_retry 7,121 over 40,000. busy_retry counts a waiter that woke, found its epoch incomplete,
+  and parked again. When epoch E completes, its flusher signals E+1's waiters so that one of them can take over; the
+  hypothesis was that the others re-park while E+1 is being written and pay a second wake.
+- Ledger preflight: bd-z9yf7 (REJECTED) spun for the whole epoch wait and raised 8-writer COMMIT CPU 91 -> 141 us. Its
+  retry condition asked for a spin bounded by the flush. This lever spun only once the waiter's own epoch had begun
+  flushing, for at most 50 us.
+- Change tried (fsqlite-pager `pager.rs`; patch kept as pt/nvbzo_rejected.patch, 401 lines, base 8e1fc10b0):
+  `GroupCommitQueue::flushing_epoch`, stored under the consolidator at both production `begin_flush` sites (the leader
+  loop and the takeover in `observe_epoch_outcome`). In `wait_for_epoch_outcome_async`, after the locked observation
+  and before parking, a waiter whose epoch is at or below `flushing_epoch` spin-polls the completion watermark and its
+  slot generation (64 `spin_loop` hints per clock read, `IN_FLIGHT_EPOCH_SPIN_BUDGET` = 50 us), then takes the
+  unlocked completed-epoch observation (bd-mtmv9). Keepers (two new tests plus assertions in the bd-2oat8 and
+  promoted-vacancy tests) were each red under their own hand mutant: no leader note, no takeover note, no spin in the
+  wait loop, spin while filling. Clippy was clean, and 58 pager group-commit and epoch tests passed.
+- Measured (tmpfs, thinkstation1, NORMAL, stock 3.54.1 live; base 8e1fc10b0 a3eca6949c8e545a, candidate
+  f1e6145060162657, same source; `stage_ab.sh`, 2 interleaved rounds, 10,000 rows per thread). Base round 1, base
+  round 2, then candidate round 1, candidate round 2:
+  - 8 writers: busy_retry 45,851 and 46,367 -> 43,702 and 44,977. Blocked 52.2 and 52.8 -> 33.0 and 32.3 us per
+    transaction. Writer on-CPU 101.6 and 102.8 -> 132.9 and 126.4 us. COMMIT CPU 68.8 and 69.1 -> 96.8 and 92.1 us.
+    fsqlite txn/s 48,313 and 47,698 -> 44,890 and 46,406.
+  - 4 writers: busy_retry 7,200 and 7,218 -> 8,570 and 8,948. On-CPU 83.9 and 81.5 -> 90.0 and 93.1 us. txn/s 36,158
+    and 37,084 -> 35,111 and 34,054.
+- Prediction (bead): 8-writer busy_retry under 10k, txn/s +5% to +15%, CPU per transaction within 8%. MISSED: re-parks
+  barely moved (-4%), throughput fell, and CPU rose 25% to 30%.
+- Kill line (8-writer gain under +3% with busy_retry not down, or 8-writer CPU over +15% without +8% txn/s): MET on
+  both counts after two rounds per arm. The 18-pair A/B was not run.
+- Why no gain: the spin converted blocked time into on-CPU time (blocked -20 us, on-CPU +25 to +30 us per transaction)
+  without removing the re-parks. Either the flush outlasts 50 us (8-writer COMMIT wall is about 120 us, with
+  `waiter_epoch_wait` about 51 us per transaction), or the late E-1 completion signal on E's slot ends the spin with a
+  generation change, so the waiter falls into the park path anyway. The spin outcomes were not counted. Spinning cores
+  also take boost-clock and SMT headroom from the working cores on this host.
+- Retry condition: only with a count of spin outcomes (completed within budget, generation change without completion,
+  budget exhausted) showing that most in-flight waits complete within the budget, and only once 8-writer COMMIT wall
+  falls under the budget. Otherwise cut the wake cost differently: fewer waiters per epoch (bigger batches) or no
+  second wake (the E+1 waiters not signalled when E+1's flusher is already claimed).
+
 ## 2026-12-20 - KEPT AS MAINTENANCE (bd-umf4y: each concurrent commit summarizes its witness sets once; -3.7k Ir per transaction at 8 writers, txn/s within noise at every writer count, timing kill line met, kept on the deterministic instruction count)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 1 to 8 writers. Callgrind at 8 writers x 400
