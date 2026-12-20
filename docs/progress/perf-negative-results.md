@@ -94,6 +94,44 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - NOT MEASURED (bd-w4pr1.7 retry check: flusher chaining was written but not run; the promoted-handoff gap is 13.3 us of a 72.5 us epoch at 8 writers, 18.4%, under the 25% retry line, and a chaining flusher spends a whole flush to save its successors one wake)
+
+- Retry check of the 2026-12-11 NOT BUILT entry for bd-w4pr1.7, on the bd-nga3r build (be313845a,
+  ELF 6c8bd17a5c17c256). Raw syscall tracepoints over `mt-mvcc-bench --one-row-per-transaction
+  --separate-tables --rows-per-thread=2000 --iters=1`, tmpfs, thinkstation1. A flush is the WAL lock
+  (fcntl) to its unlock around the frame pwrites. A handoff is a flush whose next flusher is another
+  thread that slept through the unlock. The gap is from the finishing flusher's first FUTEX_WAKE after
+  its unlock (the completion signal) to the next flusher's last futex return before its WAL lock.
+
+  | writers | flushes | lock held per flush | epoch wall (lock to lock) | handoffs | completion wake to next flusher's futex return | its futex return to its lock | gap / epoch wall | gap, share of all wall |
+  |---|---|---|---|---|---|---|---|---|
+  | 4 | 5,132 | 36.7 us | 60.9 us | 1,467 | 10.3 us | 8.1 us | 16.9% | 4.8% |
+  | 8 | 6,638 | 43.9 us | 72.5 us | 3,328 | 13.3 us | 9.5 us | 18.4% | 9.2% |
+
+  The epoch shortened since 2026-12-11 (95 -> 72.5 us at 8 writers). That entry's probe, consolidator
+  timestamps from `complete_flush` to the next `begin_flush`, found about 13%; this trace finds 18.4%,
+  still under 25%.
+- The change, written in a side clone and never compiled: `complete_and_publish_flush_epoch` claimed
+  the promoted epoch in the same consolidator acquisition, also past the caller's own epoch, up to 3
+  epochs per commit, and did not wake a claimed epoch's waiters. It never chained when the flusher
+  synced or when a promoted batch's connection synced (a new `TransactionFrameBatch::sync_on_commit`,
+  bd-2oat8), so bd-6a8a5's durable join was untouched. An error in an epoch flushed after the
+  caller's own was not returned to the caller, and a filling obligation covered the claimed epoch
+  until its `begin_flush`. Keepers drafted: the flusher flushes the promoted epoch when neither
+  commit syncs, and leaves it to its waiter when either does; a failing chained epoch fails only its
+  waiter.
+- Why it was not run: besides the retry line, the trade is in thread time. Today the waiter that
+  claims epoch N+1 flushes it while it waits for that epoch anyway, at no cost to itself. A chaining
+  flusher's own commit is already durable, so each chained epoch holds it back by a whole flush
+  (43.9 us of WAL lock at 8 writers, plus publication) to return the epoch's commits (about 2.4:
+  16,000 transactions in 6,638 flushes) about 13 us sooner each. The WAL lock is held 56% of the
+  span at 8 writers, and 28% of the span is gaps where the next flusher was awake, so the flush
+  pipeline is not what limits throughput.
+- Retry when: the wake gap times the waiters per epoch exceeds the flush's lock hold (for example a
+  mean batch of 4 or more with a lock hold under about 50 us), or the WAL lock is held more than 85%
+  of the span in some shape. Rebuild the change from this description; it is about 100 lines in
+  `pager.rs` around `complete_and_publish_flush_epoch` and the flusher loop's completion site.
+
 ## 2026-12-19 - KEPT (bd-nga3r: COMMIT asks the `-wal` file for a dead writer's tail only when an append left its in-flight mark in `-shm`; 1 writer 7.78 -> 6.19 syscalls per transaction, txn/s +10.4%; every row still loses to stock 3.54.1 live)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, one writer first. Every COMMIT ran an fstat of
