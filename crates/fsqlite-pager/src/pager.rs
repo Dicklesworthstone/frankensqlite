@@ -1235,6 +1235,17 @@ impl<'a> PendingEpochWake<'a> {
         failure
     }
 
+    /// [`GroupCommitQueue::observe_completed_epoch_unlocked`] for this wake
+    /// (bd-mtmv9): a terminal verdict classifies it, and `None` leaves it
+    /// armed for [`Self::observe`] under the consolidator mutex.
+    fn observe_completed_unlocked(&mut self) -> Option<Result<WaitForEpochOutcome>> {
+        let outcome = self
+            .queue
+            .observe_completed_epoch_unlocked(self.target_epoch, self.wait_result)?;
+        self.wait_result = None;
+        Some(outcome)
+    }
+
     fn observe(
         mut self,
         guard: &mut std::sync::MutexGuard<'_, GroupCommitConsolidator>,
@@ -2077,6 +2088,10 @@ struct GroupCommitQueue {
     /// finalization is classified instead of being silently discarded.
     #[cfg(test)]
     unaccounted_epoch_wake_drops: AtomicUsize,
+    /// Test-local count of completed-epoch wakes delivered while the
+    /// consolidator mutex was held (bd-mtmv9 keeps it at zero).
+    #[cfg(test)]
+    completion_wakes_under_consolidator: AtomicUsize,
 }
 
 type LaneStagedPreparedBatch = ParallelWalLaneBatch<traits::PreparedWalFrameBatch>;
@@ -2610,6 +2625,8 @@ impl GroupCommitQueue {
             published_db_size_floor: Mutex::new(None),
             #[cfg(test)]
             unaccounted_epoch_wake_drops: AtomicUsize::new(0),
+            #[cfg(test)]
+            completion_wakes_under_consolidator: AtomicUsize::new(0),
         }
     }
 
@@ -3428,9 +3445,12 @@ impl GroupCommitQueue {
     }
 
     /// Complete the active flushing epoch and publish it to waiters under one
-    /// `consolidator` mutex acquisition (`bd-ih8ak` Lever 5 v3).
+    /// `consolidator` mutex acquisition (`bd-ih8ak` Lever 5 v3). The waiters
+    /// are woken after that acquisition ends (bd-mtmv9): each one re-reads
+    /// the epoch first thing, and a wake inside the critical section put it,
+    /// and every submitter, behind the wake syscalls.
     fn complete_and_publish_flush_epoch(&self, target_epoch: u64) -> Result<(u64, bool)> {
-        let (epoch, has_promoted) = {
+        let (epoch, has_promoted, suppress_waiter_notify) = {
             #[cfg(test)]
             record_commit_fast_path_lock(CommitFastPathLockClass::QueueConsolidator);
             let mut consolidator = self
@@ -3459,14 +3479,13 @@ impl GroupCommitQueue {
                     "suppressed direct waiter wake after completion publish"
                 );
             }
-
-            self.signal_completed_epoch_waiters(
-                epoch,
-                promoted && epoch >= target_epoch,
-                !suppress_waiter_notify,
-            );
-            (epoch, promoted)
+            (epoch, promoted, suppress_waiter_notify)
         };
+        self.signal_completed_epoch_waiters(
+            epoch,
+            has_promoted && epoch >= target_epoch,
+            !suppress_waiter_notify,
+        );
         self.reclaim_epoch_metadata_if_unowned(epoch);
         Ok((epoch, has_promoted))
     }
@@ -3515,7 +3534,8 @@ impl GroupCommitQueue {
     ///
     /// Holds `self.consolidator` once to transition `Flushing -> Complete` (or
     /// promote any pipelined peer batches to `Filling`), advances
-    /// `self.completed_epoch`, and wakes epoch waiters whenever peers arrived.
+    /// `self.completed_epoch`, and, after releasing it (bd-mtmv9), wakes
+    /// epoch waiters whenever peers arrived.
     #[cfg(not(feature = "fault-injection"))]
     fn complete_sole_sync_flush(&self) -> Result<()> {
         let mut consolidator = self
@@ -3525,24 +3545,28 @@ impl GroupCommitQueue {
         let promoted = consolidator.complete_flush()?;
         let epoch = consolidator.epoch();
         self.completed_epoch.store(epoch, AtomicOrdering::Release);
+        drop(consolidator);
         if promoted {
             self.signal_completed_epoch_waiters(epoch, true, true);
         }
-        drop(consolidator);
         Ok(())
     }
 
     /// Publish a completed epoch and wake all waiters.
     ///
-    /// We take the consolidator mutex before publishing so a waiter cannot
-    /// observe an incomplete epoch, race with notify, and then go to sleep
-    /// forever on a lost wakeup.
+    /// The completed epoch is stored under the consolidator mutex and the
+    /// waiters are woken after it is released (bd-mtmv9). No wake is lost:
+    /// a waiter samples its slot's generation before it checks the epoch,
+    /// so either that check sees this store, or the signal below advances
+    /// the generation it sampled. The legacy Condvar path checks under the
+    /// same mutex, so a notify after the store cannot miss it either.
     fn publish_completed_epoch(&self, epoch: u64, wake_next_epoch: bool) {
-        let _guard = self
+        let guard = self
             .consolidator
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.completed_epoch.store(epoch, AtomicOrdering::Release);
+        drop(guard);
 
         // H11 fault hook: preserve the completed-epoch store and keyed
         // generation advance, but suppress direct waiter delivery. Both the
@@ -4302,6 +4326,11 @@ impl GroupCommitQueue {
         wake_next_epoch: bool,
         deliver_notification: bool,
     ) {
+        #[cfg(test)]
+        if self.consolidator.try_lock().is_err() {
+            self.completion_wakes_under_consolidator
+                .fetch_add(1, AtomicOrdering::AcqRel);
+        }
         let signal_epoch = |target_epoch| {
             if deliver_notification {
                 self.epoch_waiters.signal(target_epoch)
@@ -4403,6 +4432,48 @@ impl GroupCommitQueue {
             "waiter observed failed epoch"
         );
         Some(failed_detail.into_error(target_epoch))
+    }
+
+    /// The completed verdict of `observe_epoch_outcome`, read without the
+    /// consolidator mutex (bd-mtmv9). Most woken waiters find their epoch
+    /// complete, and taking the mutex only to read atomics queued them behind
+    /// submitters and each other.
+    ///
+    /// The completion watermark is loaded first, then the failed-epoch map.
+    /// A failed epoch never stores `completed_epoch`; its failure is recorded
+    /// under the consolidator mutex before any later epoch can complete, so a
+    /// watermark at or past `target_epoch` orders that record before the
+    /// failure check, which keeps failure ahead of completion as the locked
+    /// path does. `None` leaves the wake unclassified for the locked path:
+    /// the epoch is not complete (a promoted vacancy needs the mutex), or
+    /// identity-wide finalization is pending.
+    fn observe_completed_epoch_unlocked(
+        &self,
+        target_epoch: u64,
+        pending_wake: Option<KeyedWaitResult>,
+    ) -> Option<Result<WaitForEpochOutcome>> {
+        if !self.is_epoch_complete(target_epoch) {
+            return None;
+        }
+        if let Some(error) = self.observe_failed_epoch(target_epoch) {
+            return Some(Err(error));
+        }
+        if !self.identity_wide_finalization_is_quiescent() {
+            return None;
+        }
+        let wake_reason = completed_epoch_wake_reason(pending_wake);
+        Self::record_epoch_wake(wake_reason);
+        tracing::trace!(
+            target: "fsqlite::wal::epoch_wait",
+            wait_strategy = GROUP_COMMIT_WAIT_PATH_MODE.as_str(),
+            wake_reason = wake_reason.as_str(),
+            generation_advanced_after_timeout =
+                pending_wake == Some(KeyedWaitResult::RecoveredAfterTimeout),
+            target_epoch,
+            completed_epoch = self.completed_epoch.load(AtomicOrdering::Acquire),
+            "waiter observed completed epoch without the consolidator"
+        );
+        Some(Ok(WaitForEpochOutcome::Completed))
     }
 
     fn observe_epoch_outcome(
@@ -4612,6 +4683,12 @@ impl GroupCommitQueue {
                     continue;
                 }
             }
+            // An epoch already complete needs neither a wait slot nor the
+            // consolidator (bd-mtmv9). Otherwise the generation is sampled
+            // before the locked check below, as before.
+            if let Some(outcome) = self.observe_completed_epoch_unlocked(target_epoch, None) {
+                return outcome;
+            }
             let slot = self.epoch_waiters.slot(target_epoch);
             let observed_generation = slot.generation();
             let outcome = {
@@ -4657,6 +4734,9 @@ impl GroupCommitQueue {
                     perform_flush_busy_retry_handoff(flush_busy_retry_wait(1));
                     continue;
                 }
+            }
+            if let Some(outcome) = pending_wake.observe_completed_unlocked() {
+                return outcome;
             }
             let outcome = {
                 let mut guard = self
@@ -68468,6 +68548,185 @@ mod tests {
             queue.wait_for_epoch_outcome(guard, 2).unwrap(),
             WaitForEpochOutcome::Completed
         ));
+    }
+
+    /// bd-mtmv9: the production waiter reads a completed epoch without the
+    /// consolidator mutex, so a thread holding that mutex does not delay it.
+    /// A waiter that took the mutex would wait the holder out (2 s here).
+    #[test]
+    fn test_bd_mtmv9_completed_epoch_is_read_while_another_thread_holds_the_consolidator() {
+        let queue = Arc::new(GroupCommitQueue::new(GroupCommitConfig::default()));
+        let consumer = queue.register_epoch_consumer(1);
+        queue.publish_completed_epoch(1, false);
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_queue = Arc::clone(&queue);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_queue
+                .consolidator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held_tx.send(()).expect("test thread waits for the holder");
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        held_rx.recv().expect("holder takes the consolidator");
+
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<bool>();
+        let waiter_queue = Arc::clone(&queue);
+        let waiter = std::thread::spawn(move || {
+            asupersync::test_utils::run_test(|| async move {
+                let cx = Cx::new();
+                let outcome = waiter_queue.wait_for_epoch_outcome_async(&cx, 1, false).await;
+                let _ = answer_tx.send(matches!(outcome, Ok(WaitForEpochOutcome::Completed)));
+            });
+        });
+        let answer = answer_rx.recv_timeout(Duration::from_millis(1_000));
+        let _ = release_tx.send(());
+        holder.join().expect("holder thread");
+        waiter.join().expect("waiter thread");
+        drop(consumer);
+        assert_eq!(
+            answer,
+            Ok(true),
+            "bead_id=bd-mtmv9 case=completed_epoch_read_without_consolidator: the waiter must \
+             answer Completed while another thread holds the consolidator mutex"
+        );
+    }
+
+    /// bd-mtmv9: the unlocked observation keeps a failure ahead of a later
+    /// epoch's completion, which advanced the watermark past the failed one,
+    /// and leaves an incomplete epoch to the locked path.
+    #[test]
+    fn test_bd_mtmv9_unlocked_observation_keeps_failure_ahead_of_a_later_completion() {
+        let queue = Arc::new(GroupCommitQueue::new(GroupCommitConfig::default()));
+        let consumer = queue.register_epoch_consumer(1);
+        queue.publish_failed_epoch(
+            1,
+            &FrankenError::internal("forced group commit flush failure"),
+            false,
+        );
+        queue.publish_completed_epoch(2, false);
+
+        match queue.observe_completed_epoch_unlocked(1, None) {
+            Some(Err(error)) => assert!(
+                error
+                    .to_string()
+                    .contains("forced group commit flush failure"),
+                "bead_id=bd-mtmv9 case=failed_epoch_detail error={error}"
+            ),
+            other => panic!(
+                "bead_id=bd-mtmv9 case=failed_epoch_under_completed_watermark: expected the failure, got {other:?}"
+            ),
+        }
+        assert!(
+            matches!(
+                queue.observe_completed_epoch_unlocked(2, None),
+                Some(Ok(WaitForEpochOutcome::Completed))
+            ),
+            "bead_id=bd-mtmv9 case=completed_epoch_unlocked"
+        );
+        assert!(
+            queue.observe_completed_epoch_unlocked(3, None).is_none(),
+            "bead_id=bd-mtmv9 case=incomplete_epoch_takes_the_locked_path"
+        );
+
+        let async_queue = Arc::clone(&queue);
+        asupersync::test_utils::run_test(|| async move {
+            let cx = Cx::new();
+            let error = async_queue
+                .wait_for_epoch_outcome_async(&cx, 1, false)
+                .await
+                .expect_err("a failed epoch stays failed after a later epoch completes");
+            assert!(
+                error.to_string().contains("epoch 1"),
+                "bead_id=bd-mtmv9 case=async_failed_epoch error={error}"
+            );
+        });
+        drop(consumer);
+    }
+
+    /// bd-mtmv9: the completion publishers wake waiters after releasing the
+    /// consolidator mutex. Each wake is real (the slot generation advances)
+    /// and none is delivered while the mutex is held.
+    #[test]
+    fn test_bd_mtmv9_completion_wakes_are_delivered_after_the_consolidator_is_released() {
+        let queue = GroupCommitQueue::new(GroupCommitConfig::default());
+
+        let published_slot = queue.epoch_waiters.slot(7);
+        let published_generation = published_slot.generation();
+        queue.publish_completed_epoch(7, false);
+        assert!(
+            published_slot.generation() > published_generation,
+            "bead_id=bd-mtmv9 case=publish_completed_epoch_wakes"
+        );
+
+        let flushed_epoch = {
+            let mut consolidator = queue
+                .consolidator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let receipt = consolidator
+                .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
+                    page_number: 1,
+                    page_data: sample_page(0x5a).into(),
+                    db_size_if_commit: 1,
+                }]))
+                .expect("first batch is admitted");
+            assert_eq!(receipt.outcome, SubmitOutcome::Flusher);
+            let _ = consolidator
+                .begin_flush()
+                .expect("flusher begins its epoch");
+            consolidator.epoch()
+        };
+        let flushed_slot = queue.epoch_waiters.slot(flushed_epoch);
+        let flushed_generation = flushed_slot.generation();
+        queue
+            .complete_and_publish_flush_epoch(flushed_epoch)
+            .expect("flushing epoch completes");
+        assert!(
+            flushed_slot.generation() > flushed_generation,
+            "bead_id=bd-mtmv9 case=complete_and_publish_flush_epoch_wakes"
+        );
+
+        #[cfg(not(feature = "fault-injection"))]
+        {
+            let sole_epoch = {
+                let mut consolidator = queue
+                    .consolidator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let sole_epoch = consolidator
+                    .try_begin_sole_sync_flush()
+                    .expect("an idle consolidator admits a sole sync flush");
+                let peer = consolidator
+                    .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
+                        page_number: 2,
+                        page_data: sample_page(0x5b).into(),
+                        db_size_if_commit: 2,
+                    }]))
+                    .expect("a peer queues behind the sole flush");
+                assert_eq!(peer.target_epoch, sole_epoch + 1);
+                sole_epoch
+            };
+            let sole_slot = queue.epoch_waiters.slot(sole_epoch);
+            let sole_generation = sole_slot.generation();
+            queue
+                .complete_sole_sync_flush()
+                .expect("sole sync flush completes");
+            assert!(
+                sole_slot.generation() > sole_generation,
+                "bead_id=bd-mtmv9 case=complete_sole_sync_flush_wakes_promoted_peers"
+            );
+        }
+
+        assert_eq!(
+            queue
+                .completion_wakes_under_consolidator
+                .load(AtomicOrdering::Acquire),
+            0,
+            "bead_id=bd-mtmv9 case=no_completion_wake_under_the_consolidator"
+        );
     }
 
     #[test]
