@@ -94,6 +94,42 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - KEPT (bd-zc8di: small committed SSI histories are scanned, not indexed, and a commit builds no history record its own prune drops; 8 writers +3.0% txn/s, 16 writers +11.5%, CPU/txn -6.4% at 8; 1, 2 and 4 writers within noise; still a loss against stock 3.54.1 live at every writer count)
+
+- Target: the committed SSI history under the `ConcurrentRegistry` guard (`mt-mvcc-bench --one-row-per-transaction
+  --separate-tables`). With 2-8 writers it holds a handful of records, yet each push indexed its record under four id
+  indexes and a heap (allocating a list per new page key), and the next prune, usually a peer's commit on another core,
+  unlinked and freed them. History work was 4.3% / 5.1% / 3.1% of user CPU at 2 / 4 / 8 writers on main, and about 14%
+  of the sampled cross-CCD cache fills at 2 writers.
+- Change (fsqlite-mvcc begin_concurrent.rs): `CommittedHistory` keeps its bd-i0tn6 id indexes only while its scan size
+  (slots plus held exact-cell witnesses) exceeds 48, and drops them when a prune leaves 12 or less; below that,
+  candidates and prunes scan the slots (`committed_record_may_overlap`, same records, same order). Finalize computes
+  the retention horizon once and builds a record only when the prune that follows keeps it
+  (`push_finalized_history_then_prune`).
+- Measured on 2026-12-20, host thinkstation1, base a3eca6949c8e545a (main's crates) vs candidate 1c2b48e4749550d2,
+  `pt/ab_set.sh` (18 interleaved pairs per row, arm order swapped in half), paired median txn/s with 95% bootstrap CI:
+  1w -0.7% [-2.3, +3.2]; 2w +6.3% [-8.2, +15.2]; 4w +1.3% [-0.9, +6.3]; 8w +3.0% [+0.2, +6.6]. Guard rows, 6 pairs:
+  16w +11.5% [+2.8, +20.7]; 32w -0.2% [-3.3, +2.9]. CPU/txn: 2w -7.4%, 4w -0.8%, 8w -6.4% [-11.9, +0.2].
+  fsqlite/stock medians, base to candidate: 1w 0.622 to 0.620, 2w 0.480 to 0.506, 4w 0.460 to 0.480, 8w 0.679 to
+  0.641 (the stock arm moved between runs; the paired txn/s above is the comparison).
+- Mechanism (callgrind, 4 writers, symbolized builds 13807900901b5cd6 vs af89c4b7a2120725): prune 2,099 to 892 Ir/txn;
+  history work about -55%; finalize 8,233 to 6,133; driver 98,365 to 96,385 Ir/txn (-2.0%).
+- Prediction misses: 4w txn/s +1.3% against a predicted +2..+8%; history work -55% against at least -60%; CPU/txn at 8w
+  -6.4% against -2..-5% (better), at 4w -0.8% (worse). The 4-writer wall time is set more by the group-commit flush
+  than by registry work.
+- Keepers (fsqlite-mvcc lib): the randomized history oracle at the production thresholds, always indexed, and with
+  thresholds it crosses 50+ times each way; `test_finalize_builds_no_history_record_its_prune_drops`. Hand mutants, each
+  red: overlap predicate without the leaf-page clause; records skipped without an rw edge; records built even when
+  dropped; small-mode prune with `<` for `<=`; indexes never built.
+- Gate (local, the change on 0ff30918e): clippy (wal, pager, core; all targets) clean; libs pass apart from bd-5x2gf;
+  keepers 415 passed; integration 147 passed, 2 failed (the bd-mjl9z pair, red on main); readers 742 passed, 2 failed:
+  the bd-6hdwo.41 deterministic red, and `a_concurrent_transaction_that_read_is_refused_when_only_the_witness_moved_during_the_wait`
+  ("the shape never got its interleaving", with a release build loading the host), which passed 3 of 3 reruns alone.
+  fsqlite-mvcc lib 1,711 passed.
+- Landed: 0d9e02f5b.
+- Retry condition for more: an index threshold other than 48/12 only with a profile at 16+ writers showing scans
+  dominating; the 32-writer row did not move.
+
 ## 2026-12-20 - REJECTED (bd-nvbzo: a group-commit waiter whose epoch a flusher is already writing spins up to 50 us instead of re-parking; re-parks did not fall, 8-writer CPU per transaction +25%, txn/s -3% to -7%)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 4 and 8 writers. `--stage-profile` wake reasons
