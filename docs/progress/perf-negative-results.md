@@ -94,6 +94,81 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - NOT BUILT (bd-f9git: committed-history prune horizon from the registry's gc multiset instead of locking every active handle; the horizon was 225 Ir of the prune's 2.1k per transaction, and a doomed transaction must not pin history)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 8 writers. Earlier attribution put the prune at
+  about 15% of the registry hold (about 10.4 us of hold per transaction, held about 49% of the time). The bead blamed
+  `history_retention_horizon`, which locks each active handle's mutex to read its snapshot inside the registry
+  critical section.
+- Ledger preflight: no entry derived the prune horizon from the gc multiset. The 2026-05-09 REJECTED entry skipped the
+  index rebuild after a no-op prune, which is a different cost (indexes are incremental since bd-i0tn6).
+- Evidence (callgrind, a release-perf build with frame pointers, 8 writers x 400 rows, 3,200 transactions,
+  /dev/shm/fsq_mt/cg24/cg8.out): `prune_committed_conflict_history` costs about 2.1k Ir per transaction inclusive.
+  `history_retention_horizon` is 225 of that, and `CommittedHistory::prune_at_or_before` (dropping records and
+  unlinking them from the page, witness and cell indexes) is 1.85k. The handle cache lines are already warm, because
+  finalize locks every active handle in the same registry hold to build `active_views`.
+- Why not built: (1) the premise was wrong. Removing the horizon's handle locks saves at most about 225 Ir per
+  transaction (under 0.3% of the 8-writer CPU per transaction), far below the predicted -8..-15% registry hold.
+  (2) The design changes behavior a keeper pins. `test_marked_for_abort_txn_still_pins_gc_but_not_history_retention`
+  requires that a marked-for-abort transaction pins gc but not history retention. The gc multiset counts every
+  registered snapshot, doomed ones included, so pruning at its minimum would make a doomed transaction hold history.
+  Weakening that test would be a gate change. A sorted-lock variant was also considered and is moot at this cost.
+- Retry condition: a profile showing `history_retention_horizon` itself (not the record unlinking) as a material share
+  of the registry hold, for example with dozens of active handles. Any variant must keep doomed transactions out of
+  history retention. The record unlinking in `prune_at_or_before` is the larger cost; a cheaper index removal (batched
+  per prune rather than per record) is the lever to try there.
+
+## 2026-12-20 - KEPT (bd-mtmv9: group-commit waiters read a completed epoch without the consolidator mutex, and flushers wake them after releasing it; futex waits -0.65 and wakes -0.83 per transaction at 8 writers, 8 writers 0.609x to 0.658x stock 3.54.1 live, txn/s within noise)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 4 and 8 writers. bpftrace on the fsqlite worker
+  threads of a symbolized build, 8 writers, 40,000 transactions: futex waits 3.6 and wakes 4.2 per transaction. By
+  user stack, 26.4% of the waits were `consolidator.lock()` in `wait_for_epoch_outcome_async` (24.2% the post-wake
+  observation, 2.2% the pre-wait one) and 11.7% the submit lock in `commit_wal_group_commit_with_snapshot`. A woken
+  waiter took the mutex only to read atomics, and the flusher woke it from inside that mutex
+  (`signal_completed_epoch_waiters` under the guard in `complete_and_publish_flush_epoch`, `complete_sole_sync_flush`
+  and `publish_completed_epoch`), so every waiter and submitter queued behind the wake syscalls.
+- Ledger preflight: no entry touched the consolidator's wake order or an unlocked epoch observation. The flusher-chaining
+  entries (bd-w4pr1.7, NOT BUILT and NOT MEASURED) are a different mechanism.
+- Change (fsqlite-pager `pager.rs`): `observe_completed_epoch_unlocked` gives the completed verdict of
+  `observe_epoch_outcome` without the mutex. It loads the completion watermark first (Acquire), then the failed-epoch
+  map, then identity-wide quiescence. A failed epoch never stores the watermark, and its failure is recorded under the
+  mutex before any later epoch completes, so failure keeps precedence over completion. Anything else (not complete, a
+  promoted vacancy to take over, finalization pending) falls through to the locked observation unchanged. The async
+  waiter uses it before registering its wait slot and again after each wake (`PendingEpochWake::observe_completed_unlocked`
+  classifies the wake exactly once). The three completion publishers store the watermark under the mutex and signal
+  after releasing it, as `publish_failed_epoch` already did. No wake is lost: a waiter samples its slot generation
+  before its locked check, and the legacy Condvar waiter checks and parks under the same mutex.
+- Keepers (pager unit tests, each red under its own mutant): a waiter answers Completed within 1 s while another
+  thread holds the consolidator for 2 s (mutant: no unlocked check before the slot); the unlocked check reports epoch
+  1's failure after epoch 2 completed, and an incomplete epoch returns None (mutant: no failure check); every
+  completion publisher's wake advances the slot generation and none is delivered while the mutex is held (mutant: the
+  sole-sync wake moved back under the lock).
+- Mechanism check (whole-process futex totals, 8 writers x 5,000 rows, two runs per arm, stock code identical in both
+  ELFs): futex waits 135.0k -> 109.2k (-0.65 per fsqlite transaction), wakes 167.4k -> 134.2k (-0.83), context switches
+  99.2k -> 79.9k (-0.48), time in futex waits 6.98 s -> 6.20 s.
+- Measured (tmpfs, thinkstation1, NORMAL, stock live in every run; base = 3e56b4beb f857a2a84c25841c, candidate =
+  3e56b4beb plus this diff a43583ac48de8e76, both built in the same clone and target dirs; 18 pairs with arms swapped,
+  logs pt/ab_mtmv9_*.log). Paired median change in txn/s with its 95% bootstrap interval, then CPU per transaction,
+  then fsqlite/stock base to candidate:
+  - 1 writer: -0.8% [-2.1, +2.2]; CPU +0.8% [-1.0, +3.0]; 0.620x to 0.624x
+  - 2 writers: -1.5% [-6.8, +3.6]; CPU +6.3% [-3.3, +12.9]; 0.505x to 0.501x
+  - 4 writers: -0.9% [-2.7, +2.0]; CPU -4.2% [-6.3, -1.5]; 0.485x to 0.463x
+  - 8 writers: +2.2% [-5.3, +8.2]; CPU +3.3% [-10.2, +8.1]; 0.609x to 0.658x
+- Prediction (bead): futex waits at 8 writers 3.6 -> at most 2.9 per transaction (met: -0.65); CPU per transaction
+  -3% to -6% (met at 4 writers, MISSED at 8: +3.3%, interval spans zero); txn/s +3% to +10% at 4 and 8 writers
+  (MISSED: -0.9% and +2.2%, both intervals span zero).
+- Kill line (8-writer txn/s gain under +2% with CPU per transaction not down 2%, or any writer count down more than 3%):
+  passed narrowly (+2.2%; worst count -1.5%).
+- Gate (local, thinkstation1, base 3e56b4beb plus the diff, 2026-12-20): clippy -D warnings clean; wal, pager and core
+  libs pass apart from bd-5x2gf (core 4354 passed, 1 failed, known red on main); keepers pass; e2e integration 147
+  passed, 2 failed (the bd-mjl9z pair `cross_process_stock_merge_keeps_*_bd_p9wzl`, red on main since 91ad44439);
+  readers 743 passed, 1 failed (`a_waiting_commit_is_admitted_when_a_peer_made_the_new_generations_first_commit_on_other_pages`,
+  the bd-6hdwo.41 deterministic red, which also fails 3 of 3 runs at 3e56b4beb without the diff).
+- Landed: 3c2840849.
+- Retry condition: none, kept. The remaining consolidator sleeps are the submit lock (register_epoch_consumer,
+  attempt admission and txn-attempt registration run under it) and block_on parking of the async epoch waits (41% of
+  futex waits); a lower-hold submit is the next cut on this lock.
+
 ## 2026-12-20 - KEPT (bd-he9n0: async group-commit epoch waits arm their 200 ms fallback on an fsqlite ticker thread instead of asupersync's global timer; CPU per transaction -6.2% at 8 writers and -2.7% at 4, txn/s and stock ratios unchanged)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 4 and 8 writers. Every async epoch wait in
