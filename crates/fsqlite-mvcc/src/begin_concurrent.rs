@@ -522,10 +522,18 @@ pub struct ConcurrentHandle {
     /// bd-i0tn6: the witness-derived part of this handle's SSI view, built on
     /// the first validation that needs it after a change and shared, by `Arc`,
     /// with every later one until the next change. Every mutation that can
-    /// alter it (a read or write witness, a page-state transition, a savepoint
-    /// rollback, reuse) drops it through
-    /// [`ConcurrentHandle::invalidate_view_parts`].
+    /// alter it drops it: a page-state transition or savepoint rollback
+    /// through [`ConcurrentHandle::invalidate_view_parts`], a read or write
+    /// witness or reuse through
+    /// [`ConcurrentHandle::invalidate_witness_summaries`].
     view_parts_cache: Option<Arc<HandleViewParts>>,
+    /// bd-umf4y: the summaries of this handle's read and write witnesses,
+    /// built on first use after a witness changed and shared with the view
+    /// parts, the prepared commit, the publication check and the
+    /// committed-history records. Every witness mutation (a read or write
+    /// witness, reuse) drops it through
+    /// [`ConcurrentHandle::invalidate_witness_summaries`].
+    witness_summaries_cache: Option<WitnessSummaries>,
     /// bd-7dxmt / bd-29qkj: this transaction is an internal attempt that its
     /// owner will report as part of one public outcome (a replayed COMMIT).
     /// None of its conflict events reach the shared observer: neither commit
@@ -701,6 +709,7 @@ impl ConcurrentHandle {
             savepoint_snapshot_dirty: PageSet::default(),
             publication_pending: false,
             view_parts_cache: None,
+            witness_summaries_cache: None,
             observation_quiet: false,
         }
     }
@@ -742,7 +751,7 @@ impl ConcurrentHandle {
         if !self.private_eof_pages.is_empty() {
             self.private_eof_pages.clear();
         }
-        self.invalidate_view_parts();
+        self.invalidate_witness_summaries();
         self.savepoint_snapshot_cache = None;
         if !self.savepoint_snapshot_dirty.is_empty() {
             self.savepoint_snapshot_dirty.clear();
@@ -1010,7 +1019,7 @@ impl ConcurrentHandle {
                 .entry(page)
                 .or_default()
                 .push(WitnessKey::Page(page));
-            self.invalidate_view_parts();
+            self.invalidate_witness_summaries();
         }
     }
 
@@ -1062,7 +1071,7 @@ impl ConcurrentHandle {
         } else {
             self.global_read_witnesses.push(key);
         }
-        self.invalidate_view_parts();
+        self.invalidate_witness_summaries();
     }
 
     /// Record a granular write witness for fine-grained SSI.
@@ -1071,7 +1080,7 @@ impl ConcurrentHandle {
             let witnesses = self.write_index.entry(p).or_default();
             if !witnesses.iter().any(|existing| existing == &key) {
                 witnesses.push(key);
-                self.invalidate_view_parts();
+                self.invalidate_witness_summaries();
             }
         } else if !self
             .global_write_witnesses
@@ -1079,7 +1088,7 @@ impl ConcurrentHandle {
             .any(|existing| existing == &key)
         {
             self.global_write_witnesses.push(key);
-            self.invalidate_view_parts();
+            self.invalidate_witness_summaries();
         }
     }
 
@@ -1089,6 +1098,25 @@ impl ConcurrentHandle {
         self.view_parts_cache = None;
     }
 
+    /// bd-umf4y: drop the cached witness summaries and the view parts built
+    /// from them, after a witness changed.
+    fn invalidate_witness_summaries(&mut self) {
+        self.witness_summaries_cache = None;
+        self.view_parts_cache = None;
+    }
+
+    /// bd-umf4y: the summaries of this handle's witnesses, the cached pair
+    /// when no witness changed since it was built, otherwise a fresh build
+    /// that later users share.
+    fn witness_summaries(&mut self) -> WitnessSummaries {
+        if let Some(summaries) = &self.witness_summaries_cache {
+            return summaries.clone();
+        }
+        let summaries = WitnessSummaries::build(self);
+        self.witness_summaries_cache = Some(summaries.clone());
+        summaries
+    }
+
     /// The witness-derived part of this handle's SSI view: the cached copy
     /// when nothing changed since it was built, otherwise a fresh build that
     /// later validations share.
@@ -1096,7 +1124,8 @@ impl ConcurrentHandle {
         if let Some(parts) = &self.view_parts_cache {
             return Arc::clone(parts);
         }
-        let parts = Arc::new(HandleViewParts::build(self));
+        let summaries = self.witness_summaries();
+        let parts = Arc::new(HandleViewParts::build(self, &summaries));
         self.view_parts_cache = Some(Arc::clone(&parts));
         parts
     }
@@ -2008,13 +2037,10 @@ impl ConcurrentRegistry {
         {
             return false;
         }
-        let Some((token, read_summary, write_summary)) = self.get(session_id).map(|handle| {
-            (
-                handle.token(),
-                summarize_witness_keys(&handle.read_witness_keys()),
-                summarize_witness_keys(&handle.write_witness_keys()),
-            )
-        }) else {
+        let Some((token, summaries)) = self
+            .get(session_id)
+            .map(|mut handle| (handle.token(), handle.witness_summaries()))
+        else {
             return false;
         };
         // Each pending peer is tested under its own handle lock and the scan
@@ -2029,7 +2055,8 @@ impl ConcurrentRegistry {
                 let mut guard = handle.lock();
                 let view = HandleView::new(&mut guard);
                 view.is_edge_peer_of(token, unbounded)
-                    && (view.may_have_read(&write_summary) || view.may_have_written(&read_summary))
+                    && (view.may_have_read(&summaries.write)
+                        || view.may_have_written(&summaries.read))
             })
     }
 
@@ -2881,9 +2908,9 @@ pub struct PreparedConcurrentCommit {
     txn_token: TxnToken,
     begin_seq: CommitSeq,
     read_keys: Vec<WitnessKey>,
-    read_key_summary: WitnessKeySummary,
+    read_key_summary: SharedWitnessKeySummary,
     write_keys: Vec<WitnessKey>,
-    write_key_summary: WitnessKeySummary,
+    write_key_summary: SharedWitnessKeySummary,
     write_set_pages: PreparedPageSet,
     /// `None` when the held-lock set equals `write_set_pages` (the common case).
     distinct_held_lock_pages: Option<Vec<PageNumber>>,
@@ -3251,9 +3278,11 @@ fn active_outgoing_candidates<'a>(
 }
 
 impl HandleViewParts {
-    fn build(handle: &ConcurrentHandle) -> Self {
-        let read_summary = summarize_witness_keys(&handle.read_witness_keys());
-        let write_summary = summarize_witness_keys(&handle.write_witness_keys());
+    /// Build from `handle`'s tracked write-conflict pages and `summaries`, the
+    /// summaries of its current witnesses (bd-umf4y).
+    fn build(handle: &ConcurrentHandle, summaries: &WitnessSummaries) -> Self {
+        let read_summary = &*summaries.read;
+        let write_summary = &*summaries.write;
 
         // Union tracked-write-conflict pages with witness pages. The tracked
         // iter yields HashMap-iteration order; the witness side is already
@@ -3284,22 +3313,89 @@ impl HandleViewParts {
         write_exact_cells.dedup();
 
         Self {
-            read_pages: read_summary.pages,
-            read_page_witness_pages: read_summary.page_witness_pages,
+            read_pages: read_summary.pages.clone(),
+            read_page_witness_pages: read_summary.page_witness_pages.clone(),
             read_exact_cells,
             write_pages,
-            write_page_witness_pages: write_summary.page_witness_pages,
+            write_page_witness_pages: write_summary.page_witness_pages.clone(),
             write_exact_cells,
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct WitnessKeySummary {
     pages: Vec<PageNumber>,
     page_witness_pages: Vec<PageNumber>,
     cell_witnesses: Vec<ExactCellWitness>,
     has_global_keys: bool,
+}
+
+/// The summary of no witnesses, which [`SharedWitnessKeySummary`] reads
+/// through when it holds none.
+static EMPTY_WITNESS_KEY_SUMMARY: WitnessKeySummary = WitnessKeySummary {
+    pages: Vec::new(),
+    page_witness_pages: Vec::new(),
+    cell_witnesses: Vec::new(),
+    has_global_keys: false,
+};
+
+/// bd-umf4y: a witness-key summary shared by `Arc` between the handle that
+/// built it, the prepared commit and the committed-history record, so one
+/// transaction's keys are summarized once. It holds nothing for an empty key
+/// set and dereferences to the empty summary then.
+#[derive(Debug, Clone, Default)]
+struct SharedWitnessKeySummary(Option<Arc<WitnessKeySummary>>);
+
+#[cfg(test)]
+thread_local! {
+    /// Test-local count of non-empty witness-key summaries built (bd-umf4y).
+    static WITNESS_SUMMARY_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+impl SharedWitnessKeySummary {
+    /// The summary of `keys`.
+    fn of(keys: &[WitnessKey]) -> Self {
+        if keys.is_empty() {
+            return Self(None);
+        }
+        #[cfg(test)]
+        WITNESS_SUMMARY_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        Self(Some(Arc::new(summarize_witness_keys(keys))))
+    }
+}
+
+impl std::ops::Deref for SharedWitnessKeySummary {
+    type Target = WitnessKeySummary;
+
+    fn deref(&self) -> &WitnessKeySummary {
+        self.0.as_deref().unwrap_or(&EMPTY_WITNESS_KEY_SUMMARY)
+    }
+}
+
+impl PartialEq for SharedWitnessKeySummary {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for SharedWitnessKeySummary {}
+
+/// bd-umf4y: the summaries of one handle's read and write witnesses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WitnessSummaries {
+    read: SharedWitnessKeySummary,
+    write: SharedWitnessKeySummary,
+}
+
+impl WitnessSummaries {
+    /// Summarize `handle`'s current witnesses.
+    fn build(handle: &ConcurrentHandle) -> Self {
+        Self {
+            read: SharedWitnessKeySummary::of(&handle.read_witness_keys()),
+            write: SharedWitnessKeySummary::of(&handle.write_witness_keys()),
+        }
+    }
 }
 
 fn summarize_witness_keys(keys: &[WitnessKey]) -> WitnessKeySummary {
@@ -3345,29 +3441,36 @@ fn summarize_witness_keys(keys: &[WitnessKey]) -> WitnessKeySummary {
     }
 }
 
+/// The sorted witness keys of `session_id` and their summaries, which come
+/// from the handle's cache (bd-umf4y): a summary depends only on the set of
+/// keys, so the cached one is the summary of the sorted keys too.
 fn hydrate_finalize_witness_state(
     registry: &ConcurrentRegistry,
     session_id: u64,
 ) -> Option<(
     Vec<WitnessKey>,
-    WitnessKeySummary,
+    SharedWitnessKeySummary,
     Vec<WitnessKey>,
-    WitnessKeySummary,
+    SharedWitnessKeySummary,
 )> {
-    let handle = registry.get(session_id)?;
+    let mut handle = registry.get(session_id)?;
     if !handle.is_active() {
         return None;
     }
 
     let mut read_keys = handle.read_witness_keys();
     read_keys.sort_unstable();
-    let read_key_summary = summarize_witness_keys(&read_keys);
-
     let mut write_keys = handle.write_witness_keys();
     write_keys.sort_unstable();
-    let write_key_summary = summarize_witness_keys(&write_keys);
+    let WitnessSummaries { read, write } = handle
+        .witness_summaries_cache
+        .get_or_insert_with(|| WitnessSummaries {
+            read: SharedWitnessKeySummary::of(&read_keys),
+            write: SharedWitnessKeySummary::of(&write_keys),
+        })
+        .clone();
 
-    Some((read_keys, read_key_summary, write_keys, write_key_summary))
+    Some((read_keys, read, write_keys, write))
 }
 
 /// A committed-history record as `CommittedHistory` stores it.
@@ -3401,7 +3504,7 @@ impl CommittedHistoryInfo for CommittedWriterInfo {
 #[derive(Debug)]
 struct CommittedHistoryEntry<E> {
     info: E,
-    summary: WitnessKeySummary,
+    summary: SharedWitnessKeySummary,
 }
 
 /// Committed SSI history (readers or writers) with indexes that are kept
@@ -3471,10 +3574,21 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
         self.slots.get(offset)?.as_ref().map(|entry| &entry.info)
     }
 
-    /// Append a record and index it under its pages, page witnesses, exact
-    /// cells and global keys.
+    /// [`Self::push_summarized`] with the summary made here.
+    #[cfg(test)]
     fn push(&mut self, info: E) {
-        let summary = summarize_witness_keys(info.keys());
+        let summary = SharedWitnessKeySummary::of(info.keys());
+        self.push_summarized(info, summary);
+    }
+
+    /// Append a record and index it under its pages, page witnesses, exact
+    /// cells and global keys. `summary` is the summary of the record's keys,
+    /// which the committing transaction already holds (bd-umf4y).
+    fn push_summarized(&mut self, info: E, summary: SharedWitnessKeySummary) {
+        debug_assert!(
+            *summary == summarize_witness_keys(info.keys()),
+            "a committed-history record's summary must be the summary of its keys"
+        );
         let id = self.next_id;
         self.next_id += 1;
         if summary.has_global_keys {
@@ -3526,17 +3640,17 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
             return;
         };
         self.live -= 1;
-        let summary = entry.summary;
+        let summary = &*entry.summary;
         if summary.has_global_keys {
             remove_history_id(&mut self.with_global_keys, id);
         }
-        for page in summary.pages {
+        for &page in &summary.pages {
             remove_indexed_history_id(&mut self.by_page, page, id);
         }
-        for page in summary.page_witness_pages {
+        for &page in &summary.page_witness_pages {
             remove_indexed_history_id(&mut self.by_page_witness, page, id);
         }
-        for cell in summary.cell_witnesses {
+        for cell in &summary.cell_witnesses {
             remove_indexed_history_id(&mut self.by_exact_cell, cell.exact_key(), id);
         }
     }
@@ -4368,9 +4482,9 @@ pub fn prepare_concurrent_commit_with_ssi(
             txn_token: txn,
             begin_seq,
             read_keys: Vec::new(),
-            read_key_summary: WitnessKeySummary::default(),
+            read_key_summary: SharedWitnessKeySummary::default(),
             write_keys: Vec::new(),
-            write_key_summary: WitnessKeySummary::default(),
+            write_key_summary: SharedWitnessKeySummary::default(),
             write_set_pages,
             distinct_held_lock_pages,
             has_in_rw: false,
@@ -4383,7 +4497,7 @@ pub fn prepare_concurrent_commit_with_ssi(
         });
     }
 
-    let Some((sorted_read_keys, _read_key_summary, sorted_write_keys, _write_key_summary)) =
+    let Some((sorted_read_keys, read_key_summary, sorted_write_keys, write_key_summary)) =
         hydrate_finalize_witness_state(registry, session_id)
     else {
         if let Some(mut handle) = registry.get_mut(session_id) {
@@ -4395,8 +4509,6 @@ pub fn prepare_concurrent_commit_with_ssi(
         return Err((MvccError::InvalidState, FcwResult::Clean));
     };
 
-    let read_key_summary = summarize_witness_keys(&sorted_read_keys);
-    let write_key_summary = summarize_witness_keys(&sorted_write_keys);
     if sorted_read_keys.is_empty() && sorted_write_keys.is_empty() {
         return Ok(PreparedConcurrentCommit {
             session_id,
@@ -4852,9 +4964,9 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
     let hydrated_witness_state;
     let (read_keys, read_key_summary, write_keys, write_key_summary): (
         &[WitnessKey],
-        &WitnessKeySummary,
+        &SharedWitnessKeySummary,
         &[WitnessKey],
-        &WitnessKeySummary,
+        &SharedWitnessKeySummary,
     ) = if prepared.used_uncontended_prepare_fast_path() {
         hydrated_witness_state = hydrate_finalize_witness_state(registry, prepared.session_id)
             .unwrap_or_else(|| {
@@ -4932,12 +5044,15 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
                 handle.mark_committed();
             }
             if !write_keys.is_empty() {
-                registry.committed_writers.push(CommittedWriterInfo {
-                    token: prepared.txn_token,
-                    commit_seq: committed_seq,
-                    had_out_rw: false,
-                    keys: write_keys.to_vec(),
-                });
+                registry.committed_writers.push_summarized(
+                    CommittedWriterInfo {
+                        token: prepared.txn_token,
+                        commit_seq: committed_seq,
+                        had_out_rw: false,
+                        keys: write_keys.to_vec(),
+                    },
+                    write_key_summary.clone(),
+                );
             }
             registry.prune_committed_conflict_history();
             return;
@@ -4995,21 +5110,27 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
             handle.mark_committed();
         }
         if !read_keys.is_empty() {
-            registry.committed_readers.push(CommittedReaderInfo {
-                token: prepared.txn_token,
-                begin_seq: prepared.begin_seq,
-                commit_seq: committed_seq,
-                had_in_rw: false,
-                keys: read_keys.to_vec(),
-            });
+            registry.committed_readers.push_summarized(
+                CommittedReaderInfo {
+                    token: prepared.txn_token,
+                    begin_seq: prepared.begin_seq,
+                    commit_seq: committed_seq,
+                    had_in_rw: false,
+                    keys: read_keys.to_vec(),
+                },
+                read_key_summary.clone(),
+            );
         }
         if !write_keys.is_empty() {
-            registry.committed_writers.push(CommittedWriterInfo {
-                token: prepared.txn_token,
-                commit_seq: committed_seq,
-                had_out_rw: false,
-                keys: write_keys.to_vec(),
-            });
+            registry.committed_writers.push_summarized(
+                CommittedWriterInfo {
+                    token: prepared.txn_token,
+                    commit_seq: committed_seq,
+                    had_out_rw: false,
+                    keys: write_keys.to_vec(),
+                },
+                write_key_summary.clone(),
+            );
         }
         registry.prune_committed_conflict_history();
         return;
@@ -5134,21 +5255,27 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
     );
 
     if !read_keys.is_empty() {
-        registry.committed_readers.push(CommittedReaderInfo {
-            token: prepared.txn_token,
-            begin_seq: prepared.begin_seq,
-            commit_seq: committed_seq,
-            had_in_rw: has_in_rw,
-            keys: read_keys.to_vec(),
-        });
+        registry.committed_readers.push_summarized(
+            CommittedReaderInfo {
+                token: prepared.txn_token,
+                begin_seq: prepared.begin_seq,
+                commit_seq: committed_seq,
+                had_in_rw: has_in_rw,
+                keys: read_keys.to_vec(),
+            },
+            read_key_summary.clone(),
+        );
     }
     if !write_keys.is_empty() {
-        registry.committed_writers.push(CommittedWriterInfo {
-            token: prepared.txn_token,
-            commit_seq: committed_seq,
-            had_out_rw: has_out_rw,
-            keys: write_keys.to_vec(),
-        });
+        registry.committed_writers.push_summarized(
+            CommittedWriterInfo {
+                token: prepared.txn_token,
+                commit_seq: committed_seq,
+                had_out_rw: has_out_rw,
+                keys: write_keys.to_vec(),
+            },
+            write_key_summary.clone(),
+        );
     }
     registry.prune_committed_conflict_history();
 }
@@ -5343,7 +5470,7 @@ mod tests {
         ActiveEdgeDiscoveryIndex, CommittedHistory, CommittedReaderInfo, CommittedWriterInfo,
         ConcurrentHandle, ConcurrentRegistry, FcwResult, HandleView, HandleViewFlags,
         HandleViewParts, MAX_CONCURRENT_WRITERS, OwnerAllocationDomain, WitnessKeySummary,
-        active_incoming_candidates, active_outgoing_candidates, concurrent_abort,
+        WitnessSummaries, active_incoming_candidates, active_outgoing_candidates, concurrent_abort,
         concurrent_clear_page_state, concurrent_commit, concurrent_commit_read_only,
         concurrent_commit_with_ssi, concurrent_free_page, concurrent_is_metadata_exempt,
         concurrent_mark_metadata_exempt, concurrent_page_is_freed,
@@ -10378,10 +10505,17 @@ mod tests {
         let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(9101));
         let check = |handle: &mut ConcurrentHandle, step: &str| {
             let cached = handle.view_parts();
+            let fresh_summaries = WitnessSummaries::build(handle);
             assert_eq!(
                 *cached,
-                HandleViewParts::build(handle),
+                HandleViewParts::build(handle, &fresh_summaries),
                 "cached view parts are stale after {step}"
+            );
+            // bd-umf4y: the summaries cache follows every witness change too.
+            assert_eq!(
+                handle.witness_summaries(),
+                fresh_summaries,
+                "cached witness summaries are stale after {step}"
             );
         };
         check(&mut handle, "creation");
@@ -10415,7 +10549,11 @@ mod tests {
         check(&mut handle, "concurrent_clear_page_state");
         handle.reset_for_new_transaction(test_snapshot(20), test_token(9102));
         check(&mut handle, "reset_for_new_transaction");
-        assert!(HandleViewParts::build(&handle).write_pages.is_empty());
+        assert!(
+            HandleViewParts::build(&handle, &WitnessSummaries::build(&handle))
+                .write_pages
+                .is_empty()
+        );
     }
 
     /// bd-i0tn6: validations with no change in between share one build; the
@@ -10435,6 +10573,71 @@ mod tests {
         assert!(!Arc::ptr_eq(&second.parts, &third.parts));
         assert!(third.read_pages.binary_search(&test_page(12)).is_ok());
         assert!(second.read_pages.binary_search(&test_page(12)).is_err());
+    }
+
+    /// bd-umf4y keeper: a commit summarizes each witness set once. With two
+    /// writers active, the first commit summarizes its own read and write
+    /// keys and the peer's (four builds), and the peer's commit then reuses
+    /// what that validation cached (none). Before bd-umf4y prepare, the
+    /// view build and the history records each summarized again, ten builds
+    /// for the first commit. Mutants "the summaries cache is never filled"
+    /// and "hydrate summarizes without the cache": RED. The history records
+    /// carry the same summaries (`push_summarized` checks them against their
+    /// keys in debug builds).
+    #[test]
+    fn test_one_commit_summarizes_each_witness_set_once_bd_umf4y() {
+        use std::cell::Cell;
+
+        use super::{WITNESS_SUMMARY_BUILDS, concurrent_commit_with_ssi};
+
+        let builds = || WITNESS_SUMMARY_BUILDS.with(Cell::get);
+        let lock_table = InProcessPageLockTable::new();
+        let commit_index = CommitIndex::new();
+        let mut registry = ConcurrentRegistry::new();
+        let s1 = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        let s2 = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        {
+            let mut h1 = registry.get_mut(s1).unwrap();
+            h1.record_read(test_page(5));
+            concurrent_write_page(&mut h1, &lock_table, test_page(10), test_data()).unwrap();
+        }
+        {
+            let mut h2 = registry.get_mut(s2).unwrap();
+            h2.record_read(test_page(20));
+            concurrent_write_page(&mut h2, &lock_table, test_page(30), test_data()).unwrap();
+        }
+
+        let before = builds();
+        concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            s1,
+            CommitSeq::new(11),
+        )
+        .expect("T1 commits");
+        assert_eq!(
+            builds() - before,
+            4,
+            "bd-umf4y: the first commit summarizes its own two witness sets and its peer's two"
+        );
+        assert_eq!(registry.committed_readers.len(), 1);
+        assert_eq!(registry.committed_writers.len(), 1);
+
+        let before = builds();
+        concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            s2,
+            CommitSeq::new(12),
+        )
+        .expect("T2 commits");
+        assert_eq!(
+            builds() - before,
+            0,
+            "bd-umf4y: the peer's commit reuses the summaries its view cached"
+        );
     }
 
     /// bd-emim5 (b) step 1 keeper: a private end-of-file page belongs to one
@@ -11697,17 +11900,19 @@ mod tests {
         }
 
         let handle = registry.get(session_id).unwrap();
+        // The summaries are built with the parts, as on a cold cache.
+        let build = || HandleViewParts::build(&handle, &WitnessSummaries::build(&handle));
 
         // Warm-up.
         for _ in 0..BUILDS_PER_TRIAL {
-            std::hint::black_box(HandleViewParts::build(&handle));
+            std::hint::black_box(build());
         }
 
         let mut samples = Vec::with_capacity(TRIALS);
         for _ in 0..TRIALS {
             let start = Instant::now();
             for _ in 0..BUILDS_PER_TRIAL {
-                std::hint::black_box(HandleViewParts::build(&handle));
+                std::hint::black_box(build());
             }
             let elapsed = start.elapsed();
             let ns_per_build = elapsed.as_nanos() as f64 / f64::from(BUILDS_PER_TRIAL);
