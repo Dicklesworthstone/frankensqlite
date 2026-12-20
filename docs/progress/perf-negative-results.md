@@ -94,6 +94,43 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - REJECTED (bd-0rj92: a synchronous BEGIN that loses a race with a sibling's publication starts over instead of falling into the awaited begin; awaited begins -90% at 2 writers, txn/s unchanged)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 2 writers (8 to 19% of BEGINs ran the awaited
+  begin, which re-derives the committed state and drops the page cache) and 8 writers.
+- First mechanism (filed in the bead), refuted by counting before anything landed: "the backend's native-read proof
+  goes stale, so the native read refuses". A catch-up follow before the native read changed nothing (bpftrace on the
+  symbolized bench: awaited begins 356 -> 352 at 2 writers, 1647 -> 1629 at 8). Stack attribution put all 426
+  native-read refusals inside the awaited begin (`begin_boxed_reusing_impl` > `refresh_runtime_committed_state` >
+  `prepare_runtime_native_reader`), so they were its consequence, not its cause.
+- Real mechanism (milestone uprobes on the inlined `try_begin_boxed_reusing_sync`): every attempt that passed
+  `revalidate_shared_wal_index_reader_with_bytes` assembled its transaction; 3,972 of 4,007 reached the revalidation
+  and 3,205 assembled. The rest found the WAL-index header or the read mark changed between their header read and
+  their read-mark claim (a sibling published) and declined. Stock's `walTryBeginRead` answers `WAL_RETRY` there.
+- Change tried (fsqlite-pager `pager.rs`, fsqlite-core keeper in `bd_ih8ak_flush_floor_after_peer_growth.rs`): the
+  attempt reports an `Ok(None)` revalidation, and the sync begin starts over, up to 4 attempts, `Latest` snapshots
+  only. Everything an attempt holds (snapshot lock, read-mark claim, maintenance lease, inner guard) is released on
+  the way out, and the follow and shell reuse come after the revalidation, so a retry starts clean. Keeper (debug, 4
+  writers x 400 rounds): 132 to 161 lost races, 0 given up, 0 to 5 awaited begins; mutant (1 attempt): every lost
+  race gave up (127/127, 136/136, 148/148), test fails.
+- Mechanism in release (bpftrace, one run per writer count): awaited begins 356 -> 37 at 2 writers, 1647 -> 655 at 8.
+- Measured (tmpfs, thinkstation1, NORMAL, stock live in every run; base = bd-he9n0 build 8bb8e22bec873781, candidate
+  c26688f7f2849c06; 18 pairs with arms swapped, logs pt/ab_0rj92v2_*.log). Paired median change in txn/s with its 95%
+  bootstrap interval, then CPU per transaction, then fsqlite/stock base to candidate:
+  - 1 writer: -0.5% [-1.4, +1.7]; CPU -0.5% [-2.0, +1.3]; 0.618x to 0.618x
+  - 2 writers: -2.0% [-11.3, +3.7]; CPU -2.8% [-10.6, +4.8]; 0.535x to 0.510x
+  - 4 writers: -0.4% [-2.6, +3.2]; CPU -0.7% [-7.8, +4.1]; 0.478x to 0.462x
+  - 8 writers: +2.1% [-3.8, +3.3]; CPU -4.4% [-9.3, +1.8]; 0.636x to 0.636x
+  By table size, 2 writers: 20,000 rows +1.3% [-3.5, +17.4]; 2,000 rows -10.5% [-20.8, +3.3].
+- Prediction (bead): 2 writers +4% to +10% txn/s and fewer full refreshes. Fewer full refreshes: met (-90%).
+  Throughput: MISSED. Kill line (txn/s under +2%): hit.
+- Why no gain: at 2 writers the serialized commit section (WAL append under WAL_WRITE, about 24 us of wall time per
+  commit against 18.5 us per whole transaction at 1 writer) bounds throughput. The begin runs outside it, so the
+  time saved there is spent waiting for the sibling's flush (`claim_sole_sync_flush`).
+- Retry condition: once the 2-writer serialized commit section is no longer the bound (the sibling-flush wait under
+  5% of commit time), or for a workload whose page cache is large enough that the dropped cache costs re-reads.
+  The change is small: wrap the attempt in a bounded loop and turn the revalidation's `Ok(None)` into "start over".
+
 ## 2026-12-20 - KEPT (bd-xp1e4: a contended registry acquisition spins up to 10 us before it blocks; 4 writers 0.425x to 0.471x and 8 writers 0.547x to 0.605x stock 3.54.1 live)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 4 and 8 writers. Commits took the
