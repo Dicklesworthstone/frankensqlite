@@ -94,6 +94,62 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - KEPT AS MAINTENANCE (bd-3wop3.9 v2: the synchronous explicit BEGIN follows sibling commits, beside open siblings too, instead of falling back to the awaited BEGIN; 2 writers +19.1%, 4 writers +6.7%, 8 writers +5.7% txn/s, 1 writer flat; fsqlite/stock 0.48 -> 0.55, 0.48 -> 0.50, 0.66 -> 0.72, still a loss)
+
+- Target: explicit `BEGIN` (promoted to BEGIN CONCURRENT) beside in-process sibling writers
+  (`mt-mvcc-bench --one-row-per-transaction --separate-tables`, 2/4/8 writers). `try_execute_begin_sync` declined
+  whenever `cached_autocommit_publication` was gone, i.e. after every sibling commit; bpftrace at 2 writers (20,001
+  BEGINs on main 941): 753 completed synchronously, 17,708 bound the pager synchronously from inside the awaited
+  `execute_begin`, 1,540 took the full awaited pager begin. perf cycles per transaction at 2 writers: awaited
+  `execute_begin` 38.0k inclusive (pager begin 29.0k, `refresh_concurrent_begin_from_open_txn` 4.3k, session
+  registration 3.0k) plus 5-7k of dispatch wrappers; at 4 writers 57.6k.
+- Change (`crates/fsqlite-core/src/connection.rs`): when the cached publication is gone, the sync BEGIN binds the
+  pager with `SyncBeginSnapshot::Latest`, runs the schema-only mirror reload without an await
+  (`try_reload_memdb_schema_only_sync`, page 1 through `try_get_published_or_cached_page_sync`), registers the
+  session at the bound visibility and installs the transaction: `execute_begin`'s order. After the bind, anything that
+  needs an await (an AUTOINCREMENT table's `sqlite_sequence` read, a schema change, page 1 not answerable, a bound
+  below the connection's visibility, a refused registration) hands the open transaction to the awaited tail of
+  `execute_begin`, now `finish_begin_with_open_txn`, shared by both. The schema-only reload's condition and state
+  update are factored out of `reload_memdb_from_txn_with_mode` (`schema_only_reload_applies`,
+  `finish_schema_only_reload`) and used by both paths.
+- v2 also drops the sync BEGIN's refusal while any transaction of the process is open
+  (`active_concurrent_txn_count() > 0`, a process-wide count shared by all sibling connections) from the follow path;
+  the cached-publication path keeps it. v1 kept the refusal, so beside an open sibling every BEGIN still went to the
+  awaited path.
+- Prediction (bead): 2w +3..+7%, 4w +2..+6%, 8w +1..+5%, 1w within +-1; CPU per transaction 2w -4..-8%.
+  Kill line: 2w and 4w both below +1.5%, or any row below -2% with its CI clear of zero.
+- v1 measured (candidate `mt_syncbegin` faff6b4b6a9b937c against `mt_bi51y_h` 702d72a5c6486345, pt/ab_syncbegin_*.log,
+  18 pairs per row): 1w -0.3% [-2.7, +2.5]; 2w +10.5% [+3.4, +14.6]; 4w +0.6% [-1.5, +3.5]; 8w +3.4% [+0.5, +6.6];
+  fsqlite/stock 0.620 -> 0.620, 0.507 -> 0.543, 0.480 -> 0.482, 0.660 -> 0.687. A single stage profile each at 2 and
+  4 writers showed the BEGIN stage nearly unchanged (2w 12.8 -> 13.3 us, 4w 22.5 -> 21.0 us), which led to the
+  refusal above.
+- v2 measured (mt-mvcc-bench, thinkstation1, tmpfs; base = main 03215fd24 code, `mt_bi51y_h` 702d72a5c6486345;
+  candidate `mt_syncbegin2` 9cc8c599d0343e02, built the same way from the same clone; stock 3.54.1 live in every run;
+  own gate frozen; 20,000 rows/thread x2 and 2,000 x3 twice, arm order swapped in half; pt/ab_syncbegin2_*.log; 18
+  pairs per row, paired median of fsqlite txn/s with bootstrap 95% CI, then median fsqlite/stock per run):
+  - 1w +0.1% [-1.4, +1.2], 8/18 negative; 0.623 -> 0.618
+  - 2w +19.1% [+5.2, +23.1], 2/18 negative; 0.483 -> 0.546; CPU per transaction -12.2% [-16.6, -7.1]
+  - 4w +6.7% [+4.6, +8.6], 0/18 negative; 0.481 -> 0.495; CPU -7.5% [-13.4, -5.0]
+  - 8w +5.7% [+4.2, +8.7], 4/18 negative; 0.657 -> 0.717; CPU -7.6% [-14.3, -3.6]
+- Prediction misses: 2w came in far above its band (+19.1 against +3..+7) and 4w/8w slightly above (+6.7, +5.7):
+  the bead priced only the awaited BEGIN's machinery, not that v1's refusal beside open siblings was the bigger
+  share of BEGINs.
+- Keeper (fsqlite-core lib): `a_begin_after_a_siblings_commit_follows_it_synchronously`. Eight rounds of a sibling's
+  update then BEGIN/read/update/COMMIT of the same row: the BEGIN sees the sibling's value, the COMMIT succeeds, at
+  least 6 of 8 BEGINs complete synchronously; a sibling's commit after the BEGIN is never overwritten; an AUTOINCREMENT
+  table (sibling insert and delete before each BEGIN) hands off at least 3 of 4 times and the next id never reuses the
+  sibling's; four BEGINs with a sibling transaction open across them complete synchronously (at least 3 of 4); a
+  sibling's CREATE TABLE reaches the transaction. Hand mutants, each red: no follow path (0/8 sync); the session
+  registered at the pre-reload visibility (the same-row UPDATE fails); no AUTOINCREMENT guard (0 handoffs); the v1
+  refusal beside an open sibling restored (0/4 sync). With the AUTOINCREMENT guard removed the next id was still
+  right, so the guard keeps parity with the awaited reload's `sqlite_sequence` refresh; it is not what keeps ids
+  unique.
+- Left: at 4 writers BEGIN is still the pager's sync begin following sibling commits (29k cycles per transaction at
+  2 writers before this change), and COMMIT dominates (commit stage 72-75 us at 4 writers); bd-3wop3.10 (record-less
+  group flushes) is the next lever on that side.
+- Gate (local, on 255879863): clippy wal/pager/core all-targets rc 0; wal/pager libs ok; core lib 4354 passed, 2 failed (the known red bd-5x2gf, and test_sqlite_master_query_on_schema_only_file_does_not_scan_every_page, which measures the process-wide /proc/self/io rchar beside parallel tests and passes alone 4/4); keepers ok; int only the known bd-mjl9z pair; readers 622 passed.
+- Landed: 65289f632 (main and master).
+
 ## 2026-12-20 - KEPT AS MAINTENANCE (bd-bi51y v2: SSI evidence BLAKE3 hashing goes through a 512-byte stack buffer and the read-set summary is built from the already sorted pages; evidence work -23% to -60% Ir at 4 writers, txn/s within noise at 1, 2, 4 and 8 writers; v1, which also built the decision card after releasing the registry guard, REJECTED: 2 writers -3.3% [-7.8, -0.4] pinned to one CCX)
 
 - Target: the SSI evidence path under and after the `ConcurrentRegistry` guard (`mt-mvcc-bench --one-row-per-transaction
