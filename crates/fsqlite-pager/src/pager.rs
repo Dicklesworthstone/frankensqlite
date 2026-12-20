@@ -1104,8 +1104,8 @@ fn physical_writer_rollback_mode_active(
     matches!(mode, ParallelWalOperatingMode::Conservative) || fallback_reason.is_some()
 }
 
-fn physical_writer_fsync_boundary(sync_policy: WalCommitSyncPolicy) -> &'static str {
-    if sync_policy.should_sync_on_commit() {
+const fn physical_writer_fsync_boundary(syncs_at_commit: bool) -> &'static str {
+    if syncs_at_commit {
         "commit_sync"
     } else {
         "deferred_sync"
@@ -35344,6 +35344,7 @@ where
                     .all(|(page, expected)| page.get() == expected)
         });
         batch.max_page_count = max_page_count;
+        batch.sync_on_commit = sync_policy.should_sync_on_commit();
         let carries_freelist_publication = published_durable_freelist.is_some();
         let has_eof_allocated_pages = !eof_allocated_pages.is_empty();
         batch.whole_image_replace = whole_image_replace;
@@ -35481,7 +35482,7 @@ where
                 target_wait_ns = 0_u64,
                 max_wait_ns =
                     u64::try_from(queue_submit_max_wait.as_nanos()).unwrap_or(u64::MAX),
-                fsync_boundary = physical_writer_fsync_boundary(sync_policy),
+                fsync_boundary = physical_writer_fsync_boundary(sync_policy.should_sync_on_commit()),
                 ordering_phase = "queue_submit",
                 rollback_mode_active = queue_submit_rollback_mode_active,
                 wal_lane_id = lane_id,
@@ -35706,6 +35707,11 @@ where
                 };
 
                 let t_flush_frame_prep_start = detailed_metrics.then(Instant::now);
+                // bd-2oat8: an epoch may hold batches of connections at other
+                // `synchronous` levels than this flusher's. It syncs when this
+                // connection does or when any batch it writes needs it.
+                let flush_syncs = sync_policy.should_sync_on_commit()
+                    || batches.iter().any(|batch| batch.sync_on_commit);
                 // Compute the consolidated commit size before borrowing frame
                 // refs so synthetic Page 1 headers can be promoted to the same
                 // db_size carried by the final WAL commit marker.
@@ -35989,7 +35995,7 @@ where
                     let queue_delay_ns = arrival_wait_decision.queue_delay_ns();
                     let target_wait_ns = arrival_wait_decision.target_wait_ns();
                     let max_wait_ns = arrival_wait_decision.max_wait_ns();
-                    let fsync_boundary = physical_writer_fsync_boundary(sync_policy);
+                    let fsync_boundary = physical_writer_fsync_boundary(flush_syncs);
                     let error = FrankenError::BusySnapshot {
                         conflicting_pages: conflicting_pages
                             .iter()
@@ -37412,7 +37418,7 @@ where
                                             .saturating_sub(1),
                                     )
                                     .ok_or(FrankenError::DatabaseFull)?;
-                                if sync_policy.should_sync_on_commit() {
+                                if flush_syncs {
                                     fsync_seq = GROUP_COMMIT_TRACE_FSYNC_SEQ
                                         .fetch_add(1, AtomicOrdering::Relaxed)
                                         .saturating_add(1);
@@ -37508,7 +37514,7 @@ where
                                             published: published.clone(),
                                             batches: Arc::clone(&batches),
                                             final_db_size,
-                                            sync: sync_policy.should_sync_on_commit(),
+                                            sync: flush_syncs,
                                             sidecar_completion: Mutex::new(sidecar_completion),
                                             wal_completion: Mutex::new(wal_completion),
                                             // Defer child Cx allocation until reconcile() actually
@@ -37754,7 +37760,7 @@ where
                                     )));
                                 }
 
-                                if sync_policy.should_sync_on_commit() {
+                                if flush_syncs {
                                     // Timed always: the estimate bounds the
                                     // durable-join wait (bd-6a8a5), and one
                                     // clock read pair is noise against a sync.
@@ -38369,7 +38375,7 @@ where
                             let queue_delay_ns = arrival_wait_decision.queue_delay_ns();
                             let target_wait_ns = arrival_wait_decision.target_wait_ns();
                             let max_wait_ns = arrival_wait_decision.max_wait_ns();
-                            let fsync_boundary = physical_writer_fsync_boundary(sync_policy);
+                            let fsync_boundary = physical_writer_fsync_boundary(flush_syncs);
                             let ordering_phase =
                                 physical_writer_ordering_phase(arrival_wait_decision.reason);
                             let flush_rollback_mode_active = physical_writer_rollback_mode_active(
@@ -38455,7 +38461,7 @@ where
                         let queue_delay_ns = arrival_wait_decision.queue_delay_ns();
                         let target_wait_ns = arrival_wait_decision.target_wait_ns();
                         let max_wait_ns = arrival_wait_decision.max_wait_ns();
-                        let fsync_boundary = physical_writer_fsync_boundary(sync_policy);
+                        let fsync_boundary = physical_writer_fsync_boundary(flush_syncs);
                         tracing::warn!(
                             target: "fsqlite::wal::lane_staging",
                             trace_id = cx.trace_id(),
@@ -58474,14 +58480,32 @@ mod tests {
         }
     }
 
+    /// What a test WAL backend was asked to do, in call order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum WalBackendEvent {
+        /// A flush prepared its frames, on the named thread.
+        Prepare(Option<String>),
+        /// Frames for these pages were appended.
+        Append(Vec<u32>),
+        /// The WAL was synced, on the named thread.
+        Sync(Option<String>),
+    }
+
+    type SharedWalBackendEvents = StdArc<StdMutex<Vec<WalBackendEvent>>>;
+
     struct BlockingFirstPrepareWalBackend {
         frames: SharedFrames,
         prepare_calls: SharedCounter,
         first_prepare_entered: SharedGate,
         release_first_prepare: SharedGate,
+        events: SharedWalBackendEvents,
     }
 
     impl BlockingFirstPrepareWalBackend {
+        fn record(&self, event: WalBackendEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+
         fn new() -> (Self, SharedFrames, SharedGate, SharedGate, SharedCounter) {
             let frames: SharedFrames = StdArc::new(StdMutex::new(Vec::new()));
             let first_prepare_entered: SharedGate =
@@ -58496,6 +58520,7 @@ mod tests {
                     prepare_calls: StdArc::clone(&prepare_calls),
                     first_prepare_entered: StdArc::clone(&first_prepare_entered),
                     release_first_prepare: StdArc::clone(&release_first_prepare),
+                    events: StdArc::new(StdMutex::new(Vec::new())),
                 },
                 frames,
                 first_prepare_entered,
@@ -60338,6 +60363,7 @@ mod tests {
             db_size_if_commit: u32,
         ) -> WalFuture<'a, ()> {
             Box::pin(async move {
+                self.record(WalBackendEvent::Append(vec![page_number]));
                 self.frames.lock().unwrap().push((
                     page_number,
                     page_data.to_vec(),
@@ -60353,6 +60379,9 @@ mod tests {
             frames: &'a [crate::traits::WalFrameRef<'a>],
         ) -> WalFuture<'a, ()> {
             Box::pin(async move {
+                self.record(WalBackendEvent::Append(
+                    frames.iter().map(|frame| frame.page_number).collect(),
+                ));
                 let mut written = self.frames.lock().unwrap();
                 for frame in frames {
                     written.push((
@@ -60369,6 +60398,9 @@ mod tests {
             &self,
             _frames: &[crate::traits::WalFrameRef<'_>],
         ) -> fsqlite_error::Result<Option<crate::traits::PreparedWalFrameBatch>> {
+            self.record(WalBackendEvent::Prepare(
+                std::thread::current().name().map(str::to_owned),
+            ));
             let call_index = {
                 let mut calls = self.prepare_calls.lock().unwrap();
                 *calls += 1;
@@ -60409,6 +60441,9 @@ mod tests {
         }
 
         fn sync(&mut self, _cx: &Cx) -> fsqlite_error::Result<()> {
+            self.record(WalBackendEvent::Sync(
+                std::thread::current().name().map(str::to_owned),
+            ));
             Ok(())
         }
 
@@ -67966,6 +68001,258 @@ mod tests {
                 "bead_id={BEAD_ID} case=promoted_epoch_inner_db_size_must_not_shrink"
             );
         });
+    }
+
+    /// bd-2oat8: what the WAL backend saw in one run of
+    /// `run_mixed_sync_epoch`.
+    struct MixedSyncEpochRun {
+        events: Vec<WalBackendEvent>,
+    }
+
+    impl MixedSyncEpochRun {
+        /// The thread that prepared flush number `index` (0-based).
+        fn flusher(&self, index: usize) -> Option<&str> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    WalBackendEvent::Prepare(thread) => Some(thread.as_deref()),
+                    _ => None,
+                })
+                .nth(index)
+                .flatten()
+        }
+
+        /// The pages appended by flush number `index` (0-based).
+        fn flush_pages(&self, index: usize) -> Vec<u32> {
+            let mut flush = None;
+            let mut pages = Vec::new();
+            for event in &self.events {
+                match event {
+                    WalBackendEvent::Prepare(_) => {
+                        flush = Some(flush.map_or(0, |current: usize| current + 1));
+                    }
+                    WalBackendEvent::Append(appended) if flush == Some(index) => {
+                        pages.extend_from_slice(appended);
+                    }
+                    _ => {}
+                }
+            }
+            pages.sort_unstable();
+            pages
+        }
+
+        /// For each flush that appended `page`, whether the WAL was synced
+        /// before the next flush began.
+        fn flushes_of_page_synced(&self, page: u32) -> Vec<bool> {
+            let mut verdicts = Vec::new();
+            let mut unsynced_flush_of_page = false;
+            for event in &self.events {
+                match event {
+                    WalBackendEvent::Prepare(_) => {
+                        if unsynced_flush_of_page {
+                            verdicts.push(false);
+                            unsynced_flush_of_page = false;
+                        }
+                    }
+                    WalBackendEvent::Append(pages) => {
+                        unsynced_flush_of_page |= pages.contains(&page);
+                    }
+                    WalBackendEvent::Sync(_) => {
+                        if unsynced_flush_of_page {
+                            verdicts.push(true);
+                            unsynced_flush_of_page = false;
+                        }
+                    }
+                }
+            }
+            if unsynced_flush_of_page {
+                verdicts.push(false);
+            }
+            verdicts
+        }
+    }
+
+    /// bd-2oat8: three group commits on one file. Writer A (NORMAL, page 5)
+    /// has its flush of epoch 1 held in its WAL prepare while writer B
+    /// (NORMAL, page 2) and then writer C (`policy_c`, page 3) submit, so both
+    /// are pipelined into epoch 2, which one of them goes on to flush.
+    fn run_mixed_sync_epoch(policy_c: WalCommitSyncPolicy) -> MixedSyncEpochRun {
+        let mut run = None;
+        asupersync::test_utils::run_test(|| async {
+            let _guard = PARALLEL_WAL_LANE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pager = SimplePager::open(
+                MemoryVfs::new(),
+                &PathBuf::from("/bd_2oat8_mixed_sync_epoch.db"),
+                PageSize::DEFAULT,
+            )
+            .await
+            .unwrap();
+            let cx = Cx::new();
+            let (backend, _frames, first_prepare_entered, release_first_prepare, _prepare_calls) =
+                BlockingFirstPrepareWalBackend::new();
+            let events = StdArc::clone(&backend.events);
+            pager.set_wal_backend(Box::new(backend)).unwrap();
+            pager.set_journal_mode(&cx, JournalMode::Wal).await.unwrap();
+            pager
+                .set_wal_commit_sync_policy(WalCommitSyncPolicy::Deferred)
+                .unwrap();
+
+            let inner = Arc::clone(&pager.inner);
+            let wal_backend = Arc::clone(&pager.wal_backend);
+            let queue = Arc::new(GroupCommitQueue::with_parallel_wal_control(
+                GroupCommitConfig::default(),
+                ParallelWalControlSurface {
+                    mode: ParallelWalOperatingMode::Auto,
+                    lane_count_override: Some(2),
+                    // As in the db-size-floor test above: every flush prepares
+                    // through the raw fallback hook, which holds A's flush and
+                    // records which thread flushed.
+                    max_parallel_commit_bytes: Some(0),
+                    ..ParallelWalControlSurface::default()
+                },
+            ));
+            let pool = pager.pool.clone();
+            let spawn_commit = |name: &str, page_number: u32, fill: u8| {
+                let inner = Arc::clone(&inner);
+                let wal_backend = Arc::clone(&wal_backend);
+                let queue = Arc::clone(&queue);
+                let pool = pool.clone();
+                std::thread::Builder::new()
+                    .name(name.to_owned())
+                    .spawn(move || {
+                        let mut outcome = None;
+                        asupersync::test_utils::run_test(|| async {
+                            let cx = Cx::new();
+                            let page_no = PageNumber::new(page_number).unwrap();
+                            let mut write_set = HashMap::new();
+                            write_set.insert(
+                                page_no,
+                                StagedPage::from_bytes(&pool, &sample_page(fill)).unwrap(),
+                            );
+                            outcome = Some(
+                                SimpleTransaction::<MemoryVfs>::commit_wal_group_commit(
+                                    &cx,
+                                    &wal_backend,
+                                    &inner,
+                                    &write_set,
+                                    &[page_no],
+                                    &[],
+                                    &queue,
+                                )
+                                .await,
+                            );
+                        });
+                        outcome.expect("group-commit thread must record an outcome")
+                    })
+                    .expect("spawn a group-commit writer")
+            };
+            let wait_pipelined = |count: usize| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let pipelined = queue
+                        .consolidator
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pipelined_batch_count();
+                    if pipelined >= count {
+                        return true;
+                    }
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
+            };
+
+            let writer_a = spawn_commit("bd-2oat8-a", 5, 0x51);
+            if !wait_gate_timeout(&first_prepare_entered, Duration::from_secs(5)) {
+                signal_gate(&release_first_prepare);
+                let _ = writer_a.join();
+                panic!("bead_id=bd-2oat8 case=first_flush_reached_prepare");
+            }
+            let writer_b = spawn_commit("bd-2oat8-b", 2, 0x22);
+            let b_pipelined = wait_pipelined(1);
+            // B read its connection's policy before it submitted; C reads this.
+            inner.lock().unwrap().wal_commit_sync_policy = policy_c;
+            let writer_c = spawn_commit("bd-2oat8-c", 3, 0x33);
+            let c_pipelined = b_pipelined && wait_pipelined(2);
+            // A flush must go by the batches it writes, not by a connection's
+            // live setting: put back the NORMAL policy of A's and B's.
+            inner.lock().unwrap().wal_commit_sync_policy = WalCommitSyncPolicy::Deferred;
+            signal_gate(&release_first_prepare);
+            let outcomes = [writer_a, writer_b, writer_c]
+                .map(|writer| writer.join().expect("a group-commit writer must not panic"));
+            assert!(
+                c_pipelined,
+                "bead_id=bd-2oat8 case=b_and_c_pipelined_into_epoch_two b_pipelined={b_pipelined}"
+            );
+            for outcome in outcomes {
+                outcome.expect("every group commit succeeds");
+            }
+            run = Some(MixedSyncEpochRun {
+                events: events.lock().unwrap().clone(),
+            });
+        });
+        run.expect("the mixed-sync scenario must run to the end")
+    }
+
+    /// bd-2oat8: a FULL commit is synced whoever flushes its epoch. Stock
+    /// SQLite syncs the WAL at every commit of a FULL connection, whatever
+    /// other connections to the file do.
+    #[test]
+    fn test_group_commit_epoch_with_a_full_commit_syncs_whoever_flushes_it() {
+        use WalCommitSyncPolicy::{Deferred, PerCommit};
+        const TRIALS: usize = 64;
+        let writers = ["bd-2oat8-a", "bd-2oat8-b", "bd-2oat8-c"];
+
+        // Negative control: when every commit is NORMAL, no flush syncs.
+        let normal = run_mixed_sync_epoch(Deferred);
+        assert_eq!(
+            (normal.flush_pages(0), normal.flush_pages(1)),
+            (vec![5], vec![2, 3]),
+            "bead_id=bd-2oat8 case=control_epochs events={:?}",
+            normal.events
+        );
+        for page in [5, 2, 3] {
+            assert_eq!(
+                normal.flushes_of_page_synced(page),
+                vec![false],
+                "bead_id=bd-2oat8 case=normal_flush_does_not_sync page={page} events={:?}",
+                normal.events
+            );
+        }
+
+        // C is FULL. The flush that writes C's page must be followed by a
+        // sync even when a NORMAL writer flushes it. Who flushes epoch 2 is
+        // decided by the race to claim it, so repeat until a NORMAL writer
+        // has done so.
+        let mut normal_flusher_trial = None;
+        for trial in 0..TRIALS {
+            let run = run_mixed_sync_epoch(PerCommit);
+            let flusher = run.flusher(1);
+            assert!(
+                flusher.is_some_and(|name| writers.contains(&name))
+                    && run.flush_pages(1) == vec![2, 3],
+                "bead_id=bd-2oat8 case=epoch_two_holds_b_and_c trial={trial} flusher={flusher:?} events={:?}",
+                run.events
+            );
+            assert_eq!(
+                run.flushes_of_page_synced(3),
+                vec![true],
+                "bead_id=bd-2oat8 case=full_commit_synced trial={trial} flusher={flusher:?} events={:?}",
+                run.events
+            );
+            if flusher != Some("bd-2oat8-c") {
+                normal_flusher_trial = Some(trial);
+                break;
+            }
+        }
+        assert!(
+            normal_flusher_trial.is_some(),
+            "bead_id=bd-2oat8 case=a_normal_writer_flushed_the_full_commit trials={TRIALS}"
+        );
     }
 
     #[test]

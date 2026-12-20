@@ -348,6 +348,11 @@ pub struct TransactionFrameBatch {
     /// any concurrent EOF-growth relocation so two racing writers can never
     /// commit a database larger than a growing writer's limit.
     pub max_page_count: Option<u32>,
+    /// Whether the submitting connection syncs the WAL at commit
+    /// (`synchronous=FULL` or `EXTRA`). The flush that writes this batch syncs
+    /// when any of its batches does, whatever the flushing connection's own
+    /// policy (bd-2oat8).
+    pub sync_on_commit: bool,
 }
 
 /// WAL conflict horizon captured by a submitting transaction.
@@ -421,6 +426,7 @@ impl TransactionFrameBatch {
             relocatable_raw_pages: None,
             relocated_by: 0,
             max_page_count: None,
+            sync_on_commit: false,
         }
     }
 
@@ -1963,6 +1969,12 @@ impl GroupCommitConsolidator {
     #[must_use]
     pub fn has_pipelined_batches(&self) -> bool {
         !self.next_epoch_batches.is_empty()
+    }
+
+    /// Number of batches pipelined for the next epoch.
+    #[must_use]
+    pub fn pipelined_batch_count(&self) -> usize {
+        self.next_epoch_batches.len()
     }
 
     /// Whether a promoted epoch in `Filling` currently needs an explicit
