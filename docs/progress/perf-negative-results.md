@@ -94,6 +94,42 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - KEPT (bd-xp1e4: a contended registry acquisition spins up to 10 us before it blocks; 4 writers 0.425x to 0.471x and 8 writers 0.547x to 0.605x stock 3.54.1 live)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 4 and 8 writers. Commits took the
+  `ConcurrentRegistry` mutex three times each: to validate, to publish, and at BEGIN. A commit holds it for a few
+  microseconds; std's futex mutex stops spinning once a waiter has marked it contended, so at 8 writers each commit
+  slept 2.07 times on it (sched_switch, 32,000 commits) and resumed on a cold core.
+- Change: `lock_registry_for_commit`, `lock_registry_for_publication` and `register_concurrent_session` retry a
+  contended registry with `try_lock` and exponentially growing `spin_loop` hints (1 to 64) for up to 10 us
+  (`REGISTRY_LOCK_SPIN_BUDGET`), then block as before. No spinning on a single-CPU host. Unlike bd-z9yf7 (rejected
+  2026-12-19), the group-commit epoch wait is untouched.
+- Files: fsqlite-core `connection.rs`. Keepers: `registry_lock_spin_tests` (a 200 us hold is waited out without a
+  voluntary context switch; a 300 ms hold past a 10 us budget blocks, costing at most 5 CPU ticks; a poisoned mutex is
+  taken on every path).
+- Measured (tmpfs, thinkstation1, NORMAL, stock live in every run; base = bd-jf6xg candidate 8e34e2c6d01359e1,
+  candidate 4109fecaf243ed04; 2 sets of 18 pairs with arms swapped, logs pt/ab_regspin{,2}_*.log). Paired median
+  change in txn/s with its 95% bootstrap interval, then CPU per transaction, then fsqlite/stock base to candidate:
+  - 1 writer: +0.6% [-0.5, +2.3]; CPU -0.5% [-1.1, +0.6]; 0.620x to 0.622x
+  - 2 writers: +2.4% [-2.3, +6.0]; CPU -2.2% [-7.1, +0.2]; 0.509x to 0.508x
+  - 4 writers: +8.1% [+6.4, +10.3]; CPU -6.0% [-7.8, -3.5]; 0.425x to 0.471x
+  - 8 writers: +16.0% [+12.3, +18.3]; CPU +1.8% [-0.7, +7.1]; 0.547x to 0.605x
+- Where threads sleep at 8 writers (sched_switch, 4,000 rows/writer, 2 runs per arm alternating, symbolized builds
+  1bbec48677ef7ce7 / 54b698de37f7f218, /dev/shm/fsq_mt/c2c/rs8{b,c}{1,2}.*), per commit: registry 1.85 / 2.03 to
+  0.47 / 0.43; all voluntary switch-outs 3.38 / 3.52 to 2.23 / 2.15; the group-commit epoch park 1.25 / 1.22 to
+  1.37 / 1.39, now the largest.
+- Prediction (bead): registry switch-outs at 8 writers to 0.6 or fewer (met); txn/s +5% or more at 4 and 8 (met);
+  1 and 2 writers within 2% (1 writer met; 2 writers +2.4%, interval spans zero); CPU per commit at 8 writers -8% or
+  better (MISSED: +1.8%; the sleeps saved are paid in spinning at 8 writers, while 4 writers saves 6%).
+- Kill line (txn/s at 4 and 8 not up 3% clear of zero; any row down over 2% clear of zero; CPU up over 10% at 4 or 8):
+  passed.
+- Gate: Landed fdafb4f84 (main, with bd-2oat8 9ac0f5e95). Gate (local debug, fa clone at main b226ab4e0 + both):
+  clippy (wal, pager, core; all targets) clean; wal/pager/core/btree libs, keepers, integration and readers sets green but
+  for failures that main has: bd-5x2gf (core lib), bd-9gg4f (wal raptorq telemetry flake), bd-mjl9z
+  (split_claim_cross_process_e2e, 2 tests) and
+  stock_checkpoint_beside_waiting_commit_e2e::a_waiting_commit_is_admitted_when_a_peer_made_the_new_generations_first_commit_on_other_pages.
+- Retry condition: none, kept. Next on this path: the epoch park (1.37 per commit at 8 writers).
+
 ## 2026-12-20 - KEPT (bd-jf6xg: a begin that follows siblings' commits removes only the pages their frames wrote from its published page plane, so a writer stops reading its own leaf back from -wal; 2 writers +11.5% txn/s, CPU per transaction -4% to -10% at 2 to 8 writers, every row still a loss against stock 3.54.1)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 2 to 8 writers. A begin that followed
