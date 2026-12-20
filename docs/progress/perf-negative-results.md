@@ -94,6 +94,49 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-20 - KEPT (bd-he9n0: async group-commit epoch waits arm their 200 ms fallback on an fsqlite ticker thread instead of asupersync's global timer; CPU per transaction -6.2% at 8 writers and -2.7% at 4, txn/s and stock ratios unchanged)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 4 and 8 writers. Every async epoch wait in
+  `KeyedWaitSlot::wait_for_change_async` (fsqlite-pager `pager.rs`) was bounded by
+  `asupersync::time::timeout(wall_now(), 200 ms, notified)`. Without an ambient timer driver the sleep lands on
+  asupersync 0.7.0's process-global fallback timer, whose `Sleep::poll` unparks the pump thread whenever a sleep is
+  armed there. At 8 writers that thread made 24,083 voluntary switches in 32,000 commits and held 2,136 of 24,423
+  fsqlite cycle samples (about 9.6 us CPU per transaction), plus about 2.4 us of timer work in the writers.
+- Upper bound first (never landed): the same build with the timeout removed, 4 alternating pairs against the bd-xp1e4
+  build, gave CPU per transaction 115.0 -> 102.2 us at 8 writers (-11%), 78.4 -> 73.3 at 4 (-6.4%), tie at 2.
+- Change: a parked wait registers a deadline cell (deadline, fired flag, parked waker under one mutex) with
+  `KeyedWaitFallbackTicker`, a process-wide thread that sleeps 50 ms (`KEYED_WAIT_FALLBACK_TICK`) at a time, fires
+  expired cells and drops finished ones, and blocks on its mpsc channel only while it watches nothing. A fired cell
+  takes the old timeout branch, so Signaled / RecoveredAfterTimeout / TimedOut keep their meaning. Where no thread can
+  be spawned (wasm32) the asupersync timeout stays. Mechanism check, one 8-writer run per arm (sched_switch): the
+  asupersync fallback thread 23,262 -> 110 switches; the ticker 158.
+- Files: fsqlite-pager `pager.rs`. Keepers: `test_keyed_wait_fallback_deadline_wakes_its_parked_waiter_once`,
+  `test_keyed_wait_slot_async_unsignaled_wait_times_out_through_the_ticker` (TimedOut no sooner than 200 ms and within
+  2 s, and the ticker's fire count moved: a wait left on an asupersync timer fails it); the dropped-notify recovery
+  tests are unchanged.
+- Measured (tmpfs, thinkstation1, NORMAL, stock live in every run, own gate frozen; base = bd-xp1e4 build
+  4109fecaf243ed04, candidate 8bb8e22bec873781; 18 pairs with arms swapped, logs pt/ab_he9n0_*.log). Paired median
+  change in txn/s with its 95% bootstrap interval, then CPU per transaction, then fsqlite/stock base to candidate:
+  - 1 writer: -0.4% [-1.8, +0.1]; CPU +0.3% [-1.5, +1.3]; 0.622x to 0.618x
+  - 2 writers: -2.2% [-11.1, +4.2]; CPU -0.4% [-7.5, +8.4]; 0.488x to 0.462x
+  - 4 writers: -1.1% [-4.9, +5.6]; CPU -2.7% [-13.2, -0.9]; 0.452x to 0.443x
+  - 8 writers: +1.2% [-2.8, +8.4]; CPU -6.2% [-10.7, -0.5]; 0.596x to 0.598x
+- Prediction (bead): CPU per transaction -7% to -11% at 8 writers (MISSED: -6.2%), -3% to -6% at 4 (MISSED: -2.7%),
+  within noise at 1 and 2 (met); txn/s +1% to +4% at 8 writers (+1.2%, interval spans zero). The upper bound's -11%
+  came from 4 pairs; the 18-pair result is about half of it.
+- Kill line (8-writer CPU reduction below 4%; a txn/s regression clear of its interval at any writer count): passed.
+- Gate: Landed 3e56b4beb (main; the gated commit 91e4f1140 on fdafb4f84 cherry-picked unchanged onto 034659a65, no
+  code change between them). Gate (local debug, fa clone at 91e4f1140, 2026-12-20, logs `pt/gate_he9n0_*.log`):
+  clippy -D warnings on fsqlite-wal, fsqlite-pager and fsqlite-core, all targets, clean; wal, pager and core
+  libraries 6,794 passed, 2 failed (`test_and_or_three_valued_truth_table_both_consumers`, red on main as bd-5x2gf,
+  and `test_sqlite_master_query_on_schema_only_file_does_not_scan_every_page`, which counts the process's read bytes
+  and passes alone 3 of 3); core keepers 422 passed, 0 failed; harness and e2e concurrency set 147 passed, 2 failed
+  (the two bd-p9wzl stock-merge leaf inserts, red on main as bd-mjl9z); readers 743 passed, 1 failed (keeper P's
+  peer-first shape in `stock_checkpoint_beside_waiting_commit_e2e`, flaky under load as bd-9e768). The e2e readers
+  step first failed to compile on a stale build-dir artifact (E0463/E0460) and was rerun.
+- Retry condition: none, kept. The epoch park itself (a futex sleep and a cold-core resume per commit at 8 writers)
+  is untouched and is the next cost on this path.
+
 ## 2026-12-20 - REJECTED (bd-0rj92: a synchronous BEGIN that loses a race with a sibling's publication starts over instead of falling into the awaited begin; awaited begins -90% at 2 writers, txn/s unchanged)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --separate-tables`, 2 writers (8 to 19% of BEGINs ran the awaited
