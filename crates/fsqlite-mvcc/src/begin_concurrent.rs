@@ -2071,7 +2071,58 @@ impl ConcurrentRegistry {
         if self.committed_readers.is_empty() && self.committed_writers.is_empty() {
             return;
         }
-        let Some(min_active_begin) = self.history_retention_horizon() else {
+        let horizon = self.history_retention_horizon();
+        self.prune_committed_conflict_history_at(horizon);
+    }
+
+    /// Push the committed-history records of a transaction finalize has just
+    /// marked committed, then prune (bd-zc8di). A side with no keys has no
+    /// record. The retention horizon is computed once, after finalize marked
+    /// the committing handle and any pivot, and the prune reuses it; a record
+    /// that prune would drop at once (no horizon, or committed at or below
+    /// it) is not built.
+    fn push_finalized_history_then_prune(&mut self, finalized: &FinalizedHistory<'_>) {
+        if finalized.read_keys.is_empty() && finalized.write_keys.is_empty() {
+            self.prune_committed_conflict_history();
+            return;
+        }
+        let horizon = self.history_retention_horizon();
+        if horizon.is_some_and(|horizon| finalized.commit_seq > horizon) {
+            if !finalized.read_keys.is_empty() {
+                self.committed_readers.push_summarized(
+                    CommittedReaderInfo {
+                        token: finalized.token,
+                        begin_seq: finalized.begin_seq,
+                        commit_seq: finalized.commit_seq,
+                        had_in_rw: finalized.had_in_rw,
+                        keys: finalized.read_keys.to_vec(),
+                    },
+                    finalized.read_key_summary.clone(),
+                );
+            }
+            if !finalized.write_keys.is_empty() {
+                self.committed_writers.push_summarized(
+                    CommittedWriterInfo {
+                        token: finalized.token,
+                        commit_seq: finalized.commit_seq,
+                        had_out_rw: finalized.had_out_rw,
+                        keys: finalized.write_keys.to_vec(),
+                    },
+                    finalized.write_key_summary.clone(),
+                );
+            }
+        }
+        self.prune_committed_conflict_history_at(horizon);
+    }
+
+    /// [`Self::prune_committed_conflict_history`] at `horizon`, which is
+    /// [`Self::history_retention_horizon`] as of the last change to the
+    /// active handles.
+    fn prune_committed_conflict_history_at(&mut self, horizon: Option<CommitSeq>) {
+        if self.committed_readers.is_empty() && self.committed_writers.is_empty() {
+            return;
+        }
+        let Some(min_active_begin) = horizon else {
             self.committed_readers.clear();
             self.committed_writers.clear();
             return;
@@ -3499,6 +3550,21 @@ impl CommittedHistoryInfo for CommittedWriterInfo {
     }
 }
 
+/// What a finalized transaction's committed-history records are built from
+/// (bd-zc8di): its identity, commit, rw flags and sorted witness keys with
+/// their summaries.
+struct FinalizedHistory<'a> {
+    token: TxnToken,
+    begin_seq: CommitSeq,
+    commit_seq: CommitSeq,
+    had_in_rw: bool,
+    had_out_rw: bool,
+    read_keys: &'a [WitnessKey],
+    read_key_summary: &'a SharedWitnessKeySummary,
+    write_keys: &'a [WitnessKey],
+    write_key_summary: &'a SharedWitnessKeySummary,
+}
+
 /// One retained committed-history record and the witness summary its index
 /// entries were made from, kept so removal can find them again.
 #[derive(Debug)]
@@ -3507,26 +3573,22 @@ struct CommittedHistoryEntry<E> {
     summary: SharedWitnessKeySummary,
 }
 
-/// Committed SSI history (readers or writers) with indexes that are kept
-/// up to date entry by entry (bd-i0tn6).
-///
-/// Every record gets an id in publication order and the index lists hold
-/// ids, so pruning a record touches only the lists of its own pages; the
-/// earlier layout held vector positions and rebuilt every index from every
-/// retained record at each commit. `slots[i]` holds record `first_id + i`.
-/// A record pruned while an older one is retained (publication order can
-/// differ from commit order) leaves an empty slot until every older record
-/// is gone, so `len`, iteration and candidate order are those of a vector
-/// in publication order with the same records removed.
-#[derive(Debug)]
-struct CommittedHistory<E> {
-    slots: VecDeque<Option<CommittedHistoryEntry<E>>>,
-    /// Id of `slots[0]`.
-    first_id: u64,
-    /// Id the next pushed record gets; `first_id + slots.len()`.
-    next_id: u64,
-    /// Number of occupied slots.
-    live: usize,
+/// Scan size (slots plus held exact-cell witnesses) above which a
+/// [`CommittedHistory`] keeps its id indexes (bd-zc8di). At 2-8 writers a
+/// history holds a handful of records, and scanning them touches fewer cache
+/// lines than keeping the indexes does: every push allocates a list per new
+/// page key, and the next prune, usually a peer's commit on another core,
+/// frees it again.
+const COMMITTED_HISTORY_INDEX_ABOVE: usize = 48;
+/// Scan size at or below which an indexed [`CommittedHistory`] drops its
+/// indexes again (bd-zc8di). The gap to the threshold above keeps a history
+/// near it from rebuilding them at every commit.
+const COMMITTED_HISTORY_UNINDEX_AT: usize = 12;
+
+/// The id indexes of an indexed [`CommittedHistory`] (bd-i0tn6). Every list
+/// holds ids in ascending (publication) order.
+#[derive(Debug, Default)]
+struct CommittedHistoryIndexes {
     /// `(commit_seq, id)` of every retained record, least first, so a prune
     /// finds each record at or below its horizon without scanning the rest.
     by_commit_seq: BinaryHeap<Reverse<(CommitSeq, u64)>>,
@@ -3540,6 +3602,157 @@ struct CommittedHistory<E> {
     with_global_keys: VecDeque<u64>,
 }
 
+impl CommittedHistoryIndexes {
+    /// Index record `id`, committed at `commit_seq`, under its pages, page
+    /// witnesses, exact cells and global keys.
+    fn insert(&mut self, id: u64, commit_seq: CommitSeq, summary: &WitnessKeySummary) {
+        if summary.has_global_keys {
+            self.with_global_keys.push_back(id);
+        }
+        for &page in &summary.pages {
+            self.by_page.entry(page).or_default().push_back(id);
+        }
+        for &page in &summary.page_witness_pages {
+            self.by_page_witness.entry(page).or_default().push_back(id);
+        }
+        for cell in &summary.cell_witnesses {
+            // Two cells of one record can share `(btree_root, tag)`; list the
+            // record once.
+            let ids = self.by_exact_cell.entry(cell.exact_key()).or_default();
+            if ids.back() != Some(&id) {
+                ids.push_back(id);
+            }
+        }
+        self.by_commit_seq.push(Reverse((commit_seq, id)));
+    }
+
+    /// Remove record `id` from the lists of its own pages, cells and global
+    /// keys. Its `by_commit_seq` entry is the caller's to pop.
+    fn remove(&mut self, id: u64, summary: &WitnessKeySummary) {
+        if summary.has_global_keys {
+            remove_history_id(&mut self.with_global_keys, id);
+        }
+        for &page in &summary.pages {
+            remove_indexed_history_id(&mut self.by_page, page, id);
+        }
+        for &page in &summary.page_witness_pages {
+            remove_indexed_history_id(&mut self.by_page_witness, page, id);
+        }
+        for cell in &summary.cell_witnesses {
+            remove_indexed_history_id(&mut self.by_exact_cell, cell.exact_key(), id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_commit_seq.clear();
+        self.by_page.clear();
+        self.by_page_witness.clear();
+        self.by_exact_cell.clear();
+        self.with_global_keys.clear();
+    }
+
+    /// Ids, ascending and without repeats, of the records that may overlap a
+    /// transaction whose witnesses `summary` (with no global key) describes:
+    /// the records with a global key, a page among the summary's page
+    /// witnesses, a page witness on a cell's root or leaf, or the same exact
+    /// cell.
+    fn candidate_ids(&self, summary: &WitnessKeySummary) -> Vec<u64> {
+        // Short-circuit: when every index is empty there is nothing to probe
+        // per summary page/cell.
+        if self.with_global_keys.is_empty()
+            && self.by_page.is_empty()
+            && self.by_page_witness.is_empty()
+            && self.by_exact_cell.is_empty()
+        {
+            return Vec::new();
+        }
+        let mut ids: Vec<u64> = self.with_global_keys.iter().copied().collect();
+        for page in &summary.page_witness_pages {
+            if let Some(page_ids) = self.by_page.get(page) {
+                ids.extend(page_ids.iter().copied());
+            }
+        }
+        for cell in &summary.cell_witnesses {
+            for page in [cell.btree_root, cell.leaf_page] {
+                if let Some(page_ids) = self.by_page_witness.get(&page) {
+                    ids.extend(page_ids.iter().copied());
+                }
+            }
+            if let Some(cell_ids) = self.by_exact_cell.get(&cell.exact_key()) {
+                ids.extend(cell_ids.iter().copied());
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
+
+/// Whether a committed record whose keys `record` summarizes may overlap a
+/// transaction whose keys `probe` summarizes, `probe` having no global key.
+/// It is the record set [`CommittedHistoryIndexes::candidate_ids`] finds,
+/// written as a test of one record (bd-zc8di). `pages` and
+/// `page_witness_pages` are sorted and deduplicated by
+/// [`summarize_witness_keys`].
+fn committed_record_may_overlap(probe: &WitnessKeySummary, record: &WitnessKeySummary) -> bool {
+    record.has_global_keys
+        || probe
+            .page_witness_pages
+            .iter()
+            .any(|page| record.pages.binary_search(page).is_ok())
+        || probe.cell_witnesses.iter().any(|cell| {
+            record
+                .page_witness_pages
+                .binary_search(&cell.btree_root)
+                .is_ok()
+                || record
+                    .page_witness_pages
+                    .binary_search(&cell.leaf_page)
+                    .is_ok()
+                || record
+                    .cell_witnesses
+                    .iter()
+                    .any(|own| own.exact_key() == cell.exact_key())
+        })
+}
+
+/// Committed SSI history (readers or writers), indexed by id once it is
+/// large (bd-i0tn6, bd-zc8di).
+///
+/// Every record gets an id in publication order; `slots[i]` holds record
+/// `first_id + i`. A record pruned while an older one is retained
+/// (publication order can differ from commit order) leaves an empty slot
+/// until every older record is gone, so `len`, iteration and candidate order
+/// are those of a vector in publication order with the same records removed.
+///
+/// While the scan size (slots plus held exact-cell witnesses) is at most
+/// [`COMMITTED_HISTORY_INDEX_ABOVE`], candidates and prunes scan the slots.
+/// Past it the history builds id indexes, whose lists hold ids, so pruning a
+/// record touches only the lists of its own pages; it drops them once a
+/// prune leaves a scan size of [`COMMITTED_HISTORY_UNINDEX_AT`] or less.
+#[derive(Debug)]
+struct CommittedHistory<E> {
+    slots: VecDeque<Option<CommittedHistoryEntry<E>>>,
+    /// Id of `slots[0]`.
+    first_id: u64,
+    /// Id the next pushed record gets; `first_id + slots.len()`.
+    next_id: u64,
+    /// Number of occupied slots.
+    live: usize,
+    /// Exact-cell witnesses of the retained records' summaries, which a
+    /// candidate scan compares one by one.
+    held_cells: usize,
+    /// Whether `indexes` is kept; it is empty otherwise.
+    indexed: bool,
+    /// Scan size above which the history indexes
+    /// ([`COMMITTED_HISTORY_INDEX_ABOVE`] outside tests).
+    index_above: usize,
+    /// Scan size at or below which a prune drops the indexes
+    /// ([`COMMITTED_HISTORY_UNINDEX_AT`] outside tests).
+    unindex_at: usize,
+    indexes: CommittedHistoryIndexes,
+}
+
 impl<E: CommittedHistoryInfo> CommittedHistory<E> {
     fn new() -> Self {
         Self {
@@ -3547,12 +3760,46 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
             first_id: 0,
             next_id: 0,
             live: 0,
-            by_commit_seq: BinaryHeap::new(),
-            by_page: PageMap::default(),
-            by_page_witness: PageMap::default(),
-            by_exact_cell: HashMap::new(),
-            with_global_keys: VecDeque::new(),
+            held_cells: 0,
+            indexed: false,
+            index_above: COMMITTED_HISTORY_INDEX_ABOVE,
+            unindex_at: COMMITTED_HISTORY_UNINDEX_AT,
+            indexes: CommittedHistoryIndexes::default(),
         }
+    }
+
+    /// Test hook: index above `index_above` and drop the indexes at
+    /// `unindex_at` or less, instead of the production thresholds.
+    #[cfg(test)]
+    fn set_index_thresholds(&mut self, index_above: usize, unindex_at: usize) {
+        assert!(
+            unindex_at <= index_above,
+            "the indexes are dropped at a scan size no larger than they are built above"
+        );
+        self.index_above = index_above;
+        self.unindex_at = unindex_at;
+        if !self.indexed && self.scan_size() > self.index_above {
+            self.build_indexes();
+        } else if self.indexed && self.scan_size() <= self.unindex_at {
+            self.indexes.clear();
+            self.indexed = false;
+        }
+    }
+
+    /// What a candidate scan walks: the slots and the held exact cells.
+    fn scan_size(&self) -> usize {
+        self.slots.len() + self.held_cells
+    }
+
+    /// Index every retained record, once the history is too large to scan.
+    fn build_indexes(&mut self) {
+        for (id, slot) in (self.first_id..).zip(&self.slots) {
+            if let Some(entry) = slot {
+                self.indexes
+                    .insert(id, entry.info.commit_seq(), &entry.summary);
+            }
+        }
+        self.indexed = true;
     }
 
     /// Number of retained records.
@@ -3581,9 +3828,9 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
         self.push_summarized(info, summary);
     }
 
-    /// Append a record and index it under its pages, page witnesses, exact
-    /// cells and global keys. `summary` is the summary of the record's keys,
-    /// which the committing transaction already holds (bd-umf4y).
+    /// Append a record, indexing it if the history is indexed or now too
+    /// large to scan. `summary` is the summary of the record's keys, which
+    /// the committing transaction already holds (bd-umf4y).
     fn push_summarized(&mut self, info: E, summary: SharedWitnessKeySummary) {
         debug_assert!(
             *summary == summarize_witness_keys(info.keys()),
@@ -3591,44 +3838,51 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
         );
         let id = self.next_id;
         self.next_id += 1;
-        if summary.has_global_keys {
-            self.with_global_keys.push_back(id);
+        if self.indexed {
+            self.indexes.insert(id, info.commit_seq(), &summary);
         }
-        for &page in &summary.pages {
-            self.by_page.entry(page).or_default().push_back(id);
-        }
-        for &page in &summary.page_witness_pages {
-            self.by_page_witness.entry(page).or_default().push_back(id);
-        }
-        for cell in &summary.cell_witnesses {
-            // Two cells of one record can share `(btree_root, tag)`; list the
-            // record once.
-            let ids = self.by_exact_cell.entry(cell.exact_key()).or_default();
-            if ids.back() != Some(&id) {
-                ids.push_back(id);
-            }
-        }
-        self.by_commit_seq.push(Reverse((info.commit_seq(), id)));
+        self.held_cells += summary.cell_witnesses.len();
         self.slots
             .push_back(Some(CommittedHistoryEntry { info, summary }));
         self.live += 1;
+        if !self.indexed && self.scan_size() > self.index_above {
+            self.build_indexes();
+        }
     }
 
     /// Drop every record with `commit_seq <= horizon`, wherever it sits.
     fn prune_at_or_before(&mut self, horizon: CommitSeq) {
-        while let Some(&Reverse((commit_seq, id))) = self.by_commit_seq.peek() {
-            if commit_seq > horizon {
-                break;
+        if self.indexed {
+            while let Some(&Reverse((commit_seq, id))) = self.indexes.by_commit_seq.peek() {
+                if commit_seq > horizon {
+                    break;
+                }
+                self.indexes.by_commit_seq.pop();
+                self.remove(id);
             }
-            self.by_commit_seq.pop();
-            self.remove(id);
+        } else {
+            for slot in &mut self.slots {
+                if let Some(entry) = slot
+                    && entry.info.commit_seq() <= horizon
+                {
+                    self.held_cells -= entry.summary.cell_witnesses.len();
+                    self.live -= 1;
+                    *slot = None;
+                }
+            }
         }
         while matches!(self.slots.front(), Some(None)) {
             self.slots.pop_front();
             self.first_id += 1;
         }
+        if self.indexed && self.scan_size() <= self.unindex_at {
+            self.indexes.clear();
+            self.indexed = false;
+        }
     }
 
+    /// Remove record `id` from the slots and the indexes of an indexed
+    /// history.
     fn remove(&mut self, id: u64) {
         let Some(entry) = id
             .checked_sub(self.first_id)
@@ -3640,30 +3894,19 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
             return;
         };
         self.live -= 1;
-        let summary = &*entry.summary;
-        if summary.has_global_keys {
-            remove_history_id(&mut self.with_global_keys, id);
-        }
-        for &page in &summary.pages {
-            remove_indexed_history_id(&mut self.by_page, page, id);
-        }
-        for &page in &summary.page_witness_pages {
-            remove_indexed_history_id(&mut self.by_page_witness, page, id);
-        }
-        for cell in &summary.cell_witnesses {
-            remove_indexed_history_id(&mut self.by_exact_cell, cell.exact_key(), id);
-        }
+        self.held_cells -= entry.summary.cell_witnesses.len();
+        self.indexes.remove(id, &entry.summary);
     }
 
     fn clear(&mut self) {
         self.slots.clear();
         self.first_id = self.next_id;
         self.live = 0;
-        self.by_commit_seq.clear();
-        self.by_page.clear();
-        self.by_page_witness.clear();
-        self.by_exact_cell.clear();
-        self.with_global_keys.clear();
+        self.held_cells = 0;
+        if self.indexed {
+            self.indexes.clear();
+            self.indexed = false;
+        }
     }
 
     /// Records that may overlap a transaction whose witnesses `summary`
@@ -3675,40 +3918,25 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
         if summary.has_global_keys {
             return self.iter().collect();
         }
-        // Short-circuit: when every index is empty there is nothing to probe
-        // per summary page/cell. This is the hot shape when no committed SSI
-        // history exists yet; every commit otherwise walks
-        // `summary.page_witness_pages` doing wasted HashMap probes.
-        if self.with_global_keys.is_empty()
-            && self.by_page.is_empty()
-            && self.by_page_witness.is_empty()
-            && self.by_exact_cell.is_empty()
-        {
-            return Vec::new();
+        if !self.indexed {
+            return self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|entry| committed_record_may_overlap(summary, &entry.summary))
+                .map(|entry| &entry.info)
+                .collect();
         }
-        let mut ids: Vec<u64> = self.with_global_keys.iter().copied().collect();
-        for page in &summary.page_witness_pages {
-            if let Some(page_ids) = self.by_page.get(page) {
-                ids.extend(page_ids.iter().copied());
-            }
-        }
-        for cell in &summary.cell_witnesses {
-            for page in [cell.btree_root, cell.leaf_page] {
-                if let Some(page_ids) = self.by_page_witness.get(&page) {
-                    ids.extend(page_ids.iter().copied());
-                }
-            }
-            if let Some(cell_ids) = self.by_exact_cell.get(&cell.exact_key()) {
-                ids.extend(cell_ids.iter().copied());
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        ids.into_iter().filter_map(|id| self.get(id)).collect()
+        self.indexes
+            .candidate_ids(summary)
+            .into_iter()
+            .filter_map(|id| self.get(id))
+            .collect()
     }
 
     /// Test check: the incrementally kept state equals what a full rebuild
-    /// from the retained records produces.
+    /// from the retained records produces, and the indexes are kept exactly
+    /// when the thresholds say so (empty otherwise).
     #[cfg(test)]
     fn assert_matches_rebuild(&self) {
         let mut by_page: HashMap<PageNumber, Vec<u64>> = HashMap::new();
@@ -3717,6 +3945,7 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
         let mut with_global_keys = Vec::new();
         let mut by_commit_seq = Vec::new();
         let mut live = 0;
+        let mut held_cells = 0;
         for (offset, slot) in self.slots.iter().enumerate() {
             let Some(entry) = slot else {
                 continue;
@@ -3736,6 +3965,7 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
                 summary.cell_witnesses, entry.summary.cell_witnesses,
                 "stored summary of id {id}"
             );
+            held_cells += summary.cell_witnesses.len();
             if summary.has_global_keys {
                 with_global_keys.push(id);
             }
@@ -3754,6 +3984,7 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
             by_commit_seq.push((entry.info.commit_seq(), id));
         }
         assert_eq!(self.live, live, "live count");
+        assert_eq!(self.held_cells, held_cells, "held exact-cell count");
         assert!(
             !matches!(self.slots.front(), Some(None)),
             "a leading empty slot is popped"
@@ -3763,8 +3994,33 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
             self.first_id + u64::try_from(self.slots.len()).expect("slot count fits u64"),
             "ids are contiguous over the slots"
         );
-        let mut heap: Vec<(CommitSeq, u64)> =
-            self.by_commit_seq.iter().map(|Reverse(key)| *key).collect();
+        let indexes = &self.indexes;
+        if !self.indexed {
+            assert!(
+                self.scan_size() <= self.index_above,
+                "a history past the index threshold is indexed (scan size {})",
+                self.scan_size()
+            );
+            assert!(
+                indexes.by_commit_seq.is_empty()
+                    && indexes.by_page.is_empty()
+                    && indexes.by_page_witness.is_empty()
+                    && indexes.by_exact_cell.is_empty()
+                    && indexes.with_global_keys.is_empty(),
+                "an unindexed history holds no index entries"
+            );
+            return;
+        }
+        assert!(
+            self.scan_size() > self.unindex_at,
+            "a prune to the unindex threshold drops the indexes (scan size {})",
+            self.scan_size()
+        );
+        let mut heap: Vec<(CommitSeq, u64)> = indexes
+            .by_commit_seq
+            .iter()
+            .map(|Reverse(key)| *key)
+            .collect();
         heap.sort_unstable();
         by_commit_seq.sort_unstable();
         assert_eq!(heap, by_commit_seq, "commit-sequence heap");
@@ -3774,20 +4030,20 @@ impl<E: CommittedHistoryInfo> CommittedHistory<E> {
                 .map(|(&page, ids)| (page, ids.iter().copied().collect()))
                 .collect()
         };
-        assert_eq!(as_vecs(&self.by_page), by_page, "page index");
+        assert_eq!(as_vecs(&indexes.by_page), by_page, "page index");
         assert_eq!(
-            as_vecs(&self.by_page_witness),
+            as_vecs(&indexes.by_page_witness),
             by_page_witness,
             "page-witness index"
         );
-        let exact_cells: HashMap<(PageNumber, u64), Vec<u64>> = self
+        let exact_cells: HashMap<(PageNumber, u64), Vec<u64>> = indexes
             .by_exact_cell
             .iter()
             .map(|(&key, ids)| (key, ids.iter().copied().collect()))
             .collect();
         assert_eq!(exact_cells, by_exact_cell, "exact-cell index");
         assert_eq!(
-            self.with_global_keys.iter().copied().collect::<Vec<_>>(),
+            indexes.with_global_keys.iter().copied().collect::<Vec<_>>(),
             with_global_keys,
             "global-key list"
         );
@@ -5043,18 +5299,18 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
                 handle.has_out_rw.set(false);
                 handle.mark_committed();
             }
-            if !write_keys.is_empty() {
-                registry.committed_writers.push_summarized(
-                    CommittedWriterInfo {
-                        token: prepared.txn_token,
-                        commit_seq: committed_seq,
-                        had_out_rw: false,
-                        keys: write_keys.to_vec(),
-                    },
-                    write_key_summary.clone(),
-                );
-            }
-            registry.prune_committed_conflict_history();
+            // This branch has no read keys, so only a writer record.
+            registry.push_finalized_history_then_prune(&FinalizedHistory {
+                token: prepared.txn_token,
+                begin_seq: prepared.begin_seq,
+                commit_seq: committed_seq,
+                had_in_rw: false,
+                had_out_rw: false,
+                read_keys,
+                read_key_summary,
+                write_keys,
+                write_key_summary,
+            });
             return;
         }
     }
@@ -5109,30 +5365,17 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
             handle.has_out_rw.set(false);
             handle.mark_committed();
         }
-        if !read_keys.is_empty() {
-            registry.committed_readers.push_summarized(
-                CommittedReaderInfo {
-                    token: prepared.txn_token,
-                    begin_seq: prepared.begin_seq,
-                    commit_seq: committed_seq,
-                    had_in_rw: false,
-                    keys: read_keys.to_vec(),
-                },
-                read_key_summary.clone(),
-            );
-        }
-        if !write_keys.is_empty() {
-            registry.committed_writers.push_summarized(
-                CommittedWriterInfo {
-                    token: prepared.txn_token,
-                    commit_seq: committed_seq,
-                    had_out_rw: false,
-                    keys: write_keys.to_vec(),
-                },
-                write_key_summary.clone(),
-            );
-        }
-        registry.prune_committed_conflict_history();
+        registry.push_finalized_history_then_prune(&FinalizedHistory {
+            token: prepared.txn_token,
+            begin_seq: prepared.begin_seq,
+            commit_seq: committed_seq,
+            had_in_rw: false,
+            had_out_rw: false,
+            read_keys,
+            read_key_summary,
+            write_keys,
+            write_key_summary,
+        });
         return;
     }
 
@@ -5254,30 +5497,17 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         "edgeful",
     );
 
-    if !read_keys.is_empty() {
-        registry.committed_readers.push_summarized(
-            CommittedReaderInfo {
-                token: prepared.txn_token,
-                begin_seq: prepared.begin_seq,
-                commit_seq: committed_seq,
-                had_in_rw: has_in_rw,
-                keys: read_keys.to_vec(),
-            },
-            read_key_summary.clone(),
-        );
-    }
-    if !write_keys.is_empty() {
-        registry.committed_writers.push_summarized(
-            CommittedWriterInfo {
-                token: prepared.txn_token,
-                commit_seq: committed_seq,
-                had_out_rw: has_out_rw,
-                keys: write_keys.to_vec(),
-            },
-            write_key_summary.clone(),
-        );
-    }
-    registry.prune_committed_conflict_history();
+    registry.push_finalized_history_then_prune(&FinalizedHistory {
+        token: prepared.txn_token,
+        begin_seq: prepared.begin_seq,
+        commit_seq: committed_seq,
+        had_in_rw: has_in_rw,
+        had_out_rw: has_out_rw,
+        read_keys,
+        read_key_summary,
+        write_keys,
+        write_key_summary,
+    });
 }
 
 #[allow(clippy::too_many_lines)]
@@ -9952,6 +10182,103 @@ mod tests {
         );
     }
 
+    /// bd-zc8di: finalize builds no committed-history record that its own
+    /// prune drops: none for a commit no active transaction overlaps, none
+    /// for one at or below a live peer's snapshot. It still builds (and
+    /// keeps) the records of a commit above a live peer's snapshot. Record
+    /// ids count the records built.
+    #[test]
+    fn test_finalize_builds_no_history_record_its_prune_drops() {
+        use super::concurrent_commit_with_ssi;
+
+        let lock_table = InProcessPageLockTable::new();
+        let commit_index = CommitIndex::new();
+        let mut registry = ConcurrentRegistry::new();
+        let built = |registry: &ConcurrentRegistry| {
+            (
+                registry.committed_readers.next_id,
+                registry.committed_writers.next_id,
+            )
+        };
+
+        // A peer that is active but already sees the commit (snapshot 20)
+        // retains nothing committed at 15.
+        let late_peer = registry.begin_concurrent(test_snapshot(20)).unwrap();
+        let early = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        {
+            let mut handle = registry.get_mut(early).unwrap();
+            handle.record_read(test_page(5));
+            concurrent_write_page(&mut handle, &lock_table, test_page(10), test_data()).unwrap();
+        }
+        concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            early,
+            CommitSeq::new(15),
+        )
+        .expect("a commit below the live peer's snapshot");
+        assert!(
+            registry.committed_readers.is_empty() && registry.committed_writers.is_empty(),
+            "nothing is retained at or below the horizon"
+        );
+        assert_eq!(
+            built(&registry),
+            (0, 0),
+            "no record is built for a commit at or below a live peer's snapshot"
+        );
+
+        // A commit above the live peer's snapshot keeps both records.
+        let overlapping = registry.begin_concurrent(test_snapshot(20)).unwrap();
+        {
+            let mut handle = registry.get_mut(overlapping).unwrap();
+            handle.record_read(test_page(30));
+            concurrent_write_page(&mut handle, &lock_table, test_page(31), test_data()).unwrap();
+        }
+        concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            overlapping,
+            CommitSeq::new(21),
+        )
+        .expect("a commit above the live peer's snapshot");
+        assert_eq!(
+            (
+                registry.committed_readers.len(),
+                registry.committed_writers.len()
+            ),
+            (1, 1),
+            "the live peer (snapshot 20) overlaps the commit at 21"
+        );
+        assert_eq!(built(&registry), (1, 1));
+
+        // The peer's own commit leaves no active transaction: its records
+        // are not built and the retained ones are cleared.
+        {
+            let mut handle = registry.get_mut(late_peer).unwrap();
+            handle.record_read(test_page(40));
+            concurrent_write_page(&mut handle, &lock_table, test_page(41), test_data()).unwrap();
+        }
+        concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            late_peer,
+            CommitSeq::new(22),
+        )
+        .expect("the last active transaction commits");
+        assert!(
+            registry.committed_readers.is_empty() && registry.committed_writers.is_empty(),
+            "the history is cleared once no transaction is active"
+        );
+        assert_eq!(
+            built(&registry),
+            (1, 1),
+            "no record is built for a commit no active transaction overlaps"
+        );
+    }
+
     /// bd-i0tn6: the committed-history lengths are population inputs of the
     /// DRO active-pivot decision (`evaluate_prepare_t3_dro`), so every commit
     /// must prune exactly. A long-running session pins the history of 16
@@ -10273,9 +10600,14 @@ mod tests {
     /// incremental history keeps the same records in the same order, returns
     /// the same candidates in the same order, and its indexes equal a rebuild
     /// after every step. Pushes arrive up to three commits out of order and
-    /// horizons move both ways.
-    #[test]
-    fn test_committed_history_matches_a_rebuilt_vector_under_out_of_order_pushes_and_prunes() {
+    /// horizons move both ways. The history indexes above `index_above` and
+    /// drops its indexes at `unindex_at` (bd-zc8di). Returns how often a
+    /// prune removed a record behind a retained one, and how often the
+    /// history built and dropped its indexes.
+    fn committed_history_oracle_run(
+        index_above: usize,
+        unindex_at: usize,
+    ) -> (usize, usize, usize) {
         struct XorShift(u64);
 
         impl XorShift {
@@ -10357,9 +10689,12 @@ mod tests {
 
         let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
         let mut history: CommittedHistory<CommittedWriterInfo> = CommittedHistory::new();
+        history.set_index_thresholds(index_above, unindex_at);
         let mut model: Vec<CommittedWriterInfo> = Vec::new();
         let mut frontier = 100_u64;
         let mut pruned_out_of_order = 0_usize;
+        let mut was_indexed = history.indexed;
+        let (mut index_builds, mut index_drops) = (0_usize, 0_usize);
         for step in 1..=2_000_u64 {
             match rng.below(100) {
                 0..=54 => {
@@ -10409,6 +10744,14 @@ mod tests {
                 "step {step}: retained records in publication order"
             );
             history.assert_matches_rebuild();
+            if history.indexed != was_indexed {
+                if history.indexed {
+                    index_builds += 1;
+                } else {
+                    index_drops += 1;
+                }
+                was_indexed = history.indexed;
+            }
             for _ in 0..3 {
                 let probe = summarize_witness_keys(&rng.keys());
                 assert_eq!(
@@ -10422,11 +10765,55 @@ mod tests {
                 );
             }
         }
+        (pruned_out_of_order, index_builds, index_drops)
+    }
+
+    /// The oracle run at the production thresholds, where the schedule's
+    /// histories are mostly scanned (bd-zc8di).
+    #[test]
+    fn test_committed_history_matches_a_rebuilt_vector_under_out_of_order_pushes_and_prunes() {
+        let (pruned_out_of_order, index_builds, index_drops) = committed_history_oracle_run(
+            super::COMMITTED_HISTORY_INDEX_ABOVE,
+            super::COMMITTED_HISTORY_UNINDEX_AT,
+        );
         // The fixed seed prunes behind a retained record 47 times in 2,000
         // steps; the bound keeps the schedule from silently losing that case.
         assert!(
             pruned_out_of_order >= 25,
             "the schedule prunes behind a retained record often ({pruned_out_of_order} times)"
+        );
+        eprintln!("production thresholds: {index_builds} index builds, {index_drops} drops");
+    }
+
+    /// The oracle run with the indexes kept whenever a record is held
+    /// (bd-i0tn6's indexed mode, bd-zc8di).
+    #[test]
+    fn test_indexed_committed_history_matches_a_rebuilt_vector() {
+        let (pruned_out_of_order, index_builds, index_drops) = committed_history_oracle_run(0, 0);
+        assert!(
+            pruned_out_of_order >= 25,
+            "the schedule prunes behind a retained record often ({pruned_out_of_order} times)"
+        );
+        assert!(
+            index_builds >= 1 && index_builds - index_drops <= 1,
+            "an always-indexed history builds its indexes at the first push after each emptying \
+             ({index_builds} builds, {index_drops} drops)"
+        );
+    }
+
+    /// The oracle run with thresholds the schedule crosses often, so every
+    /// candidate query and prune also runs right after the history built or
+    /// dropped its indexes (bd-zc8di).
+    #[test]
+    fn test_committed_history_switching_index_modes_matches_a_rebuilt_vector() {
+        let (pruned_out_of_order, index_builds, index_drops) = committed_history_oracle_run(6, 2);
+        assert!(
+            pruned_out_of_order >= 25,
+            "the schedule prunes behind a retained record often ({pruned_out_of_order} times)"
+        );
+        assert!(
+            index_builds >= 50 && index_drops >= 50,
+            "the schedule crosses both thresholds often ({index_builds} builds, {index_drops} drops)"
         );
     }
 
