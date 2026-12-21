@@ -2671,9 +2671,14 @@ mod expr_display_tests {
         }
     }
 
-    fn drop_select_body_iteratively(body: SelectBody) {
-        drop_select_core_iteratively(body.select);
-        for (_, core) in body.compounds {
+    fn drop_select_body_iteratively(mut body: SelectBody) {
+        let primary = std::mem::replace(
+            &mut body.select,
+            SelectCore::Values(ValuesClause::default()),
+        );
+        let compounds = std::mem::take(&mut body.compounds);
+        drop_select_core_iteratively(primary);
+        for (_, core) in compounds {
             drop_select_core_iteratively(core);
         }
     }
@@ -2708,15 +2713,19 @@ mod expr_display_tests {
                 Expr::Subquery(select, _) => {
                     let SelectStatement {
                         with,
-                        body,
+                        mut body,
                         order_by,
                         limit,
                     } = *select;
                     assert!(with.is_none());
                     assert!(order_by.is_empty());
                     assert!(limit.is_none());
-                    let SelectBody { select, compounds } = body;
+                    let compounds = std::mem::take(&mut body.compounds);
                     assert!(compounds.is_empty());
+                    let select = std::mem::replace(
+                        &mut body.select,
+                        SelectCore::Values(ValuesClause::default()),
+                    );
                     let SelectCore::Select {
                         mut columns,
                         from,

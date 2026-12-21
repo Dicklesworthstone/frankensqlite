@@ -7,7 +7,9 @@
 //! Reference: §10.3–10.4 of the FrankenSQLite specification.
 
 mod display;
+mod iterative_ast;
 pub use display::quote_ident_if_needed;
+pub use iterative_ast::drop_expr_iteratively;
 pub mod rebase;
 pub mod row_value;
 
@@ -834,7 +836,7 @@ impl Eq for BoundCollation {}
 ///
 /// Every variant carries a [`Span`] for source-location tracking. The Expr
 /// enum covers all expression forms in the SQLite SQL dialect.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Expr {
     /// A literal constant.
     Literal(Literal, Span),
@@ -1017,212 +1019,15 @@ impl Expr {
 /// a safe default because mixed-case column references are rare in practice
 /// and would only cause a missed optimisation (silent scan fallback), never a
 /// wrong result.
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        iterative_ast::clone_expr(self)
+    }
+}
+
 impl PartialEq for Expr {
-    #[allow(clippy::too_many_lines)]
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Literal(a, _), Self::Literal(b, _)) => a == b,
-            (
-                Self::BoundOuterValue {
-                    value: v1,
-                    collation: c1,
-                    affinity: a1,
-                    ..
-                },
-                Self::BoundOuterValue {
-                    value: v2,
-                    collation: c2,
-                    affinity: a2,
-                    ..
-                },
-            ) => v1.storage_class() == v2.storage_class() && v1 == v2 && c1 == c2 && a1 == a2,
-            (Self::Column(a, _), Self::Column(b, _)) => a == b,
-            (
-                Self::BinaryOp {
-                    left: l1,
-                    op: o1,
-                    right: r1,
-                    ..
-                },
-                Self::BinaryOp {
-                    left: l2,
-                    op: o2,
-                    right: r2,
-                    ..
-                },
-            ) => o1 == o2 && l1 == l2 && r1 == r2,
-            (
-                Self::UnaryOp {
-                    op: o1, expr: e1, ..
-                },
-                Self::UnaryOp {
-                    op: o2, expr: e2, ..
-                },
-            ) => o1 == o2 && e1 == e2,
-            (
-                Self::Between {
-                    expr: e1,
-                    low: l1,
-                    high: h1,
-                    not: n1,
-                    ..
-                },
-                Self::Between {
-                    expr: e2,
-                    low: l2,
-                    high: h2,
-                    not: n2,
-                    ..
-                },
-            ) => n1 == n2 && e1 == e2 && l1 == l2 && h1 == h2,
-            (
-                Self::In {
-                    expr: e1,
-                    set: s1,
-                    not: n1,
-                    ..
-                },
-                Self::In {
-                    expr: e2,
-                    set: s2,
-                    not: n2,
-                    ..
-                },
-            ) => n1 == n2 && e1 == e2 && s1 == s2,
-            (
-                Self::Like {
-                    expr: e1,
-                    pattern: p1,
-                    escape: esc1,
-                    op: o1,
-                    not: n1,
-                    ..
-                },
-                Self::Like {
-                    expr: e2,
-                    pattern: p2,
-                    escape: esc2,
-                    op: o2,
-                    not: n2,
-                    ..
-                },
-            ) => o1 == o2 && n1 == n2 && e1 == e2 && p1 == p2 && esc1 == esc2,
-            (
-                Self::Case {
-                    operand: o1,
-                    whens: w1,
-                    else_expr: e1,
-                    ..
-                },
-                Self::Case {
-                    operand: o2,
-                    whens: w2,
-                    else_expr: e2,
-                    ..
-                },
-            ) => o1 == o2 && w1 == w2 && e1 == e2,
-            (
-                Self::Cast {
-                    expr: e1,
-                    type_name: t1,
-                    ..
-                },
-                Self::Cast {
-                    expr: e2,
-                    type_name: t2,
-                    ..
-                },
-            ) => e1 == e2 && t1 == t2,
-            (
-                Self::Exists {
-                    subquery: s1,
-                    not: n1,
-                    ..
-                },
-                Self::Exists {
-                    subquery: s2,
-                    not: n2,
-                    ..
-                },
-            ) => n1 == n2 && s1 == s2,
-            (Self::Subquery(s1, _), Self::Subquery(s2, _)) => s1 == s2,
-            (
-                Self::FunctionCall {
-                    name: n1,
-                    args: a1,
-                    distinct: d1,
-                    order_by: ob1,
-                    filter: f1,
-                    over: ov1,
-                    ..
-                },
-                Self::FunctionCall {
-                    name: n2,
-                    args: a2,
-                    distinct: d2,
-                    order_by: ob2,
-                    filter: f2,
-                    over: ov2,
-                    ..
-                },
-            ) => {
-                n1.eq_ignore_ascii_case(n2)
-                    && a1 == a2
-                    && d1 == d2
-                    && ob1 == ob2
-                    && f1 == f2
-                    && ov1 == ov2
-            }
-            (
-                Self::Collate {
-                    expr: e1,
-                    collation: c1,
-                    ..
-                },
-                Self::Collate {
-                    expr: e2,
-                    collation: c2,
-                    ..
-                },
-            ) => e1 == e2 && c1.eq_ignore_ascii_case(c2),
-            (
-                Self::IsNull {
-                    expr: e1, not: n1, ..
-                },
-                Self::IsNull {
-                    expr: e2, not: n2, ..
-                },
-            ) => n1 == n2 && e1 == e2,
-            (
-                Self::Raise {
-                    action: a1,
-                    message: m1,
-                    ..
-                },
-                Self::Raise {
-                    action: a2,
-                    message: m2,
-                    ..
-                },
-            ) => a1 == a2 && m1 == m2,
-            (
-                Self::JsonAccess {
-                    expr: e1,
-                    path: p1,
-                    arrow: a1,
-                    ..
-                },
-                Self::JsonAccess {
-                    expr: e2,
-                    path: p2,
-                    arrow: a2,
-                    ..
-                },
-            ) => a1 == a2 && e1 == e2 && p1 == p2,
-            (Self::RowValue(v1, _), Self::RowValue(v2, _)) => v1 == v2,
-            (Self::Placeholder(p1, _), Self::Placeholder(p2, _)) => p1 == p2,
-            _ => false,
-        }
+        iterative_ast::eq_expr(self, other)
     }
 }
 
@@ -1452,7 +1257,7 @@ impl Expr {
     /// Whether this expression contains a `RAISE(...)` outside its subqueries.
     #[must_use]
     pub fn contains_raise(&self) -> bool {
-        matches!(self, Self::Raise { .. }) || self.any_operand(Self::contains_raise)
+        iterative_ast::expr_contains_raise(self)
     }
 
     /// Whether this expression contains a scalar, EXISTS, or IN subquery.
@@ -1464,40 +1269,7 @@ impl Expr {
     /// determines the result (SQLite's `EP_Subquery` / `exprEvalRhsFirst`).
     #[must_use]
     pub fn contains_subquery(&self) -> bool {
-        if self.and_folds_to_zero() {
-            return false;
-        }
-
-        match self {
-            Self::Subquery(..) | Self::Exists { .. } => true,
-            Self::In { set, .. } => match set {
-                InSet::Subquery(_) | InSet::Table(_) => true,
-                InSet::List(values) => {
-                    !values.is_empty() && self.any_operand(Self::contains_subquery)
-                }
-            },
-            Self::FunctionCall { over, .. } => {
-                self.any_operand(Self::contains_subquery)
-                    || over.as_ref().is_some_and(|window| {
-                        let bound_contains_subquery = |bound: &FrameBound| match bound {
-                            FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
-                                expr.contains_subquery()
-                            }
-                            _ => false,
-                        };
-                        window.partition_by.iter().any(Self::contains_subquery)
-                            || window
-                                .order_by
-                                .iter()
-                                .any(|term| term.expr.contains_subquery())
-                            || window.frame.as_ref().is_some_and(|frame| {
-                                bound_contains_subquery(&frame.start)
-                                    || frame.end.as_ref().is_some_and(bound_contains_subquery)
-                            })
-                    })
-            }
-            _ => self.any_operand(Self::contains_subquery),
-        }
+        iterative_ast::expr_contains_subquery(self)
     }
 
     /// Whether coding this expression as a value codes a `RAISE(...)`: one
@@ -1506,24 +1278,7 @@ impl Expr {
     /// a trigger program.
     #[must_use]
     pub fn codes_raise(&self) -> bool {
-        fn coded(expr: &Expr) -> bool {
-            match expr {
-                Expr::Raise { .. } => true,
-                Expr::BinaryOp {
-                    op: BinaryOp::And | BinaryOp::Or,
-                    ..
-                } => {
-                    let kept = expr.simplified_and_or();
-                    if std::ptr::eq(kept, expr) {
-                        expr.any_operand(coded)
-                    } else {
-                        coded(kept)
-                    }
-                }
-                _ => expr.any_operand(coded),
-            }
-        }
-        self.contains_raise() && coded(self)
+        iterative_ast::expr_codes_raise(self)
     }
 
     /// The part of an `AND` / `OR` tree that SQLite codes, after it drops the
@@ -1533,30 +1288,12 @@ impl Expr {
     /// or an `AND` / `OR` with nothing to drop, is returned as it is.
     #[must_use]
     pub fn simplified_and_or(&self) -> &Self {
-        let Self::BinaryOp {
-            left, op, right, ..
-        } = self
-        else {
-            return self;
-        };
-        if !matches!(op, BinaryOp::And | BinaryOp::Or) {
-            return self;
-        }
-        let is_and = matches!(op, BinaryOp::And);
-        let left = left.simplified_and_or();
-        let right = right.simplified_and_or();
-        if left.is_true_literal() || right.is_false_literal() {
-            if is_and { right } else { left }
-        } else if right.is_true_literal() || left.is_false_literal() {
-            if is_and { left } else { right }
-        } else {
-            self
-        }
+        iterative_ast::expr_simplified_and_or(self)
     }
 
     /// `TRUE`, or an integer literal SQLite marks always-true: nonzero and
     /// within 32 bits (`EP_IsTrue`).
-    fn is_true_literal(&self) -> bool {
+    pub(crate) fn is_true_literal(&self) -> bool {
         match self {
             Self::Literal(Literal::True, _) => true,
             Self::Literal(Literal::Integer(value), _) => {
@@ -1567,7 +1304,7 @@ impl Expr {
     }
 
     /// `FALSE`, or the integer literal `0` (`EP_IsFalse`).
-    const fn is_false_literal(&self) -> bool {
+    pub(crate) const fn is_false_literal(&self) -> bool {
         matches!(self, Self::Literal(Literal::False | Literal::Integer(0), _))
     }
 
@@ -1580,19 +1317,7 @@ impl Expr {
     /// not made it a literal yet.
     #[must_use]
     pub fn and_folds_to_zero(&self) -> bool {
-        let Self::BinaryOp {
-            left,
-            op: BinaryOp::And,
-            right,
-            ..
-        } = self
-        else {
-            return false;
-        };
-        let zero = |operand: &Self| {
-            matches!(operand, Self::Literal(Literal::Integer(0), _)) || operand.and_folds_to_zero()
-        };
-        (zero(left) || zero(right)) && !left.calls_function() && !right.calls_function()
+        iterative_ast::expr_and_folds_to_zero(self)
     }
 
     /// Whether this expression calls a function outside its subqueries, as
@@ -1601,16 +1326,7 @@ impl Expr {
     /// `CURRENT_TIMESTAMP`, each of which SQLite's parser builds as a function.
     #[must_use]
     pub fn calls_function(&self) -> bool {
-        matches!(
-            self,
-            Self::FunctionCall { .. }
-                | Self::Like { .. }
-                | Self::JsonAccess { .. }
-                | Self::Literal(
-                    Literal::CurrentTime | Literal::CurrentDate | Literal::CurrentTimestamp,
-                    _,
-                )
-        ) || self.any_operand(Self::calls_function)
+        iterative_ast::expr_calls_function(self)
     }
 
     /// View this expression as a semantic SQL function call, when applicable.
@@ -1771,7 +1487,7 @@ pub enum FrameExclude {
 // ---------------------------------------------------------------------------
 
 /// A full SELECT statement, including WITH, ORDER BY, and LIMIT.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct SelectStatement {
     /// Optional common table expressions.
     pub with: Option<WithClause>,
@@ -1781,6 +1497,18 @@ pub struct SelectStatement {
     pub order_by: Vec<OrderingTerm>,
     /// LIMIT clause.
     pub limit: Option<LimitClause>,
+}
+
+impl Clone for SelectStatement {
+    fn clone(&self) -> Self {
+        iterative_ast::clone_select(self)
+    }
+}
+
+impl PartialEq for SelectStatement {
+    fn eq(&self, other: &Self) -> bool {
+        iterative_ast::eq_select(self, other)
+    }
 }
 
 /// WITH clause for common table expressions.
@@ -1869,12 +1597,30 @@ fn table_source_references_table(source: &TableOrSubquery, name: &str) -> bool {
 }
 
 /// The body of a SELECT: one or more SELECT cores connected by compound ops.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct SelectBody {
     /// The first SELECT core.
     pub select: SelectCore,
     /// Zero or more compound operations (UNION, INTERSECT, EXCEPT).
     pub compounds: Vec<(CompoundOp, SelectCore)>,
+}
+
+impl Clone for SelectBody {
+    fn clone(&self) -> Self {
+        iterative_ast::clone_select_body(self)
+    }
+}
+
+impl PartialEq for SelectBody {
+    fn eq(&self, other: &Self) -> bool {
+        iterative_ast::eq_select_body(self, other)
+    }
+}
+
+impl Drop for SelectBody {
+    fn drop(&mut self) {
+        iterative_ast::drop_select_body(self);
+    }
 }
 
 /// Compound SELECT operators.
@@ -2107,12 +1853,24 @@ pub enum ResultColumn {
 }
 
 /// The FROM clause.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct FromClause {
     /// The table sources joined together.
     pub source: TableOrSubquery,
     /// JOIN clauses.
     pub joins: Vec<JoinClause>,
+}
+
+impl Clone for FromClause {
+    fn clone(&self) -> Self {
+        iterative_ast::clone_from(self)
+    }
+}
+
+impl PartialEq for FromClause {
+    fn eq(&self, other: &Self) -> bool {
+        iterative_ast::eq_from(self, other)
+    }
 }
 
 // ---------------------------------------------------------------------------

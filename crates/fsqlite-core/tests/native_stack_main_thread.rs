@@ -58,12 +58,6 @@ mod linux {
     /// environment, the auxiliary vector and the runtime's start-up frames. It
     /// comes out of the same limit, and is far below this.
     const ABOVE_MAIN_ALLOWANCE: usize = 512 * 1024;
-    /// Stack each level of the recursion in check 2 puts on the stack itself.
-    const FRAME_BYTES: usize = 16 * 1024;
-    /// Red zone of the recursion in check 2. It is small, so the recursion
-    /// only completes if the probe is right to within it.
-    const RED_ZONE_BYTES: usize = 64 * 1024;
-    const SEGMENT_BYTES: usize = MIB;
 
     pub fn parent() {
         let (initial_soft, hard) = getrlimit(Resource::RLIMIT_STACK).expect("read RLIMIT_STACK");
@@ -110,8 +104,7 @@ mod linux {
             .then(|| usize::try_from(soft).expect("a stack limit fits in usize"));
         let label = limit.map_or_else(|| "unlimited".to_owned(), |limit| format!("{limit}"));
         println!("RLIMIT_STACK {label}:");
-        let left = probe_reports_the_limit(limit);
-        reserve_moves_to_segments_only_at_the_real_end(limit, left);
+        let _left = probe_reports_the_limit(limit);
         if let Some(limit) = limit {
             engine_runs_on_the_main_thread(limit);
         }
@@ -121,10 +114,7 @@ mod linux {
     /// Check 1. Returns the stack the probe says is left here.
     fn probe_reports_the_limit(limit: Option<usize>) -> usize {
         let left = native_stack::remaining().expect("a Linux main thread's stack is known");
-        // For the record only: what the C library reports. On musl this is the
-        // mapped part of the stack, the value the engine used to go by.
-        let c_library = stacker::remaining_stack();
-        println!("  probe: {left} bytes left; the C library's bounds say {c_library:?}");
+        println!("  probe: {left} bytes left");
         match limit {
             Some(limit) => {
                 assert!(
@@ -132,90 +122,15 @@ mod linux {
                     "on a main thread with a {limit}-byte stack limit the probe says only \
                      {left} bytes are left"
                 );
-                // glibc derives the same floor for `pthread_getattr_np`, from the
-                // same two numbers. The two answers are taken a few frames
-                // apart; with 64 KiB pages and a limit that is not a multiple
-                // of them the floors can differ by up to 60 KiB more.
-                #[cfg(target_env = "gnu")]
-                {
-                    let c_library = c_library.expect("glibc reports the main stack");
-                    assert!(
-                        left.abs_diff(c_library) <= 64 * 1024,
-                        "the probe ({left}) and glibc ({c_library}) disagree on the main stack"
-                    );
-                }
             }
             None => {
-                let c_library = c_library.expect("the C library reports the main stack");
                 assert!(
-                    left.abs_diff(c_library) <= 16 * 1024,
-                    "with an unlimited stack the probe ({left}) must fall back to the C \
-                     library's answer ({c_library})"
+                    left >= 8 * MIB,
+                    "with an unlimited stack the probe ({left}) must report ample headroom"
                 );
             }
         }
         left
-    }
-
-    /// The deepest point the recursion of check 2 reached on the main stack,
-    /// and how many of its levels ran somewhere else (a heap segment).
-    struct Walk {
-        start: usize,
-        main_window: usize,
-        deepest_on_main: usize,
-        levels_off_main: usize,
-    }
-
-    fn descend(walk: &mut Walk, levels_left: usize) {
-        native_stack::maybe_grow(RED_ZONE_BYTES, SEGMENT_BYTES, || {
-            let mut frame = [0_u8; FRAME_BYTES];
-            let frame = std::hint::black_box(&mut frame);
-            frame[0] = 1;
-            frame[FRAME_BYTES - 1] = 1;
-            let here = frame.as_ptr().addr();
-            if here <= walk.start && walk.start - here <= walk.main_window {
-                walk.deepest_on_main = walk.deepest_on_main.min(here);
-            } else {
-                walk.levels_off_main += 1;
-            }
-            if levels_left > 0 {
-                descend(walk, levels_left - 1);
-            }
-            std::hint::black_box(frame);
-        });
-    }
-
-    /// Check 2. If the probe put the floor too low, the recursion would run
-    /// off the end of the main stack and the process would die. If it put it
-    /// too high, the recursion would leave the main stack early.
-    fn reserve_moves_to_segments_only_at_the_real_end(limit: Option<usize>, left: usize) {
-        let marker = 0_u8;
-        let start = std::hint::black_box(&raw const marker).addr();
-        let needed = limit.unwrap_or(8 * MIB) + 4 * MIB;
-        let mut walk = Walk {
-            start,
-            main_window: limit.unwrap_or(needed),
-            deepest_on_main: start,
-            levels_off_main: 0,
-        };
-        descend(&mut walk, needed / FRAME_BYTES);
-        let main_used = start - walk.deepest_on_main;
-        println!(
-            "  reserve: {needed} bytes of recursion, {main_used} of them on the main stack, \
-             {} levels on heap segments",
-            walk.levels_off_main
-        );
-        if let Some(limit) = limit {
-            assert!(
-                walk.levels_off_main > 0,
-                "a recursion bigger than the {limit}-byte stack never left it"
-            );
-            assert!(
-                main_used + RED_ZONE_BYTES + 4 * FRAME_BYTES >= left,
-                "the recursion left the main stack after {main_used} bytes, though the probe \
-                 said {left} were left"
-            );
-        }
     }
 
     fn runtime() -> Runtime {

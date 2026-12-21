@@ -31,12 +31,16 @@
     )
 )]
 
+mod bounded_stacks;
 mod conformal_retry;
 mod cte_cursor_budget;
 #[cfg(all(test, feature = "native", unix))]
 mod hole_reclaim_tests;
 mod insert_batch;
 mod literal_params;
+
+#[allow(clippy::wildcard_imports)]
+use bounded_stacks::*;
 
 /// Admission classification for recognized literal statements
 /// (`bd-5310l` / `bd-w4pr1.13.35`).
@@ -52,10 +56,15 @@ enum LiteralParamAdmission {
     /// `General` if prepare declines direct dispatch).
     DirectSimpleInsertCandidate,
 }
+mod iterative_expr_eval;
+mod iterative_resolvers;
 mod pragma_maintenance;
 mod qualified_column_binding;
+#[cfg(test)]
 mod select_nesting_stack;
 mod txn_replay;
+
+use iterative_resolvers::*;
 
 use txn_replay::{ReplayCallKind, ReplayLeave, TxnReplayState};
 pub use txn_replay::{TxnReplayCounts, txn_replay_counts};
@@ -904,11 +913,9 @@ pub const MAX_TRIGGER_PROGRAM_DEPTH: usize = 50;
 /// WITH costs two levels (the view and the CTE), so a chain of such views is
 /// refused at 500. The resolvers count views plus CTEs against this cap.
 ///
-/// Materialization itself no longer recurses per view level (see
-/// `Connection::plan_view_materialization`). The name and metadata resolvers
-/// still expand a chain recursively, continuing on heap-allocated stack
-/// segments once the thread's own stack runs low
-/// (`with_view_expansion_stack`); this cap bounds how far they expand.
+/// Materialization and the name/metadata resolvers all use bounded explicit
+/// heap stacks (GH#547) rather than unbounded call-stack recursion; this cap
+/// enforces SQLite's view/CTE nesting limit.
 pub const MAX_VIEW_NESTING_DEPTH: usize = 999;
 
 /// Native stack that must still be free *after* the projected cost of the one
@@ -945,180 +952,13 @@ thread_local! {
 /// it ([`crate::native_stack::remaining`]).
 ///
 /// `None` means "unknown", never "zero": wasm32 has no queryable thread stack
-/// bound, and `stacker`, which answers for every thread but a Linux main
-/// thread, returns `None` on a thread whose limit it cannot guess. A Linux
-/// main thread is measured against its `RLIMIT_STACK`, not the part of the
-/// stack mapped so far, which is all a static musl build used to see
-/// (GH#507).
+/// bound, and OS thread-stack probes return `None` when a platform cannot report
+/// bounds for the current thread. A Linux main thread is measured against its
+/// `RLIMIT_STACK`, not the part of the stack mapped so far, which is all a
+/// static musl build used to see (GH#507).
 #[inline]
 fn remaining_native_stack() -> Option<usize> {
     crate::native_stack::remaining()
-}
-
-/// Native stack a name/metadata resolver must still have before it expands
-/// one more view level on the running stack (bd-5haia). One level of the
-/// relation resolver measured 4.6 KiB at this workspace's `[profile.dev]`;
-/// the margin covers opt-level 0 consumers and the expression and CTE work a
-/// single view body does between two view expansions.
-const VIEW_EXPANSION_STACK_RED_ZONE_BYTES: usize = 256 * 1024;
-
-/// Size of each heap-allocated stack segment a view expansion moves to once
-/// the running stack is down to [`VIEW_EXPANSION_STACK_RED_ZONE_BYTES`].
-const VIEW_EXPANSION_STACK_SEGMENT_BYTES: usize = 2 * 1024 * 1024;
-
-/// Expand one level of a view chain inside a name or metadata resolver
-/// (bd-5haia).
-///
-/// The resolvers walk a view body by recursing into the views it reads, so a
-/// chain of N views costs N resolver levels of native stack. Up to
-/// [`MAX_VIEW_NESTING_DEPTH`] levels must fit whatever stack the caller's
-/// thread has, so once fewer than [`VIEW_EXPANSION_STACK_RED_ZONE_BYTES`]
-/// remain, the next level runs on a fresh heap-allocated stack segment
-/// (`stacker::maybe_grow`, the mechanism rustc uses for its own deep
-/// recursion) instead of overflowing. Above the red zone this is one
-/// remaining-stack comparison.
-///
-/// wasm32 cannot switch stacks; there the nesting cap alone bounds the depth.
-#[inline]
-fn with_view_expansion_stack<R>(expand: impl FnOnce() -> R) -> R {
-    run_with_native_stack_reserve(
-        VIEW_EXPANSION_STACK_RED_ZONE_BYTES,
-        VIEW_EXPANSION_STACK_SEGMENT_BYTES,
-        expand,
-    )
-}
-
-/// Native stack the execution of one materialized view body must still have
-/// before it starts on the running stack (bd-5haia). A body that reaches
-/// another view through a WITH clause, a derived table or a subquery (rather
-/// than a FROM/JOIN source, which `Connection::plan_view_materialization`
-/// flattens) re-enters view materialization from inside its own execution;
-/// one such level measured roughly 200-400 KiB at this workspace's
-/// `[profile.dev]`.
-const VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES: usize = 1024 * 1024;
-
-/// Size of each heap-allocated stack segment a view body's execution moves
-/// to once the running stack is down to
-/// [`VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES`]. Segments are mapped lazily,
-/// so only the pages a level touches are committed.
-const VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
-
-/// Run `run` on the current stack when at least `red_zone` bytes of it are
-/// left, otherwise on a fresh heap-allocated stack of `segment` bytes
-/// ([`crate::native_stack::maybe_grow`]; wasm32 always runs it in place).
-#[inline]
-fn run_with_native_stack_reserve<R>(red_zone: usize, segment: usize, run: impl FnOnce() -> R) -> R {
-    crate::native_stack::maybe_grow(red_zone, segment, run)
-}
-
-/// Polls a nested `SELECT` fallback future that bypasses
-/// `FallbackStatementFuture` (such as direct `execute_select_via_memdb_fallback`
-/// calls) with at least [`VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES`] of native
-/// stack, moving each poll to a heap-allocated stack segment when the thread's
-/// own stack is shorter than that (bd-5haia, bd-5iud6).
-///
-/// Ordinary `Statement::Select` executions (top-level and nested) already get
-/// the same checkpoint directly inside `FallbackStatementFuture::poll`, while
-/// trigger and FK-cascade DML stay directly on the caller's stack so GH#414's
-/// `ensure_native_stack_headroom` measures real per-level stack consumption.
-struct StackReservedFuture<'a, T> {
-    future: Pin<Box<dyn Future<Output = T> + 'a>>,
-    red_zone: usize,
-    segment: usize,
-}
-
-impl<T> Future for StackReservedFuture<'_, T> {
-    type Output = T;
-
-    fn poll(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = self.get_mut();
-        let future = &mut this.future;
-        run_with_native_stack_reserve(this.red_zone, this.segment, || future.as_mut().poll(cx))
-    }
-}
-
-/// Poll `future` through [`StackReservedFuture`] so nested SELECT / subquery
-/// execution gets its own native-stack checkpoint per statement level
-/// (bd-5haia, bd-5iud6).
-#[inline]
-fn with_statement_stack_reserve<'a, T>(
-    future: Pin<Box<dyn Future<Output = T> + 'a>>,
-) -> StackReservedFuture<'a, T> {
-    StackReservedFuture {
-        future,
-        red_zone: VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-        segment: VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-    }
-}
-
-/// [`with_statement_stack_reserve`] for a future that executes `select`: a
-/// statement that nests SELECTs deeply polls with a red zone sized for its
-/// nesting (see `select_nesting_stack`).
-#[inline]
-fn with_select_stack_reserve<'a, T>(
-    select: &SelectStatement,
-    future: Pin<Box<dyn Future<Output = T> + 'a>>,
-) -> StackReservedFuture<'a, T> {
-    let (red_zone, segment) = select_nesting_stack::select_stack_reserve(
-        select,
-        VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-        VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-    );
-    StackReservedFuture {
-        future,
-        red_zone,
-        segment,
-    }
-}
-
-impl Connection {
-    /// The sized native-stack reserve for executing or preparing
-    /// `statement`, of any kind, when it nests more than
-    /// `SHALLOW_SELECT_NESTING` SELECTs, counting the bodies of the stored
-    /// views it reads; `None` for a shallower statement (see
-    /// `select_nesting_stack`).
-    fn deep_statement_stack_reserve(&self, statement: &Statement) -> Option<(usize, usize)> {
-        let (red_zone, segment) = (
-            VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-            VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-        );
-        let catalog = match (self.views.try_borrow(), self.views_by_name.try_borrow()) {
-            (Ok(views), Ok(views_by_name)) if !views_by_name.is_empty() => {
-                Some((views, views_by_name))
-            }
-            // No stored views, or the view catalog is being replaced further
-            // up this stack.
-            _ => None,
-        };
-        let Some((views, views_by_name)) = &catalog else {
-            return select_nesting_stack::deep_statement_stack_reserve(
-                statement,
-                |_| None,
-                red_zone,
-                segment,
-            );
-        };
-        select_nesting_stack::deep_statement_stack_reserve(
-            statement,
-            |name| {
-                let scope = match name.schema.as_deref() {
-                    None => PragmaSchemaScope::Unqualified,
-                    Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
-                    Some(schema) if schema.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
-                    // An attached database's views belong to its own
-                    // connection.
-                    Some(_) => return None,
-                };
-                let index = scoped_catalog_position(views_by_name, &name.name, scope)?;
-                views.get(index).map(|view| (index, &view.query))
-            },
-            red_zone,
-            segment,
-        )
-    }
 }
 
 thread_local! {
@@ -11112,7 +10952,6 @@ struct PreparedStatementTemplate {
     column_names: Vec<String>,
     prepared_query_fast_path: Option<PreparedQueryFastPath>,
     may_observe_change_tracking: bool,
-    deep_stack_reserve: Option<(usize, usize)>,
 }
 
 impl PreparedStatementTemplate {
@@ -11137,7 +10976,6 @@ impl PreparedStatementTemplate {
             column_names: stmt.column_names.clone(),
             prepared_query_fast_path: stmt.prepared_query_fast_path.clone(),
             may_observe_change_tracking: stmt.may_observe_change_tracking,
-            deep_stack_reserve: stmt.deep_stack_reserve,
         }
     }
 
@@ -11217,7 +11055,6 @@ impl PreparedStatementTemplate {
             column_names: self.column_names.clone(),
             prepared_query_fast_path: self.prepared_query_fast_path.clone(),
             may_observe_change_tracking: self.may_observe_change_tracking,
-            deep_stack_reserve: self.deep_stack_reserve,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
             conn,
@@ -11285,11 +11122,6 @@ pub struct PreparedStatement<'conn> {
     /// True when the prepared statement tree may read connection-scoped SQL
     /// change-tracking state like `changes()` or `last_insert_rowid()`.
     may_observe_change_tracking: bool,
-    /// The native-stack reserve sized for this statement's SELECT nesting,
-    /// measured once when it was prepared (`Connection::deep_statement_stack_reserve`);
-    /// `None` for a statement of no more than `SHALLOW_SELECT_NESTING`
-    /// levels, which executes exactly as before.
-    deep_stack_reserve: Option<(usize, usize)>,
     /// bd-tj811: the statement this handle was re-prepared into after a
     /// schema change. Like the VM stock `sqlite3_step` swaps into the handle,
     /// it replaces this one for every later execution and for the result
@@ -12117,7 +11949,6 @@ impl PreparedStatement<'_> {
             column_names: self.column_names.clone(),
             prepared_query_fast_path: self.prepared_query_fast_path.clone(),
             may_observe_change_tracking: self.may_observe_change_tracking,
-            deep_stack_reserve: self.deep_stack_reserve,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
             conn: self.conn,
@@ -13484,10 +13315,6 @@ struct TriggerDef {
     dqs_quoted_body_spans: Vec<DqsQuotedSpanList>,
     temporary: bool,
     create_sql: String,
-    /// The native-stack reserve each firing binds and runs `body` on when a
-    /// body statement nests SELECTs deeply; `None` for any other trigger,
-    /// which fires on the caller's stack (GH#414).
-    body_stack_reserve: Option<(usize, usize)>,
 }
 
 impl TriggerDef {
@@ -13525,11 +13352,6 @@ impl TriggerDef {
         let mut body = stmt.body.clone();
         let (dqs_quoted_when_spans, dqs_quoted_body_spans) =
             Self::collect_dqs_quoted_spans(when_clause.as_mut(), &mut body, &create_sql);
-        let body_stack_reserve = select_nesting_stack::deep_trigger_body_stack_reserve(
-            &body,
-            VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-            VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-        );
         Self {
             name: stmt.name.name.clone(),
             table_name: stmt.table.clone(),
@@ -13544,17 +13366,6 @@ impl TriggerDef {
             dqs_quoted_body_spans,
             temporary: stmt.temporary,
             create_sql,
-            body_stack_reserve,
-        }
-    }
-
-    /// Runs `run`, which binds or checks this trigger's body, on
-    /// [`Self::body_stack_reserve`] when the body nests SELECTs deeply:
-    /// binding clones and rewrites each body statement recursively.
-    fn with_body_stack_reserve<R>(&self, run: impl FnOnce() -> R) -> R {
-        match self.body_stack_reserve {
-            Some((red_zone, segment)) => run_with_native_stack_reserve(red_zone, segment, run),
-            None => run(),
         }
     }
 
@@ -17633,51 +17444,7 @@ impl Drop for FallbackStatementGuard<'_> {
 struct FallbackStatementFuture<'a, T> {
     conn: &'a Connection,
     statement_id: Option<u64>,
-    /// `(red zone, segment)` to poll with (`run_with_native_stack_reserve`),
-    /// or `None` to poll on the caller's stack as it is.
-    native_stack_reserve: Option<(usize, usize)>,
     inner: Pin<Box<dyn Future<Output = T> + 'a>>,
-}
-
-impl<T> FallbackStatementFuture<'_, T> {
-    const fn with_native_stack_reserve(mut self, reserve_native_stack: bool) -> Self {
-        self.native_stack_reserve = if reserve_native_stack {
-            Some((
-                VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-                VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-            ))
-        } else {
-            None
-        };
-        self
-    }
-
-    /// [`Self::with_native_stack_reserve`] sized for `statement`: a
-    /// statement of any kind that nests SELECTs deeply (directly or through
-    /// the stored views it reads) polls with a red zone that grows with its
-    /// nesting (see `select_nesting_stack`), even when
-    /// `reserve_native_stack` is false. A shallower one polls with the plain
-    /// reserve when `reserve_native_stack` is true and on the caller's stack
-    /// otherwise.
-    fn with_statement_native_stack_reserve(
-        self,
-        reserve_native_stack: bool,
-        statement: &Statement,
-    ) -> Self {
-        let deep_stack_reserve = self.conn.deep_statement_stack_reserve(statement);
-        self.with_native_stack_reserve(reserve_native_stack)
-            .with_deep_stack_reserve(deep_stack_reserve)
-    }
-
-    /// Polls with `deep_stack_reserve`, the reserve sized for a statement
-    /// that nests SELECTs deeply (`Connection::deep_statement_stack_reserve`),
-    /// when there is one; `None` keeps the reserve chosen so far.
-    fn with_deep_stack_reserve(mut self, deep_stack_reserve: Option<(usize, usize)>) -> Self {
-        if deep_stack_reserve.is_some() {
-            self.native_stack_reserve = deep_stack_reserve;
-        }
-        self
-    }
 }
 
 impl<T> Future for FallbackStatementFuture<'_, T> {
@@ -17696,11 +17463,7 @@ impl<T> Future for FallbackStatementFuture<'_, T> {
             slot: &this.conn.fallback_statement_id,
             previous,
         };
-        if let Some((red_zone, segment)) = this.native_stack_reserve {
-            run_with_native_stack_reserve(red_zone, segment, || this.inner.as_mut().poll(cx))
-        } else {
-            this.inner.as_mut().poll(cx)
-        }
+        this.inner.as_mut().poll(cx)
     }
 }
 
@@ -21397,7 +21160,7 @@ impl Connection {
             if PagerBackend::database_file_is_read_only(&path, &bootstrap_cx) {
                 // Like stock, an unwritable existing database opens read-only
                 // (writes fail with SQLITE_READONLY) instead of failing the open.
-                return Self::open_read_only_fallback_with_env(path, env).await;
+                return Box::pin(Self::open_read_only_fallback_with_env(path, env)).await;
             }
             let (companion_ro, shm_existed) = PagerBackend::probe_wal_companions(&path, &bootstrap_cx);
             known_shm_absent = !shm_existed;
@@ -21407,7 +21170,8 @@ impl Connection {
                 // sidecar is unwritable, without downgrading rollback files
                 // that merely sit beside a stray read-only sidecar.
                 let mut conn =
-                    Self::open_read_only_fallback_with_env(path.clone(), env.clone()).await?;
+                    Box::pin(Self::open_read_only_fallback_with_env(path.clone(), env.clone()))
+                        .await?;
                 if conn
                     .pragma_state
                     .borrow()
@@ -21416,13 +21180,13 @@ impl Connection {
                 {
                     return Ok(conn);
                 }
-                conn.close_best_effort_in_place().await;
+                Box::pin(conn.close_best_effort_in_place()).await;
             }
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         if let Some((key_envelope_path, locked_page_size)) = detect_locked_encrypted_database(&path)
         {
-            return retry_busy_connection_bootstrap(&bootstrap_cx, || async {
+            return Box::pin(retry_busy_connection_bootstrap(&bootstrap_cx, || async {
                 let pager = PagerBackend::open_locked_with_page_buffer_max(
                     &path,
                     &bootstrap_cx,
@@ -21432,19 +21196,19 @@ impl Connection {
                     false,
                 )
                 .await?;
-                Self::open_with_env_and_pager_impl(
+                Box::pin(Self::open_with_env_and_pager_impl(
                     path.clone(),
                     env.clone(),
                     pager,
                     false,
                     Some((key_envelope_path.clone(), false)),
                     known_shm_absent,
-                )
+                ))
                 .await
-            })
+            }))
             .await;
         }
-        retry_busy_connection_bootstrap(&bootstrap_cx, || async {
+        Box::pin(retry_busy_connection_bootstrap(&bootstrap_cx, || async {
             let pager = PagerBackend::open_with_requested_page_size_and_page_buffer_max(
                 &path,
                 &bootstrap_cx,
@@ -21454,16 +21218,16 @@ impl Connection {
                 env.memory_vfs_config(),
             )
             .await?;
-            Self::open_with_env_and_pager_impl(
+            Box::pin(Self::open_with_env_and_pager_impl(
                 path.clone(),
                 env.clone(),
                 pager,
                 storage_was_empty,
                 None,
                 known_shm_absent,
-            )
+            ))
             .await
-        })
+        }))
         .await
     }
 
@@ -21522,7 +21286,15 @@ impl Connection {
         pager: PagerBackend,
         storage_was_empty: bool,
     ) -> Result<Self> {
-        Self::open_with_env_and_pager_impl(path, env, pager, storage_was_empty, None, false).await
+        Box::pin(Self::open_with_env_and_pager_impl(
+            path,
+            env,
+            pager,
+            storage_was_empty,
+            None,
+            false,
+        ))
+        .await
     }
 
     async fn open_with_env_and_pager_impl(
@@ -31231,10 +31003,10 @@ impl Connection {
 
     fn parse_sql_expr_for_abort_analysis(sql: &str) -> Option<Expr> {
         let select_sql = format!("SELECT ({sql})");
-        let Statement::Select(select) = parse_single_statement(&select_sql).ok()? else {
+        let Statement::Select(mut select) = parse_single_statement(&select_sql).ok()? else {
             return None;
         };
-        let SelectCore::Select { mut columns, .. } = select.body.select else {
+        let SelectCore::Select { columns, .. } = &mut select.body.select else {
             return None;
         };
         match columns.pop()? {
@@ -32734,7 +32506,6 @@ impl Connection {
         FallbackStatementFuture {
             conn: self,
             statement_id: None,
-            native_stack_reserve: None,
             inner,
         }
     }
@@ -34610,6 +34381,18 @@ impl Connection {
             .unwrap_or(&self.root_cx)
             .checkpoint()
             .map_err(|_| FrankenError::Abort)
+    }
+
+    pub(super) fn checkpoint_now(&self) -> Result<()> {
+        self.check_operation_cancellation()
+    }
+
+    pub(super) fn checkpoint_bounded_work(&self, step: &mut usize) -> Result<()> {
+        *step = step.wrapping_add(1);
+        if (*step & 63) == 0 {
+            self.check_operation_cancellation()?;
+        }
+        Ok(())
     }
 
     /// Derive a per-operation capability context from this connection's root.
@@ -38113,7 +37896,7 @@ impl Connection {
         let _replay = self.txn_replay_enter_neutral();
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
-        with_statement_stack_reserve(Box::pin(self.prepare_after_background_status(sql))).await
+        Box::pin(self.prepare_after_background_status(sql)).await
     }
 
     async fn prepare_after_background_status(&self, sql: &str) -> Result<PreparedStatement<'_>> {
@@ -38259,30 +38042,8 @@ impl Connection {
         } else {
             Some(self.cached_parse_single(original_sql)?)
         };
-        // Preparing rewrites, validates, clones and prints the statement, and
-        // each of those recurses through every SELECT it nests, so the rest
-        // of the preparation polls with a native-stack reserve sized from the
-        // parsed statement and the views it reads (see
-        // `select_nesting_stack`). The parse itself is iterative. Executing
-        // the prepared statement recurses the same way, so it keeps the
-        // reserve for its executions.
         let first_parse = self.parse_for_prepare(sql);
-        let deep_stack_reserve = first_parse
-            .as_ref()
-            .ok()
-            .and_then(|statement| self.deep_statement_stack_reserve(statement));
-        let (red_zone, segment) = deep_stack_reserve.unwrap_or((
-            VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-            VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-        ));
-        let mut prepared = StackReservedFuture {
-            future: Box::pin(self.prepare_parsed(sql, original_sql, name_source, first_parse)),
-            red_zone,
-            segment,
-        }
-        .await?;
-        prepared.deep_stack_reserve = deep_stack_reserve;
-        Ok(prepared)
+        Box::pin(self.prepare_parsed(sql, original_sql, name_source, first_parse)).await
     }
 
     /// Parse `sql` for [`Self::prepare_uncached`], through the parse cache.
@@ -41900,9 +41661,7 @@ impl Connection {
             if let Statement::Select(select) = statements[0].as_ref() {
                 self.validate_select_aggregate_window_misuse(select)?;
             }
-            let prepared =
-                with_statement_stack_reserve(Box::pin(self.prepare_after_background_status(sql)))
-                    .await?;
+            let prepared = Box::pin(self.prepare_after_background_status(sql)).await?;
             // A peer's DDL can land between this prepare and the execution's
             // schema refresh; re-prepare like `PreparedStatement::execute` and
             // stock's sqlite3_exec instead of surfacing SchemaChanged.
@@ -43041,7 +42800,6 @@ impl Connection {
                 )
             }
         }))
-        .with_deep_stack_reserve(stmt.deep_stack_reserve)
     }
 
     /// bd-nnnd8: step a prepared schema or control statement. It runs from the
@@ -43418,8 +43176,6 @@ impl Connection {
             self.note_connection_statement_execution_count(1);
             Ok(rows)
         }))
-        .with_native_stack_reserve(stmt.dml_dispatch.is_none())
-        .with_deep_stack_reserve(stmt.deep_stack_reserve)
         .await
     }
 
@@ -43576,8 +43332,6 @@ impl Connection {
                 (Err(err), Some(_)) => Err(err),
             }
         }))
-        .with_native_stack_reserve(stmt.dml_dispatch.is_none())
-        .with_deep_stack_reserve(stmt.deep_stack_reserve)
         .await
     }
 
@@ -43845,8 +43599,6 @@ impl Connection {
             }
             row_result
         }))
-        .with_native_stack_reserve(stmt.dml_dispatch.is_none())
-        .with_deep_stack_reserve(stmt.deep_stack_reserve)
         .await
     }
 
@@ -53924,23 +53676,6 @@ impl Connection {
         statement: &'a Statement,
         params: Option<&'a [SqliteValue]>,
     ) -> FallbackStatementFuture<'a, Result<Vec<Row>>> {
-        // bd-5haia / bd-5iud6: every SELECT execution (top-level or nested via
-        // view flattening/materialization, scalar/EXISTS/IN subqueries, derived
-        // tables, CTEs, or compound arms) polls with at least
-        // VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES of native stack so nested
-        // SELECT re-entry never overflows the caller's thread stack. A
-        // statement of any kind that nests SELECTs deeply, directly or
-        // through the views it reads, polls with more, sized for its nesting,
-        // since cloning, validating and compiling it recurse through every
-        // SELECT below it (see `select_nesting_stack`). Shallow trigger and
-        // FK-cascade DML (`INSERT`/`UPDATE`/`DELETE`) keep
-        // `reserve_native_stack = false` so GH#414's
-        // `ensure_native_stack_headroom` measures real per-level native stack
-        // consumption on the caller's thread.
-        let reserve_native_stack = matches!(
-            statement,
-            Statement::Select(_) | Statement::CreateView(_)
-        );
         self.with_fallback_statement(Box::pin(async move {
             // bd-q4o7z: a statement a replay may not re-run ends the
             // transaction's replay record.
@@ -54173,7 +53908,6 @@ impl Connection {
             }
             result
         }))
-        .with_statement_native_stack_reserve(reserve_native_stack, statement)
     }
 
     /// One attempt of a statement. Awaited inline (through `lean_future`) by
@@ -55702,6 +55436,14 @@ impl Connection {
                         .await?;
                     return boxed_future(|| self.execute_with_materialized_views(select, params))
                         .await;
+                }
+                if select_has_nested_from_subquery(select) {
+                    self.admit_select_mem_fallback(cx, "derived_table_materialization")
+                        .await?;
+                    return boxed_future(|| {
+                        self.execute_with_materialized_derived_tables(select, params)
+                    })
+                    .await;
                 }
                 if let Some(rows) =
                     boxed_future(|| self.maybe_execute_attached_select(select, params)).await?
@@ -65251,7 +64993,6 @@ impl Connection {
             may_observe_change_tracking: false,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
-            deep_stack_reserve: None,
             conn: self,
         })
     }
@@ -65577,7 +65318,6 @@ impl Connection {
             may_observe_change_tracking,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
-            deep_stack_reserve: None,
             conn: self,
         })
     }
@@ -65626,7 +65366,6 @@ impl Connection {
             may_observe_change_tracking,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
-            deep_stack_reserve: None,
             conn: self,
         })
     }
@@ -65772,8 +65511,7 @@ impl Connection {
                     may_observe_change_tracking,
                     reprepared: RefCell::new(None),
                     reprepare_generation: Cell::new(0),
-                    deep_stack_reserve: None,
-                    conn: self,
+                            conn: self,
                 })
             }
             Statement::Select(select) => {
@@ -65842,8 +65580,7 @@ impl Connection {
                     may_observe_change_tracking,
                     reprepared: RefCell::new(None),
                     reprepare_generation: Cell::new(0),
-                    deep_stack_reserve: None,
-                    conn: self,
+                            conn: self,
                 })
             }
             Statement::Insert(insert) => {
@@ -65954,8 +65691,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
-                        deep_stack_reserve: None,
-                        conn: self,
+                                    conn: self,
                     })
                 } else {
                     // Attached-target or complex INSERT statements must stay on
@@ -65985,8 +65721,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
-                        deep_stack_reserve: None,
-                        conn: self,
+                                    conn: self,
                     })
                 }
             }
@@ -66043,8 +65778,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
-                        deep_stack_reserve: None,
-                        conn: self,
+                                    conn: self,
                     })
                 } else {
                     Ok(PreparedStatement {
@@ -66071,8 +65805,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
-                        deep_stack_reserve: None,
-                        conn: self,
+                                    conn: self,
                     })
                 }
             }
@@ -66129,8 +65862,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
-                        deep_stack_reserve: None,
-                        conn: self,
+                                    conn: self,
                     })
                 } else {
                     Ok(PreparedStatement {
@@ -66157,8 +65889,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
-                        deep_stack_reserve: None,
-                        conn: self,
+                                    conn: self,
                     })
                 }
             }
@@ -66184,8 +65915,7 @@ impl Connection {
                 may_observe_change_tracking,
                 reprepared: RefCell::new(None),
                 reprepare_generation: Cell::new(0),
-                deep_stack_reserve: None,
-                conn: self,
+                    conn: self,
             }),
             // Schema and control statements never reach here (bd-nnnd8,
             // `prepare_schema_statement`); EXPLAIN runs through `query`.
@@ -70504,7 +70234,7 @@ impl Connection {
         match statement {
             Statement::Select(select) => {
                 // bd-u01ku: stock's cursor budget at a CTE expansion.
-                Self::validate_cte_cursor_budget(select)?;
+                self.validate_cte_cursor_budget_with_cx(select)?;
                 self.ensure_referenced_vtabs_available(select)?;
                 SelectRelationResolver::new(self).validate_select(select)?;
                 // bd-hexz0: stock 3.54.1 (`sqlite3SelectCheckOnClauses`)
@@ -70518,7 +70248,7 @@ impl Connection {
             Statement::Insert(insert) => {
                 if let InsertSource::Select(select) = &insert.source {
                     let scoped_select = insert_source_select_for_validation(insert, select);
-                    Self::validate_cte_cursor_budget(&scoped_select)?;
+                    self.validate_cte_cursor_budget_with_cx(&scoped_select)?;
                     SelectRelationResolver::new(self).validate_select(&scoped_select)?;
                     self.validate_select_table_function_forward_refs(&scoped_select, &[])?;
                     self.validate_join_term_limits(&scoped_select)?;
@@ -70561,7 +70291,7 @@ impl Connection {
                     {
                         return Ok(());
                     }
-                    Self::validate_cte_cursor_budget(select)?;
+                    self.validate_cte_cursor_budget_with_cx(select)?;
                     SelectRelationResolver::new(self).validate_select(select)?;
                     self.validate_select_table_function_forward_refs(select, &[])?;
                     self.validate_join_term_limits(select)?;
@@ -71666,6 +71396,15 @@ impl Connection {
     /// produces several). The widths are empty when that core is a VALUES
     /// list.
     fn select_result_column_names_with_widths(
+        &self,
+        select: &SelectStatement,
+        outer_ctes: &[&[fsqlite_ast::Cte]],
+        active_ctes: &mut Vec<usize>,
+    ) -> (Vec<String>, Vec<usize>) {
+        self.select_result_column_names_with_widths_iter(select, outer_ctes, active_ctes)
+    }
+
+    fn select_result_column_names_with_widths_direct(
         &self,
         select: &SelectStatement,
         outer_ctes: &[&[fsqlite_ast::Cte]],
@@ -73689,9 +73428,12 @@ impl Connection {
                     })
                     .unwrap_or_else(|_| vec![name.name.clone()]),
             },
-            TableOrSubquery::Subquery { query, .. } => Self::deduplicate_relation_column_names(
-                self.select_result_column_names(query, visible_ctes, active_ctes),
-            ),
+            TableOrSubquery::Subquery { query, .. } => {
+                let raw = lookup_warmed_select_column_names(query).unwrap_or_else(|| {
+                    self.select_result_column_names(query, visible_ctes, active_ctes)
+                });
+                Self::deduplicate_relation_column_names(raw)
+            }
             TableOrSubquery::TableFunction { name, .. } => self
                 .table_function_visible_column_names(name)
                 .unwrap_or_else(|| vec![name.clone()]),
@@ -73915,6 +73657,9 @@ impl Connection {
             return Some(columns);
         }
         let index = self.view_index_for_scope(relation_name, scope)?;
+        if let Some(cached) = lookup_warmed_view_column_names(self, index) {
+            return Some(cached);
+        }
         let views = self.views.borrow();
         let view = views.get(index)?;
         if !view.columns.is_empty() {
@@ -73940,7 +73685,7 @@ impl Connection {
         self.resolve_view_query_dqs(&dqs_quoted_spans, &create_sql, &mut query, None);
         let _view_sql = self.enter_source_sql(create_sql);
         Some(Self::deduplicate_relation_column_names(
-            with_view_expansion_stack(|| self.select_result_column_names(&query, &[], active_ctes)),
+            self.select_result_column_names(&query, &[], active_ctes),
         ))
     }
 
@@ -73972,6 +73717,9 @@ impl Connection {
         if !cte.columns.is_empty() {
             return Self::deduplicate_relation_column_names(cte.columns.clone());
         }
+        if let Some(cached) = lookup_warmed_cte_column_names(cte) {
+            return cached;
+        }
         // An inner WITH can declare the same name as a different CTE on the stack.
         let definition = std::ptr::from_ref(cte).addr();
         if active_ctes.contains(&definition) {
@@ -73985,11 +73733,9 @@ impl Connection {
         }
 
         active_ctes.push(definition);
-        // bd-6tmuj: a chain of CTEs recurses here once per level.
-        let column_names =
-            Self::deduplicate_relation_column_names(with_view_expansion_stack(|| {
-                self.select_result_column_names(&cte.query, visible_ctes, active_ctes)
-            }));
+        let column_names = Self::deduplicate_relation_column_names(
+            self.select_result_column_names(&cte.query, visible_ctes, active_ctes),
+        );
         active_ctes.pop();
         if column_names.is_empty() {
             vec!["_c0".to_owned()]
@@ -100527,9 +100273,7 @@ impl Connection {
                 return Ok(());
             }
         }
-        trigger.with_body_stack_reserve(|| {
-            self.validate_trigger_relations(trigger, recursive_triggers, compiled)
-        })?;
+        self.validate_trigger_relations(trigger, recursive_triggers, compiled)?;
         if !trigger.temporary {
             let mut checks = self.trigger_relation_checks.borrow_mut();
             if checks.schema_generation != schema_generation {
@@ -100642,8 +100386,8 @@ impl Connection {
                     Rc::clone(&column_view_state),
                 ),
             };
-            let validation = with_view_expansion_stack(|| {
-                self.with_fallback_function_registry(|| {
+            let validation = self
+                .with_fallback_function_registry(|| {
                     resolver.validate_select(rewritten.as_ref())
                 })
                 .and_then(|()| {
@@ -100662,8 +100406,7 @@ impl Connection {
                         SelectColumnReferenceResolver::with_view_state(self, column_view_state)
                             .validate_select(&query)
                     })
-                })
-            });
+                });
             if let Err(err) = validation {
                 return Err(FrankenError::FunctionError(format!(
                     "error in view {}{context}: {err}",
@@ -101696,17 +101439,7 @@ impl Connection {
             )
             .await
         };
-        match trigger.body_stack_reserve {
-            Some((red_zone, segment)) => {
-                StackReservedFuture {
-                    future: Box::pin(run),
-                    red_zone,
-                    segment,
-                }
-                .await
-            }
-            None => run.await,
-        }
+        run.await
     }
 
     async fn execute_bound_trigger_statement(
@@ -102825,88 +102558,13 @@ impl Connection {
         }
     }
 
-    fn rewrite_materialized_view_source(
-        &self,
-        source: &mut TableOrSubquery,
-        materialized_by_view: &mut HashMap<usize, String>,
-        referenced: &mut Vec<usize>,
-        next_name: &mut usize,
-    ) {
-        match source {
-            TableOrSubquery::Table { name, alias, .. } => {
-                let Some(view_index) = self.local_view_index_for_relation(name) else {
-                    return;
-                };
-                let materialized_name = materialized_by_view
-                    .entry(view_index)
-                    .or_insert_with(|| self.unused_materialized_view_name(next_name))
-                    .clone();
-                if !referenced.contains(&view_index) {
-                    referenced.push(view_index);
-                }
-                if alias.is_none() {
-                    *alias = Some(name.name.clone());
-                }
-                *name = QualifiedName::bare(materialized_name);
-            }
-            TableOrSubquery::ParenJoin(from) => {
-                self.rewrite_materialized_view_source(
-                    &mut from.source,
-                    materialized_by_view,
-                    referenced,
-                    next_name,
-                );
-                for join in &mut from.joins {
-                    self.rewrite_materialized_view_source(
-                        &mut join.table,
-                        materialized_by_view,
-                        referenced,
-                        next_name,
-                    );
-                }
-            }
-            TableOrSubquery::Subquery { .. } | TableOrSubquery::TableFunction { .. } => {}
-        }
-    }
-
-    /// Point every FROM/JOIN view source of `select` (all compound arms) at
-    /// that view's statement-wide materialized table, allocating a table name
-    /// in `materialized_by_view` the first time a view is seen. Returns the
-    /// distinct views the rewritten sources read, in source order.
     fn rewrite_materialized_view_sources(
         &self,
         select: &mut SelectStatement,
         materialized_by_view: &mut HashMap<usize, String>,
         next_name: &mut usize,
     ) -> Vec<usize> {
-        let mut referenced = Vec::new();
-        let mut rewrite_core = |core: &mut SelectCore| {
-            let SelectCore::Select {
-                from: Some(from), ..
-            } = core
-            else {
-                return;
-            };
-            self.rewrite_materialized_view_source(
-                &mut from.source,
-                materialized_by_view,
-                &mut referenced,
-                next_name,
-            );
-            for join in &mut from.joins {
-                self.rewrite_materialized_view_source(
-                    &mut join.table,
-                    materialized_by_view,
-                    &mut referenced,
-                    next_name,
-                );
-            }
-        };
-        rewrite_core(&mut select.body.select);
-        for (_, core) in &mut select.body.compounds {
-            rewrite_core(core);
-        }
-        referenced
+        self.rewrite_materialized_view_sources_iter(select, materialized_by_view, next_name)
     }
 
     /// bd-5haia: plan, without recursion, every view a SELECT needs
@@ -102973,7 +102631,9 @@ impl Connection {
                 depth: 1,
             })
             .collect();
+        let mut work_steps = 0_usize;
         while let Some(visit) = stack.pop() {
+            self.checkpoint_bounded_work(&mut work_steps)?;
             match visit {
                 Visit::Enter { view_index, depth } => {
                     let view = view_defs.get(view_index).ok_or_else(|| {
@@ -103008,26 +102668,21 @@ impl Connection {
                         &mut query,
                         None,
                     );
-                    let dependencies =
-                        if query.with.is_none() && extract_temporal_clause(&query).is_none() {
-                            // bd-at0bx binds `schema.table.column` against the
-                            // FROM item of that database. Once a view source
-                            // is renamed to its materialized table (a TEMP
-                            // table), `main.v.c` no longer finds `main.v`, so
-                            // bind first, as executing the original body does.
-                            if let Some(Statement::Select(bound)) = self
+                    let dependencies = if extract_temporal_clause(&query).is_none() {
+                        if query.with.is_none()
+                            && let Some(Statement::Select(bound)) = self
                                 .bind_schema_qualified_columns(&Statement::Select(query.clone()))?
-                            {
-                                query = bound;
-                            }
-                            self.rewrite_materialized_view_sources(
-                                &mut query,
-                                &mut materialized_by_view,
-                                &mut next_name,
-                            )
-                        } else {
-                            Vec::new()
-                        };
+                        {
+                            query = bound;
+                        }
+                        self.rewrite_materialized_view_sources(
+                            &mut query,
+                            &mut materialized_by_view,
+                            &mut next_name,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     planned.insert(view_index, false);
                     stack.push(Visit::Exit {
                         view_index,
@@ -104381,6 +104036,7 @@ impl Connection {
                     },
                 ) in plan.into_iter().enumerate()
                 {
+                    self.checkpoint_now()?;
                     let view = view_defs.get(view_index).ok_or_else(|| {
                         FrankenError::internal(format!(
                             "view index {view_index} not found in definitions"
@@ -121564,147 +121220,8 @@ impl Connection {
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
     ) -> Result<Vec<Row>> {
-        // Preserve per-row reuse within this statement without allowing an
-        // allocator-reused list address to alias a prior statement's cache.
-        self.precomputed_in_sets.borrow_mut().clear();
-        let original_order_by = select.order_by.clone();
-        let bound = bind_placeholders_in_select_for_fallback(select, params)?;
-        let select = &bound;
-        let params = None;
-        validate_fromless_projection_shape(select)?;
-        let resolved_where_clause = match &select.body.select {
-            SelectCore::Select {
-                columns,
-                where_clause: Some(predicate),
-                ..
-            } => Some(self.resolve_fromless_aliases(predicate, columns, false, "WHERE")?),
-            SelectCore::Select {
-                where_clause: None, ..
-            }
-            | SelectCore::Values(_) => None,
-        };
-        if !self.in_trigger_program()
-            && resolved_where_clause
-                .as_ref()
-                .is_some_and(where_expr_codes_raise)
-        {
-            return Err(FrankenError::FunctionError(
-                fsqlite_vdbe::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
-            ));
-        }
-        let resolved_limit = self.resolve_expression_only_limit(select, params).await?;
-        self.validate_expression_only_order_shape(
-            select,
-            &original_order_by,
-            resolved_limit.is_some_and(|limit| limit.limit == 0),
-        )
-        .await?;
-        if resolved_limit.is_some_and(|limit| limit.limit == 0) {
-            return Ok(Vec::new());
-        }
-        if let SelectCore::Values(value_rows) = &select.body.select {
-            let Some(first_row) = value_rows.first() else {
-                return Err(FrankenError::ParseError {
-                    offset: 0,
-                    detail: "VALUES must include at least one row".to_owned(),
-                });
-            };
-            if first_row.is_empty() {
-                return Err(FrankenError::ParseError {
-                    offset: 0,
-                    detail: "VALUES row must include at least one expression".to_owned(),
-                });
-            }
-
-            let output_width = first_row.len();
-            let empty_row: Vec<SqliteValue> = Vec::new();
-            let empty_col_map: Vec<(String, String, bool)> = Vec::new();
-            let mut rows = Vec::with_capacity(value_rows.len());
-            for value_row in value_rows {
-                if value_row.len() != output_width {
-                    return Err(FrankenError::ParseError {
-                        offset: 0,
-                        detail: "VALUES rows must have matching column counts".to_owned(),
-                    });
-                }
-                let mut values = Vec::with_capacity(value_row.len());
-                for expr in value_row {
-                    values.push(
-                        self.eval_expr_with_subqueries(expr, &empty_row, &empty_col_map, params)
-                            .await?,
-                    );
-                }
-                rows.push(Row { values });
-            }
-
-            self.apply_expression_only_postprocess(
-                &mut rows,
-                select,
-                &original_order_by,
-                resolved_limit,
-            )
-            .await?;
-            return Ok(rows);
-        }
-
-        let SelectCore::Select { columns, .. } = &select.body.select else {
-            return Err(FrankenError::Internal(
-                "execute_expression_only_with_subqueries called on non-SELECT core".to_owned(),
-            ));
-        };
-        let empty_row: Vec<SqliteValue> = Vec::new();
-        let empty_col_map: Vec<(String, String, bool)> = Vec::new();
-        // Route the FROM-less WHERE predicate through the short-circuiting
-        // truth-context evaluator (bd-and-or-short-circuit-dkswh) so a boolean
-        // skeleton such as `1 OR (SELECT ... FROM json_each('bad'))` stops at the
-        // first satisfying operand exactly as stock SQLite does, instead of
-        // eagerly evaluating — and erroring on — the dead arm. This matches the
-        // table-backed WHERE path (execute_join_select), which already filters
-        // through `eval_expr_truthiness`. A row is included only when the
-        // predicate is TRUE; NULL/false exclude it — identical to the prior
-        // `is_sqlite_truthy` result for scalar predicates (the truthiness
-        // evaluator's fall-through arm returns None for NULL, Some(truthy)
-        // otherwise), with short-circuit added only for AND/OR/NOT skeletons.
-        let row_included = match resolved_where_clause.as_ref() {
-            None => true,
-            Some(predicate) => matches!(
-                self.eval_expr_truthiness(predicate, true, &empty_row, &empty_col_map, params)
-                    .await?,
-                Some(true)
-            ),
-        };
-
-        let mut rows = if row_included {
-            let mut values = Vec::with_capacity(columns.len());
-            for col in columns {
-                match col {
-                    ResultColumn::Expr { expr, .. } => {
-                        let val = self
-                            .eval_expr_with_subqueries(expr, &empty_row, &empty_col_map, params)
-                            .await?;
-                        values.push(val);
-                    }
-                    ResultColumn::Star | ResultColumn::TableStar(_) => {
-                        return Err(FrankenError::ParseError {
-                            offset: 0,
-                            detail: "no tables specified".to_owned(),
-                        });
-                    }
-                }
-            }
-            vec![Row { values }]
-        } else {
-            Vec::new()
-        };
-
-        self.apply_expression_only_postprocess(
-            &mut rows,
-            select,
-            &original_order_by,
-            resolved_limit,
-        )
-        .await?;
-        Ok(rows)
+        self.execute_expression_only_with_subqueries_iter(select, params)
+            .await
     }
 
     async fn resolve_expression_only_limit(
@@ -123576,76 +123093,7 @@ impl Connection {
         col_map: &'a [(String, String, bool)],
         params: Option<&'a [SqliteValue]>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<bool>>> + 'a>> {
-        Box::pin(async move {
-            match expr {
-                Expr::BinaryOp { op, .. } if matches!(op, BinaryOp::And | BinaryOp::Or) => {
-                    let mut chain = SmallVec::<[&Expr; 4]>::new();
-                    collect_same_binary_op_operands_small(expr, *op, &mut chain);
-                    debug_assert!(
-                        chain.len() >= 2,
-                        "And/Or BinaryOp must have at least two operands"
-                    );
-                    let is_and = matches!(op, BinaryOp::And);
-                    // bd-0ivvf: a compile-time-constant *absorbing* literal folds
-                    // the whole chain to that constant regardless of its position
-                    // — `X OR <const-true>` = TRUE, `X AND <const-false>` = FALSE.
-                    // Stock SQLite applies this fold even when a discarded operand
-                    // would error, so it must run BEFORE the left-to-right walk
-                    // below (an erroring operand may precede the absorbing
-                    // constant). Only literal constants are recognised, so a
-                    // subquery/column operand is never treated as absorbing.
-                    if chain
-                        .iter()
-                        .any(|operand| expr_is_constant_absorbing_for(operand, is_and))
-                    {
-                        return Ok(Some(!is_and));
-                    }
-                    let mut saw_null = false;
-                    for operand in &chain {
-                        match self
-                            .eval_expr_truthiness(operand, seeking_true, row, col_map, params)
-                            .await?
-                        {
-                            None => {
-                                // NULL is absorbing only when the chain can no
-                                // longer reach the sought outcome.
-                                if is_and == seeking_true {
-                                    return Ok(None);
-                                }
-                                saw_null = true;
-                            }
-                            Some(truthy) => {
-                                if !truthy && is_and {
-                                    return Ok(Some(false));
-                                }
-                                if truthy && !is_and {
-                                    return Ok(Some(true));
-                                }
-                            }
-                        }
-                    }
-                    Ok(if saw_null { None } else { Some(is_and) })
-                }
-                Expr::UnaryOp {
-                    op: UnaryOp::Not,
-                    expr: inner,
-                    ..
-                } => Ok(self
-                    .eval_expr_truthiness(inner, !seeking_true, row, col_map, params)
-                    .await?
-                    .map(|truthy| !truthy)),
-                _ => {
-                    let value = self
-                        .eval_expr_with_subqueries(expr, row, col_map, params)
-                        .await?;
-                    Ok(if value.is_null() {
-                        None
-                    } else {
-                        Some(is_sqlite_truthy(&value))
-                    })
-                }
-            }
-        })
+        Box::pin(self.eval_expr_truthiness_iter(expr, seeking_true, row, col_map, params))
     }
 
     fn eval_expr_with_subqueries<'a>(
@@ -123655,1353 +123103,7 @@ impl Connection {
         col_map: &'a [(String, String, bool)],
         params: Option<&'a [SqliteValue]>,
     ) -> Pin<Box<dyn Future<Output = Result<SqliteValue>> + 'a>> {
-        Box::pin(async move {
-            // The fallback's future is tens of KB. Box it so this future,
-            // allocated on every call (once per row per subquery predicate),
-            // stays small (GH#419).
-            let execute_nested_select = async |select: SelectStatement| -> Result<Vec<Row>> {
-                if self.skip_statement_memdb_refresh.get()
-                    && matches!(
-                        &select.body.select,
-                        SelectCore::Select { from: Some(_), .. }
-                    )
-                {
-                    with_select_stack_reserve(
-                        &select,
-                        Box::pin(self.execute_select_via_memdb_fallback(&select, params)),
-                    )
-                    .await
-                } else {
-                    self.execute_statement(&Statement::Select(select), params)
-                        .await
-                }
-            };
-            let key = std::ptr::from_ref(expr) as usize;
-            if matches!(expr, Expr::Subquery(..) | Expr::Exists { .. })
-                && let Some(Some(value)) = self.in_subquery_memo.borrow().last()
-                    .and_then(|scope| scope.values.get(&key))
-            {
-                return Ok(value.clone());
-            }
-            let remember = |value: SqliteValue| {
-                if let Some(slot) = self.in_subquery_memo.borrow_mut().last_mut()
-                    .and_then(|scope| scope.values.get_mut(&key))
-                {
-                    *slot = Some(value.clone());
-                }
-                value
-            };
-            match expr {
-                Expr::Subquery(sub, _) => {
-                    // A scalar subquery must project exactly one column; SQLite
-                    // rejects a multi-column scalar subquery at prepare time rather
-                    // than silently taking the first column (bd-fkwtw). Multiple
-                    // *rows* are tolerated (the first is taken).
-                    let mut sub_clone = sub.as_ref().clone();
-                    self.substitute_outer_refs_for_current_schema(
-                        &mut sub_clone,
-                        row,
-                        col_map,
-                        None,
-                    );
-                    self.validate_select_column_references(&sub_clone)?;
-                    self.validate_scalar_subquery_column_count(&sub_clone)?;
-                    // bd-kef4m: relax the correlated equalities as an EXISTS
-                    // probe's are, past a view or derived table, so the nested
-                    // statement seeks instead of scanning once per outer row.
-                    self.flatten_correlated_probe_source(&mut sub_clone);
-                    self.relax_correlated_exists_equalities_for_seek(&mut sub_clone);
-                    // bd-wp9s1: only the first row is read.
-                    self.limit_probe_to_its_first_row(&mut sub_clone);
-                    // BoundOuterValue display intentionally omits affinity and
-                    // collation metadata, so its SQL text cannot identify a
-                    // reusable program or planner directive. Recompile this
-                    // runtime-bound subquery instead of allowing one outer
-                    // source's metadata to poison another's result.
-                    // bd-8c68u: a parameterized one (a trigger WHEN guard) is
-                    // identified by its text and reuses its program.
-                    let _cache_guard = BoolCellRestoreGuard::new(
-                        &self.bypass_compiled_cache,
-                        !nested_exists_reuses_compiled_program(&sub_clone),
-                    );
-                    let rows = execute_nested_select(sub_clone).await?;
-                    let value = rows
-                        .into_iter()
-                        .next()
-                        .and_then(|r| r.values.into_iter().next())
-                        .unwrap_or(SqliteValue::Null);
-                    Ok(remember(value))
-                }
-                Expr::Exists { subquery, not, .. } => {
-                    // bd-wwqen.2 B2.2: direct MemDB probe for simple correlated
-                    // EXISTS/NOT EXISTS. Avoids clone+substitute+execute per row.
-                    if let Some(probe_result) =
-                        self.try_direct_exists_probe(subquery, *not, row, col_map)
-                    {
-                        return probe_result;
-                    }
-                    // GH#419: the scan probe through a template substituted
-                    // once per query instead of once per outer row.
-                    if let Some(scanned) =
-                        self.try_templated_scan_exists_probe(subquery, row, col_map)
-                    {
-                        let exists = scanned?;
-                        let truth = if *not { !exists } else { exists };
-                        return Ok(SqliteValue::Integer(i64::from(truth)));
-                    }
-                    // Fallback: clone + substitute + execute for complex shapes.
-                    let mut sub_clone = subquery.as_ref().clone();
-                    self.substitute_outer_refs_for_current_schema(
-                        &mut sub_clone,
-                        row,
-                        col_map,
-                        None,
-                    );
-                    strip_exists_subquery_projection(&mut sub_clone);
-                    // GH#419: a plain single-table filter scans MemDB directly
-                    // instead of compiling a fresh nested statement per row.
-                    if let Some(scanned) = self.try_scan_correlated_exists_probe(&sub_clone) {
-                        let exists = scanned?;
-                        let truth = if *not { !exists } else { exists };
-                        return Ok(SqliteValue::Integer(i64::from(truth)));
-                    }
-                    // bd-nd2ju (#377, L3): relax collation/affinity-safe correlated
-                    // equalities (`inner_col = <bound outer value>`) to plain literals
-                    // so the nested statement compiles to an index / PRIMARY KEY seek
-                    // instead of the full scan a bound-outer target otherwise forces —
-                    // the quadratic bulk-ingest half of the trigger-WHEN EXISTS guard.
-                    // bd-kef4m: past a view or derived table, flattened only here so
-                    // the linear scan probe above never takes the flattened table.
-                    self.flatten_correlated_probe_source(&mut sub_clone);
-                    self.relax_correlated_exists_equalities_for_seek(&mut sub_clone);
-                    self.limit_probe_to_its_first_row(&mut sub_clone);
-                    // bd-ry6x7: a parameterized probe (a trigger WHEN guard)
-                    // is identified by its text and reuses its program.
-                    let _cache_guard = BoolCellRestoreGuard::new(
-                        &self.bypass_compiled_cache,
-                        !nested_exists_reuses_compiled_program(&sub_clone),
-                    );
-                    let rows = execute_nested_select(sub_clone).await?;
-                    let exists = !rows.is_empty();
-                    let truth = if *not { !exists } else { exists };
-                    Ok(remember(SqliteValue::Integer(i64::from(truth))))
-                }
-                Expr::Placeholder(placeholder, _) => {
-                    eval_numbered_placeholder_param(placeholder, params)
-                }
-                Expr::BinaryOp {
-                    left, op, right, ..
-                } => {
-                    // IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE
-                    if let Some(expected) = op.truth_test(right) {
-                        let lv = self
-                            .eval_expr_with_subqueries(left, row, col_map, params)
-                            .await?;
-                        return Ok(sqlite_truth_test_result(&lv, expected, *op));
-                    }
-                    if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                        // bd-select-structure-multifacet-hrkoq facet 3: stock SQLite
-                        // folds a constant-integer-zero AND subtree to the literal 0 at
-                        // PARSE time (sqlite3ExprAnd / exprAlwaysFalse), discarding —
-                        // and never evaluating or name-resolving — the other operand.
-                        // The relation/column/structure validators already skip such a
-                        // subtree via expr_folds_to_integer_zero_via_and; mirror that
-                        // fold here so the operand evaluation below
-                        // never executes a dead subquery. `SELECT 0 AND (SELECT 1 FROM
-                        // missing)` and `... AND 0` then return 0 instead of surfacing
-                        // the dead relation's NoSuchTable. Only an exact integer 0
-                        // folds (FALSE / 0.0 / (0 COLLATE ...) / +0 stay live), and the
-                        // predicate recurses through And only, so an OR expr never folds.
-                        if expr_folds_to_integer_zero_via_and(expr) {
-                            return Ok(SqliteValue::Integer(0));
-                        }
-                        // Preserve the binary tree: in (S OR x) OR y, y can
-                        // skip the entire left child, including x. An explicit
-                        // stack keeps a long chain off the async call stack.
-                        let has_subqueries = expr_has_subquery_or_in_table(expr);
-                        let mut pending = Vec::new();
-                        let mut next = expr;
-                        'descend: loop {
-                            while let Expr::BinaryOp { left, op: node, right, .. } = next
-                                && node == op
-                            {
-                                let (first, second) = if has_subqueries {
-                                    boolean_operand_order(left, right)
-                                } else {
-                                    (left.as_ref(), right.as_ref())
-                                };
-                                pending.push((second, None));
-                                next = first;
-                            }
-                            let mut value = self
-                                .eval_expr_with_subqueries(next, row, col_map, params)
-                                .await?;
-                            while let Some((second, first)) = pending.pop() {
-                                if let Some(first) = first {
-                                    value = eval_binary_op(&first, *op, &value);
-                                } else if has_subqueries
-                                    && let Some(decided) = decided_boolean_value(*op, &value, second)
-                                {
-                                    value = decided;
-                                } else {
-                                    pending.push((second, Some(value)));
-                                    next = second;
-                                    continue 'descend;
-                                }
-                            }
-                            return Ok(value);
-                        }
-                    }
-                    // bd-2fong red 2: eval_join_binary_op derives operand
-                    // metadata from the static exprs, and its connection-less
-                    // lookup maps Expr::Subquery to BLOB affinity — losing the
-                    // donor SQLite applies ((SELECT CAST(1 AS INTEGER)) = '1'
-                    // is 1, not 0). Materialize subquery operands into
-                    // BoundOuterValue (value + donor affinity/collation) via
-                    // the same helper the IN-operand path uses, so the
-                    // comparison sees the donor. Vector subqueries stay legal
-                    // exactly when the opposite operand is a row value or
-                    // another subquery.
-                    // bd-rl7i9 (b): a RowValue operand whose ELEMENT is a subquery
-                    // (e.g. `(1,(SELECT 2)) = (1,2)`) also needs inlining — neither
-                    // operand is a top-level Subquery, so without this it falls to
-                    // the scalar arm and hits eval_join_expr's missing RowValue arm.
-                    // `inline_in_comparison_operand` already recurses into RowValue
-                    // fields, materializing each subquery element.
-                    let left_row_value_subquery = expr_is_row_value_with_subquery_element(left);
-                    let right_row_value_subquery = expr_is_row_value_with_subquery_element(right);
-                    let subquery_operand = matches!(left.as_ref(), Expr::Subquery(..))
-                        || matches!(right.as_ref(), Expr::Subquery(..))
-                        || left_row_value_subquery
-                        || right_row_value_subquery;
-                    if subquery_operand {
-                        let allow_vector_left =
-                            matches!(right.as_ref(), Expr::RowValue(..) | Expr::Subquery(..));
-                        let allow_vector_right =
-                            matches!(left.as_ref(), Expr::RowValue(..) | Expr::Subquery(..));
-                        let left_materialized;
-                        let left_ref: &Expr = if matches!(left.as_ref(), Expr::Subquery(..))
-                            || left_row_value_subquery
-                        {
-                            left_materialized = self
-                                .inline_in_comparison_operand(
-                                    left,
-                                    row,
-                                    col_map,
-                                    None,
-                                    allow_vector_left,
-                                    params,
-                                )
-                                .await?;
-                            &left_materialized
-                        } else {
-                            left
-                        };
-                        let right_materialized;
-                        let right_ref: &Expr = if matches!(right.as_ref(), Expr::Subquery(..))
-                            || right_row_value_subquery
-                        {
-                            right_materialized = self
-                                .inline_in_comparison_operand(
-                                    right,
-                                    row,
-                                    col_map,
-                                    None,
-                                    allow_vector_right,
-                                    params,
-                                )
-                                .await?;
-                            &right_materialized
-                        } else {
-                            right
-                        };
-                        // bd-t7oeo: a materialized VECTOR operand (a multi-column
-                        // subquery inlined to `RowValue([BoundOuterValue, …])`, or
-                        // a literal `(a, b)` on the other side) makes this a
-                        // row-value comparison. Evaluating the RowValue as a scalar
-                        // below hits eval_join_expr's missing RowValue arm
-                        // (NotImplemented); compare element-wise instead. The
-                        // RowValue elements are already BoundOuterValue/literals,
-                        // so the synchronous element evaluator suffices.
-                        if matches!(
-                            op,
-                            BinaryOp::Eq
-                                | BinaryOp::Ne
-                                | BinaryOp::Lt
-                                | BinaryOp::Le
-                                | BinaryOp::Gt
-                                | BinaryOp::Ge
-                                // bd-rl7i9 (c): NULL-safe IS / IS NOT over row
-                                // values, e.g. `(SELECT 1,2) IS (1,2)`.
-                                | BinaryOp::Is
-                                | BinaryOp::IsNot
-                        ) && (matches!(left_ref, Expr::RowValue(..))
-                            || matches!(right_ref, Expr::RowValue(..)))
-                        {
-                            return eval_join_row_value_comparison(
-                                left_ref, *op, right_ref, row, col_map,
-                            );
-                        }
-                        let l = self
-                            .eval_expr_with_subqueries(left_ref, row, col_map, params)
-                            .await?;
-                        let r = self
-                            .eval_expr_with_subqueries(right_ref, row, col_map, params)
-                            .await?;
-                        return Ok(eval_join_binary_op(
-                            left_ref, &l, *op, right_ref, &r, col_map,
-                        ));
-                    }
-                    // GH#450: a row-value comparison with no subquery in either
-                    // operand, e.g. `SELECT 1 WHERE (1,2) = (1,2)`, skips the
-                    // branch above. Evaluating each `RowValue` as a scalar below
-                    // reaches eval_join_expr's missing RowValue arm
-                    // (NotImplemented), so compare element-wise here, exactly as
-                    // the synchronous evaluator does (bd-t7oeo). Neither operand
-                    // holds a subquery at any depth
-                    // (`expr_is_row_value_with_subquery_element` is false for
-                    // both), so the synchronous element evaluator suffices. It
-                    // cannot see bind parameters: a `?` element still raises its
-                    // explicit unsupported-expression error instead of a value.
-                    if (matches!(left.as_ref(), Expr::RowValue(..))
-                        || matches!(right.as_ref(), Expr::RowValue(..)))
-                        && matches!(
-                            op,
-                            BinaryOp::Eq
-                                | BinaryOp::Ne
-                                | BinaryOp::Lt
-                                | BinaryOp::Le
-                                | BinaryOp::Gt
-                                | BinaryOp::Ge
-                                | BinaryOp::Is
-                                | BinaryOp::IsNot
-                        )
-                    {
-                        return eval_join_row_value_comparison(left, *op, right, row, col_map);
-                    }
-                    let l = self
-                        .eval_expr_with_subqueries(left, row, col_map, params)
-                        .await?;
-                    let r = self
-                        .eval_expr_with_subqueries(right, row, col_map, params)
-                        .await?;
-                    Ok(eval_join_binary_op(left, &l, *op, right, &r, col_map))
-                }
-                Expr::UnaryOp { op, expr: e, .. } => {
-                    if let Some(value) = op.fold_literal_negation(e) {
-                        return Ok(value);
-                    }
-                    let val = self
-                        .eval_expr_with_subqueries(e, row, col_map, params)
-                        .await?;
-                    match op {
-                        UnaryOp::Negate => Ok(val.sql_negate()),
-                        UnaryOp::Plus => Ok(val),
-                        UnaryOp::Not => {
-                            if val.is_null() {
-                                Ok(SqliteValue::Null)
-                            } else {
-                                Ok(SqliteValue::Integer(i64::from(!is_sqlite_truthy(&val))))
-                            }
-                        }
-                        UnaryOp::BitNot => {
-                            if val.is_null() {
-                                Ok(SqliteValue::Null)
-                            } else {
-                                Ok(SqliteValue::Integer(!val.to_integer()))
-                            }
-                        }
-                    }
-                }
-                Expr::IsNull { expr: e, not, .. } => {
-                    let val = self
-                        .eval_expr_with_subqueries(e, row, col_map, params)
-                        .await?;
-                    let result = if *not { !val.is_null() } else { val.is_null() };
-                    Ok(SqliteValue::Integer(i64::from(result)))
-                }
-                Expr::Case {
-                    operand,
-                    whens,
-                    else_expr,
-                    ..
-                } => {
-                    let base = if let Some(operand) = operand.as_deref() {
-                        // A scalar subquery donates its result affinity to
-                        // simple CASE, including through COLLATE. Materialize
-                        // only that operand shape: structurally inlining other
-                        // expressions would eagerly visit nested CASE arms.
-                        let operand =
-                            if matches!(strip_collate_wrappers(operand), Expr::Subquery(..)) {
-                                Cow::Owned(
-                                    self.inline_in_comparison_operand(
-                                        operand, row, col_map, None, false, params,
-                                    )
-                                    .await?,
-                                )
-                            } else {
-                                Cow::Borrowed(operand)
-                            };
-                        let value = self
-                            .eval_expr_with_subqueries(&operand, row, col_map, params)
-                            .await?;
-                        Some((operand, value))
-                    } else {
-                        None
-                    };
-                    for (when_expr, then_expr) in whens {
-                        let matched = if let Some((operand_expr, b)) = base.as_ref() {
-                            // Simple `CASE operand WHEN value`: the WHEN is a value
-                            // compared against the operand (NOT a truth context), so
-                            // evaluate it eagerly.
-                            let when_expr = if matches!(
-                                strip_collate_wrappers(when_expr),
-                                Expr::Subquery(..)
-                            ) {
-                                Cow::Owned(
-                                    self.inline_in_comparison_operand(
-                                        when_expr, row, col_map, None, false, params,
-                                    )
-                                    .await?,
-                                )
-                            } else {
-                                Cow::Borrowed(when_expr)
-                            };
-                            let when_val = self
-                                .eval_expr_with_subqueries(&when_expr, row, col_map, params)
-                                .await?;
-                            !b.is_null()
-                                && !when_val.is_null()
-                                && compare_join_expr_values(
-                                    operand_expr,
-                                    b,
-                                    &when_expr,
-                                    &when_val,
-                                    col_map,
-                                ) == std::cmp::Ordering::Equal
-                        } else {
-                            // bd-lryih: searched `CASE WHEN <cond>` is a TRUTH context,
-                            // so short-circuit AND/OR left-to-right through
-                            // eval_expr_truthiness instead of eager-evaluating both
-                            // operands — `WHEN 1 OR E` must take the branch without ever
-                            // evaluating an erroring `E` (the FROM-less/interpreter path;
-                            // VDBE codegen's emit_searched_case_when_condition already
-                            // does this). A NULL condition is not-true and falls through,
-                            // matching stock's three-valued CASE.
-                            self.eval_expr_truthiness(when_expr, true, row, col_map, params)
-                                .await?
-                                == Some(true)
-                        };
-                        if matched {
-                            return self
-                                .eval_expr_with_subqueries(then_expr, row, col_map, params)
-                                .await;
-                        }
-                    }
-                    if let Some(el) = else_expr {
-                        self.eval_expr_with_subqueries(el, row, col_map, params)
-                            .await
-                    } else {
-                        Ok(SqliteValue::Null)
-                    }
-                }
-                Expr::FunctionCall { name, args, .. } => {
-                    let application_kind =
-                        self.application_function_kind(name, aggregate_args_len_for_lookup(args));
-                    // bd-6potf, bd-iypxw: a builtin coalesce / ifnull evaluates an
-                    // argument only when it reaches it, as stock codes it
-                    // (INLINEFUNC_coalesce): an argument past the first non-NULL
-                    // one neither raises its error or RAISE nor costs its
-                    // evaluation. The result carries the chosen argument's JSON
-                    // subtype (see `record_inline_coalesce_subtype`).
-                    if application_kind.is_none()
-                        && let FunctionArgs::List(exprs) = args
-                        && is_inline_coalesce_call(name, exprs.len())
-                    {
-                        for e in exprs {
-                            LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(0));
-                            let value = self
-                                .eval_expr_with_subqueries(e, row, col_map, params)
-                                .await?;
-                            if !value.is_null() {
-                                record_inline_coalesce_subtype(evaluated_arg_json_subtype(e));
-                                return Ok(value);
-                            }
-                        }
-                        record_inline_coalesce_subtype(0);
-                        return Ok(SqliteValue::Null);
-                    }
-                    if application_kind.is_none() {
-                        if let Some(result) = try_eval_fts5_aux_function(name, args, row, col_map) {
-                            return result;
-                        }
-                        if fts5_aux_function_requires_context(name, args, row, col_map) {
-                            return Err(FrankenError::function_error(format!(
-                                "unable to use function {name} in the requested context",
-                            )));
-                        }
-                    }
-                    let mut arg_subtypes = SmallVec::<[u32; 4]>::new();
-                    let arg_vals: Vec<SqliteValue> = match args {
-                        FunctionArgs::Star => vec![],
-                        FunctionArgs::List(exprs) => {
-                            let mut vals = Vec::with_capacity(exprs.len());
-                            for e in exprs {
-                                LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(0));
-                                vals.push(
-                                    self.eval_expr_with_subqueries(e, row, col_map, params)
-                                        .await?,
-                                );
-                                arg_subtypes.push(evaluated_arg_json_subtype(e));
-                            }
-                            vals
-                        }
-                    };
-                    let resolved = {
-                        let registry = self.func_registry.borrow();
-                        let num_args = i32::try_from(arg_vals.len()).map_err(|_| {
-                            FrankenError::TooManyArguments {
-                                name: name.to_owned(),
-                            }
-                        })?;
-                        registry.resolve_scalar(name, num_args)
-                    };
-                    if let Some(resolved) = resolved {
-                        let collation = if resolved.consumes_argument_collation() {
-                            let collation_name = function_argument_collation(args, col_map);
-                            collation_name
-                                .as_deref()
-                                .map(|collation_name| {
-                                    self.collation_registry
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .find(collation_name)
-                                        .ok_or_else(|| {
-                                            FrankenError::function_error(format!(
-                                                "no such collation sequence: {collation_name}"
-                                            ))
-                                        })
-                                })
-                                .transpose()?
-                        } else {
-                            None
-                        };
-                        invoke_resolved_scalar(
-                            name,
-                            &resolved,
-                            &arg_vals,
-                            &arg_subtypes,
-                            collation.as_deref(),
-                        )
-                    } else {
-                        Ok(eval_scalar_fn(name, &arg_vals))
-                    }
-                }
-                Expr::Between {
-                    expr: e,
-                    low,
-                    high,
-                    not,
-                    ..
-                } => {
-                    let val = self
-                        .eval_expr_with_subqueries(e, row, col_map, params)
-                        .await?;
-                    let lo = self
-                        .eval_expr_with_subqueries(low, row, col_map, params)
-                        .await?;
-                    let hi = self
-                        .eval_expr_with_subqueries(high, row, col_map, params)
-                        .await?;
-                    // Three-valued BETWEEN: `x BETWEEN y AND z` ≡ `x >= y AND x <= z`.
-                    // NULL propagates per comparison, then through AND.
-                    // Crucially, `FALSE AND NULL = FALSE` (short-circuit), so
-                    // `5 BETWEEN 10 AND NULL` is FALSE, not NULL.
-                    let ge_low = if val.is_null() || lo.is_null() {
-                        None
-                    } else {
-                        Some(
-                            compare_join_expr_values(e, &val, low, &lo, col_map)
-                                != std::cmp::Ordering::Less,
-                        )
-                    };
-                    let le_high = if val.is_null() || hi.is_null() {
-                        None
-                    } else {
-                        Some(
-                            compare_join_expr_values(e, &val, high, &hi, col_map)
-                                != std::cmp::Ordering::Greater,
-                        )
-                    };
-                    match (ge_low, le_high) {
-                        (Some(false), _) | (_, Some(false)) => {
-                            Ok(SqliteValue::Integer(i64::from(*not)))
-                        }
-                        (Some(true), Some(true)) => Ok(SqliteValue::Integer(i64::from(!*not))),
-                        _ => Ok(SqliteValue::Null),
-                    }
-                }
-                Expr::In {
-                    expr: e, set, not, ..
-                } => {
-                    let normalized_set = normalize_bare_singleton_in_subquery(set);
-                    let set = normalized_set.as_ref();
-                    if matches!(set, InSet::List(values) if values.is_empty()) {
-                        return Ok(SqliteValue::Integer(i64::from(*not)));
-                    }
-                    if let InSet::List(values) = set {
-                        self.validate_in_list_early_row_misuse(e, values)?;
-                    }
-                    let bound_lhs_subquery = if let Expr::Subquery(select, _) = e.as_ref() {
-                        let mut bound = select.as_ref().clone();
-                        self.substitute_outer_refs_for_current_schema(
-                            &mut bound, row, col_map, None,
-                        );
-                        self.validate_select_column_references(&bound)?;
-                        Some(bound)
-                    } else {
-                        None
-                    };
-                    let lhs_width = self.in_lhs_column_count(e);
-                    if lhs_width > 1 {
-                        if let InSet::List(values) = set {
-                            validate_vector_in_list_arity(lhs_width, values)?;
-                        }
-                        let materialized_list;
-                        let list_exprs = if let InSet::List(list) = set {
-                            list.as_slice()
-                        } else {
-                            let (subquery, rows) = match set {
-                                InSet::Subquery(subquery) => {
-                                    let mut sub_clone = subquery.as_ref().clone();
-                                    self.substitute_outer_refs_for_current_schema(
-                                        &mut sub_clone,
-                                        row,
-                                        col_map,
-                                        None,
-                                    );
-                                    let donor_subquery = sub_clone.clone();
-                                    self.validate_select_column_references(&donor_subquery)?;
-                                    self.validate_in_subquery_column_count(e, &donor_subquery)?;
-                                    let _cache_guard = BoolCellRestoreGuard::new(
-                                        &self.bypass_compiled_cache,
-                                        true,
-                                    );
-                                    let rows = execute_nested_select(sub_clone).await?;
-                                    (donor_subquery, rows)
-                                }
-                                InSet::Table(name) => {
-                                    let subquery = in_table_name_to_select_statement(name);
-                                    self.validate_select_column_references(&subquery)?;
-                                    self.validate_in_subquery_column_count(e, &subquery)?;
-                                    let rows = execute_nested_select(subquery.clone()).await?;
-                                    (subquery, rows)
-                                }
-                                InSet::List(_) => unreachable!(),
-                            };
-                            materialized_list =
-                                self.materialize_in_subquery_rows(e, &subquery, rows)?;
-                            materialized_list.as_slice()
-                        };
-                        // SQLite materializes every vector RHS tuple before
-                        // evaluating the LHS. This both fixes observable UDF
-                        // order and prevents a matching/unequal early field
-                        // from suppressing later RHS side effects.
-                        let mut rhs_rows = Vec::with_capacity(list_exprs.len());
-                        for list_item in list_exprs {
-                            let rhs_exprs = match list_item {
-                                Expr::RowValue(values, _) => values.as_slice(),
-                                other => std::slice::from_ref(other),
-                            };
-                            let mut rhs = Vec::with_capacity(rhs_exprs.len());
-                            for rhs_expr in rhs_exprs {
-                                rhs.push(
-                                    self.eval_expr_with_subqueries(rhs_expr, row, col_map, params)
-                                        .await?,
-                                );
-                            }
-                            rhs_rows.push(rhs);
-                        }
-
-                        let (lhs_exprs, lhs) = match e.as_ref() {
-                            Expr::RowValue(lhs_exprs, _) => {
-                                let mut lhs = Vec::with_capacity(lhs_exprs.len());
-                                for lhs_expr in lhs_exprs {
-                                    lhs.push(
-                                        self.eval_expr_with_subqueries(
-                                            lhs_expr, row, col_map, params,
-                                        )
-                                        .await?,
-                                    );
-                                }
-                                (lhs_exprs.clone(), lhs)
-                            }
-                            Expr::Subquery(select, _) => {
-                                let bound_select = bound_lhs_subquery
-                                    .clone()
-                                    .unwrap_or_else(|| select.as_ref().clone());
-                                let donor_select = bound_select.clone();
-                                let rows = {
-                                    let _cache_guard = BoolCellRestoreGuard::new(
-                                        &self.bypass_compiled_cache,
-                                        true,
-                                    );
-                                    execute_nested_select(bound_select).await?
-                                };
-                                let lhs = rows.into_iter().next().map_or_else(
-                                    || vec![SqliteValue::Null; lhs_width],
-                                    |row| row.values,
-                                );
-                                if lhs.len() != lhs_width {
-                                    return Err(FrankenError::FunctionError(format!(
-                                        "sub-select returns {} columns - expected {lhs_width}",
-                                        lhs.len()
-                                    )));
-                                }
-
-                                let donor_metadata =
-                                    self.resolve_in_rhs_donor_metadata(&donor_select);
-                                let schemas = self.schema.borrow().clone();
-                                let explicit_collations = self
-                                    .in_rhs_donor_explicit_collations_for_connection(
-                                        &donor_select,
-                                        &schemas,
-                                    );
-                                let lhs_exprs = lhs
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(index, value)| {
-                                        let mut expr = Expr::BoundOuterValue {
-                                            value: value.clone(),
-                                            collation: donor_metadata
-                                                .columns
-                                                .get(index)
-                                                .and_then(|column| column.collation.clone())
-                                                .map_or(
-                                                    BoundCollation::Unspecified,
-                                                    BoundCollation::Named,
-                                                ),
-                                            affinity: donor_metadata
-                                                .columns
-                                                .get(index)
-                                                .and_then(|column| column.affinity),
-                                            span: Span::ZERO,
-                                        };
-                                        if let Some(collation) =
-                                            explicit_collations.get(index).and_then(Clone::clone)
-                                        {
-                                            expr = Expr::Collate {
-                                                expr: Box::new(expr),
-                                                collation,
-                                                span: Span::ZERO,
-                                            };
-                                        }
-                                        expr
-                                    })
-                                    .collect();
-                                (lhs_exprs, lhs)
-                            }
-                            _ => unreachable!("multi-column IN LHS shape checked above"),
-                        };
-                        let donor_exprs = list_exprs.last().map(|list_item| match list_item {
-                            Expr::RowValue(values, _) => values.as_slice(),
-                            other => std::slice::from_ref(other),
-                        });
-                        let mut saw_null = false;
-                        for (list_item, rhs) in list_exprs.iter().zip(&rhs_rows) {
-                            let rhs_exprs = match list_item {
-                                Expr::RowValue(values, _) => values.as_slice(),
-                                other => std::slice::from_ref(other),
-                            };
-                            debug_assert_eq!(rhs_exprs.len(), lhs.len());
-                            let mut tuple_has_null = false;
-                            let mut tuple_all_equal = true;
-                            for (field_index, (lhs_expr, lhs_value)) in
-                                lhs_exprs.iter().zip(lhs.iter()).enumerate()
-                            {
-                                let rhs_value = &rhs[field_index];
-                                if lhs_value.is_null() || rhs_value.is_null() {
-                                    tuple_has_null = true;
-                                } else if donor_exprs
-                                    .and_then(|donors| donors.get(field_index))
-                                    .is_none_or(|donor_expr| {
-                                        self.compare_vector_in_field_for_current_row(
-                                            lhs_expr, lhs_value, donor_expr, rhs_value, row,
-                                            col_map,
-                                        ) != std::cmp::Ordering::Equal
-                                    })
-                                {
-                                    tuple_all_equal = false;
-                                    break;
-                                }
-                            }
-                            if tuple_all_equal && !tuple_has_null {
-                                return Ok(SqliteValue::Integer(i64::from(!*not)));
-                            }
-                            if tuple_all_equal {
-                                saw_null = true;
-                            }
-                        }
-                        return if saw_null {
-                            Ok(SqliteValue::Null)
-                        } else {
-                            Ok(SqliteValue::Integer(i64::from(*not)))
-                        };
-                    }
-                    // Bind correlated outer references once, then use the
-                    // same substituted SELECT for both donor metadata and
-                    // execution. Inspecting the original AST here loses the
-                    // affinity/collation of a projected outer column.
-                    let bound_in_subquery = if let InSet::Subquery(subquery) = set {
-                        let mut bound = subquery.as_ref().clone();
-                        self.substitute_outer_refs_for_current_schema(
-                            &mut bound, row, col_map, None,
-                        );
-                        Some(bound)
-                    } else {
-                        None
-                    };
-                    let in_set_donor_metadata = match set {
-                        InSet::Subquery(_) => bound_in_subquery
-                            .as_ref()
-                            .map(|subquery| self.resolve_in_rhs_donor_metadata(subquery)),
-                        InSet::Table(name) => Some(self.resolve_in_rhs_donor_metadata(
-                            &in_table_name_to_select_statement(name),
-                        )),
-                        InSet::List(_) => None,
-                    };
-                    // A subquery RHS is fully materialized before SQLite
-                    // evaluates the scalar LHS. Explicit expression lists use
-                    // the opposite, LHS-first order and remain lazy below.
-                    let memo_key = std::ptr::from_ref(expr) as usize;
-                    let materialized_subquery_rows = match set {
-                        InSet::Subquery(_) => {
-                            let subquery = bound_in_subquery
-                                .as_ref()
-                                .expect("subquery binding prepared above");
-                            let cached = self
-                                .in_subquery_memo
-                                .borrow()
-                                .last()
-                                .and_then(|scope| scope.sets.get(&memo_key))
-                                .and_then(Option::as_ref)
-                                .map(|cached| Arc::clone(&cached.rows));
-                            if let Some(rows) = cached {
-                                Some(rows)
-                            } else {
-                                self.validate_select_column_references(subquery)?;
-                                self.validate_in_subquery_column_count(e, subquery)?;
-                                let _cache_guard =
-                                    BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true);
-                                let rows = Arc::new(execute_nested_select(subquery.clone()).await?);
-                                // Nested WHERE polls have restored this frame.
-                                // Insert only into a pre-admitted slot;
-                                // never memoize transient nested AST addresses.
-                                if let Some(slot) = self
-                                    .in_subquery_memo
-                                    .borrow_mut()
-                                    .last_mut()
-                                    .and_then(|scope| scope.sets.get_mut(&memo_key))
-                                {
-                                    *slot = Some(MaterializedInSubquery::new(Arc::clone(&rows)));
-                                }
-                                Some(rows)
-                            }
-                        }
-                        InSet::Table(name) => {
-                            let subquery = in_table_name_to_select_statement(name);
-                            self.validate_select_column_references(&subquery)?;
-                            self.validate_in_subquery_column_count(e, &subquery)?;
-                            let rows = execute_nested_select(subquery.clone()).await?;
-                            Some(Arc::new(rows))
-                        }
-                        InSet::List(_) => None,
-                    };
-                    let val = self
-                        .eval_expr_with_subqueries(e, row, col_map, params)
-                        .await?;
-                    // A NULL left operand is not enough to determine the
-                    // result: `NULL IN (empty-set)` is false (and NOT IN is
-                    // true), while any RHS row makes the comparison unknown.
-                    // Evaluate the RHS so emptiness and runtime effects remain
-                    // observable before applying three-valued logic.
-                    let lhs_is_null = val.is_null();
-                    let mut found = false;
-                    let mut saw_null = false;
-
-                    // A plain left column defines BINARY before the right
-                    // side's declared collation is consulted (bd-gmrcg).
-                    // Resolve through the active JoinEvalCollationContext so
-                    // alias-qualified columns (`x.b`), CTE/subquery/view
-                    // columns, and USING projections keep their declared
-                    // collation rather than failing schema-name matching
-                    // (bd-5m2jf).
-                    let (left_explicit_collation, left_effective_collation) = {
-                        let explicit = operand_explicit_collation(e).map(str::to_owned);
-                        let defining = if current_join_eval_collation_context_ptr() != 0 {
-                            join_expr_defining_collation(e, col_map)
-                        } else {
-                            let schema = self.schema.borrow();
-                            resolve_operand_defining_collation(e, &schema)
-                        };
-                        (explicit, defining)
-                    };
-                    let subquery_collation = {
-                        let schema = self.schema.borrow().clone();
-                        let (right_explicit, right_effective) = match set {
-                            InSet::Subquery(_) => {
-                                let subquery = bound_in_subquery
-                                    .as_ref()
-                                    .expect("subquery binding prepared above");
-                                (
-                                    self.in_rhs_donor_explicit_collations_for_connection(
-                                        subquery, &schema,
-                                    )
-                                    .into_iter()
-                                    .next()
-                                    .flatten(),
-                                    in_set_donor_metadata
-                                        .as_ref()
-                                        .and_then(|metadata| metadata.columns.first())
-                                        .and_then(|column| column.collation.clone()),
-                                )
-                            }
-                            InSet::Table(_) => (
-                                None,
-                                in_set_donor_metadata
-                                    .as_ref()
-                                    .and_then(|metadata| metadata.columns.first())
-                                    .and_then(|column| column.collation.clone()),
-                            ),
-                            InSet::List(_) => (None, None),
-                        };
-                        left_explicit_collation
-                            .clone()
-                            .or(right_explicit)
-                            .or_else(|| left_effective_collation.clone())
-                            .or(right_effective)
-                    };
-                    let coll_ref = subquery_collation.as_deref();
-                    let has_non_binary_collation =
-                        coll_ref.is_some_and(|c| !c.eq_ignore_ascii_case("BINARY"));
-                    let (left_affinity, in_comparison_affinity) = {
-                        let left_affinity = self.operand_affinity_for_current_row(e, row, col_map);
-                        let subquery_affinity = match set {
-                            InSet::Subquery(_) | InSet::Table(_) => in_set_donor_metadata
-                                .as_ref()
-                                .expect("IN donor metadata prepared above")
-                                .columns
-                                .first()
-                                .and_then(|column| column.affinity),
-                            InSet::List(_) => None,
-                        };
-                        let comparison = ComparisonAffinity::from_operands(
-                            left_affinity.map_or(ExprAffinity::None, ExprAffinity::Affinity),
-                            subquery_affinity.map_or(ExprAffinity::None, ExprAffinity::Affinity),
-                        );
-                        let affinity = match comparison {
-                            ComparisonAffinity::None | ComparisonAffinity::Blob => None,
-                            ComparisonAffinity::Text => Some(TypeAffinity::Text),
-                            ComparisonAffinity::Numeric
-                            | ComparisonAffinity::Integer
-                            | ComparisonAffinity::Real => Some(TypeAffinity::Numeric),
-                        };
-                        (left_affinity.unwrap_or(TypeAffinity::Blob), affinity)
-                    };
-                    let collation_snapshot = lock_unpoisoned(&self.collation_registry).clone();
-
-                    if matches!(set, InSet::Subquery(_))
-                        && !has_non_binary_collation
-                        && collation_snapshot.uses_builtin_implementation("BINARY")
-                        && let Some(cached) = self
-                            .in_subquery_memo
-                            .borrow_mut()
-                            .last_mut()
-                            .and_then(|scope| scope.sets.get_mut(&memo_key))
-                            .and_then(Option::as_mut)
-                    {
-                        return Ok(cached.probe(
-                            &val,
-                            match in_comparison_affinity {
-                                Some(TypeAffinity::Text) => ExistsProbeMode::Text,
-                                Some(_) => ExistsProbeMode::Numeric,
-                                None => ExistsProbeMode::Raw,
-                            },
-                            *not,
-                        ));
-                    }
-
-                    match set {
-                        InSet::List(list) => {
-                            let singleton_comparison = list.len() == 1 && {
-                                let function_registry = self.func_registry.borrow();
-                                list.first().is_some_and(|list_expr| {
-                                    singleton_in_compares_as_equality(list_expr, &function_registry)
-                                })
-                            };
-                            // bd-wwqen.2 B2.3: Use cached pre-computed HashSet for large
-                            // literal IN lists. Built once on first probe, reused on all
-                            // subsequent rows. Eliminates O(N) HashSet construction per row.
-                            // Skip cache when non-BINARY collation is active (HashSet
-                            // uses binary equality which would miss case-insensitive matches).
-                            if !has_non_binary_collation
-                                && left_affinity == TypeAffinity::Blob
-                                && list.len() > 16
-                                && list.iter().all(|e| matches!(e, Expr::Literal(..)))
-                            {
-                                let cache_key = list.as_ptr() as usize;
-                                let cache = self.precomputed_in_sets.borrow();
-                                if let Some(cached) = cache.get(&cache_key) {
-                                    let rhs_nonempty = cached.has_null || !cached.set.is_empty();
-                                    if lhs_is_null && rhs_nonempty {
-                                        return Ok(SqliteValue::Null);
-                                    }
-                                    let found =
-                                        cached.set.contains(&SqliteValueHashable(val.clone()));
-                                    return if found {
-                                        Ok(SqliteValue::Integer(i64::from(!*not)))
-                                    } else if cached.has_null {
-                                        Ok(SqliteValue::Null)
-                                    } else {
-                                        Ok(SqliteValue::Integer(i64::from(*not)))
-                                    };
-                                }
-                                drop(cache);
-                                let mut set_vals =
-                                    std::collections::HashSet::with_capacity(list.len());
-                                let mut rhs_has_null = false;
-                                for le in list.iter() {
-                                    let lv = self
-                                        .eval_expr_with_subqueries(le, row, col_map, params)
-                                        .await?;
-                                    if lv.is_null() {
-                                        rhs_has_null = true;
-                                        saw_null = true;
-                                    } else {
-                                        if lhs_is_null {
-                                            saw_null = true;
-                                        }
-                                        set_vals.insert(SqliteValueHashable(lv));
-                                    }
-                                }
-                                if !lhs_is_null {
-                                    found = set_vals.contains(&SqliteValueHashable(val.clone()));
-                                }
-                                self.precomputed_in_sets.borrow_mut().insert(
-                                    cache_key,
-                                    PrecomputedInSetCache {
-                                        set: set_vals,
-                                        has_null: rhs_has_null,
-                                    },
-                                );
-                            } else {
-                                for list_expr in list {
-                                    let list_value = self
-                                        .eval_expr_with_subqueries(list_expr, row, col_map, params)
-                                        .await?;
-                                    if list_value.is_null() {
-                                        saw_null = true;
-                                        continue;
-                                    }
-                                    if lhs_is_null {
-                                        saw_null = true;
-                                        continue;
-                                    }
-                                    let list_collation = left_explicit_collation
-                                        .clone()
-                                        .or_else(|| {
-                                            singleton_comparison
-                                                .then(|| {
-                                                    operand_explicit_collation(list_expr)
-                                                        .map(str::to_owned)
-                                                })
-                                                .flatten()
-                                        })
-                                        .or_else(|| left_effective_collation.clone())
-                                        .or_else(|| {
-                                            singleton_comparison
-                                                .then(|| {
-                                                    if current_join_eval_collation_context_ptr()
-                                                        != 0
-                                                    {
-                                                        join_expr_defining_collation(
-                                                            list_expr, col_map,
-                                                        )
-                                                    } else {
-                                                        let schema = self.schema.borrow();
-                                                        resolve_operand_collation(
-                                                            list_expr, &schema,
-                                                        )
-                                                    }
-                                                })
-                                                .flatten()
-                                        });
-                                    // SQLite treats each RHS expression in an
-                                    // explicit IN-list as having no affinity.
-                                    let eq = cmp_values_with_comparison_affinity(
-                                        &val,
-                                        &list_value,
-                                        left_affinity,
-                                        TypeAffinity::Blob,
-                                        list_collation.as_deref(),
-                                        &collation_snapshot,
-                                    ) == std::cmp::Ordering::Equal;
-                                    if eq {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        InSet::Subquery(_) => {
-                            for row in materialized_subquery_rows
-                                .expect("subquery rows materialized before LHS evaluation")
-                                .iter()
-                            {
-                                let candidate =
-                                    row.values.first().unwrap_or(&SqliteValue::Null);
-                                if candidate.is_null() {
-                                    saw_null = true;
-                                    continue;
-                                }
-                                if lhs_is_null {
-                                    saw_null = true;
-                                    continue;
-                                }
-                                let eq = cmp_values_with_affinity(
-                                    &val,
-                                    candidate,
-                                    in_comparison_affinity,
-                                    coll_ref,
-                                    &collation_snapshot,
-                                ) == std::cmp::Ordering::Equal;
-                                if eq {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                        InSet::Table(_) => {
-                            for row in materialized_subquery_rows
-                                .expect("table RHS rows materialized before LHS evaluation")
-                                .iter()
-                            {
-                                let candidate =
-                                    row.values.first().unwrap_or(&SqliteValue::Null);
-                                if candidate.is_null() {
-                                    saw_null = true;
-                                    continue;
-                                }
-                                if lhs_is_null {
-                                    saw_null = true;
-                                    continue;
-                                }
-                                let eq = cmp_values_with_affinity(
-                                    &val,
-                                    candidate,
-                                    in_comparison_affinity,
-                                    coll_ref,
-                                    &collation_snapshot,
-                                ) == std::cmp::Ordering::Equal;
-                                if eq {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    if found {
-                        Ok(SqliteValue::Integer(i64::from(!*not)))
-                    } else if saw_null {
-                        Ok(SqliteValue::Null)
-                    } else {
-                        Ok(SqliteValue::Integer(i64::from(*not)))
-                    }
-                }
-                Expr::Cast {
-                    expr: e, type_name, ..
-                } => {
-                    let val = self
-                        .eval_expr_with_subqueries(e, row, col_map, params)
-                        .await?;
-                    Ok(apply_cast(val, type_name.cast_affinity()))
-                }
-                Expr::Collate { expr: inner, .. } => {
-                    self.eval_expr_with_subqueries(inner, row, col_map, params)
-                        .await
-                }
-                Expr::Raise {
-                    action, message, ..
-                } => {
-                    let msg = match message.as_deref() {
-                        Some(msg_expr) => {
-                            let val = self
-                                .eval_expr_with_subqueries(msg_expr, row, col_map, params)
-                                .await?;
-                            fsqlite_vdbe::raise_message_from_value(&val)
-                        }
-                        None => String::new(),
-                    };
-                    Err(fsqlite_vdbe::raise_error(*action, msg))
-                }
-                Expr::Like {
-                    expr: inner,
-                    pattern,
-                    op,
-                    not,
-                    escape,
-                    ..
-                } => {
-                    let val = self
-                        .eval_expr_with_subqueries(inner, row, col_map, params)
-                        .await?;
-                    let pat = self
-                        .eval_expr_with_subqueries(pattern, row, col_map, params)
-                        .await?;
-                    let escape_value = if let Some(escape_expr) = escape {
-                        Some(
-                            self.eval_expr_with_subqueries(escape_expr, row, col_map, params)
-                                .await?,
-                        )
-                    } else {
-                        None
-                    };
-                    let function_registry = Arc::clone(&self.func_registry.borrow());
-                    if let Some(resolved) = resolve_registered_pattern_operator(
-                        function_registry.as_ref(),
-                        *op,
-                        if escape_value.is_some() { 3 } else { 2 },
-                    ) {
-                        let resolved = resolved?;
-                        let collation = if resolved.scalar.consumes_argument_collation() {
-                            pattern_operator_argument_collation(
-                                pattern,
-                                inner,
-                                escape.as_deref(),
-                                col_map,
-                            )
-                            .map(|collation_name| {
-                                self.collation_registry
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .find(&collation_name)
-                                    .ok_or_else(|| {
-                                        FrankenError::function_error(format!(
-                                            "no such collation sequence: {collation_name}"
-                                        ))
-                                    })
-                            })
-                            .transpose()?
-                        } else {
-                            None
-                        };
-                        return invoke_resolved_pattern_operator(
-                            &resolved,
-                            &pat,
-                            &val,
-                            escape_value.as_ref(),
-                            *not,
-                            collation.as_deref(),
-                        );
-                    }
-                    if val.is_null()
-                        || pat.is_null()
-                        || escape_value.as_ref().is_some_and(SqliteValue::is_null)
-                    {
-                        return Ok(SqliteValue::Null);
-                    }
-                    let source = val.to_text();
-                    let pattern_text = pat.to_text();
-                    let escape_char = escape_value
-                        .as_ref()
-                        .and_then(|value| value.to_text().chars().next());
-                    let matched = match op {
-                        LikeOp::Like => simple_like_match(&pattern_text, &source, escape_char),
-                        LikeOp::Glob => simple_glob_match(&pattern_text, &source),
-                        LikeOp::Match => match_query_with_table_columns(
-                            inner,
-                            &pattern_text,
-                            &source,
-                            row,
-                            col_map,
-                        ),
-                        LikeOp::Regexp => {
-                            return Err(FrankenError::Internal(
-                                "no such function: regexp".to_owned(),
-                            ));
-                        }
-                    };
-                    Ok(SqliteValue::Integer(i64::from(*not != matched)))
-                }
-                Expr::JsonAccess {
-                    expr: inner,
-                    path,
-                    arrow,
-                    ..
-                } => {
-                    let input = self
-                        .eval_expr_with_subqueries(inner, row, col_map, params)
-                        .await?;
-                    let json_path = self
-                        .eval_expr_with_subqueries(path, row, col_map, params)
-                        .await?;
-                    let function_name = match arrow {
-                        JsonArrow::Arrow => "->",
-                        JsonArrow::DoubleArrow => "->>",
-                    };
-                    let resolved = {
-                        let registry = self.func_registry.borrow();
-                        registry.resolve_scalar(function_name, 2).ok_or_else(|| {
-                            registry
-                                .resolve_application_function(function_name, 2)
-                                .filter(|resolution| {
-                                    resolution.kind() != ApplicationFunctionKind::Scalar
-                                })
-                                .map_or_else(
-                                    || {
-                                        FrankenError::Internal(format!(
-                                            "no such function: {function_name}/2"
-                                        ))
-                                    },
-                                    |resolution| {
-                                        FrankenError::function_error(format!(
-                                            "misuse of {} function {function_name}()",
-                                            resolution.kind().label(),
-                                        ))
-                                    },
-                                )
-                        })?
-                    };
-                    let collation = if resolved.consumes_argument_collation() {
-                        join_expr_defining_collation(inner, col_map)
-                            .or_else(|| join_expr_defining_collation(path, col_map))
-                            .map(|collation_name| {
-                                self.collation_registry
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .find(&collation_name)
-                                    .ok_or_else(|| {
-                                        FrankenError::function_error(format!(
-                                            "no such collation sequence: {collation_name}"
-                                        ))
-                                    })
-                            })
-                            .transpose()?
-                    } else {
-                        None
-                    };
-                    invoke_resolved_scalar(
-                        function_name,
-                        &resolved,
-                        &[input, json_path],
-                        &[],
-                        collation.as_deref(),
-                    )
-                }
-                _ => eval_join_expr(expr, row, col_map),
-            }
-        })
+        Box::pin(self.eval_expr_with_subqueries_iter(expr, row, col_map, params))
     }
 
     async fn execute_table_function_rows(
@@ -131369,11 +129471,8 @@ impl Connection {
             };
             if let Some(target_schema) = attached_schema {
                 if select_references_allowed_local_tables(&stripped, &cte_names) {
-                    return with_select_stack_reserve(
-                        &stripped,
-                        Box::pin(self.execute_select_via_memdb_fallback(&stripped, params)),
-                    )
-                    .await;
+                    return Box::pin(self.execute_select_via_memdb_fallback(&stripped, params))
+                        .await;
                 }
                 // T1.5: the stripped query references ONLY the attached
                 // schema (proved by the branch above returning false).
@@ -134242,11 +132341,7 @@ impl Connection {
                     .await
             }
             RecursiveCteArmExecutionPlan::Statement(select) => {
-                with_select_stack_reserve(
-                    select,
-                    Box::pin(self.execute_select_via_memdb_fallback(select, params)),
-                )
-                .await
+                Box::pin(self.execute_select_via_memdb_fallback(select, params)).await
             }
         }
     }
@@ -134502,85 +132597,7 @@ impl Connection {
         select: &SelectStatement,
         outer_ctes: &[fsqlite_ast::Cte],
     ) -> Result<()> {
-        with_view_expansion_stack(|| {
-            let mut visible_ctes = outer_ctes.to_vec();
-            if let Some(with) = &select.with {
-                for cte in &with.ctes {
-                    visible_ctes.push(cte.clone());
-                }
-                for cte in &with.ctes {
-                    self.validate_select_table_function_forward_refs(&cte.query, &visible_ctes)?;
-                }
-            }
-            for core in std::iter::once(&select.body.select)
-                .chain(select.body.compounds.iter().map(|(_, core)| core))
-            {
-                match core {
-                    SelectCore::Select {
-                        columns,
-                        from,
-                        where_clause,
-                        group_by,
-                        having,
-                        windows,
-                        ..
-                    } => {
-                        if let Some(from) = from {
-                            self.validate_from_clause_table_function_forward_refs(
-                                from,
-                                &visible_ctes,
-                            )?;
-                        }
-                        for column in columns {
-                            if let ResultColumn::Expr { expr, .. } = column {
-                                self.validate_expr_table_function_forward_refs(
-                                    expr,
-                                    &visible_ctes,
-                                )?;
-                            }
-                        }
-                        if let Some(expr) = where_clause {
-                            self.validate_expr_table_function_forward_refs(expr, &visible_ctes)?;
-                        }
-                        for expr in group_by {
-                            self.validate_expr_table_function_forward_refs(expr, &visible_ctes)?;
-                        }
-                        if let Some(expr) = having {
-                            self.validate_expr_table_function_forward_refs(expr, &visible_ctes)?;
-                        }
-                        for window in windows {
-                            for expr in &window.spec.partition_by {
-                                self.validate_expr_table_function_forward_refs(
-                                    expr,
-                                    &visible_ctes,
-                                )?;
-                            }
-                            for term in &window.spec.order_by {
-                                self.validate_expr_table_function_forward_refs(
-                                    &term.expr,
-                                    &visible_ctes,
-                                )?;
-                            }
-                        }
-                    }
-                    SelectCore::Values(rows) => {
-                        for expr in rows.iter().flatten() {
-                            self.validate_expr_table_function_forward_refs(expr, &visible_ctes)?;
-                        }
-                    }
-                }
-            }
-            for term in &select.order_by {
-                self.validate_expr_table_function_forward_refs(&term.expr, &visible_ctes)?;
-            }
-            if let Some(limit) = &select.limit {
-                self.validate_expr_table_function_forward_refs(&limit.limit, &visible_ctes)?;
-                if let Some(offset) = &limit.offset {
-                    self.validate_expr_table_function_forward_refs(offset, &visible_ctes)?;
-                }
-            }
-            Ok(())
-        })
+        validate_select_table_function_forward_refs_iter(self, select, outer_ctes)
     }
 
     fn validate_expr_table_function_forward_refs(
@@ -134647,6 +132664,18 @@ impl Connection {
                 self.validate_expr_table_function_forward_refs(expr, visible_ctes)?;
             }
         }
+        self.validate_from_clause_tvf_forward_refs_shallow(from, visible_ctes)
+    }
+
+    pub(super) fn validate_from_clause_tvf_forward_refs_shallow(
+        &self,
+        from: &FromClause,
+        visible_ctes: &[fsqlite_ast::Cte],
+    ) -> Result<()> {
+        let effective = flatten_leading_paren_join_from(from);
+        let sources: Vec<&TableOrSubquery> = std::iter::once(&effective.source)
+            .chain(effective.joins.iter().map(|join| &join.table))
+            .collect();
 
         let is_outer =
             |kind: JoinKind| matches!(kind, JoinKind::Left | JoinKind::Right | JoinKind::Full);
@@ -146190,6 +144219,7 @@ struct CteResultMetadataResolver<'a> {
     schemas: &'a [TableSchema],
     scopes: Vec<&'a [fsqlite_ast::Cte]>,
     cache: HashMap<*const fsqlite_ast::Cte, MaterializedCteResultMetadata>,
+    select_cache: HashMap<*const SelectStatement, MaterializedCteResultMetadata>,
     active: HashSet<*const fsqlite_ast::Cte>,
     recursive_ctes: HashSet<*const fsqlite_ast::Cte>,
     view_cache: Rc<RefCell<HashMap<usize, MaterializedCteResultMetadata>>>,
@@ -146203,6 +144233,7 @@ impl<'a> CteResultMetadataResolver<'a> {
             schemas,
             scopes: Vec::new(),
             cache: HashMap::new(),
+            select_cache: HashMap::new(),
             active: HashSet::new(),
             recursive_ctes: HashSet::new(),
             view_cache: Rc::new(RefCell::new(HashMap::new())),
@@ -146221,6 +144252,7 @@ impl<'a> CteResultMetadataResolver<'a> {
             schemas,
             scopes: Vec::new(),
             cache: HashMap::new(),
+            select_cache: HashMap::new(),
             active: HashSet::new(),
             recursive_ctes: HashSet::new(),
             view_cache,
@@ -146245,110 +144277,30 @@ impl<'a> CteResultMetadataResolver<'a> {
         cte: &'a fsqlite_ast::Cte,
         outer_lookup: Option<&CteFromMetadataLookup>,
     ) -> MaterializedCteResultMetadata {
-        let key = std::ptr::from_ref(cte);
-        // A WITH clause nested inside a correlated scalar subquery may derive
-        // its result affinity from the enclosing SELECT. Cache only the
-        // context-free form; otherwise the first outer scope would poison
-        // later resolutions of the same lexical CTE.
-        if outer_lookup.is_none()
-            && let Some(metadata) = self.cache.get(&key)
-        {
-            return metadata.clone();
-        }
-        if self.recursive_ctes.contains(&key) || !self.active.insert(key) {
-            // Recursive metadata is intentionally outside this resolver's
-            // contract. Preserve shape/name information but expose neither
-            // affinity nor a non-BINARY collation for the cyclic edge.
-            return cte_conservative_result_metadata(cte);
-        }
-
-        // bd-6tmuj: a chain of CTEs recurses here once per level.
-        let mut metadata =
-            with_view_expansion_stack(|| self.resolve_select(&cte.query, outer_lookup));
-        self.active.remove(&key);
-        if !cte.columns.is_empty() {
-            metadata.names = Connection::deduplicate_relation_column_names(cte.columns.clone());
-        } else {
-            metadata.names = Connection::deduplicate_relation_column_names(metadata.names);
-        }
-        metadata.columns.resize(
-            metadata.names.len(),
-            MaterializedResultColumnMetadata::default(),
-        );
-        metadata.columns.truncate(metadata.names.len());
-        if outer_lookup.is_none() {
-            self.cache.insert(key, metadata.clone());
-        }
-        metadata
+        self.resolve_cte_iter(cte, outer_lookup)
     }
 
     fn resolve_view(&self, view_index: usize) -> MaterializedCteResultMetadata {
-        if let Some(metadata) = self.view_cache.borrow().get(&view_index) {
-            return metadata.clone();
-        }
-
-        let Some(view) = self.connection.views.borrow().get(view_index).cloned() else {
-            return MaterializedCteResultMetadata::default();
-        };
-        if !self.active_views.borrow_mut().insert(view_index) {
-            let names = if view.columns.is_empty() {
-                Connection::deduplicate_relation_column_names(infer_select_column_names(
-                    &view.query,
-                ))
-            } else {
-                Connection::deduplicate_relation_column_names(view.columns)
-            };
-            return MaterializedCteResultMetadata {
-                columns: vec![MaterializedResultColumnMetadata::default(); names.len()],
-                names,
-            };
-        }
-
-        let mut query = view.query;
-        if !view.temporary {
-            qualify_persistent_view_relations(&mut query);
-        }
-        self.connection.resolve_view_query_dqs(
-            &view.dqs_quoted_spans,
-            &view.create_sql,
-            &mut query,
-            None,
-        );
-        // A stored view owns a fresh lexical scope. In particular, CTEs from
-        // the statement that references the view must not leak into its body.
-        // Use a short-lived resolver for the cloned query while sharing only
-        // the view cache/cycle state needed by nested views.
-        let mut metadata = {
-            let _view_sql = self.connection.enter_source_sql(Arc::clone(&view.create_sql));
-            with_view_expansion_stack(|| {
-                resolve_select_metadata_with_view_state(
-                    self.connection,
-                    self.schemas,
-                    &query,
-                    Rc::clone(&self.view_cache),
-                    Rc::clone(&self.active_views),
-                )
-            })
-        };
-        if !view.columns.is_empty() {
-            metadata.names = Connection::deduplicate_relation_column_names(view.columns);
-        } else {
-            metadata.names = Connection::deduplicate_relation_column_names(metadata.names);
-        }
-        metadata.columns.resize(
-            metadata.names.len(),
-            MaterializedResultColumnMetadata::default(),
-        );
-        metadata.columns.truncate(metadata.names.len());
-
-        self.active_views.borrow_mut().remove(&view_index);
-        self.view_cache
-            .borrow_mut()
-            .insert(view_index, metadata.clone());
-        metadata
+        self.resolve_view_iter(view_index)
     }
 
     fn resolve_select(
+        &mut self,
+        select: &'a SelectStatement,
+        outer_lookup: Option<&CteFromMetadataLookup>,
+    ) -> MaterializedCteResultMetadata {
+        self.resolve_select_iter(select, outer_lookup)
+    }
+
+    fn resolve_direct_scalar_affinity(
+        &mut self,
+        select: &'a SelectStatement,
+        outer_lookup: Option<&CteFromMetadataLookup>,
+    ) -> Option<TypeAffinity> {
+        self.resolve_direct_scalar_affinity_iter(select, outer_lookup)
+    }
+
+    fn resolve_select_cached(
         &mut self,
         select: &'a SelectStatement,
         outer_lookup: Option<&CteFromMetadataLookup>,
@@ -146397,6 +144349,13 @@ impl<'a> CteResultMetadataResolver<'a> {
     /// VALUES core, its donor row). Keep that selection rule while resolving
     /// the chosen expressions through lexical CTEs and stored views.
     fn resolve_in_rhs_donor(
+        &mut self,
+        select: &'a SelectStatement,
+    ) -> MaterializedCteResultMetadata {
+        self.resolve_in_rhs_donor_iter(select)
+    }
+
+    fn resolve_in_rhs_donor_cached(
         &mut self,
         select: &'a SelectStatement,
     ) -> MaterializedCteResultMetadata {
@@ -147053,93 +145012,7 @@ impl<'a> CteResultMetadataResolver<'a> {
         from_lookup: Option<&CteFromMetadataLookup>,
         outer_lookup: Option<&CteFromMetadataLookup>,
     ) -> CteAffinityTerm {
-        let affinity = match expr {
-            Expr::BoundOuterValue { affinity, .. } => *affinity,
-            Expr::Column(column, _) => cte_lookup_column_metadata(from_lookup, column)
-                .or_else(|| cte_lookup_column_metadata(outer_lookup, column))
-                .and_then(|metadata| metadata.affinity),
-            Expr::Cast { type_name, .. } => Some(type_name.cast_affinity()),
-            Expr::Collate { expr, .. } => {
-                self.resolve_expr_affinity_term(expr, from_lookup, outer_lookup)
-                    .affinity
-            }
-            Expr::Subquery(select, _) => {
-                self.resolve_direct_scalar_affinity(select, from_lookup.or(outer_lookup))
-            }
-            Expr::RowValue(values, _) => values.first().and_then(|value| {
-                self.resolve_expr_affinity_term(value, from_lookup, outer_lookup)
-                    .affinity
-            }),
-            _ => None,
-        };
-        CteAffinityTerm {
-            affinity,
-            possible_types: self.resolve_expr_possible_types(
-                expr,
-                affinity,
-                from_lookup,
-                outer_lookup,
-            ),
-        }
-    }
-
-    fn resolve_expr_possible_types(
-        &mut self,
-        expr: &'a Expr,
-        affinity: Option<TypeAffinity>,
-        from_lookup: Option<&CteFromMetadataLookup>,
-        outer_lookup: Option<&CteFromMetadataLookup>,
-    ) -> u8 {
-        match expr {
-            Expr::Collate { expr, .. }
-            | Expr::UnaryOp {
-                op: UnaryOp::Plus,
-                expr,
-                ..
-            } => {
-                self.resolve_expr_affinity_term(expr, from_lookup, outer_lookup)
-                    .possible_types
-            }
-            Expr::Literal(Literal::Null, _) => 0,
-            Expr::Literal(Literal::String(_), _) => CTE_TYPE_TEXT,
-            Expr::Literal(Literal::Blob(_), _) => CTE_TYPE_BLOB,
-            Expr::Literal(
-                Literal::Integer(_) | Literal::Float(_) | Literal::True | Literal::False,
-                _,
-            ) => CTE_TYPE_NUMERIC,
-            Expr::Literal(
-                Literal::CurrentTime | Literal::CurrentDate | Literal::CurrentTimestamp,
-                _,
-            )
-            | Expr::Placeholder(_, _)
-            | Expr::FunctionCall { .. } => CTE_TYPE_ANY,
-            Expr::BinaryOp {
-                op: BinaryOp::Concat,
-                ..
-            } => CTE_TYPE_TEXT | CTE_TYPE_BLOB,
-            Expr::Case {
-                whens, else_expr, ..
-            } => {
-                let mut possible_types = 0;
-                for (_, value) in whens {
-                    possible_types |= self
-                        .resolve_expr_affinity_term(value, from_lookup, outer_lookup)
-                        .possible_types;
-                }
-                if let Some(value) = else_expr {
-                    possible_types |= self
-                        .resolve_expr_affinity_term(value, from_lookup, outer_lookup)
-                        .possible_types;
-                }
-                possible_types
-            }
-            Expr::BoundOuterValue { .. }
-            | Expr::Column(_, _)
-            | Expr::Cast { .. }
-            | Expr::Subquery(_, _)
-            | Expr::RowValue(_, _) => cte_affinity_possible_types(affinity),
-            _ => CTE_TYPE_NUMERIC,
-        }
+        self.resolve_expr_affinity_term_iter(expr, from_lookup, outer_lookup)
     }
 
     fn resolve_expr_collation(
@@ -147147,69 +145020,7 @@ impl<'a> CteResultMetadataResolver<'a> {
         from_lookup: Option<&CteFromMetadataLookup>,
         outer_lookup: Option<&CteFromMetadataLookup>,
     ) -> CollationCandidate {
-        if let Some(collation) = first_explicit_collation_name(expr) {
-            return CollationCandidate::Named(collation.to_owned());
-        }
-        match expr {
-            Expr::BoundOuterValue { collation, .. } => match collation {
-                BoundCollation::Unspecified => CollationCandidate::Absent,
-                BoundCollation::Binary => CollationCandidate::Named("BINARY".to_owned()),
-                BoundCollation::Named(name) => CollationCandidate::Named(name.clone()),
-            },
-            Expr::Column(column, _) => cte_lookup_column_metadata(from_lookup, column)
-                .or_else(|| cte_lookup_column_metadata(outer_lookup, column))
-                .map_or(CollationCandidate::Absent, |metadata| {
-                    CollationCandidate::Named(
-                        metadata.collation.unwrap_or_else(|| "BINARY".to_owned()),
-                    )
-                }),
-            Expr::Cast { expr, .. }
-            | Expr::UnaryOp {
-                op: UnaryOp::Plus,
-                expr,
-                ..
-            } => Self::resolve_expr_collation(expr, from_lookup, outer_lookup),
-            Expr::RowValue(values, _) => {
-                values.first().map_or(CollationCandidate::Absent, |value| {
-                    Self::resolve_expr_collation(value, from_lookup, outer_lookup)
-                })
-            }
-            // A projected COLLATE inside a direct scalar subquery does not
-            // cross the scalar-expression boundary in SQLite.
-            _ => CollationCandidate::Absent,
-        }
-    }
-
-    fn resolve_direct_scalar_affinity(
-        &mut self,
-        select: &'a SelectStatement,
-        outer_lookup: Option<&CteFromMetadataLookup>,
-    ) -> Option<TypeAffinity> {
-        let scope_depth = self.scopes.len();
-        if let Some(with) = &select.with {
-            self.push_with_scope(with);
-        }
-        let donor_core = select
-            .body
-            .compounds
-            .last()
-            .map_or(&select.body.select, |(_, core)| core);
-        let donor = self.resolve_core(donor_core, outer_lookup);
-        let affinity = match donor_core {
-            SelectCore::Values(values) => values
-                .donor_row_index()
-                .or_else(|| values.rows().len().checked_sub(1))
-                .and_then(|index| donor.affinity_rows.get(index))
-                .and_then(|row| row.first())
-                .and_then(|term| term.affinity),
-            SelectCore::Select { .. } => donor
-                .affinity_rows
-                .first()
-                .and_then(|row| row.first())
-                .and_then(|term| term.affinity),
-        };
-        self.scopes.truncate(scope_depth);
-        affinity
+        Self::resolve_expr_collation_iter(expr, from_lookup, outer_lookup)
     }
 
     fn visible_cte(&self, name: &QualifiedName) -> Option<(usize, &'a fsqlite_ast::Cte)> {
@@ -147244,17 +145055,6 @@ impl<'a> CteResultMetadataResolver<'a> {
         }
         self.scopes.push(&with.ctes);
     }
-}
-
-fn resolve_select_metadata_with_view_state<'a>(
-    connection: &'a Connection,
-    schemas: &'a [TableSchema],
-    select: &'a SelectStatement,
-    view_cache: Rc<RefCell<HashMap<usize, MaterializedCteResultMetadata>>>,
-    active_views: Rc<RefCell<HashSet<usize>>>,
-) -> MaterializedCteResultMetadata {
-    CteResultMetadataResolver::with_view_state(connection, schemas, view_cache, active_views)
-        .resolve_select(select, None)
 }
 
 fn cte_conservative_result_metadata(cte: &fsqlite_ast::Cte) -> MaterializedCteResultMetadata {
@@ -148721,92 +146521,7 @@ fn validate_aggregate_window_misuse(select: &SelectStatement) -> Result<()> {
 /// this before dispatch selection so neither a native VDBE fast path nor a
 /// connection-level fallback can silently ignore an invalid modifier.
 fn validate_function_call_modifiers_in_select(select: &SelectStatement) -> Result<()> {
-    if let Some(with) = &select.with {
-        for cte in &with.ctes {
-            validate_function_call_modifiers_in_select(&cte.query)?;
-        }
-    }
-    validate_function_call_modifiers_in_core(&select.body.select)?;
-    validate_used_window_specs_in_core(&select.body.select)?;
-    for (_, core) in &select.body.compounds {
-        validate_function_call_modifiers_in_core(core)?;
-        validate_used_window_specs_in_core(core)?;
-    }
-    for term in &select.order_by {
-        validate_function_call_modifiers_in_expr(&term.expr)?;
-        validate_used_window_specs_in_expr_for_core(&term.expr, &select.body.select)?;
-    }
-    if let Some(limit) = &select.limit {
-        validate_function_call_modifiers_in_expr(&limit.limit)?;
-        if let Some(offset) = &limit.offset {
-            validate_function_call_modifiers_in_expr(offset)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_function_call_modifiers_in_core(core: &SelectCore) -> Result<()> {
-    match core {
-        SelectCore::Values(rows) => {
-            for expr in rows.iter().flatten() {
-                validate_function_call_modifiers_in_expr(expr)?;
-            }
-        }
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            ..
-        } => {
-            for column in columns {
-                if let ResultColumn::Expr { expr, .. } = column {
-                    validate_function_call_modifiers_in_expr(expr)?;
-                }
-            }
-            if let Some(from) = from {
-                validate_function_call_modifiers_in_from_clause(from)?;
-            }
-            if let Some(where_clause) = where_clause {
-                validate_function_call_modifiers_in_expr(where_clause)?;
-            }
-            for expr in group_by {
-                validate_function_call_modifiers_in_expr(expr)?;
-            }
-            if let Some(having) = having {
-                validate_function_call_modifiers_in_expr(having)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_function_call_modifiers_in_from_clause(from: &FromClause) -> Result<()> {
-    validate_function_call_modifiers_in_source(&from.source)?;
-    for join in &from.joins {
-        validate_function_call_modifiers_in_source(&join.table)?;
-        if let Some(JoinConstraint::On(expr)) = &join.constraint {
-            validate_function_call_modifiers_in_expr(expr)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_function_call_modifiers_in_source(source: &TableOrSubquery) -> Result<()> {
-    match source {
-        TableOrSubquery::Table { .. } => Ok(()),
-        TableOrSubquery::Subquery { query, .. } => {
-            validate_function_call_modifiers_in_select(query)
-        }
-        TableOrSubquery::TableFunction { args, .. } => {
-            for expr in args {
-                validate_function_call_modifiers_in_expr(expr)?;
-            }
-            Ok(())
-        }
-        TableOrSubquery::ParenJoin(from) => validate_function_call_modifiers_in_from_clause(from),
-    }
+    validate_function_call_modifiers_in_select_iter(select)
 }
 
 fn validate_function_call_modifiers_in_window(window: &WindowSpec) -> Result<()> {
@@ -149687,132 +147402,7 @@ fn validate_function_call_header(
 
 #[allow(clippy::too_many_lines)]
 fn validate_function_call_modifiers_in_expr(expr: &Expr) -> Result<()> {
-    match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => Ok(()),
-        Expr::Raise { message, .. } => message
-            .as_deref()
-            .map_or(Ok(()), validate_function_call_modifiers_in_expr),
-        Expr::BinaryOp { left, right, .. } => {
-            validate_function_call_modifiers_in_expr(left)?;
-            validate_function_call_modifiers_in_expr(right)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => validate_function_call_modifiers_in_expr(expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            validate_function_call_modifiers_in_expr(expr)?;
-            validate_function_call_modifiers_in_expr(low)?;
-            validate_function_call_modifiers_in_expr(high)
-        }
-        Expr::In { expr, set, .. } => {
-            if matches!(set, InSet::List(values) if values.is_empty()) {
-                return validate_dead_empty_in_window_modifiers(expr);
-            }
-            validate_function_call_modifiers_in_expr(expr)?;
-            match set {
-                InSet::List(exprs) => {
-                    for expr in exprs {
-                        validate_function_call_modifiers_in_expr(expr)?;
-                    }
-                    Ok(())
-                }
-                InSet::Subquery(subquery) => validate_function_call_modifiers_in_select(subquery),
-                InSet::Table(_) => Ok(()),
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            validate_function_call_modifiers_in_expr(expr)?;
-            validate_function_call_modifiers_in_expr(pattern)?;
-            if let Some(escape) = escape {
-                validate_function_call_modifiers_in_expr(escape)?;
-            }
-            Ok(())
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(operand) = operand {
-                validate_function_call_modifiers_in_expr(operand)?;
-            }
-            for (when_expr, then_expr) in whens {
-                validate_function_call_modifiers_in_expr(when_expr)?;
-                validate_function_call_modifiers_in_expr(then_expr)?;
-            }
-            if let Some(else_expr) = else_expr {
-                validate_function_call_modifiers_in_expr(else_expr)?;
-            }
-            Ok(())
-        }
-        Expr::Subquery(subquery, _) | Expr::Exists { subquery, .. } => {
-            validate_function_call_modifiers_in_select(subquery)
-        }
-        Expr::FunctionCall {
-            name,
-            args,
-            distinct,
-            order_by,
-            filter,
-            over,
-            span,
-            ..
-        } => {
-            // bd-zki6v: SQLite resolves argument 0 before reporting the call's
-            // own unknown-function or wrong-arity error.
-            if let FunctionArgs::List(args) = args
-                && let Some(first) = args.first()
-            {
-                validate_function_call_modifiers_in_expr(first)?;
-            }
-            validate_function_call_header(
-                name,
-                args,
-                *distinct,
-                order_by,
-                filter.as_deref(),
-                over.as_ref(),
-                *span,
-            )?;
-            if let FunctionArgs::List(args) = args {
-                for expr in args.iter().skip(1) {
-                    validate_function_call_modifiers_in_expr(expr)?;
-                }
-            }
-            for term in order_by {
-                validate_function_call_modifiers_in_expr(&term.expr)?;
-            }
-            if let Some(filter) = filter {
-                validate_function_call_modifiers_in_expr(filter)?;
-            }
-            if let Some(window) = over {
-                validate_function_call_modifiers_in_window(window)?;
-            }
-            Ok(())
-        }
-        Expr::JsonAccess { expr, path, .. } => {
-            validate_function_call_modifiers_in_expr(expr)?;
-            validate_function_call_modifiers_in_expr(path)
-        }
-        Expr::RowValue(exprs, _) => {
-            for expr in exprs {
-                validate_function_call_modifiers_in_expr(expr)?;
-            }
-            Ok(())
-        }
-    }
+    validate_function_call_modifiers_in_expr_iter(expr)
 }
 
 /// bd-1zc9p: reject a constant LIMIT/OFFSET value that SQLite's `OP_MustBeInt`
@@ -152983,227 +150573,15 @@ fn qualify_persistent_view_name(name: &mut QualifiedName, scopes: &[HashSet<Stri
 }
 
 fn qualify_persistent_view_select(select: &mut SelectStatement, scopes: &mut Vec<HashSet<String>>) {
-    let scope_depth = scopes.len();
-    if let Some(with) = &mut select.with {
-        // SQLite makes every CTE name in a WITH clause visible to every CTE
-        // body in that clause, including self- and forward references even
-        // when the optional RECURSIVE keyword is omitted. Qualifying a name
-        // before collecting the complete set would turn such a CTE reference
-        // into an unrelated `main.<name>` catalog lookup.
-        scopes.push(
-            with.ctes
-                .iter()
-                .map(|cte| cte.name.to_ascii_lowercase())
-                .collect(),
-        );
-        for cte in &mut with.ctes {
-            qualify_persistent_view_select(&mut cte.query, scopes);
-        }
-    }
-
-    qualify_persistent_view_core(&mut select.body.select, scopes);
-    for (_, core) in &mut select.body.compounds {
-        qualify_persistent_view_core(core, scopes);
-    }
-    for term in &mut select.order_by {
-        qualify_persistent_view_expr(&mut term.expr, scopes);
-    }
-    if let Some(limit) = &mut select.limit {
-        qualify_persistent_view_expr(&mut limit.limit, scopes);
-        if let Some(offset) = &mut limit.offset {
-            qualify_persistent_view_expr(offset, scopes);
-        }
-    }
-    scopes.truncate(scope_depth);
-}
-
-fn qualify_persistent_view_core(core: &mut SelectCore, scopes: &mut Vec<HashSet<String>>) {
-    match core {
-        SelectCore::Values(rows) => {
-            for expr in rows.iter_mut().flatten() {
-                qualify_persistent_view_expr(expr, scopes);
-            }
-        }
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            if let Some(from) = from {
-                qualify_persistent_view_from(from, scopes);
-            }
-            for column in columns {
-                if let ResultColumn::Expr { expr, .. } = column {
-                    qualify_persistent_view_expr(expr, scopes);
-                }
-            }
-            if let Some(predicate) = where_clause {
-                qualify_persistent_view_expr(predicate, scopes);
-            }
-            for expr in group_by {
-                qualify_persistent_view_expr(expr, scopes);
-            }
-            if let Some(predicate) = having {
-                qualify_persistent_view_expr(predicate, scopes);
-            }
-            for definition in windows {
-                qualify_persistent_view_window(&mut definition.spec, scopes);
-            }
-        }
-    }
+    qualify_persistent_view_select_iter(select, scopes);
 }
 
 fn qualify_persistent_view_from(from: &mut FromClause, scopes: &mut Vec<HashSet<String>>) {
-    qualify_persistent_view_source(&mut from.source, scopes);
-    for join in &mut from.joins {
-        qualify_persistent_view_source(&mut join.table, scopes);
-        if let Some(JoinConstraint::On(predicate)) = &mut join.constraint {
-            qualify_persistent_view_expr(predicate, scopes);
-        }
-    }
-}
-
-fn qualify_persistent_view_source(source: &mut TableOrSubquery, scopes: &mut Vec<HashSet<String>>) {
-    match source {
-        TableOrSubquery::Table { name, .. } => qualify_persistent_view_name(name, scopes),
-        TableOrSubquery::Subquery { query, .. } => {
-            qualify_persistent_view_select(query, scopes);
-        }
-        TableOrSubquery::TableFunction { args, .. } => {
-            for arg in args {
-                qualify_persistent_view_expr(arg, scopes);
-            }
-        }
-        TableOrSubquery::ParenJoin(from) => qualify_persistent_view_from(from, scopes),
-    }
+    qualify_persistent_view_from_iter(from, scopes);
 }
 
 fn qualify_persistent_view_expr(expr: &mut Expr, scopes: &mut Vec<HashSet<String>>) {
-    match expr {
-        Expr::Raise { message, .. } => {
-            if let Some(message) = message {
-                qualify_persistent_view_expr(message, scopes);
-            }
-        }
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => {}
-        Expr::BinaryOp { left, right, .. }
-        | Expr::JsonAccess {
-            expr: left,
-            path: right,
-            ..
-        } => {
-            qualify_persistent_view_expr(left, scopes);
-            qualify_persistent_view_expr(right, scopes);
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => qualify_persistent_view_expr(expr, scopes),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            qualify_persistent_view_expr(expr, scopes);
-            qualify_persistent_view_expr(low, scopes);
-            qualify_persistent_view_expr(high, scopes);
-        }
-        Expr::In { expr, set, .. } => {
-            qualify_persistent_view_expr(expr, scopes);
-            match set {
-                InSet::List(values) => {
-                    for value in values {
-                        qualify_persistent_view_expr(value, scopes);
-                    }
-                }
-                InSet::Subquery(query) => qualify_persistent_view_select(query, scopes),
-                InSet::Table(name) => qualify_persistent_view_name(name, scopes),
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            qualify_persistent_view_expr(pattern, scopes);
-            qualify_persistent_view_expr(expr, scopes);
-            if let Some(escape) = escape {
-                qualify_persistent_view_expr(escape, scopes);
-            }
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(operand) = operand {
-                qualify_persistent_view_expr(operand, scopes);
-            }
-            for (condition, value) in whens {
-                qualify_persistent_view_expr(condition, scopes);
-                qualify_persistent_view_expr(value, scopes);
-            }
-            if let Some(else_expr) = else_expr {
-                qualify_persistent_view_expr(else_expr, scopes);
-            }
-        }
-        Expr::Subquery(query, _)
-        | Expr::Exists {
-            subquery: query, ..
-        } => {
-            qualify_persistent_view_select(query, scopes);
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            for term in order_by {
-                qualify_persistent_view_expr(&mut term.expr, scopes);
-            }
-            if let FunctionArgs::List(values) = args {
-                for value in values {
-                    qualify_persistent_view_expr(value, scopes);
-                }
-            }
-            if let Some(window) = over {
-                qualify_persistent_view_window(window, scopes);
-            }
-            if let Some(filter) = filter {
-                qualify_persistent_view_expr(filter, scopes);
-            }
-        }
-        Expr::RowValue(values, _) => {
-            for value in values {
-                qualify_persistent_view_expr(value, scopes);
-            }
-        }
-    }
-}
-
-fn qualify_persistent_view_window(window: &mut WindowSpec, scopes: &mut Vec<HashSet<String>>) {
-    for term in &mut window.order_by {
-        qualify_persistent_view_expr(&mut term.expr, scopes);
-    }
-    for expr in &mut window.partition_by {
-        qualify_persistent_view_expr(expr, scopes);
-    }
-    if let Some(frame) = &mut window.frame {
-        for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
-            if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = bound {
-                qualify_persistent_view_expr(expr, scopes);
-            }
-        }
-    }
+    qualify_persistent_view_expr_iter(expr, scopes);
 }
 
 fn strip_attached_schema_from_insert(
@@ -154974,195 +152352,7 @@ fn table_function_hidden_columns(name: &str) -> &'static [&'static str] {
 }
 
 fn select_may_need_pragma_tvf_rewrite(select: &SelectStatement) -> bool {
-    if select
-        .with
-        .as_ref()
-        .is_some_and(|with| with.ctes.iter().any(|cte| select_may_need_pragma_tvf_rewrite(&cte.query)))
-    {
-        return true;
-    }
-    if select_core_may_need_pragma_tvf_rewrite(&select.body.select)
-        || select
-            .body
-            .compounds
-            .iter()
-            .any(|(_, core)| select_core_may_need_pragma_tvf_rewrite(core))
-        || select
-            .order_by
-            .iter()
-            .any(|term| expr_may_need_pragma_tvf_rewrite(&term.expr))
-    {
-        return true;
-    }
-    select.limit.as_ref().is_some_and(|limit| {
-        expr_may_need_pragma_tvf_rewrite(&limit.limit)
-            || limit
-                .offset
-                .as_ref()
-                .is_some_and(expr_may_need_pragma_tvf_rewrite)
-    })
-}
-
-fn select_core_may_need_pragma_tvf_rewrite(core: &SelectCore) -> bool {
-    match core {
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            from.as_ref().is_some_and(from_may_need_pragma_tvf_rewrite)
-                || columns.iter().any(|col| match col {
-                    ResultColumn::Expr { expr, .. } => expr_may_need_pragma_tvf_rewrite(expr),
-                    ResultColumn::Star | ResultColumn::TableStar(_) => false,
-                })
-                || where_clause
-                    .as_deref()
-                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
-                || group_by.iter().any(expr_may_need_pragma_tvf_rewrite)
-                || having
-                    .as_deref()
-                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
-                || windows.iter().any(|w| window_may_need_pragma_tvf_rewrite(&w.spec))
-        }
-        SelectCore::Values(rows) => rows
-            .iter()
-            .flatten()
-            .any(expr_may_need_pragma_tvf_rewrite),
-    }
-}
-
-fn from_may_need_pragma_tvf_rewrite(from: &FromClause) -> bool {
-    source_may_need_pragma_tvf_rewrite(&from.source)
-        || from.joins.iter().any(|join| {
-            source_may_need_pragma_tvf_rewrite(&join.table)
-                || matches!(
-                    &join.constraint,
-                    Some(JoinConstraint::On(expr)) if expr_may_need_pragma_tvf_rewrite(expr)
-                )
-        })
-}
-
-fn source_may_need_pragma_tvf_rewrite(source: &TableOrSubquery) -> bool {
-    match source {
-        TableOrSubquery::Table { name, .. } => is_eponymous_builtin_table_function(&name.name),
-        TableOrSubquery::TableFunction { name, args, .. } => {
-            args.len() < table_function_hidden_columns(name).len()
-                || args.iter().any(expr_may_need_pragma_tvf_rewrite)
-        }
-        TableOrSubquery::Subquery { query, .. } => select_may_need_pragma_tvf_rewrite(query),
-        TableOrSubquery::ParenJoin(from) => from_may_need_pragma_tvf_rewrite(from),
-    }
-}
-
-fn window_may_need_pragma_tvf_rewrite(window: &WindowSpec) -> bool {
-    window
-        .partition_by
-        .iter()
-        .any(expr_may_need_pragma_tvf_rewrite)
-        || window
-            .order_by
-            .iter()
-            .any(|term| expr_may_need_pragma_tvf_rewrite(&term.expr))
-        || window.frame.as_ref().is_some_and(|frame| {
-            std::iter::once(&frame.start)
-                .chain(frame.end.iter())
-                .any(|bound| {
-                    matches!(
-                        bound,
-                        FrameBound::Preceding(expr) | FrameBound::Following(expr)
-                            if expr_may_need_pragma_tvf_rewrite(expr)
-                    )
-                })
-        })
-}
-
-fn expr_may_need_pragma_tvf_rewrite(expr: &Expr) -> bool {
-    match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => false,
-        Expr::Raise { message, .. } => message
-            .as_deref()
-            .is_some_and(expr_may_need_pragma_tvf_rewrite),
-        Expr::BinaryOp { left, right, .. } => {
-            expr_may_need_pragma_tvf_rewrite(left) || expr_may_need_pragma_tvf_rewrite(right)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => expr_may_need_pragma_tvf_rewrite(expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_may_need_pragma_tvf_rewrite(expr)
-                || expr_may_need_pragma_tvf_rewrite(low)
-                || expr_may_need_pragma_tvf_rewrite(high)
-        }
-        Expr::In { expr, set, .. } => {
-            expr_may_need_pragma_tvf_rewrite(expr)
-                || match set {
-                    InSet::List(values) => values.iter().any(expr_may_need_pragma_tvf_rewrite),
-                    InSet::Subquery(query) => select_may_need_pragma_tvf_rewrite(query),
-                    InSet::Table(_) => false,
-                }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_may_need_pragma_tvf_rewrite(expr)
-                || expr_may_need_pragma_tvf_rewrite(pattern)
-                || escape
-                    .as_deref()
-                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(expr_may_need_pragma_tvf_rewrite)
-                || whens.iter().any(|(w, t)| {
-                    expr_may_need_pragma_tvf_rewrite(w) || expr_may_need_pragma_tvf_rewrite(t)
-                })
-                || else_expr
-                    .as_deref()
-                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
-        }
-        Expr::Subquery(query, _) | Expr::Exists { subquery: query, .. } => {
-            select_may_need_pragma_tvf_rewrite(query)
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            matches!(args, FunctionArgs::List(list) if list.iter().any(expr_may_need_pragma_tvf_rewrite))
-                || order_by
-                    .iter()
-                    .any(|term| expr_may_need_pragma_tvf_rewrite(&term.expr))
-                || filter
-                    .as_deref()
-                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
-                || over.as_ref().is_some_and(window_may_need_pragma_tvf_rewrite)
-        }
-        Expr::JsonAccess { expr, path, .. } => {
-            expr_may_need_pragma_tvf_rewrite(expr) || expr_may_need_pragma_tvf_rewrite(path)
-        }
-        Expr::RowValue(values, _) => values.iter().any(expr_may_need_pragma_tvf_rewrite),
-    }
+    select_may_need_pragma_tvf_rewrite_iter(select)
 }
 
 fn expr_contains_anonymous_placeholder(expr: &Expr) -> bool {
@@ -162080,156 +159270,7 @@ enum ExprLeaf {
 }
 
 fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
-    fn core(core: &SelectCore, leaf: ExprLeaf) -> bool {
-        match core {
-            SelectCore::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                having,
-                windows,
-                ..
-            } => {
-                columns.iter().any(|column| match column {
-                    ResultColumn::Expr { expr: e, .. } => expr(e, leaf),
-                    ResultColumn::Star | ResultColumn::TableStar(_) => false,
-                }) || from.as_ref().is_some_and(|from| from_clause(from, leaf))
-                    || where_clause.as_deref().is_some_and(|e| expr(e, leaf))
-                    || group_by.iter().any(|e| expr(e, leaf))
-                    || having.as_deref().is_some_and(|e| expr(e, leaf))
-                    || windows
-                        .iter()
-                        .any(|window| window_spec(&window.spec, leaf))
-            }
-            SelectCore::Values(rows) => rows.iter().flatten().any(|e| expr(e, leaf)),
-        }
-    }
-    fn from_clause(from: &fsqlite_ast::FromClause, leaf: ExprLeaf) -> bool {
-        source(&from.source, leaf)
-            || from.joins.iter().any(|join| {
-                source(&join.table, leaf)
-                    || matches!(&join.constraint, Some(JoinConstraint::On(e)) if expr(e, leaf))
-            })
-    }
-    fn source(src: &TableOrSubquery, leaf: ExprLeaf) -> bool {
-        match src {
-            TableOrSubquery::Table { .. } => false,
-            TableOrSubquery::Subquery { query, .. } => select_contains_expr_leaf(query, leaf),
-            TableOrSubquery::TableFunction { args, .. } => args.iter().any(|e| expr(e, leaf)),
-            TableOrSubquery::ParenJoin(from) => from_clause(from, leaf),
-        }
-    }
-    fn window_spec(spec: &fsqlite_ast::WindowSpec, leaf: ExprLeaf) -> bool {
-        spec.partition_by.iter().any(|e| expr(e, leaf))
-            || spec
-                .order_by
-                .iter()
-                .any(|ordering| expr(&ordering.expr, leaf))
-            || spec.frame.as_ref().is_some_and(|frame| {
-                frame_bound(&frame.start, leaf)
-                    || frame
-                        .end
-                        .as_ref()
-                        .is_some_and(|bound| frame_bound(bound, leaf))
-            })
-    }
-    fn frame_bound(bound: &fsqlite_ast::FrameBound, leaf: ExprLeaf) -> bool {
-        match bound {
-            fsqlite_ast::FrameBound::Preceding(e) | fsqlite_ast::FrameBound::Following(e) => {
-                expr(e, leaf)
-            }
-            fsqlite_ast::FrameBound::UnboundedPreceding
-            | fsqlite_ast::FrameBound::CurrentRow
-            | fsqlite_ast::FrameBound::UnboundedFollowing => false,
-        }
-    }
-    fn expr(e: &Expr, leaf: ExprLeaf) -> bool {
-        match e {
-            Expr::Placeholder(_, _) => leaf == ExprLeaf::Placeholder,
-            Expr::BoundOuterValue { .. } => leaf == ExprLeaf::BoundOuterValue,
-            Expr::Raise { message, .. } => message.as_deref().is_some_and(|m| expr(m, leaf)),
-            Expr::Literal(_, _) | Expr::Column(_, _) => false,
-            Expr::BinaryOp { left, right, .. } => expr(left, leaf) || expr(right, leaf),
-            Expr::UnaryOp { expr: inner, .. }
-            | Expr::IsNull { expr: inner, .. }
-            | Expr::Cast { expr: inner, .. }
-            | Expr::Collate { expr: inner, .. } => expr(inner, leaf),
-            Expr::Between {
-                expr: inner,
-                low,
-                high,
-                ..
-            } => expr(inner, leaf) || expr(low, leaf) || expr(high, leaf),
-            Expr::In {
-                expr: inner, set, ..
-            } => {
-                expr(inner, leaf)
-                    || match set {
-                        InSet::List(values) => values.iter().any(|e| expr(e, leaf)),
-                        InSet::Subquery(query) => select_contains_expr_leaf(query, leaf),
-                        InSet::Table(_) => false,
-                    }
-            }
-            Expr::Like {
-                expr: inner,
-                pattern,
-                escape,
-                ..
-            } => {
-                expr(inner, leaf)
-                    || expr(pattern, leaf)
-                    || escape.as_deref().is_some_and(|e| expr(e, leaf))
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                operand.as_deref().is_some_and(|e| expr(e, leaf))
-                    || whens
-                        .iter()
-                        .any(|(when, then)| expr(when, leaf) || expr(then, leaf))
-                    || else_expr.as_deref().is_some_and(|e| expr(e, leaf))
-            }
-            Expr::Exists { subquery, .. } => select_contains_expr_leaf(subquery, leaf),
-            Expr::Subquery(query, _) => select_contains_expr_leaf(query, leaf),
-            Expr::FunctionCall {
-                name,
-                args,
-                order_by,
-                filter,
-                over,
-                ..
-            } => {
-                (leaf == ExprLeaf::DmlStateFunction
-                    && matches!(args, FunctionArgs::List(list) if list.is_empty())
-                    && (name.eq_ignore_ascii_case("last_insert_rowid")
-                        || name.eq_ignore_ascii_case("total_changes")
-                        || name.eq_ignore_ascii_case("changes")))
-                    || matches!(args, FunctionArgs::List(list) if list.iter().any(|e| expr(e, leaf)))
-                    || order_by.iter().any(|ordering| expr(&ordering.expr, leaf))
-                    || filter.as_deref().is_some_and(|e| expr(e, leaf))
-                    || over.as_ref().is_some_and(|spec| window_spec(spec, leaf))
-            }
-            Expr::JsonAccess {
-                expr: inner, path, ..
-            } => expr(inner, leaf) || expr(path, leaf),
-            Expr::RowValue(values, _) => values.iter().any(|e| expr(e, leaf)),
-        }
-    }
-    core(&select.body.select, leaf)
-        || select.body.compounds.iter().any(|(_, c)| core(c, leaf))
-        || select.order_by.iter().any(|term| expr(&term.expr, leaf))
-        || select.limit.as_ref().is_some_and(|limit| {
-            expr(&limit.limit, leaf) || limit.offset.as_ref().is_some_and(|e| expr(e, leaf))
-        })
-        || select.with.as_ref().is_some_and(|with| {
-            with.ctes
-                .iter()
-                .any(|cte| select_contains_expr_leaf(&cte.query, leaf))
-        })
+    select_contains_expr_leaf_iter(select, leaf)
 }
 
 /// Returns true when statement-level subquery rewrite can mutate this statement.
@@ -164671,133 +161712,7 @@ fn select_contains_subquery_matching(
     conn: &Connection,
     predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
 ) -> bool {
-    select.with.as_ref().is_some_and(|with| {
-        with.ctes
-            .iter()
-            .any(|cte| select_contains_subquery_matching(&cte.query, conn, predicate))
-    }) || select_core_contains_subquery_matching(&select.body.select, conn, predicate)
-        || select
-            .body
-            .compounds
-            .iter()
-            .any(|(_, core)| select_core_contains_subquery_matching(core, conn, predicate))
-        || select
-            .order_by
-            .iter()
-            .any(|term| expr_contains_subquery_matching_deep(&term.expr, conn, predicate))
-        || select.limit.as_ref().is_some_and(|limit| {
-            expr_contains_subquery_matching_deep(&limit.limit, conn, predicate)
-                || limit.offset.as_ref().is_some_and(|offset| {
-                    expr_contains_subquery_matching_deep(offset, conn, predicate)
-                })
-        })
-}
-
-fn select_core_contains_subquery_matching(
-    core: &SelectCore,
-    conn: &Connection,
-    predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
-) -> bool {
-    match core {
-        SelectCore::Values(rows) => rows
-            .iter()
-            .flatten()
-            .any(|expr| expr_contains_subquery_matching_deep(expr, conn, predicate)),
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            columns.iter().any(|column| {
-                matches!(
-                    column,
-                    ResultColumn::Expr { expr, .. }
-                        if expr_contains_subquery_matching_deep(expr, conn, predicate)
-                )
-            }) || from
-                .as_ref()
-                .is_some_and(|from| from_clause_contains_subquery_matching(from, conn, predicate))
-                || where_clause
-                    .as_deref()
-                    .is_some_and(|expr| expr_contains_subquery_matching_deep(expr, conn, predicate))
-                || group_by
-                    .iter()
-                    .any(|expr| expr_contains_subquery_matching_deep(expr, conn, predicate))
-                || having
-                    .as_deref()
-                    .is_some_and(|expr| expr_contains_subquery_matching_deep(expr, conn, predicate))
-                || windows.iter().any(|window| {
-                    window
-                        .spec
-                        .partition_by
-                        .iter()
-                        .any(|expr| expr_contains_subquery_matching_deep(expr, conn, predicate))
-                        || window.spec.order_by.iter().any(|term| {
-                            expr_contains_subquery_matching_deep(&term.expr, conn, predicate)
-                        })
-                        || window.spec.frame.as_ref().is_some_and(|frame| {
-                            frame_bound_contains_subquery_matching(&frame.start, conn, predicate)
-                                || frame.end.as_ref().is_some_and(|end| {
-                                    frame_bound_contains_subquery_matching(end, conn, predicate)
-                                })
-                        })
-                })
-        }
-    }
-}
-
-fn from_clause_contains_subquery_matching(
-    from: &FromClause,
-    conn: &Connection,
-    predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
-) -> bool {
-    table_or_subquery_contains_subquery_matching(&from.source, conn, predicate)
-        || from.joins.iter().any(|join| {
-            table_or_subquery_contains_subquery_matching(&join.table, conn, predicate)
-                || matches!(
-                    &join.constraint,
-                    Some(JoinConstraint::On(expr))
-                        if expr_contains_subquery_matching_deep(expr, conn, predicate)
-                )
-        })
-}
-
-fn table_or_subquery_contains_subquery_matching(
-    source: &TableOrSubquery,
-    conn: &Connection,
-    predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
-) -> bool {
-    match source {
-        TableOrSubquery::Table { .. } => false,
-        TableOrSubquery::Subquery { query, .. } => {
-            select_contains_subquery_matching(query, conn, predicate)
-        }
-        TableOrSubquery::TableFunction { args, .. } => args
-            .iter()
-            .any(|expr| expr_contains_subquery_matching_deep(expr, conn, predicate)),
-        TableOrSubquery::ParenJoin(from) => {
-            from_clause_contains_subquery_matching(from, conn, predicate)
-        }
-    }
-}
-
-fn frame_bound_contains_subquery_matching(
-    bound: &FrameBound,
-    conn: &Connection,
-    predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
-) -> bool {
-    match bound {
-        FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
-            expr_contains_subquery_matching_deep(expr, conn, predicate)
-        }
-        FrameBound::UnboundedPreceding
-        | FrameBound::CurrentRow
-        | FrameBound::UnboundedFollowing => false,
-    }
+    select_contains_subquery_matching_iter(select, conn, predicate)
 }
 
 fn expr_contains_subquery_matching_deep(
@@ -164805,20 +161720,7 @@ fn expr_contains_subquery_matching_deep(
     conn: &Connection,
     predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
 ) -> bool {
-    expr_contains_subquery_match(expr, &mut |subquery| match subquery {
-        SubqueryExprRef::Scalar(inner) => {
-            predicate(SubqueryExprRef::Scalar(inner), conn)
-                || select_contains_subquery_matching(inner, conn, predicate)
-        }
-        SubqueryExprRef::Exists(inner) => {
-            predicate(SubqueryExprRef::Exists(inner), conn)
-                || select_contains_subquery_matching(inner, conn, predicate)
-        }
-        SubqueryExprRef::In(inner) => {
-            predicate(SubqueryExprRef::In(inner), conn)
-                || select_contains_subquery_matching(inner, conn, predicate)
-        }
-    })
+    expr_contains_subquery_matching_deep_iter(expr, conn, predicate)
 }
 
 fn frame_bound_contains_subquery_match(
@@ -164864,111 +161766,11 @@ fn window_spec_contains_subquery_match(
             .is_some_and(|frame| frame_spec_contains_subquery_match(frame, matcher))
 }
 
-fn expr_contains_subquery_match(
-    expr: &Expr,
-    matcher: &mut impl FnMut(SubqueryExprRef<'_>) -> bool,
+fn expr_contains_subquery_match<'a>(
+    expr: &'a Expr,
+    matcher: &mut impl FnMut(SubqueryExprRef<'a>) -> bool,
 ) -> bool {
-    match expr {
-        Expr::Raise { message, .. } => message
-            .as_deref()
-            .is_some_and(|msg| expr_contains_subquery_match(msg, matcher)),
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => false,
-        Expr::BinaryOp { left, right, .. } => {
-            expr_contains_subquery_match(left, matcher)
-                || expr_contains_subquery_match(right, matcher)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => expr_contains_subquery_match(expr, matcher),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_contains_subquery_match(expr, matcher)
-                || expr_contains_subquery_match(low, matcher)
-                || expr_contains_subquery_match(high, matcher)
-        }
-        Expr::In { expr, set, .. } => {
-            if matches!(set, InSet::List(values) if values.is_empty()) {
-                return false;
-            }
-            expr_contains_subquery_match(expr, matcher)
-                || match set {
-                    InSet::List(exprs) => exprs
-                        .iter()
-                        .any(|item| expr_contains_subquery_match(item, matcher)),
-                    InSet::Subquery(subquery) => matcher(SubqueryExprRef::In(subquery)),
-                    InSet::Table(_) => false,
-                }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_contains_subquery_match(expr, matcher)
-                || expr_contains_subquery_match(pattern, matcher)
-                || escape
-                    .as_ref()
-                    .is_some_and(|inner| expr_contains_subquery_match(inner, matcher))
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|inner| expr_contains_subquery_match(inner, matcher))
-                || whens.iter().any(|(when_expr, then_expr)| {
-                    expr_contains_subquery_match(when_expr, matcher)
-                        || expr_contains_subquery_match(then_expr, matcher)
-                })
-                || else_expr
-                    .as_ref()
-                    .is_some_and(|inner| expr_contains_subquery_match(inner, matcher))
-        }
-        Expr::Subquery(subquery, _) => matcher(SubqueryExprRef::Scalar(subquery)),
-        Expr::Exists { subquery, .. } => matcher(SubqueryExprRef::Exists(subquery)),
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            let args_have_subquery = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::List(exprs) => exprs
-                    .iter()
-                    .any(|inner| expr_contains_subquery_match(inner, matcher)),
-            };
-            args_have_subquery
-                || order_by
-                    .iter()
-                    .any(|term| expr_contains_subquery_match(&term.expr, matcher))
-                || filter
-                    .as_ref()
-                    .is_some_and(|inner| expr_contains_subquery_match(inner, matcher))
-                || over
-                    .as_ref()
-                    .is_some_and(|window| window_spec_contains_subquery_match(window, matcher))
-        }
-        Expr::JsonAccess {
-            expr: inner, path, ..
-        } => {
-            expr_contains_subquery_match(inner, matcher)
-                || expr_contains_subquery_match(path, matcher)
-        }
-        Expr::RowValue(values, _) => values
-            .iter()
-            .any(|value| expr_contains_subquery_match(value, matcher)),
-    }
+    expr_contains_subquery_match_iter(expr, matcher)
 }
 
 fn visit_expr_column_refs(
@@ -165990,10 +162792,7 @@ fn subquery_is_noncorrelated_nonlowerable(
 /// row evaluator can decide whether to enter a subquery. Stop at the boundary
 /// of each nested SELECT, which has its own evaluation order.
 fn has_guarded_subquery(expr: &Expr) -> bool {
-    match expr {
-        Expr::BinaryOp { op: BinaryOp::And | BinaryOp::Or, .. } => expr.contains_subquery(),
-        _ => expr.any_operand(has_guarded_subquery),
-    }
+    has_guarded_subquery_iter(expr)
 }
 
 /// An inner join's independent top-level conjuncts can run before the
@@ -166291,27 +163090,6 @@ fn scalar_expr_has_invalid_local_binding(
 }
 
 fn in_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -> bool {
-    if in_subquery_needs_eager_eval(sub, conn)
-        || in_subquery_contains_semantic_fallback_expr(sub)
-        || is_correlated_subquery_with_schema(sub, &conn.schema.borrow())
-        || in_subquery_has_forbidden_outer_reference_position(sub, conn)
-        || in_subquery_has_unresolved_local_name(sub, conn)
-        || in_subquery_references_view(sub, conn)
-        || in_subquery_references_sqlite_schema(sub, conn)
-        || conn.select_result_column_count(sub, &[], &mut Vec::new()) != 1
-        // frankensim-kl17o: see exists_subquery_supported_by_vdbe.
-        //
-        // bd-2dgf5 carve-out: a non-correlated native probe-source IN
-        // subquery never goes through the prepare-time IN-rewrite fold. Both
-        // the simple and ORDER/LIMIT emitters lower numbered placeholders to
-        // Opcode::Variable and rebind fresh each run. Without this exception
-        // parameterized probes fall to interpreted outer scans.
-        || (select_contains_any_placeholder(sub)
-            && !in_subquery_matches_native_probe_source_shape(sub, conn))
-    {
-        return false;
-    }
-
     match &sub.body.select {
         SelectCore::Select { columns, from, .. } => {
             let Some(from_clause) = from.as_ref() else {
@@ -166331,13 +163109,26 @@ fn in_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -> bo
             if index_hint.is_some() || time_travel.is_some() {
                 return false;
             }
-            matches!(
+            if !matches!(
                 columns.as_slice(),
                 [ResultColumn::Expr { .. } | ResultColumn::Star | ResultColumn::TableStar(_)]
-            )
+            ) {
+                return false;
+            }
         }
-        SelectCore::Values(_) => false,
+        SelectCore::Values(_) => return false,
     }
+
+    !(in_subquery_needs_eager_eval(sub, conn)
+        || in_subquery_contains_semantic_fallback_expr(sub)
+        || is_correlated_subquery_with_schema(sub, &conn.schema.borrow())
+        || in_subquery_has_forbidden_outer_reference_position(sub, conn)
+        || in_subquery_has_unresolved_local_name(sub, conn)
+        || in_subquery_references_view(sub, conn)
+        || in_subquery_references_sqlite_schema(sub, conn)
+        || conn.select_result_column_count(sub, &[], &mut Vec::new()) != 1
+        || (select_contains_any_placeholder(sub)
+            && !in_subquery_matches_native_probe_source_shape(sub, conn)))
 }
 
 /// Return whether eager complex-IN fallback would evaluate a volatile
@@ -167066,274 +163857,7 @@ fn select_contains_relation_reference(
     select: &SelectStatement,
     predicate: &mut impl RelationReferencePredicate,
 ) -> bool {
-    if !predicate.enter_select(select) {
-        return false;
-    }
-    if let Some(with_clause) = &select.with
-        && with_clause
-            .ctes
-            .iter()
-            .any(|cte| predicate.visit_cte(select, cte)
-                && select_contains_relation_reference(&cte.query, predicate))
-    {
-        return true;
-    }
-
-    select_core_contains_relation_reference(&select.body.select, predicate)
-        || select
-            .body
-            .compounds
-            .iter()
-            .any(|(_, core)| select_core_contains_relation_reference(core, predicate))
-        || select
-            .order_by
-            .iter()
-            .any(|term| expr_contains_relation_reference(&term.expr, predicate))
-        || select
-            .limit
-            .as_ref()
-            .is_some_and(|limit| limit_clause_contains_relation_reference(limit, predicate))
-}
-
-fn select_core_contains_relation_reference(
-    core: &SelectCore,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    match core {
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            columns.iter().any(|column| match column {
-                ResultColumn::Expr { expr, .. } => {
-                    expr_contains_relation_reference(expr, predicate)
-                }
-                ResultColumn::Star | ResultColumn::TableStar(_) => false,
-            }) || from.as_ref().is_some_and(|from_clause| {
-                from_clause_contains_relation_reference(from_clause, predicate)
-            }) || where_clause
-                .as_ref()
-                .is_some_and(|expr| expr_contains_relation_reference(expr, predicate))
-                || group_by
-                    .iter()
-                    .any(|expr| expr_contains_relation_reference(expr, predicate))
-                || having
-                    .as_ref()
-                    .is_some_and(|expr| expr_contains_relation_reference(expr, predicate))
-                || windows
-                    .iter()
-                    .any(|window| window_contains_relation_reference(window, predicate))
-        }
-        SelectCore::Values(rows) => rows
-            .iter()
-            .flatten()
-            .any(|expr| expr_contains_relation_reference(expr, predicate)),
-    }
-}
-
-fn from_clause_contains_relation_reference(
-    from: &fsqlite_ast::FromClause,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    table_or_subquery_contains_relation_reference(&from.source, predicate)
-        || from.joins.iter().any(|join| {
-            table_or_subquery_contains_relation_reference(&join.table, predicate)
-                || matches!(
-                    &join.constraint,
-                    Some(JoinConstraint::On(expr))
-                        if expr_contains_relation_reference(expr, predicate)
-                )
-        })
-}
-
-fn table_or_subquery_contains_relation_reference(
-    source: &TableOrSubquery,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    match source {
-        TableOrSubquery::Table { name, .. } => predicate.matches(name),
-        TableOrSubquery::Subquery { query, .. } => {
-            select_contains_relation_reference(query, predicate)
-        }
-        TableOrSubquery::TableFunction { args, .. } => args
-            .iter()
-            .any(|expr| expr_contains_relation_reference(expr, predicate)),
-        TableOrSubquery::ParenJoin(from_clause) => {
-            from_clause_contains_relation_reference(from_clause, predicate)
-        }
-    }
-}
-
-fn expr_contains_relation_reference(
-    expr: &Expr,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => false,
-        Expr::Raise { message, .. } => message
-            .as_deref()
-            .is_some_and(|m| expr_contains_relation_reference(m, predicate)),
-        Expr::BinaryOp { left, right, .. } => {
-            expr_contains_relation_reference(left, predicate)
-                || expr_contains_relation_reference(right, predicate)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => expr_contains_relation_reference(expr, predicate),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_contains_relation_reference(expr, predicate)
-                || expr_contains_relation_reference(low, predicate)
-                || expr_contains_relation_reference(high, predicate)
-        }
-        Expr::In { expr, set, .. } => {
-            expr_contains_relation_reference(expr, predicate)
-                || match set {
-                    InSet::List(exprs) => exprs
-                        .iter()
-                        .any(|item| expr_contains_relation_reference(item, predicate)),
-                    InSet::Subquery(subquery) => {
-                        select_contains_relation_reference(subquery, predicate)
-                    }
-                    InSet::Table(name) => predicate.matches(name),
-                }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_contains_relation_reference(expr, predicate)
-                || expr_contains_relation_reference(pattern, predicate)
-                || escape
-                    .as_ref()
-                    .is_some_and(|inner| expr_contains_relation_reference(inner, predicate))
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|inner| expr_contains_relation_reference(inner, predicate))
-                || whens.iter().any(|(when_expr, then_expr)| {
-                    expr_contains_relation_reference(when_expr, predicate)
-                        || expr_contains_relation_reference(then_expr, predicate)
-                })
-                || else_expr
-                    .as_ref()
-                    .is_some_and(|inner| expr_contains_relation_reference(inner, predicate))
-        }
-        Expr::Subquery(subquery, _) | Expr::Exists { subquery, .. } => {
-            select_contains_relation_reference(subquery, predicate)
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            let args_have_reference = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::List(exprs) => exprs
-                    .iter()
-                    .any(|inner| expr_contains_relation_reference(inner, predicate)),
-            };
-            args_have_reference
-                || order_by
-                    .iter()
-                    .any(|term| expr_contains_relation_reference(&term.expr, predicate))
-                || filter
-                    .as_ref()
-                    .is_some_and(|inner| expr_contains_relation_reference(inner, predicate))
-                || over.as_ref().is_some_and(|window| {
-                    window_spec_contains_relation_reference(window, predicate)
-                })
-        }
-        Expr::JsonAccess {
-            expr: inner, path, ..
-        } => {
-            expr_contains_relation_reference(inner, predicate)
-                || expr_contains_relation_reference(path, predicate)
-        }
-        Expr::RowValue(values, _) => values
-            .iter()
-            .any(|value| expr_contains_relation_reference(value, predicate)),
-    }
-}
-
-fn window_contains_relation_reference(
-    window: &fsqlite_ast::WindowDef,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    window_spec_contains_relation_reference(&window.spec, predicate)
-}
-
-fn window_spec_contains_relation_reference(
-    spec: &fsqlite_ast::WindowSpec,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    spec.partition_by
-        .iter()
-        .any(|expr| expr_contains_relation_reference(expr, predicate))
-        || spec
-            .order_by
-            .iter()
-            .any(|term| expr_contains_relation_reference(&term.expr, predicate))
-        || spec
-            .frame
-            .as_ref()
-            .is_some_and(|frame| frame_spec_contains_relation_reference(frame, predicate))
-}
-
-fn frame_spec_contains_relation_reference(
-    frame: &fsqlite_ast::FrameSpec,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    frame_bound_contains_relation_reference(&frame.start, predicate)
-        || frame
-            .end
-            .as_ref()
-            .is_some_and(|bound| frame_bound_contains_relation_reference(bound, predicate))
-}
-
-fn frame_bound_contains_relation_reference(
-    bound: &fsqlite_ast::FrameBound,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    match bound {
-        fsqlite_ast::FrameBound::Preceding(expr) | fsqlite_ast::FrameBound::Following(expr) => {
-            expr_contains_relation_reference(expr, predicate)
-        }
-        fsqlite_ast::FrameBound::UnboundedPreceding
-        | fsqlite_ast::FrameBound::CurrentRow
-        | fsqlite_ast::FrameBound::UnboundedFollowing => false,
-    }
-}
-
-fn limit_clause_contains_relation_reference(
-    limit: &LimitClause,
-    predicate: &mut impl RelationReferencePredicate,
-) -> bool {
-    expr_contains_relation_reference(&limit.limit, predicate)
-        || limit
-            .offset
-            .as_ref()
-            .is_some_and(|expr| expr_contains_relation_reference(expr, predicate))
+    select_contains_relation_reference_iter(select, predicate)
 }
 
 fn qualified_relation_name(name: &QualifiedName) -> Option<&str> {
@@ -169285,133 +165809,11 @@ fn select_statement_first_external_column_ref_with_outer_locals<'a>(
     ancestor_tables: &[String],
     outer_locals: &HashSet<String>,
 ) -> Option<&'a ColumnRef> {
-    if let Some(with) = &select.with
-        && let Some(col_ref) = with.ctes.iter().find_map(|cte| {
-            select_statement_first_external_column_ref_with_outer_locals(
-                &cte.query,
-                ancestor_tables,
-                outer_locals,
-            )
-        })
-    {
-        return Some(col_ref);
-    }
-    if let Some(col_ref) = select_core_first_external_column_ref_with_outer_locals(
-        &select.body.select,
+    select_statement_first_external_column_ref_with_outer_locals_iter(
+        select,
         ancestor_tables,
         outer_locals,
-    ) {
-        return Some(col_ref);
-    }
-    if let Some(col_ref) = select.body.compounds.iter().find_map(|(_, core)| {
-        select_core_first_external_column_ref_with_outer_locals(core, ancestor_tables, outer_locals)
-    }) {
-        return Some(col_ref);
-    }
-    // bd-2fong red 4: statement-level ORDER BY and LIMIT resolve in the
-    // primary core's scope and can carry correlated outer references
-    // (`... ORDER BY abs(y - outer.x) LIMIT 1`). Skipping them made the
-    // correlation detector misjudge such subqueries as non-correlated, so
-    // the compiled IN-probe lane admitted a shape whose codegen cannot
-    // resolve the outer name (NoSuchColumn at prepare). Mirror the
-    // substitution walker's statement-level extension.
-    let inner_tables = protected_tables_for_core(&select.body.select, ancestor_tables);
-    // ORDER BY resolves output aliases before any outer scope
-    // (`SELECT 1 AS x ORDER BY x` is fully local), so aliases join
-    // the local set unconditionally here.
-    let mut output_aliases = collect_select_core_result_aliases(&select.body.select);
-    output_aliases.extend(outer_locals.iter().cloned());
-    select
-        .order_by
-        .iter()
-        .find_map(|term| {
-            first_external_column_ref_with_locals(&term.expr, &inner_tables, &output_aliases)
-        })
-        .or_else(|| {
-            select.limit.as_ref().and_then(|limit| {
-                first_external_column_ref_with_locals(&limit.limit, &inner_tables, &output_aliases)
-                    .or_else(|| {
-                        limit.offset.as_ref().and_then(|offset| {
-                            first_external_column_ref_with_locals(
-                                offset,
-                                &inner_tables,
-                                &output_aliases,
-                            )
-                        })
-                    })
-            })
-        })
-}
-
-fn select_core_first_external_column_ref_with_outer_locals<'a>(
-    core: &'a SelectCore,
-    ancestor_tables: &[String],
-    outer_locals: &HashSet<String>,
-) -> Option<&'a ColumnRef> {
-    let inner_tables = protected_tables_for_core(core, ancestor_tables);
-    match core {
-        SelectCore::Values(rows) => rows.iter().flatten().find_map(|expr| {
-            first_external_column_ref_with_locals(expr, &inner_tables, outer_locals)
-        }),
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            let mut output_aliases = if from.is_none() {
-                collect_select_core_result_aliases(core)
-            } else {
-                HashSet::new()
-            };
-            output_aliases.extend(outer_locals.iter().cloned());
-            // bd-r9dhv: GROUP BY resolves output aliases before any outer
-            // scope, and may then reach an outer column (SQLite 3.53).
-            let mut group_by_locals = collect_select_core_result_aliases(core);
-            group_by_locals.extend(outer_locals.iter().cloned());
-            columns
-                .iter()
-                .find_map(|column| {
-                    result_column_first_external_column_ref_with_outer_locals(
-                        column,
-                        &inner_tables,
-                        outer_locals,
-                    )
-                })
-                .or_else(|| {
-                    group_by.iter().find_map(|expr| {
-                        first_external_column_ref_with_locals(expr, &inner_tables, &group_by_locals)
-                    })
-                })
-                .or_else(|| {
-                    from.as_ref().and_then(|from| {
-                        from_clause_first_external_column_ref_with_outer_locals(
-                            from,
-                            &inner_tables,
-                            outer_locals,
-                        )
-                    })
-                })
-                .or_else(|| {
-                    where_clause.as_deref().and_then(|wh| {
-                        first_external_column_ref_with_locals(wh, &inner_tables, &output_aliases)
-                    })
-                })
-                .or_else(|| {
-                    having.as_deref().and_then(|expr| {
-                        first_external_column_ref_with_locals(expr, &inner_tables, &output_aliases)
-                    })
-                })
-                .or_else(|| {
-                    windows.iter().find_map(|window| {
-                        window_spec_first_external_column_ref(&window.spec, &inner_tables)
-                    })
-                })
-        }
-    }
+    )
 }
 
 fn protected_tables_for_core(core: &SelectCore, ancestor_tables: &[String]) -> Vec<String> {
@@ -169433,17 +165835,59 @@ fn collect_select_core_inner_aliases(core: &SelectCore, out: &mut Vec<String>) {
     }
 }
 
-fn result_column_first_external_column_ref_with_outer_locals<'a>(
-    column: &'a ResultColumn,
-    inner_tables: &[String],
-    outer_locals: &HashSet<String>,
-) -> Option<&'a ColumnRef> {
-    match column {
-        ResultColumn::Expr { expr, .. } => {
-            first_external_column_ref_with_locals(expr, inner_tables, outer_locals)
+fn collect_table_or_subquery_inner_alias(source: &TableOrSubquery, out: &mut Vec<String>) {
+    match source {
+        TableOrSubquery::Table { name, alias, .. } => {
+            out.push(alias.as_ref().unwrap_or(&name.name).clone());
         }
-        ResultColumn::Star | ResultColumn::TableStar(_) => None,
+        TableOrSubquery::Subquery { alias, .. } => {
+            out.push(alias.clone().unwrap_or_default());
+        }
+        TableOrSubquery::TableFunction { name, alias, .. } => {
+            out.push(alias.clone().unwrap_or_else(|| name.clone()));
+        }
+        TableOrSubquery::ParenJoin(from) => {
+            collect_table_or_subquery_inner_alias(&from.source, out);
+            for join in &from.joins {
+                collect_table_or_subquery_inner_alias(&join.table, out);
+            }
+        }
     }
+}
+
+fn collect_main_qualified_table_names(select: &SelectStatement, out: &mut HashSet<String>) {
+    collect_main_qualified_table_names_iter(select, out);
+}
+
+fn collect_main_qualified_name(name: &QualifiedName, out: &mut HashSet<String>) {
+    if name
+        .schema
+        .as_deref()
+        .is_some_and(|schema| schema.eq_ignore_ascii_case("main"))
+    {
+        out.insert(name.name.to_ascii_lowercase());
+    }
+}
+
+/// Return true if `expr` contains a column reference that is provably external
+/// to `inner_tables`.
+fn expr_has_external_column_ref(expr: &Expr, inner_tables: &[String]) -> bool {
+    first_external_column_ref(expr, inner_tables).is_some()
+}
+
+fn first_external_column_ref<'a>(
+    expr: &'a Expr,
+    inner_tables: &[String],
+) -> Option<&'a ColumnRef> {
+    first_external_column_ref_with_locals(expr, inner_tables, &HashSet::new())
+}
+
+fn first_external_column_ref_with_locals<'a>(
+    expr: &'a Expr,
+    inner_tables: &[String],
+    local_output_names: &HashSet<String>,
+) -> Option<&'a ColumnRef> {
+    first_external_column_ref_with_locals_iter(expr, inner_tables, local_output_names)
 }
 
 fn window_spec_first_external_column_ref<'a>(
@@ -169472,531 +165916,15 @@ fn frame_spec_first_external_column_ref<'a>(
     frame: &'a FrameSpec,
     inner_tables: &[String],
 ) -> Option<&'a ColumnRef> {
-    frame_bound_first_external_column_ref(&frame.start, inner_tables).or_else(|| {
-        frame
-            .end
-            .as_ref()
-            .and_then(|bound| frame_bound_first_external_column_ref(bound, inner_tables))
-    })
-}
-
-fn frame_bound_first_external_column_ref<'a>(
-    bound: &'a FrameBound,
-    inner_tables: &[String],
-) -> Option<&'a ColumnRef> {
-    match bound {
+    let check_bound = |bound: &'a FrameBound| match bound {
         FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
             first_external_column_ref(expr, inner_tables)
         }
         FrameBound::UnboundedPreceding
         | FrameBound::CurrentRow
         | FrameBound::UnboundedFollowing => None,
-    }
-}
-
-fn collect_table_or_subquery_inner_alias(source: &TableOrSubquery, out: &mut Vec<String>) {
-    match source {
-        TableOrSubquery::Table { name, alias, .. } => {
-            out.push(alias.as_ref().unwrap_or(&name.name).clone());
-        }
-        TableOrSubquery::Subquery { alias, .. } => {
-            // Aliased subqueries (`FROM (SELECT ...) AS s`) act as inner tables
-            // under their alias. An ANONYMOUS derived table (`FROM (VALUES ...)`
-            // or an unaliased `FROM (SELECT ...)`) can't be referenced by a
-            // qualifier, but it DOES provide local unqualified columns
-            // (`column1`.., or the inner projection's names). Register an unnamed
-            // sentinel (the empty string, which matches no real qualifier) so the
-            // correlation detector treats those unqualified refs as LOCAL rather
-            // than as external/correlated outer references — otherwise an empty
-            // `inner_tables` misflags e.g. `column1` in
-            // `SELECT (SELECT count(column1) FROM (VALUES (1),(2)))` as a bare
-            // outer column and rejects the valid scalar subquery (bd-hbv4e). This
-            // mirrors how a NAMED derived table already suppresses that
-            // classification; qualified-ref detection is unaffected.
-            out.push(alias.clone().unwrap_or_default());
-        }
-        TableOrSubquery::TableFunction { name, alias, .. } => {
-            out.push(alias.clone().unwrap_or_else(|| name.clone()));
-        }
-        TableOrSubquery::ParenJoin(from) => {
-            collect_table_or_subquery_inner_alias(&from.source, out);
-            for join in &from.joins {
-                collect_table_or_subquery_inner_alias(&join.table, out);
-            }
-        }
-    }
-}
-
-fn collect_main_qualified_table_names(select: &SelectStatement, out: &mut HashSet<String>) {
-    if let Some(with) = &select.with {
-        for cte in &with.ctes {
-            collect_main_qualified_table_names(&cte.query, out);
-        }
-    }
-    collect_main_qualified_select_core(&select.body.select, out);
-    for (_, core) in &select.body.compounds {
-        collect_main_qualified_select_core(core, out);
-    }
-    for term in &select.order_by {
-        collect_main_qualified_expr(&term.expr, out);
-    }
-    if let Some(limit) = &select.limit {
-        collect_main_qualified_expr(&limit.limit, out);
-        if let Some(offset) = &limit.offset {
-            collect_main_qualified_expr(offset, out);
-        }
-    }
-}
-
-fn collect_main_qualified_select_core(core: &SelectCore, out: &mut HashSet<String>) {
-    match core {
-        SelectCore::Values(rows) => {
-            for expr in rows.iter().flatten() {
-                collect_main_qualified_expr(expr, out);
-            }
-        }
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            for column in columns {
-                match column {
-                    ResultColumn::Expr { expr, .. } => collect_main_qualified_expr(expr, out),
-                    ResultColumn::TableStar(name) => collect_main_qualified_name(name, out),
-                    ResultColumn::Star => {}
-                }
-            }
-            if let Some(from) = from {
-                collect_main_qualified_from_clause(from, out);
-            }
-            if let Some(expr) = where_clause {
-                collect_main_qualified_expr(expr, out);
-            }
-            for expr in group_by {
-                collect_main_qualified_expr(expr, out);
-            }
-            if let Some(expr) = having {
-                collect_main_qualified_expr(expr, out);
-            }
-            for window in windows {
-                collect_main_qualified_window_spec(&window.spec, out);
-            }
-        }
-    }
-}
-
-fn collect_main_qualified_from_clause(from: &FromClause, out: &mut HashSet<String>) {
-    collect_main_qualified_table_or_subquery(&from.source, out);
-    for join in &from.joins {
-        collect_main_qualified_table_or_subquery(&join.table, out);
-        if let Some(JoinConstraint::On(expr)) = &join.constraint {
-            collect_main_qualified_expr(expr, out);
-        }
-    }
-}
-
-fn collect_main_qualified_table_or_subquery(source: &TableOrSubquery, out: &mut HashSet<String>) {
-    match source {
-        TableOrSubquery::Table { name, .. } => collect_main_qualified_name(name, out),
-        TableOrSubquery::Subquery { query, .. } => collect_main_qualified_table_names(query, out),
-        TableOrSubquery::TableFunction { args, .. } => {
-            for expr in args {
-                collect_main_qualified_expr(expr, out);
-            }
-        }
-        TableOrSubquery::ParenJoin(from) => collect_main_qualified_from_clause(from, out),
-    }
-}
-
-fn collect_main_qualified_expr(expr: &Expr, out: &mut HashSet<String>) {
-    match expr {
-        Expr::Raise { message, .. } => {
-            if let Some(message) = message {
-                collect_main_qualified_expr(message, out);
-            }
-        }
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => {}
-        Expr::BinaryOp { left, right, .. } => {
-            collect_main_qualified_expr(left, out);
-            collect_main_qualified_expr(right, out);
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::IsNull { expr, .. } => collect_main_qualified_expr(expr, out),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_main_qualified_expr(expr, out);
-            collect_main_qualified_expr(low, out);
-            collect_main_qualified_expr(high, out);
-        }
-        Expr::In { expr, set, .. } => {
-            collect_main_qualified_expr(expr, out);
-            match set {
-                InSet::List(items) => {
-                    for item in items {
-                        collect_main_qualified_expr(item, out);
-                    }
-                }
-                InSet::Subquery(query) => collect_main_qualified_table_names(query, out),
-                InSet::Table(name) => collect_main_qualified_name(name, out),
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_main_qualified_expr(expr, out);
-            collect_main_qualified_expr(pattern, out);
-            if let Some(escape) = escape {
-                collect_main_qualified_expr(escape, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(operand) = operand {
-                collect_main_qualified_expr(operand, out);
-            }
-            for (when, then) in whens {
-                collect_main_qualified_expr(when, out);
-                collect_main_qualified_expr(then, out);
-            }
-            if let Some(else_expr) = else_expr {
-                collect_main_qualified_expr(else_expr, out);
-            }
-        }
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            collect_main_qualified_table_names(subquery, out);
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            if let FunctionArgs::List(items) = args {
-                for item in items {
-                    collect_main_qualified_expr(item, out);
-                }
-            }
-            for term in order_by {
-                collect_main_qualified_expr(&term.expr, out);
-            }
-            if let Some(filter) = filter {
-                collect_main_qualified_expr(filter, out);
-            }
-            if let Some(over) = over {
-                collect_main_qualified_window_spec(over, out);
-            }
-        }
-        Expr::JsonAccess { expr, path, .. } => {
-            collect_main_qualified_expr(expr, out);
-            collect_main_qualified_expr(path, out);
-        }
-        Expr::RowValue(items, _) => {
-            for item in items {
-                collect_main_qualified_expr(item, out);
-            }
-        }
-    }
-}
-
-fn collect_main_qualified_window_spec(window: &WindowSpec, out: &mut HashSet<String>) {
-    for expr in &window.partition_by {
-        collect_main_qualified_expr(expr, out);
-    }
-    for term in &window.order_by {
-        collect_main_qualified_expr(&term.expr, out);
-    }
-    if let Some(frame) = &window.frame {
-        collect_main_qualified_frame_bound(&frame.start, out);
-        if let Some(end) = &frame.end {
-            collect_main_qualified_frame_bound(end, out);
-        }
-    }
-}
-
-fn collect_main_qualified_frame_bound(bound: &FrameBound, out: &mut HashSet<String>) {
-    match bound {
-        FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
-            collect_main_qualified_expr(expr, out);
-        }
-        FrameBound::UnboundedPreceding
-        | FrameBound::CurrentRow
-        | FrameBound::UnboundedFollowing => {}
-    }
-}
-
-fn collect_main_qualified_name(name: &QualifiedName, out: &mut HashSet<String>) {
-    if name
-        .schema
-        .as_deref()
-        .is_some_and(|schema| schema.eq_ignore_ascii_case("main"))
-    {
-        out.insert(name.name.to_ascii_lowercase());
-    }
-}
-
-fn from_clause_first_external_column_ref_with_outer_locals<'a>(
-    from: &'a FromClause,
-    inner_tables: &[String],
-    outer_locals: &HashSet<String>,
-) -> Option<&'a ColumnRef> {
-    table_or_subquery_first_external_column_ref_with_outer_locals(
-        &from.source,
-        inner_tables,
-        outer_locals,
-    )
-    .or_else(|| {
-        from.joins.iter().find_map(|join| {
-            table_or_subquery_first_external_column_ref_with_outer_locals(
-                &join.table,
-                inner_tables,
-                outer_locals,
-            )
-            .or_else(|| match &join.constraint {
-                Some(JoinConstraint::On(expr)) => {
-                    first_external_column_ref_with_locals(expr, inner_tables, outer_locals)
-                }
-                _ => None,
-            })
-        })
-    })
-}
-
-fn table_or_subquery_first_external_column_ref_with_outer_locals<'a>(
-    source: &'a TableOrSubquery,
-    inner_tables: &[String],
-    outer_locals: &HashSet<String>,
-) -> Option<&'a ColumnRef> {
-    match source {
-        TableOrSubquery::Table { .. } => None,
-        TableOrSubquery::Subquery { query, .. } => {
-            select_statement_first_external_column_ref_with_outer_locals(
-                query,
-                inner_tables,
-                outer_locals,
-            )
-        }
-        TableOrSubquery::TableFunction { args, .. } => args
-            .iter()
-            .find_map(|expr| first_external_column_ref_with_locals(expr, inner_tables, outer_locals)),
-        TableOrSubquery::ParenJoin(from) => {
-            from_clause_first_external_column_ref_with_outer_locals(
-                from,
-                inner_tables,
-                outer_locals,
-            )
-        }
-    }
-}
-
-/// Return true if `expr` contains a column reference that is provably external
-/// to `inner_tables`.
-///
-/// An empty `inner_tables` slice means "no inner table is known"; in that
-/// case every column reference, qualified or unqualified, is external. That
-/// keeps subqueries without FROM sources and value-only paths correlated when
-/// they reference an outer row. With an inner source, only a qualifier that
-/// does not match an inner table can be proven external without schema-aware
-/// name resolution.
-fn expr_has_external_column_ref(expr: &Expr, inner_tables: &[String]) -> bool {
-    first_external_column_ref(expr, inner_tables).is_some()
-}
-
-fn first_external_column_ref<'a>(
-    expr: &'a Expr,
-    inner_tables: &[String],
-) -> Option<&'a ColumnRef> {
-    first_external_column_ref_with_locals(expr, inner_tables, &HashSet::new())
-}
-
-fn first_external_column_ref_with_locals<'a>(
-    expr: &'a Expr,
-    inner_tables: &[String],
-    local_output_names: &HashSet<String>,
-) -> Option<&'a ColumnRef> {
-    match expr {
-        Expr::Column(col_ref, _) => {
-            if let Some(qualifier) = &col_ref.table {
-                if inner_tables.is_empty()
-                    || !inner_tables
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(qualifier))
-                {
-                    return Some(col_ref);
-                }
-                return None;
-            }
-            (inner_tables.is_empty()
-                && !local_output_names.contains(&col_ref.column.to_ascii_lowercase()))
-            .then_some(col_ref)
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            first_external_column_ref_with_locals(left, inner_tables, local_output_names).or_else(
-                || first_external_column_ref_with_locals(right, inner_tables, local_output_names),
-            )
-        }
-        Expr::UnaryOp { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. } => {
-            first_external_column_ref_with_locals(inner, inner_tables, local_output_names)
-        }
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => first_external_column_ref_with_locals(inner, inner_tables, local_output_names)
-            .or_else(|| {
-                first_external_column_ref_with_locals(low, inner_tables, local_output_names)
-            })
-            .or_else(|| {
-                first_external_column_ref_with_locals(high, inner_tables, local_output_names)
-            }),
-        Expr::In {
-            expr: inner, set, ..
-        } => {
-            if matches!(set, InSet::List(values) if values.is_empty()) {
-                return None;
-            }
-            first_external_column_ref_with_locals(inner, inner_tables, local_output_names).or_else(
-                || match set {
-                    InSet::List(items) => items.iter().find_map(|item| {
-                        first_external_column_ref_with_locals(
-                            item,
-                            inner_tables,
-                            local_output_names,
-                        )
-                    }),
-                    InSet::Subquery(subquery) => {
-                        select_statement_first_external_column_ref_with_outer_locals(
-                            subquery,
-                            inner_tables,
-                            local_output_names,
-                        )
-                    }
-                    InSet::Table(_) => None,
-                },
-            )
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            let args_ref = match args {
-                FunctionArgs::List(items) => items.iter().find_map(|item| {
-                    first_external_column_ref_with_locals(item, inner_tables, local_output_names)
-                }),
-                FunctionArgs::Star => None,
-            };
-            args_ref
-                .or_else(|| {
-                    order_by.iter().find_map(|term| {
-                        first_external_column_ref_with_locals(
-                            &term.expr,
-                            inner_tables,
-                            local_output_names,
-                        )
-                    })
-                })
-                .or_else(|| {
-                    filter.as_ref().and_then(|expr| {
-                        first_external_column_ref_with_locals(
-                            expr,
-                            inner_tables,
-                            local_output_names,
-                        )
-                    })
-                })
-                .or_else(|| {
-                    over.as_ref()
-                        .and_then(|window| window_spec_first_external_column_ref(window, inner_tables))
-                })
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => operand
-            .as_ref()
-            .and_then(|operand| {
-                first_external_column_ref_with_locals(operand, inner_tables, local_output_names)
-            })
-            .or_else(|| {
-                whens.iter().find_map(|(c, t)| {
-                    first_external_column_ref_with_locals(c, inner_tables, local_output_names)
-                        .or_else(|| {
-                            first_external_column_ref_with_locals(
-                                t,
-                                inner_tables,
-                                local_output_names,
-                            )
-                        })
-                })
-            })
-            .or_else(|| {
-                else_expr.as_ref().and_then(|else_expr| {
-                    first_external_column_ref_with_locals(
-                        else_expr,
-                        inner_tables,
-                        local_output_names,
-                    )
-                })
-            }),
-        Expr::Like {
-            expr: inner,
-            pattern,
-            escape,
-            ..
-        } => first_external_column_ref_with_locals(inner, inner_tables, local_output_names)
-            .or_else(|| {
-                first_external_column_ref_with_locals(pattern, inner_tables, local_output_names)
-            })
-            .or_else(|| {
-                escape.as_ref().and_then(|escape| {
-                    first_external_column_ref_with_locals(escape, inner_tables, local_output_names)
-                })
-            }),
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            select_statement_first_external_column_ref_with_outer_locals(
-                subquery,
-                inner_tables,
-                local_output_names,
-            )
-        }
-        Expr::JsonAccess {
-            expr: inner, path, ..
-        } => first_external_column_ref_with_locals(inner, inner_tables, local_output_names)
-            .or_else(|| {
-                first_external_column_ref_with_locals(path, inner_tables, local_output_names)
-            }),
-        Expr::RowValue(values, _) => values.iter().find_map(|value| {
-            first_external_column_ref_with_locals(value, inner_tables, local_output_names)
-        }),
-        _ => None,
-    }
+    };
+    check_bound(&frame.start).or_else(|| frame.end.as_ref().and_then(check_bound))
 }
 
 // ---------------------------------------------------------------------------
@@ -171356,306 +167284,14 @@ fn substitute_outer_refs_in_expr_mut(
     local_output_names: &HashSet<String>,
     cte_scopes: &CteScopes,
 ) {
-    match expr {
-        Expr::Column(column, span) => {
-            let is_protected = column.table.as_ref().is_some_and(|qualifier| {
-                protected_tables
-                    .iter()
-                    .any(|table| table.eq_ignore_ascii_case(qualifier))
-            });
-            let is_local_output = column.table.is_none()
-                && local_output_names.contains(&column.column.to_ascii_lowercase())
-                && protected_unqualified_columns
-                    .is_some_and(|columns| !columns.contains(&column.column.to_ascii_lowercase()));
-            let may_resolve_unqualified = column.table.is_some()
-                || protected_unqualified_columns
-                    .is_some_and(|columns| !columns.contains(&column.column.to_ascii_lowercase()))
-                || (protected_unqualified_columns.is_none()
-                    && lookup.probe_unqualified_external_ref);
-            if !is_protected
-                && !is_local_output
-                && may_resolve_unqualified
-                && let Some(replacement) = resolve_outer_column_expr(column, *span, lookup)
-            {
-                *expr = replacement;
-            }
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            substitute_outer_refs_in_expr_mut(
-                left,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-            substitute_outer_refs_in_expr_mut(
-                right,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => {
-            substitute_outer_refs_in_expr_mut(
-                expr,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            substitute_outer_refs_in_expr_mut(
-                expr,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-            substitute_outer_refs_in_expr_mut(
-                low,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-            substitute_outer_refs_in_expr_mut(
-                high,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-        }
-        Expr::In { expr, set, .. } => {
-            if matches!(set, InSet::List(values) if values.is_empty()) {
-                return;
-            }
-            substitute_outer_refs_in_expr_mut(
-                expr,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-            match set {
-                InSet::List(items) => {
-                    for item in items {
-                        substitute_outer_refs_in_expr_mut(
-                            item,
-                            lookup,
-                            protected_tables,
-                            protected_unqualified_columns,
-                            local_output_names,
-                            cte_scopes,
-                        );
-                    }
-                }
-                InSet::Subquery(subquery) => {
-                    substitute_outer_refs_in_select_scoped(
-                        subquery,
-                        lookup,
-                        protected_tables,
-                        protected_unqualified_columns,
-                        cte_scopes,
-                    );
-                }
-                InSet::Table(_) => {}
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            substitute_outer_refs_in_expr_mut(
-                expr,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-            substitute_outer_refs_in_expr_mut(
-                pattern,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-            if let Some(escape) = escape {
-                substitute_outer_refs_in_expr_mut(
-                    escape,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-            }
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(operand) = operand {
-                substitute_outer_refs_in_expr_mut(
-                    operand,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-            }
-            for (when_expr, then_expr) in whens {
-                substitute_outer_refs_in_expr_mut(
-                    when_expr,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-                substitute_outer_refs_in_expr_mut(
-                    then_expr,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-            }
-            if let Some(else_expr) = else_expr {
-                substitute_outer_refs_in_expr_mut(
-                    else_expr,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-            }
-        }
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            substitute_outer_refs_in_select_scoped(
-                subquery,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                cte_scopes,
-            );
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            if let FunctionArgs::List(args) = args {
-                for argument in args {
-                    substitute_outer_refs_in_expr_mut(
-                        argument,
-                        lookup,
-                        protected_tables,
-                        protected_unqualified_columns,
-                        local_output_names,
-                        cte_scopes,
-                    );
-                }
-            }
-            for term in order_by {
-                substitute_outer_refs_in_expr_mut(
-                    &mut term.expr,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-            }
-            if let Some(filter) = filter {
-                substitute_outer_refs_in_expr_mut(
-                    filter,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-            }
-            if let Some(window) = over {
-                substitute_outer_refs_in_window_spec(
-                    window,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    cte_scopes,
-                );
-            }
-        }
-        Expr::JsonAccess { expr, path, .. } => {
-            substitute_outer_refs_in_expr_mut(
-                expr,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-            substitute_outer_refs_in_expr_mut(
-                path,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                local_output_names,
-                cte_scopes,
-            );
-        }
-        Expr::RowValue(values, _) => {
-            for value in values {
-                substitute_outer_refs_in_expr_mut(
-                    value,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-            }
-        }
-        Expr::Raise { message, .. } => {
-            if let Some(message) = message {
-                substitute_outer_refs_in_expr_mut(
-                    message,
-                    lookup,
-                    protected_tables,
-                    protected_unqualified_columns,
-                    local_output_names,
-                    cte_scopes,
-                );
-            }
-        }
-        Expr::Literal(_, _) | Expr::BoundOuterValue { .. } | Expr::Placeholder(_, _) => {}
-    }
+    substitute_outer_refs_in_expr_mut_iter(
+        expr,
+        lookup,
+        protected_tables,
+        protected_unqualified_columns,
+        local_output_names,
+        cte_scopes,
+    );
 }
 
 /// Substitute external column references in a subquery with literal values
@@ -171720,376 +167356,13 @@ fn substitute_outer_refs_in_select_scoped(
     ancestor_unqualified_columns: Option<&HashSet<String>>,
     outer_cte_scopes: &CteScopes,
 ) {
-    with_view_expansion_stack(|| {
-        // Derived before the walk below substitutes into the CTE queries, so an
-        // outer column a CTE projects bare keeps its name.
-        let visible_ctes = match &select.with {
-            Some(with) => cte_scopes_with(with, lookup, outer_cte_scopes),
-            None => outer_cte_scopes.clone(),
-        };
-        if let Some(with) = &mut select.with {
-            for cte in &mut with.ctes {
-                substitute_outer_refs_in_select_scoped(
-                    &mut cte.query,
-                    lookup,
-                    ancestor_tables,
-                    ancestor_unqualified_columns,
-                    &visible_ctes,
-                );
-            }
-        }
-        substitute_outer_refs_in_select_core(
-            &mut select.body.select,
-            lookup,
-            ancestor_tables,
-            ancestor_unqualified_columns,
-            &visible_ctes,
-        );
-        for (_, core) in &mut select.body.compounds {
-            substitute_outer_refs_in_select_core(
-                core,
-                lookup,
-                ancestor_tables,
-                ancestor_unqualified_columns,
-                &visible_ctes,
-            );
-        }
-        // bd-2fong: statement-level ORDER BY and LIMIT resolve in the primary
-        // core's scope, so correlated outer references there must substitute
-        // exactly like WHERE/HAVING do. Previously only the cores were walked and
-        // `... ORDER BY abs(y - outer.x) LIMIT 1` failed with NoSuchColumn on the
-        // outer-qualified name. Output aliases stay local (not substituted),
-        // matching WHERE/HAVING alias handling.
-        if !select.order_by.is_empty() || select.limit.is_some() {
-            let (protected_tables, protected_unqualified_columns, local_output_names) = {
-                let core = &select.body.select;
-                (
-                    protected_tables_for_core(core, ancestor_tables),
-                    protected_unqualified_columns_for_core(
-                        core,
-                        lookup,
-                        &visible_ctes,
-                        ancestor_unqualified_columns,
-                    ),
-                    collect_select_core_result_aliases(core),
-                )
-            };
-            for term in &mut select.order_by {
-                term.expr = substitute_outer_refs_in_expr(
-                    &term.expr,
-                    lookup,
-                    &protected_tables,
-                    protected_unqualified_columns.as_ref(),
-                    &local_output_names,
-                    &visible_ctes,
-                );
-            }
-            if let Some(limit) = &mut select.limit {
-                limit.limit = substitute_outer_refs_in_expr(
-                    &limit.limit,
-                    lookup,
-                    &protected_tables,
-                    protected_unqualified_columns.as_ref(),
-                    &local_output_names,
-                    &visible_ctes,
-                );
-                if let Some(offset) = &mut limit.offset {
-                    *offset = substitute_outer_refs_in_expr(
-                        offset,
-                        lookup,
-                        &protected_tables,
-                        protected_unqualified_columns.as_ref(),
-                        &local_output_names,
-                        &visible_ctes,
-                    );
-                }
-            }
-        }
-    });
-}
-
-fn substitute_outer_refs_in_select_core(
-    core: &mut SelectCore,
-    lookup: &OuterReferenceLookup<'_>,
-    ancestor_tables: &[String],
-    ancestor_unqualified_columns: Option<&HashSet<String>>,
-    cte_scopes: &CteScopes,
-) {
-    let protected_tables = protected_tables_for_core(core, ancestor_tables);
-    let protected_unqualified_columns = protected_unqualified_columns_for_core(
-        core,
+    substitute_outer_refs_in_select_scoped_iter(
+        select,
         lookup,
-        cte_scopes,
+        ancestor_tables,
         ancestor_unqualified_columns,
+        outer_cte_scopes,
     );
-    let local_output_names = collect_select_core_result_aliases(core);
-    let no_local_outputs = HashSet::new();
-    match core {
-        SelectCore::Values(rows) => {
-            for expr in rows.iter_mut().flatten() {
-                *expr = substitute_outer_refs_in_expr(
-                    expr,
-                    lookup,
-                    &protected_tables,
-                    protected_unqualified_columns.as_ref(),
-                    &no_local_outputs,
-                    cte_scopes,
-                );
-            }
-        }
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            for column in columns {
-                if let ResultColumn::Expr { expr, .. } = column {
-                    *expr = substitute_outer_refs_in_expr(
-                        expr,
-                        lookup,
-                        &protected_tables,
-                        protected_unqualified_columns.as_ref(),
-                        &no_local_outputs,
-                        cte_scopes,
-                    );
-                }
-            }
-            // bd-r9dhv: a GROUP BY term may reach an outer column (SQLite
-            // 3.53); output aliases stay local, as for HAVING.
-            for expr in group_by {
-                *expr = substitute_outer_refs_in_expr(
-                    expr,
-                    lookup,
-                    &protected_tables,
-                    protected_unqualified_columns.as_ref(),
-                    &local_output_names,
-                    cte_scopes,
-                );
-            }
-            if let Some(where_clause) = where_clause {
-                **where_clause = substitute_outer_refs_in_expr(
-                    where_clause,
-                    lookup,
-                    &protected_tables,
-                    protected_unqualified_columns.as_ref(),
-                    &local_output_names,
-                    cte_scopes,
-                );
-            }
-            if let Some(from) = from {
-                substitute_outer_refs_in_from_clause(
-                    from,
-                    lookup,
-                    &protected_tables,
-                    protected_unqualified_columns.as_ref(),
-                    cte_scopes,
-                );
-            }
-            if let Some(having) = having {
-                **having = substitute_outer_refs_in_expr(
-                    having,
-                    lookup,
-                    &protected_tables,
-                    protected_unqualified_columns.as_ref(),
-                    &local_output_names,
-                    cte_scopes,
-                );
-            }
-            for window in windows {
-                substitute_outer_refs_in_window_spec(
-                    &mut window.spec,
-                    lookup,
-                    &protected_tables,
-                    protected_unqualified_columns.as_ref(),
-                    cte_scopes,
-                );
-            }
-        }
-    }
-}
-
-fn substitute_outer_refs_in_window_spec(
-    window: &mut WindowSpec,
-    lookup: &OuterReferenceLookup<'_>,
-    protected_tables: &[String],
-    protected_unqualified_columns: Option<&HashSet<String>>,
-    cte_scopes: &CteScopes,
-) {
-    let no_local_outputs = HashSet::new();
-    for expr in &mut window.partition_by {
-        *expr = substitute_outer_refs_in_expr(
-            expr,
-            lookup,
-            protected_tables,
-            protected_unqualified_columns,
-            &no_local_outputs,
-            cte_scopes,
-        );
-    }
-    for term in &mut window.order_by {
-        term.expr = substitute_outer_refs_in_expr(
-            &term.expr,
-            lookup,
-            protected_tables,
-            protected_unqualified_columns,
-            &no_local_outputs,
-            cte_scopes,
-        );
-    }
-    if let Some(frame) = &mut window.frame {
-        substitute_outer_refs_in_frame_spec(
-            frame,
-            lookup,
-            protected_tables,
-            protected_unqualified_columns,
-            cte_scopes,
-        );
-    }
-}
-
-fn substitute_outer_refs_in_frame_spec(
-    frame: &mut FrameSpec,
-    lookup: &OuterReferenceLookup<'_>,
-    protected_tables: &[String],
-    protected_unqualified_columns: Option<&HashSet<String>>,
-    cte_scopes: &CteScopes,
-) {
-    substitute_outer_refs_in_frame_bound(
-        &mut frame.start,
-        lookup,
-        protected_tables,
-        protected_unqualified_columns,
-        cte_scopes,
-    );
-    if let Some(end) = &mut frame.end {
-        substitute_outer_refs_in_frame_bound(
-            end,
-            lookup,
-            protected_tables,
-            protected_unqualified_columns,
-            cte_scopes,
-        );
-    }
-}
-
-fn substitute_outer_refs_in_frame_bound(
-    bound: &mut FrameBound,
-    lookup: &OuterReferenceLookup<'_>,
-    protected_tables: &[String],
-    protected_unqualified_columns: Option<&HashSet<String>>,
-    cte_scopes: &CteScopes,
-) {
-    match bound {
-        FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
-            let no_local_outputs = HashSet::new();
-            **expr = substitute_outer_refs_in_expr(
-                expr,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                &no_local_outputs,
-                cte_scopes,
-            );
-        }
-        FrameBound::UnboundedPreceding
-        | FrameBound::CurrentRow
-        | FrameBound::UnboundedFollowing => {}
-    }
-}
-
-fn substitute_outer_refs_in_from_clause(
-    from: &mut FromClause,
-    lookup: &OuterReferenceLookup<'_>,
-    protected_tables: &[String],
-    protected_unqualified_columns: Option<&HashSet<String>>,
-    cte_scopes: &CteScopes,
-) {
-    substitute_outer_refs_in_table_or_subquery(
-        &mut from.source,
-        lookup,
-        protected_tables,
-        protected_unqualified_columns,
-        cte_scopes,
-    );
-    for join in &mut from.joins {
-        substitute_outer_refs_in_table_or_subquery(
-            &mut join.table,
-            lookup,
-            protected_tables,
-            protected_unqualified_columns,
-            cte_scopes,
-        );
-        if let Some(JoinConstraint::On(on_expr)) = &mut join.constraint {
-            let no_local_outputs = HashSet::new();
-            *on_expr = substitute_outer_refs_in_expr(
-                on_expr,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                &no_local_outputs,
-                cte_scopes,
-            );
-        }
-    }
-}
-
-fn substitute_outer_refs_in_table_or_subquery(
-    source: &mut TableOrSubquery,
-    lookup: &OuterReferenceLookup<'_>,
-    protected_tables: &[String],
-    protected_unqualified_columns: Option<&HashSet<String>>,
-    cte_scopes: &CteScopes,
-) {
-    match source {
-        TableOrSubquery::Table { .. } => {}
-        TableOrSubquery::Subquery { query, .. } => {
-            substitute_outer_refs_in_select_scoped(
-                query,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                cte_scopes,
-            );
-        }
-        TableOrSubquery::TableFunction { args, .. } => {
-            let no_local_outputs = HashSet::new();
-            // bd-l3tce: a table-valued-function argument is evaluated in the
-            // ENCLOSING scope, so an unqualified column there is an outer
-            // reference (the function's own output columns are not visible to
-            // its own args). `collect_known_source_columns` returns `None` for a
-            // TVF source, so the inherited protected set is `None`; with
-            // `probe_unqualified_external_ref = false` that left unqualified `x`
-            // in `json_each(x)` unsubstituted ("column not found: x") while
-            // qualified `t.x` already worked. Fall back to an empty protected
-            // set so an unqualified arg is resolved as an outer ref; a non-outer
-            // arg still resolves to `None` and is left unchanged (no regression).
-            let empty_protected = HashSet::new();
-            let arg_protected = protected_unqualified_columns.or(Some(&empty_protected));
-            for expr in args {
-                *expr = substitute_outer_refs_in_expr(
-                    expr,
-                    lookup,
-                    protected_tables,
-                    arg_protected,
-                    &no_local_outputs,
-                    cte_scopes,
-                );
-            }
-        }
-        TableOrSubquery::ParenJoin(from) => {
-            substitute_outer_refs_in_from_clause(
-                from,
-                lookup,
-                protected_tables,
-                protected_unqualified_columns,
-                cte_scopes,
-            );
-        }
-    }
 }
 
 async fn rewrite_in_ordering_terms(
@@ -172254,399 +167527,18 @@ fn select_projects_wildcard(select: &SelectStatement) -> bool {
 /// evaluate IN subqueries that VDBE codegen cannot handle (those with
 /// GROUP BY, HAVING, windows, compounds, or WITH clauses) — simple
 /// ones are left intact for VDBE runtime probe scans.
-#[allow(clippy::too_many_lines)]
-// Recurses into sub-expressions, so it returns a boxed future rather than using
-// `async fn` sugar (a plain `async fn` cannot call itself without indirection).
 fn rewrite_in_expr<'a>(
     expr: &'a mut Expr,
     conn: &'a Connection,
     rewrite_in_subqueries: bool,
     params: Option<&'a [SqliteValue]>,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-    Box::pin(async move {
-        // bd-and-or-short-circuit-value-jump-gaps-dkswh (root cause A): the eager
-        // prepare-time subquery hoist in the Exists/Subquery arms below runs BEFORE
-        // the planner's GAP-3 fold (planner::fold_binary_literals), so a FROM-bearing
-        // or HAVING `0 AND E` / `E AND 0` executed the erroring operand `E` even
-        // though FALSE absorbs AND and stock sqlite3 3.46.1 never evaluates it
-        // (verified: `SELECT (0 AND (SELECT count(*) FROM json_each('bare'))) FROM t`
-        // and `... HAVING 0 AND (...)` both fold to false in stock, all positions and
-        // polarities). Mirror the GAP-3 fold here, one phase earlier, so the dead
-        // operand — and any subquery it carries — is never hoisted/executed. Only the
-        // *integer literal 0* triggers this (matches stock exactly: `0.0 AND E`,
-        // `'0' AND E`, `0*1 AND E`, `NULL AND E`, and every OR form stay eager).
-        let and_false_span = if let Expr::BinaryOp {
-            op: BinaryOp::And,
-            left,
-            right,
-            span,
-        } = &*expr
-        {
-            if !left.calls_function()
-                && !right.calls_function()
-                && (matches!(left.as_ref(), Expr::Literal(Literal::Integer(0), _))
-                    || matches!(right.as_ref(), Expr::Literal(Literal::Integer(0), _)))
-            {
-                Some(*span)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(span) = and_false_span {
-            *expr = Expr::Literal(Literal::False, span);
-            return Ok(());
-        }
-        match expr {
-            Expr::In {
-                set,
-                expr: inner,
-                not,
-                span,
-            } => {
-                let mut preserve_native_scalar_operand = false;
-                if let Cow::Owned(normalized) = normalize_bare_singleton_in_subquery(set) {
-                    *set = normalized;
-                }
-                if matches!(set, InSet::List(values) if values.is_empty()) {
-                    return Ok(());
-                }
-                if let InSet::Table(name) = set {
-                    *set = InSet::Subquery(Box::new(in_table_name_to_select_statement(name)));
-                }
-                if let InSet::Subquery(sub) = set {
-                    // Correlated IN subqueries reference outer table columns and
-                    // must be evaluated per-row; skip eager rewrite.
-                    let vdbe_supported = in_subquery_supported_by_vdbe(sub, conn);
-                    let is_correlated = rewrite_probe_is_correlated(conn, sub);
-                    // bd-rwaxp: a multi-column scalar-subquery LHS forms a valid
-                    // vector IN only against a subquery RHS — never a literal list
-                    // (validate_in_list_lhs_shape). Materializing the RHS subquery
-                    // into a list would manufacture the `(SELECT a, b) IN (list)`
-                    // shape SQLite rejects as "row value misused" / "sub-select
-                    // returns N columns", which prepare's post-rewrite semantic
-                    // validation would then reject even though the original query
-                    // is valid. The multi-column IN evaluator materializes such a
-                    // subquery itself, so keep it intact for the semantic path.
-                    let lhs_is_vector_subquery = matches!(inner.as_ref(), Expr::Subquery(_, _))
-                        && conn.in_lhs_column_count(inner) > 1;
-                    let grouped_ordered_distinct_safe =
-                        grouped_in_subquery_preserves_ordered_distinct_projection(sub, conn);
-                    let defer_grouped_ordered_distinct = conn
-                        .defer_grouped_ordered_distinct_in_rewrite
-                        .get()
-                        && grouped_ordered_distinct_safe;
-                    let should_eager_rewrite = !is_correlated
-                        && !lhs_is_vector_subquery
-                        // bd-j9tg3: a first-row RETURNING fold leaves a
-                        // target re-read for each row.
-                        && !conn.returning_fold_spares(sub)
-                        && (!vdbe_supported
-                            || (rewrite_in_subqueries
-                                && !conn.skip_statement_memdb_refresh.get()))
-                        // frankensim-kl17o: parameter-dependent IN subqueries must
-                        // not be materialized without bindings (see the Exists arm).
-                        && !(params.is_none() && select_contains_any_placeholder(sub))
-                        && !defer_grouped_ordered_distinct;
-                    preserve_native_scalar_operand = vdbe_supported
-                        && !should_eager_rewrite
-                        && scalar_in_operand_supported_by_complex_vdbe(inner, sub, conn);
-                    if in_subquery_has_ordered_distinct_function_fallback_hazard(sub)
-                        && (!vdbe_supported || should_eager_rewrite)
-                        && !grouped_ordered_distinct_safe
-                    {
-                        return Err(FrankenError::NotImplemented(
-                            "ordered DISTINCT function projection in an IN subquery requires \
-                             deferred projection semantics"
-                                .to_owned(),
-                        ));
-                    }
-                    if should_eager_rewrite {
-                        // Keep VDBE/prepare-time-compatible IN subqueries intact so
-                        // the direct fast paths and one-time materialized probe code
-                        // can still see the original shape. Only eager-rewrite when
-                        // the caller explicitly asked for it or the compiled path
-                        // cannot handle the subquery natively. Execution paths that
-                        // temporarily install mirrored temp tables keep supported
-                        // IN subqueries intact so recursive rewrite-time dispatch
-                        // does not lose those ephemeral relations.
-                        conn.validate_select_column_references(sub)?;
-                        conn.validate_in_subquery_column_count(inner, sub)?;
-                        let rows = conn
-                            .execute_statement(&Statement::Select(*sub.clone()), params)
-                            .await?;
-                        if rows.is_empty() {
-                            // The RHS has already run once. Keep its empty-set
-                            // result without retaining the live subquery AST,
-                            // which would execute it a second time downstream.
-                            // SQLite still evaluates the LHS after a runtime-
-                            // empty subquery (unlike a syntactic `IN ()`).
-                            rewrite_in_expr(inner, conn, rewrite_in_subqueries, params).await?;
-                            let replacement = empty_in_result_after_evaluating_lhs(
-                                inner.as_ref().clone(),
-                                *not,
-                                *span,
-                            );
-                            *expr = replacement;
-                            return Ok(());
-                        }
-                        let literals = conn.materialize_in_subquery_rows(inner, sub, rows)?;
-                        *set = InSet::List(literals);
-                    }
-                }
-                if let InSet::List(exprs) = set {
-                    for e in exprs.iter_mut() {
-                        rewrite_in_expr(e, conn, rewrite_in_subqueries, params).await?;
-                    }
-                }
-                if !preserve_native_scalar_operand {
-                    // bd-2fong: a vector-IN left-hand side legitimately carries
-                    // a multi-column subquery; its width is validated against
-                    // the RHS downstream (validate_in_list_lhs_shape /
-                    // materialization), not by the scalar arity rule.
-                    let _row_value_guard = BoolCellRestoreGuard::new(
-                        &conn.scalar_subquery_row_value_context,
-                        matches!(inner.as_ref(), Expr::Subquery(_, _) | Expr::RowValue(..)),
-                    );
-                    rewrite_in_expr(inner, conn, rewrite_in_subqueries, params).await?;
-                }
-                // Keep vector IN intact. The connection evaluator compares a
-                // row operand once, preserves three-valued tuple semantics,
-                // and applies the final RHS row's per-field affinity/collation
-                // donors. Expanding to OR-of-equalities both duplicated a
-                // volatile LHS and changed SQLite's vector-IN metadata rules.
-            }
-            Expr::Exists {
-                subquery,
-                not,
-                span,
-            } => {
-                // Correlated EXISTS subqueries reference outer table columns and
-                // must be evaluated per-row; skip the eager rewrite so they survive
-                // into the row-level filter evaluation (eval_join_expr).
-                if rewrite_probe_is_correlated(conn, subquery) || conn.returning_fold_spares(subquery)
-                {
-                    return Ok(());
-                }
-                // frankensim-kl17o: a placeholder-bearing subquery is
-                // parameter-dependent. Without bindings (prepare-time rewrite runs
-                // with `params = None`) evaluating it reads NULL for every
-                // placeholder and bakes the wrong literal into the compiled
-                // statement for every later execution.
-                if params.is_none() && select_contains_any_placeholder(subquery) {
-                    return Ok(());
-                }
-                // bd-b887p: only whether a first row exists matters.
-                let mut probe = *subquery.clone();
-                // Names have already been resolved on the original statement.
-                // As in the row evaluator, skip unused result expressions.
-                // A registered aggregate can itself create the only row.
-                if !conn.has_implicit_aggregation_with_registry(&probe) {
-                    strip_exists_subquery_projection(&mut probe);
-                }
-                conn.limit_probe_to_its_first_row(&mut probe);
-                let rows = conn
-                    .execute_statement(&Statement::Select(probe), params)
-                    .await?;
-                let exists = !rows.is_empty();
-                let result = if *not { !exists } else { exists };
-                *expr = Expr::Literal(Literal::Integer(i64::from(result)), *span);
-            }
-            Expr::Subquery(sub, span) => {
-                // Correlated scalar subqueries reference outer table columns and
-                // must be evaluated per-row; skip the eager rewrite so they survive
-                // into the VDBE codegen which handles them via emit_scalar_subquery.
-                if rewrite_probe_is_correlated(conn, sub) || conn.returning_fold_spares(sub) {
-                    return Ok(());
-                }
-                // frankensim-kl17o: parameter-dependent subqueries must not be
-                // folded without bindings (see the Exists arm above).
-                if params.is_none() && select_contains_any_placeholder(sub) {
-                    return Ok(());
-                }
-                // Only fold a *scalar* (single-column) subquery to a literal. A
-                // multi-column row subquery — e.g. the RHS of a row-value assignment
-                // `SET (a, b) = (SELECT a, b FROM ...)` — must survive to codegen,
-                // which binds each output column to its target. Folding it here takes
-                // only the first row's first value and would silently drop the rest.
-                // bd-6utze. bd-2fong: outside a row-value-accepting position that
-                // survival is an error, not a silent NULL — stock SQLite rejects
-                // `SELECT (SELECT * FROM two_col_table)` at prepare with
-                // "sub-select returns 2 columns - expected 1", while our codegen's
-                // emit_scalar_subquery_result_value has no lowering for the shape
-                // and would leave the register NULL.
-                let column_count = conn.select_result_column_count(sub, &[], &mut Vec::new());
-                if column_count != 1 {
-                    if conn.scalar_subquery_row_value_context.get() {
-                        return Ok(());
-                    }
-                    return Err(FrankenError::FunctionError(format!(
-                        "sub-select returns {column_count} columns - expected 1"
-                    )));
-                }
-                // bd-2fong red 2: a scalar subquery donates its result
-                // expression's affinity to enclosing comparisons — SQLite
-                // evaluates `(SELECT CAST(1 AS INTEGER)) = '1'` as 1. Folding
-                // to a bare literal dropped that donor, so comparisons ran
-                // with no affinity. Fold to BoundOuterValue (value +
-                // affinity) whenever the subquery has a derivable affinity;
-                // resolve_operand_affinity already reads it back first.
-                let folded_affinity = {
-                    let schemas = conn.schema.borrow().clone();
-                    conn.scalar_subquery_result_affinity_for_connection(sub, &schemas)
-                };
-                // bd-wp9s1: only the first row is read.
-                let mut probe = *sub.clone();
-                conn.limit_probe_to_its_first_row(&mut probe);
-                let rows = conn
-                    .execute_statement(&Statement::Select(probe), params)
-                    .await?;
-                let val = rows
-                    .into_iter()
-                    .next()
-                    .and_then(|row| row.values.into_iter().next())
-                    .unwrap_or(SqliteValue::Null);
-                *expr = if let Some(affinity) = folded_affinity {
-                    Expr::BoundOuterValue {
-                        value: val,
-                        collation: BoundCollation::Unspecified,
-                        affinity: Some(affinity),
-                        span: *span,
-                    }
-                } else {
-                    materialized_expr(sqlite_value_to_literal(&val), *span)
-                };
-            }
-            Expr::BinaryOp { left, right, .. } => {
-                // bd-2fong: a comparison operand faces a row value when the
-                // OTHER side is a row value (explicit tuple or a multi-column
-                // subquery); only then may a multi-column subquery survive the
-                // rewrite for codegen's vector comparison. `x = (SELECT a, b)`
-                // stays an arity error.
-                let operand_width = |expr: &Expr| -> usize {
-                    match expr {
-                        Expr::RowValue(values, _) => values.len(),
-                        Expr::Subquery(sub, _) => {
-                            conn.select_result_column_count(sub, &[], &mut Vec::new())
-                        }
-                        _ => 1,
-                    }
-                };
-                // This rewrite carries no CTE scope, so `select_result_column_count`
-                // under-counts a `SELECT *` subquery over an out-of-scope CTE to 1.
-                // Fail OPEN: a wildcard-projecting subquery peer's true width may be
-                // >1, so treat it as row-value-capable rather than forcing the
-                // scalar rule (and a false arity error) on the OTHER operand
-                // (bd-wpiq6 M8). Explicit-column widths stay authoritative.
-                let operand_may_be_row_value = |expr: &Expr| -> bool {
-                    operand_width(expr) > 1
-                        || matches!(expr, Expr::Subquery(sub, _) if select_projects_wildcard(sub))
-                };
-                // Grant the exemption only when the operand IS the subquery:
-                // if it merely contains one deeper down (CASE arm, function
-                // argument), that inner position is scalar and must keep the
-                // arity error.
-                let left_faces_row_value = matches!(left.as_ref(), Expr::Subquery(_, _))
-                    && operand_may_be_row_value(right);
-                let right_faces_row_value = matches!(right.as_ref(), Expr::Subquery(_, _))
-                    && operand_may_be_row_value(left);
-                {
-                    let _row_value_guard = BoolCellRestoreGuard::new(
-                        &conn.scalar_subquery_row_value_context,
-                        left_faces_row_value,
-                    );
-                    rewrite_in_expr(left, conn, rewrite_in_subqueries, params).await?;
-                }
-                {
-                    let _row_value_guard = BoolCellRestoreGuard::new(
-                        &conn.scalar_subquery_row_value_context,
-                        right_faces_row_value,
-                    );
-                    rewrite_in_expr(right, conn, rewrite_in_subqueries, params).await?;
-                }
-            }
-            Expr::UnaryOp { expr: inner, .. }
-            | Expr::IsNull { expr: inner, .. }
-            | Expr::Cast { expr: inner, .. }
-            | Expr::Collate { expr: inner, .. } => {
-                rewrite_in_expr(inner, conn, rewrite_in_subqueries, params).await?;
-            }
-            Expr::Between {
-                expr: inner,
-                low,
-                high,
-                ..
-            } => {
-                rewrite_in_expr(inner, conn, rewrite_in_subqueries, params).await?;
-                rewrite_in_expr(low, conn, rewrite_in_subqueries, params).await?;
-                rewrite_in_expr(high, conn, rewrite_in_subqueries, params).await?;
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                if let Some(op) = operand.as_mut() {
-                    rewrite_in_expr(op, conn, rewrite_in_subqueries, params).await?;
-                }
-                for (cond, then) in whens.iter_mut() {
-                    rewrite_in_expr(cond, conn, rewrite_in_subqueries, params).await?;
-                    rewrite_in_expr(then, conn, rewrite_in_subqueries, params).await?;
-                }
-                if let Some(el) = else_expr.as_mut() {
-                    rewrite_in_expr(el, conn, rewrite_in_subqueries, params).await?;
-                }
-            }
-            Expr::FunctionCall {
-                args,
-                order_by,
-                filter,
-                over,
-                ..
-            } => {
-                if let FunctionArgs::List(exprs) = args {
-                    for e in exprs.iter_mut() {
-                        rewrite_in_expr(e, conn, rewrite_in_subqueries, params).await?;
-                    }
-                }
-                rewrite_in_ordering_terms(order_by, conn, rewrite_in_subqueries, params).await?;
-                if let Some(filter_expr) = filter.as_mut() {
-                    rewrite_in_expr(filter_expr, conn, rewrite_in_subqueries, params).await?;
-                }
-                if let Some(window) = over.as_mut() {
-                    rewrite_in_window_spec(window, conn, rewrite_in_subqueries, params).await?;
-                }
-            }
-            Expr::Like {
-                expr: inner,
-                pattern,
-                escape,
-                ..
-            } => {
-                rewrite_in_expr(inner, conn, rewrite_in_subqueries, params).await?;
-                rewrite_in_expr(pattern, conn, rewrite_in_subqueries, params).await?;
-                if let Some(escape_expr) = escape.as_mut() {
-                    rewrite_in_expr(escape_expr, conn, rewrite_in_subqueries, params).await?;
-                }
-            }
-            Expr::JsonAccess {
-                expr: inner, path, ..
-            } => {
-                rewrite_in_expr(inner, conn, rewrite_in_subqueries, params).await?;
-                rewrite_in_expr(path, conn, rewrite_in_subqueries, params).await?;
-            }
-            Expr::RowValue(values, _) => {
-                for value in values.iter_mut() {
-                    rewrite_in_expr(value, conn, rewrite_in_subqueries, params).await?;
-                }
-            }
-            // Leaf nodes that contain no sub-expressions.
-            _ => {}
-        }
-        Ok(())
-    })
+    Box::pin(rewrite_expr_bottom_up(
+        expr,
+        conn,
+        rewrite_in_subqueries,
+        params,
+    ))
 }
 
 /// Convert a `SqliteValue` into a synthetic `Expr::Literal`.
@@ -187605,24 +182497,7 @@ fn resolve_order_term_idx_for_table(
 /// harmless expression merely because an equivalent temporary sort column was
 /// appended by a fallback executor.
 fn connection_order_by_integer_ordinal(expr: &Expr) -> Option<i64> {
-    if expr_folds_to_integer_zero_via_and(expr) {
-        return Some(0);
-    }
-    match expr {
-        Expr::Literal(Literal::Integer(value), _) => Some(*value),
-        Expr::UnaryOp {
-            op: UnaryOp::Plus,
-            expr,
-            ..
-        }
-        | Expr::Collate { expr, .. } => connection_order_by_integer_ordinal(expr),
-        Expr::UnaryOp {
-            op: UnaryOp::Negate,
-            expr,
-            ..
-        } => connection_order_by_integer_ordinal(expr)?.checked_neg(),
-        _ => None,
-    }
+    connection_order_by_integer_ordinal_iter(expr)
 }
 
 /// Sort result rows by ORDER BY terms (for GROUP BY post-processing).
@@ -193483,16 +188358,7 @@ fn fold_select_filters_absorbing_true_or(select: &mut SelectStatement) {
 /// recursively nested `AND` expressions containing such a zero. Keywords such
 /// as `FALSE`, numeric `0.0`, unary `+0`, and COLLATE-wrapped zero remain live.
 fn expr_folds_to_integer_zero_via_and(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(Literal::Integer(0), _) => true,
-        Expr::BinaryOp {
-            left,
-            op: BinaryOp::And,
-            right,
-            ..
-        } => expr_folds_to_integer_zero_via_and(left) || expr_folds_to_integer_zero_via_and(right),
-        _ => false,
-    }
+    expr_folds_to_integer_zero_via_and_iter(expr)
 }
 
 /// bd-0ivvf / bd-vi8lh: the compile-time truthiness of a *literal* constant that
@@ -197254,67 +192120,7 @@ fn singleton_in_rhs_is_constant(expr: &Expr, registry: &FunctionRegistry) -> boo
 /// search, and otherwise the first collated child in SQLite's expression-list
 /// order wins. It deliberately does not enumerate every COLLATE descendant.
 fn first_explicit_collation_name(expr: &Expr) -> Option<&str> {
-    if expr_folds_to_integer_zero_via_and(expr) {
-        return None;
-    }
-    match expr {
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Raise { .. }
-        | Expr::Placeholder(_, _)
-        | Expr::Subquery(_, _)
-        | Expr::Exists { .. } => None,
-        Expr::BinaryOp { left, right, .. } => {
-            first_explicit_collation_name(left).or_else(|| first_explicit_collation_name(right))
-        }
-        Expr::UnaryOp { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            first_explicit_collation_name(expr)
-        }
-        Expr::Collate { collation, .. } => Some(collation),
-        Expr::Between {
-            expr, low, high, ..
-        } => first_explicit_collation_name(expr)
-            .or_else(|| first_explicit_collation_name(low))
-            .or_else(|| first_explicit_collation_name(high)),
-        Expr::In { expr, set, .. } => match set {
-            InSet::List(values) if values.is_empty() => None,
-            InSet::List(values) => first_explicit_collation_name(expr)
-                .or_else(|| values.iter().find_map(first_explicit_collation_name)),
-            InSet::Subquery(_) | InSet::Table(_) => first_explicit_collation_name(expr),
-        },
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => first_explicit_collation_name(pattern)
-            .or_else(|| first_explicit_collation_name(expr))
-            .or_else(|| escape.as_deref().and_then(first_explicit_collation_name)),
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => operand
-            .as_deref()
-            .and_then(first_explicit_collation_name)
-            .or_else(|| {
-                whens.iter().find_map(|(condition, value)| {
-                    first_explicit_collation_name(condition)
-                        .or_else(|| first_explicit_collation_name(value))
-                })
-            })
-            .or_else(|| else_expr.as_deref().and_then(first_explicit_collation_name)),
-        Expr::FunctionCall { args, .. } => match args {
-            FunctionArgs::Star => None,
-            FunctionArgs::List(values) => values.iter().find_map(first_explicit_collation_name),
-        },
-        Expr::JsonAccess { expr, path, .. } => {
-            first_explicit_collation_name(expr).or_else(|| first_explicit_collation_name(path))
-        }
-        Expr::RowValue(values, _) => values.first().and_then(first_explicit_collation_name),
-    }
+    first_explicit_collation_name_iter(expr)
 }
 
 fn validate_expr_collation_boundary(
@@ -197332,8 +192138,7 @@ fn validate_expr_collation_boundary_cached(
     registry: &CollationRegistry,
     cache: &mut CollationConsumerVisitCache,
 ) -> Result<()> {
-    validate_expr_collation_winner(expr, registry)?;
-    validate_expr_collation_consumers_cached(connection, expr, registry, cache)
+    validate_expr_collation_boundary_cached_iter(connection, expr, registry, cache)
 }
 
 /// Validate every collation dependency that VDBE codegen can inherit from the
@@ -197905,264 +192710,13 @@ fn validate_expr_collation_consumers(
     validate_expr_collation_consumers_cached(connection, expr, registry, &mut cache)
 }
 
-#[allow(clippy::too_many_lines)]
 fn validate_expr_collation_consumers_cached(
     connection: &Connection,
     expr: &Expr,
     registry: &CollationRegistry,
     cache: &mut CollationConsumerVisitCache,
 ) -> Result<()> {
-    if expr_folds_to_integer_zero_via_and(expr) {
-        return Ok(());
-    }
-    match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => Ok(()),
-        Expr::Raise { message, .. } => message.as_deref().map_or(Ok(()), |m| {
-            validate_expr_collation_consumers_cached(connection, m, registry, cache)
-        }),
-        Expr::BinaryOp {
-            left, op, right, ..
-        } => {
-            if binary_op_consumes_collation(*op) && op.truth_test(right).is_none() {
-                validate_direct_subquery_collation_consumers_cached(
-                    connection, left, registry, cache,
-                )?;
-                validate_direct_subquery_collation_consumers_cached(
-                    connection, right, registry, cache,
-                )?;
-                validate_binary_comparison_collation(left, right, registry)?;
-            }
-            validate_expr_collation_consumers_cached(connection, left, registry, cache)?;
-            validate_expr_collation_consumers_cached(connection, right, registry, cache)?;
-            Ok(())
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => {
-            validate_expr_collation_consumers_cached(connection, expr, registry, cache)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            validate_direct_subquery_collation_consumers_cached(connection, expr, registry, cache)?;
-            validate_direct_subquery_collation_consumers_cached(connection, low, registry, cache)?;
-            validate_binary_comparison_collation(expr, low, registry)?;
-            validate_expr_collation_consumers_cached(connection, expr, registry, cache)?;
-            validate_expr_collation_consumers_cached(connection, low, registry, cache)?;
-            validate_direct_subquery_collation_consumers_cached(connection, high, registry, cache)?;
-            validate_binary_comparison_collation(expr, high, registry)?;
-            validate_expr_collation_consumers_cached(connection, high, registry, cache)?;
-            Ok(())
-        }
-        Expr::In { expr, set, .. } => {
-            let normalized_set = normalize_bare_singleton_in_subquery(set);
-            let set = normalized_set.as_ref();
-            if matches!(set, InSet::List(values) if values.is_empty()) {
-                return Ok(());
-            }
-            match set {
-                InSet::List(values) => {
-                    validate_in_list_membership_collations(connection, expr, values, registry)?;
-                    validate_expr_collation_consumers_cached(connection, expr, registry, cache)?;
-                    for value in values {
-                        validate_expr_collation_consumers_cached(
-                            connection, value, registry, cache,
-                        )?;
-                    }
-                }
-                InSet::Subquery(subquery) => {
-                    let multirow_values = matches!(
-                        &subquery.body.select,
-                        SelectCore::Values(rows) if rows.len() > 1
-                    );
-                    if multirow_values {
-                        validate_select_collation_consumers_cached(
-                            connection,
-                            subquery,
-                            SubqueryCollationUse::InRhs,
-                            registry,
-                            cache,
-                        )?;
-                    }
-                    validate_expr_collation_consumers_cached(connection, expr, registry, cache)?;
-                    if !multirow_values {
-                        validate_select_collation_consumers_cached(
-                            connection,
-                            subquery,
-                            SubqueryCollationUse::InRhs,
-                            registry,
-                            cache,
-                        )?;
-                    }
-                    validate_in_subquery_comparison_collations(expr, subquery, registry)?;
-                }
-                InSet::Table(_) => {
-                    validate_expr_collation_consumers_cached(connection, expr, registry, cache)?;
-                }
-            }
-            Ok(())
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            validate_expr_collation_consumers_cached(connection, pattern, registry, cache)?;
-            validate_expr_collation_consumers_cached(connection, expr, registry, cache)?;
-            if let Some(escape) = escape {
-                validate_expr_collation_consumers_cached(connection, escape, registry, cache)?;
-            }
-            Ok(())
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(operand) = operand {
-                if let Some((first_condition, _)) = whens.first() {
-                    validate_direct_subquery_collation_consumers_cached(
-                        connection, operand, registry, cache,
-                    )?;
-                    validate_direct_subquery_collation_consumers_cached(
-                        connection,
-                        first_condition,
-                        registry,
-                        cache,
-                    )?;
-                    validate_binary_comparison_collation(operand, first_condition, registry)?;
-                }
-                validate_expr_collation_consumers_cached(connection, operand, registry, cache)?;
-                for (index, (condition, value)) in whens.iter().enumerate() {
-                    if index != 0 {
-                        validate_direct_subquery_collation_consumers_cached(
-                            connection, condition, registry, cache,
-                        )?;
-                        validate_binary_comparison_collation(operand, condition, registry)?;
-                    }
-                    validate_expr_collation_consumers_cached(
-                        connection, condition, registry, cache,
-                    )?;
-                    validate_expr_collation_consumers_cached(connection, value, registry, cache)?;
-                }
-            } else {
-                for (condition, value) in whens {
-                    validate_expr_collation_consumers_cached(
-                        connection, condition, registry, cache,
-                    )?;
-                    validate_expr_collation_consumers_cached(connection, value, registry, cache)?;
-                }
-            }
-            if let Some(else_expr) = else_expr {
-                validate_expr_collation_consumers_cached(connection, else_expr, registry, cache)?;
-            }
-            Ok(())
-        }
-        Expr::FunctionCall {
-            name,
-            args,
-            distinct,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            let unary_min_or_max = matches!(args, FunctionArgs::List(values) if values.len() == 1)
-                && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
-                && selected_function_is_builtin(connection, name, args, over.as_ref());
-            if !unary_min_or_max {
-                for term in order_by.iter().rev() {
-                    validate_expr_collation_boundary_cached(
-                        connection, &term.expr, registry, cache,
-                    )?;
-                }
-            }
-            if let FunctionArgs::List(values) = args {
-                if *distinct {
-                    for value in values {
-                        validate_expr_collation_boundary_cached(connection, value, registry, cache)?;
-                    }
-                }
-                if function_consumes_argument_collation(connection, name, args, over.as_ref()) {
-                    validate_function_argument_collation(values, registry)?;
-                }
-            }
-            if let Some(filter) = filter {
-                validate_expr_collation_consumers_cached(connection, filter, registry, cache)?;
-            }
-            if let FunctionArgs::List(values) = args {
-                for value in values {
-                    validate_expr_collation_consumers_cached(connection, value, registry, cache)?;
-                }
-            }
-            Ok(())
-        }
-        Expr::Subquery(subquery, _) => validate_select_collation_consumers_cached(
-            connection,
-            subquery,
-            SubqueryCollationUse::Scalar,
-            registry,
-            cache,
-        ),
-        Expr::Exists { subquery, .. } => validate_select_collation_consumers_cached(
-            connection,
-            subquery,
-            SubqueryCollationUse::Exists,
-            registry,
-            cache,
-        ),
-        Expr::JsonAccess {
-            expr, path, arrow, ..
-        } => {
-            if connection
-                .func_registry
-                .borrow()
-                .scalar_consumes_argument_collation(json_access_function_name(*arrow), 2)
-                .unwrap_or(false)
-            {
-                validate_function_argument_collation([expr.as_ref(), path.as_ref()], registry)?;
-            }
-            validate_expr_collation_consumers_cached(connection, expr, registry, cache)?;
-            validate_expr_collation_consumers_cached(connection, path, registry, cache)
-        }
-        Expr::RowValue(values, _) => {
-            for value in values {
-                validate_expr_collation_consumers_cached(connection, value, registry, cache)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn validate_direct_subquery_collation_consumers_cached(
-    connection: &Connection,
-    expr: &Expr,
-    registry: &CollationRegistry,
-    cache: &mut CollationConsumerVisitCache,
-) -> Result<()> {
-    match expr {
-        Expr::Subquery(select, _) => validate_select_collation_consumers_cached(
-            connection,
-            select,
-            SubqueryCollationUse::Scalar,
-            registry,
-            cache,
-        ),
-        Expr::Exists { subquery, .. } => validate_select_collation_consumers_cached(
-            connection,
-            subquery,
-            SubqueryCollationUse::Exists,
-            registry,
-            cache,
-        ),
-        _ => Ok(()),
-    }
+    validate_expr_collation_consumers_cached_iter(connection, expr, registry, cache)
 }
 
 fn validate_in_list_membership_collations(
@@ -199057,127 +193611,14 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
     }
 
     fn validate_select(&mut self, select: &'select SelectStatement) -> Result<()> {
-        with_view_expansion_stack(|| {
-            let scope_depth = self.scopes.len();
-            if let Some(with) = &select.with {
-                self.scopes.push(&with.ctes);
-            }
-
-            let rightmost_index = select.body.compounds.len();
-            let result: Result<()> = (|| {
-                for index in (0..=rightmost_index).rev() {
-                    let core = if index == 0 {
-                        &select.body.select
-                    } else {
-                        &select.body.compounds[index - 1].1
-                    };
-                    self.validate_named_window_definition_legality(core)?;
-                    self.validate_core_early(core)?;
-                    if index == rightmost_index {
-                        let window_scope_depth = self.named_window_scopes.len();
-                        self.named_window_scopes
-                            .push(select_core_named_windows(core));
-                        let top_level_result: Result<()> = (|| {
-                            for term in &select.order_by {
-                                self.validate_expr(&term.expr)?;
-                            }
-                            if let Some(limit) = &select.limit {
-                                self.validate_expr(&limit.limit)?;
-                                if let Some(offset) = &limit.offset {
-                                    self.validate_expr(offset)?;
-                                }
-                            }
-                            Ok(())
-                        })();
-                        self.named_window_scopes.truncate(window_scope_depth);
-                        top_level_result?;
-                    }
-                    self.validate_core_late(core)?;
-                }
-                Ok(())
-            })();
-            self.scopes.truncate(scope_depth);
-            result
-        })
+        self.validate_select_iter(select)
     }
 
     /// bd-w78tx: the relations one trigger body statement names, in stock's
     /// order: a DML statement's target, then its WITH, sources and
     /// expressions.
     fn validate_trigger_body_statement(&mut self, statement: &'select Statement) -> Result<()> {
-        let (target, with) = match statement {
-            Statement::Select(select) => return self.validate_select(select),
-            Statement::Insert(insert) => (&insert.table, insert.with.as_ref()),
-            Statement::Update(update) => (&update.table.name, update.with.as_ref()),
-            Statement::Delete(delete) => (&delete.table.name, delete.with.as_ref()),
-            _ => return Ok(()),
-        };
-        self.validate_catalog_relation(target)?;
-        let scope_depth = self.scopes.len();
-        if let Some(with) = with {
-            self.scopes.push(&with.ctes);
-        }
-        let result: Result<()> = (|| {
-            let (order_by, limit) = match statement {
-                Statement::Insert(insert) => {
-                    match &insert.source {
-                        InsertSource::Values(rows) => {
-                            for expr in rows.iter().flatten() {
-                                self.validate_expr(expr)?;
-                            }
-                        }
-                        InsertSource::Select(select) => self.validate_select(select)?,
-                        InsertSource::DefaultValues => {}
-                    }
-                    for clause in &insert.upsert {
-                        if let fsqlite_ast::UpsertAction::Update {
-                            assignments,
-                            where_clause,
-                        } = &clause.action
-                        {
-                            for assignment in assignments {
-                                self.validate_expr(&assignment.value)?;
-                            }
-                            if let Some(where_clause) = where_clause {
-                                self.validate_expr(where_clause)?;
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-                Statement::Update(update) => {
-                    if let Some(from) = &update.from {
-                        self.validate_from_sources(from)?;
-                    }
-                    for assignment in &update.assignments {
-                        self.validate_expr(&assignment.value)?;
-                    }
-                    if let Some(where_clause) = &update.where_clause {
-                        self.validate_expr(where_clause)?;
-                    }
-                    (&update.order_by, &update.limit)
-                }
-                Statement::Delete(delete) => {
-                    if let Some(where_clause) = &delete.where_clause {
-                        self.validate_expr(where_clause)?;
-                    }
-                    (&delete.order_by, &delete.limit)
-                }
-                _ => return Ok(()),
-            };
-            for term in order_by {
-                self.validate_expr(&term.expr)?;
-            }
-            if let Some(limit) = limit {
-                self.validate_expr(&limit.limit)?;
-                if let Some(offset) = &limit.offset {
-                    self.validate_expr(offset)?;
-                }
-            }
-            Ok(())
-        })();
-        self.scopes.truncate(scope_depth);
-        result
+        self.validate_trigger_body_statement_iter(statement)
     }
 
     /// bd-x9br8: validate catalog relations referenced inside an INSERT's
@@ -199186,45 +193627,7 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         &mut self,
         insert: &'select fsqlite_ast::InsertStatement,
     ) -> Result<()> {
-        self.validate_catalog_relation(&insert.table)?;
-        let scope_depth = self.scopes.len();
-        if let Some(with) = &insert.with {
-            self.scopes.push(&with.ctes);
-        }
-        let result: Result<()> = (|| {
-            if let InsertSource::Values(rows) = &insert.source {
-                for expr in rows.iter().flatten() {
-                    self.validate_expr(expr)?;
-                }
-            }
-            for clause in &insert.upsert {
-                if let Some(target_where) = clause
-                    .target
-                    .as_ref()
-                    .and_then(|target| target.where_clause.as_ref())
-                {
-                    self.validate_expr(target_where)?;
-                }
-                if let fsqlite_ast::UpsertAction::Update {
-                    assignments,
-                    where_clause,
-                } = &clause.action
-                {
-                    for assignment in assignments {
-                        self.validate_expr(&assignment.value)?;
-                    }
-                    if let Some(predicate) = where_clause.as_deref() {
-                        self.validate_expr(predicate)?;
-                    }
-                }
-            }
-            for expr in result_column_exprs(&insert.returning) {
-                self.validate_expr(expr)?;
-            }
-            Ok(())
-        })();
-        self.scopes.truncate(scope_depth);
-        result
+        self.validate_dml_insert_relations_iter(insert)
     }
 
     /// bd-x9br8: validate catalog relations referenced inside an UPDATE's
@@ -199234,37 +193637,7 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         &mut self,
         update: &'select fsqlite_ast::UpdateStatement,
     ) -> Result<()> {
-        self.validate_catalog_relation(&update.table.name)?;
-        let scope_depth = self.scopes.len();
-        if let Some(with) = &update.with {
-            self.scopes.push(&with.ctes);
-        }
-        let result: Result<()> = (|| {
-            if let Some(from) = &update.from {
-                self.validate_from_sources(from)?;
-            }
-            for assignment in &update.assignments {
-                self.validate_expr(&assignment.value)?;
-            }
-            if let Some(predicate) = &update.where_clause {
-                self.validate_expr(predicate)?;
-            }
-            for term in &update.order_by {
-                self.validate_expr(&term.expr)?;
-            }
-            if let Some(limit) = &update.limit {
-                self.validate_expr(&limit.limit)?;
-                if let Some(offset) = &limit.offset {
-                    self.validate_expr(offset)?;
-                }
-            }
-            for expr in result_column_exprs(&update.returning) {
-                self.validate_expr(expr)?;
-            }
-            Ok(())
-        })();
-        self.scopes.truncate(scope_depth);
-        result
+        self.validate_dml_update_relations_iter(update)
     }
 
     /// bd-x9br8: validate catalog relations referenced inside a DELETE's
@@ -199273,31 +193646,30 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         &mut self,
         delete: &'select fsqlite_ast::DeleteStatement,
     ) -> Result<()> {
-        self.validate_catalog_relation(&delete.table.name)?;
-        let scope_depth = self.scopes.len();
-        if let Some(with) = &delete.with {
-            self.scopes.push(&with.ctes);
-        }
-        let result: Result<()> = (|| {
-            if let Some(predicate) = &delete.where_clause {
-                self.validate_expr(predicate)?;
-            }
-            for term in &delete.order_by {
-                self.validate_expr(&term.expr)?;
-            }
-            if let Some(limit) = &delete.limit {
-                self.validate_expr(&limit.limit)?;
-                if let Some(offset) = &limit.offset {
-                    self.validate_expr(offset)?;
-                }
-            }
-            for expr in result_column_exprs(&delete.returning) {
-                self.validate_expr(expr)?;
-            }
-            Ok(())
-        })();
-        self.scopes.truncate(scope_depth);
-        result
+        self.validate_dml_delete_relations_iter(delete)
+    }
+
+    fn validate_expr(&mut self, expr: &'select Expr) -> Result<()> {
+        self.validate_expr_iter(expr)
+    }
+
+    fn validate_catalog_relation(&mut self, name: &QualifiedName) -> Result<()> {
+        self.validate_catalog_relation_iter(name)
+    }
+
+    fn validate_local_catalog_relation(
+        &mut self,
+        relation_name: &str,
+        scope: PragmaSchemaScope,
+        main_label: &str,
+        relation_error_name: impl FnOnce() -> String,
+    ) -> Result<()> {
+        self.validate_local_catalog_relation_iter(
+            relation_name,
+            scope,
+            main_label,
+            relation_error_name,
+        )
     }
 
     fn validate_named_window_definition_legality(&self, core: &SelectCore) -> Result<()> {
@@ -199309,106 +193681,6 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
             .map(|definition| (definition.name.to_ascii_uppercase(), &definition.spec))
             .collect::<Vec<_>>();
         validate_named_window_definitions(&named_windows)
-    }
-
-    fn validate_core_early(&mut self, core: &'select SelectCore) -> Result<()> {
-        match core {
-            SelectCore::Values(rows) => {
-                let window_scope_depth = self.named_window_scopes.len();
-                self.named_window_scopes.push(&[]);
-                let result: Result<()> = (|| {
-                    for row in rows.iter().rev() {
-                        for expr in row {
-                            self.validate_expr(expr)?;
-                        }
-                    }
-                    Ok(())
-                })();
-                self.named_window_scopes.truncate(window_scope_depth);
-                result?;
-            }
-            SelectCore::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                having,
-                windows,
-                ..
-            } => {
-                let window_scope_depth = self.named_window_scopes.len();
-                self.named_window_scopes.push(windows);
-                let result: Result<()> = (|| {
-                    if let Some(from) = from {
-                        self.validate_from_sources(from)?;
-                    }
-                    for column in columns {
-                        if let ResultColumn::Expr { expr, .. } = column {
-                            self.validate_expr(expr)?;
-                        }
-                    }
-                    if let Some(predicate) = where_clause {
-                        self.validate_expr(predicate)?;
-                    }
-                    if let Some(from) = from {
-                        self.validate_join_on_expressions(from)?;
-                    }
-                    for expr in group_by {
-                        self.validate_expr(expr)?;
-                    }
-                    if let Some(predicate) = having {
-                        self.validate_expr(predicate)?;
-                    }
-                    Ok(())
-                })();
-                self.named_window_scopes.truncate(window_scope_depth);
-                result?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_core_late(&mut self, core: &'select SelectCore) -> Result<()> {
-        let SelectCore::Select { from, windows, .. } = core else {
-            return Ok(());
-        };
-        for definition in windows.iter().rev() {
-            let key = std::ptr::from_ref(&definition.spec);
-            if !self.suppressed_window_relations.contains(&key) {
-                self.validate_window_clauses(&definition.spec)?;
-            }
-        }
-        if let Some(from) = from {
-            self.validate_table_function_args(from)?;
-        }
-        Ok(())
-    }
-
-    fn validate_from_sources(&mut self, from: &'select FromClause) -> Result<()> {
-        self.validate_source(&from.source)?;
-        for join in &from.joins {
-            self.validate_source(&join.table)?;
-            // bd-tltb0: a CREATE VIEW/TRIGGER preserves the constraint.
-            // Check it when resolving the body, before any execution path
-            // can interpret the NATURAL join and ignore the explicit clause.
-            if join.join_type.natural && join.constraint.is_some() {
-                return Err(FrankenError::FunctionError(
-                    "a NATURAL join may not have an ON or USING clause".to_owned(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_source(&mut self, source: &'select TableOrSubquery) -> Result<()> {
-        match source {
-            TableOrSubquery::Table { name, .. } => self.validate_relation(name),
-            TableOrSubquery::Subquery { query, .. } => self.validate_select(query),
-            TableOrSubquery::TableFunction {
-                schema, name, args, ..
-            } => self.validate_table_function_source(schema.as_deref(), name, args.len()),
-            TableOrSubquery::ParenJoin(from) => self.validate_from_sources(from),
-        }
     }
 
     fn validate_table_function_source(
@@ -199456,12 +193728,6 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         Ok(())
     }
 
-    /// bd-4xgk8: a persistent view's or trigger's body is schema SQL, the
-    /// only SQL this resolver checks with `persistent_owner_label` set
-    /// (TEMP bodies leave it unset, as stock's fix-up leaves their FROM items
-    /// unmarked). Stock refuses such a body a virtual table whose module risk
-    /// exceeds what `PRAGMA trusted_schema` allows (`selectExpander`), naming
-    /// the table as the table function is spelled or as it was declared.
     fn refuse_unsafe_schema_vtab(&self, display_name: &str, risk: VtabRiskLevel) -> Result<()> {
         if risk.refused_from_schema(self.connection.pragma_state.borrow().trusted_schema) {
             return Err(FrankenError::FunctionError(format!(
@@ -199471,8 +193737,6 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         Ok(())
     }
 
-    /// [`refuse_unsafe_schema_vtab`](Self::refuse_unsafe_schema_vtab) for a
-    /// FROM item that resolved to the live virtual table `table_name`.
     fn refuse_unsafe_schema_vtab_instance(&self, table_name: &str) -> Result<()> {
         if self.persistent_owner_label.is_none()
             || !self.connection.schema_vtab_reads_may_be_refused()
@@ -199483,177 +193747,6 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
             Some((declared_name, risk)) => self.refuse_unsafe_schema_vtab(&declared_name, risk),
             None => Ok(()),
         }
-    }
-
-    fn validate_join_on_expressions(&mut self, from: &'select FromClause) -> Result<()> {
-        if let TableOrSubquery::ParenJoin(nested) = &from.source {
-            self.validate_join_on_expressions(nested)?;
-        }
-        for join in &from.joins {
-            if let TableOrSubquery::ParenJoin(nested) = &join.table {
-                self.validate_join_on_expressions(nested)?;
-            }
-            if let Some(JoinConstraint::On(expr)) = &join.constraint {
-                self.validate_expr(expr)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_table_function_args(&mut self, from: &'select FromClause) -> Result<()> {
-        self.validate_source_table_function_args(&from.source)?;
-        for join in &from.joins {
-            self.validate_source_table_function_args(&join.table)?;
-        }
-        Ok(())
-    }
-
-    fn validate_source_table_function_args(
-        &mut self,
-        source: &'select TableOrSubquery,
-    ) -> Result<()> {
-        match source {
-            TableOrSubquery::TableFunction { args, .. } => {
-                for arg in args {
-                    self.validate_expr(arg)?;
-                }
-                Ok(())
-            }
-            TableOrSubquery::ParenJoin(from) => self.validate_table_function_args(from),
-            TableOrSubquery::Table { .. } | TableOrSubquery::Subquery { .. } => Ok(()),
-        }
-    }
-
-    fn validate_expr(&mut self, expr: &'select Expr) -> Result<()> {
-        if expr_folds_to_integer_zero_via_and(expr) {
-            return Ok(());
-        }
-        match expr {
-            Expr::Raise { message, .. } => {
-                if let Some(message) = message {
-                    self.validate_expr(message)?;
-                }
-                Ok(())
-            }
-            Expr::BoundOuterValue { .. }
-            | Expr::Literal(_, _)
-            | Expr::Column(_, _)
-            | Expr::Placeholder(_, _) => Ok(()),
-            Expr::BinaryOp { left, right, .. }
-            | Expr::JsonAccess {
-                expr: left,
-                path: right,
-                ..
-            } => {
-                self.validate_expr(left)?;
-                self.validate_expr(right)
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. } => self.validate_expr(expr),
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.validate_expr(expr)?;
-                self.validate_expr(low)?;
-                self.validate_expr(high)
-            }
-            Expr::In { expr, set, .. } => {
-                if matches!(set, InSet::List(values) if values.is_empty()) {
-                    return Ok(());
-                }
-                self.validate_expr(expr)?;
-                match set {
-                    InSet::List(values) => {
-                        for value in values {
-                            self.validate_expr(value)?;
-                        }
-                    }
-                    InSet::Subquery(query) => self.validate_select(query)?,
-                    InSet::Table(name) => self.validate_relation(name)?,
-                }
-                Ok(())
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => {
-                self.validate_expr(pattern)?;
-                self.validate_expr(expr)?;
-                if let Some(escape) = escape {
-                    self.validate_expr(escape)?;
-                }
-                Ok(())
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                if let Some(operand) = operand {
-                    self.validate_expr(operand)?;
-                }
-                for (condition, value) in whens {
-                    self.validate_expr(condition)?;
-                    self.validate_expr(value)?;
-                }
-                if let Some(else_expr) = else_expr {
-                    self.validate_expr(else_expr)?;
-                }
-                Ok(())
-            }
-            Expr::Subquery(query, _) => self.validate_select(query),
-            Expr::Exists { subquery, .. } => self.validate_select(subquery),
-            Expr::FunctionCall {
-                args,
-                order_by,
-                filter,
-                over,
-                ..
-            } => {
-                for term in order_by {
-                    self.validate_expr(&term.expr)?;
-                }
-                if let FunctionArgs::List(values) = args {
-                    for value in values {
-                        self.validate_expr(value)?;
-                    }
-                }
-                if let Some(window) = over {
-                    self.validate_used_window(window)?;
-                }
-                if let Some(filter) = filter {
-                    self.validate_expr(filter)?;
-                }
-                Ok(())
-            }
-            Expr::RowValue(values, _) => {
-                for value in values {
-                    self.validate_expr(value)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn validate_used_window(&mut self, window: &'select WindowSpec) -> Result<()> {
-        let named_windows = self.current_named_windows().unwrap_or_default();
-        match resolved_window_spec_chain(window, named_windows) {
-            Ok(_) => {}
-            Err(FrankenError::FunctionError(message))
-                if message.starts_with("cannot override ")
-                    && matches!(window.window_ref.as_ref(), Some(WindowReference::Direct(_))) =>
-            {
-                self.suppress_used_window_chain(window, named_windows);
-                return Ok(());
-            }
-            Err(_) => {}
-        }
-        self.validate_window_clauses(window)
     }
 
     fn suppress_used_window_chain(
@@ -199693,16 +193786,6 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         }
     }
 
-    fn validate_window_clauses(&mut self, window: &'select WindowSpec) -> Result<()> {
-        for term in &window.order_by {
-            self.validate_expr(&term.expr)?;
-        }
-        for expr in &window.partition_by {
-            self.validate_expr(expr)?;
-        }
-        Ok(())
-    }
-
     fn current_named_windows(&self) -> Option<&'select [fsqlite_ast::WindowDef]> {
         self.named_window_scopes.last().copied()
     }
@@ -199721,287 +193804,6 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
                     .find(|cte| cte.name.eq_ignore_ascii_case(&name.name))
                     .map(|cte| (scope_index, cte))
             })
-    }
-
-    fn validate_relation(&mut self, name: &QualifiedName) -> Result<()> {
-        // A schema-qualified name is never a CTE (`visible_cte`), so it is
-        // checked against the catalog even where a CTE of its name is in
-        // scope. Execution keeps the two apart too: a CTE that such a name
-        // spells is materialized under a private name (bd-mm6ec,
-        // `privatize_ctes_bound_elsewhere`).
-        if let Some((scope_index, cte)) = self.visible_cte(name) {
-            let hidden_reference_scopes = self.scopes.split_off(scope_index + 1);
-            let result = self.validate_cte(cte);
-            self.scopes.extend(hidden_reference_scopes);
-            return result;
-        }
-        self.validate_catalog_relation(name)
-    }
-
-    fn validate_cte(&mut self, cte: &'select fsqlite_ast::Cte) -> Result<()> {
-        let key = std::ptr::from_ref(cte);
-        if matches!(
-            self.visits.get(&key),
-            Some(CteCollationVisit::Active | CteCollationVisit::Done)
-        ) {
-            return Ok(());
-        }
-        // bd-tmbbn: stock applies its self-reference rules where it expands
-        // the CTE, before it resolves the body's other names (a compound
-        // ORDER BY term, a LIMIT).
-        if let Some(refusal) = cte_self_reference_error(cte) {
-            return Err(FrankenError::FunctionError(refusal));
-        }
-        self.visits.insert(key, CteCollationVisit::Active);
-        // bd-6tmuj: a CTE expansion is a nesting level, as a view's is, and
-        // a chain of them recurses here once per level.
-        {
-            let mut state = self.column_view_state.borrow_mut();
-            state.relation_cte_depth += 1;
-            if self.active_views.len() + state.relation_cte_depth > MAX_VIEW_NESTING_DEPTH {
-                state.relation_cte_depth -= 1;
-                return Err(FrankenError::ViewNestingTooDeep {
-                    max: MAX_VIEW_NESTING_DEPTH,
-                });
-            }
-        }
-        let result = with_view_expansion_stack(|| self.validate_select(&cte.query));
-        self.column_view_state.borrow_mut().relation_cte_depth -= 1;
-        result?;
-        self.visits.insert(key, CteCollationVisit::Done);
-        Ok(())
-    }
-
-    fn validate_catalog_relation(&mut self, name: &QualifiedName) -> Result<()> {
-        let relation_error_name = match name.schema.as_deref() {
-            Some(schema) => format!("{schema}.{}", name.name),
-            None => name.name.clone(),
-        };
-        if let Some(owner_label) = self.persistent_owner_label.clone() {
-            if let Some(schema) = name.schema.as_deref()
-                && !schema.eq_ignore_ascii_case(&owner_label)
-                && !(schema.eq_ignore_ascii_case("main")
-                    && self.connection.attach_env.attached_as.is_some())
-            {
-                return Err(FrankenError::NoSuchTable {
-                    name: relation_error_name,
-                });
-            }
-            let owner_error_name = name.schema.as_ref().map_or_else(
-                || format!("{owner_label}.{}", name.name),
-                |_| relation_error_name,
-            );
-            return self.validate_local_catalog_relation(
-                &name.name,
-                PragmaSchemaScope::Main,
-                &owner_label,
-                || owner_error_name,
-            );
-        }
-        let Some(schema_name) = name.schema.as_deref() else {
-            let local_result = self.validate_local_catalog_relation(
-                &name.name,
-                PragmaSchemaScope::Unqualified,
-                "main",
-                || relation_error_name.clone(),
-            );
-            match local_result {
-                Ok(()) => return Ok(()),
-                Err(FrankenError::NoSuchTable { name: missing })
-                    if missing == relation_error_name => {}
-                Err(error) => return Err(error),
-            }
-            for attached_schema in self.attached_schema_names() {
-                let active_views = self.active_views.clone();
-                let column_view_state = Rc::clone(&self.column_view_state);
-                let attached_result =
-                    self.connection
-                        .with_attached_connection(&attached_schema, |attached| {
-                            let mut resolver = SelectRelationResolver::with_active_views(
-                                attached,
-                                active_views,
-                                column_view_state,
-                            );
-                            resolver.validate_local_catalog_relation(
-                                &name.name,
-                                PragmaSchemaScope::Main,
-                                &attached_schema,
-                                || relation_error_name.clone(),
-                            )
-                        });
-                match attached_result {
-                    Ok(()) => return Ok(()),
-                    Err(FrankenError::NoSuchTable { name: missing })
-                        if missing == relation_error_name => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            return Err(FrankenError::NoSuchTable {
-                name: relation_error_name,
-            });
-        };
-        if schema_name.eq_ignore_ascii_case("main") {
-            return self.validate_local_catalog_relation(
-                &name.name,
-                PragmaSchemaScope::Main,
-                "main",
-                || relation_error_name,
-            );
-        }
-        if schema_name.eq_ignore_ascii_case("temp") {
-            return self.validate_local_catalog_relation(
-                &name.name,
-                PragmaSchemaScope::Temp,
-                "main",
-                || relation_error_name,
-            );
-        }
-        if self
-            .connection
-            .attached_schemas
-            .borrow()
-            .find(schema_name)
-            .is_none()
-        {
-            return Err(FrankenError::NoSuchTable {
-                name: relation_error_name,
-            });
-        }
-
-        let active_views = self.active_views.clone();
-        let column_view_state = Rc::clone(&self.column_view_state);
-        self.connection
-            .with_attached_connection(schema_name, |attached| {
-                let mut resolver = SelectRelationResolver::with_active_views(
-                    attached,
-                    active_views,
-                    column_view_state,
-                );
-                resolver.validate_local_catalog_relation(
-                    &name.name,
-                    PragmaSchemaScope::Main,
-                    schema_name,
-                    || relation_error_name,
-                )
-            })
-    }
-
-    fn validate_local_catalog_relation(
-        &mut self,
-        relation_name: &str,
-        scope: PragmaSchemaScope,
-        main_label: &str,
-        relation_error_name: impl FnOnce() -> String,
-    ) -> Result<()> {
-        if self.builtin_schema_relation_exists(relation_name, scope) {
-            return Ok(());
-        }
-
-        let resolved_scope = if scope == PragmaSchemaScope::Unqualified
-            && (self.local_table_exists(relation_name, PragmaSchemaScope::Temp)
-                || self
-                    .connection
-                    .view_index_for_scope(relation_name, PragmaSchemaScope::Temp)
-                    .is_some())
-        {
-            PragmaSchemaScope::Temp
-        } else if scope == PragmaSchemaScope::Unqualified {
-            PragmaSchemaScope::Main
-        } else {
-            scope
-        };
-        let live_vtab = resolved_scope == PragmaSchemaScope::Main
-            && self.connection.has_live_vtab_instance(relation_name);
-        if live_vtab {
-            return self.refuse_unsafe_schema_vtab_instance(relation_name);
-        }
-        if self.local_table_exists(relation_name, resolved_scope) {
-            return Ok(());
-        }
-
-        let view = self
-            .connection
-            .view_index_for_scope(relation_name, resolved_scope)
-            .and_then(|index| self.connection.views.borrow().get(index).cloned());
-        let Some(view) = view else {
-            return Err(FrankenError::NoSuchTable {
-                name: relation_error_name(),
-            });
-        };
-
-        let view_key = format!(
-            "{:p}:{resolved_scope:?}:{}",
-            self.connection,
-            relation_name.to_ascii_lowercase()
-        );
-        if !self.active_views.insert(view_key.clone()) {
-            return Err(FrankenError::FunctionError(format!(
-                "view {relation_name} is circularly defined"
-            )));
-        }
-        // bd-5haia: `active_views` holds exactly this view and the views
-        // expanding around it. This pass runs before a statement executes, so
-        // the cap fires here first for every statement that reads views.
-        // bd-6tmuj: the CTEs expanding around it are levels too.
-        if self.active_views.len() + self.column_view_state.borrow().relation_cte_depth
-            > MAX_VIEW_NESTING_DEPTH
-        {
-            self.active_views.remove(&view_key);
-            return Err(FrankenError::ViewNestingTooDeep {
-                max: MAX_VIEW_NESTING_DEPTH,
-            });
-        }
-        let active_views = self.active_views.clone();
-        let column_view_state = Rc::clone(&self.column_view_state);
-        let rewritten = self
-            .connection
-            .rewrite_bare_pragma_table_functions(&view.query);
-        let mut resolver = if view.temporary {
-            SelectRelationResolver::with_active_views(
-                self.connection,
-                active_views,
-                Rc::clone(&column_view_state),
-            )
-        } else {
-            SelectRelationResolver::for_persistent_owner(
-                self.connection,
-                self.persistent_owner_label
-                    .clone()
-                    .unwrap_or_else(|| main_label.to_owned()),
-                active_views,
-                Rc::clone(&column_view_state),
-            )
-        };
-        let result = with_view_expansion_stack(|| {
-            resolver.validate_select(rewritten.as_ref()).and_then(|()| {
-                // View expansion is part of SQLite's relation/name-resolution
-                // phase, so a broken referenced view must outrank an enclosing
-                // SELECT's LIMIT/OFFSET diagnostic even when the reference is
-                // nested in a scalar subquery or derived table. Relation-only
-                // traversal is insufficient here: validate the expanded view's
-                // lexical columns before returning to the outer SELECT.
-                let mut query = rewritten.as_ref().clone();
-                if !view.temporary {
-                    qualify_persistent_view_relations(&mut query);
-                }
-                self.connection.resolve_view_query_dqs(
-                    &view.dqs_quoted_spans,
-                    &view.create_sql,
-                    &mut query,
-                    Some(Rc::clone(&column_view_state)),
-                );
-                let _view_sql = self.connection.enter_source_sql(Arc::clone(&view.create_sql));
-                self.connection.with_fallback_function_registry(|| {
-                    SelectColumnReferenceResolver::with_view_state(
-                        self.connection,
-                        column_view_state,
-                    )
-                    .validate_select(&query)
-                })
-            })
-        });
-        self.active_views.remove(&view_key);
-        result
     }
 
     fn attached_schema_names(&self) -> Vec<String> {
@@ -200893,6 +194695,13 @@ struct SelectCteValidationKey {
 struct SelectViewValidationState {
     active: HashSet<String>,
     validated: HashSet<String>,
+    /// bd-fos-ucr-42-lwg: max nested (view + CTE) depth inside each already
+    /// relation+column validated view (counting the view itself as 1).
+    relation_validated_max_depth: HashMap<String, usize>,
+    /// Max nested (view + CTE) depth inside each already column-validated view.
+    validated_max_depth: HashMap<String, usize>,
+    /// Max nested (view + CTE) depth inside each view whose column metadata is cached.
+    metadata_view_max_depth: HashMap<String, usize>,
     /// bd-5haia: result-column metadata of stored views, keyed by
     /// `{connection:p}:{view index}`. A stored view's columns do not depend on
     /// where it is referenced, so each view is computed once per validation
@@ -201003,113 +194812,11 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
     }
 
     fn validate_select_layout(&mut self, select: &'select SelectStatement) -> Result<()> {
-        let cte_scope_depth = self.cte_scopes.len();
-        if let Some(with) = &select.with {
-            self.cte_scopes.push(&with.ctes);
-        }
-        let result = (0..=select.body.compounds.len())
-            .rev()
-            .try_for_each(|index| {
-                let core = if index == 0 {
-                    &select.body.select
-                } else {
-                    &select.body.compounds[index - 1].1
-                };
-                self.prepare_core_scope(core)?;
-                if let SelectCore::Select {
-                    from: Some(from), ..
-                } = core
-                {
-                    self.validate_from_sources(from)?;
-                }
-                Ok(())
-            });
-        self.cte_scopes.truncate(cte_scope_depth);
-        result
+        self.validate_select_layout_iter(select)
     }
 
     fn validate_select(&mut self, select: &'select SelectStatement) -> Result<()> {
-        with_view_expansion_stack(|| {
-            let cte_scope_depth = self.cte_scopes.len();
-            if let Some(with) = &select.with {
-                self.cte_scopes.push(&with.ctes);
-            }
-            let result: Result<()> = (|| {
-                if select.body.compounds.is_empty() {
-                    // SQLite establishes source layout before resolving LIMIT. This
-                    // exposes non-semantic shape errors (CTE declared-column arity,
-                    // malformed VALUES rows, star expansion, and JOIN USING) first,
-                    // while expressions inside those sources still wait until after
-                    // LIMIT/OFFSET name resolution.
-                    let scope = self.prepare_core_scope(&select.body.select)?;
-                    self.validate_limit(select)?;
-                    self.validate_core_before_order(&select.body.select, &scope)?;
-                    // bd-r9dhv: SQLite 3.53 (the bundled oracle) resolves an ORDER BY
-                    // name against the enclosing queries after this SELECT's own
-                    // aliases and sources, so a subquery may order by an outer
-                    // column (3.51 and earlier report it missing). The outer scopes
-                    // stay visible here; LIMIT/OFFSET still see none.
-                    self.named_window_scopes
-                        .push(select_core_named_windows(&select.body.select));
-                    let order_result: Result<()> = (|| {
-                        for term in &select.order_by {
-                            if let Expr::Column(column, _) = strip_collate_wrappers(&term.expr)
-                                && column.table.is_none()
-                                && scope.output_alias(&column.column).is_some()
-                            {
-                                continue;
-                            }
-                            // bd-rwaxp: an ORDER BY term embedding a sub-SELECT must
-                            // resolve its operands strictly left-to-right against BOTH
-                            // name and compound-arity errors. That unified depth-first
-                            // walk lives in SelectStructureResolver::validate_order_expr.
-                            // This name-only preflight would otherwise resolve a sibling
-                            // name before a LEADING subquery's arity error — e.g.
-                            // `(SELECT 1 UNION SELECT 2,3) + nope` must yield the UNION
-                            // ParseError (left operand first), not NoSuchColumn(nope).
-                            // Defer subquery-bearing terms to the structure resolver
-                            // (test_select_structure_follows_sqlite_depth_first_precedence).
-                            if expr_contains_subquery_matching_deep(
-                                &term.expr,
-                                self.connection,
-                                &|_, _| true,
-                            ) {
-                                continue;
-                            }
-                            self.validate_expr(&term.expr, &scope, SelectOutputAliasUse::OrderBy)?;
-                        }
-                        Ok(())
-                    })();
-                    self.named_window_scopes.pop();
-                    order_result?;
-                    self.validate_core_after_order(&select.body.select, &scope)?;
-                    return Ok(());
-                }
-
-                let mut prepared_cores = Vec::with_capacity(select.body.compounds.len() + 1);
-                for index in (0..=select.body.compounds.len()).rev() {
-                    let core = if index == 0 {
-                        &select.body.select
-                    } else {
-                        &select.body.compounds[index - 1].1
-                    };
-                    let scope = self.prepare_core_scope(core)?;
-                    prepared_cores.push((core, scope));
-                }
-                self.validate_limit(select)?;
-                for (core, scope) in &prepared_cores {
-                    self.validate_core_before_order(core, scope)?;
-                    self.validate_core_after_order(core, scope)?;
-                }
-                // Compound ORDER BY terms resolve against the output expressions of
-                // every core rather than the primary core's FROM scope. The structure
-                // resolver performs that authoritative cross-core match after this
-                // lexical pass has already walked each projected expression.
-                Ok(())
-            })();
-            self.cte_scopes.truncate(cte_scope_depth);
-            result
-        })
+        self.validate_select_iter(select)
     }
 
     /// bd-cogtm: the part of [`Self::validate_select`] stock resolves before
@@ -201117,43 +194824,20 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
     /// the result columns, HAVING and WHERE). A compound has nothing to check
     /// here: the column-reference preflight resolves every compound.
     fn validate_select_before_order(&mut self, select: &'select SelectStatement) -> Result<()> {
-        if !select.body.compounds.is_empty() {
-            return Ok(());
-        }
-        with_view_expansion_stack(|| {
-            let cte_scope_depth = self.cte_scopes.len();
-            if let Some(with) = &select.with {
-                self.cte_scopes.push(&with.ctes);
-            }
-            let result: Result<()> = (|| {
-                let scope = self.prepare_core_scope(&select.body.select)?;
-                self.validate_limit(select)?;
-                self.validate_core_before_order(&select.body.select, &scope)
-            })();
-            self.cte_scopes.truncate(cte_scope_depth);
-            result
-        })
+        self.validate_select_before_order_iter(select)
     }
 
-    fn validate_limit(&mut self, select: &'select SelectStatement) -> Result<()> {
-        let Some(limit) = &select.limit else {
-            return Ok(());
-        };
-        // LIMIT/OFFSET is not correlated to either this SELECT's source
-        // columns or any outer SELECT. SQLite reports those names missing.
-        let saved_outer_scopes = std::mem::take(&mut self.outer_scopes);
-        let empty_scope = SelectColumnReferenceScope::default();
-        self.named_window_scopes.push(&[]);
-        let result: Result<()> = (|| {
-            self.validate_expr(&limit.limit, &empty_scope, SelectOutputAliasUse::None)?;
-            if let Some(offset) = &limit.offset {
-                self.validate_expr(offset, &empty_scope, SelectOutputAliasUse::None)?;
-            }
-            Ok(())
-        })();
-        self.named_window_scopes.pop();
-        self.outer_scopes = saved_outer_scopes;
-        result
+    fn validate_from_sources(&mut self, from: &'select FromClause) -> Result<()> {
+        self.validate_from_sources_iter(from)
+    }
+
+    fn validate_expr(
+        &mut self,
+        expr: &'select Expr,
+        scope: &SelectColumnReferenceScope,
+        alias_use: SelectOutputAliasUse,
+    ) -> Result<()> {
+        self.validate_expr_iter(expr, scope, alias_use)
     }
 
     fn prepare_core_scope(
@@ -201202,216 +194886,6 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         Ok(scope)
     }
 
-    fn validate_core_before_order(
-        &mut self,
-        core: &'select SelectCore,
-        scope: &SelectColumnReferenceScope,
-    ) -> Result<()> {
-        match core {
-            SelectCore::Values(rows) => {
-                self.named_window_scopes.push(&[]);
-                let result: Result<()> = (|| {
-                    for row in rows.iter().rev() {
-                        for expression in row {
-                            self.validate_expr(expression, scope, SelectOutputAliasUse::None)?;
-                        }
-                    }
-                    Ok(())
-                })();
-                self.named_window_scopes.pop();
-                result?;
-            }
-            SelectCore::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                having,
-                windows,
-                ..
-            } => {
-                self.named_window_scopes.push(windows);
-                let result: Result<()> = (|| {
-                    if let Some(from) = from {
-                        self.validate_from_sources(from)?;
-                    }
-                    for column in columns {
-                        if let ResultColumn::Expr { expr, .. } = column {
-                            self.validate_expr(expr, scope, SelectOutputAliasUse::None)?;
-                            if matches!(expr, Expr::RowValue(_, _)) {
-                                return Err(FrankenError::FunctionError(
-                                    "row value misused".to_owned(),
-                                ));
-                            }
-                        }
-                    }
-                    // bd-cogtm: stock (resolveSelectStep) refuses the HAVING
-                    // of a query that neither GROUP BY nor a result-column
-                    // aggregate makes an aggregate before it resolves the
-                    // HAVING's names (see the structure resolver's check).
-                    if having.is_some()
-                        && group_by.is_empty()
-                        && !columns.iter().any(|column| {
-                            matches!(column, ResultColumn::Expr { expr, .. }
-                                if self.connection.expr_contains_aggregate_with_registry(expr))
-                        })
-                    {
-                        return Err(FrankenError::FunctionError(
-                            "HAVING clause on a non-aggregate query".to_owned(),
-                        ));
-                    }
-                    if let Some(predicate) = having {
-                        self.validate_expr(predicate, scope, SelectOutputAliasUse::Having)?;
-                    }
-                    if let Some(predicate) = where_clause {
-                        self.validate_expr(predicate, scope, SelectOutputAliasUse::Where)?;
-                    }
-                    if let Some(from) = from {
-                        self.validate_join_on_expressions(from, scope)?;
-                        self.validate_table_function_args(from, scope)?;
-                    }
-                    Ok(())
-                })();
-                self.named_window_scopes.pop();
-                result?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_core_after_order(
-        &mut self,
-        core: &'select SelectCore,
-        scope: &SelectColumnReferenceScope,
-    ) -> Result<()> {
-        if let SelectCore::Select {
-            group_by, windows, ..
-        } = core
-        {
-            // bd-r9dhv: like ORDER BY, SQLite 3.53 resolves a GROUP BY name
-            // against the enclosing queries too.
-            self.named_window_scopes.push(windows);
-            let result = group_by.iter().try_for_each(|expression| {
-                self.validate_expr(expression, scope, SelectOutputAliasUse::GroupBy)
-            });
-            self.named_window_scopes.pop();
-            result?;
-        }
-        Ok(())
-    }
-
-    fn validate_from_sources(&mut self, from: &'select FromClause) -> Result<()> {
-        self.validate_source_relations(&from.source)?;
-        for join in &from.joins {
-            self.validate_source_relations(&join.table)?;
-        }
-        Ok(())
-    }
-
-    fn validate_source_relations(&mut self, source: &'select TableOrSubquery) -> Result<()> {
-        match source {
-            TableOrSubquery::Table { name, .. } => {
-                if name.schema.is_none()
-                    && let Some((scope_index, cte)) = self.visible_cte(name)
-                {
-                    self.validate_cte(cte, scope_index)?;
-                    return Ok(());
-                }
-                self.validate_referenced_view(name)
-            }
-            TableOrSubquery::Subquery { query, .. } => self.validate_select(query),
-            TableOrSubquery::TableFunction { .. } => Ok(()),
-            TableOrSubquery::ParenJoin(from) => self.validate_from_sources(from),
-        }
-    }
-
-    fn validate_join_on_expressions(
-        &mut self,
-        from: &'select FromClause,
-        scope: &SelectColumnReferenceScope,
-    ) -> Result<()> {
-        if let TableOrSubquery::ParenJoin(nested) = &from.source {
-            self.validate_join_on_expressions(nested, scope)?;
-        }
-        for join in &from.joins {
-            if let TableOrSubquery::ParenJoin(nested) = &join.table {
-                self.validate_join_on_expressions(nested, scope)?;
-            }
-            if let Some(JoinConstraint::On(predicate)) = &join.constraint {
-                self.validate_expr(predicate, scope, SelectOutputAliasUse::JoinOn)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_table_function_args(
-        &mut self,
-        from: &'select FromClause,
-        scope: &SelectColumnReferenceScope,
-    ) -> Result<()> {
-        self.validate_source_table_function_args(&from.source, scope)?;
-        for join in &from.joins {
-            self.validate_source_table_function_args(&join.table, scope)?;
-        }
-        Ok(())
-    }
-
-    fn validate_source_table_function_args(
-        &mut self,
-        source: &'select TableOrSubquery,
-        scope: &SelectColumnReferenceScope,
-    ) -> Result<()> {
-        match source {
-            TableOrSubquery::TableFunction { args, .. } => {
-                for argument in args {
-                    self.validate_expr(argument, scope, SelectOutputAliasUse::None)?;
-                }
-                Ok(())
-            }
-            TableOrSubquery::ParenJoin(from) => self.validate_table_function_args(from, scope),
-            TableOrSubquery::Table { .. } | TableOrSubquery::Subquery { .. } => Ok(()),
-        }
-    }
-
-    fn validate_cte(&mut self, cte: &'select fsqlite_ast::Cte, scope_index: usize) -> Result<()> {
-        let key = std::ptr::from_ref(cte);
-        if self.active_ctes.contains(&key) {
-            return Ok(());
-        }
-        let validation_key = SelectCteValidationKey {
-            cte: key,
-            outer_scope_ids: self
-                .outer_scopes
-                .iter()
-                .map(|scope| scope.identity)
-                .collect(),
-        };
-        if self.validated_ctes.contains(&validation_key) {
-            return Ok(());
-        }
-        // bd-6tmuj: a CTE expansion is a nesting level, as a view's is.
-        {
-            let mut state = self.view_state.borrow_mut();
-            state.cte_depth += 1;
-            if state.nesting() > MAX_VIEW_NESTING_DEPTH {
-                state.cte_depth -= 1;
-                return Err(FrankenError::ViewNestingTooDeep {
-                    max: MAX_VIEW_NESTING_DEPTH,
-                });
-            }
-        }
-        self.active_ctes.insert(key);
-        let hidden_scopes = self.cte_scopes.split_off(scope_index + 1);
-        let result = with_view_expansion_stack(|| self.validate_select(&cte.query));
-        self.cte_scopes.extend(hidden_scopes);
-        self.active_ctes.remove(&key);
-        self.view_state.borrow_mut().cte_depth -= 1;
-        if result.is_ok() {
-            self.validated_ctes.insert(validation_key);
-        }
-        result
-    }
-
     fn visible_cte(&self, name: &QualifiedName) -> Option<(usize, &'select fsqlite_ast::Cte)> {
         if name.schema.is_some() {
             return None;
@@ -201428,249 +194902,11 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             })
     }
 
-    fn validate_referenced_view(&self, name: &QualifiedName) -> Result<()> {
-        match name.schema.as_deref() {
-            None => {
-                if self.validate_local_referenced_relation(
-                    &name.name,
-                    PragmaSchemaScope::Unqualified,
-                )? {
-                    return Ok(());
-                }
-                let attached_schemas = self
-                    .connection
-                    .attached_schemas
-                    .borrow()
-                    .all_schemas()
-                    .into_iter()
-                    .skip(2)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                for schema_name in attached_schemas {
-                    let view_state = Rc::clone(&self.view_state);
-                    let found =
-                        self.connection
-                            .with_attached_connection(&schema_name, |attached| {
-                                SelectColumnReferenceResolver::with_view_state(attached, view_state)
-                                    .validate_local_referenced_relation(
-                                        &name.name,
-                                        PragmaSchemaScope::Main,
-                                    )
-                            })?;
-                    if found {
-                        return Ok(());
-                    }
-                }
-                Ok(())
-            }
-            Some(schema) if schema.eq_ignore_ascii_case("main") => {
-                self.validate_local_referenced_relation(&name.name, PragmaSchemaScope::Main)?;
-                Ok(())
-            }
-            Some(schema) if schema.eq_ignore_ascii_case("temp") => {
-                self.validate_local_referenced_relation(&name.name, PragmaSchemaScope::Temp)?;
-                Ok(())
-            }
-            Some(schema) if is_builtin_schema(schema) => Ok(()),
-            Some(schema) => {
-                let view_state = Rc::clone(&self.view_state);
-                self.connection
-                    .with_attached_connection(schema, |attached| {
-                        SelectColumnReferenceResolver::with_view_state(attached, view_state)
-                            .validate_local_referenced_relation(
-                                &name.name,
-                                PragmaSchemaScope::Main,
-                            )?;
-                        Ok(())
-                    })
-            }
-        }
-    }
-
-    fn validate_local_referenced_relation(
-        &self,
-        relation_name: &str,
-        requested_scope: PragmaSchemaScope,
-    ) -> Result<bool> {
-        let resolved_scope = if requested_scope == PragmaSchemaScope::Unqualified
-            && (self
-                .connection
-                .table_exists_for_scope(relation_name, PragmaSchemaScope::Temp)
-                || self
-                    .connection
-                    .view_index_for_scope(relation_name, PragmaSchemaScope::Temp)
-                    .is_some())
-        {
-            PragmaSchemaScope::Temp
-        } else if requested_scope == PragmaSchemaScope::Unqualified {
-            PragmaSchemaScope::Main
-        } else {
-            requested_scope
-        };
-        if self
-            .connection
-            .table_exists_for_scope(relation_name, resolved_scope)
-            || (resolved_scope == PragmaSchemaScope::Main
-                && self.connection.has_live_vtab_instance(relation_name))
-        {
-            return Ok(true);
-        }
-        let view = self
-            .connection
-            .view_index_for_scope(relation_name, resolved_scope)
-            .and_then(|index| self.connection.views.borrow().get(index).cloned());
-        let Some(view) = view else {
-            return Ok(false);
-        };
-
-        let view_key = format!(
-            "{:p}:{resolved_scope:?}:{}",
-            self.connection,
-            relation_name.to_ascii_lowercase()
-        );
-        {
-            let mut state = self.view_state.borrow_mut();
-            if state.validated.contains(&view_key) {
-                return Ok(true);
-            }
-            if !state.active.insert(view_key.clone()) {
-                return Err(FrankenError::FunctionError(format!(
-                    "view {relation_name} is circularly defined"
-                )));
-            }
-            // bd-5haia: `active` is this view plus the views expanding
-            // around it in this resolver; bd-6tmuj adds the CTEs between them.
-            if state.nesting() > MAX_VIEW_NESTING_DEPTH {
-                state.active.remove(&view_key);
-                return Err(FrankenError::ViewNestingTooDeep {
-                    max: MAX_VIEW_NESTING_DEPTH,
-                });
-            }
-        }
-
-        let mut query = view.query.clone();
-        if !view.temporary {
-            qualify_persistent_view_relations(&mut query);
-        }
-        self.connection.resolve_view_query_dqs(
-            &view.dqs_quoted_spans,
-            &view.create_sql,
-            &mut query,
-            Some(Rc::clone(&self.view_state)),
-        );
-        let view_state = Rc::clone(&self.view_state);
-        let result = {
-            let _view_sql = self.connection.enter_source_sql(Arc::clone(&view.create_sql));
-            with_view_expansion_stack(|| {
-                self.connection.with_fallback_function_registry(|| {
-                    SelectColumnReferenceResolver::with_view_state(self.connection, view_state)
-                        .validate_select(&query)
-                })
-            })
-        };
-        let mut state = self.view_state.borrow_mut();
-        state.active.remove(&view_key);
-        if result.is_ok() {
-            state.validated.insert(view_key);
-        }
-        result?;
-        Ok(true)
-    }
-
     fn metadata_source_column_names(
         &mut self,
         source: &'select TableOrSubquery,
     ) -> Result<SelectSourceColumnMetadata> {
-        match source {
-            TableOrSubquery::Table { name, .. } => {
-                if let Some((scope_index, cte)) = self.visible_cte(name) {
-                    let metadata = self.metadata_cte_column_names(cte, scope_index)?;
-                    return Ok(SelectSourceColumnMetadata {
-                        names: metadata.names,
-                        hidden_columns: HashSet::new(),
-                        hidden_rowid: None,
-                        is_live_fts5: false,
-                        approximate_names: metadata.approximate_names,
-                        generated_suffix_upper_bounds: metadata.generated_suffix_upper_bounds,
-                        width_is_exact: metadata.width_is_exact,
-                    });
-                }
-                if name.schema.is_none()
-                    && !self.local_unqualified_relation_exists_for_metadata(&name.name)
-                    && let Some(metadata) =
-                        self.metadata_unqualified_attached_table_source(source, &name.name)?
-                {
-                    return Ok(metadata);
-                }
-                if let Some(metadata) = self.metadata_table_view_column_names(name)? {
-                    return Ok(SelectSourceColumnMetadata {
-                        names: metadata.names,
-                        hidden_columns: HashSet::new(),
-                        hidden_rowid: None,
-                        is_live_fts5: false,
-                        approximate_names: metadata.approximate_names,
-                        generated_suffix_upper_bounds: metadata.generated_suffix_upper_bounds,
-                        width_is_exact: metadata.width_is_exact,
-                    });
-                }
-                let names = self.connection.table_or_subquery_result_column_names(
-                    source,
-                    &[],
-                    &mut Vec::new(),
-                );
-                Ok(SelectSourceColumnMetadata {
-                    hidden_columns: HashSet::new(),
-                    hidden_rowid: self
-                        .connection
-                        .hidden_rowid_projection_for_source(source, &names),
-                    is_live_fts5: self.table_source_is_live_fts5(name)?,
-                    approximate_names: vec![false; names.len()],
-                    generated_suffix_upper_bounds: vec![None; names.len()],
-                    width_is_exact: true,
-                    names,
-                })
-            }
-            TableOrSubquery::Subquery { query, .. } => {
-                let metadata = self.metadata_select_column_names(query)?;
-                Ok(SelectSourceColumnMetadata {
-                    names: metadata.names,
-                    hidden_columns: HashSet::new(),
-                    hidden_rowid: None,
-                    is_live_fts5: false,
-                    approximate_names: metadata.approximate_names,
-                    generated_suffix_upper_bounds: metadata.generated_suffix_upper_bounds,
-                    width_is_exact: metadata.width_is_exact,
-                })
-            }
-            TableOrSubquery::TableFunction { .. } => {
-                let (names, hidden_columns) = self
-                    .connection
-                    .source_column_names_and_hidden_for_join_layout(source, &[]);
-                Ok(SelectSourceColumnMetadata {
-                    hidden_columns,
-                    hidden_rowid: self
-                        .connection
-                        .hidden_rowid_projection_for_source(source, &names),
-                    is_live_fts5: false,
-                    approximate_names: vec![false; names.len()],
-                    generated_suffix_upper_bounds: vec![None; names.len()],
-                    width_is_exact: true,
-                    names,
-                })
-            }
-            TableOrSubquery::ParenJoin(from) => {
-                let metadata = self.metadata_from_column_names(from)?;
-                Ok(SelectSourceColumnMetadata {
-                    names: metadata.names,
-                    hidden_columns: HashSet::new(),
-                    hidden_rowid: None,
-                    is_live_fts5: false,
-                    approximate_names: metadata.approximate_names,
-                    generated_suffix_upper_bounds: metadata.generated_suffix_upper_bounds,
-                    width_is_exact: metadata.width_is_exact,
-                })
-            }
-        }
+        self.metadata_source_column_names_iter(source)
     }
 
     fn metadata_table_view_column_names(
@@ -201738,67 +194974,7 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         &self,
         index: usize,
     ) -> Result<SelectResultColumnMetadata> {
-        let view = self
-            .connection
-            .views
-            .borrow()
-            .get(index)
-            .cloned()
-            .ok_or_else(|| FrankenError::Internal("view metadata index is stale".to_owned()))?;
-        if !view.columns.is_empty() {
-            let names = Connection::deduplicate_relation_column_names(view.columns);
-            return Ok(SelectResultColumnMetadata {
-                approximate_names: vec![false; names.len()],
-                generated_suffix_upper_bounds: vec![None; names.len()],
-                names,
-                width_is_exact: true,
-            });
-        }
-        let metadata_key = format!("{:p}:{index}", self.connection);
-        {
-            let mut state = self.view_state.borrow_mut();
-            if let Some(metadata) = state.view_column_metadata.get(&metadata_key) {
-                return Ok(metadata.clone());
-            }
-            if !state.metadata_active.insert(metadata_key.clone()) {
-                return Err(FrankenError::FunctionError(format!(
-                    "view {} is circularly defined",
-                    view.name
-                )));
-            }
-            if state.metadata_nesting() > MAX_VIEW_NESTING_DEPTH {
-                state.metadata_active.remove(&metadata_key);
-                return Err(FrankenError::ViewNestingTooDeep {
-                    max: MAX_VIEW_NESTING_DEPTH,
-                });
-            }
-        }
-        let mut query = view.query;
-        if !view.temporary {
-            qualify_persistent_view_relations(&mut query);
-        }
-        self.connection.resolve_view_query_dqs(
-            &view.dqs_quoted_spans,
-            &view.create_sql,
-            &mut query,
-            Some(Rc::clone(&self.view_state)),
-        );
-        let view_state = Rc::clone(&self.view_state);
-        let result = {
-            let _view_sql = self.connection.enter_source_sql(Arc::clone(&view.create_sql));
-            with_view_expansion_stack(|| {
-                SelectColumnReferenceResolver::with_view_state(self.connection, view_state)
-                    .metadata_select_column_names(&query)
-            })
-        };
-        let mut state = self.view_state.borrow_mut();
-        state.metadata_active.remove(&metadata_key);
-        if let Ok(metadata) = &result {
-            state
-                .view_column_metadata
-                .insert(metadata_key, metadata.clone());
-        }
-        result
+        self.metadata_stored_view_column_names_iter(index)
     }
 
     fn local_unqualified_relation_exists_for_metadata(&self, relation_name: &str) -> bool {
@@ -201949,37 +195125,6 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                         && attached.has_live_fts5_instance(&name.name))
                 }),
         }
-    }
-
-    fn metadata_select_column_names(
-        &mut self,
-        select: &'select SelectStatement,
-    ) -> Result<SelectResultColumnMetadata> {
-        let key = std::ptr::from_ref(select);
-        if let Some(metadata) = self.metadata_select_columns.get(&key) {
-            return Ok(metadata.clone());
-        }
-        let cte_scope_depth = self.cte_scopes.len();
-        if let Some(with) = &select.with {
-            self.cte_scopes.push(&with.ctes);
-        }
-        let metadata_result: Result<SelectResultColumnMetadata> = (|| {
-            for (_, core) in select.body.compounds.iter().rev() {
-                self.metadata_select_core_column_names(core)?;
-            }
-            let mut metadata = self.metadata_select_core_column_names(&select.body.select)?;
-            for (index, name) in metadata.names.iter_mut().enumerate() {
-                if is_sqlite_true_or_false_name(name) {
-                    *name = format!("column{}", index + 1);
-                }
-            }
-            Ok(metadata)
-        })();
-        self.cte_scopes.truncate(cte_scope_depth);
-        if let Ok(metadata) = &metadata_result {
-            self.metadata_select_columns.insert(key, metadata.clone());
-        }
-        metadata_result
     }
 
     fn metadata_select_core_column_names(
@@ -202210,109 +195355,6 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         Ok(None)
     }
 
-    fn metadata_cte_column_names(
-        &mut self,
-        cte: &'select fsqlite_ast::Cte,
-        scope_index: usize,
-    ) -> Result<SelectResultColumnMetadata> {
-        let key = std::ptr::from_ref(cte);
-        if let Some(metadata) = self.metadata_cte_columns.get(&key) {
-            return Ok(metadata.clone());
-        }
-        if !self.metadata_active_ctes.insert(key) {
-            if !cte.columns.is_empty() {
-                let names = Connection::deduplicate_relation_column_names(cte.columns.clone());
-                return Ok(SelectResultColumnMetadata {
-                    approximate_names: vec![false; names.len()],
-                    generated_suffix_upper_bounds: vec![None; names.len()],
-                    names,
-                    width_is_exact: true,
-                });
-            }
-            let inferred = infer_select_column_names(&cte.query);
-            let width = inferred.len().max(1);
-            return Ok(SelectResultColumnMetadata {
-                names: if inferred.is_empty() {
-                    vec!["_c0".to_owned()]
-                } else {
-                    inferred
-                },
-                approximate_names: vec![true; width],
-                generated_suffix_upper_bounds: vec![None; width],
-                width_is_exact: false,
-            });
-        }
-        // bd-6tmuj: a CTE expansion is a nesting level, as a view's is; a
-        // flat chain of CTEs recursed here once per level until the process
-        // overflowed its stack at about 2,000.
-        {
-            let mut state = self.view_state.borrow_mut();
-            state.metadata_cte_depth += 1;
-            if state.metadata_nesting() > MAX_VIEW_NESTING_DEPTH {
-                state.metadata_cte_depth -= 1;
-                self.metadata_active_ctes.remove(&key);
-                return Err(FrankenError::ViewNestingTooDeep {
-                    max: MAX_VIEW_NESTING_DEPTH,
-                });
-            }
-        }
-        let hidden_scopes = self.cte_scopes.split_off(scope_index + 1);
-        let names_result =
-            with_view_expansion_stack(|| self.metadata_select_column_names(&cte.query));
-        self.cte_scopes.extend(hidden_scopes);
-        self.metadata_active_ctes.remove(&key);
-        self.view_state.borrow_mut().metadata_cte_depth -= 1;
-        let mut metadata = names_result?;
-        let mut names = metadata.names;
-        if !cte.columns.is_empty() && metadata.width_is_exact && names.len() != cte.columns.len() {
-            return Err(FrankenError::FunctionError(format!(
-                "table {} has {} values for {} columns",
-                cte.name,
-                names.len(),
-                cte.columns.len()
-            )));
-        }
-        if !cte.columns.is_empty() {
-            names = Connection::deduplicate_relation_column_names(cte.columns.clone());
-            metadata.approximate_names = vec![false; names.len()];
-            metadata.generated_suffix_upper_bounds = vec![None; names.len()];
-            metadata.width_is_exact = true;
-        }
-        if names.is_empty() {
-            names.push("_c0".to_owned());
-            metadata.approximate_names = vec![true];
-            metadata.generated_suffix_upper_bounds = vec![None];
-            metadata.width_is_exact = false;
-        }
-        metadata.approximate_names.resize(names.len(), true);
-        metadata.approximate_names.truncate(names.len());
-        if !metadata.width_is_exact {
-            metadata.approximate_names.fill(true);
-        }
-        normalize_uncertain_sqlite_result_column_names(
-            &mut names,
-            &mut metadata.approximate_names,
-            &mut metadata.generated_suffix_upper_bounds,
-        );
-        metadata.names = names;
-        self.metadata_cte_columns.insert(key, metadata.clone());
-        Ok(metadata)
-    }
-
-    fn validate_nested_select(
-        &mut self,
-        select: &'select SelectStatement,
-        scope: &SelectColumnReferenceScope,
-        alias_use: SelectOutputAliasUse,
-    ) -> Result<()> {
-        let mut outer_scope = scope.clone();
-        outer_scope.nested_alias_use = alias_use;
-        self.outer_scopes.push(outer_scope);
-        let result = self.validate_select(select);
-        self.outer_scopes.pop();
-        result
-    }
-
     /// Build a DML target scope against the real catalog table (ignoring any
     /// enclosing `WITH` CTE that shares the target table's name).
     fn build_dml_target_scope(
@@ -202334,462 +195376,8 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
     /// bd-x9br8: validate every subquery nested inside a DML expression using
     /// the enclosing DML scopes already installed in `self.outer_scopes` and
     /// `self.cte_scopes`.
-    #[allow(clippy::too_many_lines)]
     fn validate_dml_expr_subqueries(&mut self, expr: &'select Expr) -> Result<()> {
-        if expr_folds_to_integer_zero_via_and(expr) {
-            return Ok(());
-        }
-        match expr {
-            Expr::Raise { message, .. } => {
-                if let Some(message) = message {
-                    self.validate_dml_expr_subqueries(message)?;
-                }
-                Ok(())
-            }
-            Expr::BoundOuterValue { .. }
-            | Expr::Literal(_, _)
-            | Expr::Column(_, _)
-            | Expr::Placeholder(_, _) => Ok(()),
-            Expr::Subquery(select, _)
-            | Expr::Exists {
-                subquery: select, ..
-            } => self.validate_select(select),
-            Expr::In { expr, set, .. } => {
-                if matches!(set, InSet::List(values) if values.is_empty()) {
-                    return Ok(());
-                }
-                let singleton_subquery = match set {
-                    InSet::Subquery(select) => Some(select.as_ref()),
-                    InSet::List(values) => match values.as_slice() {
-                        [Expr::Subquery(select, _)] => Some(select.as_ref()),
-                        _ => None,
-                    },
-                    InSet::Table(_) => None,
-                };
-                if let Some(select) = singleton_subquery {
-                    self.validate_select(select)?;
-                    return self.validate_dml_expr_subqueries(expr);
-                }
-                self.validate_dml_expr_subqueries(expr)?;
-                if let InSet::List(values) = set {
-                    for value in values {
-                        self.validate_dml_expr_subqueries(value)?;
-                    }
-                }
-                Ok(())
-            }
-            Expr::BinaryOp { left, right, .. }
-            | Expr::JsonAccess {
-                expr: left,
-                path: right,
-                ..
-            } => {
-                self.validate_dml_expr_subqueries(left)?;
-                self.validate_dml_expr_subqueries(right)
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. } => self.validate_dml_expr_subqueries(expr),
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.validate_dml_expr_subqueries(expr)?;
-                self.validate_dml_expr_subqueries(low)?;
-                self.validate_dml_expr_subqueries(high)
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => {
-                self.validate_dml_expr_subqueries(pattern)?;
-                self.validate_dml_expr_subqueries(expr)?;
-                if let Some(escape) = escape {
-                    self.validate_dml_expr_subqueries(escape)?;
-                }
-                Ok(())
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                if let Some(operand) = operand {
-                    self.validate_dml_expr_subqueries(operand)?;
-                }
-                for (condition, value) in whens {
-                    self.validate_dml_expr_subqueries(condition)?;
-                    self.validate_dml_expr_subqueries(value)?;
-                }
-                if let Some(else_expr) = else_expr {
-                    self.validate_dml_expr_subqueries(else_expr)?;
-                }
-                Ok(())
-            }
-            Expr::FunctionCall {
-                args,
-                order_by,
-                filter,
-                over,
-                ..
-            } => {
-                if let FunctionArgs::List(values) = args {
-                    for value in values {
-                        self.validate_dml_expr_subqueries(value)?;
-                    }
-                }
-                for term in order_by {
-                    self.validate_dml_expr_subqueries(&term.expr)?;
-                }
-                if let Some(filter) = filter {
-                    self.validate_dml_expr_subqueries(filter)?;
-                }
-                if let Some(window) = over {
-                    for expr in &window.partition_by {
-                        self.validate_dml_expr_subqueries(expr)?;
-                    }
-                    for term in &window.order_by {
-                        self.validate_dml_expr_subqueries(&term.expr)?;
-                    }
-                    if let Some(frame) = &window.frame {
-                        if let FrameBound::Preceding(e) | FrameBound::Following(e) = &frame.start {
-                            self.validate_dml_expr_subqueries(e)?;
-                        }
-                        if let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) =
-                            &frame.end
-                        {
-                            self.validate_dml_expr_subqueries(e)?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Expr::RowValue(values, _) => {
-                for value in values {
-                    self.validate_dml_expr_subqueries(value)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn validate_expr(
-        &mut self,
-        expr: &'select Expr,
-        scope: &SelectColumnReferenceScope,
-        alias_use: SelectOutputAliasUse,
-    ) -> Result<()> {
-        self.deferred_function_error = None;
-        let result = self.validate_expr_walk(expr, scope, alias_use);
-        if result.is_err() {
-            self.deferred_function_error = None;
-            return result;
-        }
-        self.flush_deferred_function_error()
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn validate_expr_walk(
-        &mut self,
-        expr: &'select Expr,
-        scope: &SelectColumnReferenceScope,
-        alias_use: SelectOutputAliasUse,
-    ) -> Result<()> {
-        if expr_folds_to_integer_zero_via_and(expr) {
-            return Ok(());
-        }
-        match expr {
-            Expr::Raise { message, .. } => {
-                if let Some(message) = message {
-                    self.validate_expr_walk(message, scope, alias_use)?;
-                }
-                Ok(())
-            }
-            Expr::BoundOuterValue { .. }
-            | Expr::Literal(_, _)
-            | Expr::Placeholder(_, _) => Ok(()),
-            Expr::Column(column, span) => {
-                let result = self.validate_column(column, scope, alias_use);
-                if matches!(result, Err(FrankenError::NoSuchColumn { .. })) {
-                    self.missing_bare_column_span = column.table.is_none().then_some(*span);
-                }
-                result
-            }
-            Expr::BinaryOp { left, right, .. }
-            | Expr::JsonAccess {
-                expr: left,
-                path: right,
-                ..
-            } => {
-                self.validate_expr_walk(left, scope, alias_use)?;
-                self.validate_expr_walk(right, scope, alias_use)
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. } => self.validate_expr_walk(expr, scope, alias_use),
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.validate_expr_walk(expr, scope, alias_use)?;
-                self.validate_expr_walk(low, scope, alias_use)?;
-                self.validate_expr_walk(high, scope, alias_use)
-            }
-            Expr::In { expr, set, .. } => {
-                if matches!(set, InSet::List(values) if values.is_empty()) {
-                    return Ok(());
-                }
-                if let InSet::List(values) = set {
-                    self.connection
-                        .validate_in_list_early_row_misuse(expr, values)?;
-                }
-                let singleton_subquery = match set {
-                    InSet::Subquery(select) => Some(select.as_ref()),
-                    InSet::List(values) => match values.as_slice() {
-                        [Expr::Subquery(select, _)] => Some(select.as_ref()),
-                        _ => None,
-                    },
-                    InSet::Table(_) => None,
-                };
-                if let Some(select) = singleton_subquery {
-                    // SQLite resolves an IN-subquery's SELECT before the LHS;
-                    // an ordinary expression list retains LHS-first order.
-                    let saved = self.deferred_function_error.take();
-                    let saved_seq = self.deferred_function_error_seq;
-                    let nested = self.validate_nested_select(select, scope, alias_use);
-                    if nested.is_ok() {
-                        self.deferred_function_error = saved;
-                        self.deferred_function_error_seq = saved_seq;
-                    }
-                    nested?;
-                    return self.validate_expr_walk(expr, scope, alias_use);
-                }
-                if let (Expr::RowValue(lhs_values, _), InSet::List(values)) = (expr.as_ref(), set)
-                    && values.len() > 1
-                {
-                    validate_vector_in_list_arity(lhs_values.len(), values)?;
-                    // Multi-row vector lists are resolved in the same order
-                    // SQLite materializes them: rightmost tuple first, each
-                    // tuple's fields left-to-right, and only then the LHS.
-                    for value in values.iter().rev() {
-                        self.validate_expr_walk(value, scope, alias_use)?;
-                    }
-                    return self.validate_expr_walk(expr, scope, alias_use);
-                }
-                let lhs_seq = self.deferred_function_error_seq;
-                self.validate_expr_walk(expr, scope, alias_use)?;
-                // SQLite resolves an IN list with sqlite3ResolveExprListNames,
-                // which stops before the RHS list if resolving the LHS already
-                // set an error (e.g. `nosuchfn(1) IN (1, d)` -> `no such
-                // function: nosuchfn`).
-                if self.deferred_function_error_seq != lhs_seq {
-                    return self.flush_deferred_function_error();
-                }
-                match set {
-                    InSet::List(values) => {
-                        for value in values {
-                            self.validate_expr_walk(value, scope, alias_use)?;
-                        }
-                        Ok(())
-                    }
-                    InSet::Subquery(_) => {
-                        unreachable!("subquery IN sets are handled before the LHS")
-                    }
-                    InSet::Table(_) => Ok(()),
-                }
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                op,
-                escape,
-                ..
-            } => {
-                self.validate_expr_walk(pattern, scope, alias_use)?;
-                if !matches!(op, LikeOp::Match) || !scope.is_match_table_operand(expr) {
-                    self.validate_expr_walk(expr, scope, alias_use)?;
-                }
-                if let Some(escape) = escape {
-                    self.validate_expr_walk(escape, scope, alias_use)?;
-                }
-                Ok(())
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                if let Some(operand) = operand {
-                    self.validate_expr_walk(operand, scope, alias_use)?;
-                }
-                for (condition, value) in whens {
-                    self.validate_expr_walk(condition, scope, alias_use)?;
-                    self.validate_expr_walk(value, scope, alias_use)?;
-                }
-                if let Some(else_expr) = else_expr {
-                    self.validate_expr_walk(else_expr, scope, alias_use)?;
-                }
-                Ok(())
-            }
-            Expr::Subquery(select, _)
-            | Expr::Exists {
-                subquery: select, ..
-            } => {
-                let saved = self.deferred_function_error.take();
-                let saved_seq = self.deferred_function_error_seq;
-                let nested = self.validate_nested_select(select, scope, alias_use);
-                if nested.is_ok() {
-                    self.deferred_function_error = saved;
-                    self.deferred_function_error_seq = saved_seq;
-                }
-                nested
-            }
-            Expr::FunctionCall {
-                name,
-                args,
-                distinct,
-                order_by,
-                filter,
-                over,
-                span,
-                ..
-            } => {
-                let resolved_aggregate_or_window =
-                    validate_function_call_resolution(name, args, over.as_ref(), Span::ZERO)
-                        .is_ok()
-                        && ((is_current_aggregate_or_json_fn(name, args)
-                            && !is_scalar_max_min(name, args))
-                            || over.is_some());
-                // bd-zki6v: SQLite's resolveExprStep resolves argument 0 first
-                // (for virtual-table function overloading) before validating
-                // the function name, arity, or modifiers. If arg 0 raises a
-                // missing-column error it aborts immediately; if arg 0 records
-                // an inner function error we skip the outer header check and
-                // still walk remaining args. If this call's own header fails,
-                // we defer the error and prune its remaining args/clauses
-                // (WRC_Prune) so sibling operands in the same expression can
-                // still surface a missing-column or later function error.
-                let seq_before = self.deferred_function_error_seq;
-                let first_arg_validated = if !resolved_aggregate_or_window
-                    && let FunctionArgs::List(arguments) = args
-                    && let Some(first_arg) = arguments.first()
-                {
-                    if !(is_fts5_aux_function_name(name) && scope.is_match_table_operand(first_arg))
-                    {
-                        self.validate_expr_walk(first_arg, scope, alias_use)?;
-                    }
-                    true
-                } else {
-                    false
-                };
-                if self.deferred_function_error_seq == seq_before
-                    && let Err(err) = validate_function_call_header(
-                        name,
-                        args,
-                        *distinct,
-                        order_by,
-                        filter.as_deref(),
-                        over.as_ref(),
-                        *span,
-                    )
-                {
-                    self.record_deferred_function_error(err);
-                    return Ok(());
-                }
-                if !resolved_aggregate_or_window {
-                    self.validate_function_arguments_from(
-                        name,
-                        args,
-                        usize::from(first_arg_validated),
-                        scope,
-                        alias_use,
-                    )?;
-                }
-                if let Some(filter) = filter {
-                    self.validate_expr_walk(filter, scope, alias_use)?;
-                }
-                if let Some(window) = over {
-                    let saved = self.deferred_function_error.take();
-                    let saved_seq = self.deferred_function_error_seq;
-                    let win_res = self.validate_window(window, scope);
-                    if win_res.is_ok() {
-                        self.deferred_function_error = saved;
-                        self.deferred_function_error_seq = saved_seq;
-                    }
-                    win_res?;
-                }
-                for term in order_by {
-                    self.validate_expr_walk(&term.expr, scope, alias_use)?;
-                }
-                if resolved_aggregate_or_window {
-                    self.validate_function_arguments_from(name, args, 0, scope, alias_use)?;
-                }
-                Ok(())
-            }
-            Expr::RowValue(values, _) => {
-                for value in values {
-                    self.validate_expr_walk(value, scope, alias_use)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn validate_function_arguments_from(
-        &mut self,
-        name: &str,
-        args: &'select FunctionArgs,
-        start_index: usize,
-        scope: &SelectColumnReferenceScope,
-        alias_use: SelectOutputAliasUse,
-    ) -> Result<()> {
-        let FunctionArgs::List(arguments) = args else {
-            return Ok(());
-        };
-        for (index, argument) in arguments.iter().enumerate().skip(start_index) {
-            if index == 0
-                && is_fts5_aux_function_name(name)
-                && scope.is_match_table_operand(argument)
-            {
-                continue;
-            }
-            self.validate_expr_walk(argument, scope, alias_use)?;
-        }
-        Ok(())
-    }
-
-    fn validate_window(
-        &mut self,
-        window: &'select WindowSpec,
-        scope: &SelectColumnReferenceScope,
-    ) -> Result<()> {
-        let named_windows = self.named_window_scopes.last().copied().unwrap_or_default();
-        for definition in resolved_window_spec_chain(window, named_windows)? {
-            self.validate_window_clauses(definition, scope)?;
-        }
-        self.validate_window_clauses(window, scope)
-    }
-
-    fn validate_window_clauses(
-        &mut self,
-        window: &'select WindowSpec,
-        scope: &SelectColumnReferenceScope,
-    ) -> Result<()> {
-        for term in &window.order_by {
-            self.validate_expr(&term.expr, scope, SelectOutputAliasUse::None)?;
-        }
-        for expression in &window.partition_by {
-            self.validate_expr(expression, scope, SelectOutputAliasUse::None)?;
-        }
-        // SQLite treats frame offsets as runtime constant expressions rather
-        // than ordinary lexical SELECT expressions. Do not resolve columns,
-        // functions, or nested SELECTs here; the window executor applies the
-        // dedicated non-negative-offset check if a row reaches the frame.
-        Ok(())
+        self.validate_dml_expr_subqueries_iter(expr)
     }
 
     fn check_output_alias_use(
@@ -202946,11 +195534,12 @@ impl<'a> SelectStructureResolver<'a> {
         })
     }
 
-    fn validate_select(&mut self, select: &'a SelectStatement) -> Result<()> {
-        if self.semantic_depth == 0 {
-            SelectRelationResolver::new(self.connection).validate_select(select)?;
-        }
-        self.validate_select_semantics(select)
+    fn validate_expr(
+        &mut self,
+        expr: &'a Expr,
+        named_windows: &'a [fsqlite_ast::WindowDef],
+    ) -> Result<()> {
+        self.validate_expr_iter(expr, named_windows)
     }
 
     fn validate_select_without_relation_preflight(
@@ -202972,147 +195561,8 @@ impl<'a> SelectStructureResolver<'a> {
         self.validate_select_semantics(select)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn validate_select_semantics(&mut self, select: &'a SelectStatement) -> Result<()> {
-        with_view_expansion_stack(|| {
-            let semantic_depth = self.semantic_depth;
-            self.semantic_depth = self.semantic_depth.saturating_add(1);
-            let scope_depth = self.scopes.len();
-            let enclosing_depth = self.enclosing_selects.len();
-            self.enclosing_selects.push(select);
-            let outer_ctes = (!select.body.compounds.is_empty() || !select.order_by.is_empty())
-                .then(|| self.visible_ctes());
-            if let Some(with) = &select.with {
-                self.scopes.push(&with.ctes);
-            }
-
-            let result = (|| {
-                if !self.view_definition_mode
-                    && !self.column_reference_preflight_completed
-                    && select.limit.is_some()
-                    && (select_requires_layout_preflight_before_limit(select)
-                        || select_references_view_for_layout(select, self.connection)?)
-                {
-                    SelectColumnReferenceResolver::new(self.connection)
-                        .validate_select_layout(select)?;
-                }
-                for index in (0..=select.body.compounds.len()).rev() {
-                    let core = if index == 0 {
-                        &select.body.select
-                    } else {
-                        &select.body.compounds[index - 1].1
-                    };
-                    Self::validate_core_shape_before_limit(core)?;
-                }
-                let top_windows = select_core_named_windows(&select.body.select);
-                // bd-cogtm: stock resolves a SELECT's names clause by clause
-                // (LIMIT and OFFSET, the result columns, HAVING, WHERE, ORDER
-                // BY, GROUP BY) and reports the first it cannot resolve. A
-                // simple top-level SELECT (one the column-reference preflight
-                // did not resolve) has only its ORDER BY names resolved here,
-                // the others later, so the clauses ahead of a failing LIMIT or
-                // ORDER BY are resolved first. A statement that fails neither
-                // pays nothing for it.
-                let resolve_names_in_stock_order = semantic_depth == 0
-                    && !self.view_definition_mode
-                    && !self.column_reference_preflight_completed
-                    && select.body.compounds.is_empty();
-                if let Some(limit) = &select.limit {
-                    if resolve_names_in_stock_order && limit_clause_names_a_column(limit) {
-                        self.connection
-                            .validate_simple_select_names_before_order(select)?;
-                    }
-                    self.validate_expr(&limit.limit, top_windows)?;
-                    if let Some(offset) = &limit.offset {
-                        self.validate_expr(offset, top_windows)?;
-                    }
-                }
-
-                if select.body.compounds.is_empty() {
-                    self.validate_core_before_order(&select.body.select, top_windows)?;
-                    if self.view_definition_mode {
-                        for term in &select.order_by {
-                            self.validate_expr(&term.expr, top_windows)?;
-                        }
-                    } else if let Err(order_error) = self.validate_noncompound_order_terms(
-                        select,
-                        top_windows,
-                        outer_ctes.as_deref().unwrap_or_default(),
-                    ) {
-                        // An ORDER BY name, ordinal or aggregate stock refuses
-                        // only after the names of the clauses before it.
-                        if resolve_names_in_stock_order {
-                            self.connection
-                                .validate_simple_select_names_before_order(select)?;
-                        }
-                        return Err(order_error);
-                    }
-                    self.validate_core_after_order(&select.body.select, top_windows)?;
-                    return Ok(());
-                }
-
-                let mut right_width = None;
-                for index in (0..=select.body.compounds.len()).rev() {
-                    let core = if index == 0 {
-                        &select.body.select
-                    } else {
-                        &select.body.compounds[index - 1].1
-                    };
-                    let windows = select_core_named_windows(core);
-                    self.validate_core_before_order(core, windows)?;
-                    self.validate_core_after_order(core, windows)?;
-
-                    let width = self
-                        .connection
-                        .compound_select_core_column_count_with_outer_ctes(
-                            select,
-                            core,
-                            outer_ctes.as_deref().unwrap_or_default(),
-                        );
-                    if !self.view_definition_mode
-                        && let Some(right_width) = right_width
-                        && width != right_width
-                    {
-                        let (op, right_core) = &select.body.compounds[index];
-                        // bd-65jog: stock names the arm on the right of the
-                        // mismatch (sqlite3SelectWrongNumTermsError): a one-row
-                        // VALUES there keeps its VALUES flag. A multi-row VALUES
-                        // is a co-routine to stock by then and is named by its
-                        // operator, like a SELECT.
-                        if matches!(right_core, SelectCore::Values(rows) if rows.len() == 1) {
-                            return Err(FrankenError::FunctionError(
-                                "all VALUES must have the same number of terms".to_owned(),
-                            ));
-                        }
-                        // Stock SQLite reports this as a bare SQLITE_ERROR message with no
-                        // byte-offset prefix (same class as the VALUES-arity fix); ParseError's
-                        // Display would prepend "SQL error at offset 0: ". Emit verbatim.
-                        return Err(FrankenError::FunctionError(format!(
-                            "SELECTs to the left and right of {} do not have the same number of result columns",
-                            compound_op_error_name(*op)
-                        )));
-                    }
-                    right_width = Some(width);
-                }
-
-                if self.view_definition_mode {
-                    for term in &select.order_by {
-                        self.validate_expr(&term.expr, top_windows)?;
-                    }
-                } else {
-                    resolve_compound_order_output_indices(
-                        self.connection,
-                        select,
-                        outer_ctes.as_deref().unwrap_or_default(),
-                    )?;
-                }
-                Ok(())
-            })();
-            self.scopes.truncate(scope_depth);
-            self.enclosing_selects.truncate(enclosing_depth);
-            self.semantic_depth = semantic_depth;
-            result
-        })
+        self.validate_select_semantics_iter(select)
     }
 
     fn validate_core_shape_before_limit(core: &SelectCore) -> Result<()> {
@@ -203125,246 +195575,6 @@ impl<'a> SelectStructureResolver<'a> {
             ));
         }
         Ok(())
-    }
-
-    fn validate_core_before_order(
-        &mut self,
-        core: &'a SelectCore,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        match core {
-            SelectCore::Values(rows) => {
-                if let Some(width) = rows.first().map(Vec::len)
-                    && rows.iter().any(|row| row.len() != width)
-                {
-                    return Err(FrankenError::FunctionError(
-                        "all VALUES must have the same number of terms".to_owned(),
-                    ));
-                }
-                for row in rows.iter().rev() {
-                    for expr in row {
-                        self.validate_expr(expr, named_windows)?;
-                    }
-                }
-            }
-            SelectCore::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                having,
-                ..
-            } => {
-                if let Some(from) = from {
-                    self.validate_from_sources(from)?;
-                }
-                for column in columns {
-                    if let ResultColumn::Expr { expr, .. } = column {
-                        self.validate_expr(expr, named_windows)?;
-                    }
-                }
-                // SQLite (resolveSelectStep) rejects HAVING unless a GROUP BY
-                // or an aggregate in the result list makes the query an
-                // aggregate, at every nesting level. An aggregate inside the
-                // HAVING or ORDER BY does not count. A CREATE VIEW body is not
-                // resolved until the view is used.
-                if having.is_some()
-                    && !self.view_definition_mode
-                    && group_by.is_empty()
-                    && !columns.iter().any(|column| {
-                        matches!(column, ResultColumn::Expr { expr, .. }
-                            if self.connection.expr_contains_aggregate_with_registry(expr))
-                    })
-                {
-                    return Err(FrankenError::FunctionError(
-                        "HAVING clause on a non-aggregate query".to_owned(),
-                    ));
-                }
-                if let Some(predicate) = having {
-                    self.validate_expr(predicate, named_windows)?;
-                }
-                if let Some(predicate) = where_clause {
-                    self.validate_expr(predicate, named_windows)?;
-                }
-                if let Some(from) = from {
-                    self.validate_join_on_expressions(from, named_windows)?;
-                }
-                if let Some(from) = from {
-                    self.validate_table_function_args(from, named_windows)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_core_after_order(
-        &mut self,
-        core: &'a SelectCore,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        if let SelectCore::Select { group_by, .. } = core {
-            for expr in group_by {
-                self.validate_expr(expr, named_windows)?;
-            }
-            let named_specs = named_windows
-                .iter()
-                .map(|definition| (definition.name.to_ascii_uppercase(), &definition.spec))
-                .collect::<Vec<_>>();
-            validate_named_window_definitions(&named_specs)?;
-        }
-        Ok(())
-    }
-
-    fn validate_noncompound_order_terms(
-        &mut self,
-        select: &'a SelectStatement,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-        outer_ctes: &[fsqlite_ast::Cte],
-    ) -> Result<()> {
-        // Everything below serves the ORDER BY terms. The output width, the
-        // join column map, the USING skip set and the alias set are read only
-        // while a term is resolved, and building them cannot fail and changes
-        // nothing, so a SELECT without ORDER BY has nothing to validate here.
-        // Building them anyway cost a point query about 9,000 instructions on
-        // every validation, and a statement is validated more than once.
-        if select.order_by.is_empty() {
-            return Ok(());
-        }
-        let output_width =
-            self.connection
-                .select_result_column_count(select, outer_ctes, &mut Vec::new());
-        let output_width_i64 = i64::try_from(output_width).unwrap_or(i64::MAX);
-
-        let SelectCore::Select { columns, from, .. } = &select.body.select else {
-            for (index, term) in select.order_by.iter().enumerate() {
-                if self.order_term_records_ordinal(term, index, output_width)? {
-                    continue;
-                }
-                self.validate_expr(&term.expr, named_windows)?;
-            }
-            self.validate_order_ordinal_ranges(select, output_width, output_width_i64)?;
-            return Ok(());
-        };
-
-        let col_map = from.as_ref().map_or_else(Vec::new, |_| {
-            self.connection
-                .build_join_col_map_with_outer_ctes(select, outer_ctes)
-        });
-        let using_skip = from.as_ref().map(|_| {
-            self.connection
-                .build_join_using_skip_indices_with_outer_ctes(select, outer_ctes)
-        });
-        let using_skip = using_skip.as_ref().filter(|indices| !indices.is_empty());
-        let output_aliases = collect_select_core_result_aliases(&select.body.select);
-
-        // bd-2fong: SQLite rejects an aggregate in ORDER BY unless the SELECT
-        // itself is an aggregate query ('misuse of aggregate: max()') — the
-        // fromless lane already enforces this; the from-full lane silently
-        // ordered by the aggregate's scalar value.
-        let is_aggregate_query = match &select.body.select {
-            SelectCore::Select {
-                columns,
-                from,
-                group_by,
-                having,
-                ..
-            } => {
-                !group_by.is_empty()
-                    || having.is_some()
-                    || columns.iter().any(|column| match column {
-                        ResultColumn::Expr { expr, .. } => {
-                            self.connection.expr_contains_aggregate_with_registry(expr)
-                        }
-                        ResultColumn::Star | ResultColumn::TableStar(_) => false,
-                    })
-                    // A FROM-less SELECT whose only aggregate sits in ORDER BY is
-                    // still an aggregate query in SQLite: the aggregate collapses
-                    // the implicit single row, so `SELECT (SELECT 1) ORDER BY
-                    // count(*)` is valid and returns one row, not a misuse. The
-                    // FROM-less evaluator (execute_expression_only_with_subqueries)
-                    // resolves such an ORDER BY aggregate correctly, so admit it
-                    // here instead of failing closed. The FROM-full lane still
-                    // fails closed below because it does not yet collapse the scan
-                    // to the aggregate's single group.
-                    || (from.is_none()
-                        && select.order_by.iter().any(|term| {
-                            self.connection
-                                .expr_contains_aggregate_with_registry(&term.expr)
-                        }))
-            }
-            SelectCore::Values(_) => false,
-        };
-        if !is_aggregate_query {
-            for term in &select.order_by {
-                // bd-k66zh: in a subquery, a call that reads only an
-                // enclosing query's columns is that query's aggregate.
-                if self
-                    .connection
-                    .expr_contains_aggregate_with_registry(&term.expr)
-                    && (self.enclosing_selects.len() < 2
-                        || self.connection.order_term_holds_core_aggregate(
-                            &term.expr,
-                            &col_map,
-                            using_skip,
-                            &output_aliases,
-                        ))
-                {
-                    // Stock names the offending aggregate: "misuse of aggregate:
-                    // sum()" (the rightmost bare aggregate in the term).
-                    let named = rightmost_bare_aggregate_name(&term.expr)
-                        .map_or_else(String::new, |name| format!("{name}()"));
-                    return Err(FrankenError::FunctionError(format!(
-                        "misuse of aggregate: {named}"
-                    )));
-                }
-            }
-        }
-
-        // fts5 `rank` / `bm25(<tbl>)` in ORDER BY resolve at execution via the
-        // fts5 auxiliary-scoring context (built from a point-read score snapshot
-        // for a lazy table — no promotion), NOT against `col_map`. Collect the
-        // live-fts5 source labels so those terms
-        // bypass column-name resolution here — otherwise `ORDER BY rank` is
-        // rejected at prepare with "no such column: rank" and never reaches the
-        // executor that already handles it (bd-fts5-lazy-shadow-reads-itcc4.3).
-        #[cfg(feature = "ext-fts5")]
-        let fts5_rank_names: Vec<&str> = from
-            .as_ref()
-            .map(|from_clause| {
-                std::iter::once(&from_clause.source)
-                    .chain(from_clause.joins.iter().map(|join| &join.table))
-                    .filter_map(|source| match source {
-                        TableOrSubquery::Table { name, alias, .. }
-                            if self.connection.has_live_fts5_instance(&name.name) =>
-                        {
-                            Some(alias.as_deref().unwrap_or(&name.name))
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (index, term) in select.order_by.iter().enumerate() {
-            if self.order_term_records_ordinal(term, index, output_width)? {
-                continue;
-            }
-            if resolve_order_term_idx(&term.expr, columns).is_some() {
-                continue;
-            }
-            #[cfg(feature = "ext-fts5")]
-            if expr_needs_fts5_aux_context(&term.expr, &fts5_rank_names) {
-                continue;
-            }
-            self.validate_order_expr(
-                &term.expr,
-                named_windows,
-                &col_map,
-                using_skip,
-                &output_aliases,
-            )?;
-        }
-        self.validate_order_ordinal_ranges(select, output_width, output_width_i64)
     }
 
     fn order_term_records_ordinal(
@@ -203418,10 +195628,6 @@ impl<'a> SelectStructureResolver<'a> {
         if let Err(err) =
             validate_function_call_header(name, args, distinct, order_by, filter, over, span)
         {
-            // bd-zki6v: when column-reference preflight was skipped for a
-            // simple SELECT, resolve table and column names on the cold error
-            // path before surfacing a function error so e.g. `SELECT nosuchfn(d)`
-            // and `SELECT abs(d, 1)` report `no such column: d`.
             if !self.view_definition_mode
                 && !self.column_reference_preflight_completed
                 && let Some(root) = self.enclosing_selects.first()
@@ -203434,366 +195640,6 @@ impl<'a> SelectStructureResolver<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn validate_order_expr(
-        &mut self,
-        expr: &'a Expr,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-        col_map: &[(String, String, bool)],
-        using_skip: Option<&HashSet<usize>>,
-        output_aliases: &HashSet<String>,
-    ) -> Result<()> {
-        if expr_folds_to_integer_zero_via_and(expr) {
-            return Ok(());
-        }
-        match expr {
-            Expr::Raise { message, .. } => {
-                if let Some(message) = message {
-                    self.validate_order_expr(
-                        message,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                Ok(())
-            }
-            Expr::BoundOuterValue { .. }
-            | Expr::Literal(_, _)
-            | Expr::Placeholder(_, _) => Ok(()),
-            Expr::Column(column, _) => {
-                match validate_join_column_references(expr, col_map, using_skip, &[], &[]) {
-                    Ok(()) => Ok(()),
-                    Err(error @ FrankenError::AmbiguousColumn { .. }) => Err(error),
-                    // bd-76ftv: validate_join_column_references reports a
-                    // missing column as NoSuchColumn since 345d9221d
-                    // (bd-av6zk); a result alias or an enclosing SELECT's
-                    // column still resolves the name, as in stock.
-                    Err(FrankenError::NoSuchColumn { .. })
-                        if column.table.is_none()
-                            && output_aliases.contains(&column.column.to_ascii_lowercase()) =>
-                    {
-                        Ok(())
-                    }
-                    Err(FrankenError::NoSuchColumn { .. })
-                        if self.order_column_resolves_in_enclosing_select(expr) =>
-                    {
-                        Ok(())
-                    }
-                    Err(error) => Err(nested_order_column_error(error)),
-                }
-            }
-            Expr::BinaryOp { left, right, .. }
-            | Expr::JsonAccess {
-                expr: left,
-                path: right,
-                ..
-            } => {
-                self.validate_order_expr(left, named_windows, col_map, using_skip, output_aliases)?;
-                self.validate_order_expr(right, named_windows, col_map, using_skip, output_aliases)
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. } => {
-                self.validate_order_expr(expr, named_windows, col_map, using_skip, output_aliases)
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.validate_order_expr(expr, named_windows, col_map, using_skip, output_aliases)?;
-                self.validate_order_expr(low, named_windows, col_map, using_skip, output_aliases)?;
-                self.validate_order_expr(high, named_windows, col_map, using_skip, output_aliases)
-            }
-            Expr::In { expr, set, .. } => {
-                if matches!(set, InSet::List(values) if values.is_empty()) {
-                    return Ok(());
-                }
-                self.validate_order_expr(expr, named_windows, col_map, using_skip, output_aliases)?;
-                match set {
-                    InSet::List(values) => {
-                        for value in values {
-                            self.validate_order_expr(
-                                value,
-                                named_windows,
-                                col_map,
-                                using_skip,
-                                output_aliases,
-                            )?;
-                        }
-                        Ok(())
-                    }
-                    InSet::Subquery(query) => self.validate_select(query),
-                    InSet::Table(name) => self.validate_relation(name),
-                }
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => {
-                self.validate_order_expr(expr, named_windows, col_map, using_skip, output_aliases)?;
-                self.validate_order_expr(
-                    pattern,
-                    named_windows,
-                    col_map,
-                    using_skip,
-                    output_aliases,
-                )?;
-                if let Some(escape) = escape {
-                    self.validate_order_expr(
-                        escape,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                Ok(())
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                if let Some(operand) = operand {
-                    self.validate_order_expr(
-                        operand,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                for (condition, value) in whens {
-                    self.validate_order_expr(
-                        condition,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                    self.validate_order_expr(
-                        value,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                if let Some(else_expr) = else_expr {
-                    self.validate_order_expr(
-                        else_expr,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                Ok(())
-            }
-            Expr::Subquery(query, _) => self.validate_select(query),
-            Expr::Exists { subquery, .. } => self.validate_select(subquery),
-            Expr::FunctionCall {
-                name,
-                args,
-                distinct,
-                order_by,
-                filter,
-                over,
-                span,
-                ..
-            } => {
-                self.validate_function_call_header_with_name_precedence(
-                    name,
-                    args,
-                    *distinct,
-                    order_by,
-                    filter.as_deref(),
-                    over.as_ref(),
-                    *span,
-                )?;
-                if let FunctionArgs::List(values) = args {
-                    for value in values {
-                        self.validate_order_expr(
-                            value,
-                            named_windows,
-                            col_map,
-                            using_skip,
-                            output_aliases,
-                        )?;
-                    }
-                }
-                for term in order_by {
-                    self.validate_order_expr(
-                        &term.expr,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                if let Some(filter) = filter {
-                    self.validate_order_expr(
-                        filter,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                if let Some(window) = over {
-                    self.validate_order_window(
-                        window,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                Ok(())
-            }
-            Expr::RowValue(values, _) => {
-                for value in values {
-                    self.validate_order_expr(
-                        value,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn validate_order_window(
-        &mut self,
-        window: &'a WindowSpec,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-        col_map: &[(String, String, bool)],
-        using_skip: Option<&HashSet<usize>>,
-        output_aliases: &HashSet<String>,
-    ) -> Result<()> {
-        for definition in resolved_window_spec_chain(window, named_windows)? {
-            self.validate_order_window_clauses(
-                definition,
-                named_windows,
-                col_map,
-                using_skip,
-                output_aliases,
-            )?;
-        }
-        self.validate_order_window_clauses(
-            window,
-            named_windows,
-            col_map,
-            using_skip,
-            output_aliases,
-        )
-    }
-
-    fn validate_order_window_clauses(
-        &mut self,
-        window: &'a WindowSpec,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-        col_map: &[(String, String, bool)],
-        using_skip: Option<&HashSet<usize>>,
-        output_aliases: &HashSet<String>,
-    ) -> Result<()> {
-        for expr in &window.partition_by {
-            self.validate_order_expr(expr, named_windows, col_map, using_skip, output_aliases)?;
-        }
-        for term in &window.order_by {
-            self.validate_order_expr(
-                &term.expr,
-                named_windows,
-                col_map,
-                using_skip,
-                output_aliases,
-            )?;
-        }
-        // As in `SelectColumnReferenceResolver::validate_window_clauses`, SQLite
-        // discards non-constant frame offset expressions at parse time
-        // (`sqlite3WindowOffsetExpr`), so frame bounds are never resolved as
-        // lexical ORDER BY column references.
-        Ok(())
-    }
-
-    fn validate_from_sources(&mut self, from: &'a FromClause) -> Result<()> {
-        self.validate_source(&from.source)?;
-        for join in &from.joins {
-            self.validate_source(&join.table)?;
-        }
-        Ok(())
-    }
-
-    fn validate_join_on_expressions(
-        &mut self,
-        from: &'a FromClause,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        if let TableOrSubquery::ParenJoin(nested) = &from.source {
-            self.validate_join_on_expressions(nested, named_windows)?;
-        }
-        for join in &from.joins {
-            if let TableOrSubquery::ParenJoin(nested) = &join.table {
-                self.validate_join_on_expressions(nested, named_windows)?;
-            }
-            if let Some(JoinConstraint::On(expr)) = &join.constraint {
-                self.validate_expr(expr, named_windows)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_source(&mut self, source: &'a TableOrSubquery) -> Result<()> {
-        match source {
-            TableOrSubquery::Table { name, .. } => self.validate_relation(name),
-            TableOrSubquery::Subquery { query, .. } => self.validate_select(query),
-            TableOrSubquery::TableFunction { .. } => Ok(()),
-            TableOrSubquery::ParenJoin(from) => self.validate_from_sources(from),
-        }
-    }
-
-    fn validate_table_function_args(
-        &mut self,
-        from: &'a FromClause,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        self.validate_source_table_function_args(&from.source, named_windows)?;
-        for join in &from.joins {
-            self.validate_source_table_function_args(&join.table, named_windows)?;
-        }
-        Ok(())
-    }
-
-    fn validate_source_table_function_args(
-        &mut self,
-        source: &'a TableOrSubquery,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        match source {
-            TableOrSubquery::TableFunction { args, .. } => {
-                for arg in args {
-                    self.validate_expr(arg, named_windows)?;
-                }
-                Ok(())
-            }
-            TableOrSubquery::ParenJoin(from) => {
-                self.validate_table_function_args(from, named_windows)
-            }
-            TableOrSubquery::Table { .. } | TableOrSubquery::Subquery { .. } => Ok(()),
-        }
-    }
-
-    /// `sqlite3ExprVectorSize` of a comparison or simple-CASE operand: a row
-    /// value's length, a subquery's column count in the visible CTE scope,
-    /// else 1.
     fn operand_vector_width(&self, operand: &Expr) -> usize {
         match operand {
             Expr::RowValue(values, _) => values.len(),
@@ -203804,353 +195650,6 @@ impl<'a> SelectStructureResolver<'a> {
             ),
             _ => 1,
         }
-    }
-
-    /// bd-65jog: two row values of one size compare element by element (and
-    /// stock's WHERE analysis splits them so), so an element that is a
-    /// multi-column subquery facing a row value keeps its width, as an
-    /// immediate comparison operand does. Nested row values pair again.
-    fn validate_row_value_pairs(
-        &mut self,
-        left: &'a [Expr],
-        right: &'a [Expr],
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        for (left, right) in left.iter().zip(right) {
-            if let (Expr::RowValue(lefts, _), Expr::RowValue(rights, _)) = (left, right)
-                && lefts.len() == rights.len()
-            {
-                self.validate_row_value_pairs(lefts, rights, named_windows)?;
-                continue;
-            }
-            let left_faces_row_value =
-                matches!(left, Expr::Subquery(..)) && self.operand_vector_width(right) > 1;
-            let right_faces_row_value =
-                matches!(right, Expr::Subquery(..)) && self.operand_vector_width(left) > 1;
-            let connection = self.connection;
-            {
-                let _row_value_guard = BoolCellRestoreGuard::new(
-                    &connection.scalar_subquery_row_value_context,
-                    left_faces_row_value,
-                );
-                self.validate_expr(left, named_windows)?;
-            }
-            let _row_value_guard = BoolCellRestoreGuard::new(
-                &connection.scalar_subquery_row_value_context,
-                right_faces_row_value,
-            );
-            self.validate_expr(right, named_windows)?;
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn validate_expr(
-        &mut self,
-        expr: &'a Expr,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        if expr_folds_to_integer_zero_via_and(expr) {
-            return Ok(());
-        }
-        match expr {
-            Expr::Raise { message, .. } => {
-                if let Some(message) = message {
-                    self.validate_expr(message, named_windows)?;
-                }
-                Ok(())
-            }
-            Expr::BoundOuterValue { .. }
-            | Expr::Literal(_, _)
-            | Expr::Column(_, _)
-            | Expr::Placeholder(_, _) => Ok(()),
-            Expr::BinaryOp {
-                op, left, right, ..
-            } => {
-                // A comparison operand faces a row value only when the other
-                // side is an explicit tuple or a multi-column subquery; only
-                // then may a multi-column subquery keep its width. Elsewhere
-                // `x = (SELECT a, b)` stays a scalar-arity error. Mirrors the
-                // execution-time row-value handling in `rewrite_in_expr`.
-                let connection = self.connection;
-                // Thread the visible CTE scope so a `SELECT *` operand over an
-                // outer CTE resolves to its true width (an empty scope
-                // under-counts it to 1, mis-classifying its multi-column PEER as
-                // scalar and firing a false "returns N columns - expected 1" —
-                // bd-wpiq6 M8).
-                let visible_ctes = self.visible_ctes();
-                let operand_width = |operand: &Expr| -> usize {
-                    match operand {
-                        Expr::RowValue(values, _) => values.len(),
-                        Expr::Subquery(sub, _) => connection.select_result_column_count(
-                            sub,
-                            &visible_ctes,
-                            &mut Vec::new(),
-                        ),
-                        _ => 1,
-                    }
-                };
-                // SQLite reports "row value misused" when a multi-column subquery is
-                // the IMMEDIATE operand of a COMPARISON operator (=, <>, <, <=, >,
-                // >=, IS, IS NOT) against a scalar (width-1) operand — a scalar can
-                // not be compared to a row value. This precedes name validation
-                // inside the subquery (stock: `a=(SELECT badcol,2)` -> "row value
-                // misused", not "no such column"). A matching-width row-value
-                // comparison stays valid, and a multi-column subquery nested under a
-                // NON-comparison operator (e.g. arithmetic `a=(1+(SELECT x,y))`)
-                // keeps the generic "sub-select returns N columns - expected 1".
-                if matches!(
-                    op,
-                    BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge
-                        | BinaryOp::Is
-                        | BinaryOp::IsNot
-                ) {
-                    let left_multicol_sub =
-                        matches!(left.as_ref(), Expr::Subquery(_, _)) && operand_width(left) > 1;
-                    let right_multicol_sub =
-                        matches!(right.as_ref(), Expr::Subquery(_, _)) && operand_width(right) > 1;
-                    if (left_multicol_sub && operand_width(right) == 1)
-                        || (right_multicol_sub && operand_width(left) == 1)
-                    {
-                        return Err(FrankenError::FunctionError("row value misused".to_owned()));
-                    }
-                    if let (Expr::RowValue(lefts, _), Expr::RowValue(rights, _)) =
-                        (left.as_ref(), right.as_ref())
-                        && lefts.len() == rights.len()
-                    {
-                        return self.validate_row_value_pairs(lefts, rights, named_windows);
-                    }
-                }
-                let left_faces_row_value =
-                    matches!(left.as_ref(), Expr::Subquery(_, _)) && operand_width(right) > 1;
-                let right_faces_row_value =
-                    matches!(right.as_ref(), Expr::Subquery(_, _)) && operand_width(left) > 1;
-                {
-                    let _row_value_guard = BoolCellRestoreGuard::new(
-                        &connection.scalar_subquery_row_value_context,
-                        left_faces_row_value,
-                    );
-                    self.validate_expr(left, named_windows)?;
-                }
-                let _row_value_guard = BoolCellRestoreGuard::new(
-                    &connection.scalar_subquery_row_value_context,
-                    right_faces_row_value,
-                );
-                self.validate_expr(right, named_windows)
-            }
-            Expr::JsonAccess {
-                expr: left,
-                path: right,
-                ..
-            } => {
-                self.validate_expr(left, named_windows)?;
-                self.validate_expr(right, named_windows)
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. } => self.validate_expr(expr, named_windows),
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.validate_expr(expr, named_windows)?;
-                self.validate_expr(low, named_windows)?;
-                self.validate_expr(high, named_windows)
-            }
-            Expr::In { expr, set, .. } => {
-                if matches!(set, InSet::List(values) if values.is_empty()) {
-                    return Ok(());
-                }
-                if let InSet::List(values) = set {
-                    self.connection
-                        .validate_in_list_early_row_misuse(expr, values)?;
-                }
-                {
-                    // A bare subquery LHS is a row value; its width is validated
-                    // against the RHS below, so suppress the scalar
-                    // single-column rule while validating it. A RowValue LHS
-                    // stays scalar so its subquery fields are still checked.
-                    let connection = self.connection;
-                    let _row_value_guard = BoolCellRestoreGuard::new(
-                        &connection.scalar_subquery_row_value_context,
-                        matches!(expr.as_ref(), Expr::Subquery(_, _)),
-                    );
-                    self.validate_expr(expr, named_windows)?;
-                }
-                let singleton_subquery = match set {
-                    InSet::List(values) => match values.as_slice() {
-                        [Expr::Subquery(query, _)] => Some(query.as_ref()),
-                        _ => None,
-                    },
-                    InSet::Subquery(query) => Some(query.as_ref()),
-                    InSet::Table(_) => None,
-                };
-                if let Some(query) = singleton_subquery {
-                    self.validate_select(query)?;
-                    if !is_correlated_subquery_with_schema(query, &self.connection.schema.borrow())
-                    {
-                        self.connection
-                            .validate_in_subquery_column_count(expr, query)?;
-                    }
-                } else {
-                    match set {
-                        InSet::List(values) => {
-                            for value in values {
-                                self.validate_expr(value, named_windows)?;
-                            }
-                        }
-                        InSet::Subquery(_) => {
-                            unreachable!("subquery IN sets are handled above")
-                        }
-                        InSet::Table(name) => self.validate_relation(name)?,
-                    }
-                }
-                match set {
-                    InSet::List(values) if singleton_subquery.is_none() => {
-                        self.connection.validate_in_list_lhs_shape(expr, values)?;
-                    }
-                    InSet::List(_) | InSet::Subquery(_) | InSet::Table(_) => {}
-                }
-                Ok(())
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => {
-                self.validate_expr(expr, named_windows)?;
-                self.validate_expr(pattern, named_windows)?;
-                if let Some(escape) = escape {
-                    self.validate_expr(escape, named_windows)?;
-                }
-                Ok(())
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                // bd-65jog: a simple CASE whose operand and WHENs have one
-                // size above 1 compares them as `=` does, so a multi-column
-                // subquery there keeps its width.
-                let row_value_case = operand.as_deref().is_some_and(|operand| {
-                    let width = self.operand_vector_width(operand);
-                    width > 1
-                        && whens
-                            .iter()
-                            .all(|(condition, _)| self.operand_vector_width(condition) == width)
-                });
-                let connection = self.connection;
-                if let Some(operand) = operand {
-                    let _row_value_guard = BoolCellRestoreGuard::new(
-                        &connection.scalar_subquery_row_value_context,
-                        row_value_case && matches!(operand.as_ref(), Expr::Subquery(..)),
-                    );
-                    self.validate_expr(operand, named_windows)?;
-                }
-                for (condition, value) in whens {
-                    {
-                        let _row_value_guard = BoolCellRestoreGuard::new(
-                            &connection.scalar_subquery_row_value_context,
-                            row_value_case && matches!(condition, Expr::Subquery(..)),
-                        );
-                        self.validate_expr(condition, named_windows)?;
-                    }
-                    self.validate_expr(value, named_windows)?;
-                }
-                if let Some(else_expr) = else_expr {
-                    self.validate_expr(else_expr, named_windows)?;
-                }
-                Ok(())
-            }
-            Expr::Subquery(query, _) => {
-                self.validate_select(query)?;
-                // SQLite diagnoses a scalar (non-row-value) subquery's result
-                // width at prepare, not only at execution. Row-value positions
-                // (an IN left-hand side, a row-value comparison operand)
-                // suppress this via the context flag their handlers set, so a
-                // bare scalar subquery reaching here must return one column.
-                if !self.connection.scalar_subquery_row_value_context.get() {
-                    self.connection
-                        .validate_scalar_subquery_column_count(query)?;
-                }
-                Ok(())
-            }
-            Expr::Exists { subquery, .. } => self.validate_select(subquery),
-            Expr::FunctionCall {
-                name,
-                args,
-                distinct,
-                order_by,
-                filter,
-                over,
-                span,
-                ..
-            } => {
-                self.validate_function_call_header_with_name_precedence(
-                    name,
-                    args,
-                    *distinct,
-                    order_by,
-                    filter.as_deref(),
-                    over.as_ref(),
-                    *span,
-                )?;
-                if let FunctionArgs::List(values) = args {
-                    for value in values {
-                        self.validate_expr(value, named_windows)?;
-                    }
-                }
-                for term in order_by {
-                    self.validate_expr(&term.expr, named_windows)?;
-                }
-                if let Some(filter) = filter {
-                    self.validate_expr(filter, named_windows)?;
-                }
-                if let Some(window) = over {
-                    self.validate_window(window, named_windows)?;
-                }
-                Ok(())
-            }
-            Expr::RowValue(values, _) => {
-                for value in values {
-                    self.validate_expr(value, named_windows)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn validate_window(
-        &mut self,
-        window: &'a WindowSpec,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        for definition in resolved_window_spec_chain(window, named_windows)? {
-            self.validate_window_clauses(definition, named_windows)?;
-        }
-        self.validate_window_clauses(window, named_windows)
-    }
-
-    fn validate_window_clauses(
-        &mut self,
-        window: &'a WindowSpec,
-        named_windows: &'a [fsqlite_ast::WindowDef],
-    ) -> Result<()> {
-        for expr in &window.partition_by {
-            self.validate_expr(expr, named_windows)?;
-        }
-        for term in &window.order_by {
-            self.validate_expr(&term.expr, named_windows)?;
-        }
-        Ok(())
     }
 
     fn visible_cte(&self, name: &QualifiedName) -> Option<(usize, &'a fsqlite_ast::Cte)> {
@@ -204175,415 +195674,12 @@ impl<'a> SelectStructureResolver<'a> {
             .flat_map(|scope| scope.iter().cloned())
             .collect()
     }
-
-    fn validate_relation(&mut self, name: &QualifiedName) -> Result<()> {
-        let Some((scope_index, cte)) = self.visible_cte(name) else {
-            return Ok(());
-        };
-        let hidden_reference_scopes = self.scopes.split_off(scope_index + 1);
-        let result = self.validate_cte(cte);
-        self.scopes.extend(hidden_reference_scopes);
-        result
-    }
-
-    fn validate_cte(&mut self, cte: &'a fsqlite_ast::Cte) -> Result<()> {
-        let key = std::ptr::from_ref(cte);
-        if matches!(
-            self.visits.get(&key),
-            Some(CteCollationVisit::Active | CteCollationVisit::Done)
-        ) {
-            return Ok(());
-        }
-        self.visits.insert(key, CteCollationVisit::Active);
-        // bd-r9dhv: a CTE body is not correlated to the query that names it.
-        let enclosing_selects = std::mem::take(&mut self.enclosing_selects);
-        // bd-6tmuj: a chain of CTEs recurses here once per level; the
-        // resolvers before this one bound the depth at stock's limit.
-        let body = with_view_expansion_stack(|| self.validate_select(&cte.query));
-        self.enclosing_selects = enclosing_selects;
-        body?;
-        if !self.view_definition_mode && !cte.columns.is_empty() {
-            let value_count = self.connection.select_result_column_count(
-                &cte.query,
-                &self.visible_ctes(),
-                &mut Vec::new(),
-            );
-            if value_count != cte.columns.len() {
-                return Err(FrankenError::FunctionError(format!(
-                    "table {} has {value_count} values for {} columns",
-                    cte.name,
-                    cte.columns.len()
-                )));
-            }
-        }
-        self.visits.insert(key, CteCollationVisit::Done);
-        Ok(())
-    }
 }
 
 fn select_core_named_windows(core: &SelectCore) -> &[fsqlite_ast::WindowDef] {
     match core {
         SelectCore::Select { windows, .. } => windows,
         SelectCore::Values(_) => &[],
-    }
-}
-
-struct CteCollationResolver<'a, 'r, 'c> {
-    connection: &'a Connection,
-    registry: &'r CollationRegistry,
-    scopes: Vec<&'a [fsqlite_ast::Cte]>,
-    visits: HashMap<*const fsqlite_ast::Cte, CteCollationVisit>,
-    cache: &'c mut CollationConsumerVisitCache,
-}
-
-impl<'a, 'r, 'c> CteCollationResolver<'a, 'r, 'c> {
-    fn new(
-        connection: &'a Connection,
-        registry: &'r CollationRegistry,
-        cache: &'c mut CollationConsumerVisitCache,
-    ) -> Self {
-        Self {
-            connection,
-            registry,
-            scopes: Vec::new(),
-            visits: HashMap::new(),
-            cache,
-        }
-    }
-
-    fn validate_select(&mut self, select: &'a SelectStatement) -> Result<()> {
-        if !self.cache.cte_validated.insert(std::ptr::from_ref(select)) {
-            return Ok(());
-        }
-        with_view_expansion_stack(|| {
-            let scope_depth = self.scopes.len();
-            if let Some(with) = &select.with {
-                self.scopes.push(&with.ctes);
-            }
-            let result = (|| {
-                self.validate_core(&select.body.select)?;
-                for (_, core) in &select.body.compounds {
-                    self.validate_core(core)?;
-                }
-                for term in &select.order_by {
-                    self.validate_expr(&term.expr)?;
-                }
-                if let Some(limit) = &select.limit {
-                    self.validate_expr(&limit.limit)?;
-                    if let Some(offset) = &limit.offset {
-                        self.validate_expr(offset)?;
-                    }
-                }
-                Ok(())
-            })();
-            self.scopes.truncate(scope_depth);
-            result
-        })
-    }
-
-    fn validate_core(&mut self, core: &'a SelectCore) -> Result<()> {
-        match core {
-            SelectCore::Values(rows) => {
-                for expr in rows.iter().flatten() {
-                    self.validate_expr(expr)?;
-                }
-            }
-            SelectCore::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                having,
-                windows,
-                ..
-            } => {
-                if let Some(from) = from {
-                    self.validate_from(from)?;
-                }
-                for column in columns {
-                    if let ResultColumn::Expr { expr, .. } = column {
-                        self.validate_expr(expr)?;
-                    }
-                }
-                if let Some(predicate) = where_clause {
-                    self.validate_expr(predicate)?;
-                }
-                for expr in group_by {
-                    self.validate_expr(expr)?;
-                }
-                if let Some(predicate) = having {
-                    self.validate_expr(predicate)?;
-                }
-                for window in windows {
-                    self.validate_window(&window.spec)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_from(&mut self, from: &'a FromClause) -> Result<()> {
-        for join in from.joins.iter().rev() {
-            self.validate_source(&join.table)?;
-        }
-        self.validate_source(&from.source)?;
-        for join in &from.joins {
-            if let Some(JoinConstraint::On(expr)) = &join.constraint {
-                self.validate_expr(expr)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_source(&mut self, source: &'a TableOrSubquery) -> Result<()> {
-        match source {
-            TableOrSubquery::Table { name, .. } => self.validate_relation(name),
-            TableOrSubquery::Subquery { query, .. } => {
-                validate_select_result_collation_metadata(self.connection, query, self.registry)?;
-                self.validate_select(query)?;
-                validate_select_collation_consumers_body_cached(
-                    self.connection,
-                    query,
-                    SubqueryCollationUse::Scalar,
-                    self.registry,
-                    self.cache,
-                )
-            }
-            TableOrSubquery::TableFunction { args, .. } => {
-                for arg in args {
-                    self.validate_expr(arg)?;
-                }
-                Ok(())
-            }
-            TableOrSubquery::ParenJoin(from) => self.validate_from(from),
-        }
-    }
-
-    fn validate_expr(&mut self, expr: &'a Expr) -> Result<()> {
-        if expr_folds_to_integer_zero_via_and(expr) {
-            return Ok(());
-        }
-        match expr {
-            Expr::Raise { message, .. } => {
-                if let Some(message) = message {
-                    self.validate_expr(message)?;
-                }
-                Ok(())
-            }
-            Expr::BoundOuterValue { .. }
-            | Expr::Literal(_, _)
-            | Expr::Column(_, _)
-            | Expr::Placeholder(_, _) => Ok(()),
-            Expr::BinaryOp { left, right, .. }
-            | Expr::JsonAccess {
-                expr: left,
-                path: right,
-                ..
-            } => {
-                self.validate_expr(left)?;
-                self.validate_expr(right)
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. } => self.validate_expr(expr),
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.validate_expr(expr)?;
-                self.validate_expr(low)?;
-                self.validate_expr(high)
-            }
-            Expr::In { expr, set, .. } => {
-                if matches!(set, InSet::List(values) if values.is_empty()) {
-                    return Ok(());
-                }
-                self.validate_expr(expr)?;
-                match set {
-                    InSet::List(values) => {
-                        for value in values {
-                            self.validate_expr(value)?;
-                        }
-                        Ok(())
-                    }
-                    InSet::Subquery(query) => {
-                        self.validate_select(query)?;
-                        validate_select_collation_consumers_body_cached(
-                            self.connection,
-                            query,
-                            SubqueryCollationUse::InRhs,
-                            self.registry,
-                            self.cache,
-                        )?;
-                        Ok(())
-                    }
-                    InSet::Table(name) => self.validate_relation(name),
-                }
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => {
-                self.validate_expr(expr)?;
-                self.validate_expr(pattern)?;
-                if let Some(escape) = escape {
-                    self.validate_expr(escape)?;
-                }
-                Ok(())
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_expr,
-                ..
-            } => {
-                if let Some(operand) = operand {
-                    self.validate_expr(operand)?;
-                }
-                for (condition, value) in whens {
-                    self.validate_expr(condition)?;
-                    self.validate_expr(value)?;
-                }
-                if let Some(else_expr) = else_expr {
-                    self.validate_expr(else_expr)?;
-                }
-                Ok(())
-            }
-            Expr::Subquery(query, _) => {
-                self.validate_select(query)?;
-                validate_select_collation_consumers_body_cached(
-                    self.connection,
-                    query,
-                    SubqueryCollationUse::Scalar,
-                    self.registry,
-                    self.cache,
-                )?;
-                Ok(())
-            }
-            Expr::Exists { subquery, .. } => {
-                self.validate_select(subquery)?;
-                validate_select_collation_consumers_body_cached(
-                    self.connection,
-                    subquery,
-                    SubqueryCollationUse::Exists,
-                    self.registry,
-                    self.cache,
-                )?;
-                Ok(())
-            }
-            Expr::FunctionCall {
-                args,
-                order_by,
-                filter,
-                over,
-                ..
-            } => {
-                if let FunctionArgs::List(values) = args {
-                    for value in values {
-                        self.validate_expr(value)?;
-                    }
-                }
-                for term in order_by {
-                    self.validate_expr(&term.expr)?;
-                }
-                if let Some(filter) = filter {
-                    self.validate_expr(filter)?;
-                }
-                if let Some(window) = over {
-                    self.validate_window(window)?;
-                }
-                Ok(())
-            }
-            Expr::RowValue(values, _) => {
-                for value in values {
-                    self.validate_expr(value)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn validate_window(&mut self, window: &'a WindowSpec) -> Result<()> {
-        for expr in &window.partition_by {
-            self.validate_expr(expr)?;
-        }
-        for term in &window.order_by {
-            self.validate_expr(&term.expr)?;
-        }
-        if let Some(frame) = &window.frame {
-            self.validate_frame_bound(&frame.start)?;
-            if let Some(end) = &frame.end {
-                self.validate_frame_bound(end)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_frame_bound(&mut self, bound: &'a FrameBound) -> Result<()> {
-        match bound {
-            FrameBound::Preceding(expr) | FrameBound::Following(expr) => self.validate_expr(expr),
-            FrameBound::UnboundedPreceding
-            | FrameBound::CurrentRow
-            | FrameBound::UnboundedFollowing => Ok(()),
-        }
-    }
-
-    fn visible_cte(&self, name: &QualifiedName) -> Option<(usize, &'a fsqlite_ast::Cte)> {
-        if name.schema.is_some() {
-            return None;
-        }
-        self.scopes
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(scope_index, scope)| {
-                scope
-                    .iter()
-                    .find(|cte| cte.name.eq_ignore_ascii_case(&name.name))
-                    .map(|cte| (scope_index, cte))
-            })
-    }
-
-    fn validate_relation(&mut self, name: &QualifiedName) -> Result<()> {
-        let Some((scope_index, cte)) = self.visible_cte(name) else {
-            return Ok(());
-        };
-        // A CTE body is resolved in the lexical environment where that CTE
-        // was defined, not in any deeper scope from the reference site.
-        // Temporarily hide those deeper scopes so an inner same-named CTE
-        // cannot capture an outer definition's dependency.
-        let hidden_reference_scopes = self.scopes.split_off(scope_index + 1);
-        let result = self.validate_cte(cte);
-        self.scopes.extend(hidden_reference_scopes);
-        result
-    }
-
-    fn validate_cte(&mut self, cte: &'a fsqlite_ast::Cte) -> Result<()> {
-        let key = std::ptr::from_ref(cte);
-        if matches!(
-            self.visits.get(&key),
-            Some(CteCollationVisit::Active | CteCollationVisit::Done)
-        ) {
-            return Ok(());
-        }
-        self.visits.insert(key, CteCollationVisit::Active);
-        // bd-6tmuj: a chain of CTEs recurses here once per level; the
-        // resolvers before this one bound the depth at stock's limit.
-        with_view_expansion_stack(|| {
-            validate_select_result_collation_metadata(self.connection, &cte.query, self.registry)
-        })?;
-        with_view_expansion_stack(|| self.validate_select(&cte.query))?;
-        validate_select_collation_consumers_body_cached(
-            self.connection,
-            &cte.query,
-            SubqueryCollationUse::Scalar,
-            self.registry,
-            self.cache,
-        )?;
-        self.visits.insert(key, CteCollationVisit::Done);
-        Ok(())
     }
 }
 
@@ -204604,514 +195700,7 @@ fn validate_select_collation_consumers_cached(
     registry: &CollationRegistry,
     cache: &mut CollationConsumerVisitCache,
 ) -> Result<()> {
-    if !cache.cte_validated.contains(&std::ptr::from_ref(select)) {
-        let mut resolver = CteCollationResolver::new(connection, registry, cache);
-        resolver.validate_select(select)?;
-    }
-    validate_select_collation_consumers_body_cached(connection, select, use_kind, registry, cache)
-}
-
-#[allow(clippy::too_many_lines)]
-fn validate_select_collation_consumers_body_cached(
-    connection: &Connection,
-    select: &SelectStatement,
-    use_kind: SubqueryCollationUse,
-    registry: &CollationRegistry,
-    cache: &mut CollationConsumerVisitCache,
-) -> Result<()> {
-    if !cache
-        .body_validated
-        .insert((std::ptr::from_ref(select), use_kind))
-    {
-        return Ok(());
-    }
-    with_view_expansion_stack(|| {
-        validate_select_core_collation_boundaries(
-            connection,
-            &select.body.select,
-            use_kind,
-            registry,
-            cache,
-        )?;
-        for (_, core) in &select.body.compounds {
-            validate_select_core_collation_boundaries(connection, core, use_kind, registry, cache)?;
-        }
-        validate_compound_set_collations(connection, select, registry)?;
-
-        let compound_order_validated = !select.body.compounds.is_empty()
-            && matches!(
-                use_kind,
-                SubqueryCollationUse::Scalar | SubqueryCollationUse::InRhs
-            );
-        if compound_order_validated {
-            validate_compound_order_collations(connection, select, registry, cache)?;
-        }
-
-        match (&select.body.select, use_kind) {
-            (
-                SelectCore::Select {
-                    columns,
-                    from,
-                    windows,
-                    ..
-                },
-                SubqueryCollationUse::Scalar | SubqueryCollationUse::InRhs,
-            ) if !compound_order_validated => {
-                let named_windows = windows
-                    .iter()
-                    .map(|window| (window.name.to_ascii_uppercase(), &window.spec))
-                    .collect::<Vec<_>>();
-                for term in select.order_by.iter().rev() {
-                    let resolved_expr;
-                    let expr = if from.is_none() {
-                        resolved_expr = connection
-                            .resolve_fromless_aliases(&term.expr, columns, false, "ORDER BY")?;
-                        &resolved_expr
-                    } else {
-                        select_order_collation_expr(&term.expr, columns)
-                    };
-                    validate_expr_collation_boundary_cached(connection, expr, registry, cache)?;
-                    validate_used_window_collation_boundaries(
-                        connection,
-                        expr,
-                        &named_windows,
-                        registry,
-                        cache,
-                    )?;
-                }
-            }
-            (SelectCore::Values(_), SubqueryCollationUse::Scalar | SubqueryCollationUse::InRhs)
-                if !compound_order_validated =>
-            {
-                for term in select.order_by.iter().rev() {
-                    validate_expr_collation_boundary_cached(
-                        connection, &term.expr, registry, cache,
-                    )?;
-                    validate_used_window_collation_boundaries(
-                        connection, &term.expr, &[], registry, cache,
-                    )?;
-                }
-            }
-            (SelectCore::Select { windows, .. }, SubqueryCollationUse::Exists) => {
-                let named_windows = windows
-                    .iter()
-                    .map(|window| (window.name.to_ascii_uppercase(), &window.spec))
-                    .collect::<Vec<_>>();
-                for term in &select.order_by {
-                    validate_used_window_collation_boundaries(
-                        connection,
-                        &term.expr,
-                        &named_windows,
-                        registry,
-                        cache,
-                    )?;
-                }
-            }
-            (SelectCore::Values(_), SubqueryCollationUse::Exists) => {
-                for term in &select.order_by {
-                    validate_used_window_collation_boundaries(
-                        connection, &term.expr, &[], registry, cache,
-                    )?;
-                }
-            }
-            (
-                SelectCore::Select { .. } | SelectCore::Values(_),
-                SubqueryCollationUse::Scalar | SubqueryCollationUse::InRhs,
-            ) => {}
-        }
-        validate_select_core_collation_consumers(
-            connection,
-            &select.body.select,
-            use_kind,
-            registry,
-            cache,
-        )?;
-        for (_, core) in &select.body.compounds {
-            validate_select_core_collation_consumers(connection, core, use_kind, registry, cache)?;
-        }
-        if let Some(limit) = &select.limit {
-            validate_expr_collation_consumers_cached(connection, &limit.limit, registry, cache)?;
-            if let Some(offset) = &limit.offset {
-                validate_expr_collation_consumers_cached(connection, offset, registry, cache)?;
-            }
-        }
-        Ok(())
-    })
-}
-
-fn validate_select_core_collation_boundaries(
-    connection: &Connection,
-    core: &SelectCore,
-    use_kind: SubqueryCollationUse,
-    registry: &CollationRegistry,
-    cache: &mut CollationConsumerVisitCache,
-) -> Result<()> {
-    match core {
-        SelectCore::Values(rows) => {
-            if use_kind == SubqueryCollationUse::Exists {
-                for expr in rows.iter().flatten() {
-                    validate_exists_projection_collation_machinery(
-                        connection,
-                        expr,
-                        &[],
-                        registry,
-                        cache,
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        SelectCore::Select {
-            distinct,
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-        } => {
-            let named_windows = windows
-                .iter()
-                .map(|window| (window.name.to_ascii_uppercase(), &window.spec))
-                .collect::<Vec<_>>();
-
-            if let Some(from) = from {
-                validate_from_clause_collation_consumers(connection, from, registry, cache)?;
-            }
-            for expr in group_by.iter().rev() {
-                let resolved_expr;
-                let expr = if from.is_none() {
-                    resolved_expr =
-                        connection.resolve_fromless_group_expr_with_aliases(expr, columns)?;
-                    &resolved_expr
-                } else {
-                    expr
-                };
-                validate_used_window_collation_boundaries(
-                    connection,
-                    expr,
-                    &named_windows,
-                    registry,
-                    cache,
-                )?;
-                validate_expr_collation_boundary_cached(connection, expr, registry, cache)?;
-            }
-            if let Some(predicate) = where_clause {
-                validate_used_window_collation_boundaries(
-                    connection,
-                    predicate,
-                    &named_windows,
-                    registry,
-                    cache,
-                )?;
-            }
-            if use_kind == SubqueryCollationUse::Exists {
-                for column in columns {
-                    if let ResultColumn::Expr { expr, .. } = column {
-                        validate_exists_projection_collation_machinery(
-                            connection,
-                            expr,
-                            &named_windows,
-                            registry,
-                            cache,
-                        )?;
-                    }
-                }
-            } else if *distinct == Distinctness::Distinct {
-                for column in columns.iter().rev() {
-                    if let ResultColumn::Expr { expr, .. } = column {
-                        validate_expr_collation_winner(expr, registry)?;
-                        validate_used_window_collation_boundaries(
-                            connection,
-                            expr,
-                            &named_windows,
-                            registry,
-                            cache,
-                        )?;
-                    }
-                }
-            }
-            if let Some(predicate) = having {
-                validate_used_window_collation_boundaries(
-                    connection,
-                    predicate,
-                    &named_windows,
-                    registry,
-                    cache,
-                )?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn validate_exists_projection_collation_machinery(
-    connection: &Connection,
-    expr: &Expr,
-    named_windows: &NamedWindowSpecs<'_>,
-    registry: &CollationRegistry,
-    cache: &mut CollationConsumerVisitCache,
-) -> Result<()> {
-    validate_used_window_collation_boundaries(connection, expr, named_windows, registry, cache)?;
-    validate_exists_projection_aggregate_collations(connection, expr, registry, cache)
-}
-
-#[allow(clippy::too_many_lines)]
-fn validate_exists_projection_aggregate_collations(
-    connection: &Connection,
-    expr: &Expr,
-    registry: &CollationRegistry,
-    cache: &mut CollationConsumerVisitCache,
-) -> Result<()> {
-    if expr_folds_to_integer_zero_via_and(expr) {
-        return Ok(());
-    }
-    match expr {
-        Expr::FunctionCall {
-            name,
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            let is_aggregate = over.is_none()
-                && is_current_aggregate_or_json_fn(name, args)
-                && !is_scalar_max_min(name, args);
-            if is_aggregate {
-                return validate_expr_collation_consumers_cached(connection, expr, registry, cache);
-            }
-            if let FunctionArgs::List(values) = args {
-                for value in values {
-                    validate_exists_projection_aggregate_collations(
-                        connection, value, registry, cache,
-                    )?;
-                }
-            }
-            for term in order_by {
-                validate_exists_projection_aggregate_collations(
-                    connection, &term.expr, registry, cache,
-                )?;
-            }
-            if let Some(filter) = filter {
-                validate_exists_projection_aggregate_collations(
-                    connection, filter, registry, cache,
-                )?;
-            }
-            Ok(())
-        }
-        Expr::BinaryOp { left, right, .. }
-        | Expr::JsonAccess {
-            expr: left,
-            path: right,
-            ..
-        } => {
-            validate_exists_projection_aggregate_collations(connection, left, registry, cache)?;
-            validate_exists_projection_aggregate_collations(connection, right, registry, cache)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => {
-            validate_exists_projection_aggregate_collations(connection, expr, registry, cache)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            validate_exists_projection_aggregate_collations(connection, expr, registry, cache)?;
-            validate_exists_projection_aggregate_collations(connection, low, registry, cache)?;
-            validate_exists_projection_aggregate_collations(connection, high, registry, cache)
-        }
-        Expr::In { expr, set, .. } => {
-            if matches!(set, InSet::List(values) if values.is_empty()) {
-                return Ok(());
-            }
-            validate_exists_projection_aggregate_collations(connection, expr, registry, cache)?;
-            if let InSet::List(values) = set {
-                for value in values {
-                    validate_exists_projection_aggregate_collations(
-                        connection, value, registry, cache,
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            validate_exists_projection_aggregate_collations(connection, pattern, registry, cache)?;
-            validate_exists_projection_aggregate_collations(connection, expr, registry, cache)?;
-            if let Some(escape) = escape {
-                validate_exists_projection_aggregate_collations(
-                    connection, escape, registry, cache,
-                )?;
-            }
-            Ok(())
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(operand) = operand {
-                validate_exists_projection_aggregate_collations(
-                    connection, operand, registry, cache,
-                )?;
-            }
-            for (condition, value) in whens {
-                validate_exists_projection_aggregate_collations(
-                    connection, condition, registry, cache,
-                )?;
-                validate_exists_projection_aggregate_collations(
-                    connection, value, registry, cache,
-                )?;
-            }
-            if let Some(else_expr) = else_expr {
-                validate_exists_projection_aggregate_collations(
-                    connection, else_expr, registry, cache,
-                )?;
-            }
-            Ok(())
-        }
-        Expr::RowValue(values, _) => {
-            for value in values {
-                validate_exists_projection_aggregate_collations(
-                    connection, value, registry, cache,
-                )?;
-            }
-            Ok(())
-        }
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Raise { .. }
-        | Expr::Placeholder(_, _)
-        | Expr::Subquery(_, _)
-        | Expr::Exists { .. } => Ok(()),
-    }
-}
-
-fn validate_select_core_collation_consumers(
-    connection: &Connection,
-    core: &SelectCore,
-    use_kind: SubqueryCollationUse,
-    registry: &CollationRegistry,
-    cache: &mut CollationConsumerVisitCache,
-) -> Result<()> {
-    match core {
-        SelectCore::Values(rows) => {
-            if use_kind != SubqueryCollationUse::Exists {
-                for expr in rows.iter().flatten() {
-                    validate_used_window_collation_boundaries(
-                        connection, expr, &[], registry, cache,
-                    )?;
-                    validate_expr_collation_consumers_cached(connection, expr, registry, cache)?;
-                }
-                if rows.len() > 1
-                    && let Some(first_row) = rows.first()
-                {
-                    for expr in first_row.iter().rev() {
-                        validate_expr_collation_winner(expr, registry)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        SelectCore::Select {
-            distinct,
-            columns,
-            where_clause,
-            having,
-            windows,
-            ..
-        } => {
-            if use_kind != SubqueryCollationUse::Exists && *distinct != Distinctness::Distinct {
-                let named_windows = windows
-                    .iter()
-                    .map(|window| (window.name.to_ascii_uppercase(), &window.spec))
-                    .collect::<Vec<_>>();
-                for column in columns {
-                    if let ResultColumn::Expr { expr, .. } = column {
-                        validate_used_window_collation_boundaries(
-                            connection,
-                            expr,
-                            &named_windows,
-                            registry,
-                            cache,
-                        )?;
-                    }
-                }
-            }
-            if let Some(predicate) = where_clause {
-                validate_expr_collation_consumers_cached(connection, predicate, registry, cache)?;
-            }
-            if use_kind != SubqueryCollationUse::Exists {
-                for column in columns {
-                    if let ResultColumn::Expr { expr, .. } = column {
-                        validate_expr_collation_consumers_cached(
-                            connection, expr, registry, cache,
-                        )?;
-                    }
-                }
-            }
-            if let Some(predicate) = having {
-                validate_expr_collation_consumers_cached(connection, predicate, registry, cache)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn validate_from_clause_collation_consumers(
-    connection: &Connection,
-    from: &FromClause,
-    registry: &CollationRegistry,
-    cache: &mut CollationConsumerVisitCache,
-) -> Result<()> {
-    for join in from.joins.iter().rev() {
-        validate_table_or_subquery_collation_consumers(connection, &join.table, registry, cache)?;
-    }
-    validate_table_or_subquery_collation_consumers(connection, &from.source, registry, cache)?;
-    for join in &from.joins {
-        if let Some(JoinConstraint::On(expr)) = &join.constraint {
-            validate_expr_collation_consumers_cached(connection, expr, registry, cache)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_table_or_subquery_collation_consumers(
-    connection: &Connection,
-    source: &TableOrSubquery,
-    registry: &CollationRegistry,
-    cache: &mut CollationConsumerVisitCache,
-) -> Result<()> {
-    match source {
-        TableOrSubquery::Table { .. } => Ok(()),
-        TableOrSubquery::Subquery { query, .. } => {
-            validate_select_result_collation_metadata(connection, query, registry)?;
-            validate_select_collation_consumers_cached(
-                connection,
-                query,
-                SubqueryCollationUse::Scalar,
-                registry,
-                cache,
-            )
-        }
-        TableOrSubquery::TableFunction { args, .. } => {
-            for arg in args {
-                validate_expr_collation_consumers_cached(connection, arg, registry, cache)?;
-            }
-            Ok(())
-        }
-        TableOrSubquery::ParenJoin(from) => {
-            validate_from_clause_collation_consumers(connection, from, registry, cache)
-        }
-    }
+    validate_select_collation_consumers_cached_iter(connection, select, use_kind, registry, cache)
 }
 
 fn validate_select_result_collation_metadata(
@@ -210072,263 +200661,18 @@ fn canonicalize_select_placeholders_in_statement(
     select: &mut SelectStatement,
     bind_state: &mut BindParamState,
 ) -> Result<()> {
-    if let Some(with_clause) = &mut select.with {
-        for cte in &mut with_clause.ctes {
-            canonicalize_select_placeholders_in_statement(&mut cte.query, bind_state)?;
-        }
-    }
-
-    canonicalize_select_placeholders_in_core(&mut select.body.select, bind_state)?;
-    for (_, core) in &mut select.body.compounds {
-        canonicalize_select_placeholders_in_core(core, bind_state)?;
-    }
-
-    for ordering in &mut select.order_by {
-        canonicalize_expr_placeholders(&mut ordering.expr, bind_state)?;
-    }
-    if let Some(limit_clause) = &mut select.limit {
-        for expr in limit_clause.expressions_in_sql_order_mut() {
-            canonicalize_expr_placeholders(expr, bind_state)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn canonicalize_select_placeholders_in_core(
-    core: &mut SelectCore,
-    bind_state: &mut BindParamState,
-) -> Result<()> {
-    match core {
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            for column in columns {
-                if let ResultColumn::Expr { expr, .. } = column {
-                    canonicalize_expr_placeholders(expr, bind_state)?;
-                }
-            }
-            if let Some(from_clause) = from {
-                canonicalize_placeholders_in_from_clause(from_clause, bind_state)?;
-            }
-            if let Some(predicate) = where_clause {
-                canonicalize_expr_placeholders(predicate, bind_state)?;
-            }
-            for expr in group_by {
-                canonicalize_expr_placeholders(expr, bind_state)?;
-            }
-            if let Some(predicate) = having {
-                canonicalize_expr_placeholders(predicate, bind_state)?;
-            }
-            for window in windows {
-                canonicalize_placeholders_in_window_spec(&mut window.spec, bind_state)?;
-            }
-        }
-        SelectCore::Values(rows) => {
-            for row in rows.iter_mut() {
-                for expr in row {
-                    canonicalize_expr_placeholders(expr, bind_state)?;
-                }
-            }
-        }
-    }
-    Ok(())
+    canonicalize_select_placeholders_iter(select, bind_state)
 }
 
 fn canonicalize_placeholders_in_from_clause(
     from: &mut fsqlite_ast::FromClause,
     bind_state: &mut BindParamState,
 ) -> Result<()> {
-    canonicalize_placeholders_in_table_or_subquery(&mut from.source, bind_state)?;
-    for join in &mut from.joins {
-        canonicalize_placeholders_in_table_or_subquery(&mut join.table, bind_state)?;
-        if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
-            canonicalize_expr_placeholders(expr, bind_state)?;
-        }
-    }
-    Ok(())
-}
-
-fn canonicalize_placeholders_in_table_or_subquery(
-    source: &mut TableOrSubquery,
-    bind_state: &mut BindParamState,
-) -> Result<()> {
-    match source {
-        TableOrSubquery::Table { .. } => {}
-        TableOrSubquery::Subquery { query, .. } => {
-            canonicalize_select_placeholders_in_statement(query, bind_state)?;
-        }
-        TableOrSubquery::TableFunction { args, .. } => {
-            for arg in args {
-                canonicalize_expr_placeholders(arg, bind_state)?;
-            }
-        }
-        TableOrSubquery::ParenJoin(from_clause) => {
-            canonicalize_placeholders_in_from_clause(from_clause, bind_state)?;
-        }
-    }
-    Ok(())
-}
-
-fn canonicalize_placeholders_in_window_spec(
-    spec: &mut fsqlite_ast::WindowSpec,
-    bind_state: &mut BindParamState,
-) -> Result<()> {
-    for expr in &mut spec.partition_by {
-        canonicalize_expr_placeholders(expr, bind_state)?;
-    }
-    for ordering in &mut spec.order_by {
-        canonicalize_expr_placeholders(&mut ordering.expr, bind_state)?;
-    }
-    if let Some(frame) = &mut spec.frame {
-        canonicalize_placeholders_in_frame_bound(&mut frame.start, bind_state)?;
-        if let Some(end) = &mut frame.end {
-            canonicalize_placeholders_in_frame_bound(end, bind_state)?;
-        }
-    }
-    Ok(())
-}
-
-fn canonicalize_placeholders_in_frame_bound(
-    bound: &mut fsqlite_ast::FrameBound,
-    bind_state: &mut BindParamState,
-) -> Result<()> {
-    match bound {
-        fsqlite_ast::FrameBound::Preceding(expr) | fsqlite_ast::FrameBound::Following(expr) => {
-            canonicalize_expr_placeholders(expr, bind_state)?;
-        }
-        fsqlite_ast::FrameBound::UnboundedPreceding
-        | fsqlite_ast::FrameBound::CurrentRow
-        | fsqlite_ast::FrameBound::UnboundedFollowing => {}
-    }
-    Ok(())
+    canonicalize_placeholders_in_from_iter(from, bind_state)
 }
 
 fn canonicalize_expr_placeholders(expr: &mut Expr, bind_state: &mut BindParamState) -> Result<()> {
-    match expr {
-        Expr::BinaryOp { left, right, .. } => {
-            canonicalize_expr_placeholders(left, bind_state)?;
-            canonicalize_expr_placeholders(right, bind_state)?;
-        }
-        Expr::UnaryOp { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. } => {
-            canonicalize_expr_placeholders(inner, bind_state)?;
-        }
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => {
-            canonicalize_expr_placeholders(inner, bind_state)?;
-            canonicalize_expr_placeholders(low, bind_state)?;
-            canonicalize_expr_placeholders(high, bind_state)?;
-        }
-        Expr::In {
-            expr: inner, set, ..
-        } => {
-            canonicalize_expr_placeholders(inner, bind_state)?;
-            match set {
-                fsqlite_ast::InSet::List(values) => {
-                    for value in values {
-                        canonicalize_expr_placeholders(value, bind_state)?;
-                    }
-                }
-                fsqlite_ast::InSet::Subquery(query) => {
-                    canonicalize_select_placeholders_in_statement(query, bind_state)?;
-                }
-                fsqlite_ast::InSet::Table(_) => {}
-            }
-        }
-        Expr::Like {
-            expr: inner,
-            pattern,
-            escape,
-            ..
-        } => {
-            canonicalize_expr_placeholders(inner, bind_state)?;
-            canonicalize_expr_placeholders(pattern, bind_state)?;
-            if let Some(escape_expr) = escape {
-                canonicalize_expr_placeholders(escape_expr, bind_state)?;
-            }
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(base) = operand {
-                canonicalize_expr_placeholders(base, bind_state)?;
-            }
-            for (when_expr, then_expr) in whens {
-                canonicalize_expr_placeholders(when_expr, bind_state)?;
-                canonicalize_expr_placeholders(then_expr, bind_state)?;
-            }
-            if let Some(else_branch) = else_expr {
-                canonicalize_expr_placeholders(else_branch, bind_state)?;
-            }
-        }
-        Expr::Subquery(subquery, _) | Expr::Exists { subquery, .. } => {
-            canonicalize_select_placeholders_in_statement(subquery, bind_state)?;
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            if let FunctionArgs::List(list) = args {
-                for arg in list {
-                    canonicalize_expr_placeholders(arg, bind_state)?;
-                }
-            }
-            for ordering in order_by {
-                canonicalize_expr_placeholders(&mut ordering.expr, bind_state)?;
-            }
-            if let Some(filter_expr) = filter {
-                canonicalize_expr_placeholders(filter_expr, bind_state)?;
-            }
-            if let Some(window_spec) = over {
-                canonicalize_placeholders_in_window_spec(window_spec, bind_state)?;
-            }
-        }
-        Expr::JsonAccess {
-            expr: inner, path, ..
-        } => {
-            canonicalize_expr_placeholders(inner, bind_state)?;
-            canonicalize_expr_placeholders(path, bind_state)?;
-        }
-        Expr::RowValue(values, _) => {
-            for value in values {
-                canonicalize_expr_placeholders(value, bind_state)?;
-            }
-        }
-        Expr::Placeholder(placeholder, span) => {
-            let index = placeholder_to_index(placeholder, bind_state)?;
-            let numbered = u32::try_from(index).map_err(|_| FrankenError::OutOfRange {
-                what: "placeholder index".to_owned(),
-                value: index.to_string(),
-            })?;
-            *expr = Expr::Placeholder(PlaceholderType::Numbered(numbered), *span);
-        }
-        Expr::Raise { message, .. } => {
-            if let Some(message) = message {
-                canonicalize_expr_placeholders(message, bind_state)?;
-            }
-        }
-        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Column(_, _) => {}
-    }
-    Ok(())
+    canonicalize_expr_placeholders_iter(expr, bind_state)
 }
 
 /// Bind SELECT placeholders to literal values for fallback evaluators.
@@ -210359,90 +200703,7 @@ fn bind_placeholders_in_select_statement(
     bind_state: &mut BindParamState,
     params: &[SqliteValue],
 ) -> Result<()> {
-    if let Some(with_clause) = &mut select.with {
-        for cte in &mut with_clause.ctes {
-            bind_placeholders_in_select_statement(&mut cte.query, bind_state, params)?;
-        }
-    }
-
-    bind_placeholders_in_select_core(&mut select.body.select, bind_state, params)?;
-    for (_, core) in &mut select.body.compounds {
-        bind_placeholders_in_select_core(core, bind_state, params)?;
-    }
-
-    for ordering in &mut select.order_by {
-        let was_ordinal = connection_order_by_integer_ordinal(&ordering.expr).is_some();
-        bind_placeholders_in_expr(&mut ordering.expr, bind_state, params)?;
-        // SQLite resolves ORDER BY ordinals from the original syntax. Binding
-        // must not turn a parameter into an ordinal, including through unary
-        // signs or COLLATE wrappers. Keep genuine ordinals unchanged so zero,
-        // negative and out-of-range ones still receive their normal errors.
-        if !was_ordinal && connection_order_by_integer_ordinal(&ordering.expr).is_some() {
-            let span = ordering.expr.span();
-            let bound_expr =
-                std::mem::replace(&mut ordering.expr, Expr::Literal(Literal::Null, span));
-            ordering.expr = Expr::BinaryOp {
-                left: Box::new(Expr::Literal(Literal::Integer(0), span)),
-                op: BinaryOp::Add,
-                right: Box::new(bound_expr),
-                span,
-            };
-        }
-    }
-    if let Some(limit_clause) = &mut select.limit {
-        for expr in limit_clause.expressions_in_sql_order_mut() {
-            bind_placeholders_in_expr(expr, bind_state, params)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn bind_placeholders_in_select_core(
-    core: &mut SelectCore,
-    bind_state: &mut BindParamState,
-    params: &[SqliteValue],
-) -> Result<()> {
-    match core {
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            for column in columns {
-                if let ResultColumn::Expr { expr, .. } = column {
-                    bind_placeholders_in_expr(expr, bind_state, params)?;
-                }
-            }
-            if let Some(from_clause) = from {
-                bind_placeholders_in_from_clause(from_clause, bind_state, params)?;
-            }
-            if let Some(predicate) = where_clause {
-                bind_placeholders_in_expr(predicate, bind_state, params)?;
-            }
-            for expr in group_by {
-                bind_placeholders_in_expr(expr, bind_state, params)?;
-            }
-            if let Some(predicate) = having {
-                bind_placeholders_in_expr(predicate, bind_state, params)?;
-            }
-            for window in windows {
-                bind_placeholders_in_window_spec(&mut window.spec, bind_state, params)?;
-            }
-        }
-        SelectCore::Values(rows) => {
-            for row in rows.iter_mut() {
-                for expr in row {
-                    bind_placeholders_in_expr(expr, bind_state, params)?;
-                }
-            }
-        }
-    }
-    Ok(())
+    bind_placeholders_in_select_iter(select, bind_state, params)
 }
 
 fn bind_placeholders_in_from_clause(
@@ -210450,72 +200711,7 @@ fn bind_placeholders_in_from_clause(
     bind_state: &mut BindParamState,
     params: &[SqliteValue],
 ) -> Result<()> {
-    bind_placeholders_in_table_or_subquery(&mut from.source, bind_state, params)?;
-    for join in &mut from.joins {
-        bind_placeholders_in_table_or_subquery(&mut join.table, bind_state, params)?;
-        if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
-            bind_placeholders_in_expr(expr, bind_state, params)?;
-        }
-    }
-    Ok(())
-}
-
-fn bind_placeholders_in_table_or_subquery(
-    source: &mut TableOrSubquery,
-    bind_state: &mut BindParamState,
-    params: &[SqliteValue],
-) -> Result<()> {
-    match source {
-        TableOrSubquery::Table { .. } => {}
-        TableOrSubquery::Subquery { query, .. } => {
-            bind_placeholders_in_select_statement(query, bind_state, params)?;
-        }
-        TableOrSubquery::TableFunction { args, .. } => {
-            for arg in args {
-                bind_placeholders_in_expr(arg, bind_state, params)?;
-            }
-        }
-        TableOrSubquery::ParenJoin(from_clause) => {
-            bind_placeholders_in_from_clause(from_clause, bind_state, params)?;
-        }
-    }
-    Ok(())
-}
-
-fn bind_placeholders_in_window_spec(
-    spec: &mut fsqlite_ast::WindowSpec,
-    bind_state: &mut BindParamState,
-    params: &[SqliteValue],
-) -> Result<()> {
-    for expr in &mut spec.partition_by {
-        bind_placeholders_in_expr(expr, bind_state, params)?;
-    }
-    for ordering in &mut spec.order_by {
-        bind_placeholders_in_expr(&mut ordering.expr, bind_state, params)?;
-    }
-    if let Some(frame) = &mut spec.frame {
-        bind_placeholders_in_frame_bound(&mut frame.start, bind_state, params)?;
-        if let Some(end) = &mut frame.end {
-            bind_placeholders_in_frame_bound(end, bind_state, params)?;
-        }
-    }
-    Ok(())
-}
-
-fn bind_placeholders_in_frame_bound(
-    bound: &mut fsqlite_ast::FrameBound,
-    bind_state: &mut BindParamState,
-    params: &[SqliteValue],
-) -> Result<()> {
-    match bound {
-        fsqlite_ast::FrameBound::Preceding(expr) | fsqlite_ast::FrameBound::Following(expr) => {
-            bind_placeholders_in_expr(expr, bind_state, params)?;
-        }
-        fsqlite_ast::FrameBound::UnboundedPreceding
-        | fsqlite_ast::FrameBound::CurrentRow
-        | fsqlite_ast::FrameBound::UnboundedFollowing => {}
-    }
-    Ok(())
+    bind_placeholders_in_from_iter(from, bind_state, params)
 }
 
 fn bind_placeholder_to_literal(
@@ -210882,140 +201078,7 @@ fn table_or_subquery_exposes_source_name(source: &TableOrSubquery, source_name: 
 }
 
 fn bind_trigger_columns_in_select_statement(select: &mut SelectStatement, frame: &TriggerFrame<'_>) {
-    if let Some(with_clause) = &mut select.with {
-        for cte in &mut with_clause.ctes {
-            bind_trigger_columns_in_select_statement(&mut cte.query, frame);
-        }
-    }
-
-    let trigger_table_name_shadowed =
-        select_statement_has_visible_source_named(select, frame.table_name());
-    // bd-f5s4w: the ORDER BY and LIMIT of a SELECT with a FROM clause resolve
-    // bare names against its own sources and result columns, exactly as its
-    // WHERE does (`bind_trigger_columns_in_select_core`): only explicit
-    // NEW./OLD. references are the trigger row. Binding a bare `k` in
-    // `SELECT k FROM g ORDER BY abs(k - NEW.k)` to NEW.k made every sort key
-    // equal (and a bare integer term a column position).
-    let prefix_only = std::iter::once(&select.body.select)
-        .chain(select.body.compounds.iter().map(|(_, core)| core))
-        .any(|core| matches!(core, SelectCore::Select { from: Some(_), .. }));
-
-    // bd-90jrv: a compound SELECT sorts and compares by the leftmost arm
-    // whose column has a collation (stock's multiSelectCollSeq), so a bound
-    // NEW/OLD result column keeps its column's.
-    if !select.body.compounds.is_empty() {
-        wrap_trigger_result_column_collations(&mut select.body.select, frame);
-        for (_, core) in &mut select.body.compounds {
-            wrap_trigger_result_column_collations(core, frame);
-        }
-    }
-    bind_trigger_columns_in_select_core(&mut select.body.select, frame);
-    for (_, core) in &mut select.body.compounds {
-        bind_trigger_columns_in_select_core(core, frame);
-    }
-
-    for ordering in &mut select.order_by {
-        bind_trigger_columns_in_expr_inner(
-            &mut ordering.expr,
-            frame,
-            prefix_only,
-            trigger_table_name_shadowed,
-        );
-    }
-    if let Some(limit_clause) = &mut select.limit {
-        bind_trigger_columns_in_expr_inner(
-            &mut limit_clause.limit,
-            frame,
-            prefix_only,
-            trigger_table_name_shadowed,
-        );
-        if let Some(offset) = &mut limit_clause.offset {
-            bind_trigger_columns_in_expr_inner(
-                offset,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-        }
-    }
-}
-
-fn bind_trigger_columns_in_select_core(core: &mut SelectCore, frame: &TriggerFrame<'_>) {
-    match core {
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            let trigger_table_name_shadowed = from.as_ref().is_some_and(|from_clause| {
-                from_clause_has_visible_source_named(from_clause, frame.table_name())
-            });
-            // A nested SELECT with its own FROM clause introduces a new naming
-            // scope: unqualified column references (e.g. `WHERE id = 1` in
-            // `(SELECT threshold FROM gate WHERE id = 1)`) bind to the
-            // subquery's own tables, NOT to the trigger's NEW/OLD pseudo-row.
-            // Only explicit `NEW.`/`OLD.` references are correlated. Without
-            // this, a bare `id` was rewritten to the firing row's value,
-            // corrupting trigger WHEN/body subqueries (matching C SQLite, which
-            // resolves the inner scope first).
-            let prefix_only = from.is_some();
-            bind_trigger_columns_in_result_columns(
-                columns,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-            if let Some(from_clause) = from {
-                bind_trigger_columns_in_from_clause(
-                    from_clause,
-                    frame,
-                    trigger_table_name_shadowed,
-                );
-            }
-            if let Some(predicate) = where_clause {
-                bind_trigger_columns_in_expr_inner(
-                    predicate,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-            for expr in group_by {
-                bind_trigger_columns_in_expr_inner(
-                    expr,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-            if let Some(predicate) = having {
-                bind_trigger_columns_in_expr_inner(
-                    predicate,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-            for window in windows {
-                bind_trigger_columns_in_window_spec(
-                    &mut window.spec,
-                    frame,
-                    trigger_table_name_shadowed,
-                );
-            }
-        }
-        SelectCore::Values(rows) => {
-            for row in rows.iter_mut() {
-                for expr in row {
-                    bind_trigger_columns_in_expr(expr, frame);
-                }
-            }
-        }
-    }
+    bind_trigger_columns_in_select_iter(select, frame);
 }
 
 fn bind_trigger_columns_in_from_clause(
@@ -211023,81 +201086,7 @@ fn bind_trigger_columns_in_from_clause(
     frame: &TriggerFrame<'_>,
     trigger_table_name_shadowed: bool,
 ) {
-    bind_trigger_columns_in_table_or_subquery(&mut from.source, frame, trigger_table_name_shadowed);
-    for join in &mut from.joins {
-        bind_trigger_columns_in_table_or_subquery(
-            &mut join.table,
-            frame,
-            trigger_table_name_shadowed,
-        );
-        if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
-            bind_trigger_columns_in_expr_inner(expr, frame, false, trigger_table_name_shadowed);
-        }
-    }
-}
-
-fn bind_trigger_columns_in_table_or_subquery(
-    source: &mut TableOrSubquery,
-    frame: &TriggerFrame<'_>,
-    trigger_table_name_shadowed: bool,
-) {
-    match source {
-        TableOrSubquery::Table { .. } => {}
-        TableOrSubquery::Subquery { query, .. } => {
-            bind_trigger_columns_in_select_statement(query, frame);
-        }
-        TableOrSubquery::TableFunction { args, .. } => {
-            for arg in args {
-                bind_trigger_columns_in_expr_inner(arg, frame, false, trigger_table_name_shadowed);
-            }
-        }
-        TableOrSubquery::ParenJoin(from_clause) => {
-            bind_trigger_columns_in_from_clause(from_clause, frame, trigger_table_name_shadowed);
-        }
-    }
-}
-
-fn bind_trigger_columns_in_window_spec(
-    spec: &mut fsqlite_ast::WindowSpec,
-    frame: &TriggerFrame<'_>,
-    trigger_table_name_shadowed: bool,
-) {
-    for expr in &mut spec.partition_by {
-        bind_trigger_columns_in_expr_inner(expr, frame, false, trigger_table_name_shadowed);
-    }
-    for ordering in &mut spec.order_by {
-        bind_trigger_columns_in_expr_inner(
-            &mut ordering.expr,
-            frame,
-            false,
-            trigger_table_name_shadowed,
-        );
-    }
-    if let Some(window_frame) = &mut spec.frame {
-        bind_trigger_columns_in_frame_bound(
-            &mut window_frame.start,
-            frame,
-            trigger_table_name_shadowed,
-        );
-        if let Some(end) = &mut window_frame.end {
-            bind_trigger_columns_in_frame_bound(end, frame, trigger_table_name_shadowed);
-        }
-    }
-}
-
-fn bind_trigger_columns_in_frame_bound(
-    bound: &mut fsqlite_ast::FrameBound,
-    frame: &TriggerFrame<'_>,
-    trigger_table_name_shadowed: bool,
-) {
-    match bound {
-        fsqlite_ast::FrameBound::Preceding(expr) | fsqlite_ast::FrameBound::Following(expr) => {
-            bind_trigger_columns_in_expr_inner(expr, frame, false, trigger_table_name_shadowed);
-        }
-        fsqlite_ast::FrameBound::UnboundedPreceding
-        | fsqlite_ast::FrameBound::CurrentRow
-        | fsqlite_ast::FrameBound::UnboundedFollowing => {}
-    }
+    bind_trigger_columns_in_from_iter(from, frame, trigger_table_name_shadowed);
 }
 
 /// OLD/NEW values bound as parameters while a trigger binder runs: inside the
@@ -212830,417 +202819,21 @@ fn wrap_in_trigger_collation(operand: &mut Expr, collation: String) {
     };
 }
 
-#[allow(clippy::too_many_lines)]
 fn bind_trigger_columns_in_expr_inner(
     expr: &mut Expr,
     frame: &TriggerFrame<'_>,
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) {
-    wrap_trigger_operand_collations(expr, frame, prefix_only, trigger_table_name_shadowed);
-    match expr {
-        Expr::Raise { message, .. } => {
-            if let Some(message) = message {
-                // Inside RAISE(action, <expr>), SQLite never binds bare or
-                // table-qualified trigger columns (only explicit NEW.col /
-                // OLD.col). Keeping prefix_only=true preserves DQS string
-                // fallback for `SELECT RAISE(ABORT, "v")` and FROM-table scope
-                // for `SELECT RAISE(ABORT, "v") FROM u`.
-                bind_trigger_columns_in_expr_inner(
-                    message,
-                    frame,
-                    true,
-                    trigger_table_name_shadowed,
-                );
-            }
-        }
-        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => {}
-        Expr::Column(col_ref, span) => {
-            let table_prefix = col_ref.table.as_deref();
-            if !trigger_binder_may_bind_prefix(
-                table_prefix,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            ) {
-                return;
-            }
-            let column_name = col_ref.column.clone();
-            if frame.references_pseudo_column(table_prefix, &column_name)
-                && let Some(value) = frame.lookup_value(table_prefix, &column_name)
-            {
-                let bound = trigger_bound_param(table_prefix, &column_name, &value)
-                    .unwrap_or_else(|| materialized_expr(sqlite_value_to_literal(&value), *span));
-                // bd-7b1wh: a parameter or a literal has no affinity, but the
-                // rowid has INTEGER affinity. The value is already an integer
-                // (or NULL), so the cast changes no value, only the affinity.
-                *expr = if frame.names_rowid(&column_name) {
-                    let span = bound.span();
-                    Expr::Cast {
-                        expr: Box::new(bound),
-                        type_name: fsqlite_ast::TypeName {
-                            name: "INTEGER".to_owned(),
-                            arg1: None,
-                            arg2: None,
-                            source: None,
-                        },
-                        span,
-                    }
-                } else {
-                    bound
-                };
-            }
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            bind_trigger_columns_in_expr_inner(
-                left,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-            bind_trigger_columns_in_expr_inner(
-                right,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-        }
-        Expr::UnaryOp { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. } => {
-            bind_trigger_columns_in_expr_inner(
-                inner,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-        }
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => {
-            bind_trigger_columns_in_expr_inner(
-                inner,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-            bind_trigger_columns_in_expr_inner(
-                low,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-            bind_trigger_columns_in_expr_inner(
-                high,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-        }
-        Expr::In {
-            expr: inner, set, ..
-        } => {
-            bind_trigger_columns_in_expr_inner(
-                inner,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-            match set {
-                InSet::List(values) => {
-                    for value in values {
-                        bind_trigger_columns_in_expr_inner(
-                            value,
-                            frame,
-                            prefix_only,
-                            trigger_table_name_shadowed,
-                        );
-                    }
-                }
-                InSet::Subquery(query) => {
-                    bind_trigger_columns_in_select_statement(query, frame);
-                }
-                InSet::Table(_) => {}
-            }
-        }
-        Expr::Like {
-            expr: inner,
-            pattern,
-            escape,
-            ..
-        } => {
-            bind_trigger_columns_in_expr_inner(
-                inner,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-            bind_trigger_columns_in_expr_inner(
-                pattern,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-            if let Some(escape_expr) = escape {
-                bind_trigger_columns_in_expr_inner(
-                    escape_expr,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(base) = operand {
-                bind_trigger_columns_in_expr_inner(
-                    base,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-            for (when_expr, then_expr) in whens {
-                bind_trigger_columns_in_expr_inner(
-                    when_expr,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-                bind_trigger_columns_in_expr_inner(
-                    then_expr,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-            if let Some(else_branch) = else_expr {
-                bind_trigger_columns_in_expr_inner(
-                    else_branch,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-        }
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            bind_trigger_columns_in_select_statement(subquery, frame);
-        }
-        Expr::FunctionCall {
-            args, filter, over, ..
-        } => {
-            if let FunctionArgs::List(arguments) = args {
-                for arg in arguments {
-                    bind_trigger_columns_in_expr_inner(
-                        arg,
-                        frame,
-                        prefix_only,
-                        trigger_table_name_shadowed,
-                    );
-                }
-            }
-            if let Some(filter_expr) = filter {
-                bind_trigger_columns_in_expr_inner(
-                    filter_expr,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-            if let Some(window_spec) = over {
-                bind_trigger_columns_in_window_spec(
-                    window_spec,
-                    frame,
-                    trigger_table_name_shadowed,
-                );
-            }
-        }
-        Expr::JsonAccess {
-            expr: inner, path, ..
-        } => {
-            bind_trigger_columns_in_expr_inner(
-                inner,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-            bind_trigger_columns_in_expr_inner(
-                path,
-                frame,
-                prefix_only,
-                trigger_table_name_shadowed,
-            );
-        }
-        Expr::RowValue(values, _) => {
-            for value in values {
-                bind_trigger_columns_in_expr_inner(
-                    value,
-                    frame,
-                    prefix_only,
-                    trigger_table_name_shadowed,
-                );
-            }
-        }
-    }
+    bind_trigger_columns_in_expr_inner_iter(expr, frame, prefix_only, trigger_table_name_shadowed);
 }
 
-#[allow(clippy::too_many_lines)]
 fn bind_placeholders_in_expr(
     expr: &mut Expr,
     bind_state: &mut BindParamState,
     params: &[SqliteValue],
 ) -> Result<()> {
-    match expr {
-        Expr::Raise { message, .. } => {
-            if let Some(message) = message {
-                bind_placeholders_in_expr(message, bind_state, params)?;
-            }
-        }
-        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Column(_, _) => {}
-        Expr::BinaryOp { left, right, .. } => {
-            bind_placeholders_in_expr(left, bind_state, params)?;
-            bind_placeholders_in_expr(right, bind_state, params)?;
-        }
-        Expr::UnaryOp {
-            op: UnaryOp::Negate,
-            expr: inner,
-            span,
-        } => {
-            // Keep bound parameters constant (notably for window frames).
-            // Lower -? to 0 - ? before substitution can turn the parameter
-            // into a signed numeric token. Unary plus has no arithmetic effect.
-            let mut operand = inner.as_ref();
-            while let Expr::UnaryOp {
-                op: UnaryOp::Plus,
-                expr: next,
-                ..
-            } = operand
-            {
-                operand = next;
-            }
-            if let Expr::Placeholder(param, param_span) = operand {
-                let literal = bind_placeholder_to_literal(param, bind_state, params)?;
-                *expr = Expr::BinaryOp {
-                    left: Box::new(Expr::Literal(Literal::Integer(0), *span)),
-                    op: BinaryOp::Subtract,
-                    right: Box::new(Expr::Literal(literal, *param_span)),
-                    span: *span,
-                };
-            } else {
-                bind_placeholders_in_expr(inner, bind_state, params)?;
-            }
-        }
-        Expr::UnaryOp { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. } => {
-            bind_placeholders_in_expr(inner, bind_state, params)?;
-        }
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => {
-            bind_placeholders_in_expr(inner, bind_state, params)?;
-            bind_placeholders_in_expr(low, bind_state, params)?;
-            bind_placeholders_in_expr(high, bind_state, params)?;
-        }
-        Expr::In {
-            expr: inner, set, ..
-        } => {
-            bind_placeholders_in_expr(inner, bind_state, params)?;
-            match set {
-                InSet::List(values) => {
-                    for value in values {
-                        bind_placeholders_in_expr(value, bind_state, params)?;
-                    }
-                }
-                InSet::Subquery(query) => {
-                    bind_placeholders_in_select_statement(query, bind_state, params)?;
-                }
-                InSet::Table(_) => {}
-            }
-        }
-        Expr::Like {
-            expr: inner,
-            pattern,
-            escape,
-            ..
-        } => {
-            bind_placeholders_in_expr(inner, bind_state, params)?;
-            bind_placeholders_in_expr(pattern, bind_state, params)?;
-            if let Some(escape_expr) = escape {
-                bind_placeholders_in_expr(escape_expr, bind_state, params)?;
-            }
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(base) = operand {
-                bind_placeholders_in_expr(base, bind_state, params)?;
-            }
-            for (when_expr, then_expr) in whens {
-                bind_placeholders_in_expr(when_expr, bind_state, params)?;
-                bind_placeholders_in_expr(then_expr, bind_state, params)?;
-            }
-            if let Some(else_branch) = else_expr {
-                bind_placeholders_in_expr(else_branch, bind_state, params)?;
-            }
-        }
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            bind_placeholders_in_select_statement(subquery, bind_state, params)?;
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            if let FunctionArgs::List(arguments) = args {
-                for arg in arguments {
-                    bind_placeholders_in_expr(arg, bind_state, params)?;
-                }
-            }
-            for ordering in order_by {
-                bind_placeholders_in_expr(&mut ordering.expr, bind_state, params)?;
-            }
-            if let Some(filter_expr) = filter {
-                bind_placeholders_in_expr(filter_expr, bind_state, params)?;
-            }
-            if let Some(window_spec) = over {
-                bind_placeholders_in_window_spec(window_spec, bind_state, params)?;
-            }
-        }
-        Expr::JsonAccess {
-            expr: inner, path, ..
-        } => {
-            bind_placeholders_in_expr(inner, bind_state, params)?;
-            bind_placeholders_in_expr(path, bind_state, params)?;
-        }
-        Expr::RowValue(values, _) => {
-            for value in values {
-                bind_placeholders_in_expr(value, bind_state, params)?;
-            }
-        }
-        Expr::Placeholder(placeholder, span) => {
-            let literal = bind_placeholder_to_literal(placeholder, bind_state, params)?;
-            *expr = Expr::Literal(literal, *span);
-        }
-    }
-    Ok(())
+    bind_placeholders_in_expr_iter(expr, bind_state, params)
 }
 
 /// bd-1mcjr L6: bind every `?`/`?N`/`:name` placeholder in a RESULT-column list

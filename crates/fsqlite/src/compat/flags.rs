@@ -528,13 +528,13 @@ pub async fn open_with_flags_with_env(
     let path = resolved.path.as_ref();
     // Stock always opens an immutable file read-only, whatever the mode.
     if resolved.immutable {
-        return Connection::open_immutable_with_env(path, env).await;
+        return Box::pin(Connection::open_immutable_with_env(path, env)).await;
     }
     match resolved.disposition {
         OpenDisposition::ReadOnly => {
             let mut env = env;
             env.set_readonly_shm(resolved.readonly_shm);
-            open_read_only_connection_with_env(path, env).await
+            Box::pin(open_read_only_connection_with_env(path, env)).await
         }
         // bd-tv006 / bd-cf0be: stock honours `readonly_shm=1` on a read-write
         // connection too. Its unix VFS opens the `-shm` read-only whatever the
@@ -551,21 +551,21 @@ pub async fn open_with_flags_with_env(
         {
             let mut env = env;
             env.set_readonly_shm(true);
-            open_read_only_connection_with_env(path, env).await
+            Box::pin(open_read_only_connection_with_env(path, env)).await
         }
         OpenDisposition::WriteExisting => {
             let mut env = env;
             env.set_readonly_shm(resolved.readonly_shm);
             if path == ":memory:" {
-                Connection::open_with_env(path, env).await
+                Box::pin(Connection::open_with_env(path, env)).await
             } else {
-                Connection::open_existing_with_env(path, env).await
+                Box::pin(Connection::open_existing_with_env(path, env)).await
             }
         }
         OpenDisposition::WriteCreate => {
             let mut env = env;
             env.set_readonly_shm(resolved.readonly_shm);
-            Connection::open_with_env(path, env).await
+            Box::pin(Connection::open_with_env(path, env)).await
         }
     }
 }

@@ -6562,17 +6562,22 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
         }
         let remaining = std::thread::Builder::new()
             .stack_size(256 * 1024)
-            .spawn(|| super::run_on_shell_thread(stacker::remaining_stack))
+            .spawn(|| super::run_on_shell_thread(fsqlite_core::native_stack::remaining))
             .expect("spawn a caller thread with a short stack")
             .join()
             .expect("caller thread");
-        let remaining = remaining.expect("the shell thread's stack bounds are known");
-        assert!(
-            remaining >= super::SHELL_THREAD_STACK_BYTES / 2,
-            "the shell ran with {remaining} bytes of stack left, under half of the \
-             {} it is meant to have, so fsqlite-core would switch stacks on every SELECT",
-            super::SHELL_THREAD_STACK_BYTES
-        );
+        #[cfg(target_os = "linux")]
+        {
+            let remaining = remaining.expect("the shell thread's stack bounds are known on Linux");
+            assert!(
+                remaining >= super::SHELL_THREAD_STACK_BYTES / 2,
+                "the shell ran with {remaining} bytes of stack left, under half of the \
+                 {} it is meant to have",
+                super::SHELL_THREAD_STACK_BYTES
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = remaining;
         println!("{CHILD_DONE}");
     }
 

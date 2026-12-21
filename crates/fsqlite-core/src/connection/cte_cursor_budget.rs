@@ -27,6 +27,9 @@
 //! bd-pn6az: the query flattener's limit ("too many FROM clause terms, max:
 //! 200") and the join planner's ("at most 64 tables in a join") are checked
 //! after the relations resolve (`Connection::validate_join_term_limits`).
+//!
+//! GH#547: both `CursorBudget` and `JoinTermLimits` run over explicit heap
+//! stacks with O(1) native stack usage rather than Rust call-stack recursion.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -37,20 +40,32 @@ const CTE_EXPANSION_CURSOR_BUDGET: usize = 1000;
 impl Connection {
     /// bd-u01ku: refuse `select` as stock does once its CTE expansions reach
     /// the cursor budget. A statement without a WITH clause expands no CTE.
+    #[cfg(test)]
     pub(super) fn validate_cte_cursor_budget(select: &SelectStatement) -> Result<()> {
         if select.with.is_none() {
             return Ok(());
         }
-        CursorBudget::default().select(select)
+        CursorBudget::default().run(select, None)
+    }
+
+    /// Cooperative-cancellation-aware variant of [`Self::validate_cte_cursor_budget`].
+    pub(super) fn validate_cte_cursor_budget_with_cx(
+        &self,
+        select: &SelectStatement,
+    ) -> Result<()> {
+        if select.with.is_none() {
+            return Ok(());
+        }
+        CursorBudget::default().run(select, Some(self))
     }
 }
 
 #[derive(Default)]
-struct CursorBudget {
+struct CursorBudget<'a> {
     /// Cursors assigned so far (stock's `pParse->nTab`).
     cursors: usize,
     /// The WITH clauses in scope, outermost first.
-    scopes: Vec<Vec<fsqlite_ast::Cte>>,
+    scopes: Vec<&'a [fsqlite_ast::Cte]>,
     /// The CTEs being expanded, as (scope, index in it): a reference to one
     /// of them is a recursive self-reference, which stock does not expand.
     active: Vec<(usize, usize)>,
@@ -59,147 +74,354 @@ struct CursorBudget {
     preassigned: HashSet<*const FromClause>,
 }
 
-impl CursorBudget {
-    fn select(&mut self, select: &SelectStatement) -> Result<()> {
-        let pushed = if let Some(with) = &select.with {
-            self.scopes.push(with.ctes.clone());
-            true
-        } else {
-            false
-        };
-        let result = self.select_arms(select);
-        if pushed {
-            self.scopes.pop();
-        }
-        result
-    }
+enum CursorTask<'a> {
+    Select(&'a SelectStatement),
+    LeaveScope,
+    Core(&'a SelectCore),
+    ExpandFrom(&'a FromClause),
+    ExpandSource(&'a TableOrSubquery),
+    LeaveCte {
+        hidden: Vec<&'a [fsqlite_ast::Cte]>,
+        preassigned: HashSet<*const FromClause>,
+    },
+    Expr(&'a Expr),
+}
 
-    /// The arms from the last to the first; the statement's ORDER BY and
-    /// LIMIT belong to the last.
-    fn select_arms(&mut self, select: &SelectStatement) -> Result<()> {
-        let arms: Vec<&SelectCore> = std::iter::once(&select.body.select)
-            .chain(select.body.compounds.iter().map(|(_, core)| core))
-            .collect();
-        for (index, core) in arms.iter().enumerate().rev() {
-            self.core(core)?;
-            if index + 1 == arms.len() {
-                for term in &select.order_by {
-                    self.expr(&term.expr)?;
-                }
-                if let Some(limit) = &select.limit {
-                    self.expr(&limit.limit)?;
-                    if let Some(offset) = &limit.offset {
-                        self.expr(offset)?;
+/// Push child expressions / subqueries of `expr` in reverse order onto `stack`
+/// using `make_expr` and `make_subquery`, matching `expr_contains_subquery_match`.
+fn push_expr_children_for_subquery_walk<'a, T>(
+    expr: &'a Expr,
+    stack: &mut Vec<T>,
+    mut make_expr: impl FnMut(&'a Expr) -> T,
+    mut make_subquery: impl FnMut(&'a SelectStatement) -> T,
+) {
+    match expr {
+        Expr::Raise { message, .. } => {
+            if let Some(msg) = message.as_deref() {
+                stack.push(make_expr(msg));
+            }
+        }
+        Expr::BoundOuterValue { .. }
+        | Expr::Literal(_, _)
+        | Expr::Column(_, _)
+        | Expr::Placeholder(_, _) => {}
+        Expr::BinaryOp { left, right, .. } => {
+            stack.push(make_expr(right));
+            stack.push(make_expr(left));
+        }
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => {
+            stack.push(make_expr(inner));
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            stack.push(make_expr(high));
+            stack.push(make_expr(low));
+            stack.push(make_expr(inner));
+        }
+        Expr::In {
+            expr: inner, set, ..
+        } => {
+            if matches!(set, InSet::List(values) if values.is_empty()) {
+                return;
+            }
+            match set {
+                InSet::List(exprs) => {
+                    for item in exprs.iter().rev() {
+                        stack.push(make_expr(item));
                     }
+                }
+                InSet::Subquery(subquery) => {
+                    stack.push(make_subquery(subquery));
+                }
+                InSet::Table(_) => {}
+            }
+            stack.push(make_expr(inner));
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            if let Some(esc) = escape.as_deref() {
+                stack.push(make_expr(esc));
+            }
+            stack.push(make_expr(pattern));
+            stack.push(make_expr(inner));
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(el) = else_expr.as_deref() {
+                stack.push(make_expr(el));
+            }
+            for (when_expr, then_expr) in whens.iter().rev() {
+                stack.push(make_expr(then_expr));
+                stack.push(make_expr(when_expr));
+            }
+            if let Some(op) = operand.as_deref() {
+                stack.push(make_expr(op));
+            }
+        }
+        Expr::Subquery(subquery, _) | Expr::Exists { subquery, .. } => {
+            stack.push(make_subquery(subquery));
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            filter,
+            over,
+            ..
+        } => {
+            if let Some(window) = over {
+                if let Some(frame) = &window.frame {
+                    if let Some(
+                        FrameBound::Preceding(bound_expr) | FrameBound::Following(bound_expr),
+                    ) = &frame.end
+                    {
+                        stack.push(make_expr(bound_expr));
+                    }
+                    if let FrameBound::Preceding(bound_expr) | FrameBound::Following(bound_expr) =
+                        &frame.start
+                    {
+                        stack.push(make_expr(bound_expr));
+                    }
+                }
+                for term in window.order_by.iter().rev() {
+                    stack.push(make_expr(&term.expr));
+                }
+                for part in window.partition_by.iter().rev() {
+                    stack.push(make_expr(part));
+                }
+            }
+            if let Some(flt) = filter.as_deref() {
+                stack.push(make_expr(flt));
+            }
+            for term in order_by.iter().rev() {
+                stack.push(make_expr(&term.expr));
+            }
+            if let FunctionArgs::List(list) = args {
+                for arg in list.iter().rev() {
+                    stack.push(make_expr(arg));
+                }
+            }
+        }
+        Expr::JsonAccess {
+            expr: inner, path, ..
+        } => {
+            stack.push(make_expr(path));
+            stack.push(make_expr(inner));
+        }
+        Expr::RowValue(values, _) => {
+            for value in values.iter().rev() {
+                stack.push(make_expr(value));
+            }
+        }
+    }
+}
+
+impl<'a> CursorBudget<'a> {
+    fn run(&mut self, root: &'a SelectStatement, conn: Option<&Connection>) -> Result<()> {
+        let mut stack: Vec<CursorTask<'a>> = vec![CursorTask::Select(root)];
+        let mut steps = 0_usize;
+        while let Some(task) = stack.pop() {
+            if let Some(connection) = conn {
+                connection.checkpoint_bounded_work(&mut steps)?;
+            }
+            match task {
+                CursorTask::Select(select) => {
+                    if let Some(with) = &select.with {
+                        self.scopes.push(&with.ctes);
+                        stack.push(CursorTask::LeaveScope);
+                    }
+                    // Arms are processed from last to first; ORDER BY and LIMIT
+                    // run right after the last arm.
+                    let arm_count = 1 + select.body.compounds.len();
+                    for index in 0..arm_count {
+                        let core = if index == 0 {
+                            &select.body.select
+                        } else {
+                            &select.body.compounds[index - 1].1
+                        };
+                        if index + 1 == arm_count {
+                            if let Some(limit) = &select.limit {
+                                if let Some(offset) = &limit.offset {
+                                    stack.push(CursorTask::Expr(offset));
+                                }
+                                stack.push(CursorTask::Expr(&limit.limit));
+                            }
+                            for term in select.order_by.iter().rev() {
+                                stack.push(CursorTask::Expr(&term.expr));
+                            }
+                        }
+                        stack.push(CursorTask::Core(core));
+                    }
+                }
+                CursorTask::LeaveScope => {
+                    self.scopes.pop();
+                }
+                CursorTask::Core(core) => match core {
+                    SelectCore::Values(rows) => {
+                        for row in rows.iter().rev() {
+                            for expr in row.iter().rev() {
+                                stack.push(CursorTask::Expr(expr));
+                            }
+                        }
+                    }
+                    SelectCore::Select {
+                        columns,
+                        from,
+                        where_clause,
+                        group_by,
+                        having,
+                        ..
+                    } => {
+                        if let Some(having_expr) = having.as_deref() {
+                            stack.push(CursorTask::Expr(having_expr));
+                        }
+                        for expr in group_by.iter().rev() {
+                            stack.push(CursorTask::Expr(expr));
+                        }
+                        if let Some(where_expr) = where_clause.as_deref() {
+                            stack.push(CursorTask::Expr(where_expr));
+                        }
+                        for column in columns.iter().rev() {
+                            if let ResultColumn::Expr { expr, .. } = column {
+                                stack.push(CursorTask::Expr(expr));
+                            }
+                        }
+                        if let Some(from) = from {
+                            self.assign_cursors(from);
+                            stack.push(CursorTask::ExpandFrom(from));
+                        }
+                    }
+                },
+                CursorTask::ExpandFrom(from) => {
+                    for join in from.joins.iter().rev() {
+                        stack.push(CursorTask::ExpandSource(&join.table));
+                    }
+                    stack.push(CursorTask::ExpandSource(&from.source));
+                }
+                CursorTask::ExpandSource(source) => match source {
+                    TableOrSubquery::ParenJoin(inner) => {
+                        stack.push(CursorTask::ExpandFrom(inner));
+                    }
+                    TableOrSubquery::Subquery { query, .. } => {
+                        stack.push(CursorTask::Select(query));
+                    }
+                    TableOrSubquery::Table { name, .. } if name.schema.is_none() => {
+                        if let Some(found) = self.visible_cte(&name.name) {
+                            if self.active.contains(&found) {
+                                continue;
+                            }
+                            if self.cursors >= CTE_EXPANSION_CURSOR_BUDGET {
+                                return Err(FrankenError::ViewNestingTooDeep {
+                                    max: MAX_VIEW_NESTING_DEPTH,
+                                });
+                            }
+                            let (scope, index) = found;
+                            let query = &self.scopes[scope][index].query;
+                            let hidden = self.scopes.split_off(scope + 1);
+                            let preassigned = std::mem::take(&mut self.preassigned);
+                            self.active.push(found);
+                            stack.push(CursorTask::LeaveCte {
+                                hidden,
+                                preassigned,
+                            });
+                            stack.push(CursorTask::Select(query));
+                        }
+                    }
+                    TableOrSubquery::TableFunction { args, .. } => {
+                        for arg in args.iter().rev() {
+                            stack.push(CursorTask::Expr(arg));
+                        }
+                    }
+                    TableOrSubquery::Table { .. } => {}
+                },
+                CursorTask::LeaveCte {
+                    hidden,
+                    preassigned,
+                } => {
+                    self.active.pop();
+                    self.preassigned = preassigned;
+                    self.scopes.extend(hidden);
+                }
+                CursorTask::Expr(expr) => {
+                    push_expr_children_for_subquery_walk(
+                        expr,
+                        &mut stack,
+                        CursorTask::Expr,
+                        CursorTask::Select,
+                    );
                 }
             }
         }
         Ok(())
     }
 
-    fn core(&mut self, core: &SelectCore) -> Result<()> {
-        match core {
-            SelectCore::Values(rows) => {
-                for expr in rows.iter().flatten() {
-                    self.expr(expr)?;
-                }
-            }
-            SelectCore::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                having,
-                ..
-            } => {
-                if let Some(from) = from {
-                    self.assign_cursors(from);
-                    self.expand_from(from)?;
-                }
-                for column in columns {
-                    if let ResultColumn::Expr { expr, .. } = column {
-                        self.expr(expr)?;
-                    }
-                }
-                for expr in where_clause
-                    .as_deref()
-                    .into_iter()
-                    .chain(group_by)
-                    .chain(having.as_deref())
-                {
-                    self.expr(expr)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// `sqlite3SrcListAssignCursors`: one cursor per FROM item, recursing
-    /// into a subquery item's FROM list (its last arm's, the one stock links
-    /// the subquery to). A leading parenthesized join or redundant parens
-    /// around a single item splice into the enclosing FROM list (0 extra
+    /// `sqlite3SrcListAssignCursors`: one cursor per FROM item, walking
+    /// iteratively into a subquery item's FROM list (its last arm's, the one
+    /// stock links the subquery to). A leading parenthesized join or redundant
+    /// parens around a single item splice into the enclosing FROM list (0 extra
     /// cursors); a non-leading multi-item parenthesized join becomes an
     /// `SF_NestedFrom` subquery and takes one cursor of its own before its
     /// inner items (`sqlite3.c`: case 115 + `sqlite3SrcListAssignCursors`).
-    fn assign_cursors(&mut self, from: &FromClause) {
-        if !self.preassigned.insert(std::ptr::from_ref(from)) {
-            return;
+    fn assign_cursors(&mut self, root: &FromClause) {
+        enum AssignItem<'b> {
+            From(&'b FromClause),
+            Source(&'b TableOrSubquery, bool),
         }
-        self.assign_source_cursors(&from.source, true);
-        for join in &from.joins {
-            self.assign_source_cursors(&join.table, false);
-        }
-    }
-
-    fn assign_source_cursors(&mut self, source: &TableOrSubquery, is_leading: bool) {
-        match source {
-            TableOrSubquery::ParenJoin(inner) => {
-                let unwrapped = super::unwrap_single_item_paren_join(inner);
-                if !is_leading && !unwrapped.joins.is_empty() {
-                    self.cursors += 1;
-                }
-                self.assign_cursors(unwrapped);
-            }
-            TableOrSubquery::Subquery { query, .. } => {
-                self.cursors += 1;
-                let last_arm = query
-                    .body
-                    .compounds
-                    .last()
-                    .map_or(&query.body.select, |(_, core)| core);
-                if let SelectCore::Select {
-                    from: Some(inner), ..
-                } = last_arm
-                {
-                    self.assign_cursors(inner);
-                }
-            }
-            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {
-                self.cursors += 1;
-            }
-        }
-    }
-
-    fn expand_from(&mut self, from: &FromClause) -> Result<()> {
-        for source in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table))
-        {
-            match source {
-                TableOrSubquery::ParenJoin(inner) => self.expand_from(inner)?,
-                TableOrSubquery::Subquery { query, .. } => self.select(query)?,
-                TableOrSubquery::Table { name, .. } if name.schema.is_none() => {
-                    if let Some(found) = self.visible_cte(&name.name) {
-                        self.expand_cte(found)?;
+        let mut pending: SmallVec<[AssignItem<'_>; 16]> = SmallVec::new();
+        pending.push(AssignItem::From(root));
+        while let Some(item) = pending.pop() {
+            match item {
+                AssignItem::From(from) => {
+                    if !self.preassigned.insert(std::ptr::from_ref(from)) {
+                        continue;
                     }
-                }
-                TableOrSubquery::TableFunction { args, .. } => {
-                    for arg in args {
-                        self.expr(arg)?;
+                    for join in from.joins.iter().rev() {
+                        pending.push(AssignItem::Source(&join.table, false));
                     }
+                    pending.push(AssignItem::Source(&from.source, true));
                 }
-                TableOrSubquery::Table { .. } => {}
+                AssignItem::Source(source, is_leading) => match source {
+                    TableOrSubquery::ParenJoin(inner) => {
+                        let unwrapped = super::unwrap_single_item_paren_join(inner);
+                        if !is_leading && !unwrapped.joins.is_empty() {
+                            self.cursors += 1;
+                        }
+                        pending.push(AssignItem::From(unwrapped));
+                    }
+                    TableOrSubquery::Subquery { query, .. } => {
+                        self.cursors += 1;
+                        let last_arm = query
+                            .body
+                            .compounds
+                            .last()
+                            .map_or(&query.body.select, |(_, core)| core);
+                        if let SelectCore::Select {
+                            from: Some(inner), ..
+                        } = last_arm
+                        {
+                            pending.push(AssignItem::From(inner));
+                        }
+                    }
+                    TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {
+                        self.cursors += 1;
+                    }
+                },
             }
         }
-        Ok(())
     }
 
     /// The innermost CTE of `name` in scope, as (scope, index in it).
@@ -213,49 +435,6 @@ impl CursorBudget {
                     .position(|cte| cte.name.eq_ignore_ascii_case(name))
                     .map(|index| (scope, index))
             })
-    }
-
-    fn expand_cte(&mut self, found: (usize, usize)) -> Result<()> {
-        if self.active.contains(&found) {
-            return Ok(());
-        }
-        if self.cursors >= CTE_EXPANSION_CURSOR_BUDGET {
-            return Err(FrankenError::ViewNestingTooDeep {
-                max: MAX_VIEW_NESTING_DEPTH,
-            });
-        }
-        let (scope, index) = found;
-        let query = self.scopes[scope][index].query.clone();
-        // The body resolves in its own WITH and the ones around it, and its
-        // FROM lists are a fresh copy's.
-        let hidden = self.scopes.split_off(scope + 1);
-        let preassigned = std::mem::take(&mut self.preassigned);
-        self.active.push(found);
-        let result = with_view_expansion_stack(|| self.select(&query));
-        self.active.pop();
-        self.preassigned = preassigned;
-        self.scopes.extend(hidden);
-        result
-    }
-
-    /// The subqueries of `expr`, each walked as a SELECT.
-    fn expr(&mut self, expr: &Expr) -> Result<()> {
-        let mut failure = None;
-        expr_contains_subquery_match(expr, &mut |subquery| {
-            let select = match subquery {
-                SubqueryExprRef::Scalar(select)
-                | SubqueryExprRef::Exists(select)
-                | SubqueryExprRef::In(select) => select,
-            };
-            match self.select(select) {
-                Ok(()) => false,
-                Err(error) => {
-                    failure = Some(error);
-                    true
-                }
-            }
-        });
-        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -292,11 +471,23 @@ impl Connection {
         {
             return Ok(());
         }
-        let most = self.with_fallback_function_registry(|| {
-            let mut limits = JoinTermLimits::new(self);
-            limits.select(select);
-            limits.most
-        });
+        let most = self.with_fallback_function_registry(|| -> Result<usize> {
+            let mut view_cache = HashMap::new();
+            let mut most = 0_usize;
+            warm_join_limit_views_for_select(
+                self,
+                select,
+                None,
+                &mut view_cache,
+                &mut most,
+            )?;
+            if most <= MAX_FLATTENED_FROM_TERMS {
+                let mut limits = JoinTermLimits::new(self, None, &mut view_cache, most);
+                limits.eval_select(select, false)?;
+                most = limits.most;
+            }
+            Ok(most)
+        })?;
         if most > MAX_FLATTENED_FROM_TERMS {
             return Err(FrankenError::FunctionError(format!(
                 "too many FROM clause terms, max: {MAX_FLATTENED_FROM_TERMS}"
@@ -314,10 +505,17 @@ impl Connection {
         if !self.views.borrow().is_empty() {
             return true;
         }
-        self.attached_connections
+        self.attached_schemas
             .borrow()
-            .values()
-            .any(|attached| !attached.views.borrow().is_empty())
+            .all_schemas()
+            .into_iter()
+            .skip(2)
+            .any(|schema| {
+                self.with_attached_connection(schema, |attached| {
+                    Ok(!attached.views.borrow().is_empty())
+                })
+                .unwrap_or(false)
+            })
     }
 }
 
@@ -365,88 +563,104 @@ fn expr_blocks_flattening(expr: &Expr) -> bool {
         || expr_has_direct_window_call(expr)
 }
 
-fn expr_has_direct_window_call(expr: &Expr) -> bool {
-    match expr {
-        Expr::FunctionCall { over: Some(_), .. } => true,
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            ..
-        } => {
-            let in_args = match args {
-                FunctionArgs::List(exprs) => exprs.iter().any(expr_has_direct_window_call),
-                FunctionArgs::Star => false,
-            };
-            in_args
-                || order_by
-                    .iter()
-                    .any(|term| expr_has_direct_window_call(&term.expr))
-                || filter.as_deref().is_some_and(expr_has_direct_window_call)
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            expr_has_direct_window_call(left) || expr_has_direct_window_call(right)
-        }
-        Expr::UnaryOp { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. } => expr_has_direct_window_call(inner),
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => {
-            expr_has_direct_window_call(inner)
-                || expr_has_direct_window_call(low)
-                || expr_has_direct_window_call(high)
-        }
-        Expr::In { expr: inner, set, .. } => {
-            expr_has_direct_window_call(inner)
-                || match set {
-                    fsqlite_ast::InSet::List(items) => {
-                        items.iter().any(expr_has_direct_window_call)
-                    }
-                    fsqlite_ast::InSet::Subquery(_) | fsqlite_ast::InSet::Table(_) => false,
+fn expr_has_direct_window_call(root: &Expr) -> bool {
+    let mut stack: SmallVec<[&Expr; 16]> = SmallVec::new();
+    stack.push(root);
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::FunctionCall { over: Some(_), .. } => return true,
+            Expr::FunctionCall {
+                args,
+                order_by,
+                filter,
+                ..
+            } => {
+                if let FunctionArgs::List(exprs) = args {
+                    stack.extend(exprs.iter());
                 }
+                for term in order_by {
+                    stack.push(&term.expr);
+                }
+                if let Some(flt) = filter.as_deref() {
+                    stack.push(flt);
+                }
+            }
+            Expr::BinaryOp { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::UnaryOp { expr: inner, .. }
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => stack.push(inner),
+            Expr::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => {
+                stack.push(inner);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::In {
+                expr: inner, set, ..
+            } => {
+                stack.push(inner);
+                if let fsqlite_ast::InSet::List(items) = set {
+                    stack.extend(items.iter());
+                }
+            }
+            Expr::Like {
+                expr: inner,
+                pattern,
+                escape,
+                ..
+            } => {
+                stack.push(inner);
+                stack.push(pattern);
+                if let Some(esc) = escape.as_deref() {
+                    stack.push(esc);
+                }
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                if let Some(op) = operand.as_deref() {
+                    stack.push(op);
+                }
+                for (when_expr, then_expr) in whens {
+                    stack.push(when_expr);
+                    stack.push(then_expr);
+                }
+                if let Some(el) = else_expr.as_deref() {
+                    stack.push(el);
+                }
+            }
+            Expr::JsonAccess {
+                expr: inner, path, ..
+            } => {
+                stack.push(inner);
+                stack.push(path);
+            }
+            Expr::RowValue(values, _) => stack.extend(values.iter()),
+            Expr::Raise { message, .. } => {
+                if let Some(msg) = message.as_deref() {
+                    stack.push(msg);
+                }
+            }
+            Expr::BoundOuterValue { .. }
+            | Expr::Literal(_, _)
+            | Expr::Column(_, _)
+            | Expr::Placeholder(_, _)
+            | Expr::Subquery(_, _)
+            | Expr::Exists { .. } => {}
         }
-        Expr::Like {
-            expr: inner,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_has_direct_window_call(inner)
-                || expr_has_direct_window_call(pattern)
-                || escape.as_deref().is_some_and(expr_has_direct_window_call)
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_has_direct_window_call)
-                || whens.iter().any(|(when_expr, then_expr)| {
-                    expr_has_direct_window_call(when_expr)
-                        || expr_has_direct_window_call(then_expr)
-                })
-                || else_expr
-                    .as_deref()
-                    .is_some_and(expr_has_direct_window_call)
-        }
-        Expr::JsonAccess { expr, path, .. } => {
-            expr_has_direct_window_call(expr) || expr_has_direct_window_call(path)
-        }
-        Expr::RowValue(values, _) => values.iter().any(expr_has_direct_window_call),
-        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_direct_window_call),
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Subquery(_, _)
-        | Expr::Exists { .. } => false,
     }
+    false
 }
 
 /// Whether `core` joins at most 64 named tables or table-valued functions and
@@ -502,7 +716,596 @@ fn from_has_outer_join(from: &FromClause) -> bool {
     })
 }
 
-struct JoinTermLimits<'conn> {
+fn view_limit_cache_key(
+    target_conn: &Connection,
+    resolved_scope: PragmaSchemaScope,
+    view_name: &str,
+) -> String {
+    format!(
+        "{:p}:{resolved_scope:?}:{}",
+        target_conn,
+        view_name.to_ascii_lowercase()
+    )
+}
+
+/// Collect every catalog `QualifiedName` referenced by `select` (across CTEs,
+/// FROM/JOINs, ParenJoins, derived tables, and expression subqueries) that is
+/// not shadowed by an enclosing CTE. Uses an explicit heap stack.
+fn collect_unshadowed_catalog_refs(select: &SelectStatement) -> Vec<QualifiedName> {
+    enum RefTask<'a> {
+        Select(&'a SelectStatement),
+        LeaveScope,
+        Core(&'a SelectCore),
+        From(&'a FromClause),
+        Source(&'a TableOrSubquery),
+        Expr(&'a Expr),
+    }
+
+    let mut refs = Vec::new();
+    let mut scopes: Vec<&[fsqlite_ast::Cte]> = Vec::new();
+    let mut stack = vec![RefTask::Select(select)];
+    while let Some(task) = stack.pop() {
+        match task {
+            RefTask::Select(sel) => {
+                if let Some(with) = &sel.with {
+                    scopes.push(&with.ctes);
+                    stack.push(RefTask::LeaveScope);
+                    for cte in with.ctes.iter().rev() {
+                        stack.push(RefTask::Select(&cte.query));
+                    }
+                }
+                if let Some(limit) = &sel.limit {
+                    if let Some(offset) = &limit.offset {
+                        stack.push(RefTask::Expr(offset));
+                    }
+                    stack.push(RefTask::Expr(&limit.limit));
+                }
+                for term in sel.order_by.iter().rev() {
+                    stack.push(RefTask::Expr(&term.expr));
+                }
+                for (_, core) in sel.body.compounds.iter().rev() {
+                    stack.push(RefTask::Core(core));
+                }
+                stack.push(RefTask::Core(&sel.body.select));
+            }
+            RefTask::LeaveScope => {
+                scopes.pop();
+            }
+            RefTask::Core(core) => match core {
+                SelectCore::Values(rows) => {
+                    for expr in rows.iter().flatten().rev() {
+                        stack.push(RefTask::Expr(expr));
+                    }
+                }
+                SelectCore::Select {
+                    columns,
+                    from,
+                    where_clause,
+                    group_by,
+                    having,
+                    ..
+                } => {
+                    if let Some(h) = having.as_deref() {
+                        stack.push(RefTask::Expr(h));
+                    }
+                    for expr in group_by.iter().rev() {
+                        stack.push(RefTask::Expr(expr));
+                    }
+                    if let Some(w) = where_clause.as_deref() {
+                        stack.push(RefTask::Expr(w));
+                    }
+                    for column in columns.iter().rev() {
+                        if let ResultColumn::Expr { expr, .. } = column {
+                            stack.push(RefTask::Expr(expr));
+                        }
+                    }
+                    if let Some(from) = from {
+                        stack.push(RefTask::From(from));
+                    }
+                }
+            },
+            RefTask::From(from) => {
+                for join in from.joins.iter().rev() {
+                    if let Some(JoinConstraint::On(expr)) = &join.constraint {
+                        stack.push(RefTask::Expr(expr));
+                    }
+                    stack.push(RefTask::Source(&join.table));
+                }
+                stack.push(RefTask::Source(&from.source));
+            }
+            RefTask::Source(source) => match source {
+                TableOrSubquery::Table { name, .. } => {
+                    let shadowed = name.schema.is_none()
+                        && scopes.iter().any(|ctes| {
+                            ctes.iter()
+                                .any(|cte| cte.name.eq_ignore_ascii_case(&name.name))
+                        });
+                    if !shadowed {
+                        refs.push(name.clone());
+                    }
+                }
+                TableOrSubquery::Subquery { query, .. } => stack.push(RefTask::Select(query)),
+                TableOrSubquery::ParenJoin(inner) => stack.push(RefTask::From(inner)),
+                TableOrSubquery::TableFunction { args, .. } => {
+                    for arg in args.iter().rev() {
+                        stack.push(RefTask::Expr(arg));
+                    }
+                }
+            },
+            RefTask::Expr(expr) => {
+                push_expr_children_for_subquery_walk(
+                    expr,
+                    &mut stack,
+                    RefTask::Expr,
+                    RefTask::Select,
+                );
+            }
+        }
+    }
+    refs
+}
+
+/// Resolve a catalog reference on `conn` to either a local view `(view_key, view, next_owner)`
+/// or an attached schema name whose local views need warming.
+enum ResolvedCatalogView {
+    Local {
+        view_key: String,
+        view: ViewDef,
+        next_owner: Option<String>,
+    },
+    Attached {
+        schema: String,
+        name: String,
+    },
+}
+
+fn resolve_local_view_for_join_limits(
+    conn: &Connection,
+    relation_name: &str,
+    scope: PragmaSchemaScope,
+    main_label: &str,
+    persistent_owner_label: Option<&str>,
+) -> Option<(String, ViewDef, Option<String>)> {
+    if is_schema_relation_in_scope(relation_name, scope) {
+        return None;
+    }
+    let resolved_scope = if scope == PragmaSchemaScope::Unqualified
+        && (conn.table_exists_for_scope(relation_name, PragmaSchemaScope::Temp)
+            || conn
+                .view_index_for_scope(relation_name, PragmaSchemaScope::Temp)
+                .is_some())
+    {
+        PragmaSchemaScope::Temp
+    } else if scope == PragmaSchemaScope::Unqualified {
+        PragmaSchemaScope::Main
+    } else {
+        scope
+    };
+    if conn.table_exists_for_scope(relation_name, resolved_scope)
+        || (resolved_scope == PragmaSchemaScope::Main && conn.has_live_vtab_instance(relation_name))
+    {
+        return None;
+    }
+    let view = conn
+        .view_index_for_scope(relation_name, resolved_scope)
+        .and_then(|index| conn.views.borrow().get(index).cloned())?;
+    let view_key = view_limit_cache_key(conn, resolved_scope, &view.name);
+    let next_owner = if view.temporary {
+        None
+    } else {
+        Some(
+            persistent_owner_label
+                .map(str::to_owned)
+                .unwrap_or_else(|| main_label.to_owned()),
+        )
+    };
+    Some((view_key, view, next_owner))
+}
+
+fn resolve_catalog_view_for_join_limits(
+    conn: &Connection,
+    name: &QualifiedName,
+    persistent_owner_label: Option<&str>,
+) -> Option<ResolvedCatalogView> {
+    if let Some(owner_label) = persistent_owner_label {
+        if let Some(schema) = name.schema.as_deref()
+            && !schema.eq_ignore_ascii_case(owner_label)
+        {
+            return None;
+        }
+        return resolve_local_view_for_join_limits(
+            conn,
+            &name.name,
+            PragmaSchemaScope::Main,
+            owner_label,
+            Some(owner_label),
+        )
+        .map(|(view_key, view, next_owner)| ResolvedCatalogView::Local {
+            view_key,
+            view,
+            next_owner,
+        });
+    }
+
+    let Some(schema_name) = name.schema.as_deref() else {
+        // Check TEMP and MAIN first: if a local table or vtab shadows an
+        // attached view, stop here.
+        if is_schema_relation_in_scope(&name.name, PragmaSchemaScope::Unqualified) {
+            return None;
+        }
+        let local_scope = if conn.table_exists_for_scope(&name.name, PragmaSchemaScope::Temp)
+            || conn
+                .view_index_for_scope(&name.name, PragmaSchemaScope::Temp)
+                .is_some()
+        {
+            Some(PragmaSchemaScope::Temp)
+        } else if conn.table_exists_for_scope(&name.name, PragmaSchemaScope::Main)
+            || conn.has_live_vtab_instance(&name.name)
+            || conn
+                .view_index_for_scope(&name.name, PragmaSchemaScope::Main)
+                .is_some()
+        {
+            Some(PragmaSchemaScope::Main)
+        } else {
+            None
+        };
+        if let Some(scope) = local_scope {
+            return resolve_local_view_for_join_limits(conn, &name.name, scope, "main", None).map(
+                |(view_key, view, next_owner)| ResolvedCatalogView::Local {
+                    view_key,
+                    view,
+                    next_owner,
+                },
+            );
+        }
+        let attached_names: Vec<String> = conn
+            .attached_schemas
+            .borrow()
+            .all_schemas()
+            .into_iter()
+            .skip(2)
+            .map(str::to_owned)
+            .collect();
+        for attached_schema in attached_names {
+            let mut matched = false;
+            let _ = conn.with_attached_connection(&attached_schema, |attached| {
+                if is_schema_relation_in_scope(&name.name, PragmaSchemaScope::Main)
+                    || attached.table_exists_for_scope(&name.name, PragmaSchemaScope::Main)
+                    || attached.has_live_vtab_instance(&name.name)
+                    || attached
+                        .view_index_for_scope(&name.name, PragmaSchemaScope::Main)
+                        .is_some()
+                {
+                    matched = true;
+                }
+                Ok(())
+            });
+            if matched {
+                return Some(ResolvedCatalogView::Attached {
+                    schema: attached_schema,
+                    name: name.name.clone(),
+                });
+            }
+        }
+        return None;
+    };
+
+    if schema_name.eq_ignore_ascii_case("main") {
+        return resolve_local_view_for_join_limits(
+            conn,
+            &name.name,
+            PragmaSchemaScope::Main,
+            "main",
+            None,
+        )
+        .map(|(view_key, view, next_owner)| ResolvedCatalogView::Local {
+            view_key,
+            view,
+            next_owner,
+        });
+    }
+    if schema_name.eq_ignore_ascii_case("temp") {
+        return resolve_local_view_for_join_limits(
+            conn,
+            &name.name,
+            PragmaSchemaScope::Temp,
+            "main",
+            None,
+        )
+        .map(|(view_key, view, next_owner)| ResolvedCatalogView::Local {
+            view_key,
+            view,
+            next_owner,
+        });
+    }
+    if conn.attached_schemas.borrow().find(schema_name).is_some() {
+        return Some(ResolvedCatalogView::Attached {
+            schema: schema_name.to_owned(),
+            name: name.name.clone(),
+        });
+    }
+    None
+}
+
+/// Iteratively discover and evaluate all views reachable from `root_select` on
+/// `conn` in topological post-order, populating `view_cache` and updating `most`
+/// with O(1) native stack usage regardless of view-chain depth.
+fn warm_join_limit_views_for_select(
+    conn: &Connection,
+    root_select: &SelectStatement,
+    persistent_owner_label: Option<&str>,
+    view_cache: &mut HashMap<String, Option<usize>>,
+    most: &mut usize,
+) -> Result<()> {
+    let initial_refs = collect_unshadowed_catalog_refs(root_select);
+    warm_join_limit_views_from_refs(
+        conn,
+        initial_refs,
+        persistent_owner_label,
+        view_cache,
+        most,
+    )
+}
+
+fn warm_join_limit_views_from_refs(
+    conn: &Connection,
+    initial_refs: Vec<QualifiedName>,
+    root_owner_label: Option<&str>,
+    view_cache: &mut HashMap<String, Option<usize>>,
+    most: &mut usize,
+) -> Result<()> {
+    enum WarmFrame {
+        Enter {
+            view_key: String,
+            view: ViewDef,
+            owner_label: Option<String>,
+        },
+        Exit {
+            view_key: String,
+            view: ViewDef,
+            owner_label: Option<String>,
+        },
+    }
+
+    let mut stack: Vec<WarmFrame> = Vec::new();
+    let mut active_views: HashSet<String> = HashSet::new();
+    let mut attached_pending: Vec<(String, String)> = Vec::new();
+    let mut steps = 0_usize;
+
+    for name in initial_refs.into_iter().rev() {
+        match resolve_catalog_view_for_join_limits(conn, &name, root_owner_label) {
+            Some(ResolvedCatalogView::Local {
+                view_key,
+                view,
+                next_owner,
+            }) => {
+                if !view_cache.contains_key(&view_key) {
+                    stack.push(WarmFrame::Enter {
+                        view_key,
+                        view,
+                        owner_label: next_owner,
+                    });
+                }
+            }
+            Some(ResolvedCatalogView::Attached { schema, name }) => {
+                attached_pending.push((schema, name));
+            }
+            None => {}
+        }
+    }
+
+    while let Some(frame) = stack.pop() {
+        conn.checkpoint_bounded_work(&mut steps)?;
+        if *most > MAX_FLATTENED_FROM_TERMS {
+            return Ok(());
+        }
+        match frame {
+            WarmFrame::Enter {
+                view_key,
+                view,
+                owner_label,
+            } => {
+                if view_cache.contains_key(&view_key) || !active_views.insert(view_key.clone()) {
+                    continue;
+                }
+                let child_refs = collect_unshadowed_catalog_refs(&view.query);
+                let child_owner = owner_label.clone();
+                stack.push(WarmFrame::Exit {
+                    view_key,
+                    view,
+                    owner_label,
+                });
+                for child_name in child_refs.into_iter().rev() {
+                    match resolve_catalog_view_for_join_limits(
+                        conn,
+                        &child_name,
+                        child_owner.as_deref(),
+                    ) {
+                        Some(ResolvedCatalogView::Local {
+                            view_key: dep_key,
+                            view: dep_view,
+                            next_owner,
+                        }) => {
+                            if !view_cache.contains_key(&dep_key) && !active_views.contains(&dep_key)
+                            {
+                                stack.push(WarmFrame::Enter {
+                                    view_key: dep_key,
+                                    view: dep_view,
+                                    owner_label: next_owner,
+                                });
+                            }
+                        }
+                        Some(ResolvedCatalogView::Attached { schema, name }) => {
+                            attached_pending.push((schema, name));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            WarmFrame::Exit {
+                view_key,
+                view,
+                owner_label,
+            } => {
+                // Any attached views referenced by a TEMP view must be warmed
+                // before evaluating the TEMP view itself. Persistent views stay
+                // pinned to their own schema, so attached hops never nest.
+                if !attached_pending.is_empty() {
+                    for (schema, rel_name) in std::mem::take(&mut attached_pending) {
+                        let _ = conn.with_attached_connection(&schema, |attached| {
+                            if let Some((att_key, att_view, att_owner)) =
+                                resolve_local_view_for_join_limits(
+                                    attached,
+                                    &rel_name,
+                                    PragmaSchemaScope::Main,
+                                    &schema,
+                                    Some(&schema),
+                                )
+                                && !view_cache.contains_key(&att_key)
+                            {
+                                warm_join_limit_attached_local_view(
+                                    attached,
+                                    att_key,
+                                    att_view,
+                                    att_owner,
+                                    view_cache,
+                                    most,
+                                )?;
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                let is_flattenable = flattenable(&view.query);
+                let mut limits = JoinTermLimits::new(conn, owner_label, view_cache, *most);
+                let cached = limits.eval_select(&view.query, is_flattenable)?;
+                *most = (*most).max(limits.most);
+                active_views.remove(&view_key);
+                view_cache.insert(view_key, cached);
+            }
+        }
+    }
+
+    for (schema, rel_name) in attached_pending {
+        if *most > MAX_FLATTENED_FROM_TERMS {
+            return Ok(());
+        }
+        conn.with_attached_connection(&schema, |attached| {
+            if let Some((att_key, att_view, att_owner)) = resolve_local_view_for_join_limits(
+                attached,
+                &rel_name,
+                PragmaSchemaScope::Main,
+                &schema,
+                Some(&schema),
+            ) && !view_cache.contains_key(&att_key)
+            {
+                warm_join_limit_attached_local_view(
+                    attached, att_key, att_view, att_owner, view_cache, most,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+
+    Ok(())
+}
+
+/// Warm a single attached database's local view DAG iteratively (no further
+/// attached hops exist because persistent views stay pinned to their schema).
+fn warm_join_limit_attached_local_view(
+    attached: &Connection,
+    root_key: String,
+    root_view: ViewDef,
+    root_owner: Option<String>,
+    view_cache: &mut HashMap<String, Option<usize>>,
+    most: &mut usize,
+) -> Result<()> {
+    enum AttFrame {
+        Enter {
+            view_key: String,
+            view: ViewDef,
+            owner_label: Option<String>,
+        },
+        Exit {
+            view_key: String,
+            view: ViewDef,
+            owner_label: Option<String>,
+        },
+    }
+
+    let mut stack = vec![AttFrame::Enter {
+        view_key: root_key,
+        view: root_view,
+        owner_label: root_owner,
+    }];
+    let mut active: HashSet<String> = HashSet::new();
+    let mut steps = 0_usize;
+
+    while let Some(frame) = stack.pop() {
+        attached.checkpoint_bounded_work(&mut steps)?;
+        if *most > MAX_FLATTENED_FROM_TERMS {
+            return Ok(());
+        }
+        match frame {
+            AttFrame::Enter {
+                view_key,
+                view,
+                owner_label,
+            } => {
+                if view_cache.contains_key(&view_key) || !active.insert(view_key.clone()) {
+                    continue;
+                }
+                let child_refs = collect_unshadowed_catalog_refs(&view.query);
+                let child_owner = owner_label.clone();
+                stack.push(AttFrame::Exit {
+                    view_key,
+                    view,
+                    owner_label,
+                });
+                let owner_str = child_owner.as_deref().unwrap_or("main");
+                for child_name in child_refs.into_iter().rev() {
+                    if let Some(schema) = child_name.schema.as_deref()
+                        && !schema.eq_ignore_ascii_case(owner_str)
+                    {
+                        continue;
+                    }
+                    if let Some((dep_key, dep_view, next_owner)) =
+                        resolve_local_view_for_join_limits(
+                            attached,
+                            &child_name.name,
+                            PragmaSchemaScope::Main,
+                            owner_str,
+                            child_owner.as_deref(),
+                        )
+                        && !view_cache.contains_key(&dep_key)
+                        && !active.contains(&dep_key)
+                    {
+                        stack.push(AttFrame::Enter {
+                            view_key: dep_key,
+                            view: dep_view,
+                            owner_label: next_owner,
+                        });
+                    }
+                }
+            }
+            AttFrame::Exit {
+                view_key,
+                view,
+                owner_label,
+            } => {
+                let is_flattenable = flattenable(&view.query);
+                let mut limits = JoinTermLimits::new(attached, owner_label, view_cache, *most);
+                let cached = limits.eval_select(&view.query, is_flattenable)?;
+                *most = (*most).max(limits.most);
+                active.remove(&view_key);
+                view_cache.insert(view_key, cached);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct JoinTermLimits<'conn, 'cache, 'ast> {
     /// Connection whose catalog is currently searched for views/tables.
     conn: &'conn Connection,
     /// Persistent view owner schema label (`main` or an attached alias).
@@ -512,7 +1315,7 @@ struct JoinTermLimits<'conn> {
     /// The most terms one SELECT joins, saturated just past the larger limit.
     most: usize,
     /// The WITH clauses in scope, outermost first.
-    scopes: Vec<Vec<fsqlite_ast::Cte>>,
+    scopes: Vec<&'ast [fsqlite_ast::Cte]>,
     /// The CTEs being expanded: a reference to one is a recursive
     /// self-reference, which is not expanded.
     active: Vec<(usize, usize)>,
@@ -521,413 +1324,332 @@ struct JoinTermLimits<'conn> {
     /// flattened terms, `None` if non-flattenable (its own SELECT was already
     /// folded into `most`). Cleared when leaving a scope.
     cte_cache: HashMap<(usize, usize), Option<usize>>,
-    /// Views currently on the expansion stack (cycle guard).
-    active_views: HashSet<String>,
-    /// Memoized view term counts keyed by view identity: `Some(n)` if the view
-    /// is flattenable with `n` flattened terms, `None` if non-flattenable (its
-    /// own SELECT was already folded into `most`).
-    view_cache: HashMap<String, Option<usize>>,
+    /// Pre-warmed memoized view term counts keyed by view identity.
+    view_cache: &'cache HashMap<String, Option<usize>>,
 }
 
-impl<'conn> JoinTermLimits<'conn> {
-    fn new(conn: &'conn Connection) -> Self {
+enum JoinTask<'ast> {
+    Select(&'ast SelectStatement),
+    FlattenedSelect(&'ast SelectStatement),
+    LeaveScope(usize),
+    Core(&'ast SelectCore),
+    ListTerms(&'ast FromClause),
+    Item(&'ast TableOrSubquery, bool),
+    Expr(&'ast Expr),
+    UpdateMost,
+    AddTerm,
+    FoldToMostAndPushOne,
+    PushConst(usize),
+    FinishCte {
+        found: (usize, usize),
+        outer: bool,
+        can_flatten: bool,
+        hidden_scopes: Vec<&'ast [fsqlite_ast::Cte]>,
+        hidden_cache: HashMap<(usize, usize), Option<usize>>,
+    },
+}
+
+impl<'conn, 'cache, 'ast> JoinTermLimits<'conn, 'cache, 'ast> {
+    fn new(
+        conn: &'conn Connection,
+        persistent_owner_label: Option<String>,
+        view_cache: &'cache HashMap<String, Option<usize>>,
+        most: usize,
+    ) -> Self {
         Self {
             conn,
-            persistent_owner_label: None,
-            most: 0,
+            persistent_owner_label,
+            most,
             scopes: Vec::new(),
             active: Vec::new(),
             cte_cache: HashMap::new(),
-            active_views: HashSet::new(),
-            view_cache: HashMap::new(),
+            view_cache,
         }
     }
 
-    fn select(&mut self, select: &SelectStatement) {
+    fn eval_select(
+        &mut self,
+        root: &'ast SelectStatement,
+        flattened: bool,
+    ) -> Result<Option<usize>> {
         if self.most > MAX_FLATTENED_FROM_TERMS {
-            return;
+            return Ok(flattened.then_some(MAX_FLATTENED_FROM_TERMS + 1));
         }
-        let pushed_scope = if let Some(with) = &select.with {
-            let scope_idx = self.scopes.len();
-            self.scopes.push(with.ctes.clone());
-            Some(scope_idx)
+        let mut stack: Vec<JoinTask<'ast>> = Vec::new();
+        let mut vals: Vec<usize> = Vec::new();
+        let mut steps = 0_usize;
+        if flattened {
+            stack.push(JoinTask::FlattenedSelect(root));
         } else {
-            None
-        };
-        for core in std::iter::once(&select.body.select)
-            .chain(select.body.compounds.iter().map(|(_, core)| core))
-        {
-            let terms = self.core(core);
-            self.most = self.most.max(terms);
+            stack.push(JoinTask::Select(root));
+        }
+
+        while let Some(task) = stack.pop() {
+            self.conn.checkpoint_bounded_work(&mut steps)?;
             if self.most > MAX_FLATTENED_FROM_TERMS {
                 break;
             }
-        }
-        if self.most <= MAX_FLATTENED_FROM_TERMS {
-            for term in &select.order_by {
-                self.expr(&term.expr);
-            }
-            if let Some(limit) = &select.limit {
-                self.expr(&limit.limit);
-                if let Some(offset) = &limit.offset {
-                    self.expr(offset);
+            match task {
+                JoinTask::Select(select) => {
+                    if let Some(with) = &select.with {
+                        let scope_idx = self.scopes.len();
+                        self.scopes.push(&with.ctes);
+                        stack.push(JoinTask::LeaveScope(scope_idx));
+                    }
+                    if let Some(limit) = &select.limit {
+                        if let Some(offset) = &limit.offset {
+                            stack.push(JoinTask::Expr(offset));
+                        }
+                        stack.push(JoinTask::Expr(&limit.limit));
+                    }
+                    for term in select.order_by.iter().rev() {
+                        stack.push(JoinTask::Expr(&term.expr));
+                    }
+                    for (_, core) in select.body.compounds.iter().rev() {
+                        stack.push(JoinTask::UpdateMost);
+                        stack.push(JoinTask::Core(core));
+                    }
+                    stack.push(JoinTask::UpdateMost);
+                    stack.push(JoinTask::Core(&select.body.select));
                 }
-            }
-        }
-        if let Some(scope_idx) = pushed_scope {
-            self.scopes.pop();
-            self.cte_cache.retain(|&(s, _), _| s < scope_idx);
-        }
-    }
-
-    /// Count the flattened terms of a flattenable single-arm SELECT (which may
-    /// carry its own `WITH` clause and `ORDER BY` subqueries).
-    fn flattened_select(&mut self, select: &SelectStatement) -> usize {
-        if self.most > MAX_FLATTENED_FROM_TERMS {
-            return MAX_FLATTENED_FROM_TERMS + 1;
-        }
-        let pushed_scope = if let Some(with) = &select.with {
-            let scope_idx = self.scopes.len();
-            self.scopes.push(with.ctes.clone());
-            Some(scope_idx)
-        } else {
-            None
-        };
-        let terms = self.core(&select.body.select);
-        if self.most <= MAX_FLATTENED_FROM_TERMS {
-            for term in &select.order_by {
-                self.expr(&term.expr);
-            }
-        }
-        if let Some(scope_idx) = pushed_scope {
-            self.scopes.pop();
-            self.cte_cache.retain(|&(s, _), _| s < scope_idx);
-        }
-        terms
-    }
-
-    /// The terms `core` joins once the flattened subqueries are spliced in;
-    /// the subqueries its expressions read are SELECTs of their own.
-    fn core(&mut self, core: &SelectCore) -> usize {
-        if self.most > MAX_FLATTENED_FROM_TERMS {
-            return MAX_FLATTENED_FROM_TERMS + 1;
-        }
-        match core {
-            SelectCore::Values(rows) => {
-                for expr in rows.iter().flatten() {
-                    self.expr(expr);
+                JoinTask::FlattenedSelect(select) => {
+                    if let Some(with) = &select.with {
+                        let scope_idx = self.scopes.len();
+                        self.scopes.push(&with.ctes);
+                        stack.push(JoinTask::LeaveScope(scope_idx));
+                    }
+                    for term in select.order_by.iter().rev() {
+                        stack.push(JoinTask::Expr(&term.expr));
+                    }
+                    stack.push(JoinTask::Core(&select.body.select));
                 }
-                0
-            }
-            SelectCore::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                having,
-                ..
-            } => {
-                let terms = from.as_ref().map_or(0, |from| self.list_terms(from));
-                if self.most <= MAX_FLATTENED_FROM_TERMS {
-                    for column in columns {
-                        if let ResultColumn::Expr { expr, .. } = column {
-                            self.expr(expr);
+                JoinTask::LeaveScope(scope_idx) => {
+                    self.scopes.pop();
+                    self.cte_cache.retain(|&(s, _), _| s < scope_idx);
+                }
+                JoinTask::Core(core) => match core {
+                    SelectCore::Values(rows) => {
+                        for expr in rows.iter().flatten().rev() {
+                            stack.push(JoinTask::Expr(expr));
+                        }
+                        vals.push(0);
+                    }
+                    SelectCore::Select {
+                        columns,
+                        from,
+                        where_clause,
+                        group_by,
+                        having,
+                        ..
+                    } => {
+                        if let Some(h) = having.as_deref() {
+                            stack.push(JoinTask::Expr(h));
+                        }
+                        for expr in group_by.iter().rev() {
+                            stack.push(JoinTask::Expr(expr));
+                        }
+                        if let Some(w) = where_clause.as_deref() {
+                            stack.push(JoinTask::Expr(w));
+                        }
+                        for column in columns.iter().rev() {
+                            if let ResultColumn::Expr { expr, .. } = column {
+                                stack.push(JoinTask::Expr(expr));
+                            }
+                        }
+                        if let Some(from) = from {
+                            stack.push(JoinTask::ListTerms(from));
+                        } else {
+                            vals.push(0);
                         }
                     }
-                    for expr in where_clause
-                        .as_deref()
-                        .into_iter()
-                        .chain(group_by)
-                        .chain(having.as_deref())
+                },
+                JoinTask::ListTerms(from) => {
+                    vals.push(0);
+                    for join in from.joins.iter().rev() {
+                        let outer = matches!(
+                            join.join_type.kind,
+                            JoinKind::Left | JoinKind::Right | JoinKind::Full
+                        );
+                        if let Some(fsqlite_ast::JoinConstraint::On(expr)) = &join.constraint {
+                            stack.push(JoinTask::Expr(expr));
+                        }
+                        stack.push(JoinTask::AddTerm);
+                        stack.push(JoinTask::Item(&join.table, outer));
+                    }
+                    stack.push(JoinTask::AddTerm);
+                    stack.push(JoinTask::Item(&from.source, false));
+                }
+                JoinTask::Item(item, outer) => match item {
+                    TableOrSubquery::Table { name, .. } => {
+                        if name.schema.is_none()
+                            && let Some(found) = self.visible_cte(&name.name)
+                        {
+                            if self.active.contains(&found) {
+                                vals.push(1);
+                                continue;
+                            }
+                            if let Some(&cached) = self.cte_cache.get(&found) {
+                                vals.push(self.apply_cached_terms(cached, outer));
+                                continue;
+                            }
+                            let (scope, index) = found;
+                            let cte = &self.scopes[scope][index];
+                            let can_flatten =
+                                cte.materialized != Some(fsqlite_ast::CteMaterialized::Materialized)
+                                    && flattenable(&cte.query);
+                            let hidden_scopes = self.scopes.split_off(scope + 1);
+                            let saved_cte_cache = std::mem::take(&mut self.cte_cache);
+                            let mut inner_cache = HashMap::new();
+                            let mut hidden_cache = HashMap::new();
+                            for (key, value) in saved_cte_cache {
+                                if key.0 <= scope {
+                                    inner_cache.insert(key, value);
+                                } else {
+                                    hidden_cache.insert(key, value);
+                                }
+                            }
+                            self.cte_cache = inner_cache;
+                            self.active.push(found);
+                            stack.push(JoinTask::FinishCte {
+                                found,
+                                outer,
+                                can_flatten,
+                                hidden_scopes,
+                                hidden_cache,
+                            });
+                            if can_flatten {
+                                stack.push(JoinTask::FlattenedSelect(&cte.query));
+                            } else {
+                                stack.push(JoinTask::Select(&cte.query));
+                            }
+                            continue;
+                        }
+                        let terms = self.catalog_relation_terms(name, outer);
+                        vals.push(terms);
+                    }
+                    TableOrSubquery::Subquery { query, .. } => {
+                        if !outer && flattenable(query) {
+                            stack.push(JoinTask::FlattenedSelect(query));
+                        } else {
+                            stack.push(JoinTask::PushConst(1));
+                            stack.push(JoinTask::Select(query));
+                        }
+                    }
+                    TableOrSubquery::ParenJoin(inner)
+                        if !outer && !from_has_outer_join(inner) =>
                     {
-                        self.expr(expr);
+                        stack.push(JoinTask::ListTerms(inner));
+                    }
+                    TableOrSubquery::ParenJoin(inner) => {
+                        stack.push(JoinTask::FoldToMostAndPushOne);
+                        stack.push(JoinTask::ListTerms(inner));
+                    }
+                    TableOrSubquery::TableFunction { args, .. } => {
+                        for arg in args.iter().rev() {
+                            stack.push(JoinTask::Expr(arg));
+                        }
+                        vals.push(1);
+                    }
+                },
+                JoinTask::Expr(expr) => {
+                    push_expr_children_for_subquery_walk(
+                        expr,
+                        &mut stack,
+                        JoinTask::Expr,
+                        JoinTask::Select,
+                    );
+                }
+                JoinTask::UpdateMost => {
+                    let terms = vals.pop().unwrap_or(0);
+                    self.most = self.most.max(terms);
+                }
+                JoinTask::AddTerm => {
+                    let item_terms = vals.pop().unwrap_or(0);
+                    let acc = vals.last_mut().expect("ListTerms accumulator");
+                    *acc = acc
+                        .saturating_add(item_terms)
+                        .min(MAX_FLATTENED_FROM_TERMS + 1);
+                    if *acc > MAX_FLATTENED_FROM_TERMS {
+                        self.most = self.most.max(*acc);
                     }
                 }
-                terms
-            }
-        }
-    }
-
-    /// The terms a FROM list joins, each item's flattened terms summed.
-    fn list_terms(&mut self, from: &FromClause) -> usize {
-        let mut terms = self.item_terms(&from.source, false);
-        for join in &from.joins {
-            let outer = matches!(
-                join.join_type.kind,
-                JoinKind::Left | JoinKind::Right | JoinKind::Full
-            );
-            terms = terms
-                .saturating_add(self.item_terms(&join.table, outer))
-                .min(MAX_FLATTENED_FROM_TERMS + 1);
-            if let Some(fsqlite_ast::JoinConstraint::On(expr)) = &join.constraint {
-                self.expr(expr);
-            }
-            if terms > MAX_FLATTENED_FROM_TERMS {
-                self.most = self.most.max(terms);
-                return terms;
-            }
-        }
-        terms.min(MAX_FLATTENED_FROM_TERMS + 1)
-    }
-
-    /// The terms one FROM item adds; `outer` when an outer join holds it.
-    fn item_terms(&mut self, item: &TableOrSubquery, outer: bool) -> usize {
-        if self.most > MAX_FLATTENED_FROM_TERMS {
-            return MAX_FLATTENED_FROM_TERMS + 1;
-        }
-        match item {
-            TableOrSubquery::Table { name, .. } => {
-                if name.schema.is_none()
-                    && let Some(found) = self.visible_cte(&name.name)
-                {
-                    return self.cte_terms(found, outer);
-                }
-                self.catalog_relation_terms(name, outer)
-            }
-            TableOrSubquery::Subquery { query, .. } => {
-                if !outer && flattenable(query) {
-                    self.flattened_select(query)
-                } else {
-                    self.select(query);
-                    1
-                }
-            }
-            TableOrSubquery::ParenJoin(inner) if !outer && !from_has_outer_join(inner) => {
-                self.list_terms(inner)
-            }
-            TableOrSubquery::ParenJoin(inner) => {
-                let terms = self.list_terms(inner);
-                self.most = self.most.max(terms);
-                1
-            }
-            TableOrSubquery::TableFunction { args, .. } => {
-                for arg in args {
-                    self.expr(arg);
-                }
-                1
-            }
-        }
-    }
-
-    /// Resolve a catalog relation (table or view) following SQLite's exact
-    /// scope precedence (TEMP -> MAIN -> attached, or pinned to the owning
-    /// persistent schema inside a persistent view). Ordinary tables and virtual
-    /// tables count 1 term; views expand under their own fresh CTE scope.
-    fn catalog_relation_terms(&mut self, name: &QualifiedName, outer: bool) -> usize {
-        if let Some(owner_label) = self.persistent_owner_label.clone() {
-            if let Some(schema) = name.schema.as_deref()
-                && !schema.eq_ignore_ascii_case(&owner_label)
-            {
-                return 1;
-            }
-            return self.local_catalog_relation_terms(
-                self.conn,
-                &name.name,
-                PragmaSchemaScope::Main,
-                &owner_label,
-                outer,
-            );
-        }
-
-        let Some(schema_name) = name.schema.as_deref() else {
-            if let Some(terms) = self.try_local_catalog_relation_terms(
-                self.conn,
-                &name.name,
-                PragmaSchemaScope::Unqualified,
-                "main",
-                outer,
-            ) {
-                return terms;
-            }
-            let attached_names: Vec<String> = self
-                .conn
-                .attached_schemas
-                .borrow()
-                .all_schemas()
-                .into_iter()
-                .skip(2)
-                .map(str::to_owned)
-                .collect();
-            for attached_schema in attached_names {
-                let mut resolved = None;
-                let _ = self
-                    .conn
-                    .with_attached_connection(&attached_schema, |attached| {
-                        resolved = self.try_local_catalog_relation_terms(
-                            attached,
-                            &name.name,
-                            PragmaSchemaScope::Main,
-                            &attached_schema,
-                            outer,
-                        );
-                        Ok(())
-                    });
-                if let Some(terms) = resolved {
-                    return terms;
-                }
-            }
-            return 1;
-        };
-
-        if schema_name.eq_ignore_ascii_case("main") {
-            return self.local_catalog_relation_terms(
-                self.conn,
-                &name.name,
-                PragmaSchemaScope::Main,
-                "main",
-                outer,
-            );
-        }
-        if schema_name.eq_ignore_ascii_case("temp") {
-            return self.local_catalog_relation_terms(
-                self.conn,
-                &name.name,
-                PragmaSchemaScope::Temp,
-                "main",
-                outer,
-            );
-        }
-        if self
-            .conn
-            .attached_schemas
-            .borrow()
-            .find(schema_name)
-            .is_some()
-        {
-            let mut terms = 1;
-            let _ = self.conn.with_attached_connection(schema_name, |attached| {
-                terms = self.local_catalog_relation_terms(
-                    attached,
-                    &name.name,
-                    PragmaSchemaScope::Main,
-                    schema_name,
-                    outer,
-                );
-                Ok(())
-            });
-            return terms;
-        }
-        1
-    }
-
-    fn local_catalog_relation_terms(
-        &mut self,
-        target_conn: &Connection,
-        relation_name: &str,
-        scope: PragmaSchemaScope,
-        main_label: &str,
-        outer: bool,
-    ) -> usize {
-        self.try_local_catalog_relation_terms(target_conn, relation_name, scope, main_label, outer)
-            .unwrap_or(1)
-    }
-
-    /// Returns `Some(terms)` if `relation_name` matches a table, vtab, or view
-    /// in `target_conn`/`scope`, or `None` if not present there (so unqualified
-    /// lookup can continue to attached schemas).
-    fn try_local_catalog_relation_terms(
-        &mut self,
-        target_conn: &Connection,
-        relation_name: &str,
-        scope: PragmaSchemaScope,
-        main_label: &str,
-        outer: bool,
-    ) -> Option<usize> {
-        if is_schema_relation_in_scope(relation_name, scope) {
-            return Some(1);
-        }
-        let resolved_scope = if scope == PragmaSchemaScope::Unqualified
-            && (target_conn.table_exists_for_scope(relation_name, PragmaSchemaScope::Temp)
-                || target_conn
-                    .view_index_for_scope(relation_name, PragmaSchemaScope::Temp)
-                    .is_some())
-        {
-            PragmaSchemaScope::Temp
-        } else if scope == PragmaSchemaScope::Unqualified {
-            PragmaSchemaScope::Main
-        } else {
-            scope
-        };
-        if target_conn.table_exists_for_scope(relation_name, resolved_scope)
-            || (resolved_scope == PragmaSchemaScope::Main
-                && target_conn.has_live_vtab_instance(relation_name))
-        {
-            return Some(1);
-        }
-        let view = target_conn
-            .view_index_for_scope(relation_name, resolved_scope)
-            .and_then(|index| target_conn.views.borrow().get(index).cloned())?;
-        Some(self.expand_view_terms(target_conn, &view, resolved_scope, main_label, outer))
-    }
-
-    fn expand_view_terms(
-        &mut self,
-        target_conn: &Connection,
-        view: &ViewDef,
-        resolved_scope: PragmaSchemaScope,
-        main_label: &str,
-        outer: bool,
-    ) -> usize {
-        let view_key = format!(
-            "{:p}:{resolved_scope:?}:{}",
-            target_conn,
-            view.name.to_ascii_lowercase()
-        );
-        if let Some(&cached) = self.view_cache.get(&view_key) {
-            return match cached {
-                Some(terms) if !outer => terms,
-                Some(terms) => {
+                JoinTask::FoldToMostAndPushOne => {
+                    let terms = vals.pop().unwrap_or(0);
                     self.most = self.most.max(terms);
-                    1
+                    vals.push(1);
                 }
-                None => 1,
-            };
-        }
-        if !self.active_views.insert(view_key.clone()) {
-            return 1;
-        }
-
-        let view_flattenable = flattenable(&view.query);
-        let next_owner = if view.temporary {
-            None
-        } else {
-            Some(
-                self.persistent_owner_label
-                    .clone()
-                    .unwrap_or_else(|| main_label.to_owned()),
-            )
-        };
-        // A view owns a fresh CTE scope: outer CTEs never leak into its body.
-        let mut child = JoinTermLimits {
-            conn: target_conn,
-            persistent_owner_label: next_owner,
-            most: self.most,
-            scopes: Vec::new(),
-            active: Vec::new(),
-            cte_cache: HashMap::new(),
-            active_views: std::mem::take(&mut self.active_views),
-            view_cache: std::mem::take(&mut self.view_cache),
-        };
-        let cached = with_view_expansion_stack(|| {
-            if view_flattenable {
-                let terms = child.flattened_select(&view.query);
-                Some(terms)
-            } else {
-                child.select(&view.query);
-                None
+                JoinTask::PushConst(value) => {
+                    vals.push(value);
+                }
+                JoinTask::FinishCte {
+                    found,
+                    outer,
+                    can_flatten,
+                    hidden_scopes,
+                    hidden_cache,
+                } => {
+                    let cached = if can_flatten {
+                        Some(vals.pop().unwrap_or(1))
+                    } else {
+                        None
+                    };
+                    self.active.pop();
+                    self.scopes.extend(hidden_scopes);
+                    self.cte_cache.extend(hidden_cache);
+                    self.cte_cache.insert(found, cached);
+                    vals.push(self.apply_cached_terms(cached, outer));
+                }
             }
-        });
-        self.most = self.most.max(child.most);
-        self.active_views = child.active_views;
-        self.view_cache = child.view_cache;
-        self.active_views.remove(&view_key);
-        self.view_cache.insert(view_key, cached);
+        }
 
+        if flattened {
+            if self.most > MAX_FLATTENED_FROM_TERMS {
+                Ok(Some(MAX_FLATTENED_FROM_TERMS + 1))
+            } else {
+                Ok(Some(vals.pop().unwrap_or(0)))
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn apply_cached_terms(&mut self, cached: Option<usize>, outer: bool) -> usize {
         match cached {
             Some(terms) if !outer => terms,
             Some(terms) => {
                 self.most = self.most.max(terms);
                 1
+            }
+            None => 1,
+        }
+    }
+
+    fn catalog_relation_terms(&mut self, name: &QualifiedName, outer: bool) -> usize {
+        match resolve_catalog_view_for_join_limits(
+            self.conn,
+            name,
+            self.persistent_owner_label.as_deref(),
+        ) {
+            Some(ResolvedCatalogView::Local { view_key, .. }) => self
+                .view_cache
+                .get(&view_key)
+                .copied()
+                .map_or(1, |cached| self.apply_cached_terms(cached, outer)),
+            Some(ResolvedCatalogView::Attached { schema, name: rel }) => {
+                let mut cached_found = None;
+                let _ = self.conn.with_attached_connection(&schema, |attached| {
+                    if let Some((att_key, _, _)) = resolve_local_view_for_join_limits(
+                        attached,
+                        &rel,
+                        PragmaSchemaScope::Main,
+                        &schema,
+                        Some(&schema),
+                    ) {
+                        cached_found = self.view_cache.get(&att_key).copied();
+                    }
+                    Ok(())
+                });
+                cached_found.map_or(1, |cached| self.apply_cached_terms(cached, outer))
             }
             None => 1,
         }
@@ -944,77 +1666,6 @@ impl<'conn> JoinTermLimits<'conn> {
                     .position(|cte| cte.name.eq_ignore_ascii_case(name))
                     .map(|index| (scope, index))
             })
-    }
-
-    /// A CTE reference: its body's terms when it is flattened (a copy per
-    /// reference, as stock's), else one term, the body a SELECT of its own.
-    fn cte_terms(&mut self, found: (usize, usize), outer: bool) -> usize {
-        if self.active.contains(&found) {
-            return 1;
-        }
-        if let Some(&cached) = self.cte_cache.get(&found) {
-            return match cached {
-                Some(terms) if !outer => terms,
-                Some(terms) => {
-                    self.most = self.most.max(terms);
-                    1
-                }
-                None => 1,
-            };
-        }
-        let (scope, index) = found;
-        let cte = self.scopes[scope][index].clone();
-        let can_flatten = cte.materialized != Some(fsqlite_ast::CteMaterialized::Materialized)
-            && flattenable(&cte.query);
-        // The body resolves in its own WITH and the ones around it.
-        let hidden = self.scopes.split_off(scope + 1);
-        let saved_cte_cache = std::mem::take(&mut self.cte_cache);
-        let mut inner_cache = HashMap::new();
-        let mut hidden_cache = HashMap::new();
-        for (key, value) in saved_cte_cache {
-            if key.0 <= scope {
-                inner_cache.insert(key, value);
-            } else {
-                hidden_cache.insert(key, value);
-            }
-        }
-        self.cte_cache = inner_cache;
-        self.active.push(found);
-        let cached = with_view_expansion_stack(|| {
-            if can_flatten {
-                let terms = self.flattened_select(&cte.query);
-                Some(terms)
-            } else {
-                self.select(&cte.query);
-                None
-            }
-        });
-        self.active.pop();
-        self.scopes.extend(hidden);
-        self.cte_cache.extend(hidden_cache);
-        self.cte_cache.insert(found, cached);
-        match cached {
-            Some(terms) if !outer => terms,
-            Some(terms) => {
-                self.most = self.most.max(terms);
-                1
-            }
-            None => 1,
-        }
-    }
-
-    /// The subqueries of `expr`, each a SELECT of its own.
-    fn expr(&mut self, expr: &Expr) {
-        if self.most > MAX_FLATTENED_FROM_TERMS {
-            return;
-        }
-        expr_contains_subquery_match(expr, &mut |subquery| {
-            let (SubqueryExprRef::Scalar(select)
-            | SubqueryExprRef::Exists(select)
-            | SubqueryExprRef::In(select)) = subquery;
-            self.select(select);
-            self.most > MAX_FLATTENED_FROM_TERMS
-        });
     }
 }
 

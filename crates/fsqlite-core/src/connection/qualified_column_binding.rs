@@ -1946,66 +1946,350 @@ fn statement_shares_a_name_across_queries(statement: &Statement) -> bool {
 }
 
 fn select_shares_a_name(select: &SelectStatement, enclosing: &mut Vec<String>) -> bool {
-    // A CTE body sees no enclosing query's items.
-    if select.with.as_ref().is_some_and(|with| {
-        with.ctes
-            .iter()
-            .any(|cte| select_shares_a_name(&cte.query, &mut Vec::new()))
-    }) {
-        return true;
+    enum ShareTask<'a> {
+        Select(&'a SelectStatement, bool),
+        Core(&'a SelectCore),
+        FromSubqueries(&'a FromClause),
+        Expr(&'a Expr),
+        RestoreEnclosing(Vec<String>),
+        TruncateEnclosing(usize),
     }
-    std::iter::once(&select.body.select)
-        .chain(select.body.compounds.iter().map(|(_, core)| core))
-        .any(|core| core_shares_a_name(core, enclosing))
-}
 
-fn core_shares_a_name(core: &SelectCore, enclosing: &mut Vec<String>) -> bool {
-    let SelectCore::Select {
-        columns,
-        from,
-        where_clause,
-        having,
-        ..
-    } = core
-    else {
+    let mut has_qualified_col = false;
+    {
+        // Fast iterative scan: `bd-cxe6r` only applies when some expression
+        // actually carries a table-qualified column reference (`t.col`).
+        enum QualItem<'a> {
+            Select(&'a SelectStatement),
+            Core(&'a SelectCore),
+            From(&'a FromClause),
+            Source(&'a TableOrSubquery),
+            Window(&'a WindowSpec),
+            Expr(&'a Expr),
+        }
+        let mut qstack = vec![QualItem::Select(select)];
+        while let Some(item) = qstack.pop() {
+            match item {
+                QualItem::Select(sel) => {
+                    if let Some(limit) = &sel.limit {
+                        if let Some(offset) = &limit.offset {
+                            qstack.push(QualItem::Expr(offset));
+                        }
+                        qstack.push(QualItem::Expr(&limit.limit));
+                    }
+                    for term in &sel.order_by {
+                        qstack.push(QualItem::Expr(&term.expr));
+                    }
+                    for (_, core) in &sel.body.compounds {
+                        qstack.push(QualItem::Core(core));
+                    }
+                    qstack.push(QualItem::Core(&sel.body.select));
+                    if let Some(with) = &sel.with {
+                        for cte in &with.ctes {
+                            qstack.push(QualItem::Select(&cte.query));
+                        }
+                    }
+                }
+                QualItem::Core(core) => match core {
+                    SelectCore::Values(rows) => {
+                        for expr in rows.iter().flatten() {
+                            qstack.push(QualItem::Expr(expr));
+                        }
+                    }
+                    SelectCore::Select {
+                        columns,
+                        from,
+                        where_clause,
+                        group_by,
+                        having,
+                        windows,
+                        ..
+                    } => {
+                        for col in columns {
+                            if let ResultColumn::Expr { expr, .. } = col {
+                                qstack.push(QualItem::Expr(expr));
+                            }
+                        }
+                        if let Some(from) = from {
+                            qstack.push(QualItem::From(from));
+                        }
+                        if let Some(w) = where_clause.as_deref() {
+                            qstack.push(QualItem::Expr(w));
+                        }
+                        for expr in group_by {
+                            qstack.push(QualItem::Expr(expr));
+                        }
+                        if let Some(h) = having.as_deref() {
+                            qstack.push(QualItem::Expr(h));
+                        }
+                        for w in windows {
+                            qstack.push(QualItem::Window(&w.spec));
+                        }
+                    }
+                },
+                QualItem::From(from) => {
+                    qstack.push(QualItem::Source(&from.source));
+                    for join in &from.joins {
+                        qstack.push(QualItem::Source(&join.table));
+                        if let Some(JoinConstraint::On(expr)) = &join.constraint {
+                            qstack.push(QualItem::Expr(expr));
+                        }
+                    }
+                }
+                QualItem::Source(source) => match source {
+                    TableOrSubquery::Table { .. } => {}
+                    TableOrSubquery::Subquery { query, .. } => qstack.push(QualItem::Select(query)),
+                    TableOrSubquery::TableFunction { args, .. } => {
+                        for arg in args {
+                            qstack.push(QualItem::Expr(arg));
+                        }
+                    }
+                    TableOrSubquery::ParenJoin(inner) => qstack.push(QualItem::From(inner)),
+                },
+                QualItem::Window(window) => {
+                    for expr in &window.partition_by {
+                        qstack.push(QualItem::Expr(expr));
+                    }
+                    for term in &window.order_by {
+                        qstack.push(QualItem::Expr(&term.expr));
+                    }
+                    if let Some(frame) = &window.frame {
+                        if let FrameBound::Preceding(e) | FrameBound::Following(e) = &frame.start {
+                            qstack.push(QualItem::Expr(e));
+                        }
+                        if let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) =
+                            &frame.end
+                        {
+                            qstack.push(QualItem::Expr(e));
+                        }
+                    }
+                }
+                QualItem::Expr(expr) => match expr {
+                    Expr::Column(col, _) if col.table.is_some() => {
+                        has_qualified_col = true;
+                        break;
+                    }
+                    Expr::Subquery(sub, _) | Expr::Exists { subquery: sub, .. } => {
+                        qstack.push(QualItem::Select(sub));
+                    }
+                    Expr::In {
+                        expr: inner, set, ..
+                    } => {
+                        qstack.push(QualItem::Expr(inner));
+                        match set {
+                            InSet::List(items) => {
+                                for it in items {
+                                    qstack.push(QualItem::Expr(it));
+                                }
+                            }
+                            InSet::Subquery(sub) => qstack.push(QualItem::Select(sub)),
+                            InSet::Table(_) => {}
+                        }
+                    }
+                    Expr::BinaryOp { left, right, .. }
+                    | Expr::JsonAccess {
+                        expr: left,
+                        path: right,
+                        ..
+                    } => {
+                        qstack.push(QualItem::Expr(left));
+                        qstack.push(QualItem::Expr(right));
+                    }
+                    Expr::UnaryOp { expr: inner, .. }
+                    | Expr::IsNull { expr: inner, .. }
+                    | Expr::Cast { expr: inner, .. }
+                    | Expr::Collate { expr: inner, .. } => qstack.push(QualItem::Expr(inner)),
+                    Expr::Between {
+                        expr: inner,
+                        low,
+                        high,
+                        ..
+                    } => {
+                        qstack.push(QualItem::Expr(inner));
+                        qstack.push(QualItem::Expr(low));
+                        qstack.push(QualItem::Expr(high));
+                    }
+                    Expr::Like {
+                        expr: inner,
+                        pattern,
+                        escape,
+                        ..
+                    } => {
+                        qstack.push(QualItem::Expr(inner));
+                        qstack.push(QualItem::Expr(pattern));
+                        if let Some(esc) = escape.as_deref() {
+                            qstack.push(QualItem::Expr(esc));
+                        }
+                    }
+                    Expr::Case {
+                        operand,
+                        whens,
+                        else_expr,
+                        ..
+                    } => {
+                        if let Some(op) = operand.as_deref() {
+                            qstack.push(QualItem::Expr(op));
+                        }
+                        for (w, t) in whens {
+                            qstack.push(QualItem::Expr(w));
+                            qstack.push(QualItem::Expr(t));
+                        }
+                        if let Some(el) = else_expr.as_deref() {
+                            qstack.push(QualItem::Expr(el));
+                        }
+                    }
+                    Expr::FunctionCall {
+                        args,
+                        order_by,
+                        filter,
+                        over,
+                        ..
+                    } => {
+                        if let FunctionArgs::List(list) = args {
+                            for arg in list {
+                                qstack.push(QualItem::Expr(arg));
+                            }
+                        }
+                        for term in order_by {
+                            qstack.push(QualItem::Expr(&term.expr));
+                        }
+                        if let Some(flt) = filter.as_deref() {
+                            qstack.push(QualItem::Expr(flt));
+                        }
+                        if let Some(win) = over {
+                            qstack.push(QualItem::Window(win));
+                        }
+                    }
+                    Expr::RowValue(values, _) => {
+                        for v in values {
+                            qstack.push(QualItem::Expr(v));
+                        }
+                    }
+                    Expr::Raise { message, .. } => {
+                        if let Some(m) = message.as_deref() {
+                            qstack.push(QualItem::Expr(m));
+                        }
+                    }
+                    Expr::Column(_, _)
+                    | Expr::Literal(_, _)
+                    | Expr::BoundOuterValue { .. }
+                    | Expr::Placeholder(_, _) => {}
+                },
+            }
+        }
+    }
+    if !has_qualified_col {
         return false;
-    };
-    let mut names = Vec::new();
-    if let Some(from) = from {
-        collect_from_names(from, &mut names);
-        if names
-            .iter()
-            .any(|(name, _)| enclosing.iter().any(|outer| outer.eq_ignore_ascii_case(name)))
-        {
-            return true;
-        }
-        // A FROM subquery sees the enclosing queries, not its siblings.
-        if from_subqueries_share_a_name(from, enclosing) {
-            return true;
+    }
+
+    let mut stack = vec![ShareTask::Select(select, false)];
+    while let Some(task) = stack.pop() {
+        match task {
+            ShareTask::RestoreEnclosing(saved) => *enclosing = saved,
+            ShareTask::TruncateEnclosing(depth) => enclosing.truncate(depth),
+            ShareTask::Select(sel, reset_enclosing) => {
+                if reset_enclosing {
+                    let saved = std::mem::take(enclosing);
+                    stack.push(ShareTask::RestoreEnclosing(saved));
+                }
+                for (_, core) in sel.body.compounds.iter().rev() {
+                    stack.push(ShareTask::Core(core));
+                }
+                stack.push(ShareTask::Core(&sel.body.select));
+                if let Some(with) = &sel.with {
+                    for cte in with.ctes.iter().rev() {
+                        stack.push(ShareTask::Select(&cte.query, true));
+                    }
+                }
+            }
+            ShareTask::Core(core) => {
+                let SelectCore::Select {
+                    columns,
+                    from,
+                    where_clause,
+                    having,
+                    ..
+                } = core
+                else {
+                    continue;
+                };
+                let mut names = Vec::new();
+                if let Some(from) = from {
+                    collect_from_names(from, &mut names);
+                    if names.iter().any(|(name, _)| {
+                        enclosing.iter().any(|outer| outer.eq_ignore_ascii_case(name))
+                    }) {
+                        return true;
+                    }
+                }
+                let depth = enclosing.len();
+                stack.push(ShareTask::TruncateEnclosing(depth));
+                if let Some(h) = having.as_deref() {
+                    stack.push(ShareTask::Expr(h));
+                }
+                if let Some(w) = where_clause.as_deref() {
+                    stack.push(ShareTask::Expr(w));
+                }
+                for column in columns.iter().rev() {
+                    if let ResultColumn::Expr { expr, .. } = column {
+                        stack.push(ShareTask::Expr(expr));
+                    }
+                }
+                // FROM subqueries see the enclosing queries, not sibling names.
+                if let Some(from) = from {
+                    let saved_after_from = names
+                        .into_iter()
+                        .map(|(name, _)| name.to_ascii_lowercase())
+                        .collect::<Vec<_>>();
+                    // Push FROM subqueries BEFORE extending `enclosing`.
+                    // Because stack is LIFO, install extended `enclosing` AFTER
+                    // FromSubqueries completes.
+                    let mut extended = enclosing.clone();
+                    extended.extend(saved_after_from);
+                    stack.push(ShareTask::RestoreEnclosing(extended));
+                    stack.push(ShareTask::FromSubqueries(from));
+                }
+            }
+            ShareTask::FromSubqueries(from) => {
+                for join in from.joins.iter().rev() {
+                    match &join.table {
+                        TableOrSubquery::Subquery { query, .. } => {
+                            stack.push(ShareTask::Select(query, false));
+                        }
+                        TableOrSubquery::ParenJoin(inner) => {
+                            stack.push(ShareTask::FromSubqueries(inner));
+                        }
+                        TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+                    }
+                }
+                match &from.source {
+                    TableOrSubquery::Subquery { query, .. } => {
+                        stack.push(ShareTask::Select(query, false));
+                    }
+                    TableOrSubquery::ParenJoin(inner) => {
+                        stack.push(ShareTask::FromSubqueries(inner));
+                    }
+                    TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+                }
+            }
+            ShareTask::Expr(expr) => {
+                let mut subqueries = Vec::new();
+                expr_contains_subquery_match(expr, &mut |subquery| {
+                    let select = match subquery {
+                        SubqueryExprRef::Scalar(select)
+                        | SubqueryExprRef::Exists(select)
+                        | SubqueryExprRef::In(select) => select,
+                    };
+                    subqueries.push(select);
+                    false
+                });
+                for sub in subqueries.into_iter().rev() {
+                    stack.push(ShareTask::Select(sub, false));
+                }
+            }
         }
     }
-    let depth = enclosing.len();
-    enclosing.extend(names.iter().map(|(name, _)| name.to_ascii_lowercase()));
-    let shares = columns.iter().any(|column| match column {
-        ResultColumn::Expr { expr, .. } => expr_shares_a_name(expr, enclosing),
-        ResultColumn::Star | ResultColumn::TableStar(_) => false,
-    }) || where_clause
-        .as_deref()
-        .into_iter()
-        .chain(having.as_deref())
-        .any(|expr| expr_shares_a_name(expr, enclosing));
-    enclosing.truncate(depth);
-    shares
-}
-
-fn from_subqueries_share_a_name(from: &FromClause, enclosing: &mut Vec<String>) -> bool {
-    std::iter::once(&from.source)
-        .chain(from.joins.iter().map(|join| &join.table))
-        .any(|source| match source {
-            TableOrSubquery::Subquery { query, .. } => select_shares_a_name(query, enclosing),
-            TableOrSubquery::ParenJoin(inner) => from_subqueries_share_a_name(inner, enclosing),
-            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => false,
-        })
+    false
 }
 
 /// Whether a subquery of `expr` shares a name with `enclosing` (the queries
@@ -2094,48 +2378,11 @@ fn with_needs_binding(with: Option<&fsqlite_ast::WithClause>) -> bool {
 }
 
 fn select_needs_binding(select: &SelectStatement) -> bool {
-    with_needs_binding(select.with.as_ref())
-        || core_needs_binding(&select.body.select)
-        || select
-            .body
-            .compounds
-            .iter()
-            .any(|(_, core)| core_needs_binding(core))
-        || select
-            .order_by
-            .iter()
-            .any(|term| expr_needs_binding(&term.expr))
-        || select.limit.as_ref().is_some_and(limit_needs_binding)
+    needs_binding_walk(NeedsBindingItem::Select(select))
 }
 
 fn limit_needs_binding(limit: &LimitClause) -> bool {
     expr_needs_binding(&limit.limit) || limit.offset.as_ref().is_some_and(expr_needs_binding)
-}
-
-fn core_needs_binding(core: &SelectCore) -> bool {
-    match core {
-        SelectCore::Values(rows) => rows.iter().flatten().any(expr_needs_binding),
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            result_columns_need_binding(columns)
-                || from
-                    .as_ref()
-                    .is_some_and(|from| from_needs_binding(from, None))
-                || where_clause.as_deref().is_some_and(expr_needs_binding)
-                || group_by.iter().any(expr_needs_binding)
-                || having.as_deref().is_some_and(expr_needs_binding)
-                || windows
-                    .iter()
-                    .any(|window| window_needs_binding(&window.spec))
-        }
-    }
 }
 
 fn result_columns_need_binding(columns: &[ResultColumn]) -> bool {
@@ -2148,8 +2395,13 @@ fn result_columns_need_binding(columns: &[ResultColumn]) -> bool {
 /// One query's FROM clause, plus an UPDATE's target when it shares the
 /// query: `(addressed-as name, database-qualified)`.
 fn from_needs_binding(from: &FromClause, target: Option<(&str, bool)>) -> bool {
-    // A shared name matters only when one of its items is qualified; without
-    // any qualified item, skip collecting the names (no allocation).
+    if from_has_shared_qualified_name(from, target) {
+        return true;
+    }
+    needs_binding_walk(NeedsBindingItem::FromParts(from))
+}
+
+fn from_has_shared_qualified_name(from: &FromClause, target: Option<(&str, bool)>) -> bool {
     let any_qualified =
         target.is_some_and(|(_, qualified)| qualified) || from_has_qualified_item(from);
     if any_qualified {
@@ -2164,22 +2416,33 @@ fn from_needs_binding(from: &FromClause, target: Option<(&str, bool)>) -> bool {
             return true;
         }
     }
-    from_parts_need_binding(from)
+    false
 }
 
 /// Whether a FROM clause names a table with a database qualifier.
 fn from_has_qualified_item(from: &FromClause) -> bool {
-    std::iter::once(&from.source)
-        .chain(from.joins.iter().map(|join| &join.table))
-        .any(|source| match source {
-            TableOrSubquery::Table { name, .. } => name.schema.is_some(),
-            TableOrSubquery::ParenJoin(inner) => from_has_qualified_item(inner),
-            TableOrSubquery::Subquery { .. } | TableOrSubquery::TableFunction { .. } => false,
-        })
+    let mut stack = vec![from];
+    while let Some(cur) = stack.pop() {
+        for source in std::iter::once(&cur.source).chain(cur.joins.iter().map(|join| &join.table)) {
+            match source {
+                TableOrSubquery::Table { name, .. } if name.schema.is_some() => return true,
+                TableOrSubquery::ParenJoin(inner) => stack.push(inner),
+                TableOrSubquery::Table { .. }
+                | TableOrSubquery::Subquery { .. }
+                | TableOrSubquery::TableFunction { .. } => {}
+            }
+        }
+    }
+    false
 }
 
 fn collect_from_names<'a>(from: &'a FromClause, names: &mut Vec<(&'a str, bool)>) {
-    for source in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table)) {
+    let mut sources = Vec::with_capacity(from.joins.len() + 1);
+    for join in from.joins.iter().rev() {
+        sources.push(&join.table);
+    }
+    sources.push(&from.source);
+    while let Some(source) = sources.pop() {
         match source {
             TableOrSubquery::Table { name, alias, .. } => {
                 names.push((
@@ -2195,111 +2458,244 @@ fn collect_from_names<'a>(from: &'a FromClause, names: &mut Vec<(&'a str, bool)>
             TableOrSubquery::TableFunction { name, alias, .. } => {
                 names.push((alias.as_deref().unwrap_or(name), false));
             }
-            TableOrSubquery::ParenJoin(inner) => collect_from_names(inner, names),
+            TableOrSubquery::ParenJoin(inner) => {
+                for join in inner.joins.iter().rev() {
+                    sources.push(&join.table);
+                }
+                sources.push(&inner.source);
+            }
         }
     }
 }
 
-/// Subqueries, ON constraints and table-function arguments of a FROM clause.
-fn from_parts_need_binding(from: &FromClause) -> bool {
-    source_parts_need_binding(&from.source)
-        || from.joins.iter().any(|join| {
-            source_parts_need_binding(&join.table)
-                || matches!(&join.constraint, Some(JoinConstraint::On(expr)) if expr_needs_binding(expr))
-        })
-}
-
-fn source_parts_need_binding(source: &TableOrSubquery) -> bool {
-    match source {
-        TableOrSubquery::Table { .. } => false,
-        TableOrSubquery::Subquery { query, .. } => select_needs_binding(query),
-        TableOrSubquery::TableFunction { args, .. } => args.iter().any(expr_needs_binding),
-        TableOrSubquery::ParenJoin(inner) => from_parts_need_binding(inner),
-    }
-}
-
-fn window_needs_binding(spec: &WindowSpec) -> bool {
-    spec.partition_by.iter().any(expr_needs_binding)
-        || spec
-            .order_by
-            .iter()
-            .any(|term| expr_needs_binding(&term.expr))
-        || spec.frame.as_ref().is_some_and(|frame| {
-            std::iter::once(&frame.start)
-                .chain(frame.end.as_ref())
-                .any(|bound| match bound {
-                    FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
-                        expr_needs_binding(expr)
-                    }
-                    FrameBound::UnboundedPreceding
-                    | FrameBound::CurrentRow
-                    | FrameBound::UnboundedFollowing => false,
-                })
-        })
+enum NeedsBindingItem<'a> {
+    Select(&'a SelectStatement),
+    Core(&'a SelectCore),
+    FromParts(&'a FromClause),
+    SourceParts(&'a TableOrSubquery),
+    Window(&'a WindowSpec),
+    Expr(&'a Expr),
 }
 
 fn expr_needs_binding(expr: &Expr) -> bool {
-    match expr {
-        Expr::Column(column, _) => column.schema.is_some(),
-        Expr::Literal(Literal::True | Literal::False, _) => true,
-        Expr::BinaryOp { left, right, .. } => expr_needs_binding(left) || expr_needs_binding(right),
-        Expr::UnaryOp { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::IsNull { expr, .. } => expr_needs_binding(expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_needs_binding(expr) || expr_needs_binding(low) || expr_needs_binding(high),
-        Expr::In { expr, set, .. } => {
-            expr_needs_binding(expr)
-                || match set {
-                    InSet::List(items) => items.iter().any(expr_needs_binding),
-                    InSet::Subquery(select) => select_needs_binding(select),
-                    InSet::Table(_) => false,
+    needs_binding_walk(NeedsBindingItem::Expr(expr))
+}
+
+fn needs_binding_walk(root: NeedsBindingItem<'_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(item) = stack.pop() {
+        match item {
+            NeedsBindingItem::Select(select) => {
+                if let Some(limit) = &select.limit {
+                    if let Some(offset) = &limit.offset {
+                        stack.push(NeedsBindingItem::Expr(offset));
+                    }
+                    stack.push(NeedsBindingItem::Expr(&limit.limit));
                 }
+                for term in select.order_by.iter().rev() {
+                    stack.push(NeedsBindingItem::Expr(&term.expr));
+                }
+                for (_, core) in select.body.compounds.iter().rev() {
+                    stack.push(NeedsBindingItem::Core(core));
+                }
+                stack.push(NeedsBindingItem::Core(&select.body.select));
+                if let Some(with) = &select.with {
+                    for cte in with.ctes.iter().rev() {
+                        stack.push(NeedsBindingItem::Select(&cte.query));
+                    }
+                }
+            }
+            NeedsBindingItem::Core(core) => match core {
+                SelectCore::Values(rows) => {
+                    for expr in rows.iter().flatten().rev() {
+                        stack.push(NeedsBindingItem::Expr(expr));
+                    }
+                }
+                SelectCore::Select {
+                    columns,
+                    from,
+                    where_clause,
+                    group_by,
+                    having,
+                    windows,
+                    ..
+                } => {
+                    if let Some(from) = from
+                        && from_has_shared_qualified_name(from, None)
+                    {
+                        return true;
+                    }
+                    for w in windows.iter().rev() {
+                        stack.push(NeedsBindingItem::Window(&w.spec));
+                    }
+                    if let Some(h) = having.as_deref() {
+                        stack.push(NeedsBindingItem::Expr(h));
+                    }
+                    for expr in group_by.iter().rev() {
+                        stack.push(NeedsBindingItem::Expr(expr));
+                    }
+                    if let Some(w) = where_clause.as_deref() {
+                        stack.push(NeedsBindingItem::Expr(w));
+                    }
+                    if let Some(from) = from {
+                        stack.push(NeedsBindingItem::FromParts(from));
+                    }
+                    for col in columns.iter().rev() {
+                        if let ResultColumn::Expr { expr, .. } = col {
+                            stack.push(NeedsBindingItem::Expr(expr));
+                        }
+                    }
+                }
+            },
+            NeedsBindingItem::FromParts(from) => {
+                for join in from.joins.iter().rev() {
+                    if let Some(JoinConstraint::On(expr)) = &join.constraint {
+                        stack.push(NeedsBindingItem::Expr(expr));
+                    }
+                    stack.push(NeedsBindingItem::SourceParts(&join.table));
+                }
+                stack.push(NeedsBindingItem::SourceParts(&from.source));
+            }
+            NeedsBindingItem::SourceParts(source) => match source {
+                TableOrSubquery::Table { .. } => {}
+                TableOrSubquery::Subquery { query, .. } => {
+                    stack.push(NeedsBindingItem::Select(query));
+                }
+                TableOrSubquery::TableFunction { args, .. } => {
+                    for arg in args.iter().rev() {
+                        stack.push(NeedsBindingItem::Expr(arg));
+                    }
+                }
+                TableOrSubquery::ParenJoin(inner) => stack.push(NeedsBindingItem::FromParts(inner)),
+            },
+            NeedsBindingItem::Window(spec) => {
+                if let Some(frame) = &spec.frame {
+                    if let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) = &frame.end {
+                        stack.push(NeedsBindingItem::Expr(e));
+                    }
+                    if let FrameBound::Preceding(e) | FrameBound::Following(e) = &frame.start {
+                        stack.push(NeedsBindingItem::Expr(e));
+                    }
+                }
+                for term in spec.order_by.iter().rev() {
+                    stack.push(NeedsBindingItem::Expr(&term.expr));
+                }
+                for expr in spec.partition_by.iter().rev() {
+                    stack.push(NeedsBindingItem::Expr(expr));
+                }
+            }
+            NeedsBindingItem::Expr(expr) => match expr {
+                Expr::Column(column, _) if column.schema.is_some() => return true,
+                Expr::Literal(Literal::True | Literal::False, _) => return true,
+                Expr::Subquery(sub, _) | Expr::Exists { subquery: sub, .. } => {
+                    stack.push(NeedsBindingItem::Select(sub));
+                }
+                Expr::In {
+                    expr: inner, set, ..
+                } => {
+                    match set {
+                        InSet::List(items) => {
+                            for item in items.iter().rev() {
+                                stack.push(NeedsBindingItem::Expr(item));
+                            }
+                        }
+                        InSet::Subquery(sub) => stack.push(NeedsBindingItem::Select(sub)),
+                        InSet::Table(_) => {}
+                    }
+                    stack.push(NeedsBindingItem::Expr(inner));
+                }
+                Expr::BinaryOp { left, right, .. }
+                | Expr::JsonAccess {
+                    expr: left,
+                    path: right,
+                    ..
+                } => {
+                    stack.push(NeedsBindingItem::Expr(right));
+                    stack.push(NeedsBindingItem::Expr(left));
+                }
+                Expr::UnaryOp { expr: inner, .. }
+                | Expr::Cast { expr: inner, .. }
+                | Expr::Collate { expr: inner, .. }
+                | Expr::IsNull { expr: inner, .. } => stack.push(NeedsBindingItem::Expr(inner)),
+                Expr::Between {
+                    expr: inner,
+                    low,
+                    high,
+                    ..
+                } => {
+                    stack.push(NeedsBindingItem::Expr(high));
+                    stack.push(NeedsBindingItem::Expr(low));
+                    stack.push(NeedsBindingItem::Expr(inner));
+                }
+                Expr::Like {
+                    expr: inner,
+                    pattern,
+                    escape,
+                    ..
+                } => {
+                    if let Some(esc) = escape.as_deref() {
+                        stack.push(NeedsBindingItem::Expr(esc));
+                    }
+                    stack.push(NeedsBindingItem::Expr(pattern));
+                    stack.push(NeedsBindingItem::Expr(inner));
+                }
+                Expr::Case {
+                    operand,
+                    whens,
+                    else_expr,
+                    ..
+                } => {
+                    if let Some(el) = else_expr.as_deref() {
+                        stack.push(NeedsBindingItem::Expr(el));
+                    }
+                    for (w, t) in whens.iter().rev() {
+                        stack.push(NeedsBindingItem::Expr(t));
+                        stack.push(NeedsBindingItem::Expr(w));
+                    }
+                    if let Some(op) = operand.as_deref() {
+                        stack.push(NeedsBindingItem::Expr(op));
+                    }
+                }
+                Expr::FunctionCall {
+                    args,
+                    order_by,
+                    filter,
+                    over,
+                    ..
+                } => {
+                    if let Some(win) = over {
+                        stack.push(NeedsBindingItem::Window(win));
+                    }
+                    if let Some(flt) = filter.as_deref() {
+                        stack.push(NeedsBindingItem::Expr(flt));
+                    }
+                    for term in order_by.iter().rev() {
+                        stack.push(NeedsBindingItem::Expr(&term.expr));
+                    }
+                    if let FunctionArgs::List(list) = args {
+                        for arg in list.iter().rev() {
+                            stack.push(NeedsBindingItem::Expr(arg));
+                        }
+                    }
+                }
+                Expr::RowValue(items, _) => {
+                    for item in items.iter().rev() {
+                        stack.push(NeedsBindingItem::Expr(item));
+                    }
+                }
+                Expr::Raise { message, .. } => {
+                    if let Some(m) = message.as_deref() {
+                        stack.push(NeedsBindingItem::Expr(m));
+                    }
+                }
+                Expr::Column(_, _)
+                | Expr::Literal(_, _)
+                | Expr::BoundOuterValue { .. }
+                | Expr::Placeholder(_, _) => {}
+            },
         }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_needs_binding(expr)
-                || expr_needs_binding(pattern)
-                || escape.as_deref().is_some_and(expr_needs_binding)
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_needs_binding)
-                || whens
-                    .iter()
-                    .any(|(when, then)| expr_needs_binding(when) || expr_needs_binding(then))
-                || else_expr.as_deref().is_some_and(expr_needs_binding)
-        }
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            select_needs_binding(subquery)
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            over,
-            ..
-        } => {
-            matches!(args, FunctionArgs::List(args) if args.iter().any(expr_needs_binding))
-                || order_by.iter().any(|term| expr_needs_binding(&term.expr))
-                || filter.as_deref().is_some_and(expr_needs_binding)
-                || over.as_ref().is_some_and(window_needs_binding)
-        }
-        Expr::JsonAccess { expr, path, .. } => expr_needs_binding(expr) || expr_needs_binding(path),
-        Expr::RowValue(items, _) => items.iter().any(expr_needs_binding),
-        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_needs_binding),
-        Expr::Literal(..) | Expr::BoundOuterValue { .. } | Expr::Placeholder(..) => false,
     }
+    false
 }
 
 #[cfg(test)]

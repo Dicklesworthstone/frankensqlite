@@ -5,6 +5,7 @@ pub mod metrics;
 pub mod namespace;
 pub mod process;
 pub mod shm;
+pub mod thread_stack;
 pub mod traits;
 #[cfg(all(feature = "native", unix))]
 pub mod unix;

@@ -1,92 +1,109 @@
-//! How much native stack the running thread has left, and a stack reserve
-//! built on that answer (GH#414, GH#507).
+//! How much native stack the running thread has left (GH#414, GH#507, GH#547).
 //!
-//! The engine asks this in two places. [`maybe_grow`] runs a statement, or
-//! one level of a view expansion, on a fresh heap-allocated stack segment once
-//! the running stack is down to a red zone, and the trigger admission guard
-//! refuses one more recursive level when the stack cannot hold it (GH#414).
-//! Both used to read the thread's stack bounds through `stacker`, which asks
-//! the C library (`pthread_getattr_np`) once per thread and caches the answer.
+//! This module measures remaining native stack without `stacker`, `psm`, or any
+//! C/assembly build step, while keeping `fsqlite-core` `#![forbid(unsafe_code)]`:
 //!
-//! For the main thread of a static musl program that answer is wrong. musl
-//! reports only the part of the main stack the kernel has mapped so far, a
-//! few hundred KiB at most, although the kernel grows the stack on demand up
-//! to the soft `RLIMIT_STACK` (8 MiB by default). glibc reads the limit instead.
-//! So a musl program running the engine on its main thread saw less than the
-//! 1 MiB statement red zone on every statement and moved each one to a new
-//! 8 MiB segment: an `mmap`, an `mprotect` and a `munmap` per SELECT. The
-//! trigger guard measured against the same too-high floor, so whether it
-//! refused a nested trigger depended on how deep the stack had been when
-//! `stacker` first asked.
+//! - On Linux main threads with a finite soft `RLIMIT_STACK`, the floor is computed
+//!   from the top of the `[stack]` mapping in `/proc/self/maps` minus the soft limit
+//!   from `/proc/self/limits`, kept clear of the mapping below by the kernel's stack
+//!   guard gap (`256 * 64 KiB`). That works identically on both glibc and static musl
+//!   binaries (GH#507).
+//! - On spawned threads (all Unix/Windows platforms) and Linux main threads with an
+//!   unlimited soft `RLIMIT_STACK`, each thread queries its exact OS stack bounds once
+//!   via [`fsqlite_vfs::thread_stack::current_thread_stack_bounds`] and caches the
+//!   `(floor, top)` pair in a `thread_local!` slot, so subsequent probes are an O(1)
+//!   address subtraction with zero syscalls and are never confused by merged anonymous
+//!   VMAs in `/proc/self/maps`.
+//! - On `wasm32` or platforms that cannot report thread stack bounds, [`remaining`]
+//!   returns `None` ("unknown, never zero"), letting explicit depth caps stand alone.
 //!
-//! On Linux this module therefore finds the main thread's floor the way glibc
-//! does: the top of the `[stack]` mapping in `/proc/self/maps` minus the soft
-//! `RLIMIT_STACK` from `/proc/self/limits`. It also keeps the floor clear of
-//! the mapping below by the kernel's stack guard gap. The two files are read
-//! once per process. The floor applies whenever the running frame lies
-//! between it and the top of that mapping. Anywhere else (a spawned thread, a
-//! heap stack segment, another platform) the C library's answer stands, and
-//! it is right there. When the limit is unlimited or `/proc` cannot be read,
-//! the C library's answer stands too: on musl that switches stacks early,
-//! which costs time but never overflows.
+//! Deep SQL queries no longer grow the native stack via `stacker`/`psm`; instead,
+//! AST cloning/equality/drop, view/CTE resolution, and nested query evaluation run
+//! over bounded explicit heap stacks and iterative loops.
 
 /// Bytes of native stack left below the running frame, or `None` when the
-/// platform cannot say: wasm32 has no queryable stack bound, and `stacker`
-/// cannot guess the bounds of every thread.
+/// platform cannot report thread stack bounds (`wasm32` or unsupported targets).
 ///
 /// `None` means unknown, never zero.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub fn remaining() -> Option<usize> {
-    #[cfg(target_os = "linux")]
-    {
-        let here = frame_address();
-        if let Some(floor) = linux::main_thread_floor_below(here) {
-            return Some(here - floor);
-        }
-    }
-    stacker::remaining_stack()
+    let here = frame_address();
+    let floor = stack_floor_below(here)?;
+    here.checked_sub(floor)
 }
 
-/// See the native version: wasm32 has no queryable stack bound.
+/// See the native version: `wasm32` has no queryable thread stack bound, so
+/// explicit depth caps bound execution instead.
 #[cfg(target_arch = "wasm32")]
 #[inline]
 pub const fn remaining() -> Option<usize> {
     None
 }
 
-/// Run `run` on the running stack when at least `red_zone` bytes of it are
-/// left, and otherwise on a fresh heap-allocated stack of `segment` bytes,
-/// whose pages are committed only as they are touched.
-///
-/// This is `stacker::maybe_grow` with the remaining stack read through
-/// [`remaining`], so a Linux main thread is measured against its real limit.
-/// As in `stacker`, an unknown remaining stack moves `run` to a new segment.
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub fn maybe_grow<R>(red_zone: usize, segment: usize, run: impl FnOnce() -> R) -> R {
-    if remaining().is_some_and(|left| left >= red_zone) {
-        run()
-    } else {
-        stacker::grow(segment, run)
-    }
-}
-
-/// wasm32 cannot switch stacks; there callers' own depth caps bound the
-/// recursion.
-#[cfg(target_arch = "wasm32")]
-#[inline]
-pub fn maybe_grow<R>(_red_zone: usize, _segment: usize, run: impl FnOnce() -> R) -> R {
-    run()
-}
-
 /// Address of a local in the running frame: the running stack pointer, give
 /// or take the frame itself.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn frame_address() -> usize {
     let marker = 0_u8;
     std::hint::black_box(&raw const marker).addr()
+}
+
+/// The address range a thread stack may occupy: from `floor` (lowest valid
+/// address) up to `top` (end of its stack).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StackRange {
+    floor: usize,
+    top: usize,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl StackRange {
+    fn holds(self, address: usize) -> bool {
+        self.floor < address && address <= self.top
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stack_floor_below(address: usize) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(floor) = linux::main_thread_floor_below(address) {
+            return Some(floor);
+        }
+    }
+    thread_stack::floor_below(address)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod thread_stack {
+    use std::cell::Cell;
+
+    use super::StackRange;
+
+    thread_local! {
+        /// Cached OS-reported stack bounds for the current thread.
+        static THREAD_STACK: Cell<Option<StackRange>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn floor_below(address: usize) -> Option<usize> {
+        THREAD_STACK.with(|slot| {
+            if let Some(range) = slot.get()
+                && range.holds(address)
+            {
+                return Some(range.floor);
+            }
+            let (floor, top) = fsqlite_vfs::thread_stack::current_thread_stack_bounds()?;
+            let range = StackRange { floor, top };
+            if !range.holds(address) {
+                return None;
+            }
+            slot.set(Some(range));
+            Some(range.floor)
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -99,7 +116,7 @@ mod linux {
     /// be determined or the limit is unlimited.
     static MAIN_STACK: OnceLock<Option<MainStack>> = OnceLock::new();
 
-    /// The main thread's real stack floor, when `address` lies on that stack.
+    /// The main thread's stack floor if `address` lies on it, else `None`.
     pub(super) fn main_thread_floor_below(address: usize) -> Option<usize> {
         let stack = MAIN_STACK.get_or_init(read_main_stack).as_ref()?;
         stack.holds(address).then_some(stack.floor)
@@ -230,7 +247,9 @@ Max core file size        0                    unlimited            bytes
 
     const LIMITS_UNLIMITED: &str = "\
 Limit                     Soft Limit           Hard Limit           Units
+Max cpu time              unlimited            unlimited            seconds
 Max stack size            unlimited            unlimited            bytes
+Max core file size        0                    unlimited            bytes
 ";
 
     #[test]
@@ -322,9 +341,8 @@ Max stack size            unlimited            unlimited            bytes
         );
     }
 
-    /// Off Linux the floor is never consulted, but `remaining` must still
-    /// answer for a spawned thread (`stacker` reads its bounds there too), and
-    /// `maybe_grow` must run its closure.
+    /// A spawned thread reports its own OS-reported stack bounds without
+    /// `stacker` or `psm`.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_spawned_thread_reports_its_own_stack() {
@@ -337,32 +355,19 @@ Max stack size            unlimited            unlimited            bytes
             .expect("spawn")
             .join()
             .expect("join");
-        let (left, c_library, ran) = std::thread::Builder::new()
+        let left = std::thread::Builder::new()
             .stack_size(4 * MIB)
-            .spawn(|| {
-                let left = super::remaining();
-                let c_library = stacker::remaining_stack();
-                let ran = super::maybe_grow(64 * 1024, MIB, || 7);
-                (left, c_library, ran)
-            })
+            .spawn(super::remaining)
             .expect("spawn")
             .join()
-            .expect("join");
-        let left = left.expect("a spawned thread's stack bounds are known");
-        let c_library = c_library.expect("the C library knows a spawned thread's stack");
+            .expect("join")
+            .expect("a spawned thread's stack bounds are known");
         // glibc may give the thread the cached stack of one that exited, up
         // to four times the size asked for: after an 8 MiB test thread ends,
-        // a 4 MiB request gets its 8 MiB stack. So the bound is the request
-        // up to four times it, and the answer must be the C library's own,
-        // not one measured from the main thread's floor.
+        // a 4 MiB request gets its 8 MiB stack.
         assert!(
             (3 * MIB..16 * MIB).contains(&left),
             "a 4 MiB thread reported {left} bytes left"
         );
-        assert!(
-            left.abs_diff(c_library) < 64 * 1024,
-            "a spawned thread reported {left} bytes left, the C library {c_library}"
-        );
-        assert_eq!(ran, 7);
     }
 }
