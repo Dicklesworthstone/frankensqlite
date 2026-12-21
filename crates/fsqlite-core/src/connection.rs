@@ -9987,6 +9987,33 @@ enum SyncExplicitCommitOutcome {
     Fallback,
 }
 
+/// What the synchronous explicit `BEGIN` did (`try_execute_begin_sync`).
+enum SyncExplicitBeginOutcome {
+    /// The transaction is open.
+    Completed,
+    /// Nothing changed: run the awaited `BEGIN`.
+    Fallback,
+    /// The pager transaction is open but the rest needs an await: the awaited
+    /// tail of `BEGIN` takes it over (`finish_bound_explicit_begin`).
+    Handoff(BoundExplicitBegin),
+}
+
+/// A concurrent `BEGIN` whose pager transaction the synchronous path opened,
+/// following sibling commits, and could not finish without an await
+/// (bd-3wop3.9): page 1 not answerable synchronously, a reload other than the
+/// schema-only one, a visibility below the connection's, or a refused session
+/// registration. Releasing the transaction would need an await too.
+struct BoundExplicitBegin {
+    begin: fsqlite_ast::BeginStatement,
+    txn: TransactionKind,
+    /// Built from the publication read before the pager transaction bound, as
+    /// `execute_begin` builds it; the awaited tail moves it to the
+    /// transaction's bound visibility.
+    snapshot: Snapshot,
+    write_gen: u64,
+    begin_setup_start: Option<Instant>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PreparedDirectSimpleInsertNumericOperand {
     Null,
@@ -18884,6 +18911,8 @@ pub struct Connection {
     #[cfg(debug_assertions)]
     sync_explicit_begin_completed: Cell<u64>,
     #[cfg(debug_assertions)]
+    sync_explicit_begin_handoffs: Cell<u64>,
+    #[cfg(debug_assertions)]
     sync_explicit_commit_completed: Cell<u64>,
     /// IMPL-28 / AG-O3: Unified fast-path gate bitfield.
     ///
@@ -20868,6 +20897,8 @@ impl Connection {
             #[cfg(debug_assertions)]
             sync_explicit_begin_completed: Cell::new(0),
             #[cfg(debug_assertions)]
+            sync_explicit_begin_handoffs: Cell::new(0),
+            #[cfg(debug_assertions)]
             sync_explicit_commit_completed: Cell::new(0),
             // IMPL-28 / AG-O3: default all bits CLOSED. Any unmigrated
             // consumer of `fast_paths_enabled()` will see `false` and fall
@@ -21719,6 +21750,8 @@ impl Connection {
             sync_direct_insert_mru_template_hits: Cell::new(0),
             #[cfg(debug_assertions)]
             sync_explicit_begin_completed: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_explicit_begin_handoffs: Cell::new(0),
             #[cfg(debug_assertions)]
             sync_explicit_commit_completed: Cell::new(0),
             // IMPL-28 / AG-O3: default all bits CLOSED. Any unmigrated
@@ -27919,6 +27952,16 @@ impl Connection {
     #[must_use]
     pub fn sync_explicit_begin_completed_count(&self) -> u64 {
         self.sync_explicit_begin_completed.get()
+    }
+
+    /// bd-3wop3.9 debug-only test hook: count of explicit `BEGIN` statements
+    /// whose synchronous path opened the pager transaction and handed it to
+    /// the awaited tail.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sync_explicit_begin_handoff_count(&self) -> u64 {
+        self.sync_explicit_begin_handoffs.get()
     }
 
     /// `bd-ih8ak` Lever 5 v10 debug-only test hook: count of explicit `COMMIT`
@@ -35752,8 +35795,13 @@ impl Connection {
     }
 
     fn concurrent_snapshot_from_publication(&self, publication: BoundPagerPublication) -> Snapshot {
+        self.concurrent_snapshot_at_publication_seq(publication.snapshot.visible_commit_seq)
+    }
+
+    /// [`Self::concurrent_snapshot_from_publication`] for a publication of
+    /// which only the visible commit sequence was read.
+    fn concurrent_snapshot_at_publication_seq(&self, publication_commit_seq: CommitSeq) -> Snapshot {
         let finalized_commit_seq = self.current_global_commit_seq();
-        let publication_commit_seq = publication.snapshot.visible_commit_seq;
         let local_visible_commit_seq = self.local_execution_visible_commit_seq();
         let requested_snapshot_commit_seq = publication_commit_seq.max(local_visible_commit_seq);
         let snapshot_commit_seq = if requested_snapshot_commit_seq > finalized_commit_seq {
@@ -38614,9 +38662,15 @@ impl Connection {
         let statement: &Statement = statement.as_ref();
         if !statement_keeps_verbatim_source(statement) {
             let outcome_future = match statement {
-                Statement::Begin(begin) if self.try_execute_begin_sync(*begin) => {
-                    return Ok(Vec::new());
-                }
+                Statement::Begin(begin) => match self.try_execute_begin_sync(*begin) {
+                    SyncExplicitBeginOutcome::Completed => return Ok(Vec::new()),
+                    SyncExplicitBeginOutcome::Handoff(bound) => {
+                        self.finish_bound_explicit_begin_future(bound)
+                    }
+                    SyncExplicitBeginOutcome::Fallback => {
+                        self.execute_statement_after_background_status(statement, None)
+                    }
+                },
                 Statement::Commit => match self.try_execute_commit_sync() {
                     SyncExplicitCommitOutcome::Completed => return Ok(Vec::new()),
                     SyncExplicitCommitOutcome::CommittedNeedsAutocheckpoint => {
@@ -39742,12 +39796,21 @@ impl Connection {
     /// without allocating boxed `execute_statement_after_background_status` +
     /// `execute_begin` futures or running a redundant `bind_pager_publication`
     /// `statx(-shm)` refresh before `try_begin_reusing_sync`. Falls back cleanly
-    /// with zero state mutation on any contention, active peer session, stale
-    /// mirror, pending cleanup, or non-concurrent mode.
-    fn try_execute_begin_sync(&self, begin: fsqlite_ast::BeginStatement) -> bool {
+    /// with zero state mutation on pending cleanup, an unbound pager
+    /// transaction (contention), row hydration, or non-concurrent mode.
+    ///
+    /// When siblings committed since this connection's last commit, or a
+    /// sibling transaction is open, the transaction follows the published
+    /// commits instead of binding the cached publication
+    /// (`try_begin_sync_following_published_commits`, bd-3wop3.9). After that
+    /// bind, a step that needs an await hands the open transaction over
+    /// (`SyncExplicitBeginOutcome::Handoff`).
+    fn try_execute_begin_sync(&self, begin: fsqlite_ast::BeginStatement) -> SyncExplicitBeginOutcome {
+        use SyncExplicitBeginOutcome as Outcome;
+
         #[cfg(test)]
         if FSQLITE_PRE_FLUSH_DISPATCH_ERROR_ONCE.with_borrow(Option::is_some) {
-            return false;
+            return Outcome::Fallback;
         }
         if self.is_encryption_locked()
             || self.in_transaction.get()
@@ -39762,9 +39825,8 @@ impl Connection {
             || self.cached_read_snapshot.borrow().is_some()
             || self.cached_write_txn.borrow().is_some()
             || self.stmt_microbatch_state.borrow().is_some()
-            || self.active_concurrent_txn_count() > 0
         {
-            return false;
+            return Outcome::Fallback;
         }
         let is_concurrent = match begin.mode {
             Some(fsqlite_ast::TransactionMode::Concurrent) => true,
@@ -39775,29 +39837,45 @@ impl Connection {
             || !self.concurrent_begin_reloads_mirror_in_its_own_txn()
             || self.should_hydrate_memdb_rows_for_explicit_begin()
         {
-            return false;
+            return Outcome::Fallback;
         }
         let write_gen = self.concurrent_write_generation.load(AtomicOrdering::Acquire);
-        let Some(publication) = self.cached_autocommit_publication("autocommit_begin") else {
-            return false;
-        };
-        let pub_seq = publication.snapshot.visible_commit_seq;
-        if *self.memdb_visible_commit_seq.borrow() != pub_seq
-            || pub_seq < self.local_execution_visible_commit_seq()
-            || self.memdb_image_epoch_moved()
-            || self.pager.published_visible_commit_seq() != pub_seq
+        // The cached-publication path is taken only while no transaction of
+        // this process is open. The follow path below binds and registers in
+        // `execute_begin`'s order, which holds beside open siblings
+        // (bd-3wop3.9 v2: the process-wide count kept every BEGIN beside an
+        // open sibling on the awaited path).
+        if self.active_concurrent_txn_count() == 0
+            && let Some(publication) = self.cached_autocommit_publication("autocommit_begin")
         {
-            return false;
+            let pub_seq = publication.snapshot.visible_commit_seq;
+            if *self.memdb_visible_commit_seq.borrow() == pub_seq
+                && pub_seq >= self.local_execution_visible_commit_seq()
+                && !self.memdb_image_epoch_moved()
+                && self.pager.published_visible_commit_seq() == pub_seq
+            {
+                let snapshot = self.concurrent_snapshot_from_publication(publication);
+                if snapshot.high == pub_seq {
+                    return self.try_begin_sync_at_cached_publication(begin, snapshot, write_gen);
+                }
+            }
         }
-        let snapshot = self.concurrent_snapshot_from_publication(publication);
-        if snapshot.high != pub_seq {
-            return false;
-        }
+        self.try_begin_sync_following_published_commits(begin, write_gen)
+    }
 
+    /// The synchronous explicit `BEGIN` when nothing was published since this
+    /// connection's mirror was last brought up to date: the session registers
+    /// at the cached publication and the pager transaction binds exactly that.
+    fn try_begin_sync_at_cached_publication(
+        &self,
+        begin: fsqlite_ast::BeginStatement,
+        snapshot: Snapshot,
+        write_gen: u64,
+    ) -> SyncExplicitBeginOutcome {
         let begin_setup_start = hot_path_profile_enabled().then(Instant::now);
         let serializable = self.pragma_state.borrow().serializable;
         let Ok(session_id) = self.register_concurrent_session(snapshot, serializable) else {
-            return false;
+            return SyncExplicitBeginOutcome::Fallback;
         };
 
         let _busy_budget_scope = self.arm_busy_budget_scope();
@@ -39827,19 +39905,118 @@ impl Connection {
                 }
                 self.clear_cached_concurrent_handle();
                 registry.remove_and_recycle(session_id);
-                return false;
+                return SyncExplicitBeginOutcome::Fallback;
             }
         };
+        self.apply_secure_delete_policy(&mut txn);
+        if self.max_page_count.get() < fsqlite_types::limits::MAX_PAGE_COUNT {
+            self.apply_max_page_count_policy(&mut txn);
+        }
+        self.install_sync_begun_concurrent_txn(begin, txn, session_id, write_gen, begin_setup_start);
+        SyncExplicitBeginOutcome::Completed
+    }
 
+    /// The synchronous explicit `BEGIN` after siblings published commits
+    /// (bd-3wop3.9). The cached publication is gone, so the order is
+    /// `execute_begin`'s: the pager transaction binds the latest publication,
+    /// following those commits; the mirror reaches its visibility with the
+    /// schema-only reload `refresh_concurrent_begin_from_open_txn` would run;
+    /// the session registers at that visibility. Before the bind nothing has
+    /// changed and a refusal falls back. After it, whatever needs an await
+    /// hands the open transaction to `finish_bound_explicit_begin`.
+    fn try_begin_sync_following_published_commits(
+        &self,
+        begin: fsqlite_ast::BeginStatement,
+        write_gen: u64,
+    ) -> SyncExplicitBeginOutcome {
+        let begin_setup_start = hot_path_profile_enabled().then(Instant::now);
+        // Read before the bind, as `execute_begin` reads its publication:
+        // the handoff's snapshot can then only be older than the transaction.
+        let prebound_commit_seq = self.pager.published_visible_commit_seq();
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let op_cx = self.op_cx_after_background_status();
+        let mut recycled = self.recycled_txn.borrow_mut().take();
+        let mut txn = match self.pager.try_begin_reusing_sync(
+            &op_cx,
+            TransactionMode::Concurrent,
+            &mut recycled,
+            SyncBeginSnapshot::Latest,
+        ) {
+            Some(Ok(txn)) => {
+                if let Some(leftover) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(leftover);
+                }
+                txn
+            }
+            Some(Err(_)) | None => {
+                if let Some(shell) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(shell);
+                }
+                return SyncExplicitBeginOutcome::Fallback;
+            }
+        };
+        self.apply_secure_delete_policy(&mut txn);
+        if self.max_page_count.get() < fsqlite_types::limits::MAX_PAGE_COUNT {
+            self.apply_max_page_count_policy(&mut txn);
+        }
+        let handoff = |txn: TransactionKind| {
+            #[cfg(debug_assertions)]
+            self.sync_explicit_begin_handoffs
+                .set(self.sync_explicit_begin_handoffs.get() + 1);
+            SyncExplicitBeginOutcome::Handoff(BoundExplicitBegin {
+                begin,
+                txn,
+                snapshot: self.concurrent_snapshot_at_publication_seq(prebound_commit_seq),
+                write_gen,
+                begin_setup_start,
+            })
+        };
+        let Some(bound_visible_commit_seq) = txn.published_visible_commit_seq_hint() else {
+            return handoff(txn);
+        };
+        if bound_visible_commit_seq < self.local_execution_visible_commit_seq() {
+            return handoff(txn);
+        }
+        if !self.skip_statement_memdb_refresh.get()
+            && (bound_visible_commit_seq > *self.memdb_visible_commit_seq.borrow()
+                || self.memdb_image_epoch_moved())
+        {
+            if !self.try_reload_memdb_schema_only_sync(&op_cx, &txn, bound_visible_commit_seq) {
+                return handoff(txn);
+            }
+            if hot_path_profile_enabled() {
+                FSQLITE_MEMDB_REFRESH_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            self.publish_committed_schema_cookie(self.schema_cookie());
+        }
+        let snapshot = Snapshot::new(
+            bound_visible_commit_seq,
+            SchemaEpoch::new((*self.schema_cookie.borrow()).into()),
+        );
+        let serializable = self.pragma_state.borrow().serializable;
+        let Ok(session_id) = self.register_concurrent_session(snapshot, serializable) else {
+            return handoff(txn);
+        };
+        self.install_sync_begun_concurrent_txn(begin, txn, session_id, write_gen, begin_setup_start);
+        SyncExplicitBeginOutcome::Completed
+    }
+
+    /// Install the concurrent transaction a synchronous explicit `BEGIN`
+    /// opened and registered: the state `execute_begin` sets after its
+    /// session registration.
+    fn install_sync_begun_concurrent_txn(
+        &self,
+        begin: fsqlite_ast::BeginStatement,
+        txn: TransactionKind,
+        session_id: u64,
+        write_gen: u64,
+        begin_setup_start: Option<Instant>,
+    ) {
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::AFTER_BACKGROUND_STATUS);
         self.retained_flush_dropped_pending_writes.set(false);
         self.deferred_fk_checks.borrow_mut().clear();
         self.concurrent_begin_write_generation.set(write_gen);
-        self.apply_secure_delete_policy(&mut txn);
-        if self.max_page_count.get() < fsqlite_types::limits::MAX_PAGE_COUNT {
-            self.apply_max_page_count_policy(&mut txn);
-        }
         self.memdb_requires_active_txn_reload.set(true);
 
         *self.active_txn.borrow_mut() = Some(txn);
@@ -39864,7 +40041,38 @@ impl Connection {
         self.sync_explicit_begin_completed
             .set(self.sync_explicit_begin_completed.get() + 1);
         record_hot_path_duration(&FSQLITE_BEGIN_SETUP_TIME_NS, begin_setup_start);
-        true
+    }
+
+    /// The awaited end of a synchronous explicit `BEGIN` that handed over its
+    /// open pager transaction (`SyncExplicitBeginOutcome::Handoff`): the same
+    /// tail `execute_begin` runs after its pager begin.
+    async fn finish_bound_explicit_begin(&self, bound: BoundExplicitBegin) -> Result<()> {
+        let BoundExplicitBegin {
+            begin,
+            txn,
+            snapshot,
+            write_gen,
+            begin_setup_start,
+        } = bound;
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let cx = self.op_cx_after_background_status();
+        self.retained_flush_dropped_pending_writes.set(false);
+        self.deferred_fk_checks.borrow_mut().clear();
+        self.concurrent_begin_write_generation.set(write_gen);
+        self.finish_begin_with_open_txn(&cx, begin, txn, Some(snapshot), false, true, begin_setup_start)
+            .await
+    }
+
+    #[inline(never)]
+    fn finish_bound_explicit_begin_future(
+        &self,
+        bound: BoundExplicitBegin,
+    ) -> FallbackStatementFuture<'_, Result<Vec<Row>>> {
+        self.with_fallback_statement(Box::pin(async move {
+            self.finish_bound_explicit_begin(bound)
+                .await
+                .map(|()| Vec::new())
+        }))
     }
 
     /// Synchronous explicit `COMMIT` fast path (`bd-ih8ak` Lever 5 v10).
@@ -41757,12 +41965,16 @@ impl Connection {
         // new transaction never inherits an abandoned one's uncommitted state.
         self.settle_pending_transaction_cleanup().await?;
         // bd-8g3g1: the same synchronous BEGIN the text `BEGIN` tries first
-        // (`execute_top_level_statement`); it refuses without changing state.
+        // (`execute_top_level_statement`); it refuses without changing state
+        // or hands its open transaction to the awaited tail (bd-3wop3.9).
         let begin = fsqlite_ast::BeginStatement { mode: None };
-        if self.try_execute_begin_sync(begin) {
-            return Ok(());
+        match self.try_execute_begin_sync(begin) {
+            SyncExplicitBeginOutcome::Completed => Ok(()),
+            SyncExplicitBeginOutcome::Handoff(bound) => {
+                self.finish_bound_explicit_begin(bound).await
+            }
+            SyncExplicitBeginOutcome::Fallback => self.execute_begin(begin).await,
         }
-        self.execute_begin(begin).await
     }
 
     /// Commit the active transaction without reparsing a `COMMIT` statement.
@@ -105051,9 +105263,9 @@ impl Connection {
         // before opening the pager txn. If a writer commits during begin, this
         // can only make the snapshot older than the pager view (safe
         // over-abort), never newer (unsafe).
-        let mut concurrent_snapshot = prebound_publication
+        let concurrent_snapshot = prebound_publication
             .map(|publication| self.concurrent_snapshot_from_publication(publication));
-        let mut txn = match self
+        let txn = match self
             .begin_pager_txn_with_busy_timeout(&self.pager, &cx, pager_mode, is_concurrent)
             .await
         {
@@ -105063,10 +105275,38 @@ impl Connection {
                 return Err(error);
             }
         };
+        self.finish_begin_with_open_txn(
+            &cx,
+            begin,
+            txn,
+            concurrent_snapshot,
+            hydrate_rows_at_begin,
+            mirror_reload_deferred,
+            begin_setup_start,
+        )
+        .await
+    }
+
+    /// The rest of `BEGIN` once its pager transaction is open: bring the
+    /// mirror to the transaction's visibility, register the concurrent
+    /// session (`concurrent_snapshot` is `Some` exactly for a concurrent
+    /// transaction) and install the transaction. Shared by `execute_begin` and
+    /// the synchronous `BEGIN`'s handoff (`finish_bound_explicit_begin`).
+    async fn finish_begin_with_open_txn(
+        &self,
+        cx: &Cx,
+        begin: fsqlite_ast::BeginStatement,
+        mut txn: TransactionKind,
+        mut concurrent_snapshot: Option<Snapshot>,
+        hydrate_rows_at_begin: bool,
+        mirror_reload_deferred: bool,
+        begin_setup_start: Option<Instant>,
+    ) -> Result<()> {
+        let is_concurrent = concurrent_snapshot.is_some();
         if let Some(snapshot) = concurrent_snapshot.as_mut()
             && let Err(error) = self
                 .refresh_concurrent_begin_from_open_txn(
-                    &cx,
+                    cx,
                     &mut txn,
                     snapshot,
                     hydrate_rows_at_begin,
@@ -105074,7 +105314,7 @@ impl Connection {
                 )
                 .await
         {
-            let _ = txn.rollback(&cx).await;
+            let _ = txn.rollback(cx).await;
             record_hot_path_duration(&FSQLITE_BEGIN_SETUP_TIME_NS, begin_setup_start);
             return Err(error);
         }
@@ -105091,7 +105331,7 @@ impl Connection {
             {
                 if let Err(error) = self
                     .reload_memdb_from_txn_with_mode(
-                        &cx,
+                        cx,
                         &mut txn,
                         bound_visible_commit_seq,
                         hydrate_rows,
@@ -105099,7 +105339,7 @@ impl Connection {
                     )
                     .await
                 {
-                    let _ = txn.rollback(&cx).await;
+                    let _ = txn.rollback(cx).await;
                     record_hot_path_duration(&FSQLITE_BEGIN_SETUP_TIME_NS, begin_setup_start);
                     return Err(error);
                 }
@@ -105134,7 +105374,7 @@ impl Connection {
             let session_id = match session_id {
                 Ok(id) => id,
                 Err(err) => {
-                    let _ = txn.rollback(&cx).await;
+                    let _ = txn.rollback(cx).await;
                     record_hot_path_duration(&FSQLITE_BEGIN_SETUP_TIME_NS, begin_setup_start);
                     return Err(err);
                 }
@@ -141837,6 +142077,130 @@ impl Connection {
         )
     }
 
+    /// Whether a mirror reload at `bound_visible_commit_seq` may take the
+    /// schema-only path of `reload_memdb_from_txn_with_mode`: the schema the
+    /// connection holds is the committed one (`schema_cookie` from page 1)
+    /// and nothing the reload carries beyond the schema is owed.
+    fn schema_only_reload_applies(
+        &self,
+        schema_cookie: u32,
+        bound_visible_commit_seq: CommitSeq,
+        hydrate_rows: bool,
+        force_full_schema_reload: bool,
+        allow_dirty_schema_only_fast_path: bool,
+    ) -> bool {
+        !force_full_schema_reload
+            && !hydrate_rows
+            && schema_cookie != 0
+            && schema_cookie == *self.schema_cookie.borrow()
+            && (!self.memdb_requires_active_txn_reload.get() || allow_dirty_schema_only_fast_path)
+            && self.pending_memdb_direct_upserts.borrow().is_empty()
+            && self.pending_local_live_vtab_preservation.borrow().is_none()
+            // A same-cookie peer commit can still change a virtual table's
+            // persisted content. If visibility advanced while any live
+            // instance exists, take the full rebuild path so the instance
+            // cannot survive with a stale in-memory index. The exact local
+            // preservation receipt above already forces this path too.
+            && (self.vtab_instances.borrow().is_empty()
+                || (bound_visible_commit_seq == *self.memdb_visible_commit_seq.borrow()
+                    && !self.memdb_image_epoch_moved()))
+    }
+
+    /// The state a schema-only mirror reload sets once any `sqlite_sequence`
+    /// refresh is done: header metadata, the visible commit sequence, and a
+    /// dirty main-db row image dropped for lazy rehydration.
+    fn finish_schema_only_reload(
+        &self,
+        header: &DatabaseHeader,
+        bound_visible_commit_seq: CommitSeq,
+        change_counter: u32,
+        mirror_row_image_is_stale: bool,
+    ) {
+        // Header metadata can change without a schema-cookie bump,
+        // including when ROLLBACK restores a prior default_cache_size.
+        // Hydrate from this transaction's already-read page 1 while
+        // preserving the connection-local runtime cache_size setting.
+        {
+            let mut pragma_state = self.pragma_state.borrow_mut();
+            pragma_state.user_version = i64::from(header.user_version.cast_signed());
+            pragma_state.application_id = i64::from(header.application_id.cast_signed());
+            pragma_state.default_cache_size = i64::from(header.default_cache_size);
+            pragma_state.auto_vacuum = header.auto_vacuum_mode().as_pragma_int();
+        }
+        // bd-#70 wedge extension: raise the finalized commit clock floor
+        // even on the schema-only fast path so plan-cache epoch lookups
+        // observe this cross-process commit.
+        self.set_memdb_visible_commit_seq_from_publication(bound_visible_commit_seq);
+        *self.change_counter.borrow_mut() = change_counter;
+        if mirror_row_image_is_stale {
+            let temp_root_boundary = self.next_temp_root_page.get();
+            self.db
+                .borrow_mut()
+                .clear_table_rows_at_or_below(temp_root_boundary);
+        }
+        self.memdb_rows_loaded.set(false);
+        self.memdb_requires_active_txn_reload.set(false);
+        self.memdb_storage_count_shortcuts_safe.set(false);
+    }
+
+    /// The schema-only reload of `reload_memdb_from_txn_with_mode` (row
+    /// hydration off, dirty mirror allowed), run without an await for the
+    /// synchronous explicit `BEGIN` (bd-3wop3.9). `false`, with nothing but
+    /// the transaction's own read cache changed, when that reload would take
+    /// another path or await: page 1 not answerable synchronously, an empty or
+    /// unreadable header, a schema change, or `sqlite_sequence` to refresh.
+    fn try_reload_memdb_schema_only_sync(
+        &self,
+        cx: &Cx,
+        txn: &TransactionKind,
+        bound_visible_commit_seq: CommitSeq,
+    ) -> bool {
+        if !self.autoincrement_tables.borrow().is_empty() {
+            return false;
+        }
+        let Some(Ok(page1)) = txn.try_get_published_or_cached_page_sync(cx, PageNumber::ONE)
+        else {
+            return false;
+        };
+        let page1_bytes = page1.as_ref();
+        if page1_bytes.len() < 100 || page1_bytes.iter().all(|&b| b == 0) {
+            return false;
+        }
+        let Ok(header) = parse_database_header_checked(page1_bytes) else {
+            return false;
+        };
+        if !header.text_encoding.is_read_supported()
+            || !self.schema_only_reload_applies(
+                header.schema_cookie,
+                bound_visible_commit_seq,
+                false,
+                self.force_full_schema_reload_once.get(),
+                true,
+            )
+        {
+            return false;
+        }
+        self.clear_prepared_indexed_equality_caches();
+        if bound_visible_commit_seq > *self.memdb_visible_commit_seq.borrow()
+            || self.memdb_image_epoch_moved()
+        {
+            self.discard_cached_vdbe_engine();
+        }
+        self.db_text_encoding.set(
+            self.pending_adopted_header_encoding
+                .get()
+                .unwrap_or(header.text_encoding),
+        );
+        let mirror_row_image_is_stale = self.memdb_requires_active_txn_reload.get();
+        self.finish_schema_only_reload(
+            &header,
+            bound_visible_commit_seq,
+            header.change_counter,
+            mirror_row_image_is_stale,
+        );
+        true
+    }
+
     #[allow(clippy::too_many_lines)]
     // Row hydration can evaluate column DEFAULTs, which re-enters statement
     // execution and can reach this reload again, so the future is boxed to break
@@ -141982,23 +142346,13 @@ impl Connection {
             // fire only on the first ever reload (after which the flag is set
             // unconditionally at the bottom of this function), which defeats
             // the purpose on long-lived connections.
-            if !force_full_schema_reload
-                && !hydrate_rows
-                && schema_cookie != 0
-                && schema_cookie == *self.schema_cookie.borrow()
-                && (!self.memdb_requires_active_txn_reload.get()
-                    || allow_dirty_schema_only_fast_path)
-                && self.pending_memdb_direct_upserts.borrow().is_empty()
-                && self.pending_local_live_vtab_preservation.borrow().is_none()
-                // A same-cookie peer commit can still change a virtual table's
-                // persisted content. If visibility advanced while any live
-                // instance exists, take the full rebuild path so the instance
-                // cannot survive with a stale in-memory index. The exact local
-                // preservation receipt above already forces this path too.
-                && (self.vtab_instances.borrow().is_empty()
-                    || (bound_visible_commit_seq == *self.memdb_visible_commit_seq.borrow()
-                        && !self.memdb_image_epoch_moved()))
-            {
+            if self.schema_only_reload_applies(
+                schema_cookie,
+                bound_visible_commit_seq,
+                hydrate_rows,
+                force_full_schema_reload,
+                allow_dirty_schema_only_fast_path,
+            ) {
                 // Autoincrement tables track their next-rowid high-water-mark in
                 // sqlite_sequence. `INSERT` on an AUTOINCREMENT column doesn't bump
                 // schema_cookie, so if we only relied on the cookie match we would
@@ -142024,31 +142378,12 @@ impl Connection {
                     let cache = self.read_sqlite_sequence_cache_in_txn(cx, txn).await?;
                     *self.sqlite_sequence_cache.borrow_mut() = cache;
                 }
-                // Header metadata can change without a schema-cookie bump,
-                // including when ROLLBACK restores a prior default_cache_size.
-                // Hydrate from this transaction's already-read page 1 while
-                // preserving the connection-local runtime cache_size setting.
-                {
-                    let mut pragma_state = self.pragma_state.borrow_mut();
-                    pragma_state.user_version = i64::from(header.user_version.cast_signed());
-                    pragma_state.application_id = i64::from(header.application_id.cast_signed());
-                    pragma_state.default_cache_size = i64::from(header.default_cache_size);
-                    pragma_state.auto_vacuum = header.auto_vacuum_mode().as_pragma_int();
-                }
-                // bd-#70 wedge extension: raise the finalized commit clock floor
-                // even on the schema-only fast path so plan-cache epoch lookups
-                // observe this cross-process commit.
-                self.set_memdb_visible_commit_seq_from_publication(bound_visible_commit_seq);
-                *self.change_counter.borrow_mut() = change_counter;
-                if mirror_row_image_is_stale {
-                    let temp_root_boundary = self.next_temp_root_page.get();
-                    self.db
-                        .borrow_mut()
-                        .clear_table_rows_at_or_below(temp_root_boundary);
-                }
-                self.memdb_rows_loaded.set(false);
-                self.memdb_requires_active_txn_reload.set(false);
-                self.memdb_storage_count_shortcuts_safe.set(false);
+                self.finish_schema_only_reload(
+                    &header,
+                    bound_visible_commit_seq,
+                    change_counter,
+                    mirror_row_image_is_stale,
+                );
                 return Ok(Some(header));
             }
             let user_version = if page1_bytes.len() >= 64 {
@@ -262338,6 +262673,181 @@ mod tests {
             assert_eq!(
                 row_values(&rows[0]),
                 vec![SqliteValue::Integer(8), SqliteValue::Integer(140)]
+            );
+        });
+    }
+
+    /// bd-3wop3.9: an explicit `BEGIN` after a sibling connection's commit
+    /// takes the synchronous path and follows that commit. The transaction
+    /// sees the sibling's row and its MVCC snapshot is the sibling's commit,
+    /// so updating the row the sibling just changed commits. A sibling's
+    /// commit after the `BEGIN` is never overwritten by the transaction's own
+    /// update of the same row. With an AUTOINCREMENT table the mirror reload
+    /// must also read `sqlite_sequence`, so the bound transaction goes to the
+    /// awaited tail, and the next rowid still follows the sibling's. A
+    /// sibling's `CREATE TABLE` reaches the transaction too.
+    #[test]
+    fn a_begin_after_a_siblings_commit_follows_it_synchronously() {
+        fn single_integer(rows: &[Row]) -> i64 {
+            match rows[0].values() {
+                [SqliteValue::Integer(value)] => *value,
+                other => panic!("expected one integer, got {other:?}"),
+            }
+        }
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("begin-follows-sibling.db");
+            let db_path = db_path.to_string_lossy().into_owned();
+            let conn = Connection::open(&db_path).await.unwrap();
+            conn.execute("PRAGMA journal_mode=WAL;").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            conn.execute("CREATE TABLE s(id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 0);").await.unwrap();
+            let sibling = Connection::open(&db_path).await.unwrap();
+            let read_v = "SELECT v FROM t WHERE id = 1;";
+
+            let sync_begins_before = conn.sync_explicit_begin_completed_count();
+            for round in 1..=8_i64 {
+                sibling
+                    .execute("UPDATE t SET v = v + 1 WHERE id = 1;")
+                    .await
+                    .unwrap();
+                conn.execute("BEGIN;").await.unwrap();
+                let seen = single_integer(&conn.query(read_v).await.unwrap());
+                assert_eq!(
+                    seen,
+                    11 * round - 10,
+                    "round {round}: the BEGIN must see the sibling's commit"
+                );
+                conn.execute("UPDATE t SET v = v + 10 WHERE id = 1;")
+                    .await
+                    .unwrap();
+                conn.execute("COMMIT;").await.unwrap_or_else(|error| {
+                    panic!("round {round}: a snapshot at the sibling's commit must commit: {error}")
+                });
+            }
+            #[cfg(debug_assertions)]
+            {
+                let sync_begins = conn.sync_explicit_begin_completed_count() - sync_begins_before;
+                assert!(
+                    sync_begins >= 6,
+                    "expected >= 6/8 BEGINs after a sibling's commit on the sync path, got \
+                     {sync_begins}"
+                );
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = sync_begins_before;
+            assert_eq!(single_integer(&sibling.query(read_v).await.unwrap()), 88);
+
+            // A sibling transaction is open across the BEGIN (v2: the
+            // process-wide open-session count no longer refuses the sync path).
+            let sync_begins_before = conn.sync_explicit_begin_completed_count();
+            for round in 1..=4_i64 {
+                sibling.execute("BEGIN;").await.unwrap();
+                sibling
+                    .execute(&format!("INSERT INTO s VALUES ({round}, {round});"))
+                    .await
+                    .unwrap();
+                conn.execute("BEGIN;").await.unwrap();
+                conn.execute("UPDATE t SET v = v + 1 WHERE id = 1;")
+                    .await
+                    .unwrap();
+                conn.execute("COMMIT;").await.unwrap();
+                sibling.execute("COMMIT;").await.unwrap();
+            }
+            #[cfg(debug_assertions)]
+            {
+                let sync_begins = conn.sync_explicit_begin_completed_count() - sync_begins_before;
+                assert!(
+                    sync_begins >= 3,
+                    "expected >= 3/4 BEGINs beside an open sibling transaction on the sync path, \
+                     got {sync_begins}"
+                );
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = sync_begins_before;
+            let rows = sibling.query("SELECT count(*), sum(v) FROM s;").await.unwrap();
+            assert_eq!(
+                row_values(&rows[0]),
+                vec![SqliteValue::Integer(4), SqliteValue::Integer(10)]
+            );
+            assert_eq!(single_integer(&sibling.query(read_v).await.unwrap()), 92);
+
+            // The sibling commits after the BEGIN: the transaction's update
+            // of the same row fails or merges, and never overwrites it.
+            conn.execute("BEGIN;").await.unwrap();
+            assert_eq!(single_integer(&conn.query(read_v).await.unwrap()), 92);
+            sibling
+                .execute("UPDATE t SET v = v + 100 WHERE id = 1;")
+                .await
+                .unwrap();
+            let committed = match conn.execute("UPDATE t SET v = v + 10 WHERE id = 1;").await {
+                Ok(_) => conn.execute("COMMIT;").await.is_ok(),
+                Err(_) => false,
+            };
+            if conn.in_transaction() {
+                conn.execute("ROLLBACK;").await.unwrap();
+            }
+            assert_eq!(
+                single_integer(&sibling.query(read_v).await.unwrap()),
+                if committed { 202 } else { 192 },
+                "committed: {committed}"
+            );
+
+            // AUTOINCREMENT: the reload owes a sqlite_sequence read.
+            conn.execute("CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER);")
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO a(v) VALUES (0);").await.unwrap();
+            sibling.query("SELECT count(*) FROM a;").await.unwrap();
+            let handoffs_before = conn.sync_explicit_begin_handoff_count();
+            for round in 1..=4_i64 {
+                // The sibling's row is gone again, so only sqlite_sequence
+                // remembers its id; AUTOINCREMENT must not hand it out twice.
+                sibling.execute("INSERT INTO a(v) VALUES (1);").await.unwrap();
+                sibling
+                    .execute("DELETE FROM a WHERE v = 1;")
+                    .await
+                    .unwrap();
+                conn.execute("BEGIN;").await.unwrap();
+                conn.execute("INSERT INTO a(v) VALUES (2);").await.unwrap();
+                let id = single_integer(&conn.query("SELECT max(id) FROM a;").await.unwrap());
+                assert_eq!(id, 2 * round + 1, "round {round}: the rowid follows the sibling's");
+                conn.execute("COMMIT;").await.unwrap();
+            }
+            #[cfg(debug_assertions)]
+            {
+                let handoffs = conn.sync_explicit_begin_handoff_count() - handoffs_before;
+                assert!(
+                    handoffs >= 3,
+                    "expected >= 3/4 BEGINs after a sibling's AUTOINCREMENT insert to hand off, \
+                     got {handoffs}"
+                );
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = handoffs_before;
+            let rows = sibling.query("SELECT count(*), max(id) FROM a;").await.unwrap();
+            assert_eq!(
+                row_values(&rows[0]),
+                vec![SqliteValue::Integer(5), SqliteValue::Integer(9)]
+            );
+
+            // A sibling's CREATE TABLE.
+            sibling
+                .execute("CREATE TABLE u(id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            sibling.execute("INSERT INTO u VALUES (1, 5);").await.unwrap();
+            conn.execute("BEGIN;").await.unwrap();
+            conn.execute("INSERT INTO u VALUES (2, 7);").await.unwrap();
+            conn.execute("COMMIT;").await.unwrap();
+            assert_eq!(
+                single_integer(&sibling.query("SELECT sum(v) FROM u;").await.unwrap()),
+                12
             );
         });
     }
