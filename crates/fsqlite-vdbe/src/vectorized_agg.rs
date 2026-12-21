@@ -75,6 +75,7 @@ struct Accumulator {
     min_f64: Option<f64>,
     max_f64: Option<f64>,
     is_float: bool,
+    sum_overflowed: bool,
 }
 
 impl Accumulator {
@@ -90,12 +91,19 @@ impl Accumulator {
             min_f64: None,
             max_f64: None,
             is_float: false,
+            sum_overflowed: false,
         }
     }
 
     fn update_i64(&mut self, val: i64) {
         self.count += 1;
-        self.sum_i64 = self.sum_i64.wrapping_add(val);
+        match self.sum_i64.checked_add(val) {
+            Some(next) => self.sum_i64 = next,
+            None => {
+                self.sum_overflowed = true;
+                self.sum_i64 = self.sum_i64.wrapping_add(val);
+            }
+        }
         kbn_step(&mut self.sum_f64, &mut self.sum_err, val as f64);
         self.min_i64 = Some(self.min_i64.map_or(val, |m| m.min(val)));
         self.max_i64 = Some(self.max_i64.map_or(val, |m| m.max(val)));
@@ -612,6 +620,9 @@ fn build_int_agg_column(
     let mut validity_bytes = vec![0_u8; num_groups.div_ceil(8)];
 
     for (group_idx, accs) in all_accumulators.iter().enumerate() {
+        if spec.op == AggregateOp::Sum && accs[agg_idx].sum_overflowed {
+            return Err("integer overflow".to_owned());
+        }
         match accs[agg_idx].finalize_i64() {
             Some(v) => {
                 values.push(v);

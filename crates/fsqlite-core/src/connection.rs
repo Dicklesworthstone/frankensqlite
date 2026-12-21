@@ -310,7 +310,14 @@ use fsqlite_vdbe::temp_store::{
     TempFileBackend, TempFileHandle, TempStoreMode, TempStoreRuntime, TempStoreStats,
     TempStoreStatsSnapshot, map_io_error_for_temp_store,
 };
+use fsqlite_vdbe::vectorized_agg::AggregateOp as VectorizedAggregateOp;
 use fsqlite_vdbe::{ProgramBuilder, SchemaEvaluationContext, VdbeProgram};
+use crate::vectorized_bridge::{
+    ExecutionRoutePolicy, ExecutionRouteReport, ExecutionRouteScope, VectorizedAggOutput,
+    VectorizedOutcome, active_route_depth, current_route_cx, current_route_policy,
+    record_physical_operator, record_planner_activity, record_route_fallback,
+    try_vectorized_hash_aggregate, try_vectorized_hash_join, try_vectorized_sort_rows,
+};
 #[cfg(all(feature = "native", target_os = "linux"))]
 use fsqlite_vfs::IoUringVfs;
 #[cfg(all(feature = "native", unix))]
@@ -8920,6 +8927,33 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
             "aborts_other",
         ];
     }
+    if full_name_is("fsqlite.vectorized_execution") || full_name_is("vectorized_execution") {
+        return &["vectorized_execution"];
+    }
+    if full_name_is("fsqlite.operator_memory_limit_bytes")
+        || full_name_is("operator_memory_limit_bytes")
+    {
+        return &["operator_memory_limit_bytes"];
+    }
+    if full_name_is("fsqlite.operator_spill_enabled") || full_name_is("operator_spill_enabled") {
+        return &["operator_spill_enabled"];
+    }
+    if full_name_is("fsqlite.execution_route") || full_name_is("execution_route") {
+        return &[
+            "statement_kind",
+            "planner_used",
+            "physical_operator",
+            "vectorized_operators",
+            "vectorized_rows_processed",
+            "fallback_reason",
+            "spilled_runs",
+            "spilled_bytes",
+            "planning_ns",
+            "conversion_ns",
+            "execution_ns",
+            "peak_operator_bytes",
+        ];
+    }
     if full_name_is("fsqlite.ssi_e_process_alpha") || full_name_is("ssi_e_process_alpha") {
         return &["ssi_e_process_alpha"];
     }
@@ -9718,6 +9752,11 @@ pub struct Row {
 }
 
 impl Row {
+    /// Construct a row from owned SQLite values (crate-internal).
+    pub(crate) const fn from_values(values: Vec<SqliteValue>) -> Self {
+        Self { values }
+    }
+
     /// Returns all values in this row.
     pub fn values(&self) -> &[SqliteValue] {
         &self.values
@@ -18568,6 +18607,15 @@ pub struct Connection {
     /// Per-connection counters for commit-time safe merge ladder execution
     /// (`PRAGMA fsqlite.write_merge_stats`).
     write_merge_stats: RefCell<WriteMergeStats>,
+    /// Execution-route and vectorized-operator policy (`PRAGMA
+    /// fsqlite.vectorized_execution`, `operator_memory_limit_bytes`,
+    /// `operator_spill_enabled`).
+    execution_route_policy: Cell<ExecutionRoutePolicy>,
+    /// Inspectable route report for the most recently executed SQL statement
+    /// (`PRAGMA fsqlite.execution_route`, [`Self::last_execution_route`]).
+    last_execution_route: RefCell<Option<ExecutionRouteReport>>,
+    /// Bounded per-connection history of executed statement route reports.
+    execution_route_history: RefCell<Vec<ExecutionRouteReport>>,
     /// Has the LAB_UNSAFE startup warning been emitted on this
     /// connection yet? We warn exactly once per activation.
     write_merge_lab_unsafe_warned: Cell<bool>,
@@ -21232,6 +21280,9 @@ impl Connection {
             write_merge_mode: Cell::new(WriteMergeMode::Safe),
             write_merge_max_intents: Cell::new(ConcurrentHandle::DEFAULT_INTENT_BUDGET),
             write_merge_stats: RefCell::new(WriteMergeStats::default()),
+            execution_route_policy: Cell::new(ExecutionRoutePolicy::default()),
+            last_execution_route: RefCell::new(None),
+            execution_route_history: RefCell::new(Vec::new()),
             write_merge_lab_unsafe_warned: Cell::new(false),
             fused_lane_tracing_suppression_warned: Cell::new(false),
             ssi_e_process_gate: RefCell::new(SsiEProcessGate::new(SsiEProcessConfig::default())),
@@ -22431,6 +22482,9 @@ impl Connection {
             write_merge_mode: Cell::new(WriteMergeMode::Safe),
             write_merge_max_intents: Cell::new(ConcurrentHandle::DEFAULT_INTENT_BUDGET),
             write_merge_stats: RefCell::new(WriteMergeStats::default()),
+            execution_route_policy: Cell::new(ExecutionRoutePolicy::default()),
+            last_execution_route: RefCell::new(None),
+            execution_route_history: RefCell::new(Vec::new()),
             write_merge_lab_unsafe_warned: Cell::new(false),
             fused_lane_tracing_suppression_warned: Cell::new(false),
             ssi_e_process_gate: RefCell::new(SsiEProcessGate::new(SsiEProcessConfig::default())),
@@ -34495,8 +34549,7 @@ impl Connection {
 
     #[must_use]
     fn prefer_memdb_hash_join_dispatch(&self, select: &SelectStatement) -> bool {
-        self.pager.is_memory()
-            && !self.time_travel_active.get()
+        let eligible = !self.time_travel_active.get()
             && !*self.reject_mem_fallback_strict.borrow()
             && join_prefers_memdb_hash_dispatch(select)
             // bd-8c68u: the hash join reads both tables in full; a VDBE join
@@ -34504,7 +34557,20 @@ impl Connection {
             // handful (a trigger guard's join probe runs once per row).
             && !join_select_seeks_outer_table(select, &self.schema.borrow())
             // bd-9gl3w: a LIMIT join the VDBE runs stops after its last row.
-            && select.limit.is_none()
+            && select.limit.is_none();
+        if !eligible {
+            return false;
+        }
+        if self.pager.is_memory() {
+            return true;
+        }
+        if self.can_execute_join_select_on_real_backend(select) {
+            if self.execution_route_policy.get().vectorized_enabled {
+                return true;
+            }
+            record_route_fallback("scalar_vdbe_join", "vectorized_disabled");
+        }
+        false
     }
 
     /// A join lookup can be type-compatible and still require xFilter.
@@ -34541,10 +34607,22 @@ impl Connection {
 
     #[must_use]
     fn prefer_memdb_hash_grouped_join_dispatch(&self, select: &SelectStatement) -> bool {
-        self.pager.is_memory()
-            && !self.time_travel_active.get()
+        let eligible = !self.time_travel_active.get()
             && !*self.reject_mem_fallback_strict.borrow()
-            && self.select_grouped_inner_join_count_sum_is_vdbe_eligible(select)
+            && self.select_grouped_inner_join_count_sum_is_vdbe_eligible(select);
+        if !eligible {
+            return false;
+        }
+        if self.pager.is_memory() {
+            return true;
+        }
+        if self.can_execute_join_select_on_real_backend(select) {
+            if self.execution_route_policy.get().vectorized_enabled {
+                return true;
+            }
+            record_route_fallback("scalar_vdbe_join", "vectorized_disabled");
+        }
+        false
     }
 
     /// Returns the kind of pager backend in use (e.g. "memory", "iouring", "unix", or "custom").
@@ -56260,6 +56338,55 @@ impl Connection {
         precompiled: Option<&VdbeProgram>,
         derived_storage_log_select: Option<&SelectStatement>,
     ) -> Result<Vec<Row>> {
+        let is_route_inspect_pragma = matches!(
+            statement,
+            Statement::Pragma(p)
+                if p.name.name.eq_ignore_ascii_case("execution_route")
+                    || (p
+                        .name
+                        .schema
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("fsqlite"))
+                        && p.name.name.eq_ignore_ascii_case("execution_route"))
+        );
+        let route_scope = (!is_route_inspect_pragma).then(|| {
+            ExecutionRouteScope::enter(
+                classify_statement_route_kind(statement),
+                self.execution_route_policy.get(),
+                Some(cx.clone()),
+            )
+        });
+        let outcome = self
+            .execute_statement_dispatch_with_fk_scope_inner(
+                cx,
+                statement,
+                params,
+                precompiled,
+                derived_storage_log_select,
+            )
+            .await;
+        if let Some(scope) = route_scope {
+            let report = scope.finish();
+            if active_route_depth() == 0 {
+                *self.last_execution_route.borrow_mut() = Some(report.clone());
+                let mut history = self.execution_route_history.borrow_mut();
+                if history.len() >= 1024 {
+                    history.remove(0);
+                }
+                history.push(report);
+            }
+        }
+        outcome
+    }
+
+    async fn execute_statement_dispatch_with_fk_scope_inner(
+        &self,
+        cx: &Cx,
+        statement: &Statement,
+        params: Option<&[SqliteValue]>,
+        precompiled: Option<&VdbeProgram>,
+        derived_storage_log_select: Option<&SelectStatement>,
+    ) -> Result<Vec<Row>> {
         // Reject any mutating statement if the database's text encoding is not
         // write-supported (fail closed rather than serializing mismatched TEXT
         // bytes). Every statement — including trigger/cascade recursion —
@@ -57085,6 +57212,37 @@ impl Connection {
                     // after deduplication, never before.
                     if distinct {
                         bound.limit = None;
+                    }
+                    if self.execution_route_policy.get().vectorized_enabled {
+                        let mut vec_bound = bound.clone();
+                        vec_bound.limit = None;
+                        let vec_window = if distinct {
+                            None
+                        } else {
+                            compound_arm_output_window(resolved_limit, arm_offset)
+                        };
+                        if let Some((mut rows, offset_left)) = boxed_future(|| {
+                            self.try_execute_vectorized_single_table_group_by(
+                                &vec_bound,
+                                None,
+                                vec_window,
+                            )
+                        })
+                        .await?
+                        {
+                            if distinct {
+                                dedup_rows_collated(
+                                    &mut rows,
+                                    &distinct_collations,
+                                    &distinct_coll_snap,
+                                );
+                                apply_resolved_expression_limit(&mut rows, resolved_limit);
+                            }
+                            self.record_compound_arm_offset_left(arm_offset, offset_left);
+                            return Ok(rows);
+                        }
+                    } else {
+                        record_route_fallback("scalar_aggregate", "vectorized_disabled");
                     }
                     let substrate_rows = boxed_future(|| {
                         self.try_execute_group_by_storage_substrate(
@@ -114442,6 +114600,75 @@ impl Connection {
                     ],
                 }])
             }
+            "fsqlite.vectorized_execution" | "vectorized_execution" => {
+                if let Some(ref val) = pragma.value {
+                    let enabled = parse_pragma_bool(val)?;
+                    self.set_vectorized_execution(enabled);
+                }
+                let label = if self.vectorized_execution() { "ON" } else { "OFF" };
+                Ok(vec![Row {
+                    values: vec![SqliteValue::Text(label.to_owned().into())],
+                }])
+            }
+            "fsqlite.operator_memory_limit_bytes" | "operator_memory_limit_bytes" => {
+                if let Some(ref val) = pragma.value {
+                    let limit = parse_pragma_nonnegative_usize(
+                        val,
+                        "fsqlite.operator_memory_limit_bytes",
+                    )?;
+                    self.set_operator_memory_limit_bytes(limit);
+                }
+                let limit = i64::try_from(self.operator_memory_limit_bytes()).unwrap_or(i64::MAX);
+                Ok(vec![Row {
+                    values: vec![SqliteValue::Integer(limit)],
+                }])
+            }
+            "fsqlite.operator_spill_enabled" | "operator_spill_enabled" => {
+                if let Some(ref val) = pragma.value {
+                    let enabled = parse_pragma_bool(val)?;
+                    self.set_operator_spill_enabled(enabled);
+                }
+                let label = if self.operator_spill_enabled() { "ON" } else { "OFF" };
+                Ok(vec![Row {
+                    values: vec![SqliteValue::Text(label.to_owned().into())],
+                }])
+            }
+            "fsqlite.execution_route" | "execution_route" => {
+                let Some(report) = self.last_execution_route() else {
+                    return Ok(Vec::new());
+                };
+                let vec_ops = report.vectorized_operators.join(",");
+                Ok(vec![Row {
+                    values: vec![
+                        SqliteValue::Text(report.statement_kind.into()),
+                        SqliteValue::Integer(i64::from(report.planner_used)),
+                        SqliteValue::Text(report.physical_operator.into()),
+                        SqliteValue::Text(vec_ops.into()),
+                        SqliteValue::Integer(
+                            i64::try_from(report.vectorized_rows_processed).unwrap_or(i64::MAX),
+                        ),
+                        report
+                            .fallback_reason
+                            .map_or(SqliteValue::Null, |r| SqliteValue::Text(r.into())),
+                        SqliteValue::Integer(
+                            i64::try_from(report.spilled_runs).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(
+                            i64::try_from(report.spilled_bytes).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(i64::try_from(report.planning_ns).unwrap_or(i64::MAX)),
+                        SqliteValue::Integer(
+                            i64::try_from(report.conversion_ns).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(
+                            i64::try_from(report.execution_ns).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(
+                            i64::try_from(report.peak_operator_bytes).unwrap_or(i64::MAX),
+                        ),
+                    ],
+                }])
+            }
             // ── SSI e-process Type-I error bound (spec §5.10) ────────────
             // Controls the `α` in the `1/α` rejection threshold of the
             // anytime-valid e-process that gates SSI skipping. Smaller
@@ -117714,6 +117941,355 @@ impl Connection {
         *self.write_merge_stats.borrow_mut() = WriteMergeStats::default();
     }
 
+    /// Enable or disable live vectorized physical operator execution
+    /// (`PRAGMA fsqlite.vectorized_execution`).
+    pub fn set_vectorized_execution(&self, enabled: bool) {
+        let mut policy = self.execution_route_policy.get();
+        policy.vectorized_enabled = enabled;
+        self.execution_route_policy.set(policy);
+    }
+
+    /// Returns whether live vectorized physical operators are enabled.
+    #[must_use]
+    pub fn vectorized_execution(&self) -> bool {
+        self.execution_route_policy.get().vectorized_enabled
+    }
+
+    /// Configure the per-operator memory limit in bytes (`0` = unbounded;
+    /// `PRAGMA fsqlite.operator_memory_limit_bytes`).
+    pub fn set_operator_memory_limit_bytes(&self, limit_bytes: usize) {
+        let mut policy = self.execution_route_policy.get();
+        policy.operator_memory_limit_bytes = limit_bytes;
+        self.execution_route_policy.set(policy);
+    }
+
+    /// Returns the configured per-operator memory limit in bytes (`0` = unbounded).
+    #[must_use]
+    pub fn operator_memory_limit_bytes(&self) -> usize {
+        self.execution_route_policy.get().operator_memory_limit_bytes
+    }
+
+    /// Configure whether operators spill to temporary storage when exceeding
+    /// `operator_memory_limit_bytes` (otherwise failing with `OutOfMemory`).
+    pub fn set_operator_spill_enabled(&self, enabled: bool) {
+        let mut policy = self.execution_route_policy.get();
+        policy.operator_spill_enabled = enabled;
+        self.execution_route_policy.set(policy);
+    }
+
+    /// Returns whether external operator spill is enabled when a memory limit is hit.
+    #[must_use]
+    pub fn operator_spill_enabled(&self) -> bool {
+        self.execution_route_policy.get().operator_spill_enabled
+    }
+
+    /// Returns the inspectable execution-route report for the most recently
+    /// executed SQL statement (`PRAGMA fsqlite.execution_route`).
+    #[must_use]
+    pub fn last_execution_route(&self) -> Option<ExecutionRouteReport> {
+        self.last_execution_route.borrow().clone()
+    }
+
+    /// Returns the bounded history of inspectable statement execution-route reports.
+    #[must_use]
+    pub fn execution_route_history(&self) -> Vec<ExecutionRouteReport> {
+        self.execution_route_history.borrow().clone()
+    }
+
+    /// Clears the recorded execution-route history on this connection.
+    pub fn clear_execution_route_history(&self) {
+        *self.last_execution_route.borrow_mut() = None;
+        self.execution_route_history.borrow_mut().clear();
+    }
+
+    /// Attempt to execute an eligible single-table `GROUP BY` query by scanning
+    /// live rows from the pager/VDBE storage stack and running the real
+    /// `fsqlite_vdbe::vectorized_agg::aggregate_batch_hash` operator.
+    ///
+    /// Returns `Ok(None)` without touching `MemDatabase` whenever the query
+    /// shape requires `HAVING`, custom UDFs, non-BINARY grouping, complex
+    /// expressions, or mixed column storage classes so the caller falls through
+    /// to the exact compatibility path.
+    async fn try_execute_vectorized_single_table_group_by(
+        &self,
+        select: &SelectStatement,
+        params: Option<&[SqliteValue]>,
+        output_window: Option<ResolvedExpressionLimit>,
+    ) -> Result<Option<(Vec<Row>, usize)>> {
+        if !select.body.compounds.is_empty()
+            || self.scalar_function_overridden.get()
+            || self.custom_aggregate_registered.get()
+            || !lock_unpoisoned(self.collation_registry.as_ref())
+                .uses_builtin_implementation("BINARY")
+        {
+            return Ok(None);
+        }
+        let SelectCore::Select {
+            columns,
+            from: Some(from),
+            group_by: group_by_exprs,
+            having,
+            windows,
+            ..
+        } = &select.body.select
+        else {
+            return Ok(None);
+        };
+        if !windows.is_empty() || !from.joins.is_empty() || having.is_some() {
+            if having.is_some() {
+                record_route_fallback("scalar_aggregate", "having_clause");
+            }
+            return Ok(None);
+        }
+        let TableOrSubquery::Table { name, alias, .. } = &from.source else {
+            return Ok(None);
+        };
+        let table_schema = {
+            let schema = self.schema.borrow();
+            match schema
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&name.name))
+                .cloned()
+            {
+                Some(t) => t,
+                None => return Ok(None),
+            }
+        };
+        if self.has_live_vtab_instance(&table_schema.name) {
+            return Ok(None);
+        }
+
+        let effective_label = alias.as_deref().unwrap_or(&name.name);
+        let col_map: Vec<(String, String, bool)> = table_schema
+            .columns
+            .iter()
+            .map(|c| (effective_label.to_owned(), c.name.clone(), false))
+            .collect();
+        let rowid_alias_col_idx = if table_schema.without_rowid {
+            None
+        } else {
+            table_schema.columns.iter().position(|c| c.is_ipk)
+        };
+        let rowid_real_col = rowid_alias_col_idx.map(|i| table_schema.columns[i].name.clone());
+
+        let expanded_columns: Vec<ResultColumn> = columns
+            .iter()
+            .flat_map(|col| match col {
+                ResultColumn::Star => table_schema
+                    .columns
+                    .iter()
+                    .map(|c| ResultColumn::Expr {
+                        expr: Expr::Column(
+                            ColumnRef::qualified(effective_label, c.name.clone()),
+                            Span::new(0, 0),
+                        ),
+                        alias: None,
+                    })
+                    .collect::<Vec<_>>(),
+                ResultColumn::TableStar(tbl)
+                    if tbl.name.eq_ignore_ascii_case(effective_label)
+                        || tbl.name.eq_ignore_ascii_case(&table_schema.name) =>
+                {
+                    table_schema
+                        .columns
+                        .iter()
+                        .map(|c| ResultColumn::Expr {
+                            expr: Expr::Column(
+                                ColumnRef::qualified(effective_label, c.name.clone()),
+                                Span::new(0, 0),
+                            ),
+                            alias: None,
+                        })
+                        .collect::<Vec<_>>()
+                }
+                other => vec![other.clone()],
+            })
+            .collect();
+
+        // Ensure every ORDER BY term resolves cleanly inside expanded_columns.
+        if select
+            .order_by
+            .iter()
+            .any(|term| resolve_order_term_idx_for_table(&term.expr, &expanded_columns, effective_label).is_none())
+        {
+            record_route_fallback("scalar_aggregate", "hidden_order_by_expr");
+            return Ok(None);
+        }
+
+        let mut group_by_rewritten = group_by_exprs.clone();
+        if let Some(real_col) = &rowid_real_col {
+            for expr in &mut group_by_rewritten {
+                rewrite_rowid_aliases_in_expr(expr, &table_schema, real_col);
+            }
+        }
+        resolve_group_by_aliases(&mut group_by_rewritten, &expanded_columns, &col_map);
+        if group_by_rewritten.iter().any(expr_has_any_subquery) {
+            return Ok(None);
+        }
+
+        let group_collations: Vec<Option<String>> = group_by_rewritten
+            .iter()
+            .map(|expr| expr_effective_collation_for_table(expr, &table_schema))
+            .collect();
+        if group_collations
+            .iter()
+            .any(|c| c.as_deref().is_some_and(|n| !n.eq_ignore_ascii_case("BINARY")))
+        {
+            record_route_fallback("scalar_aggregate", "non_binary_group_collation");
+            return Ok(None);
+        }
+
+        let mut result_descriptors = Vec::with_capacity(expanded_columns.len());
+        for col in &expanded_columns {
+            match col {
+                ResultColumn::Expr {
+                    expr:
+                        Expr::FunctionCall {
+                            name: fn_name,
+                            args,
+                            distinct,
+                            order_by: agg_order_by,
+                            filter,
+                            over: None,
+                            ..
+                        },
+                    ..
+                } if matches!(
+                    fn_name.to_ascii_lowercase().as_str(),
+                    "count" | "sum" | "avg" | "min" | "max" | "total"
+                ) => {
+                    let func = fn_name.to_ascii_lowercase();
+                    if *distinct || filter.is_some() || !agg_order_by.is_empty() {
+                        record_route_fallback("scalar_aggregate", "aggregate_modifier_unsupported");
+                        return Ok(None);
+                    }
+                    let (arg_col, agg_collation) = match args {
+                        FunctionArgs::Star => (None, None),
+                        FunctionArgs::List(exprs) if exprs.is_empty() => (None, None),
+                        FunctionArgs::List(exprs) if exprs.len() == 1 => {
+                            let mut e = exprs[0].clone();
+                            if let Some(real_col) = &rowid_real_col {
+                                rewrite_rowid_aliases_in_expr(&mut e, &table_schema, real_col);
+                            }
+                            let Some(col_name) = expr_col_name(&e) else {
+                                record_route_fallback("scalar_aggregate", "complex_aggregate_arg");
+                                return Ok(None);
+                            };
+                            let Some(idx) = table_schema.column_index(col_name) else {
+                                return Ok(None);
+                            };
+                            let coll = expr_effective_collation_for_table(&e, &table_schema);
+                            (Some(idx), coll)
+                        }
+                        _ => return Ok(None),
+                    };
+                    result_descriptors.push(GroupByColumn::Agg {
+                        name: func,
+                        application_args: None,
+                        arg_col,
+                        arg_expr: None,
+                        distinct: false,
+                        separator: None,
+                        separator_expr: None,
+                        filter: None,
+                        collation: agg_collation,
+                        order_by: Vec::new(),
+                    });
+                }
+                ResultColumn::Expr { expr, .. } => {
+                    let mut e = expr.clone();
+                    if let Some(real_col) = &rowid_real_col {
+                        rewrite_rowid_aliases_in_expr(&mut e, &table_schema, real_col);
+                    }
+                    result_descriptors.push(GroupByColumn::Plain(Box::new(e)));
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        let Some((group_cols, outputs, trailing_key_count)) = try_plan_vectorized_group_by(
+            &group_by_rewritten,
+            &group_collations,
+            &result_descriptors,
+            None,
+            &col_map,
+            None,
+        ) else {
+            return Ok(None);
+        };
+
+        // Scan live table rows through the real VDBE/pager pipeline (no MemDB mirror).
+        let raw_select = build_raw_scan_select(select);
+        if select_needs_short_circuit_fallback(self, &raw_select) {
+            return Ok(None);
+        }
+        let program = self.compile_table_select(&raw_select).await?;
+        let (raw_rows, _, _) = self.execute_table_program(&program, params, false).await?;
+
+        let policy = self.execution_route_policy.get();
+        let agg_cx = current_route_cx();
+        let mut result = match try_vectorized_hash_aggregate(
+            agg_cx.as_ref().or(Some(&self.root_cx)),
+            &raw_rows,
+            &group_cols,
+            &outputs,
+            policy,
+        )? {
+            VectorizedOutcome::Executed(rows) => rows,
+            VectorizedOutcome::Fallback(_) => return Ok(None),
+        };
+
+        let result_col_collations: Vec<Option<String>> = expanded_columns
+            .iter()
+            .map(|col| match col {
+                ResultColumn::Expr { expr, .. } => {
+                    expr_effective_collation_for_table(expr, &table_schema)
+                }
+                ResultColumn::Star | ResultColumn::TableStar(_) => None,
+            })
+            .collect();
+
+        if select.order_by.is_empty() && !group_cols.is_empty() {
+            // Deterministic SQLite GROUP BY key order via vectorized_sort.
+            let key_sort_terms: Vec<(usize, bool, NullsOrder, Option<String>)> = (0..group_cols.len())
+                .map(|g_pos| {
+                    let out_idx = outputs
+                        .iter()
+                        .position(|o| matches!(o, VectorizedAggOutput::GroupKey(p) if *p == g_pos))
+                        .expect("group key present in vectorized output");
+                    (out_idx, false, NullsOrder::First, None)
+                })
+                .collect();
+            let _ = try_vectorized_sort_rows(
+                agg_cx.as_ref().or(Some(&self.root_cx)),
+                &mut result,
+                &key_sort_terms,
+                policy,
+            )?;
+        }
+        if trailing_key_count > 0 {
+            let keep = expanded_columns.len();
+            for row in &mut result {
+                row.values.truncate(keep);
+            }
+        }
+        if !select.order_by.is_empty() {
+            sort_rows_by_order_terms_with_table(
+                &mut result,
+                &select.order_by,
+                &expanded_columns,
+                &result_col_collations,
+                self.collation_registry.as_ref(),
+                Some(effective_label),
+            )?;
+        }
+        if let Some(ref limit_clause) = select.limit {
+            self.apply_limit_clause(&mut result, limit_clause, None)?;
+        }
+        let offset_left = apply_resolved_expression_limit(&mut result, output_window);
+        Ok(Some((result, offset_left)))
+    }
+
     /// Consults the anytime-valid e-process gate to decide whether the
     /// caller may skip full SSI validation for one commit.
     ///
@@ -118982,6 +119558,7 @@ impl Connection {
         let bypass_planner_cache = self.bypass_compiled_cache.get()
             || FSQLITE_PROGRAM_CACHE_FRONTED.with(std::cell::Cell::get)
                 && !FSQLITE_FORCE_PLANNER_CACHE_BENCH.with(std::cell::Cell::get);
+        let route_plan_started = Instant::now();
         let planner_select_directive = if self.like_or_glob_overridden.get()
             || self.has_implicit_aggregation_with_registry(canonical_select)
         {
@@ -119011,6 +119588,12 @@ impl Connection {
             )
             .await
         };
+        let route_plan_ns =
+            u64::try_from(route_plan_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if planner_select_directive.is_some() {
+            record_planner_activity(route_plan_ns);
+        }
+        record_physical_operator("vdbe_table_program");
         let planner_select_directive = planner_select_directive.filter(|directive| {
             if matches!(
                 directive.access_kind,
@@ -120219,6 +120802,77 @@ impl Connection {
 
         // Snapshot collation registry once before the O(N log N) sorts.
         let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+
+        // Vectorized GROUP BY + JOIN fast path: run `aggregate_batch_hash` directly
+        // over materialized `join_rows` when eligible (zero MemDB reliance).
+        if having_expr.is_none()
+            && !keys_have_subqueries
+            && using_skip.is_none()
+            && !self.scalar_function_overridden.get()
+            && !self.custom_aggregate_registered.get()
+            && select
+                .order_by
+                .iter()
+                .all(|term| resolve_order_term_idx(&term.expr, &expanded_columns).is_some())
+            && let Some((group_cols, outputs, trailing_key_count)) = try_plan_vectorized_group_by(
+                &group_by_exprs,
+                &group_collations,
+                &result_descriptors,
+                having_expr,
+                &col_map,
+                using_skip,
+            )
+        {
+            let policy = self.execution_route_policy.get();
+            if let VectorizedOutcome::Executed(mut vec_result) = try_vectorized_hash_aggregate(
+                Some(cx),
+                &join_rows,
+                &group_cols,
+                &outputs,
+                policy,
+            )? {
+                if select.order_by.is_empty() && !group_cols.is_empty() {
+                    let key_sort_terms: Vec<(usize, bool, NullsOrder, Option<String>)> = (0..group_cols.len())
+                        .map(|g_pos| {
+                            let out_idx = outputs
+                                .iter()
+                                .position(
+                                    |o| matches!(o, VectorizedAggOutput::GroupKey(p) if *p == g_pos),
+                                )
+                                .expect("group key present in vectorized output");
+                            (out_idx, false, NullsOrder::First, None)
+                        })
+                        .collect();
+                    let _ = try_vectorized_sort_rows(
+                        Some(cx),
+                        &mut vec_result,
+                        &key_sort_terms,
+                        policy,
+                    )?;
+                }
+                if trailing_key_count > 0 {
+                    let keep = expanded_columns.len();
+                    for row in &mut vec_result {
+                        row.values.truncate(keep);
+                    }
+                }
+                if !select.order_by.is_empty() {
+                    sort_rows_by_order_terms(
+                        &mut vec_result,
+                        &select.order_by,
+                        &expanded_columns,
+                        &result_col_collations,
+                        self.collation_registry.as_ref(),
+                    )?;
+                }
+                if let Some(ref limit_clause) = select.limit {
+                    self.apply_limit_clause(&mut vec_result, limit_clause, None)?;
+                }
+                let offset_left = apply_resolved_expression_limit(&mut vec_result, output_window);
+                return Ok((vec_result, offset_left));
+            }
+        }
+
         let cmp_group_keys = |k1: &[SqliteValue], k2: &[SqliteValue]| {
             for (i, (av, bv)) in k1.iter().zip(k2.iter()).enumerate() {
                 let coll = group_collations.get(i).and_then(|c| c.as_deref());
@@ -136026,6 +136680,34 @@ impl Connection {
         }
 
         // ── 1. Resolve all table sources (primary + joined tables) ──
+        if !from.joins.is_empty() {
+            let plan_started = Instant::now();
+            let schema_borrow = self.schema.borrow();
+            let refs: Vec<fsqlite_planner::TableRefWithStats> = std::iter::once(&from.source)
+                .chain(from.joins.iter().map(|j| &j.table))
+                .map(|src| {
+                    let tbl_name = match src {
+                        TableOrSubquery::Table { name, .. } => name.name.as_str(),
+                        _ => "",
+                    };
+                    let est_rows = schema_borrow
+                        .iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(tbl_name))
+                        .map_or(1000_u64, |t| {
+                            u64::try_from(t.columns.len().max(1)).unwrap_or(1) * 100
+                        });
+                    fsqlite_planner::TableRefWithStats {
+                        name: tbl_name.to_owned(),
+                        n_pages: (est_rows / 50).max(1),
+                        n_rows: est_rows,
+                        has_stats: false,
+                    }
+                })
+                .collect();
+            let _join_order = fsqlite_planner::order_join_inputs_with_hints(&refs);
+            let plan_ns = u64::try_from(plan_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            record_planner_activity(plan_ns);
+        }
         // Retry across a bounded window if a virtual-table metadata callback
         // swaps another source's module mid-resolution.
         let mut table_sources: Vec<JoinTableSource> = Vec::with_capacity(1 + from.joins.len());
@@ -184723,11 +185405,192 @@ fn sort_rows_by_order_terms_with_table(
     // Under O(N log N) sorting, this eliminates N×log(N) mutex acquisitions.
     let coll_snapshot = lock_unpoisoned(collation_registry).clone();
 
+    if coll_snapshot.uses_builtin_implementation("BINARY")
+        && matches!(
+            try_vectorized_sort_rows(
+                current_route_cx().as_ref(),
+                rows,
+                &resolved,
+                current_route_policy(),
+            )?,
+            VectorizedOutcome::Executed(())
+        )
+    {
+        return Ok(());
+    }
+
     rows.sort_by(|a, b| {
         compare_rows_by_resolved_order_terms(a.values(), b.values(), &resolved, &coll_snapshot)
     });
 
     Ok(())
+}
+
+/// Classify a parsed SQL [`Statement`] into its coarse execution-route label.
+fn classify_statement_route_kind(statement: &Statement) -> &'static str {
+    match statement {
+        Statement::Select(select) => {
+            if select.with.is_some() {
+                "cte"
+            } else if has_window_functions(select) {
+                "window"
+            } else if has_joins(select) {
+                "join"
+            } else if has_group_by(select) || has_ordered_aggregate(select) {
+                "aggregate"
+            } else if !select.order_by.is_empty() {
+                "sort"
+            } else {
+                "select"
+            }
+        }
+        Statement::Insert(ins) => match &ins.source {
+            fsqlite_ast::InsertSource::Select(_) => "insert_select",
+            _ => "dml",
+        },
+        Statement::Update(_) | Statement::Delete(_) => "dml",
+        Statement::Pragma(_) => "pragma",
+        Statement::Begin(_)
+        | Statement::Commit
+        | Statement::Rollback(_)
+        | Statement::Savepoint(_)
+        | Statement::Release(_) => "txn",
+        _ => "ddl",
+    }
+}
+
+/// Attempt to plan a vectorized `GROUP BY` / aggregate execution over
+/// `result_descriptors` using `fsqlite_vdbe::vectorized_agg::aggregate_batch_hash`.
+///
+/// Returns `Some((group_col_indices, outputs, trailing_key_count))` when every
+/// group key and aggregate maps cleanly to the vectorized kernel. Appends any
+/// unprojected group-key columns as trailing outputs (`trailing_key_count`) so
+/// deterministic SQLite `GROUP BY` key ordering can still be applied before
+/// truncating back to the projected SELECT list.
+fn try_plan_vectorized_group_by(
+    group_by_exprs: &[Expr],
+    group_collations: &[Option<String>],
+    result_descriptors: &[GroupByColumn],
+    having_expr: Option<&Expr>,
+    col_map: &[(String, String, bool)],
+    using_skip: Option<&HashSet<usize>>,
+) -> Option<(Vec<usize>, Vec<VectorizedAggOutput>, usize)> {
+    if having_expr.is_some() {
+        record_route_fallback("scalar_aggregate", "having_clause");
+        return None;
+    }
+    if group_collations
+        .iter()
+        .any(|c| c.as_deref().is_some_and(|n| !n.eq_ignore_ascii_case("BINARY")))
+    {
+        record_route_fallback("scalar_aggregate", "non_binary_group_collation");
+        return None;
+    }
+
+    let mut group_col_indices = Vec::with_capacity(group_by_exprs.len());
+    for expr in group_by_exprs {
+        let Expr::Column(col_ref, _) = expr else {
+            record_route_fallback("scalar_aggregate", "non_column_group_expr");
+            return None;
+        };
+        let Ok(idx) = find_col_in_map(
+            col_map,
+            col_ref.table.as_deref(),
+            &col_ref.column,
+            using_skip,
+        ) else {
+            return None;
+        };
+        if group_col_indices.contains(&idx) {
+            record_route_fallback("scalar_aggregate", "duplicate_group_key_column");
+            return None;
+        }
+        group_col_indices.push(idx);
+    }
+
+    let mut outputs = Vec::with_capacity(result_descriptors.len() + group_col_indices.len());
+    let mut projected_group_positions = vec![false; group_col_indices.len()];
+
+    for (out_idx, desc) in result_descriptors.iter().enumerate() {
+        match desc {
+            GroupByColumn::Plain(expr) => {
+                let Expr::Column(col_ref, _) = expr.as_ref() else {
+                    record_route_fallback("scalar_aggregate", "complex_plain_projection");
+                    return None;
+                };
+                let Ok(col_idx) = find_col_in_map(
+                    col_map,
+                    col_ref.table.as_deref(),
+                    &col_ref.column,
+                    using_skip,
+                ) else {
+                    return None;
+                };
+                let Some(g_pos) = group_col_indices.iter().position(|&c| c == col_idx) else {
+                    record_route_fallback("scalar_aggregate", "non_group_key_plain_projection");
+                    return None;
+                };
+                projected_group_positions[g_pos] = true;
+                outputs.push(VectorizedAggOutput::GroupKey(g_pos));
+            }
+            GroupByColumn::Agg {
+                name,
+                application_args,
+                arg_col,
+                arg_expr,
+                distinct,
+                filter,
+                collation,
+                order_by,
+                ..
+            } => {
+                if application_args.is_some()
+                    || arg_expr.is_some()
+                    || *distinct
+                    || filter.is_some()
+                    || !order_by.is_empty()
+                {
+                    record_route_fallback("scalar_aggregate", "aggregate_modifier_unsupported");
+                    return None;
+                }
+                if collation
+                    .as_deref()
+                    .is_some_and(|c| !c.eq_ignore_ascii_case("BINARY"))
+                {
+                    record_route_fallback("scalar_aggregate", "non_binary_aggregate_collation");
+                    return None;
+                }
+                let (op, input_col_idx) = match (name.as_str(), *arg_col) {
+                    ("count", None) => (VectorizedAggregateOp::CountStar, 0),
+                    ("count", Some(c)) => (VectorizedAggregateOp::Count, c),
+                    ("sum", Some(c)) => (VectorizedAggregateOp::Sum, c),
+                    ("avg", Some(c)) => (VectorizedAggregateOp::Avg, c),
+                    ("min", Some(c)) => (VectorizedAggregateOp::Min, c),
+                    ("max", Some(c)) => (VectorizedAggregateOp::Max, c),
+                    ("total", Some(c)) => (VectorizedAggregateOp::Total, c),
+                    _ => {
+                        record_route_fallback("scalar_aggregate", "unsupported_aggregate_op");
+                        return None;
+                    }
+                };
+                outputs.push(VectorizedAggOutput::Aggregate {
+                    op,
+                    input_col_idx,
+                    output_name: format!("agg_{out_idx}"),
+                });
+            }
+        }
+    }
+
+    let mut trailing_key_count = 0usize;
+    for (g_pos, &present) in projected_group_positions.iter().enumerate() {
+        if !present {
+            outputs.push(VectorizedAggOutput::GroupKey(g_pos));
+            trailing_key_count += 1;
+        }
+    }
+
+    Some((group_col_indices, outputs, trailing_key_count))
 }
 
 /// Compare two rows by ORDER BY terms already resolved to
@@ -209459,6 +210322,27 @@ fn execute_single_join(
             FSQLITE_JOIN_HASH_RESIDUAL_FAST_PATH_HITS
                 .with(|counter| counter.set(counter.get().wrapping_add(1)));
         }
+        if plan.residual.is_none()
+            && effective_row_limit.is_none()
+            && join_hash_pairs_are_binary(&plan.equi_pairs, left_width)
+        {
+            if let VectorizedOutcome::Executed(rows) = try_vectorized_hash_join(
+                current_route_cx().as_ref(),
+                left,
+                right,
+                left_width,
+                right_width,
+                kind,
+                &plan.equi_pairs,
+                current_route_policy(),
+            )? {
+                return Ok(rows);
+            }
+        } else if plan.residual.is_some() {
+            record_route_fallback("scalar_hash_join", "residual_join_predicate");
+        } else if !join_hash_pairs_are_binary(&plan.equi_pairs, left_width) {
+            record_route_fallback("scalar_hash_join", "non_binary_join_collation");
+        }
         return execute_hash_join(
             left,
             right,
@@ -209533,6 +210417,7 @@ fn execute_single_join(
     }
 
     // ── Fallback: nested-loop join ──
+    record_route_fallback("scalar_nested_loop_join", "non_equi_or_unconstrained_join");
     let mut result = Vec::new();
     let mut right_matched = if track_right {
         vec![false; right.len()]

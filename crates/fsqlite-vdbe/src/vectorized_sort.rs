@@ -193,7 +193,11 @@ fn encode_value(data: &ColumnData, row: usize, buf: &mut Vec<u8>) {
         }
         ColumnData::Float32(v) => {
             let raw = v.as_slice()[row];
-            let bits = raw.to_bits();
+            let bits = if raw == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                raw.to_bits()
+            };
             // Float encoding: if sign bit set, flip all bits; else flip sign bit.
             let encoded = if bits & 0x8000_0000 != 0 {
                 !bits
@@ -204,7 +208,11 @@ fn encode_value(data: &ColumnData, row: usize, buf: &mut Vec<u8>) {
         }
         ColumnData::Float64(v) => {
             let raw = v.as_slice()[row];
-            let bits = raw.to_bits();
+            let bits = if raw == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                raw.to_bits()
+            };
             let encoded = if bits & 0x8000_0000_0000_0000 != 0 {
                 !bits
             } else {

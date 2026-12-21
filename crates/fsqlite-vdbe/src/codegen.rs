@@ -72924,7 +72924,7 @@ mod tests {
         fn fixture_where(sql: &str) -> Expr {
             let stmt = select_sql(sql);
             let SelectCore::Select {
-                where_clause: Some(where_clause),
+                where_clause: Some(ref where_clause),
                 ..
             } = stmt.body.select
             else {
@@ -72934,7 +72934,7 @@ mod tests {
                 );
                 return expr_sql("0");
             };
-            *where_clause
+            (**where_clause).clone()
         }
 
         let mut function_table = bd_2dgf5_table();

@@ -69,6 +69,7 @@ pub mod symbol_size_policy;
 pub mod tiered_storage;
 pub mod transaction;
 pub mod vacuum;
+pub mod vectorized_bridge;
 pub mod wal_adapter;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub mod wal_fec_adapter;

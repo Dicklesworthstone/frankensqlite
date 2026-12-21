@@ -35,6 +35,7 @@ pub use fsqlite_core::connection::{
     PagerBackend, PreparedStatement, Row, RuntimeConfig, RuntimeContext, TraceEvent, TraceMask,
     WriteMergeMode, WriteMergeStats, init_global_runtime,
 };
+pub use fsqlite_core::vectorized_bridge::{ExecutionRoutePolicy, ExecutionRouteReport};
 pub use fsqlite_error::{DatabaseImagePublicationErrorClass, FrankenError};
 pub use fsqlite_types::SqliteValue;
 pub use fsqlite_vfs;

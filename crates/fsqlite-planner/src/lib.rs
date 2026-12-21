@@ -9901,10 +9901,13 @@ mod tests {
         let Statement::Select(select) = statement else {
             panic!("expected SELECT statement");
         };
-        let SelectCore::Select { where_clause, .. } = select.body.select else {
+        let SelectCore::Select { where_clause, .. } = &select.body.select else {
             panic!("expected SELECT core");
         };
-        let where_expr = *where_clause.expect("WHERE clause must be present");
+        let where_expr = where_clause
+            .as_deref()
+            .cloned()
+            .expect("WHERE clause must be present");
         let left_of_where = match &where_expr {
             Expr::BinaryOp { left, .. } => left.as_ref().clone(),
             _ => panic!("expected BinaryOp for `lower(name) = 'alice'`"),
