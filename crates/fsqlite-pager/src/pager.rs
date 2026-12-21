@@ -16621,9 +16621,28 @@ async fn conflicting_pages_since_batch_snapshots(
                 && batch.consumed_durable_freelist_pages.contains(&page)
                 && (snapshot.snapshot_db_size == 0 || page <= snapshot.snapshot_db_size)
                 && wal.read_page_at_appended_tail(cx, page).await?.is_none();
-            if !reuse_checked_under_gate {
-                conflicts.push(page);
+            if reuse_checked_under_gate {
+                continue;
             }
+            // GH#548: If the safe merge ladder merged `page` against an exact
+            // committed peer image under full SSI, admit the page under the
+            // serialized WAL append gate iff the latest committed WAL image is
+            // still byte-identical to that merged base (CAS freshness check).
+            if batch.conflict_pages.contains(&page)
+                && let Some(expected_base) = batch
+                    .merged_page_bases
+                    .iter()
+                    .find(|entry| entry.page_number == page)
+            {
+                let latest = match wal.read_latest_committed_page(cx, page).await? {
+                    Some(bytes) => Some(bytes),
+                    None => wal.read_page_at_appended_tail(cx, page).await?,
+                };
+                if latest.as_deref() == Some(expected_base.page.as_bytes()) {
+                    continue;
+                }
+            }
+            conflicts.push(page);
         }
         if !changed_watch_pages.is_empty() {
             route_checks.extend(stale_route_checks(batch, &changed_watch_pages));
@@ -21846,6 +21865,7 @@ where
             tx.whole_image_replace = false;
             tx.whole_image_reserved_per_page = None;
             tx.wal_conflict_snapshot = state.wal_conflict_snapshot;
+            tx.merged_page_bases.clear();
             tx.serializable_reads.clear();
             tx.header_reads = HeaderReads::default();
             tx.wal_snapshot_page_index = state.wal_snapshot_page_index;
@@ -21928,6 +21948,7 @@ where
             whole_image_replace: false,
             whole_image_reserved_per_page: None,
             wal_conflict_snapshot: state.wal_conflict_snapshot,
+            merged_page_bases: TransactionBatchConflictBaselines::new(),
             serializable_reads: TransactionBatchPageNumbers::new(),
             header_reads: HeaderReads::default(),
             wal_snapshot_page_index: state.wal_snapshot_page_index,
@@ -31772,6 +31793,9 @@ where
     /// The backend's shared pinned snapshot can be replaced when a sibling
     /// transaction begins, so commit-time FCW validation must not reread it.
     wal_conflict_snapshot: Option<traits::WalPublicationSnapshot>,
+    /// GH#548: Exact committed peer images that the safe merge ladder merged
+    /// against for specific write pages, validated under the WAL append gate.
+    merged_page_bases: TransactionBatchConflictBaselines,
     /// The concurrent session's read dependencies for the WAL append gate.
     serializable_reads: TransactionBatchPageNumbers,
     /// Retain across Busy retries and savepoint rollbacks, like a read witness.
@@ -35436,6 +35460,7 @@ where
             conflict_pages,
             conflict_snapshot,
             TransactionBatchConflictBaselines::new(),
+            TransactionBatchConflictBaselines::new(),
             TransactionBatchPageNumbers::new(),
             &[],
             HeaderReads::default(),
@@ -35479,6 +35504,7 @@ where
         conflict_pages: &[PageNumber],
         conflict_snapshot: Option<traits::WalPublicationSnapshot>,
         conflict_page_baselines: TransactionBatchConflictBaselines,
+        merged_page_bases: TransactionBatchConflictBaselines,
         // bd-1epn5, bd-p9wzl: the interior pages this commit read and does
         // not write, and whether its read cache kept every page it read.
         route_watch_pages: TransactionBatchPageNumbers,
@@ -35671,6 +35697,7 @@ where
             conflict_page_baselines,
             allocation_base_db_size,
         );
+        batch.merged_page_bases = merged_page_bases;
         batch.route_watch_pages = route_watch_pages;
         batch.serializable_reads.extend_from_slice(serializable_reads);
         if serializable_reads.first() == Some(&1) {
@@ -35746,7 +35773,8 @@ where
         let mut staging_fallback_reason = if matches!(
             parallel_wal_control.mode,
             ParallelWalOperatingMode::Conservative
-        ) {
+        ) || !batch.merged_page_bases.is_empty()
+        {
             Some(ParallelWalFallbackReason::OperatorForced)
         } else if commits_fresh_eof_pages {
             Some(ParallelWalFallbackReason::EofGrowth)
@@ -40430,6 +40458,7 @@ where
             self.retained_memory_overlay_dirty_pages.clear();
             self.clear_freed_pages();
             self.clear_raw_page_writes();
+            self.merged_page_bases.clear();
             self.clear_savepoints();
             self.rolled_back_pages.clear();
             self.writes_observed = false;
@@ -42905,6 +42934,7 @@ where
                     &cross_process_conflict_pages,
                     self.wal_conflict_snapshot,
                     cross_process_conflict_page_baselines,
+                    self.merged_page_bases.clone(),
                     route_watch_pages,
                     &self.serializable_reads,
                     self.header_reads,
@@ -43929,6 +43959,7 @@ where
                         &cross_process_conflict_pages,
                         self.wal_conflict_snapshot,
                         cross_process_conflict_page_baselines,
+                        self.merged_page_bases.clone(),
                         route_watch_pages,
                         &self.serializable_reads,
                         self.header_reads,
@@ -44468,6 +44499,97 @@ where
         self.write_pages_sorted.clone()
     }
 
+    fn staged_write_page_bytes(&self, page_no: PageNumber) -> Option<Vec<u8>> {
+        self.write_set
+            .get(&page_no)
+            .map(|staged| staged.as_page_bytes().to_vec())
+    }
+
+    fn snapshot_base_page_bytes(&self, page_no: PageNumber) -> Option<Vec<u8>> {
+        self.txn_read_cache
+            .borrow()
+            .get(&page_no)
+            .map(|page| page.as_bytes().to_vec())
+    }
+
+    fn read_latest_committed_page_bytes<'a>(
+        &'a self,
+        cx: &'a Cx,
+        page_no: PageNumber,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>>> + 'a {
+        async move {
+            if self.finished {
+                return Ok(None);
+            }
+            if self.journal_mode == JournalMode::Wal
+                && has_wal_backend(&self.wal_backend)?
+                && let Some(bytes) = with_wal_backend(&self.wal_backend, cx, |wal, cx| {
+                    wal.read_latest_committed_page(cx, page_no.get())
+                })
+                .await?
+            {
+                return Ok(Some(bytes));
+            }
+            let page_size = self.pool.page_size();
+            let offset = u64::from(page_no.get().saturating_sub(1)) * page_size as u64;
+            let db_file = shared_db_file_read(&self.db_file, cx).await?;
+            let file_size = db_file.file_size(cx)?;
+            if offset >= file_size {
+                return Ok(None);
+            }
+            let mut out = vec![0_u8; page_size];
+            let bytes_read =
+                cipher_read_page(cx, &*db_file, &self.page_cipher, page_no.get(), &mut out)
+                    .await?;
+            if bytes_read < page_size {
+                return Ok(None);
+            }
+            Ok(Some(out))
+        }
+    }
+
+    fn apply_safe_merged_page(
+        &mut self,
+        page_no: PageNumber,
+        merged_bytes: Vec<u8>,
+        committed_base_bytes: Vec<u8>,
+    ) -> Result<bool> {
+        let page_size = self.pool.page_size();
+        if self.finished
+            || merged_bytes.len() != page_size
+            || committed_base_bytes.len() != page_size
+            || !self.write_set.contains_key(&page_no)
+        {
+            return Ok(false);
+        }
+        self.invalidate_snapshot_readers();
+        self.write_set.insert(
+            page_no,
+            StagedPage::from_page_data(PageData::from_vec(merged_bytes)),
+        );
+        let entry = TransactionConflictPageBaseline {
+            page_number: page_no.get(),
+            page: PageData::from_vec(committed_base_bytes),
+        };
+        if let Some(existing) = self
+            .merged_page_bases
+            .iter_mut()
+            .find(|item| item.page_number == page_no.get())
+        {
+            *existing = entry;
+        } else {
+            self.merged_page_bases.push(entry);
+        }
+        Ok(true)
+    }
+
+    fn has_allocated_or_freed_pages(&self) -> bool {
+        !self.freed_pages.is_empty()
+            || !self.allocated_from_eof.is_empty()
+            || !self.allocated_from_freelist.is_empty()
+            || !self.rolled_back_pages.is_empty()
+    }
+
     fn is_page_dirty(&self, page_no: PageNumber) -> bool {
         self.finished
             || self.cursor_cache_reuse_disabled
@@ -44531,6 +44653,7 @@ where
                 return Ok(());
             }
             self.clear_raw_page_writes();
+            self.merged_page_bases.clear();
             if self.memory_commit_finalization_pending {
                 self.finish_published_memory_commit(cx).await?;
                 return Err(FrankenError::internal(

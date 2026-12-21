@@ -3685,8 +3685,16 @@ pub enum IoPollStrategy {
 
 /// Selects the commit-path safety regime.
 ///
-/// `Safe` (the default) always runs the full Cahill/Fekete SSI
-/// validation for every `BEGIN CONCURRENT` commit. `LabUnsafe`
+/// `Off` disables the commit-time safe merge ladder so every same-page
+/// base drift aborts with `SQLITE_BUSY_SNAPSHOT`, while keeping full
+/// Cahill/Fekete SSI validation active on every commit.
+///
+/// `Safe` (the default) enables the commit-time safe merge ladder
+/// (`evaluate_merge_ladder` for cell-disjoint `LeafTable` writes) and
+/// always runs the full Cahill/Fekete SSI validation for every
+/// `BEGIN CONCURRENT` commit.
+///
+/// `LabUnsafe` keeps the safe merge ladder active and additionally
 /// activates research-grade optimisations — currently the
 /// [`SsiEProcessGate`] skip-path — that trade a bounded-probability
 /// increase in potentially-missed SSI conflicts for commit-path
@@ -3695,22 +3703,135 @@ pub enum IoPollStrategy {
 /// warning the first time it is activated on a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WriteMergeMode {
-    /// Full SSI every commit. This is the only production-safe mode.
+    /// Safe merge ladder disabled (strict FCW abort/retry on same-page drift);
+    /// full SSI validation ALWAYS remains active.
+    Off,
+    /// Safe merge ladder + full SSI every commit. This is the production-safe default.
     #[default]
     Safe,
-    /// Research-grade skip path gated by an anytime-valid e-process.
-    /// See `SsiEProcessGate` in `fsqlite-mvcc` for the mathematical
-    /// form and safety argument.
+    /// Safe merge ladder + research-grade SSI skip path gated by an
+    /// anytime-valid e-process. See `SsiEProcessGate` in `fsqlite-mvcc`.
     LabUnsafe,
 }
 
 impl WriteMergeMode {
     fn as_label(self) -> &'static str {
         match self {
+            Self::Off => "OFF",
             Self::Safe => "SAFE",
             Self::LabUnsafe => "LAB_UNSAFE",
         }
     }
+}
+
+/// Observable per-connection counters for the commit-time safe write-merge
+/// ladder (GH#548).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteMergeStats {
+    /// Concurrent commits that observed base drift and entered the merge ladder.
+    pub attempts: u64,
+    /// Conflicting commits resolved via Level 3 cell-disjoint structured leaf merge.
+    pub structured_merges: u64,
+    /// Conflicting commits refused because `PRAGMA fsqlite.write_merge = OFF`.
+    pub aborts_policy_off: u64,
+    /// Conflicting commits refused due to overlapping writes on the same cell.
+    pub aborts_cell_overlap: u64,
+    /// Conflicting commits refused because a conflicting page was page 1, an
+    /// index page, an interior page, or a mutated overflow-bearing cell.
+    pub aborts_non_leaf_or_index: u64,
+    /// Conflicting commits refused due to page allocation/free, B-tree split,
+    /// page overflow after merge, or read-route drift.
+    pub aborts_structural_or_split: u64,
+    /// Conflicting commits refused because the transaction exceeded
+    /// `PRAGMA fsqlite.write_merge_max_intents`.
+    pub aborts_intent_budget: u64,
+    /// Conflicting commits whose structured leaf merge succeeded but full SSI
+    /// validation rejected due to a rw-antidependency / write-skew conflict.
+    pub aborts_ssi: u64,
+    /// Conflicting commits refused for any other fail-closed reason (schema
+    /// drift, concurrent TOCTOU drift while unlocked, parse failure).
+    pub aborts_other: u64,
+}
+
+/// Single conflicting page prepared by the commit-time safe merge ladder.
+struct PreparedSafeMerge {
+    page: PageNumber,
+    latest_seq: CommitSeq,
+    merged_page: Vec<u8>,
+    committed_page: Vec<u8>,
+}
+
+/// Cancel-safe checkout of `Connection::active_txn` across an `.await` point.
+struct ActiveTxnRestoreGuard<'a> {
+    slot: &'a RefCell<Option<TransactionKind>>,
+    txn: Option<TransactionKind>,
+}
+
+impl<'a> ActiveTxnRestoreGuard<'a> {
+    fn take(slot: &'a RefCell<Option<TransactionKind>>) -> Self {
+        let txn = slot.borrow_mut().take();
+        Self { slot, txn }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut TransactionKind> {
+        self.txn.as_mut()
+    }
+}
+
+impl Drop for ActiveTxnRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(txn) = self.txn.take() {
+            *self.slot.borrow_mut() = Some(txn);
+        }
+    }
+}
+
+fn leaf_table_cell_has_overflow(cell_bytes: &[u8], usable_size: u32) -> bool {
+    let Some((payload_size, _)) = fsqlite_types::serial_type::read_varint(cell_bytes) else {
+        return true;
+    };
+    let max_local = u64::from(usable_size.saturating_sub(35));
+    payload_size > max_local
+}
+
+fn patch_touches_overflow_cell(
+    base_parsed: &fsqlite_mvcc::ParsedPage<'_>,
+    patch: &fsqlite_mvcc::StructuredPagePatch,
+    usable_size: u32,
+) -> bool {
+    for op in &patch.cell_ops {
+        match &op.kind {
+            fsqlite_mvcc::CellOpKind::Insert { cell_bytes } => {
+                if leaf_table_cell_has_overflow(cell_bytes, usable_size) {
+                    return true;
+                }
+            }
+            fsqlite_mvcc::CellOpKind::Replace { new_cell_bytes } => {
+                if leaf_table_cell_has_overflow(new_cell_bytes, usable_size) {
+                    return true;
+                }
+                if base_parsed
+                    .cells
+                    .iter()
+                    .find(|cell| cell.cell_key_digest == op.cell_key_digest)
+                    .is_some_and(|cell| leaf_table_cell_has_overflow(cell.cell_bytes, usable_size))
+                {
+                    return true;
+                }
+            }
+            fsqlite_mvcc::CellOpKind::Delete => {
+                if base_parsed
+                    .cells
+                    .iter()
+                    .find(|cell| cell.cell_key_digest == op.cell_key_digest)
+                    .is_some_and(|cell| leaf_table_cell_has_overflow(cell.cell_bytes, usable_size))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Configuration for the process-global runtime context.
@@ -8779,6 +8900,25 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
     }
     if full_name_is("fsqlite.write_merge") || full_name_is("write_merge") {
         return &["write_merge"];
+    }
+    if full_name_is("fsqlite.write_merge_max_intents") || full_name_is("write_merge_max_intents") {
+        return &["write_merge_max_intents"];
+    }
+    if full_name_is("fsqlite.write_merge_stats") || full_name_is("write_merge_stats") {
+        return &[
+            "mode",
+            "ssi_active",
+            "max_intents",
+            "attempts",
+            "structured_merges",
+            "aborts_policy_off",
+            "aborts_cell_overlap",
+            "aborts_non_leaf_or_index",
+            "aborts_structural_or_split",
+            "aborts_intent_budget",
+            "aborts_ssi",
+            "aborts_other",
+        ];
     }
     if full_name_is("fsqlite.ssi_e_process_alpha") || full_name_is("ssi_e_process_alpha") {
         return &["ssi_e_process_alpha"];
@@ -18417,10 +18557,17 @@ pub struct Connection {
     /// `Connection` pays only 8 bytes inline and invalidated whenever
     /// `temp_store_directory` changes or cipher state flips.
     cached_default_temp_backend: RefCell<Option<Box<CachedDefaultTempBackend>>>,
-    /// Commit-path safety regime. `Safe` (default) always runs the full
-    /// SSI validation. `LabUnsafe` enables the `ssi_e_process_gate` skip
-    /// path. Controlled by `PRAGMA fsqlite.write_merge`.
+    /// Commit-path safety regime. `Off` disables the safe merge ladder while
+    /// keeping full SSI on. `Safe` (default) enables the safe merge ladder and
+    /// always runs full SSI validation. `LabUnsafe` additionally enables the
+    /// `ssi_e_process_gate` skip path. Controlled by `PRAGMA fsqlite.write_merge`.
     write_merge_mode: Cell<WriteMergeMode>,
+    /// Maximum write intents captured per concurrent transaction before the
+    /// safe merge ladder fails closed (`PRAGMA fsqlite.write_merge_max_intents`).
+    write_merge_max_intents: Cell<usize>,
+    /// Per-connection counters for commit-time safe merge ladder execution
+    /// (`PRAGMA fsqlite.write_merge_stats`).
+    write_merge_stats: RefCell<WriteMergeStats>,
     /// Has the LAB_UNSAFE startup warning been emitted on this
     /// connection yet? We warn exactly once per activation.
     write_merge_lab_unsafe_warned: Cell<bool>,
@@ -21083,6 +21230,8 @@ impl Connection {
             custom_temp_file_backend: RefCell::new(None),
             cached_default_temp_backend: RefCell::new(None),
             write_merge_mode: Cell::new(WriteMergeMode::Safe),
+            write_merge_max_intents: Cell::new(ConcurrentHandle::DEFAULT_INTENT_BUDGET),
+            write_merge_stats: RefCell::new(WriteMergeStats::default()),
             write_merge_lab_unsafe_warned: Cell::new(false),
             fused_lane_tracing_suppression_warned: Cell::new(false),
             ssi_e_process_gate: RefCell::new(SsiEProcessGate::new(SsiEProcessConfig::default())),
@@ -22280,6 +22429,8 @@ impl Connection {
             custom_temp_file_backend: RefCell::new(None),
             cached_default_temp_backend: RefCell::new(None),
             write_merge_mode: Cell::new(WriteMergeMode::Safe),
+            write_merge_max_intents: Cell::new(ConcurrentHandle::DEFAULT_INTENT_BUDGET),
+            write_merge_stats: RefCell::new(WriteMergeStats::default()),
             write_merge_lab_unsafe_warned: Cell::new(false),
             fused_lane_tracing_suppression_warned: Cell::new(false),
             ssi_e_process_gate: RefCell::new(SsiEProcessGate::new(SsiEProcessConfig::default())),
@@ -34497,6 +34648,11 @@ impl Connection {
         let (session_id, handle) =
             lock_spin_then_block(&self.concurrent_registry, REGISTRY_LOCK_SPIN_BUDGET)
                 .begin_concurrent_with_isolation_and_handle(snapshot, serializable)?;
+        {
+            let mut guard = handle.lock();
+            guard.set_intent_budget(self.write_merge_max_intents.get());
+            guard.set_safe_write_merge_enabled(self.write_merge_mode.get() != WriteMergeMode::Off);
+        }
         *self.cached_concurrent_handle.borrow_mut() = Some((session_id, handle));
         Ok(session_id)
     }
@@ -40435,7 +40591,9 @@ impl Connection {
         let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
         let (commit_started_at, publication_lease, unlocked_write) = {
             let mut registry = lock_registry_for_commit(&self.concurrent_registry);
-            if registry.pending_publication_blocks(session_id) {
+            if registry.pending_publication_blocks(session_id)
+                || self.has_fcw_conflicts_for_merge_ladder(&registry, session_id)
+            {
                 drop(registry);
                 *self.active_txn.borrow_mut() = Some(txn);
                 self.txn_metrics_mark_started_for_write();
@@ -40445,6 +40603,13 @@ impl Connection {
                 });
             }
             let started = registry.acquired_at();
+            self.refine_concurrent_leaf_write_witnesses(
+                &mut registry,
+                session_id,
+                &txn,
+                &freed_pending_pages,
+                false,
+            );
             let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
                 None,
@@ -41012,13 +41177,22 @@ impl Connection {
             unlocked_write,
         ) = {
             let mut registry = lock_registry_for_commit(&self.concurrent_registry);
-            if registry.pending_publication_blocks(session_id) {
+            if registry.pending_publication_blocks(session_id)
+                || self.has_fcw_conflicts_for_merge_ladder(&registry, session_id)
+            {
                 drop(registry);
                 *self.active_txn.borrow_mut() = Some(txn);
                 return Outcome::Fallback;
             }
             let started = want_commit_metrics.then(|| registry.acquired_at());
             let begin_seq = registry.get(session_id).map(|handle| handle.snapshot().high);
+            self.refine_concurrent_leaf_write_witnesses(
+                &mut registry,
+                session_id,
+                &txn,
+                &freed_pending_pages,
+                false,
+            );
             let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
                 None,
@@ -86442,6 +86616,28 @@ impl Connection {
         // with pending writes was rolled back instead of committed.
         let (txn_result, committed_write, failed_commit_rollback) = if ok {
             let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
+            let mut prepared_safe_merges: Vec<PreparedSafeMerge> = Vec::new();
+            if commit_registry_guard.is_some()
+                && registry_validation_error.is_none()
+                && is_concurrent_txn
+                && !schema_change_boundary
+                && !self.pager.is_memory()
+            {
+                let session_id = *self.concurrent_session_id.borrow();
+                match self
+                    .try_safe_merge_for_commit(
+                        cx,
+                        &mut commit_registry_guard,
+                        &mut txn,
+                        session_id,
+                        &freed_pending_pages,
+                    )
+                    .await
+                {
+                    Ok(merges) => prepared_safe_merges = merges,
+                    Err(error) => registry_validation_error = Some(error),
+                }
+            }
             if commit_registry_guard.is_some() || registry_validation_error.is_some() {
                 let plan_error = match (
                     commit_registry_guard.as_mut(),
@@ -86459,16 +86655,30 @@ impl Connection {
                                 schema_change_boundary,
                                 &mut concurrent_plan,
                             ) {
-                                Ok(plan_ref) => match Self::mark_concurrent_commit_publication_pending(
-                                    registry, plan_ref,
-                                ) {
-                                    Ok(lease) => {
-                                        publication_lease = Some(lease);
-                                        None
+                                Ok(plan_ref) => {
+                                    match self.apply_prepared_safe_merges(
+                                        &mut txn,
+                                        &prepared_safe_merges,
+                                    ) {
+                                        Ok(()) => match Self::mark_concurrent_commit_publication_pending(
+                                            registry, plan_ref,
+                                        ) {
+                                            Ok(lease) => {
+                                                publication_lease = Some(lease);
+                                                None
+                                            }
+                                            Err(error) => Some(error),
+                                        },
+                                        Err(error) => Some(error),
                                     }
-                                    Err(error) => Some(error),
-                                },
-                                Err(error) => Some(error),
+                                }
+                                Err(error) => {
+                                    self.record_post_merge_plan_rejection(
+                                        &prepared_safe_merges,
+                                        &error,
+                                    );
+                                    Some(error)
+                                }
                             }
                         } else if self.concurrent_write_generation.load(AtomicOrdering::Acquire)
                             != self.concurrent_begin_write_generation.get()
@@ -106733,11 +106943,485 @@ impl Connection {
             })
     }
 
+    /// Fast check under the commit registry guard for whether this concurrent
+    /// session has any FCW base-drift page that should enter the async commit
+    /// safe-merge ladder (or record a policy-OFF refusal).
+    fn has_fcw_conflicts_for_merge_ladder(
+        &self,
+        registry: &ConcurrentRegistry,
+        session_id: u64,
+    ) -> bool {
+        if self.pager.is_memory() {
+            return false;
+        }
+        let Some(handle) = registry.get(session_id) else {
+            return false;
+        };
+        !fsqlite_mvcc::peek_fcw_conflicts(&handle, &self.concurrent_commit_index).is_empty()
+    }
+
+    fn apply_prepared_safe_merges(
+        &self,
+        txn: &mut TransactionKind,
+        prepared: &[PreparedSafeMerge],
+    ) -> Result<()> {
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        for merge in prepared {
+            let applied = txn.apply_safe_merged_page(
+                merge.page,
+                merge.merged_page.clone(),
+                merge.committed_page.clone(),
+            )?;
+            if !applied {
+                self.write_merge_stats.borrow_mut().aborts_other += 1;
+                return Err(FrankenError::BusySnapshot {
+                    conflicting_pages: merge.page.get().to_string(),
+                });
+            }
+        }
+        self.write_merge_stats.borrow_mut().structured_merges += 1;
+        Ok(())
+    }
+
+    fn record_post_merge_plan_rejection(
+        &self,
+        prepared: &[PreparedSafeMerge],
+        error: &FrankenError,
+    ) {
+        if prepared.is_empty() {
+            return;
+        }
+        let mut stats = self.write_merge_stats.borrow_mut();
+        if matches!(error, FrankenError::BusySnapshot { .. }) {
+            stats.aborts_ssi += 1;
+        } else {
+            stats.aborts_other += 1;
+        }
+    }
+
+    /// Commit-time safe merge ladder (GH#548).
+    ///
+    /// Runs BEFORE `plan_concurrent_commit_with_registry` whenever a concurrent
+    /// commit observes FCW base drift on one or more pages:
+    /// 1. Enforces `PRAGMA fsqlite.write_merge` (`OFF` fails closed immediately
+    ///    without disabling SSI).
+    /// 2. Verifies structural preconditions (no allocated/freed pages, bounded
+    ///    write-intent budget, unchanged schema epoch, no drifted non-merged
+    ///    interior/read pages, no page 1).
+    /// 3. Releases the registry mutex before performing async pager/WAL reads
+    ///    of `(base_page, committed_page, txn_page)`.
+    /// 4. Refuses non-`LeafTable` (`0x0D`) pages (including all index pages
+    ///    `0x0A`/`0x02` and interior pages `0x05`) and any mutated cell with
+    ///    overflow payload.
+    /// 5. Invokes [`fsqlite_mvcc::evaluate_merge_ladder`] under
+    ///    [`fsqlite_mvcc::WriteMergePolicy::Safe`] to produce canonical
+    ///    cell-disjoint merged leaf pages.
+    /// 6. Re-acquires the commit registry guard (waiting out any pending peer
+    ///    publications), re-verifies no TOCTOU drift occurred while unlocked,
+    ///    and sets per-page `merged_base_seq` WITHOUT advancing `snapshot.high`
+    ///    so full Cahill/Fekete SSI validation still checks every concurrent peer.
+    #[allow(clippy::too_many_lines)]
+    async fn try_safe_merge_for_commit<'a>(
+        &'a self,
+        cx: &Cx,
+        commit_registry_guard: &mut Option<TimedRegistryCommitGuard<'a>>,
+        txn: &mut TransactionKind,
+        session_id: Option<u64>,
+        freed_pending_pages: &[PageNumber],
+    ) -> Result<Vec<PreparedSafeMerge>> {
+        let Some(session_id) = session_id else {
+            return Ok(Vec::new());
+        };
+        let (conflicts, snapshot_seq, snapshot_schema_epoch, current_schema_epoch, intent_budget) = {
+            let Some(registry) = commit_registry_guard.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let Some(handle) = registry.get(session_id) else {
+                return Ok(Vec::new());
+            };
+            let conflicts = fsqlite_mvcc::peek_fcw_conflicts(&handle, &self.concurrent_commit_index);
+            if conflicts.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.write_merge_stats.borrow_mut().attempts += 1;
+
+            if self.write_merge_mode.get() == WriteMergeMode::Off {
+                self.write_merge_stats.borrow_mut().aborts_policy_off += 1;
+                return Ok(Vec::new());
+            }
+            if !freed_pending_pages.is_empty() || txn.has_allocated_or_freed_pages() {
+                self.write_merge_stats.borrow_mut().aborts_structural_or_split += 1;
+                return Ok(Vec::new());
+            }
+            let intent_budget = self.write_merge_max_intents.get();
+            if handle.intent_budget_exhausted() || handle.intent_ops().len() > intent_budget {
+                self.write_merge_stats.borrow_mut().aborts_intent_budget += 1;
+                return Ok(Vec::new());
+            }
+            if conflicts.iter().any(|(page, _)| *page == PageNumber::ONE) {
+                self.write_merge_stats.borrow_mut().aborts_non_leaf_or_index += 1;
+                return Ok(Vec::new());
+            }
+            let snapshot_seq = handle.snapshot().high;
+            let snapshot_schema_epoch = handle.snapshot().schema_epoch.get();
+            // Any non-merged read page (excluding page 1 metadata, which is
+            // checked by schema cookie) that drifted past our snapshot may be
+            // an interior parent modified by a peer split/rebalance; fail closed.
+            let non_merged_read_drifted = handle.wal_read_pages().any(|rp| {
+                rp != PageNumber::ONE
+                    && !conflicts.iter().any(|(cp, _)| *cp == rp)
+                    && self
+                        .concurrent_commit_index
+                        .latest(rp)
+                        .is_some_and(|seq| seq > snapshot_seq)
+            });
+            drop(handle);
+            if non_merged_read_drifted {
+                self.write_merge_stats.borrow_mut().aborts_structural_or_split += 1;
+                return Ok(Vec::new());
+            }
+            if self.concurrent_commit_schema_snapshot_is_stale(registry, session_id)? {
+                self.write_merge_stats.borrow_mut().aborts_other += 1;
+                return Ok(Vec::new());
+            }
+            let current_schema_epoch = u64::from(self.committed_schema_cookie());
+            (
+                conflicts,
+                snapshot_seq,
+                snapshot_schema_epoch,
+                current_schema_epoch,
+                intent_budget,
+            )
+        };
+
+        // Release the registry lock before any async pager/WAL I/O.
+        drop(commit_registry_guard.take());
+
+        let (usable_size, full_page_size) = Self::current_btree_cursor_sizes_in_txn(cx, txn).await?;
+        let Some(page_size) = PageSize::new(full_page_size) else {
+            self.write_merge_stats.borrow_mut().aborts_other += 1;
+            *commit_registry_guard = Some(
+                self.lock_registry_for_commit_validation(cx, Some(session_id), false)
+                    .await?,
+            );
+            return Ok(Vec::new());
+        };
+        let reserved_per_page = u8::try_from(full_page_size.saturating_sub(usable_size)).unwrap_or(0);
+
+        let mut prepared = Vec::with_capacity(conflicts.len());
+        let mut total_txn_cell_ops: usize = 0;
+        let mut abort_bucket: Option<&'static str> = None;
+
+        for &(page, latest_seq) in &conflicts {
+            let Some(txn_page) = txn.staged_write_page_bytes(page) else {
+                abort_bucket = Some("other");
+                break;
+            };
+            let Some(base_page) = txn.snapshot_base_page_bytes(page) else {
+                abort_bucket = Some("other");
+                break;
+            };
+            let Some(committed_page) = txn.read_latest_committed_page_bytes(cx, page).await? else {
+                abort_bucket = Some("other");
+                break;
+            };
+
+            let base_type = base_page.first().copied();
+            let committed_type = committed_page.first().copied();
+            let txn_type = txn_page.first().copied();
+            if base_type == Some(0x0D) && committed_type == Some(0x05) {
+                // Root leaf split into an interior table page under a peer.
+                abort_bucket = Some("structural");
+                break;
+            }
+            if base_type != Some(0x0D) || committed_type != Some(0x0D) || txn_type != Some(0x0D) {
+                abort_bucket = Some("non_leaf");
+                break;
+            }
+
+            let btree_ref = fsqlite_types::BtreeRef::Table(fsqlite_types::TableId::new(page.get()));
+            let Ok(base_parsed) = fsqlite_mvcc::parse_btree_page(
+                &base_page,
+                page_size,
+                reserved_per_page,
+                false,
+                btree_ref,
+            ) else {
+                abort_bucket = Some("other");
+                break;
+            };
+            let Ok(committed_parsed) = fsqlite_mvcc::parse_btree_page(
+                &committed_page,
+                page_size,
+                reserved_per_page,
+                false,
+                btree_ref,
+            ) else {
+                abort_bucket = Some("other");
+                break;
+            };
+            let Ok(txn_parsed) = fsqlite_mvcc::parse_btree_page(
+                &txn_page,
+                page_size,
+                reserved_per_page,
+                false,
+                btree_ref,
+            ) else {
+                abort_bucket = Some("other");
+                break;
+            };
+            let Ok(patch_committed) =
+                fsqlite_mvcc::diff_parsed_pages(&base_parsed, &committed_parsed)
+            else {
+                abort_bucket = Some("other");
+                break;
+            };
+            let Ok(patch_txn) = fsqlite_mvcc::diff_parsed_pages(&base_parsed, &txn_parsed) else {
+                abort_bucket = Some("other");
+                break;
+            };
+
+            total_txn_cell_ops = total_txn_cell_ops.saturating_add(patch_txn.cell_ops.len());
+            if total_txn_cell_ops > intent_budget {
+                abort_bucket = Some("intent_budget");
+                break;
+            }
+            if patch_touches_overflow_cell(&base_parsed, &patch_txn, usable_size)
+                || patch_touches_overflow_cell(&base_parsed, &patch_committed, usable_size)
+            {
+                abort_bucket = Some("non_leaf");
+                break;
+            }
+
+            match fsqlite_mvcc::evaluate_merge_ladder(
+                fsqlite_mvcc::lifecycle::WriteMergePolicy::Safe,
+                &base_page,
+                &committed_page,
+                &txn_page,
+                page_size,
+                reserved_per_page,
+                false,
+                fsqlite_types::MergePageKind::BtreeLeafTable,
+                btree_ref,
+                snapshot_schema_epoch,
+                current_schema_epoch,
+                None,
+                None,
+                None,
+            ) {
+                Ok(fsqlite_mvcc::MergeLadderResult::StructuredMergeSucceeded { merged_page }) => {
+                    prepared.push(PreparedSafeMerge {
+                        page,
+                        latest_seq,
+                        merged_page,
+                        committed_page,
+                    });
+                }
+                Ok(fsqlite_mvcc::MergeLadderResult::NoConflict) => {
+                    prepared.push(PreparedSafeMerge {
+                        page,
+                        latest_seq,
+                        merged_page: txn_page,
+                        committed_page,
+                    });
+                }
+                Ok(fsqlite_mvcc::MergeLadderResult::RebaseSucceeded { .. }) => {
+                    abort_bucket = Some("other");
+                    break;
+                }
+                Ok(fsqlite_mvcc::MergeLadderResult::AbortBusySnapshot)
+                | Err(fsqlite_mvcc::MergeError::CellOverlap { .. }) => {
+                    abort_bucket = Some("cell_overlap");
+                    break;
+                }
+                Err(fsqlite_mvcc::MergeError::PageOverflow { .. }) => {
+                    abort_bucket = Some("structural");
+                    break;
+                }
+                Err(_) => {
+                    abort_bucket = Some("other");
+                    break;
+                }
+            }
+        }
+
+        // Re-acquire the registry guard (waiting out any peer publication that
+        // began while we were unlocked) and re-verify zero TOCTOU drift.
+        let registry = self
+            .lock_registry_for_commit_validation(cx, Some(session_id), false)
+            .await?;
+
+        if let Some(bucket) = abort_bucket {
+            let mut stats = self.write_merge_stats.borrow_mut();
+            match bucket {
+                "cell_overlap" => stats.aborts_cell_overlap += 1,
+                "non_leaf" => stats.aborts_non_leaf_or_index += 1,
+                "structural" => stats.aborts_structural_or_split += 1,
+                "intent_budget" => stats.aborts_intent_budget += 1,
+                _ => stats.aborts_other += 1,
+            }
+            *commit_registry_guard = Some(registry);
+            return Ok(Vec::new());
+        }
+
+        let toctou_ok = if self.concurrent_commit_schema_snapshot_is_stale(&registry, session_id)? {
+            false
+        } else if let Some(handle) = registry.get(session_id) {
+            let pages_still_at_seq = prepared.iter().all(|m| {
+                self.concurrent_commit_index
+                    .latest(m.page)
+                    .is_none_or(|seq| seq <= m.latest_seq)
+            });
+            let reads_still_clean = !handle.wal_read_pages().any(|rp| {
+                rp != PageNumber::ONE
+                    && !prepared.iter().any(|m| m.page == rp)
+                    && self
+                        .concurrent_commit_index
+                        .latest(rp)
+                        .is_some_and(|seq| seq > snapshot_seq)
+            });
+            pages_still_at_seq && reads_still_clean
+        } else {
+            false
+        };
+
+        if !toctou_ok {
+            self.write_merge_stats.borrow_mut().aborts_other += 1;
+            *commit_registry_guard = Some(registry);
+            return Ok(Vec::new());
+        }
+
+        if let Some(mut handle) = registry.get_mut(session_id) {
+            for merge in &prepared {
+                handle.set_merged_base_seq(merge.page, merge.latest_seq);
+            }
+        }
+        *commit_registry_guard = Some(registry);
+        Ok(prepared)
+    }
+
+    /// Refine coarse page-level write witnesses on pure non-overflow `LeafTable`
+    /// (`0x0D`) mutations to exact `WitnessKey::Cell` witnesses derived by
+    /// diffing the transaction's staged leaf image against its snapshot base
+    /// image (GH#548).
+    ///
+    /// Runs synchronously BEFORE SSI validation for both first-committer and
+    /// merged transactions so disjoint same-leaf updates do not suffer false
+    /// page-level rw-cycles while true cell write skew and page-level range
+    /// scans still trigger full Cahill/Fekete SSI aborts.
+    fn refine_concurrent_leaf_write_witnesses(
+        &self,
+        registry: &mut ConcurrentRegistry,
+        session_id: u64,
+        txn: &TransactionKind,
+        freed_pending_pages: &[PageNumber],
+        schema_change_boundary: bool,
+    ) {
+        if schema_change_boundary
+            || !freed_pending_pages.is_empty()
+            || txn.has_allocated_or_freed_pages()
+        {
+            return;
+        }
+        let page_size = self.pager.page_size();
+        let reserved_per_page = txn
+            .snapshot_base_page_bytes(PageNumber::ONE)
+            .and_then(|bytes| parse_database_header_checked(&bytes).ok())
+            .map_or(0u8, |header| header.reserved_per_page);
+        let usable_size = page_size.usable(reserved_per_page);
+
+        let mut refinements: Vec<(PageNumber, PageNumber, Vec<u64>)> = Vec::new();
+        {
+            let Some(handle) = registry.get(session_id) else {
+                return;
+            };
+            for page in txn.write_set_page_numbers() {
+                if page == PageNumber::ONE {
+                    continue;
+                }
+                let (Some(base_page), Some(txn_page)) = (
+                    txn.snapshot_base_page_bytes(page),
+                    txn.staged_write_page_bytes(page),
+                ) else {
+                    continue;
+                };
+                if base_page.first() != Some(&0x0D) || txn_page.first() != Some(&0x0D) {
+                    continue;
+                }
+                let btree_ref =
+                    fsqlite_types::BtreeRef::Table(fsqlite_types::TableId::new(page.get()));
+                let (Ok(base_parsed), Ok(txn_parsed)) = (
+                    fsqlite_mvcc::parse_btree_page(
+                        &base_page,
+                        page_size,
+                        reserved_per_page,
+                        false,
+                        btree_ref,
+                    ),
+                    fsqlite_mvcc::parse_btree_page(
+                        &txn_page,
+                        page_size,
+                        reserved_per_page,
+                        false,
+                        btree_ref,
+                    ),
+                ) else {
+                    continue;
+                };
+                let Ok(patch) = fsqlite_mvcc::diff_parsed_pages(&base_parsed, &txn_parsed) else {
+                    continue;
+                };
+                if patch.cell_ops.is_empty()
+                    || patch_touches_overflow_cell(&base_parsed, &patch, usable_size)
+                {
+                    continue;
+                }
+                let mut tags = Vec::with_capacity(patch.cell_ops.len());
+                let mut all_rowids_known = true;
+                for op in &patch.cell_ops {
+                    let rowid = txn_parsed
+                        .cells
+                        .iter()
+                        .chain(base_parsed.cells.iter())
+                        .find(|cell| cell.cell_key_digest == op.cell_key_digest)
+                        .and_then(|cell| cell.rowid);
+                    let Some(rowid) = rowid else {
+                        all_rowids_known = false;
+                        break;
+                    };
+                    tags.push(u64::from_ne_bytes(rowid.to_ne_bytes()));
+                }
+                if !all_rowids_known || tags.is_empty() {
+                    continue;
+                }
+                let Some(btree_root) = handle.cell_read_root_for_leaf(page).or_else(|| {
+                    let only_this_non_header_page = handle
+                        .read_set()
+                        .iter()
+                        .all(|&rp| rp == PageNumber::ONE || rp == page);
+                    only_this_non_header_page.then_some(page)
+                }) else {
+                    continue;
+                };
+                refinements.push((page, btree_root, tags));
+            }
+        }
+        if !refinements.is_empty()
+            && let Some(mut handle) = registry.get_mut(session_id)
+        {
+            for (leaf_page, btree_root, tags) in refinements {
+                handle.refine_leaf_table_write_witnesses(leaf_page, btree_root, &tags);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn plan_concurrent_commit_with_registry<'a>(
         &self,
         registry: &mut ConcurrentRegistry,
-        wal_txn: Option<&mut TransactionKind>,
+        mut wal_txn: Option<&mut TransactionKind>,
         pending_conflict_pages: &[PageNumber],
         freed_pending_pages: &[PageNumber],
         schema_change_boundary: bool,
@@ -106852,12 +107536,21 @@ impl Connection {
         // and re-plan here with a transaction on fallback.
         let begin_time_serializable = registry.get(session_id).is_none_or(|handle| {
             if handle.serializable()
-                && let Some(txn) = wal_txn
+                && let Some(txn) = wal_txn.as_deref_mut()
             {
                 txn.set_wal_serializable_reads(handle.wal_read_pages());
             }
             handle.serializable()
         });
+        if let Some(txn) = wal_txn.as_deref() {
+            self.refine_concurrent_leaf_write_witnesses(
+                registry,
+                session_id,
+                txn,
+                freed_pending_pages,
+                schema_change_boundary,
+            );
+        }
         let audit_hash = session_id ^ planned_commit_seq.get();
         let gate_skipped_ssi =
             begin_time_serializable && self.should_skip_ssi_validation(audit_hash);
@@ -107542,32 +108235,62 @@ impl Connection {
             // publish (failed physical write, Busy retry, dropped future).
             let mut publication_lease: Option<PublicationPendingLease> = None;
             let mut concurrent_commit_plan: Option<PreparedConcurrentCommit> = None;
-            if let Some(registry) = commit_registry_guard
-                .as_mut()
-                .filter(|_| is_concurrent_txn)
-            {
-                let plan_ref = self.plan_concurrent_commit_with_registry(
-                    registry,
-                    self.active_txn.borrow_mut().as_mut(),
-                    &pending_conflict_pages,
-                    &freed_pending_pages,
-                    schema_cookie_to_publish.is_some(),
-                    &mut concurrent_commit_plan,
-                )?;
-                publication_lease = Some(Self::mark_concurrent_commit_publication_pending(
-                    registry, plan_ref,
-                )?);
-                // End of the under-lock validate/reserve phase.
-                registry.mark_validate_done();
+            let mut did_safe_merge = false;
+            if commit_registry_guard.is_some() && is_concurrent_txn {
+                let mut active_txn_guard = ActiveTxnRestoreGuard::take(&self.active_txn);
+                let prepared_safe_merges = if !validation_is_schema_change
+                    && !self.pager.is_memory()
+                    && let Some(txn) = active_txn_guard.as_mut()
+                {
+                    self.try_safe_merge_for_commit(
+                        cx,
+                        &mut commit_registry_guard,
+                        txn,
+                        validation_session_id,
+                        &freed_pending_pages,
+                    )
+                    .await?
+                } else {
+                    Vec::new()
+                };
+                if let Some(registry) = commit_registry_guard.as_mut() {
+                    let plan_ref = match self.plan_concurrent_commit_with_registry(
+                        registry,
+                        active_txn_guard.as_mut(),
+                        &pending_conflict_pages,
+                        &freed_pending_pages,
+                        schema_cookie_to_publish.is_some(),
+                        &mut concurrent_commit_plan,
+                    ) {
+                        Ok(plan_ref) => plan_ref,
+                        Err(error) => {
+                            self.record_post_merge_plan_rejection(&prepared_safe_merges, &error);
+                            return Err(error);
+                        }
+                    };
+                    if !prepared_safe_merges.is_empty()
+                        && let Some(txn) = active_txn_guard.as_mut()
+                    {
+                        self.apply_prepared_safe_merges(txn, &prepared_safe_merges)?;
+                        did_safe_merge = true;
+                    }
+                    publication_lease = Some(Self::mark_concurrent_commit_publication_pending(
+                        registry, plan_ref,
+                    )?);
+                    // End of the under-lock validate/reserve phase.
+                    registry.mark_validate_done();
+                }
             }
             // bd-i0tn6 S3: a validated concurrent commit that does not change
             // the schema runs its physical write without the registry guard
             // and re-acquires it only to publish. Its page locks (held until
             // publication) keep peers off its pages, and its publication-
             // pending mark holds back any validator it could share an SSI
-            // edge with. A schema change keeps the guard across its write.
+            // edge with. A schema change or safe-merged commit keeps the guard
+            // across its write.
             let write_unlocked = concurrent_commit_plan.is_some()
                 && !validation_is_schema_change
+                && !did_safe_merge
                 && !self.pager.is_memory();
             let mut unlocked_write = if write_unlocked
                 && let Some(registry) = commit_registry_guard.take()
@@ -107658,27 +108381,66 @@ impl Connection {
                             break;
                         }
                         if commit_uses_registry {
-                            let mut registry = self
-                                .lock_registry_for_commit_validation(
+                            let mut retry_registry_guard = Some(
+                                self.lock_registry_for_commit_validation(
                                     cx,
                                     validation_session_id,
                                     validation_is_schema_change,
                                 )
-                                .await?;
+                                .await?,
+                            );
+                            let mut retry_did_safe_merge = false;
                             if is_concurrent_txn {
-                                let plan_ref = self.plan_concurrent_commit_with_registry(
-                                    &mut registry,
-                                    self.active_txn.borrow_mut().as_mut(),
-                                    &pending_conflict_pages,
-                                    &freed_pending_pages,
-                                    schema_cookie_to_publish.is_some(),
-                                    &mut concurrent_commit_plan,
-                                )?;
-                                publication_lease =
-                                    Some(Self::mark_concurrent_commit_publication_pending(
-                                        &mut registry,
-                                        plan_ref,
-                                    )?);
+                                let mut active_txn_guard =
+                                    ActiveTxnRestoreGuard::take(&self.active_txn);
+                                let prepared_safe_merges = if !validation_is_schema_change
+                                    && !self.pager.is_memory()
+                                    && let Some(txn) = active_txn_guard.as_mut()
+                                {
+                                    self.try_safe_merge_for_commit(
+                                        cx,
+                                        &mut retry_registry_guard,
+                                        txn,
+                                        validation_session_id,
+                                        &freed_pending_pages,
+                                    )
+                                    .await?
+                                } else {
+                                    Vec::new()
+                                };
+                                if let Some(registry) = retry_registry_guard.as_mut() {
+                                    let plan_ref = match self.plan_concurrent_commit_with_registry(
+                                        registry,
+                                        active_txn_guard.as_mut(),
+                                        &pending_conflict_pages,
+                                        &freed_pending_pages,
+                                        schema_cookie_to_publish.is_some(),
+                                        &mut concurrent_commit_plan,
+                                    ) {
+                                        Ok(plan_ref) => plan_ref,
+                                        Err(error) => {
+                                            self.record_post_merge_plan_rejection(
+                                                &prepared_safe_merges,
+                                                &error,
+                                            );
+                                            return Err(error);
+                                        }
+                                    };
+                                    if !prepared_safe_merges.is_empty()
+                                        && let Some(txn) = active_txn_guard.as_mut()
+                                    {
+                                        self.apply_prepared_safe_merges(
+                                            txn,
+                                            &prepared_safe_merges,
+                                        )?;
+                                        retry_did_safe_merge = true;
+                                    }
+                                    publication_lease =
+                                        Some(Self::mark_concurrent_commit_publication_pending(
+                                            registry,
+                                            plan_ref,
+                                        )?);
+                                }
                             } else if serialized_schema_change
                                 && self.concurrent_write_generation.load(AtomicOrdering::Acquire)
                                     != self.concurrent_begin_write_generation.get()
@@ -107687,14 +108449,19 @@ impl Connection {
                                     conflicting_pages: String::new(),
                                 });
                             }
-                            // This re-acquired guard has its own phase clock, so
-                            // mark validation again after the retry re-plan.
-                            registry.mark_validate_done();
-                            if write_unlocked && concurrent_commit_plan.is_some() {
-                                unlocked_write = Some(registry.release_after_validation());
-                            } else {
-                                unlocked_write = None;
-                                commit_registry_guard = Some(registry);
+                            if let Some(mut registry) = retry_registry_guard.take() {
+                                // This re-acquired guard has its own phase clock, so
+                                // mark validation again after the retry re-plan.
+                                registry.mark_validate_done();
+                                if write_unlocked
+                                    && !retry_did_safe_merge
+                                    && concurrent_commit_plan.is_some()
+                                {
+                                    unlocked_write = Some(registry.release_after_validation());
+                                } else {
+                                    unlocked_write = None;
+                                    commit_registry_guard = Some(registry);
+                                }
                             }
                         }
                         commit_res = {
@@ -113569,24 +114336,35 @@ impl Connection {
                     )],
                 }])
             }
-            // ── Research-grade commit-path safety regime (spec §5.10) ────
-            // `SAFE` (default) runs full SSI every commit. `LAB_UNSAFE`
-            // enables the e-process skip gate with bounded false-negative
+            // ── Commit-path write-merge & safety regime (spec §5.10 / GH#548) ────
+            // `OFF` disables the safe merge ladder (all same-page base drift
+            // aborts with `SQLITE_BUSY_SNAPSHOT`) while keeping full SSI active.
+            // `SAFE` (default) enables the safe merge ladder AND runs full SSI
+            // every commit. `LAB_UNSAFE` keeps the merge ladder active and
+            // enables the e-process SSI skip gate with bounded false-negative
             // rate. Emits a startup warning the first time LAB_UNSAFE is
             // activated on this connection.
             "fsqlite.write_merge" | "write_merge" => {
                 if let Some(ref val) = pragma.value {
                     let raw = parse_pragma_identifier(val, "fsqlite.write_merge")?;
                     let mode = match raw.as_str() {
+                        "OFF" => WriteMergeMode::Off,
                         "SAFE" => WriteMergeMode::Safe,
                         "LAB_UNSAFE" | "LABUNSAFE" => WriteMergeMode::LabUnsafe,
                         other => {
                             return Err(FrankenError::Internal(format!(
-                                "PRAGMA fsqlite.write_merge must be SAFE or LAB_UNSAFE, got `{other}`"
+                                "PRAGMA fsqlite.write_merge must be OFF, SAFE, or LAB_UNSAFE, got `{other}`"
                             )));
                         }
                     };
                     self.write_merge_mode.set(mode);
+                    if let Some(session_id) = *self.concurrent_session_id.borrow()
+                        && let Some(handle) = self.concurrent_handle_for_session(session_id)
+                    {
+                        handle
+                            .lock()
+                            .set_safe_write_merge_enabled(mode != WriteMergeMode::Off);
+                    }
                     if mode == WriteMergeMode::LabUnsafe
                         && !self.write_merge_lab_unsafe_warned.replace(true)
                     {
@@ -113612,6 +114390,57 @@ impl Connection {
                         values: vec![SqliteValue::Text(mode.as_label().to_owned().into())],
                     }])
                 }
+            }
+            "fsqlite.write_merge_max_intents" | "write_merge_max_intents" => {
+                if let Some(ref val) = pragma.value {
+                    let budget =
+                        parse_pragma_nonnegative_usize(val, "fsqlite.write_merge_max_intents")?;
+                    self.write_merge_max_intents.set(budget);
+                    if let Some(session_id) = *self.concurrent_session_id.borrow()
+                        && let Some(handle) = self.concurrent_handle_for_session(session_id)
+                    {
+                        handle.lock().set_intent_budget(budget);
+                    }
+                }
+                let budget = i64::try_from(self.write_merge_max_intents.get()).unwrap_or(i64::MAX);
+                Ok(vec![Row {
+                    values: vec![SqliteValue::Integer(budget)],
+                }])
+            }
+            "fsqlite.write_merge_stats" | "write_merge_stats" => {
+                let mode = self.write_merge_mode.get();
+                let ssi_active = i64::from(mode != WriteMergeMode::LabUnsafe);
+                let max_intents =
+                    i64::try_from(self.write_merge_max_intents.get()).unwrap_or(i64::MAX);
+                let stats = *self.write_merge_stats.borrow();
+                Ok(vec![Row {
+                    values: vec![
+                        SqliteValue::Text(mode.as_label().to_owned().into()),
+                        SqliteValue::Integer(ssi_active),
+                        SqliteValue::Integer(max_intents),
+                        SqliteValue::Integer(i64::try_from(stats.attempts).unwrap_or(i64::MAX)),
+                        SqliteValue::Integer(
+                            i64::try_from(stats.structured_merges).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(
+                            i64::try_from(stats.aborts_policy_off).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(
+                            i64::try_from(stats.aborts_cell_overlap).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(
+                            i64::try_from(stats.aborts_non_leaf_or_index).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(
+                            i64::try_from(stats.aborts_structural_or_split).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(
+                            i64::try_from(stats.aborts_intent_budget).unwrap_or(i64::MAX),
+                        ),
+                        SqliteValue::Integer(i64::try_from(stats.aborts_ssi).unwrap_or(i64::MAX)),
+                        SqliteValue::Integer(i64::try_from(stats.aborts_other).unwrap_or(i64::MAX)),
+                    ],
+                }])
             }
             // ── SSI e-process Type-I error bound (spec §5.10) ────────────
             // Controls the `α` in the `1/α` rejection threshold of the
@@ -116864,6 +117693,25 @@ impl Connection {
     #[must_use]
     pub fn write_merge_mode(&self) -> WriteMergeMode {
         self.write_merge_mode.get()
+    }
+
+    /// Returns the configured per-transaction write-intent budget (`PRAGMA
+    /// fsqlite.write_merge_max_intents`).
+    #[must_use]
+    pub fn write_merge_max_intents(&self) -> usize {
+        self.write_merge_max_intents.get()
+    }
+
+    /// Returns a snapshot of this connection's safe write-merge ladder
+    /// statistics (`PRAGMA fsqlite.write_merge_stats`).
+    #[must_use]
+    pub fn write_merge_stats(&self) -> WriteMergeStats {
+        *self.write_merge_stats.borrow()
+    }
+
+    /// Resets this connection's safe write-merge ladder counters to zero.
+    pub fn reset_write_merge_stats(&self) {
+        *self.write_merge_stats.borrow_mut() = WriteMergeStats::default();
     }
 
     /// Consults the anytime-valid e-process gate to decide whether the

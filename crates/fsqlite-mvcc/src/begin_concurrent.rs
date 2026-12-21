@@ -482,6 +482,14 @@ pub struct ConcurrentHandle {
     state: TransactionState,
     /// Pages read by this transaction (for SSI rw-antidependency detection).
     read_set: PageSet,
+    /// Pages that carried an explicit page-level read witness (e.g. a B-tree
+    /// range or full-table scan via `record_read_witness(WitnessKey::Page)`),
+    /// as distinct from implicit physical page fetches (`record_read`).
+    explicit_page_reads: PageSet,
+    /// Leaf pages that carried at least one fine-grained `WitnessKey::Cell`
+    /// read witness, allowing an implicit `WitnessKey::Page` fetch on that
+    /// same leaf to refine to exact cell witnesses when no range scan occurred.
+    cell_read_leaves: PageSet,
     /// Granular read witnesses bucketed by page for O(1) page-level lookup.
     /// Uses SmallVec to avoid allocations for the common case of 1-4 witnesses per page.
     read_index: PageMap<smallvec::SmallVec<[WitnessKey; 4]>>,
@@ -540,6 +548,18 @@ pub struct ConcurrentHandle {
     /// preparation's nor its statements' page-lock contention. Validation and
     /// lock acquisition are unchanged. Cleared on reuse.
     observation_quiet: bool,
+    /// Bounded write-intent log captured on the public `Connection` path for
+    /// commit-time safe merge eligibility and budget enforcement (GH#548).
+    intent_ops: Vec<fsqlite_types::IntentOp>,
+    /// Maximum number of write intents retained per concurrent transaction.
+    intent_budget: usize,
+    /// Set to `true` once a transaction's writes exceed `intent_budget`;
+    /// the commit-time merge ladder must fail closed to `BusySnapshot` retry.
+    intent_budget_exhausted: bool,
+    /// Whether `PRAGMA fsqlite.write_merge` permits commit-time safe merge
+    /// evaluation for `LeafTable` base drift (true for `SAFE` and `LAB_UNSAFE`,
+    /// false for `OFF`).
+    safe_write_merge_enabled: bool,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -555,6 +575,11 @@ struct PageTxnState {
     /// but don't trigger FCW conflicts. This eliminates false conflicts when
     /// disjoint inserts both update freelist metadata on page 1.
     metadata_exempt: bool,
+    /// GH#548: Per-page FCW horizon established by a verified safe merge
+    /// against `committed_page` at this `CommitSeq`. Keeping `handle.snapshot.high`
+    /// unchanged preserves full SSI edge discovery against all concurrent peers
+    /// while admitting only this merged page up to `merged_base_seq`.
+    merged_base_seq: Option<CommitSeq>,
 }
 
 impl PageTxnState {
@@ -697,6 +722,8 @@ impl ConcurrentHandle {
             private_eof_pages: PageSet::default(),
             state: TransactionState::Active,
             read_set: PageSet::default(),
+            explicit_page_reads: PageSet::default(),
+            cell_read_leaves: PageSet::default(),
             read_index: PageMap::default(),
             global_read_witnesses: Vec::new(),
             write_index: PageMap::default(),
@@ -711,7 +738,81 @@ impl ConcurrentHandle {
             view_parts_cache: None,
             witness_summaries_cache: None,
             observation_quiet: false,
+            intent_ops: Vec::new(),
+            intent_budget: Self::DEFAULT_INTENT_BUDGET,
+            intent_budget_exhausted: false,
+            safe_write_merge_enabled: true,
         }
+    }
+
+    /// Enable or disable commit-time safe write-merge deferral for this session.
+    pub fn set_safe_write_merge_enabled(&mut self, enabled: bool) {
+        self.safe_write_merge_enabled = enabled;
+    }
+
+    /// Whether commit-time safe write-merge deferral is enabled for this session.
+    #[must_use]
+    pub const fn safe_write_merge_enabled(&self) -> bool {
+        self.safe_write_merge_enabled
+    }
+
+    /// Default per-transaction write-intent budget for the safe merge ladder.
+    pub const DEFAULT_INTENT_BUDGET: usize = 1024;
+
+    /// Configure the maximum number of write intents retained for this
+    /// concurrent transaction before the safe merge ladder fails closed.
+    pub fn set_intent_budget(&mut self, budget: usize) {
+        self.intent_budget = budget;
+        if self.intent_ops.len() > budget {
+            self.intent_ops.truncate(budget);
+            self.intent_budget_exhausted = true;
+        }
+    }
+
+    /// Maximum write intents retained for this transaction.
+    #[must_use]
+    pub const fn intent_budget(&self) -> usize {
+        self.intent_budget
+    }
+
+    /// Captured bounded write intents for this transaction.
+    #[must_use]
+    pub fn intent_ops(&self) -> &[fsqlite_types::IntentOp] {
+        &self.intent_ops
+    }
+
+    /// Whether this transaction exceeded its bounded write-intent budget.
+    #[must_use]
+    pub const fn intent_budget_exhausted(&self) -> bool {
+        self.intent_budget_exhausted
+    }
+
+    /// Append a semantic write intent if within budget; otherwise mark the
+    /// intent budget exhausted without unbounded growth.
+    pub fn record_write_intent(&mut self, intent: fsqlite_types::IntentOp) {
+        if self.intent_budget_exhausted || self.intent_ops.len() >= self.intent_budget {
+            self.intent_budget_exhausted = true;
+            return;
+        }
+        self.intent_ops.push(intent);
+    }
+
+    /// Record the verified committed `CommitSeq` horizon that the safe merge
+    /// ladder merged against for `page`, without advancing `snapshot.high`.
+    pub fn set_merged_base_seq(&mut self, page: PageNumber, committed_seq: CommitSeq) -> bool {
+        if let Some(state) = self.page_states.get_mut(&page) {
+            state.merged_base_seq = Some(committed_seq);
+            return true;
+        }
+        false
+    }
+
+    /// Per-page FCW horizon established by a verified safe merge, if any.
+    #[must_use]
+    pub fn merged_base_seq(&self, page: PageNumber) -> Option<CommitSeq> {
+        self.page_states
+            .get(&page)
+            .and_then(|state| state.merged_base_seq)
     }
 
     /// bd-7dxmt: mark this transaction as an internal attempt whose conflict
@@ -760,6 +861,12 @@ impl ConcurrentHandle {
         if !self.read_set.is_empty() {
             self.read_set.clear();
         }
+        if !self.explicit_page_reads.is_empty() {
+            self.explicit_page_reads.clear();
+        }
+        if !self.cell_read_leaves.is_empty() {
+            self.cell_read_leaves.clear();
+        }
         if !self.read_index.is_empty() {
             self.read_index.clear();
         }
@@ -778,6 +885,12 @@ impl ConcurrentHandle {
         self.marked_for_abort.set(false);
         self.publication_pending = false;
         self.observation_quiet = false;
+        if !self.intent_ops.is_empty() {
+            self.intent_ops.clear();
+        }
+        self.intent_budget = Self::DEFAULT_INTENT_BUDGET;
+        self.intent_budget_exhausted = false;
+        self.safe_write_merge_enabled = true;
     }
 
     /// Returns the read snapshot for this concurrent transaction.
@@ -1054,6 +1167,15 @@ impl ConcurrentHandle {
         {
             return;
         }
+        match &key {
+            WitnessKey::Page(page) => {
+                self.explicit_page_reads.insert(*page);
+            }
+            WitnessKey::Cell { leaf_page, .. } => {
+                self.cell_read_leaves.insert(*leaf_page);
+            }
+            _ => {}
+        }
         if let Some(p) = witness_key_page(&key) {
             if self.read_set.insert(p) {
                 self.read_index.entry(p).or_default().push(key);
@@ -1076,6 +1198,28 @@ impl ConcurrentHandle {
 
     /// Record a granular write witness for fine-grained SSI.
     pub fn record_write_witness(&mut self, key: WitnessKey) {
+        // Capture a bounded write-intent footprint alongside fine-grained write
+        // witnesses so the commit-time safe merge ladder can enforce the intent
+        // budget without touching uncontended read-only paths.
+        if let WitnessKey::Cell {
+            btree_root, tag, ..
+        } = &key
+        {
+            let table = fsqlite_types::TableId::new(btree_root.get());
+            #[allow(clippy::cast_possible_wrap)]
+            let row_key = fsqlite_types::RowId::new(*tag as i64);
+            let mut footprint = fsqlite_types::IntentFootprint::empty();
+            footprint.structural = fsqlite_types::StructuralEffects::NONE;
+            self.record_write_intent(fsqlite_types::IntentOp {
+                schema_epoch: self.snapshot.schema_epoch.get(),
+                footprint,
+                op: fsqlite_types::IntentOpKind::Update {
+                    table,
+                    key: row_key,
+                    new_record: Vec::new(),
+                },
+            });
+        }
         if let Some(p) = witness_key_page(&key) {
             let witnesses = self.write_index.entry(p).or_default();
             if !witnesses.iter().any(|existing| existing == &key) {
@@ -1159,6 +1303,72 @@ impl ConcurrentHandle {
         self.read_set.len()
     }
 
+    #[inline]
+    fn is_superseded_implicit_page_read(&self, key: &WitnessKey) -> bool {
+        matches!(
+            key,
+            WitnessKey::Page(page)
+                if !self.explicit_page_reads.contains(page)
+                    && self.cell_read_leaves.contains(page)
+        )
+    }
+
+    /// Resolve the unique B-tree root associated with cell read witnesses on
+    /// `leaf`, if all point reads on `leaf` belong to a single table root.
+    #[must_use]
+    pub fn cell_read_root_for_leaf(&self, leaf: PageNumber) -> Option<PageNumber> {
+        let mut root: Option<PageNumber> = None;
+        for key in self.read_index.values().flatten() {
+            if let WitnessKey::Cell {
+                btree_root,
+                leaf_page,
+                ..
+            } = key
+                && *leaf_page == leaf
+            {
+                match root {
+                    None => root = Some(*btree_root),
+                    Some(existing) if existing == *btree_root => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        root
+    }
+
+    /// Replace an implicit coarse `WitnessKey::Page(leaf_page)` write witness
+    /// with the exact modified table-cell witnesses proven by a diff of the
+    /// staged leaf page against its snapshot base (GH#548).
+    ///
+    /// Leaves `page_states` (FCW & page locks) untouched so FCW and merge-ladder
+    /// checks continue to observe `leaf_page`, while SSI evaluates rw-edges at
+    /// exact cell granularity (still conflicting with any range-scan
+    /// `WitnessKey::Page` witness on `leaf_page` or `btree_root`).
+    pub fn refine_leaf_table_write_witnesses(
+        &mut self,
+        leaf_page: PageNumber,
+        btree_root: PageNumber,
+        cell_tags: &[u64],
+    ) {
+        if cell_tags.is_empty() {
+            return;
+        }
+        if let Some(witnesses) = self.write_index.get_mut(&leaf_page) {
+            witnesses.retain(|existing| !matches!(existing, WitnessKey::Page(p) if *p == leaf_page));
+            if witnesses.is_empty() {
+                self.write_index.remove(&leaf_page);
+            }
+        }
+        for &tag in cell_tags {
+            self.record_write_witness(WitnessKey::Cell {
+                btree_root,
+                leaf_page,
+                tag,
+            });
+        }
+        self.invalidate_witness_summaries();
+    }
+
     /// Returns witness keys for all read pages (for SSI validation).
     #[must_use]
     pub fn read_witness_keys(&self) -> Vec<WitnessKey> {
@@ -1170,7 +1380,11 @@ impl ConcurrentHandle {
                 .sum::<usize>();
         let mut keys = Vec::with_capacity(capacity);
         for witnesses in self.read_index.values() {
-            keys.extend(witnesses.iter().cloned());
+            for key in witnesses {
+                if !self.is_superseded_implicit_page_read(key) {
+                    keys.push(key.clone());
+                }
+            }
         }
         keys.extend(self.global_read_witnesses.iter().cloned());
         keys
@@ -1359,9 +1573,10 @@ impl ActiveTxnView for ConcurrentHandle {
 
         // Level 1: Refined check against witnesses for THIS page only.
         if let Some(witnesses) = self.read_index.get(&page) {
-            return witnesses
-                .iter()
-                .any(|w| crate::witness_plane::witness_keys_overlap(w, key));
+            return witnesses.iter().any(|w| {
+                !self.is_superseded_implicit_page_read(w)
+                    && crate::witness_plane::witness_keys_overlap(w, key)
+            });
         }
 
         // Fallback: If no granular index but page is in read_set, assume overlap.
@@ -2809,6 +3024,27 @@ pub fn validate_first_committer_wins(
     validate_first_committer_wins_in_domain(handle, commit_index, default_domain.as_ref())
 }
 
+/// Inspect write-set pages that have drifted past their FCW baseline without
+/// aborting the handle or recording conflict heat.
+#[must_use]
+pub fn peek_fcw_conflicts(
+    handle: &ConcurrentHandle,
+    commit_index: &CommitIndex,
+) -> Vec<(PageNumber, CommitSeq)> {
+    let snapshot_seq = handle.snapshot.high;
+    let mut conflicts = Vec::new();
+    for page in handle.tracked_write_conflict_pages_iter() {
+        let baseline = handle.merged_base_seq(page).unwrap_or(snapshot_seq);
+        if let Some(committed_seq) = commit_index.latest(page)
+            && committed_seq > baseline
+        {
+            conflicts.push((page, committed_seq));
+        }
+    }
+    conflicts.sort_unstable_by_key(|(page, _)| *page);
+    conflicts
+}
+
 /// Validate the write set against the commit index using first-committer-wins,
 /// recording conflict heat into the provided database-owned topology domain.
 pub fn validate_first_committer_wins_in_domain(
@@ -2821,8 +3057,9 @@ pub fn validate_first_committer_wins_in_domain(
     let mut max_conflicting_seq = CommitSeq::ZERO;
 
     for page in handle.tracked_write_conflict_pages_iter() {
+        let baseline = handle.merged_base_seq(page).unwrap_or(snapshot_seq);
         if let Some(committed_seq) = commit_index.latest(page)
-            && committed_seq > snapshot_seq
+            && committed_seq > baseline
         {
             conflicting_pages.push(page);
             if committed_seq > max_conflicting_seq {
@@ -5643,6 +5880,7 @@ pub fn concurrent_rollback_to_savepoint(
                 is_conflict_only: snapshot_state.is_conflict_only,
                 held_lock: true,
                 metadata_exempt: snapshot_state.metadata_exempt,
+                merged_base_seq: None,
             },
         );
     }

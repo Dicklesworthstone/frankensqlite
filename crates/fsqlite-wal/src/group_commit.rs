@@ -229,6 +229,12 @@ pub struct TransactionFrameBatch {
     /// transition only when every conflict candidate has a baseline and the
     /// latest committed full-page image is identical to it.
     pub conflict_page_baselines: TransactionBatchConflictBaselines,
+    /// Full-page committed images that the safe merge ladder (`WriteMergeMode::Safe`)
+    /// merged against for specific conflicting write pages. Under the serialized WAL
+    /// append gate, a page in `conflict_pages` with a matching entry here is admitted
+    /// iff the latest committed WAL image for that page is still byte-identical to
+    /// the recorded committed base (otherwise the commit fails closed with `BusySnapshot`).
+    pub merged_page_bases: TransactionBatchConflictBaselines,
     /// Lane-local staging context captured before group-commit submission.
     pub context: TransactionFrameBatchContext,
     /// bd-gh302 / bd-0shxy: the exact durable freelist content this batch's
@@ -406,6 +412,7 @@ impl TransactionFrameBatch {
             conflict_pages: TransactionBatchPageNumbers::new(),
             conflict_snapshot: None,
             conflict_page_baselines: TransactionBatchConflictBaselines::new(),
+            merged_page_bases: TransactionBatchConflictBaselines::new(),
             context: TransactionFrameBatchContext::default(),
             published_durable_freelist: None,
             freed_pages: Vec::new(),

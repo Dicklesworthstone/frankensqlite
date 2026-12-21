@@ -33,7 +33,7 @@ pub use fsqlite_core::connection::{
     CommitExecutionRecord, CommitExecutionSnapshot, Connection, ConnectionEnv,
     DatabaseImageReceipt, FallbackExecutionRecord, FallbackExecutionSnapshot, IoPollStrategy,
     PagerBackend, PreparedStatement, Row, RuntimeConfig, RuntimeContext, TraceEvent, TraceMask,
-    init_global_runtime,
+    WriteMergeMode, WriteMergeStats, init_global_runtime,
 };
 pub use fsqlite_error::{DatabaseImagePublicationErrorClass, FrankenError};
 pub use fsqlite_types::SqliteValue;

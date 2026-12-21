@@ -1167,6 +1167,19 @@ pub trait WalBackend: Send + Sync {
         self.read_page(cx, page_number)
     }
 
+    /// Read the latest committed WAL image for `page_number`, refreshing past
+    /// any pinned read snapshot without disturbing the transaction's own
+    /// pinned snapshot. Used by the commit-time safe merge ladder (GH#548) to
+    /// inspect concurrent peer commits and verify CAS freshness under the WAL
+    /// append gate.
+    fn read_latest_committed_page<'a>(
+        &'a mut self,
+        _cx: &'a Cx,
+        _page_number: u32,
+    ) -> WalFuture<'a, Option<Vec<u8>>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
     /// Read a page from the WAL using a previously pinned read snapshot.
     ///
     /// This method takes `&self` instead of `&mut self`, enabling callers to
@@ -2131,6 +2144,49 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     /// Default returns empty; pager-backed implementations override.
     fn write_set_page_numbers(&self) -> Vec<PageNumber> {
         Vec::new()
+    }
+
+    /// Return a copy of the transaction's currently staged dirty bytes for
+    /// `page_no`, if present in the write set (GH#548).
+    fn staged_write_page_bytes(&self, _page_no: PageNumber) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Return a copy of the immutable begin-time snapshot image for `page_no`
+    /// if retained by the transaction's read cache (GH#548).
+    fn snapshot_base_page_bytes(&self, _page_no: PageNumber) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Read the latest committed image for `page_no` (consulting the WAL
+    /// beyond this transaction's pinned snapshot, then falling back to the
+    /// main database file) without modifying this transaction's snapshot
+    /// (GH#548).
+    fn read_latest_committed_page_bytes<'a>(
+        &'a self,
+        _cx: &'a Cx,
+        _page_no: PageNumber,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>>> + 'a {
+        std::future::ready(Ok(None))
+    }
+
+    /// Replace a staged dirty page in the write set with a safely merged page
+    /// image and record the exact committed peer image that the merge was
+    /// computed against for append-gate CAS validation (GH#548).
+    fn apply_safe_merged_page(
+        &mut self,
+        _page_no: PageNumber,
+        _merged_bytes: Vec<u8>,
+        _committed_base_bytes: Vec<u8>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Conservative check for whether this transaction has allocated or freed
+    /// any database pages (used by the safe merge ladder to refuse structural
+    /// / split / overflow-churn merges).
+    fn has_allocated_or_freed_pages(&self) -> bool {
+        true
     }
 
     /// Whether a cached page image may be stale because of transaction-local
@@ -3490,6 +3546,40 @@ impl TransactionHandle for TransactionKind {
 
     fn write_set_page_numbers(&self) -> Vec<PageNumber> {
         dispatch_transaction_kind!(self, txn => txn.write_set_page_numbers())
+    }
+
+    fn staged_write_page_bytes(&self, page_no: PageNumber) -> Option<Vec<u8>> {
+        dispatch_transaction_kind!(self, txn => txn.staged_write_page_bytes(page_no))
+    }
+
+    fn snapshot_base_page_bytes(&self, page_no: PageNumber) -> Option<Vec<u8>> {
+        dispatch_transaction_kind!(self, txn => txn.snapshot_base_page_bytes(page_no))
+    }
+
+    fn read_latest_committed_page_bytes<'a>(
+        &'a self,
+        cx: &'a Cx,
+        page_no: PageNumber,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>>> + 'a {
+        async move {
+            dispatch_transaction_kind!(self, txn => txn.read_latest_committed_page_bytes(cx, page_no).await)
+        }
+    }
+
+    fn apply_safe_merged_page(
+        &mut self,
+        page_no: PageNumber,
+        merged_bytes: Vec<u8>,
+        committed_base_bytes: Vec<u8>,
+    ) -> Result<bool> {
+        dispatch_transaction_kind!(
+            self,
+            txn => txn.apply_safe_merged_page(page_no, merged_bytes, committed_base_bytes)
+        )
+    }
+
+    fn has_allocated_or_freed_pages(&self) -> bool {
+        dispatch_transaction_kind!(self, txn => txn.has_allocated_or_freed_pages())
     }
 
     fn is_page_dirty(&self, page_no: PageNumber) -> bool {

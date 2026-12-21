@@ -212,15 +212,17 @@ This README describes the target end-state architecture. The runnable code today
 - Extensions: FTS5, JSON1 (`json_each`/`json_tree`), R-tree/geopoly, ICU, and misc (`generate_series`) register their scalar functions and/or virtual-table modules in the live engine. FTS3/FTS4 are helper-level only — no virtual-table module is registered, so `CREATE VIRTUAL TABLE ... USING fts3` (or `fts4`) returns a not-implemented error. The session extension is a manual library facade (see its section below). `dbstat`, `carray`, and `dbpage` are not implemented. Feature-gating caveat: the engine-side extension set is controlled by `fsqlite-core`'s `extensions`/`ext-*` features, which sit in its *default* feature set — `native` deliberately does **not** imply them (fsqlite#356) — and the top-level `fsqlite` crate's `json`/`fts5`/`rtree`/`icu`/`misc` features forward to the matching engine registration features. With default features enabled the full built-in set is present; to strip an extension, use `default-features = false` on `fsqlite` (or `fsqlite-core`) and opt back into `native` plus the specific extension features you want.
 - Dormant performance machinery: the vectorized batch kernels in `fsqlite-vdbe` (`vectorized_*.rs`: hash join, sort, aggregation, morsel dispatch) are a benchmarked library with no live call sites — only the vectorized `MakeRecord` encoder (`PRAGMA fsqlite.vectorized_makerecord`, on by default) is wired; the Silo-style epoch group-commit module (`fsqlite-mvcc/src/silo_epoch.rs`) is an unwired scaffold; and the pattern-matching VDBE JIT is functional but **off by default** (`PRAGMA fsqlite.jit_enable = 1` opts in; `PRAGMA fsqlite_jit_stats` shows whether it is engaging).
 - Storage stack status: `fsqlite-vfs`, `fsqlite-pager`, `fsqlite-wal`, `fsqlite-mvcc`, and `fsqlite-btree` are wired into default runtime execution. Remaining work focuses on removing residual fallback paths, closing opcode/behavior gaps, and finishing parity/certification tracks.
-- Safe write-merge ladder status: the ladder described below (intent replay +
-  structured page patches) is **design plus dormant implementation, not live
-  commit behavior**. The production commit path resolves every same-page
-  base-drift conflict by abort/retry (`SQLITE_BUSY_SNAPSHOT`); the rebase and
-  patch-merge code exists in `fsqlite-mvcc` but is exercised only by tests,
-  the intent log is not yet populated during writes, and
-  `PRAGMA fsqlite.write_merge` currently functions as an SSI-validation
-  switch (`SAFE`/`LAB_UNSAFE`; `OFF` is not accepted). Wiring the ladder
-  into the live conflict path is tracked in bd-3d5y3 / bd-p4dcv.
+- Safe write-merge ladder status: the commit-time safe merge ladder
+  (`fsqlite_mvcc::evaluate_merge_ladder`) is wired into the live
+  `BEGIN CONCURRENT` commit path under `PRAGMA fsqlite.write_merge = SAFE`
+  (default). Bounded write intents are captured per concurrent transaction
+  (`PRAGMA fsqlite.write_merge_max_intents`), cell-disjoint `LeafTable`
+  (`0x0D`) base-drift conflicts merge canonically with full Cahill/Fekete SSI
+  validation intact and byte-exact WAL CAS verification, and non-leaf,
+  index, split, overflow, same-cell, SSI-cycle, or over-budget conflicts fail
+  closed to typed `SQLITE_BUSY_SNAPSHOT` retry. `PRAGMA fsqlite.write_merge =
+  OFF` disables the merge ladder without disabling SSI, and
+  `PRAGMA fsqlite.write_merge_stats` exposes live attempt/merge/abort counters.
 
 ### Native File Namespace Safety
 
@@ -614,10 +616,10 @@ commit time:
 | 2 | Structured page patch merge | Cell-disjoint modifications on same page |
 | 3 | Abort/retry | True conflict; no safe merge possible |
 
-The accepted policy values are `PRAGMA fsqlite.write_merge = SAFE | LAB_UNSAFE`;
-`OFF` is rejected. The live commit path still aborts and retries same-page base
-drift as described above; raw byte-range XOR merge is forbidden for SQLite
-structured pages.
+The accepted policy values are `PRAGMA fsqlite.write_merge = OFF | SAFE | LAB_UNSAFE`
+(with `PRAGMA fsqlite.write_merge_max_intents` and `PRAGMA fsqlite.write_merge_stats`
+for budget and observability). Both `OFF` and `SAFE` keep full SSI validation
+active; raw byte-range XOR merge is forbidden for SQLite structured pages.
 
 ### Garbage Collection
 
@@ -2369,10 +2371,12 @@ Therefore, the design permits merge only through the SAFE ladder:
 | 2 | Structured page patch merge | Disjoint by `cell_key_digest`; header ops serialized; invariants checked |
 | 3 | Abort/retry | No safe merge possible |
 
-Accepted merge-policy values are `PRAGMA fsqlite.write_merge = SAFE |
-LAB_UNSAFE`; `OFF` is rejected. The ladder above remains dormant in the live
-commit path, and raw byte-range XOR merging is forbidden for SQLite structured
-pages.
+Accepted merge-policy values are `PRAGMA fsqlite.write_merge = OFF | SAFE |
+LAB_UNSAFE`. Under `SAFE` (default), cell-disjoint `LeafTable` conflicts merge
+through `evaluate_merge_ladder` under full SSI with WAL CAS verification, while
+all non-leaf, index, split, overflow, overlapping-cell, and over-budget cases
+fail closed to `SQLITE_BUSY_SNAPSHOT`; raw byte-range XOR merging is forbidden
+for SQLite structured pages.
 
 ### Three-Tier Checksum Architecture
 

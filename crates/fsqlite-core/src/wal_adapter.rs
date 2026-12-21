@@ -4105,6 +4105,79 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         Ok(Some(frame_buf))
     }
 
+    async fn scan_latest_committed_page_in_wal<W: VfsFile>(
+        cx: &Cx,
+        wal: &mut WalFile<W>,
+        page_cipher: Option<fsqlite_pager::ActivePageCipher>,
+        page_number: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(last_commit) = wal.last_commit_frame(cx)? else {
+            return Ok(None);
+        };
+        let mut matched_frame: Option<usize> = None;
+        for frame_index in (0..=last_commit).rev() {
+            let header = wal.read_frame_header(cx, frame_index).await?;
+            if header.page_number == page_number {
+                matched_frame = Some(frame_index);
+                break;
+            }
+            if header.is_commit() && page_number > header.db_size {
+                // Truncated below `page_number` by a newer commit; older frames
+                // are no longer live.
+                return Ok(None);
+            }
+        }
+        let Some(frame_index) = matched_frame else {
+            return Ok(None);
+        };
+        let mut frame_buf = vec![0u8; wal.frame_size()];
+        let header = wal.read_frame_into(cx, frame_index, &mut frame_buf).await?;
+        if header.page_number != page_number {
+            return Err(FrankenError::WalCorrupt {
+                detail: format!(
+                    "WAL latest-committed scan integrity failure: expected page \
+                     {page_number} at frame {frame_index}, found page {}",
+                    header.page_number
+                ),
+            });
+        }
+        let header_size = fsqlite_wal::checksum::WAL_FRAME_HEADER_SIZE;
+        let page_size = wal.page_size();
+        frame_buf.copy_within(header_size.., 0);
+        frame_buf.truncate(page_size);
+        if let Some(active) = page_cipher {
+            decrypt_page_after_read(&active, page_number, &mut frame_buf)?;
+        }
+        Ok(Some(frame_buf))
+    }
+
+    async fn read_latest_committed_page_from_loaded_wal(
+        &mut self,
+        cx: &Cx,
+        page_number: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.pending_checkpoint_reset.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        let cipher = self.page_cipher.get();
+        Self::scan_latest_committed_page_in_wal(cx, &mut self.wal, cipher, page_number).await
+    }
+
+    async fn read_latest_committed_page_inner(
+        &mut self,
+        cx: &Cx,
+        page_number: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.pending_checkpoint_reset.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        if !self.native_reader_required() {
+            self.wal.refresh(cx).await?;
+        }
+        self.read_latest_committed_page_from_loaded_wal(cx, page_number)
+            .await
+    }
+
     /// Whether the appended tail holds a frame of `page_number` that no later
     /// commit cut off by making the database smaller
     /// ([`AppendedTailIndex::note_frame`]).
@@ -4766,6 +4839,14 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         page_number: u32,
     ) -> WalFuture<'a, Option<Vec<u8>>> {
         Box::pin(self.read_page_at_appended_tail_inner(cx, page_number))
+    }
+
+    fn read_latest_committed_page<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        page_number: u32,
+    ) -> WalFuture<'a, Option<Vec<u8>>> {
+        Box::pin(self.read_latest_committed_page_inner(cx, page_number))
     }
 
     fn read_page_pinned<'a>(
@@ -10450,6 +10531,67 @@ where
         Box::pin(async move {
             self.ensure_current_wal_path(cx).await?;
             self.inner.read_page_at_appended_tail_inner(cx, page_number).await
+        })
+    }
+
+    fn read_latest_committed_page<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        page_number: u32,
+    ) -> WalFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            // Inside an active append gate (`WAL_WRITE_LOCK`), `self.inner.wal`
+            // has already been validated and refreshed to the live WAL tail.
+            if self.append_gate_proof.is_some() {
+                return self
+                    .inner
+                    .read_latest_committed_page_from_loaded_wal(cx, page_number)
+                    .await;
+            }
+            // Outside the append gate (for example during GH#548 pre-commit
+            // safe merge evaluation while the connection still holds a pinned
+            // read snapshot), inspect the on-disk WAL via an independent
+            // read-only handle so we never mutate or invalidate the caller's
+            // pinned `native_read_binding` or `read_snapshot`.
+            if !self.vfs.access(cx, &self.wal_path, AccessFlags::EXISTS)? {
+                return Ok(None);
+            }
+            let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
+            let (mut file, _) = match self.vfs.open(cx, Some(&self.wal_path), flags) {
+                Ok(opened) => opened,
+                Err(_) => return Ok(None),
+            };
+            let path_size = match file.file_size(cx) {
+                Ok(size) => size,
+                Err(err) => {
+                    let cleanup_cx = cx.create_child();
+                    let _cleanup_mask = cleanup_cx.masked();
+                    let _ = file.close(&cleanup_cx);
+                    return Err(err);
+                }
+            };
+            if path_size < u64::try_from(WAL_HEADER_SIZE).unwrap_or(32) {
+                let cleanup_cx = cx.create_child();
+                let _cleanup_mask = cleanup_cx.masked();
+                let _ = file.close(&cleanup_cx);
+                return Ok(None);
+            }
+            let mut temp_wal = match WalFile::open(cx, file).await {
+                Ok(wal) => wal,
+                Err(_) => return Ok(None),
+            };
+            let cipher = self.inner.page_cipher.get();
+            let result = WalBackendAdapter::<V::File>::scan_latest_committed_page_in_wal(
+                cx,
+                &mut temp_wal,
+                cipher,
+                page_number,
+            )
+            .await;
+            let cleanup_cx = cx.create_child();
+            let _cleanup_mask = cleanup_cx.masked();
+            let _ = temp_wal.close(&cleanup_cx);
+            result
         })
     }
 

@@ -96,31 +96,35 @@ fn unknown_write_merge_value_errors() {
             .await
             .expect_err("unknown write_merge value must error");
         assert!(
-            err.to_string().contains("SAFE or LAB_UNSAFE"),
+            err.to_string().contains("OFF, SAFE, or LAB_UNSAFE"),
             "rejection must name the accepted values, got: {err}"
         );
         // Mode stays at the previous (default) value on error.
         assert_eq!(conn.write_merge_mode(), WriteMergeMode::Safe);
 
-        // `OFF` is the specific value the README promises to reject (bd-p4dcv):
-        // only `SAFE | LAB_UNSAFE` are accepted, so `OFF`/`off` must fail closed
-        // and never mutate the mode. This pins the docs<->parser contract so a
-        // future change cannot silently reintroduce `OFF` as a no-op or an
-        // SSI-disable switch (the historical mis-documentation the bead flagged).
+        // `OFF` disables the safe merge ladder without turning SSI off (GH#548):
+        // full SSI validation stays unconditionally active (`should_skip_ssi_validation`
+        // returns `false` for every hash).
         for value in ["OFF", "off"] {
-            let err = conn
-                .execute_batch(&format!("PRAGMA fsqlite.write_merge = {value};"))
-                .await;
-            assert!(
-                err.is_err(),
-                "write_merge = {value} must be rejected (README documents `OFF` as rejected)"
-            );
+            conn.execute_batch(&format!("PRAGMA fsqlite.write_merge = {value};"))
+                .await
+                .expect("write_merge = OFF must be accepted");
             assert_eq!(
                 conn.write_merge_mode(),
-                WriteMergeMode::Safe,
-                "rejected write_merge = {value} must not mutate the mode"
+                WriteMergeMode::Off,
+                "write_merge = {value} must switch to Off"
             );
+            for h in 0..256u64 {
+                assert!(
+                    !conn.should_skip_ssi_validation(h),
+                    "OFF must never disable SSI validation (h={h})"
+                );
+            }
         }
+        conn.execute_batch("PRAGMA fsqlite.write_merge = SAFE;")
+            .await
+            .expect("restore SAFE");
+        assert_eq!(conn.write_merge_mode(), WriteMergeMode::Safe);
     });
 }
 

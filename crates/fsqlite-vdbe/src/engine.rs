@@ -4782,6 +4782,15 @@ impl std::fmt::Debug for SharedTxnPageIo {
     }
 }
 
+/// GH#548: Defer eager statement-time FCW rejection on non-page-1 `LeafTable`
+/// (`0x0D`) pages to the commit-time safe merge ladder (`try_safe_merge_for_commit`),
+/// where `SAFE` attempts cell-disjoint structured merge under full SSI and
+/// `OFF` records `aborts_policy_off` and fails closed with `BusySnapshot`.
+#[inline]
+fn defer_leaf_table_fcw_to_commit(page_no: PageNumber, page_bytes: &[u8]) -> bool {
+    page_no != PageNumber::ONE && page_bytes.first().copied() == Some(0x0D)
+}
+
 impl SharedTxnPageIo {
     fn from_parts(
         txn: TransactionKind,
@@ -5225,13 +5234,15 @@ impl SharedTxnPageIo {
             concurrent_page_state(&handle, page_no)
         };
 
+        let defer_fcw_to_commit =
+            defer_leaf_table_fcw_to_commit(page_no, page_data_base.as_bytes());
         let mut started: Option<Instant> = None;
         let deadline = Duration::from_millis(ctx.busy_timeout_ms);
         loop {
             observe_execution_cancellation(cx)?;
             let (write_result, conflicting_commit_seq) = {
                 let mut handle = ctx.handle.lock();
-                let conflicting_commit_seq = (!handle.holds_page_lock(page_no))
+                let conflicting_commit_seq = (!defer_fcw_to_commit && !handle.holds_page_lock(page_no))
                     .then(|| ctx.commit_index.latest(page_no))
                     .flatten()
                     .filter(|seq| *seq > ctx.snapshot_high);
@@ -5274,37 +5285,39 @@ impl SharedTxnPageIo {
                 FrankenError::Internal("write result must exist when snapshot is valid".to_owned())
             })? {
                 Ok(()) => {
-                    match Self::post_acquire_fcw_conflict(ctx, page_no) {
-                        Ok(None) => {}
-                        Ok(Some(conflicting_commit_seq)) => {
-                            add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
-                            let error = FrankenError::BusySnapshot {
-                                conflicting_pages: page_no.get().to_string(),
-                            };
-                            Self::restore_concurrent_page_state(
-                                ctx,
-                                &prior_page_state,
-                                &format!("{error}; MVCC post-acquire state restore failed"),
-                            )?;
-                            tracing::warn!(
-                                txn_id,
-                                commit_seq = conflicting_commit_seq.get(),
-                                snapshot_high,
-                                page_id = page_no.get(),
-                                visibility_decision = "write_post_acquire_snapshot_stale",
-                                conflict_reason = "fcw_base_drift",
-                                write_tier = "tier1_first_touch",
-                                "mvcc write rejected after page-lock acquisition"
-                            );
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            Self::restore_concurrent_page_state(
-                                ctx,
-                                &prior_page_state,
-                                &format!("{error}; MVCC post-acquire state restore failed"),
-                            )?;
-                            return Err(error);
+                    if !defer_fcw_to_commit {
+                        match Self::post_acquire_fcw_conflict(ctx, page_no) {
+                            Ok(None) => {}
+                            Ok(Some(conflicting_commit_seq)) => {
+                                add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
+                                let error = FrankenError::BusySnapshot {
+                                    conflicting_pages: page_no.get().to_string(),
+                                };
+                                Self::restore_concurrent_page_state(
+                                    ctx,
+                                    &prior_page_state,
+                                    &format!("{error}; MVCC post-acquire state restore failed"),
+                                )?;
+                                tracing::warn!(
+                                    txn_id,
+                                    commit_seq = conflicting_commit_seq.get(),
+                                    snapshot_high,
+                                    page_id = page_no.get(),
+                                    visibility_decision = "write_post_acquire_snapshot_stale",
+                                    conflict_reason = "fcw_base_drift",
+                                    write_tier = "tier1_first_touch",
+                                    "mvcc write rejected after page-lock acquisition"
+                                );
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                Self::restore_concurrent_page_state(
+                                    ctx,
+                                    &prior_page_state,
+                                    &format!("{error}; MVCC post-acquire state restore failed"),
+                                )?;
+                                return Err(error);
+                            }
                         }
                     }
                     tracing::debug!(
@@ -5481,6 +5494,8 @@ impl SharedTxnPageIo {
         if page_one_state.is_some() {
             track_concurrent_conflict_only_page(cx, ctx, PageNumber::ONE, "write_page")?;
         }
+        let defer_fcw_to_commit =
+            defer_leaf_table_fcw_to_commit(page_no, page_data_base.as_bytes());
         let mut started: Option<Instant> = None;
         let deadline = Duration::from_millis(ctx.busy_timeout_ms);
 
@@ -5488,7 +5503,7 @@ impl SharedTxnPageIo {
             observe_execution_cancellation(cx)?;
             let (write_result, conflicting_commit_seq) = {
                 let mut handle = ctx.handle.lock();
-                let conflicting_commit_seq = (!handle.holds_page_lock(page_no))
+                let conflicting_commit_seq = (!defer_fcw_to_commit && !handle.holds_page_lock(page_no))
                     .then(|| ctx.commit_index.latest(page_no))
                     .flatten()
                     .filter(|seq| *seq > ctx.snapshot_high);
@@ -5530,37 +5545,39 @@ impl SharedTxnPageIo {
                 FrankenError::Internal("write result must exist when snapshot is valid".to_owned())
             })? {
                 Ok(()) => {
-                    match Self::post_acquire_fcw_conflict(ctx, page_no) {
-                        Ok(None) => {}
-                        Ok(Some(conflicting_commit_seq)) => {
-                            add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
-                            let error = FrankenError::BusySnapshot {
-                                conflicting_pages: page_no.get().to_string(),
-                            };
-                            if let Err(restore_error) = restore_concurrent_state() {
-                                return Err(FrankenError::Internal(format!(
-                                    "{error}; {restore_error}"
-                                )));
+                    if !defer_fcw_to_commit {
+                        match Self::post_acquire_fcw_conflict(ctx, page_no) {
+                            Ok(None) => {}
+                            Ok(Some(conflicting_commit_seq)) => {
+                                add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
+                                let error = FrankenError::BusySnapshot {
+                                    conflicting_pages: page_no.get().to_string(),
+                                };
+                                if let Err(restore_error) = restore_concurrent_state() {
+                                    return Err(FrankenError::Internal(format!(
+                                        "{error}; {restore_error}"
+                                    )));
+                                }
+                                tracing::warn!(
+                                    txn_id,
+                                    commit_seq = conflicting_commit_seq.get(),
+                                    snapshot_high,
+                                    page_id = page_no.get(),
+                                    visibility_decision = "write_post_acquire_snapshot_stale",
+                                    conflict_reason = "fcw_base_drift",
+                                    write_tier = "tier2_commit_surface_rare",
+                                    "mvcc write rejected after page-lock acquisition"
+                                );
+                                return Err(error);
                             }
-                            tracing::warn!(
-                                txn_id,
-                                commit_seq = conflicting_commit_seq.get(),
-                                snapshot_high,
-                                page_id = page_no.get(),
-                                visibility_decision = "write_post_acquire_snapshot_stale",
-                                conflict_reason = "fcw_base_drift",
-                                write_tier = "tier2_commit_surface_rare",
-                                "mvcc write rejected after page-lock acquisition"
-                            );
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            if let Err(restore_error) = restore_concurrent_state() {
-                                return Err(FrankenError::Internal(format!(
-                                    "{error}; {restore_error}"
-                                )));
+                            Err(error) => {
+                                if let Err(restore_error) = restore_concurrent_state() {
+                                    return Err(FrankenError::Internal(format!(
+                                        "{error}; {restore_error}"
+                                    )));
+                                }
+                                return Err(error);
                             }
-                            return Err(error);
                         }
                     }
                     tracing::debug!(
@@ -6579,18 +6596,11 @@ impl SharedTxnPageIo {
                     .latest(page_no)
                     .is_some_and(|seq| seq > ctx.snapshot_high)
                 {
-                    add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
-                    let error = FrankenError::BusySnapshot {
-                        conflicting_pages: page_no.get().to_string(),
-                    };
-                    if let Err(restore_error) =
-                        concurrent_restore_page_state(&mut handle, &ctx.lock_table, &prior_state)
-                    {
-                        return Err(FrankenError::Internal(format!(
-                            "{error}; MVCC state restore failed: {restore_error}"
-                        )));
-                    }
-                    return Err(error);
+                    // GH#548: Decline the sync in-place fast path on base drift
+                    // so the async tier-1 path can inspect the page header and
+                    // defer LeafTable (0x0D) conflicts to the commit-time safe
+                    // merge ladder.
+                    return Ok(false);
                 }
                 fire_concurrent_page_lock_window_hook();
                 match concurrent_prepare_write_page(&mut handle, &ctx.lock_table, page_no) {
@@ -6604,20 +6614,16 @@ impl SharedTxnPageIo {
                             .latest(page_no)
                             .is_some_and(|seq| seq > ctx.snapshot_high)
                         {
-                            add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
-                            let error = FrankenError::BusySnapshot {
-                                conflicting_pages: page_no.get().to_string(),
-                            };
                             if let Err(restore_error) = concurrent_restore_page_state(
                                 &mut handle,
                                 &ctx.lock_table,
                                 &prior_state,
                             ) {
                                 return Err(FrankenError::Internal(format!(
-                                    "{error}; MVCC post-acquire state restore failed: {restore_error}"
+                                    "MVCC sync fast-path base-drift decline restore failed: {restore_error}"
                                 )));
                             }
-                            return Err(error);
+                            return Ok(false);
                         }
                     }
                     Err(MvccError::Busy) => {
@@ -6910,13 +6916,16 @@ impl PageWriter for SharedTxnPageIo {
             ConcurrentWriteTier::Tier1FirstTouch => {
                 observe_execution_cancellation(cx)?;
                 add_vdbe_counter(&FSQLITE_VDBE_MVCC_TIER1_FIRST_TOUCH_WRITES_TOTAL, 1);
+                let defer_fcw_to_commit =
+                    defer_leaf_table_fcw_to_commit(page_no, data.as_bytes());
                 let (prior_page_state, write_result, conflicting_commit_seq) = {
                     let mut handle = ctx.handle.lock();
                     let prior_page_state = concurrent_page_state(&handle, page_no);
-                    let conflicting_commit_seq = (!handle.holds_page_lock(page_no))
-                        .then(|| ctx.commit_index.latest(page_no))
-                        .flatten()
-                        .filter(|seq| *seq > ctx.snapshot_high);
+                    let conflicting_commit_seq = (!defer_fcw_to_commit
+                        && !handle.holds_page_lock(page_no))
+                    .then(|| ctx.commit_index.latest(page_no))
+                    .flatten()
+                    .filter(|seq| *seq > ctx.snapshot_high);
                     let write_result = conflicting_commit_seq.is_none().then(|| {
                         fire_concurrent_page_lock_window_hook();
                         concurrent_prepare_write_page(&mut handle, &ctx.lock_table, page_no)
@@ -6941,30 +6950,32 @@ impl PageWriter for SharedTxnPageIo {
                     )
                 })? {
                     Ok(()) => {
-                        match Self::post_acquire_fcw_conflict(ctx, page_no) {
-                            Ok(None) => {}
-                            Ok(Some(_)) => {
-                                add_vdbe_counter(
-                                    &FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL,
-                                    1,
-                                );
-                                let error = FrankenError::BusySnapshot {
-                                    conflicting_pages: page_no.get().to_string(),
-                                };
-                                Self::restore_concurrent_page_state(
-                                    ctx,
-                                    &prior_page_state,
-                                    &format!("{error}; MVCC post-acquire state restore failed"),
-                                )?;
-                                return Err(error);
-                            }
-                            Err(error) => {
-                                Self::restore_concurrent_page_state(
-                                    ctx,
-                                    &prior_page_state,
-                                    &format!("{error}; MVCC post-acquire state restore failed"),
-                                )?;
-                                return Err(error);
+                        if !defer_fcw_to_commit {
+                            match Self::post_acquire_fcw_conflict(ctx, page_no) {
+                                Ok(None) => {}
+                                Ok(Some(_)) => {
+                                    add_vdbe_counter(
+                                        &FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL,
+                                        1,
+                                    );
+                                    let error = FrankenError::BusySnapshot {
+                                        conflicting_pages: page_no.get().to_string(),
+                                    };
+                                    Self::restore_concurrent_page_state(
+                                        ctx,
+                                        &prior_page_state,
+                                        &format!("{error}; MVCC post-acquire state restore failed"),
+                                    )?;
+                                    return Err(error);
+                                }
+                                Err(error) => {
+                                    Self::restore_concurrent_page_state(
+                                        ctx,
+                                        &prior_page_state,
+                                        &format!("{error}; MVCC post-acquire state restore failed"),
+                                    )?;
+                                    return Err(error);
+                                }
                             }
                         }
                     }
