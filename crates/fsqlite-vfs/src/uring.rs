@@ -1725,6 +1725,14 @@ impl Vfs for IoUringVfs {
     fn is_memory(&self) -> bool {
         self.unix.is_memory()
     }
+
+    fn uses_host_filesystem(&self) -> bool {
+        self.unix.uses_host_filesystem()
+    }
+
+    fn supports_native_wal_shm(&self) -> bool {
+        self.unix.supports_native_wal_shm()
+    }
 }
 
 impl VfsFile for IoUringFile {

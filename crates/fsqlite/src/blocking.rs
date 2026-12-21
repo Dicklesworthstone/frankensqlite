@@ -1858,6 +1858,36 @@ impl Connection {
         Self::open_with_flags(":memory:", flags)
     }
 
+    /// Open (and create if missing) the database at `path` through a
+    /// caller-provided [`fsqlite_vfs::Vfs`].
+    pub fn open_with_vfs<P: AsRef<Path>, V>(path: P, vfs: V) -> Result<Self>
+    where
+        V: fsqlite_vfs::Vfs + 'static,
+        V::File: 'static,
+    {
+        let path = Self::path_text(path.as_ref())?;
+        Ok(Self::wrap(block_on(
+            crate::Connection::open_with_vfs_and_env(path, vfs, dedicated_thread_env()),
+        )?))
+    }
+
+    /// Open the database at `path` through a caller-provided
+    /// [`fsqlite_vfs::Vfs`] with SQLite's open flags.
+    pub fn open_with_vfs_and_flags<P: AsRef<Path>, V>(
+        path: P,
+        vfs: V,
+        flags: OpenFlags,
+    ) -> Result<Self>
+    where
+        V: fsqlite_vfs::Vfs + 'static,
+        V::File: 'static,
+    {
+        let path = Self::path_text(path.as_ref())?;
+        Ok(Self::wrap(block_on(
+            crate::compat::open_with_vfs_flags_and_env(path, vfs, flags, dedicated_thread_env()),
+        )?))
+    }
+
     /// The engine connection, for FrankenSQLite APIs this module does not
     /// mirror. Its methods are `async`.
     #[must_use]

@@ -9748,9 +9748,9 @@ fn recovery_fence_for_path(db_path: &Path) -> Arc<RecoveryFence> {
 
 #[cfg(test)]
 fn recovery_fence_for_backend<V: Vfs>(vfs: &V, db_path: &Path) -> Arc<RecoveryFence> {
-    if vfs.is_memory() {
-        // In-memory databases are connection-local; a fresh fence per open
-        // keeps isolation intact.
+    if !vfs.uses_host_filesystem() {
+        // Non-host VFSes (memory or caller-provided virtual VFSes) own their
+        // own namespace; never cross-wire unrelated instances via host paths.
         Arc::new(RecoveryFence::new())
     } else {
         recovery_fence_for_path(db_path)
@@ -9761,7 +9761,7 @@ fn recovery_fence_for_canonical_backend<V: Vfs>(
     vfs: &V,
     canonical_db_path: &Path,
 ) -> Arc<RecoveryFence> {
-    if vfs.is_memory() {
+    if !vfs.uses_host_filesystem() {
         Arc::new(RecoveryFence::new())
     } else {
         recovery_fence_for_canonical_path(canonical_db_path)
@@ -9820,7 +9820,7 @@ fn maintenance_gate_for_canonical_backend<V: Vfs>(
     vfs: &V,
     canonical_db_path: &Path,
 ) -> Arc<PagerMaintenanceGate> {
-    if vfs.is_memory() {
+    if !vfs.uses_host_filesystem() {
         Arc::new(PagerMaintenanceGate::default())
     } else {
         maintenance_gate_for_canonical_path(canonical_db_path)
@@ -10031,7 +10031,7 @@ fn group_commit_queue_for_canonical_backend<V: Vfs>(
     vfs: &V,
     canonical_db_path: &Path,
 ) -> GroupCommitQueueRef {
-    if vfs.is_memory() {
+    if !vfs.uses_host_filesystem() {
         Arc::new(GroupCommitQueue::new(GroupCommitConfig::default()))
     } else {
         group_commit_queue_for_canonical_path(canonical_db_path)
@@ -10091,7 +10091,7 @@ fn identity_bound_group_commit_queue_canonical<V: Vfs>(
             Ok(group_commit_queue_for_canonical_identity(
                 identity,
                 canonical_db_path,
-                !vfs.is_memory(),
+                vfs.uses_host_filesystem(),
             ))
         },
     )
@@ -10984,7 +10984,7 @@ async fn observe_wal_refresh_signature<V: Vfs>(
     wal_path: &Path,
     commit_seq: CommitSeq,
 ) -> Result<Option<WalRefreshSignature>> {
-    if vfs.is_memory() {
+    if !vfs.supports_native_wal_shm() {
         return Ok(None);
     }
     let Some((shm_header, _)) = observe_vouched_wal_index_header(cx, wal_backend, db_file).await?
@@ -11435,6 +11435,9 @@ pub(crate) struct PagerInner<F: VfsFile> {
     /// summed visible commit sequence stays the same; this keeps that physical
     /// composition change observable to cache invalidation.
     committed_wal_visible_commit_count: u64,
+    /// Set once `SimplePager::close_handles` has explicitly closed `db_file`
+    /// so retries and teardown do not close the same VFS handle twice.
+    db_file_closed: bool,
 }
 
 impl<F: VfsFile> Drop for PagerInner<F> {
@@ -21105,6 +21108,9 @@ pub struct SimplePager<V: Vfs> {
     group_commit_queue: GroupCommitQueueRef,
     /// Shared compatibility page-encryption codec (bd-1vwiy.1).
     page_cipher: PageCipherSlot,
+    /// `true` if opening this pager saw an empty/newly-created file and
+    /// bootstrapped page 1 during open.
+    bootstrapped_empty: bool,
 }
 
 /// Identity-bound digest of a complete SQLite main-database image.
@@ -21999,7 +22005,7 @@ where
         };
         use traits::{WalNativeReadBinding, WalNativeReadOutcome, WalNativeReadToken};
 
-        if self.vfs.is_memory()
+        if !self.vfs.supports_native_wal_shm()
             || !matches!(
                 mode,
                 TransactionMode::Concurrent | TransactionMode::ReadOnly
@@ -23956,6 +23962,97 @@ where
         Arc::clone(&self.vfs)
     }
 
+    /// Returns `true` if opening this pager encountered an empty/new database
+    /// file and initialized page 1 during open.
+    #[must_use]
+    pub const fn was_bootstrapped_empty(&self) -> bool {
+        self.bootstrapped_empty
+    }
+
+    /// Explicitly close the pager's installed WAL backend (if any) and main
+    /// database VFS handle in shutdown order.
+    ///
+    /// Idempotent across repeated calls: once a handle closes cleanly, retries
+    /// only attempt any remaining open handle. Returns `Err(FrankenError::Busy)`
+    /// if a transaction or checkpoint is active.
+    pub async fn close_handles(&self, cx: &Cx) -> Result<()> {
+        let db_file = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+            Arc::clone(&inner.db_file)
+        };
+        // Settle any deferred detached transaction cleanup (e.g. from an
+        // in-doubt commit whose handle was dropped after a non-transient I/O
+        // error) before verifying that no active transactions remain.
+        let _ = settle_pending_group_commit_finalization_for_handle(
+            &self.group_commit_queue,
+            shared_db_file_key(&db_file),
+        )
+        .await;
+        let db_file_closed = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+            if inner.active_transactions > 0 || inner.checkpoint_active {
+                return Err(FrankenError::Busy);
+            }
+            inner.db_file_closed
+        };
+
+        let mut first_error = None;
+        let wal_handle = {
+            let slot = self
+                .wal_backend
+                .read()
+                .map_err(|_| FrankenError::internal("wal_backend lock poisoned"))?;
+            slot.clone()
+        };
+        if let Some(wal_handle) = wal_handle {
+            let close_result = {
+                let mut wal = async_rwlock_write(&wal_handle, cx, "pager close_handles wal").await?;
+                wal.close(cx)
+            };
+            match close_result {
+                Ok(()) => {
+                    let mut slot = self
+                        .wal_backend
+                        .write()
+                        .map_err(|_| FrankenError::internal("wal_backend lock poisoned"))?;
+                    *slot = None;
+                }
+                Err(error) => {
+                    first_error = Some(error);
+                }
+            }
+        }
+
+        if !db_file_closed {
+            let db_close_result = shared_db_file_write(&db_file, cx).await?.close(cx);
+            match db_close_result {
+                Ok(()) => {
+                    let mut inner = self
+                        .inner
+                        .lock()
+                        .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+                    inner.db_file_closed = true;
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Obtain a WAL-index mapping source bound to the existing main-file handle.
     pub fn wal_index_shm_source(&self) -> Result<Arc<WalIndexShmSource<V::File>>> {
         let (db_file, can_publish_reader_marks, may_rebuild_index, cached_wal_index_header) = {
@@ -25318,8 +25415,10 @@ where
             )?;
             clear_disowned_ledger(inner);
             invalidate_disowned_ledger_generation(&pager.group_commit_queue);
-            clear_pending_disowned_for_path(&pager.db_path);
-            remove_group_commit_queue(&pager.db_path);
+            if pager.vfs.uses_host_filesystem() {
+                clear_pending_disowned_for_path(&pager.db_path);
+                remove_group_commit_queue(&pager.db_path);
+            }
             Ok(())
             })
         })
@@ -26259,7 +26358,7 @@ where
         cx: &Cx,
         inner: &PagerInner<V::File>,
     ) -> Result<Option<(FileIdentity, Option<u64>)>> {
-        if inner.journal_mode != JournalMode::Wal || self.vfs.is_memory() {
+        if inner.journal_mode != JournalMode::Wal || !self.vfs.supports_native_wal_shm() {
             return Ok(None);
         }
         self.vfs.path_file_identity_and_size(cx, &self.wal_path)
@@ -26276,7 +26375,7 @@ where
     /// adoption needs the probe.
     fn deferred_path_proof(&self, inner: &PagerInner<V::File>) -> Option<WalRefreshSignature> {
         if inner.journal_mode != JournalMode::Wal
-            || self.vfs.is_memory()
+            || !self.vfs.supports_native_wal_shm()
             || inner.active_transactions != 0
         {
             return None;
@@ -28511,16 +28610,21 @@ where
         // synthetic path for unrelated storage identities. Their identity
         // gate below provides same-database coordination without cross-wiring
         // independent databases through a process-global path.
-        if !vfs.is_memory() {
+        if !vfs.uses_host_filesystem() {
+            // Non-host VFSes (memory or caller-provided virtual VFSes) own
+            // their own storage namespace and must never touch host OS
+            // finalization queues or namespace sidecars.
+        } else {
             settle_process_root_finalizations_for_path(&db_path).await?;
         }
         let path_maintenance_gate = maintenance_gate_for_canonical_backend(&*vfs, &db_path);
         let (path_maintenance_lease, path_orphaned_recovery_claim) =
             path_maintenance_gate.enter_readwrite_open_for_orphan_recovery()?;
         #[cfg(all(feature = "native", any(unix, windows)))]
-        let (pending_namespace, replace_quiescent_namespace_record) = if vfs.is_memory() {
-            (None, false)
-        } else {
+        let (pending_namespace, replace_quiescent_namespace_record) =
+            if !vfs.uses_host_filesystem() {
+                (None, false)
+            } else {
             let intent = if disposition == ReadWriteOpenDisposition::ReservedEmpty {
                 NamespaceOpenIntent::ReservedExclusive
             } else {
@@ -28585,7 +28689,8 @@ where
         // pre-existed our touch": a foreign/stale reservation is still rejected
         // (bd-mnane), while the sidecars our own open creates are permitted.
         #[cfg(all(feature = "native", any(unix, windows)))]
-        let pre_open_lock_sidecars = (disposition == ReadWriteOpenDisposition::ReservedEmpty)
+        let pre_open_lock_sidecars = (disposition == ReadWriteOpenDisposition::ReservedEmpty
+            && vfs.uses_host_filesystem())
             .then(|| PreOpenLockSidecars::snapshot(&db_path));
         let (db_file, _actual_flags) = match (disposition, effective_expected_identity) {
             (ReadWriteOpenDisposition::ReservedEmpty, Some(expected_identity)) => {
@@ -28833,7 +28938,8 @@ where
                         continue;
                     }
 
-                    let promote_wal_lifetime = path_already_canonical && !vfs.is_memory();
+                    let promote_wal_lifetime =
+                        path_already_canonical && vfs.supports_native_wal_shm();
                     let mut snapshot_state = (
                         Arc::clone(&vfs),
                         journal_path.clone(),
@@ -28942,6 +29048,7 @@ where
             requested_page_size
         };
 
+        let bootstrapped_empty = !defer_locked_header && file_size == 0;
         let (header, bootstrapped_from_live_wal_stub, bootstrap_wal_probe) = if defer_locked_header {
             (
                 DatabaseHeader {
@@ -29333,6 +29440,7 @@ where
                 durable_db_size_floor: None,
                 commit_page_relocator: None,
                 committed_wal_visible_commit_count: 0,
+                db_file_closed: false,
             })),
             writer_idle: Arc::new(Condvar::new()),
             cache: Arc::new(cache),
@@ -29358,11 +29466,12 @@ where
             shared_connection_count: OnceLock::new(),
             group_commit_queue,
             page_cipher,
+            bootstrapped_empty,
         };
         if finish_namespace_bootstrap {
             pager.finish_namespace_bootstrap()?;
         }
-        if !pager.vfs.is_memory() && cfg!(feature = "native") {
+        if pager.vfs.uses_host_filesystem() && cfg!(feature = "native") {
             // bd-ioq6x: file-backed commits may publish the hole marker. The
             // marker is a host-filesystem sidecar, so only a `native` build
             // publishes one.
@@ -29518,7 +29627,7 @@ where
         } else {
             vfs.full_pathname(cx, path)?
         };
-        if !vfs.is_memory() {
+        if vfs.uses_host_filesystem() {
             settle_process_root_finalizations_for_path(&db_path).await?;
         }
         let path_maintenance_gate = maintenance_gate_for_canonical_backend(&*vfs, &db_path);
@@ -29526,7 +29635,7 @@ where
         // bd-j2dtf: an immutable open reads no sidecar and takes no lock,
         // the namespace gate's included.
         #[cfg(all(feature = "native", any(unix, windows)))]
-        let mut pending_namespace = if vfs.is_memory() || immutable {
+        let mut pending_namespace = if !vfs.uses_host_filesystem() || immutable {
             None
         } else {
             // GH#140 / GH#535: strictly read-only admission joins the
@@ -29907,6 +30016,7 @@ where
                 durable_db_size_floor: None,
                 commit_page_relocator: None,
                 committed_wal_visible_commit_count: 0,
+                db_file_closed: false,
             })),
             writer_idle: Arc::new(Condvar::new()),
             cache: Arc::new(cache),
@@ -29932,6 +30042,7 @@ where
             shared_connection_count: OnceLock::new(),
             group_commit_queue,
             page_cipher,
+            bootstrapped_empty: false,
         };
         if admission
             == (ReadOnlyAdmission::Namespace {
@@ -46291,6 +46402,9 @@ where
     /// `certificate_sidecar_path`), and the whole WAL of a database with a
     /// `-wal-fec`, whose repair data describe that WAL.
     pub async fn remove_wal_files_if_sole_attachment(&self, cx: &Cx) -> Result<bool> {
+        if !self.vfs.supports_native_wal_shm() {
+            return Ok(false);
+        }
         // Stock tries EXCLUSIVE once, without its busy handler.
         let cx = &cx
             .clone()

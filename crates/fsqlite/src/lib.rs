@@ -32,13 +32,13 @@ pub use fsqlite_core::connection::{
 pub use fsqlite_core::connection::{
     CommitExecutionRecord, CommitExecutionSnapshot, Connection, ConnectionEnv,
     DatabaseImageReceipt, FallbackExecutionRecord, FallbackExecutionSnapshot, IoPollStrategy,
-    PreparedStatement, Row, RuntimeConfig, RuntimeContext, TraceEvent, TraceMask,
+    PagerBackend, PreparedStatement, Row, RuntimeConfig, RuntimeContext, TraceEvent, TraceMask,
     init_global_runtime,
 };
 pub use fsqlite_error::{DatabaseImagePublicationErrorClass, FrankenError};
 pub use fsqlite_types::SqliteValue;
 pub use fsqlite_vfs;
-pub use fsqlite_vfs::FileIdentity;
+pub use fsqlite_vfs::{DynVfs, DynVfsFile, FileIdentity};
 
 /// Strict, read-only witnesses for guarded recovery of a frame-free WAL.
 ///

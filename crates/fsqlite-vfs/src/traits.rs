@@ -922,6 +922,135 @@ pub trait Vfs: Send + Sync {
     fn is_memory(&self) -> bool {
         false
     }
+
+    /// Returns `true` if paths opened through this VFS live directly on the
+    /// host OS filesystem namespace (so host-level sidecars such as OS
+    /// namespace admission locks, hole markers, or `std::fs` probes refer to
+    /// the same storage namespace as VFS paths).
+    ///
+    /// Defaults to `false` (fail-closed) so caller-provided, virtual,
+    /// sandboxed, or recording VFS implementations never silently touch or
+    /// fall back to host OS filesystem paths. Only built-in host OS VFS
+    /// backends (`UnixVfs`, `IoUringVfs`, `WindowsVfs`) return `true`.
+    fn uses_host_filesystem(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if this VFS supports the native cross-process `-shm`
+    /// WAL-index protocol (including `wal_reader_mark_exclusive_acquire`,
+    /// `owns_external_wal_append_write`, and `lock_external_wal_recovery`).
+    ///
+    /// Defaults to `false` so custom and virtual VFS implementations work in
+    /// WAL mode using pure VFS file I/O without requiring Unix `fcntl`-style
+    /// shared-memory reader marks.
+    fn supports_native_wal_shm(&self) -> bool {
+        false
+    }
+}
+
+impl<V: Vfs + ?Sized> Vfs for Arc<V> {
+    type File = V::File;
+
+    fn name(&self) -> &'static str {
+        (**self).name()
+    }
+
+    fn open(
+        &self,
+        cx: &Cx,
+        path: Option<&Path>,
+        flags: VfsOpenFlags,
+    ) -> Result<(Self::File, VfsOpenFlags)> {
+        (**self).open(cx, path, flags)
+    }
+
+    fn open_with_expected_identity(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        flags: VfsOpenFlags,
+        expected_identity: FileIdentity,
+    ) -> Result<(Self::File, VfsOpenFlags)> {
+        (**self).open_with_expected_identity(cx, path, flags, expected_identity)
+    }
+
+    fn open_reserved_with_expected_identity(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        flags: VfsOpenFlags,
+        expected_identity: FileIdentity,
+    ) -> Result<(Self::File, VfsOpenFlags)> {
+        (**self).open_reserved_with_expected_identity(cx, path, flags, expected_identity)
+    }
+
+    fn delete(&self, cx: &Cx, path: &Path, sync_dir: bool) -> Result<()> {
+        (**self).delete(cx, path, sync_dir)
+    }
+
+    fn sync_parent_directory(&self, cx: &Cx, path: &Path) -> Result<()> {
+        (**self).sync_parent_directory(cx, path)
+    }
+
+    fn access(&self, cx: &Cx, path: &Path, flags: AccessFlags) -> Result<bool> {
+        (**self).access(cx, path, flags)
+    }
+
+    fn path_entry_exists(&self, cx: &Cx, path: &Path) -> Result<bool> {
+        (**self).path_entry_exists(cx, path)
+    }
+
+    fn path_file_identity(&self, cx: &Cx, path: &Path) -> Result<Option<FileIdentity>> {
+        (**self).path_file_identity(cx, path)
+    }
+
+    fn path_file_identity_and_size(
+        &self,
+        cx: &Cx,
+        path: &Path,
+    ) -> Result<Option<(FileIdentity, Option<u64>)>> {
+        (**self).path_file_identity_and_size(cx, path)
+    }
+
+    fn probe_foreign_wal_participation(
+        &self,
+        cx: &Cx,
+        path: &Path,
+    ) -> Result<ForeignWalParticipation> {
+        (**self).probe_foreign_wal_participation(cx, path)
+    }
+
+    fn probe_foreign_shm_attachment(
+        &self,
+        cx: &Cx,
+        path: &Path,
+    ) -> Result<ForeignWalParticipation> {
+        (**self).probe_foreign_shm_attachment(cx, path)
+    }
+
+    fn full_pathname(&self, cx: &Cx, path: &Path) -> Result<PathBuf> {
+        (**self).full_pathname(cx, path)
+    }
+
+    fn randomness(&self, cx: &Cx, buf: &mut [u8]) {
+        (**self).randomness(cx, buf);
+    }
+
+    fn current_time(&self, cx: &Cx) -> f64 {
+        (**self).current_time(cx)
+    }
+
+    fn is_memory(&self) -> bool {
+        (**self).is_memory()
+    }
+
+    fn uses_host_filesystem(&self) -> bool {
+        (**self).uses_host_filesystem()
+    }
+
+    fn supports_native_wal_shm(&self) -> bool {
+        (**self).supports_native_wal_shm()
+    }
 }
 
 /// Observable terminal state of one tracked VFS write.

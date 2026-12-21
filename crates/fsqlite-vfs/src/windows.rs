@@ -1602,6 +1602,10 @@ impl Vfs for WindowsVfs {
     fn full_pathname(&self, _cx: &Cx, path: &Path) -> Result<PathBuf> {
         stable_full_path(path)
     }
+
+    fn uses_host_filesystem(&self) -> bool {
+        true
+    }
 }
 
 /// A file handle opened by [`WindowsVfs`].

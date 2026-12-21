@@ -27,7 +27,7 @@ use fsqlite_vfs::IoUringVfs;
 use fsqlite_vfs::UnixVfs;
 #[cfg(all(feature = "native", target_os = "windows"))]
 use fsqlite_vfs::WindowsVfs;
-use fsqlite_vfs::{MemoryVfs, VfsWriteCompletion};
+use fsqlite_vfs::{DynVfs, MemoryVfs, VfsWriteCompletion};
 use fsqlite_wal::{
     ParallelWalCommitCertificate, TransactionConflictPageBaseline, TransactionConflictSnapshot,
     WalGenerationIdentity, checksum::WalChecksumTransform,
@@ -1378,6 +1378,15 @@ pub trait WalBackend: Send + Sync {
         backfilled_frames: u32,
         oldest_reader_frame: Option<u32>,
     ) -> WalFuture<'a, CheckpointResult>;
+
+    /// Explicitly close the WAL file handle (and any cached companion handles)
+    /// owned by this backend during pager/connection teardown.
+    ///
+    /// Implementations should be idempotent. Backends without an explicit VFS
+    /// file handle keep the default no-op implementation.
+    fn close(&mut self, _cx: &Cx) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Borrowed frame descriptor used for WAL batch appends.
@@ -2948,6 +2957,8 @@ pub enum TransactionKind {
     /// Windows filesystem pager transaction.
     #[cfg(all(feature = "native", target_os = "windows"))]
     Windows(Box<SimpleTransaction<WindowsVfs>>),
+    /// Caller-provided VFS pager transaction (type-erased via [`DynVfs`]).
+    Custom(Box<SimpleTransaction<DynVfs>>),
     /// Native ECS transaction, never a compatibility WAL or memory mock.
     Native(crate::native::dispatch::NativeTransactionDispatch),
     /// Generic mock transaction used by cross-crate tests.
@@ -2978,6 +2989,7 @@ impl std::fmt::Debug for TransactionKind {
             Self::Unix(_) => f.write_str("TransactionKind::Unix"),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => f.write_str("TransactionKind::Windows"),
+            Self::Custom(_) => f.write_str("TransactionKind::Custom"),
             Self::Native(_) => f.write_str("TransactionKind::Native"),
             Self::Mock(_) => f.write_str("TransactionKind::Mock"),
             Self::MemoryMock(_) => f.write_str("TransactionKind::MemoryMock"),
@@ -2997,6 +3009,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.header_reads.record(field),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.header_reads.record(field),
+            Self::Custom(txn) => txn.header_reads.record(field),
             Self::Memory(_) | Self::Native(_) | Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => {
                 let _ = field;
             }
@@ -3014,6 +3027,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.set_wal_serializable_reads(pages),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.set_wal_serializable_reads(pages),
+            Self::Custom(txn) => txn.set_wal_serializable_reads(pages),
             Self::Memory(_) | Self::Native(_) | Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => {
                 let _ = pages;
             }
@@ -3041,6 +3055,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.prepare_for_recycle(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.prepare_for_recycle(),
+            Self::Custom(txn) => txn.prepare_for_recycle(),
             Self::Native(_) | Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => false,
         }
     }
@@ -3062,6 +3077,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.live_freelist_pages(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.live_freelist_pages(),
+            Self::Custom(txn) => txn.live_freelist_pages(),
             Self::Native(_) => Vec::new(),
             Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => Vec::new(),
         }
@@ -3081,6 +3097,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.live_integrity_freelist_pages(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.live_integrity_freelist_pages(),
+            Self::Custom(txn) => txn.live_integrity_freelist_pages(),
             Self::Native(_) => Vec::new(),
             Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => Vec::new(),
         }
@@ -3099,6 +3116,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.live_reserved_pages(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.live_reserved_pages(),
+            Self::Custom(txn) => txn.live_reserved_pages(),
             Self::Native(txn) => txn.live_reserved_pages(),
             Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => Vec::new(),
         }
@@ -3119,6 +3137,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.live_db_size(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.live_db_size(),
+            Self::Custom(txn) => txn.live_db_size(),
             Self::Native(txn) => txn.live_db_size(),
             Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => 0,
         }
@@ -3137,6 +3156,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.snapshot_db_size(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.snapshot_db_size(),
+            Self::Custom(txn) => txn.snapshot_db_size(),
             Self::Native(txn) => txn.snapshot_db_size(),
             Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => 0,
         }
@@ -3155,6 +3175,7 @@ impl TransactionKind {
             Self::Unix(txn) => txn.visible_db_size_bound(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(txn) => txn.visible_db_size_bound(),
+            Self::Custom(txn) => txn.visible_db_size_bound(),
             Self::Native(txn) => txn.visible_db_size_bound(),
             Self::Mock(_) | Self::MemoryMock(_) | Self::Drained => 0,
         }
@@ -3171,6 +3192,7 @@ macro_rules! dispatch_transaction_kind {
             TransactionKind::Unix($txn) => $body,
             #[cfg(all(feature = "native", target_os = "windows"))]
             TransactionKind::Windows($txn) => $body,
+            TransactionKind::Custom($txn) => $body,
             TransactionKind::Native($txn) => $body,
             TransactionKind::Mock($txn) => $body,
             TransactionKind::MemoryMock($txn) => $body,
@@ -3205,6 +3227,12 @@ impl From<SimpleTransaction<UnixVfs>> for TransactionKind {
 impl From<SimpleTransaction<WindowsVfs>> for TransactionKind {
     fn from(txn: SimpleTransaction<WindowsVfs>) -> Self {
         Self::Windows(Box::new(txn))
+    }
+}
+
+impl From<SimpleTransaction<DynVfs>> for TransactionKind {
+    fn from(txn: SimpleTransaction<DynVfs>) -> Self {
+        Self::Custom(Box::new(txn))
     }
 }
 

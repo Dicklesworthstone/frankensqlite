@@ -2707,6 +2707,14 @@ impl Vfs for UnixVfs {
             }
         }
     }
+
+    fn uses_host_filesystem(&self) -> bool {
+        true
+    }
+
+    fn supports_native_wal_shm(&self) -> bool {
+        true
+    }
 }
 
 /// Extract the (device, inode) pair from an open file for lock coalescing.

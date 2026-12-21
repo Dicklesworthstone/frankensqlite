@@ -1,9 +1,12 @@
 //! Connection open flags, analogous to `rusqlite::OpenFlags`.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use fsqlite_error::FrankenError;
-use fsqlite_types::flags::VfsOpenFlags;
+use fsqlite_types::cx::Cx;
+use fsqlite_types::flags::{AccessFlags, VfsOpenFlags};
+use fsqlite_vfs::{DynVfs, Vfs, VfsFile};
 
 use crate::{Connection, ConnectionEnv};
 
@@ -455,6 +458,35 @@ fn opens_in_wal_mode(path: &str) -> bool {
         && std::path::Path::new(&format!("{path}-wal")).exists()
 }
 
+/// VFS-routed equivalent of [`opens_in_wal_mode`] for caller-provided VFSes:
+/// inspects the database header and `-wal` companion strictly through `vfs`,
+/// never touching the host filesystem.
+async fn opens_in_wal_mode_in_vfs(path: &str, vfs: &DynVfs, cx: &Cx) -> bool {
+    if path == ":memory:" {
+        return false;
+    }
+    let Ok(resolved) = vfs.full_pathname(cx, Path::new(path)) else {
+        return false;
+    };
+    let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB;
+    let Ok((mut file, _)) = vfs.open(cx, Some(&resolved), flags) else {
+        return false;
+    };
+    let mut header = [0_u8; 20];
+    let read_ok = file.read(cx, &mut header, 0).await.is_ok_and(|n| n >= 20);
+    let file_non_empty = file.file_size(cx).is_ok_and(|len| len > 0);
+    let _ = file.close(cx);
+    if read_ok && header[19] == 2 {
+        return true;
+    }
+    let mut wal_path = resolved.into_os_string();
+    wal_path.push("-wal");
+    file_non_empty
+        && vfs
+            .access(cx, Path::new(&wal_path), AccessFlags::EXISTS)
+            .unwrap_or(false)
+}
+
 async fn open_read_only_connection_with_env(
     path: &str,
     env: ConnectionEnv,
@@ -566,6 +598,89 @@ pub async fn open_with_flags_with_env(
             let mut env = env;
             env.set_readonly_shm(resolved.readonly_shm);
             Box::pin(Connection::open_with_env(path, env)).await
+        }
+    }
+}
+
+/// Open a connection backed by a caller-provided [`Vfs`] with SQLite-compatible
+/// [`OpenFlags`].
+///
+/// Mirrors [`open_with_flags`] while routing all file, journal, WAL, temp-file,
+/// and recovery operations through `vfs` without falling back to the host OS
+/// filesystem. URI `mode=memory` is refused rather than silently switching away
+/// from the caller-provided VFS.
+pub async fn open_with_vfs_and_flags<V>(
+    path: &str,
+    vfs: V,
+    flags: OpenFlags,
+) -> Result<Connection, FrankenError>
+where
+    V: Vfs + 'static,
+    V::File: 'static,
+{
+    open_with_vfs_flags_and_env(path, vfs, flags, ConnectionEnv::default()).await
+}
+
+/// Open a connection backed by a caller-provided [`Vfs`], explicit
+/// [`OpenFlags`], and explicit [`ConnectionEnv`].
+pub async fn open_with_vfs_flags_and_env<V>(
+    path: &str,
+    vfs: V,
+    flags: OpenFlags,
+    env: ConnectionEnv,
+) -> Result<Connection, FrankenError>
+where
+    V: Vfs + 'static,
+    V::File: 'static,
+{
+    let resolved = resolve_open(path, flags)?;
+    let path = resolved.path.as_ref();
+    if path == ":memory:" {
+        return Err(FrankenError::NotImplemented(
+            "mode=memory is not supported with a caller-provided VFS".to_owned(),
+        ));
+    }
+    let vfs = DynVfs::new(vfs);
+    if resolved.immutable {
+        return Box::pin(Connection::open_immutable_with_vfs_and_env(path, vfs, env)).await;
+    }
+    match resolved.disposition {
+        OpenDisposition::ReadOnly => {
+            let mut env = env;
+            env.set_readonly_shm(resolved.readonly_shm);
+            Box::pin(Connection::open_schema_only_with_vfs_and_env(
+                path, vfs, env,
+            ))
+            .await
+        }
+        OpenDisposition::WriteExisting | OpenDisposition::WriteCreate if resolved.readonly_shm => {
+            let probe_cx = env.bootstrap_cx();
+            if opens_in_wal_mode_in_vfs(path, &vfs, &probe_cx).await {
+                let mut env = env;
+                env.set_readonly_shm(true);
+                Box::pin(Connection::open_schema_only_with_vfs_and_env(
+                    path, vfs, env,
+                ))
+                .await
+            } else {
+                let mut env = env;
+                env.set_readonly_shm(true);
+                if resolved.disposition == OpenDisposition::WriteExisting {
+                    Box::pin(Connection::open_existing_with_vfs_and_env(path, vfs, env)).await
+                } else {
+                    Box::pin(Connection::open_with_vfs_and_env(path, vfs, env)).await
+                }
+            }
+        }
+        OpenDisposition::WriteExisting => {
+            let mut env = env;
+            env.set_readonly_shm(resolved.readonly_shm);
+            Box::pin(Connection::open_existing_with_vfs_and_env(path, vfs, env)).await
+        }
+        OpenDisposition::WriteCreate => {
+            let mut env = env;
+            env.set_readonly_shm(resolved.readonly_shm);
+            Box::pin(Connection::open_with_vfs_and_env(path, vfs, env)).await
         }
     }
 }

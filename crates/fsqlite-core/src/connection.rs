@@ -319,7 +319,8 @@ use fsqlite_vfs::traits::{Vfs, VfsFile};
 #[cfg(all(feature = "native", target_os = "linux"))]
 use fsqlite_vfs::uring::IoUringRuntimeStatus;
 use fsqlite_vfs::{
-    FileIdentity, MemoryFileVersion, MemoryVfs, MemoryVfsConfig, MemoryVfsUsageSnapshot,
+    DynVfs, DynVfsFile, FileIdentity, MemoryFileVersion, MemoryVfs, MemoryVfsConfig,
+    MemoryVfsUsageSnapshot,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use fsqlite_wal::{
@@ -1926,6 +1927,15 @@ async fn settle_failed_commit_obligation<T: TransactionHandle + ?Sized>(
                 let cleanup_cx = cx.create_child();
                 let _cleanup_mask = cleanup_cx.masked();
                 if let Err(settle_error) = txn.settle_commit(&cleanup_cx).await {
+                    if !settle_error.is_transient() {
+                        tracing::warn!(
+                            %error,
+                            %settle_error,
+                            attempt,
+                            "settling an in-doubt autocommit attempt hit a non-transient error; surfacing original commit error"
+                        );
+                        return Err(error);
+                    }
                     tracing::debug!(
                         %error,
                         %settle_error,
@@ -4392,6 +4402,12 @@ pub enum PagerBackend {
     /// Windows filesystem VFS backend (file-backed databases on Windows).
     #[cfg(all(feature = "native", target_os = "windows"))]
     Windows(Arc<SimplePager<fsqlite_vfs::WindowsVfs>>),
+    /// Caller-provided VFS backend (type-erased via [`DynVfs`]).
+    ///
+    /// Routes the main database file, rollback journal, WAL, temporary spill
+    /// files, attached databases, and recovery through the supplied [`DynVfs`]
+    /// without silently falling back to host filesystem (`std::fs`) paths.
+    Custom(Arc<SimplePager<DynVfs>>),
 }
 
 impl std::fmt::Debug for PagerBackend {
@@ -4404,6 +4420,7 @@ impl std::fmt::Debug for PagerBackend {
             Self::Unix(_) => f.write_str("PagerBackend::Unix"),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => f.write_str("PagerBackend::Windows"),
+            Self::Custom(_) => f.write_str("PagerBackend::Custom"),
         }
     }
 }
@@ -4507,10 +4524,171 @@ impl PagerBackend {
         }
     }
 
-    /// Returns `true` if this backend uses the in-memory VFS (`:memory:`).
+    /// Resolve a database path through a caller-provided [`DynVfs`] without
+    /// consulting the host OS filesystem.
+    fn resolve_stable_database_path_with_vfs(
+        path: &str,
+        vfs: &DynVfs,
+        cx: &Cx,
+    ) -> Result<String> {
+        cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        let resolved = vfs.full_pathname(cx, Path::new(path))?;
+        resolved
+            .into_os_string()
+            .into_string()
+            .map_err(|path| FrankenError::CannotOpen {
+                path: PathBuf::from(path),
+            })
+    }
+
+    /// Whether an existing database path in a caller-provided [`DynVfs`] is
+    /// read-only (exists, yet fails `AccessFlags::READWRITE`).
+    fn database_file_is_read_only_in_vfs(path: &str, vfs: &DynVfs, cx: &Cx) -> bool {
+        let path = Path::new(path);
+        !vfs.access(cx, path, AccessFlags::READWRITE).unwrap_or(true)
+            && vfs.access(cx, path, AccessFlags::EXISTS).unwrap_or(false)
+    }
+
+    /// Probe `-wal` (and `-shm` when native WAL-SHM is supported) through a
+    /// caller-provided [`DynVfs`] without touching the host filesystem.
+    fn probe_wal_companions_in_vfs(path: &str, vfs: &DynVfs, cx: &Cx) -> (bool, bool) {
+        let wal_path = PathBuf::from(format!("{path}-wal"));
+        let wal_readonly = vfs.access(cx, &wal_path, AccessFlags::EXISTS).unwrap_or(false)
+            && !vfs
+                .access(cx, &wal_path, AccessFlags::READWRITE)
+                .unwrap_or(true);
+        if !vfs.supports_native_wal_shm() {
+            return (wal_readonly, false);
+        }
+        let shm_path = PathBuf::from(format!("{path}-shm"));
+        let shm_existed = vfs.access(cx, &shm_path, AccessFlags::EXISTS).unwrap_or(false);
+        let shm_readonly = shm_existed
+            && !vfs
+                .access(cx, &shm_path, AccessFlags::READWRITE)
+                .unwrap_or(true);
+        (wal_readonly || shm_readonly, shm_existed)
+    }
+
+    /// Returns `true` if this backend uses the built-in in-memory VFS (`:memory:`).
     #[must_use]
     pub fn is_memory(&self) -> bool {
         matches!(self, Self::Memory(_))
+    }
+
+    /// Returns `true` if this backend operates directly on the host OS
+    /// filesystem namespace. Caller-provided VFSes default to `false` unless
+    /// the VFS itself opts in via [`Vfs::uses_host_filesystem`].
+    #[must_use]
+    pub fn uses_host_filesystem(&self) -> bool {
+        match self {
+            Self::Memory(_) => false,
+            Self::Custom(p) => p.vfs_handle().uses_host_filesystem(),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(_) => true,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(_) => true,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(_) => true,
+        }
+    }
+
+    /// Returns `true` if this backend supports the native cross-process `-shm`
+    /// WAL-index protocol.
+    #[must_use]
+    pub fn supports_native_wal_shm(&self) -> bool {
+        match self {
+            Self::Memory(_) => false,
+            Self::Custom(p) => p.vfs_handle().supports_native_wal_shm(),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(_) => true,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(_) => true,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(_) => false,
+        }
+    }
+
+    /// Returns the caller-provided [`DynVfs`] handle if this backend is
+    /// [`Self::Custom`].
+    #[must_use]
+    pub fn custom_vfs(&self) -> Option<DynVfs> {
+        match self {
+            Self::Custom(p) => Some(p.vfs_handle().as_ref().clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns the non-host VFS scope identifier used to isolate per-VFS
+    /// coordination registries when `FileIdentity` is absent.
+    #[must_use]
+    fn vfs_scope_id(&self) -> Option<u64> {
+        match self {
+            Self::Custom(p) if !p.vfs_handle().uses_host_filesystem() => {
+                Some(p.vfs_handle().scope_id())
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if the underlying pager initialized page 1 on an empty or
+    /// newly created file during open.
+    #[must_use]
+    fn was_bootstrapped_empty(&self) -> bool {
+        match self {
+            Self::Memory(p) => p.was_bootstrapped_empty(),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.was_bootstrapped_empty(),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.was_bootstrapped_empty(),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.was_bootstrapped_empty(),
+            Self::Custom(p) => p.was_bootstrapped_empty(),
+        }
+    }
+
+    /// Explicitly close the pager's WAL and main database VFS handles.
+    async fn close_handles(&self, cx: &Cx) -> Result<()> {
+        match self {
+            Self::Memory(p) => p.close_handles(cx).await,
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.close_handles(cx).await,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.close_handles(cx).await,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.close_handles(cx).await,
+            Self::Custom(p) => p.close_handles(cx).await,
+        }
+    }
+
+    /// Open a [`PagerBackend::Custom`] over a caller-provided [`DynVfs`].
+    async fn open_with_vfs_mode(
+        path: &str,
+        vfs: DynVfs,
+        cx: &Cx,
+        requested_page_size: PageSize,
+        page_buffer_max: Option<usize>,
+        mode: ConnectionPagerOpenMode,
+    ) -> Result<Self> {
+        let db_path = PathBuf::from(path);
+        let readonly_fast_path = matches!(
+            mode,
+            ConnectionPagerOpenMode::ReadOnly(_)
+                | ConnectionPagerOpenMode::ReadOnlyWithWalIndexRecovery(_)
+                | ConnectionPagerOpenMode::Immutable
+        );
+        let mut pager = SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+            cx,
+            vfs,
+            &db_path,
+            requested_page_size,
+            page_buffer_max,
+            mode,
+        )
+        .await?;
+        if readonly_fast_path {
+            let _ = pager.enable_single_connection_cache_fast_path();
+        }
+        Ok(Self::Custom(Arc::new(pager)))
     }
 
     /// bd-emim5 (b) step 2: install the b-tree layer's commit-page relocator
@@ -4532,6 +4710,9 @@ impl PagerBackend {
             Self::Windows(pager) => pager.set_commit_page_relocator(Arc::new(
                 fsqlite_btree::freelist::BtreeCommitPageRelocator,
             )),
+            Self::Custom(pager) => pager.set_commit_page_relocator(Arc::new(
+                fsqlite_btree::freelist::BtreeCommitPageRelocator,
+            )),
         }
     }
 
@@ -4546,6 +4727,7 @@ impl PagerBackend {
             Self::Unix(_) => true,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => true,
+            Self::Custom(_) => true,
         }
     }
 
@@ -4560,6 +4742,7 @@ impl PagerBackend {
             Self::Unix(p) => p.db_path(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.db_path(),
+            Self::Custom(p) => p.db_path(),
         }
     }
 
@@ -4573,6 +4756,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_vfs_busy_timeout_ms(cx, ms).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_vfs_busy_timeout_ms(cx, ms).await,
+            Self::Custom(p) => p.set_vfs_busy_timeout_ms(cx, ms).await,
         }
     }
 
@@ -4588,6 +4772,7 @@ impl PagerBackend {
             Self::Unix(p) => p.pending_freelist_repair(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.pending_freelist_repair(),
+            Self::Custom(p) => p.pending_freelist_repair(),
         }
     }
 
@@ -4606,6 +4791,7 @@ impl PagerBackend {
             Self::Unix(p) => p.repair_durable_freelist(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.repair_durable_freelist(cx).await,
+            Self::Custom(p) => p.repair_durable_freelist(cx).await,
         }
     }
 
@@ -4620,6 +4806,7 @@ impl PagerBackend {
             Self::Unix(p) => p.request_first_attach_exclusive(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.request_first_attach_exclusive(cx).await,
+            Self::Custom(p) => p.request_first_attach_exclusive(cx).await,
         }
     }
 
@@ -4634,6 +4821,7 @@ impl PagerBackend {
             Self::Unix(p) => p.holds_first_attach_exclusive(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.holds_first_attach_exclusive(cx).await,
+            Self::Custom(p) => p.holds_first_attach_exclusive(cx).await,
         }
     }
 
@@ -4648,6 +4836,7 @@ impl PagerBackend {
             Self::Unix(p) => p.end_first_attach_exclusive(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.end_first_attach_exclusive(cx).await,
+            Self::Custom(p) => p.end_first_attach_exclusive(cx).await,
         }
     }
 
@@ -4661,6 +4850,7 @@ impl PagerBackend {
             Self::Unix(p) => p.fold_abandoned_pool_on_close(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.fold_abandoned_pool_on_close(cx).await,
+            Self::Custom(p) => p.fold_abandoned_pool_on_close(cx).await,
         }
     }
 
@@ -4674,6 +4864,7 @@ impl PagerBackend {
             Self::Unix(p) => p.sweep_disowned_ledger_on_open(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.sweep_disowned_ledger_on_open(cx).await,
+            Self::Custom(p) => p.sweep_disowned_ledger_on_open(cx).await,
         }
     }
 
@@ -4701,6 +4892,10 @@ impl PagerBackend {
                 p.forget_hole_marker_publication();
                 p.discard_in_range_parked_holes()
             }
+            Self::Custom(p) => {
+                p.forget_hole_marker_publication();
+                p.discard_in_range_parked_holes()
+            }
         }
     }
 
@@ -4713,6 +4908,7 @@ impl PagerBackend {
             Self::Unix(p) => p.validate_namespace_binding(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.validate_namespace_binding(),
+            Self::Custom(p) => p.validate_namespace_binding(),
         }
     }
 
@@ -4725,6 +4921,7 @@ impl PagerBackend {
             Self::Unix(p) => p.finish_namespace_bootstrap(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.finish_namespace_bootstrap(),
+            Self::Custom(p) => p.finish_namespace_bootstrap(),
         }
     }
 
@@ -4737,6 +4934,7 @@ impl PagerBackend {
             Self::Unix(p) => p.capture_vacuum_source_image(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.capture_vacuum_source_image(cx).await,
+            Self::Custom(p) => p.capture_vacuum_source_image(cx).await,
         }
     }
 
@@ -4749,6 +4947,7 @@ impl PagerBackend {
             Self::Unix(p) => p.capture_vacuum_into_source_image(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.capture_vacuum_into_source_image(cx).await,
+            Self::Custom(p) => p.capture_vacuum_into_source_image(cx).await,
         }
     }
 
@@ -4761,6 +4960,7 @@ impl PagerBackend {
             Self::Unix(p) => p.inspect_database_image(cx, path).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.inspect_database_image(cx, path).await,
+            Self::Custom(p) => p.inspect_database_image(cx, path).await,
         }
     }
 
@@ -4787,6 +4987,10 @@ impl PagerBackend {
             }
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => {
+                p.inspect_database_image_with_page_size(cx, path, expected_page_size)
+                    .await
+            }
+            Self::Custom(p) => {
                 p.inspect_database_image_with_page_size(cx, path, expected_page_size)
                     .await
             }
@@ -4832,6 +5036,7 @@ impl PagerBackend {
             Self::Unix(p) => p.inspect_self_contained_database_image(cx, path).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.inspect_self_contained_database_image(cx, path).await,
+            Self::Custom(p) => p.inspect_self_contained_database_image(cx, path).await,
         }
     }
 
@@ -4846,6 +5051,7 @@ impl PagerBackend {
             Self::Unix(p) => p.copy_database_to(cx, target_path).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.copy_database_to(cx, target_path).await,
+            Self::Custom(p) => p.copy_database_to(cx, target_path).await,
         }
     }
 
@@ -4873,6 +5079,10 @@ impl PagerBackend {
             }
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => {
+                p.restore_vacuum_candidate_change_counter(cx, path, expected, change_counter)
+                    .await
+            }
+            Self::Custom(p) => {
                 p.restore_vacuum_candidate_change_counter(cx, path, expected, change_counter)
                     .await
             }
@@ -4937,6 +5147,16 @@ impl PagerBackend {
                 )
                 .await
             }
+            Self::Custom(p) => {
+                p.restore_vacuum_candidate_header_counters(
+                    cx,
+                    path,
+                    expected,
+                    change_counter,
+                    version_valid_for,
+                )
+                .await
+            }
         }
     }
 
@@ -4964,6 +5184,10 @@ impl PagerBackend {
             }
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => {
+                p.publish_validated_database_image(cx, path, source, candidate)
+                    .await
+            }
+            Self::Custom(p) => {
                 p.publish_validated_database_image(cx, path, source, candidate)
                     .await
             }
@@ -5022,6 +5246,16 @@ impl PagerBackend {
                 )
                 .await
             }
+            Self::Custom(p) => {
+                p.publish_validated_database_image_through_wal(
+                    cx,
+                    path,
+                    source,
+                    expected_change_counter,
+                    candidate,
+                )
+                .await
+            }
         }
     }
 
@@ -5039,6 +5273,7 @@ impl PagerBackend {
             Self::Unix(_) => Err(FrankenError::Unsupported),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => Err(FrankenError::Unsupported),
+            Self::Custom(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5053,6 +5288,7 @@ impl PagerBackend {
             Self::Unix(p) => p.wal_frame_count(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.wal_frame_count(cx).await,
+            Self::Custom(p) => p.wal_frame_count(cx).await,
         }
     }
 
@@ -5067,6 +5303,7 @@ impl PagerBackend {
             Self::Unix(p) => p.try_wal_frame_count_fast(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.try_wal_frame_count_fast(),
+            Self::Custom(p) => p.try_wal_frame_count_fast(),
         }
     }
 
@@ -5082,6 +5319,7 @@ impl PagerBackend {
             Self::Unix(p) => p.wal_backfilled_frame_count(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.wal_backfilled_frame_count(cx).await,
+            Self::Custom(p) => p.wal_backfilled_frame_count(cx).await,
         }
     }
 
@@ -5096,6 +5334,7 @@ impl PagerBackend {
             Self::Unix(p) => p.publication_write_count(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.publication_write_count(),
+            Self::Custom(p) => p.publication_write_count(),
         }
     }
 
@@ -5110,6 +5349,7 @@ impl PagerBackend {
             Self::Unix(p) => p.published_snapshot(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.published_snapshot(),
+            Self::Custom(p) => p.published_snapshot(),
         }
     }
 
@@ -5123,6 +5363,7 @@ impl PagerBackend {
             Self::Unix(p) => p.published_visible_commit_seq(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.published_visible_commit_seq(),
+            Self::Custom(p) => p.published_visible_commit_seq(),
         }
     }
 
@@ -5137,6 +5378,7 @@ impl PagerBackend {
             Self::Unix(p) => p.refresh_published_snapshot(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.refresh_published_snapshot(cx).await,
+            Self::Custom(p) => p.refresh_published_snapshot(cx).await,
         }
     }
 
@@ -5153,6 +5395,7 @@ impl PagerBackend {
             Self::Unix(p) => p.refresh_published_snapshot_for_clean_wal_read(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.refresh_published_snapshot_for_clean_wal_read(cx).await,
+            Self::Custom(p) => p.refresh_published_snapshot_for_clean_wal_read(cx).await,
         }
     }
 
@@ -5165,7 +5408,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", unix))]
             Self::Unix(p) => p.bind_shared_connection_count(Arc::clone(&counter)),
             #[cfg(all(feature = "native", target_os = "windows"))]
-            Self::Windows(p) => p.bind_shared_connection_count(counter),
+            Self::Windows(p) => p.bind_shared_connection_count(Arc::clone(&counter)),
+            Self::Custom(p) => p.bind_shared_connection_count(counter),
         }
     }
 
@@ -5180,6 +5424,7 @@ impl PagerBackend {
             Self::Unix(p) => p.published_read_retry_count(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.published_read_retry_count(),
+            Self::Custom(p) => p.published_read_retry_count(),
         }
     }
 
@@ -5195,6 +5440,7 @@ impl PagerBackend {
             Self::Unix(p) => p.page_image_epoch(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.page_image_epoch(),
+            Self::Custom(p) => p.page_image_epoch(),
         }
     }
 
@@ -5209,6 +5455,7 @@ impl PagerBackend {
             Self::Unix(_) => "unix",
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => "windows",
+            Self::Custom(_) => "custom",
         }
     }
 
@@ -5222,6 +5469,7 @@ impl PagerBackend {
             Self::Unix(p) => p.file_identity(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.file_identity(cx).await,
+            Self::Custom(p) => p.file_identity(cx).await,
         }
     }
 
@@ -5240,6 +5488,7 @@ impl PagerBackend {
             Self::Unix(p) => p.mvcc_shm_map(cx, payload_bytes, create).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.mvcc_shm_map(cx, payload_bytes, create).await,
+            Self::Custom(p) => p.mvcc_shm_map(cx, payload_bytes, create).await,
         }
     }
 
@@ -5247,7 +5496,7 @@ impl PagerBackend {
     fn io_uring_status(&self) -> Option<IoUringRuntimeStatus> {
         match self {
             Self::IoUring(p) => Some(p.vfs_handle().status_snapshot()),
-            Self::Memory(_) | Self::Unix(_) => None,
+            Self::Memory(_) | Self::Unix(_) | Self::Custom(_) => None,
         }
     }
 
@@ -5262,6 +5511,7 @@ impl PagerBackend {
             Self::Unix(p) => p.page_size(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.page_size(),
+            Self::Custom(p) => p.page_size(),
         }
     }
 
@@ -5293,6 +5543,10 @@ impl PagerBackend {
                 p.reconfigure_empty_database_page_size(cx, new_page_size)
                     .await?
             }
+            Self::Custom(p) => {
+                p.reconfigure_empty_database_page_size(cx, new_page_size)
+                    .await?
+            }
         };
         match outcome {
             ReconfigureEmptyPageSizeOutcome::Unchanged => Ok(false),
@@ -5300,7 +5554,7 @@ impl PagerBackend {
                 if reinstall_wal {
                     self.install_wal_backend(cx, db_path).await?;
                     #[cfg(all(feature = "native", unix))]
-                    if !self.is_memory() {
+                    if self.supports_native_wal_shm() {
                         self.refresh_published_snapshot(cx).await?;
                     }
                 }
@@ -5320,6 +5574,7 @@ impl PagerBackend {
             Self::Unix(p) => p.committed_reserved_per_page(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.committed_reserved_per_page(),
+            Self::Custom(p) => p.committed_reserved_per_page(),
         }
     }
 
@@ -5641,6 +5896,7 @@ impl PagerBackend {
             Self::Unix(p) => p.page_cipher_slot(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.page_cipher_slot(),
+            Self::Custom(p) => p.page_cipher_slot(),
         }
     }
 
@@ -5655,6 +5911,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_page_cipher(active),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_page_cipher(active),
+            Self::Custom(p) => p.set_page_cipher(active),
         }
     }
 
@@ -5673,6 +5930,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_mmap_size(cx, limit_bytes).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_mmap_size(cx, limit_bytes).await,
+            Self::Custom(p) => p.set_mmap_size(cx, limit_bytes).await,
         }
     }
 
@@ -5687,6 +5945,7 @@ impl PagerBackend {
             Self::Unix(p) => p.mmap_status(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.mmap_status(),
+            Self::Custom(p) => p.mmap_status(),
         }
     }
 
@@ -5700,6 +5959,7 @@ impl PagerBackend {
             Self::Unix(p) => p.mmap_status_async(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.mmap_status_async(cx).await,
+            Self::Custom(p) => p.mmap_status_async(cx).await,
         }
     }
 
@@ -5714,6 +5974,7 @@ impl PagerBackend {
             Self::Unix(p) => p.unmap_mmap_for_close(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.unmap_mmap_for_close(),
+            Self::Custom(p) => p.unmap_mmap_for_close(),
         }
     }
 
@@ -5727,6 +5988,7 @@ impl PagerBackend {
             Self::Unix(p) => p.inject_mmap_failure(remaining_failures),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.inject_mmap_failure(remaining_failures),
+            Self::Custom(p) => p.inject_mmap_failure(remaining_failures),
         }
     }
 
@@ -5814,6 +6076,7 @@ impl PagerBackend {
             Self::Unix(p) => p.unlock_with_cipher(cx, active).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.unlock_with_cipher(cx, active).await,
+            Self::Custom(p) => p.unlock_with_cipher(cx, active).await,
         }
     }
 
@@ -5841,6 +6104,10 @@ impl PagerBackend {
             }
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => {
+                p.initialize_empty_encrypted_page1(cx, active, reserved_per_page)
+                    .await
+            }
+            Self::Custom(p) => {
                 p.initialize_empty_encrypted_page1(cx, active, reserved_per_page)
                     .await
             }
@@ -5872,6 +6139,10 @@ impl PagerBackend {
             }
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => {
+                p.replace_file_image_for_rekey(cx, staged_path, new_cipher, new_header)
+                    .await
+            }
+            Self::Custom(p) => {
                 p.replace_file_image_for_rekey(cx, staged_path, new_cipher, new_header)
                     .await
             }
@@ -5909,6 +6180,10 @@ impl PagerBackend {
                 .begin_read_only_for_open(cx)
                 .await
                 .map(TransactionKind::Windows),
+            Self::Custom(p) => p
+                .begin_read_only_for_open(cx)
+                .await
+                .map(TransactionKind::Custom),
         }
     }
 
@@ -5982,6 +6257,21 @@ impl PagerBackend {
                     Err(err) => {
                         if let Some(tx) = shell {
                             *recycled = Some(TransactionKind::Windows(tx));
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            Self::Custom(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::Custom(tx)) => Some(tx),
+                    _ => None,
+                };
+                match p.begin_boxed_reusing(cx, mode, &mut shell).await {
+                    Ok(tx) => Ok(TransactionKind::Custom(tx)),
+                    Err(err) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Custom(tx));
                         }
                         Err(err)
                     }
@@ -6078,6 +6368,30 @@ impl PagerBackend {
                     }
                 }
             }
+            Self::Custom(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::Custom(tx)) => Some(tx),
+                    other => {
+                        *recycled = other;
+                        None
+                    }
+                };
+                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell, snapshot) {
+                    Some(Ok(tx)) => Some(Ok(TransactionKind::Custom(tx))),
+                    Some(Err(err)) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Custom(tx));
+                        }
+                        Some(Err(err))
+                    }
+                    None => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Custom(tx));
+                        }
+                        None
+                    }
+                }
+            }
         }
     }
 
@@ -6148,6 +6462,7 @@ impl PagerBackend {
             Self::Unix(p) => p.journal_mode(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.journal_mode(),
+            Self::Custom(p) => p.journal_mode(),
         }
     }
 
@@ -6160,6 +6475,7 @@ impl PagerBackend {
             Self::Unix(p) => p.is_readonly(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.is_readonly(),
+            Self::Custom(p) => p.is_readonly(),
         }
     }
 
@@ -6172,6 +6488,7 @@ impl PagerBackend {
             Self::Unix(p) => p.is_immutable(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.is_immutable(),
+            Self::Custom(p) => p.is_immutable(),
         }
     }
 
@@ -6185,6 +6502,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_reads_shm_readonly(readonly_shm),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_reads_shm_readonly(readonly_shm),
+            Self::Custom(p) => p.set_reads_shm_readonly(readonly_shm),
         }
     }
 
@@ -6197,6 +6515,7 @@ impl PagerBackend {
             Self::Unix(p) => p.reads_shm_readonly(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.reads_shm_readonly(),
+            Self::Custom(p) => p.reads_shm_readonly(),
         }
     }
 
@@ -6209,6 +6528,7 @@ impl PagerBackend {
             Self::Unix(p) => p.disk_header_requests_wal(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.disk_header_requests_wal(),
+            Self::Custom(p) => p.disk_header_requests_wal(),
         }
     }
 
@@ -6221,6 +6541,7 @@ impl PagerBackend {
             Self::Unix(p) => p.downgrade_to_readonly_shm(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.downgrade_to_readonly_shm(),
+            Self::Custom(p) => p.downgrade_to_readonly_shm(),
         }
     }
 
@@ -6233,6 +6554,7 @@ impl PagerBackend {
             Self::Unix(p) => p.has_wal_backend(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.has_wal_backend(),
+            Self::Custom(p) => p.has_wal_backend(),
         }
     }
 
@@ -6245,6 +6567,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_journal_mode(cx, mode).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_journal_mode(cx, mode).await,
+            Self::Custom(p) => p.set_journal_mode(cx, mode).await,
         }
     }
 
@@ -6259,6 +6582,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_rollback_cleanup(cleanup),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_rollback_cleanup(cleanup),
+            Self::Custom(p) => p.set_rollback_cleanup(cleanup),
         }
     }
 
@@ -6281,6 +6605,7 @@ impl PagerBackend {
             Self::Unix(p) => p.namespace_binding(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.namespace_binding(),
+            Self::Custom(p) => p.namespace_binding(),
         };
         if let Some(binding) = binding {
             binding.quiesce();
@@ -6312,6 +6637,10 @@ impl PagerBackend {
             Self::Windows(p) => {
                 let vfs = fsqlite_vfs::WindowsVfs::new();
                 install_wal_backend_with_vfs(p, vfs, cx, &wal_path).await
+            }
+            Self::Custom(p) => {
+                let vfs = p.vfs_handle();
+                install_wal_backend_with_vfs(p, vfs.as_ref().clone(), cx, &wal_path).await
             }
         }
     }
@@ -6382,6 +6711,19 @@ impl PagerBackend {
                 )
                 .await
             }
+            Self::Custom(p) => {
+                let vfs = p.vfs_handle();
+                install_existing_wal_backend_with_vfs(
+                    p,
+                    vfs.as_ref().clone(),
+                    cx,
+                    &wal_path,
+                    allow_readonly,
+                    force_readonly_shm,
+                    materialize_missing_wal,
+                )
+                .await
+            }
         }
     }
 
@@ -6427,6 +6769,13 @@ impl PagerBackend {
             Self::Unix(p) => p.set_wal_fec_producer(cx, producer).await,
             #[cfg(target_os = "windows")]
             Self::Windows(p) => p.set_wal_fec_producer(cx, producer).await,
+            Self::Custom(p) => {
+                if p.vfs_handle().uses_host_filesystem() {
+                    p.set_wal_fec_producer(cx, producer).await
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -6439,6 +6788,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_wal_commit_sync_policy(policy),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_wal_commit_sync_policy(policy),
+            Self::Custom(p) => p.set_wal_commit_sync_policy(policy),
         }
     }
 
@@ -6452,6 +6802,7 @@ impl PagerBackend {
             Self::Unix(p) => p.wal_commit_sync_policy(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.wal_commit_sync_policy(),
+            Self::Custom(p) => p.wal_commit_sync_policy(),
         }
     }
 
@@ -6483,6 +6834,10 @@ impl PagerBackend {
                 let vfs = fsqlite_vfs::WindowsVfs::new();
                 wal_file_present_with_vfs(&vfs, cx, &wal_path)
             }
+            Self::Custom(p) => {
+                let vfs = p.vfs_handle();
+                wal_file_present_with_vfs(vfs.as_ref(), cx, &wal_path)
+            }
         })
     }
 
@@ -6500,6 +6855,7 @@ impl PagerBackend {
             Self::Unix(p) => p.checkpoint(cx, mode).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.checkpoint(cx, mode).await,
+            Self::Custom(p) => p.checkpoint(cx, mode).await,
         }
     }
 
@@ -6518,6 +6874,7 @@ impl PagerBackend {
             Self::Unix(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
+            Self::Custom(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
         }
     }
 
@@ -6532,6 +6889,7 @@ impl PagerBackend {
             Self::Unix(p) => p.main_file_attached_elsewhere(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.main_file_attached_elsewhere(cx).await,
+            Self::Custom(p) => p.main_file_attached_elsewhere(cx).await,
         }
     }
 
@@ -6547,6 +6905,7 @@ impl PagerBackend {
             Self::Unix(p) => p.remove_wal_files_if_sole_attachment(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.remove_wal_files_if_sole_attachment(cx).await,
+            Self::Custom(p) => p.remove_wal_files_if_sole_attachment(cx).await,
         }
     }
 
@@ -6559,6 +6918,7 @@ impl PagerBackend {
             Self::Unix(p) => p.export_database_bytes(cx).await,
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.export_database_bytes(cx).await,
+            Self::Custom(p) => p.export_database_bytes(cx).await,
         }
     }
 
@@ -6572,6 +6932,7 @@ impl PagerBackend {
             Self::Unix(p) => p.cache_metrics_snapshot(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.cache_metrics_snapshot(),
+            Self::Custom(p) => p.cache_metrics_snapshot(),
         }
     }
 
@@ -6584,6 +6945,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_cache_page_budget(page_budget),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_cache_page_budget(page_budget),
+            Self::Custom(p) => p.set_cache_page_budget(page_budget),
         }
     }
 
@@ -6596,6 +6958,7 @@ impl PagerBackend {
             Self::Unix(p) => p.cache_peak_snapshot(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.cache_peak_snapshot(),
+            Self::Custom(p) => p.cache_peak_snapshot(),
         }
     }
 
@@ -6608,6 +6971,7 @@ impl PagerBackend {
             Self::Unix(p) => p.set_write_set_page_limit(page_limit),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_write_set_page_limit(page_limit),
+            Self::Custom(p) => p.set_write_set_page_limit(page_limit),
         }
     }
 
@@ -6620,6 +6984,7 @@ impl PagerBackend {
             Self::Unix(p) => p.write_set_stats(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.write_set_stats(),
+            Self::Custom(p) => p.write_set_stats(),
         }
     }
 
@@ -6632,6 +6997,7 @@ impl PagerBackend {
             Self::Unix(p) => p.reset_cache_peak_residency(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.reset_cache_peak_residency(),
+            Self::Custom(p) => p.reset_cache_peak_residency(),
         }
     }
 
@@ -6650,6 +7016,7 @@ impl PagerBackend {
             Self::Unix(p) => p.cache_metrics_lightweight_snapshot(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.cache_metrics_lightweight_snapshot(),
+            Self::Custom(p) => p.cache_metrics_lightweight_snapshot(),
         }
     }
 
@@ -6663,6 +7030,7 @@ impl PagerBackend {
             Self::Unix(p) => p.cache_page_snapshots(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.cache_page_snapshots(),
+            Self::Custom(p) => p.cache_page_snapshots(),
         }
     }
 
@@ -6677,6 +7045,7 @@ impl PagerBackend {
             Self::Unix(p) => p.reset_cache_metrics(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.reset_cache_metrics(),
+            Self::Custom(p) => p.reset_cache_metrics(),
         }
     }
 
@@ -6689,6 +7058,7 @@ impl PagerBackend {
             Self::Unix(_) => Ok(None),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => Ok(None),
+            Self::Custom(_) => Ok(None),
         }
     }
 }
@@ -6741,7 +7111,7 @@ where
     #[cfg(all(feature = "native", unix))]
     let adapter = {
         let mut adapter = adapter;
-        if !pager.vfs_handle().is_memory() {
+        if pager.vfs_handle().supports_native_wal_shm() {
             adapter.attach_wal_index_shm_source(pager.wal_index_shm_source()?)?;
         }
         adapter
@@ -6789,7 +7159,7 @@ where
     #[cfg(all(feature = "native", unix))]
     let adapter = {
         let mut adapter = adapter;
-        if !pager.vfs_handle().is_memory() {
+        if pager.vfs_handle().supports_native_wal_shm() {
             if private_index {
                 adapter.use_private_index()?;
             } else {
@@ -6942,7 +7312,7 @@ where
         let file_size = file.file_size(cx)?;
         if file_size >= u64::try_from(fsqlite_wal::WAL_HEADER_SIZE).unwrap_or(32) {
             if let Some(header_and_checksum) = WalFile::try_read_valid_header(cx, &file).await? {
-                let verified_prefix = if allow_live_shm_prefix && !vfs.is_memory() {
+                let verified_prefix = if allow_live_shm_prefix && vfs.supports_native_wal_shm() {
                     probe_live_shm_verified_wal_prefix(
                         pager,
                         cx,
@@ -6993,7 +7363,7 @@ where
     V: Vfs + Send + Sync + 'static,
     V::File: Send + Sync + 'static,
 {
-    if vfs.is_memory() || pager.is_readonly() {
+    if !vfs.uses_host_filesystem() || pager.is_readonly() {
         return false;
     }
     let Some(stop) = wal.last_scan_stop() else {
@@ -7134,7 +7504,7 @@ async fn invalidate_stale_shm_after_wal_fec_repair<V>(
     V: Vfs + Send + Sync + 'static,
     V::File: Send + Sync + 'static,
 {
-    if vfs.is_memory() {
+    if !vfs.uses_host_filesystem() || !vfs.supports_native_wal_shm() {
         return;
     }
     let Some(db_path) = wal_path.to_str().and_then(|path| path.strip_suffix("-wal")) else {
@@ -7337,7 +7707,7 @@ fn read_only_shm_needs_private_index<V: Vfs>(
     wal_path: &Path,
     readonly_shm: bool,
 ) -> Result<bool> {
-    if !cfg!(all(feature = "native", unix)) || vfs.is_memory() {
+    if !cfg!(all(feature = "native", unix)) || !vfs.supports_native_wal_shm() {
         return Ok(false);
     }
     let Some(db_path) = wal_path.to_str().and_then(|path| path.strip_suffix("-wal")) else {
@@ -7373,7 +7743,7 @@ fn read_only_shm_needs_private_index<V: Vfs>(
 /// never read. With a live holder (or an unanswerable probe) the index is
 /// maintained by that peer and is not rewritten.
 fn read_only_open_is_first_attacher<V: Vfs>(vfs: &V, cx: &Cx, wal_path: &Path) -> Result<bool> {
-    if !cfg!(all(feature = "native", unix)) || vfs.is_memory() {
+    if !cfg!(all(feature = "native", unix)) || !vfs.supports_native_wal_shm() {
         return Ok(false);
     }
     let Some(db_path) = wal_path.to_str().and_then(|path| path.strip_suffix("-wal")) else {
@@ -7607,7 +7977,7 @@ fn open_headerless_wal_for_install<V: Vfs>(
     page_size: u32,
 ) -> Result<Option<WalFile<V::File>>> {
     if !cfg!(all(feature = "native", unix))
-        || vfs.is_memory()
+        || !vfs.supports_native_wal_shm()
         || !vfs.access(cx, wal_path, AccessFlags::EXISTS)?
         || headerless_wal_lacks_wal_index(vfs, cx, wal_path)?
     {
@@ -7645,7 +8015,7 @@ where
     V: Vfs + Send + Sync + 'static,
     V::File: Send + Sync + 'static,
 {
-    if !cfg!(all(feature = "native", unix)) || vfs.is_memory() {
+    if !cfg!(all(feature = "native", unix)) || !vfs.supports_native_wal_shm() {
         return Ok(None);
     }
     if wal_existed {
@@ -7707,7 +8077,7 @@ where
 /// WAL. Binding the WAL would only answer BusyRecovery: a read-only pager may
 /// not build the index its native reader requires.
 fn headerless_wal_lacks_wal_index<V: Vfs>(vfs: &V, cx: &Cx, wal_path: &Path) -> Result<bool> {
-    if !cfg!(all(feature = "native", unix)) || vfs.is_memory() {
+    if !cfg!(all(feature = "native", unix)) || !vfs.supports_native_wal_shm() {
         return Ok(false);
     }
     let Some(db_path) = wal_path.to_str().and_then(|wal| wal.strip_suffix("-wal")) else {
@@ -20165,6 +20535,7 @@ impl Connection {
             false,
             false,
             SchemaOnlyPagerDisposition::RecoverWalIndex,
+            None,
         )
         .await
     }
@@ -20273,6 +20644,7 @@ impl Connection {
             false,
             false,
             SchemaOnlyPagerDisposition::Immutable,
+            None,
         )
         .await
     }
@@ -20340,6 +20712,7 @@ impl Connection {
                 writable,
                 defer_fts5_hydration,
                 SchemaOnlyPagerDisposition::Ordinary,
+                None,
             )
         };
         // A writable open retries the whole open on Busy/BusyRecovery, as
@@ -20375,6 +20748,7 @@ impl Connection {
             true,
             false,
             SchemaOnlyPagerDisposition::ReservedEmptyRollback(expected_identity),
+            None,
         )
         .await
     }
@@ -20403,6 +20777,7 @@ impl Connection {
             false,
             false,
             SchemaOnlyPagerDisposition::PrivateImage,
+            None,
         )
         .await
     }
@@ -20414,10 +20789,12 @@ impl Connection {
         writable: bool,
         defer_fts5_hydration: bool,
         disposition: SchemaOnlyPagerDisposition,
+        custom_vfs: Option<DynVfs>,
     ) -> Result<Self> {
         let path = path.into();
         if path.is_empty()
             || (writable && path == ":memory:")
+            || (custom_vfs.is_some() && path == ":memory:")
             || (matches!(
                 disposition,
                 SchemaOnlyPagerDisposition::RecoverWalIndex
@@ -20434,21 +20811,55 @@ impl Connection {
         attach_env.bootstrap_cx_override = None;
 
         let bootstrap_cx = env.bootstrap_cx();
-        let path = PagerBackend::resolve_stable_database_path(&path, &bootstrap_cx)?;
+        let path = if let Some(ref vfs) = custom_vfs {
+            PagerBackend::resolve_stable_database_path_with_vfs(&path, vfs, &bootstrap_cx)?
+        } else {
+            PagerBackend::resolve_stable_database_path(&path, &bootstrap_cx)?
+        };
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-        let locked_key_envelope = if matches!(
-            disposition,
-            SchemaOnlyPagerDisposition::Ordinary
-                | SchemaOnlyPagerDisposition::RecoverWalIndex
-                | SchemaOnlyPagerDisposition::PrivateImage
-        ) {
+        let locked_key_envelope = if custom_vfs.is_none()
+            && matches!(
+                disposition,
+                SchemaOnlyPagerDisposition::Ordinary
+                    | SchemaOnlyPagerDisposition::RecoverWalIndex
+                    | SchemaOnlyPagerDisposition::PrivateImage
+            )
+        {
             detect_locked_encrypted_database(&path)
         } else {
             None
         };
         #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
         let locked_key_envelope: Option<(PathBuf, PageSize)> = None;
-        let pager = if let Some((_, locked_page_size)) = locked_key_envelope.as_ref() {
+        let pager = if let Some(vfs) = custom_vfs {
+            let mode = match disposition {
+                SchemaOnlyPagerDisposition::Ordinary if writable => {
+                    ConnectionPagerOpenMode::ExistingOnly(expected_identity)
+                }
+                SchemaOnlyPagerDisposition::RecoverWalIndex => {
+                    ConnectionPagerOpenMode::ReadOnlyWithWalIndexRecovery(expected_identity)
+                }
+                SchemaOnlyPagerDisposition::Immutable => ConnectionPagerOpenMode::Immutable,
+                SchemaOnlyPagerDisposition::Ordinary | SchemaOnlyPagerDisposition::PrivateImage => {
+                    ConnectionPagerOpenMode::ReadOnly(expected_identity)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                SchemaOnlyPagerDisposition::ReservedEmptyRollback(expected_identity) => {
+                    ConnectionPagerOpenMode::ReservedEmpty(expected_identity)
+                }
+            };
+            retry_busy_connection_bootstrap(&bootstrap_cx, || {
+                PagerBackend::open_with_vfs_mode(
+                    &path,
+                    vfs.clone(),
+                    &bootstrap_cx,
+                    PageSize::DEFAULT,
+                    env.page_buffer_max(),
+                    mode,
+                )
+            })
+            .await?
+        } else if let Some((_, locked_page_size)) = locked_key_envelope.as_ref() {
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             {
                 let locked_page_size = *locked_page_size;
@@ -20520,8 +20931,12 @@ impl Connection {
             }
         };
         let file_identity = pager.file_identity(&bootstrap_cx).await?;
-        let shared_mvcc_state =
-            shared_mvcc_state_for_canonical_path(&path, file_identity, Arc::clone(env.runtime()))?;
+        let shared_mvcc_state = shared_mvcc_state_for_canonical_path(
+            &path,
+            file_identity,
+            pager.vfs_scope_id(),
+            Arc::clone(env.runtime()),
+        )?;
         let initial_visible_commit_seq = pager.published_snapshot().visible_commit_seq;
         shared_mvcc_state.align_commit_clock_floor(initial_visible_commit_seq);
         let (runtime_region, root_cx) = shared_mvcc_state.register_connection()?;
@@ -20948,7 +21363,7 @@ impl Connection {
             // load into a single read transaction (`bd-w4pr1.13.10`).
             // Explicitly load schema only — never hydrate row data.
             #[cfg(all(feature = "native", unix))]
-            if !conn.pager.is_memory() {
+            if conn.pager.supports_native_wal_shm() {
                 if hot_path_profile_enabled() {
                     FSQLITE_MEMDB_PAGER_RELOADS.fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -21001,6 +21416,363 @@ impl Connection {
     /// runtime context whose per-database region this connection joins.
     pub async fn open_with_env(path: impl Into<String>, env: ConnectionEnv) -> Result<Self> {
         Self::open_with_page_size_and_env(path, PageSize::DEFAULT.get(), env).await
+    }
+
+    /// Open a connection backed by a caller-provided [`Vfs`] implementation.
+    ///
+    /// The database file, rollback journal, WAL, temporary spill files,
+    /// attached databases, and recovery all route through `vfs` without falling
+    /// back to host filesystem (`std::fs`) paths.
+    ///
+    /// ## Lifetime and error ownership
+    ///
+    /// - `vfs` is stored inside a [`DynVfs`] (`Arc`-backed) inside
+    ///   [`PagerBackend::Custom`]. Pass an `Arc<MyVfs>` or a cloned [`DynVfs`]
+    ///   if you want to inspect the VFS, inject faults, or reopen the same
+    ///   storage namespace later. To share in-process MVCC coordination across
+    ///   concurrent connections when `VfsFile::file_identity` returns `None`,
+    ///   pass clones of the same [`DynVfs`].
+    /// - All I/O, sync, lock, and close errors returned by `vfs` propagate
+    ///   directly to the caller as [`FrankenError`].
+    pub async fn open_with_vfs<V>(path: impl Into<String>, vfs: V) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_with_vfs_and_env(path, vfs, ConnectionEnv::default()).await
+    }
+
+    /// Open a connection backed by a caller-provided [`Vfs`] and explicit
+    /// [`ConnectionEnv`].
+    pub async fn open_with_vfs_and_env<V>(
+        path: impl Into<String>,
+        vfs: V,
+        env: ConnectionEnv,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_with_vfs_page_size_and_env(path, vfs, PageSize::DEFAULT.get(), env).await
+    }
+
+    /// Open a connection backed by a caller-provided [`Vfs`] with a requested
+    /// page size for newly created databases.
+    pub async fn open_with_vfs_and_page_size<V>(
+        path: impl Into<String>,
+        vfs: V,
+        page_size_bytes: u32,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_with_vfs_page_size_and_env(
+            path,
+            vfs,
+            page_size_bytes,
+            ConnectionEnv::default(),
+        )
+        .await
+    }
+
+    /// Open an existing database backed by a caller-provided [`Vfs`] without
+    /// creating a missing main database file.
+    pub async fn open_existing_with_vfs<V>(path: impl Into<String>, vfs: V) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_existing_with_vfs_and_env(path, vfs, ConnectionEnv::default()).await
+    }
+
+    /// Open an existing database backed by a caller-provided [`Vfs`] and
+    /// explicit [`ConnectionEnv`].
+    pub async fn open_existing_with_vfs_and_env<V>(
+        path: impl Into<String>,
+        vfs: V,
+        env: ConnectionEnv,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        let path = path.into();
+        if path.is_empty() || path == ":memory:" {
+            return Err(FrankenError::CannotOpen {
+                path: std::path::PathBuf::from(path),
+            });
+        }
+        let vfs = DynVfs::new(vfs);
+        let bootstrap_cx = env.bootstrap_cx();
+        let path = PagerBackend::resolve_stable_database_path_with_vfs(&path, &vfs, &bootstrap_cx)?;
+        if PagerBackend::database_file_is_read_only_in_vfs(&path, &vfs, &bootstrap_cx) {
+            return Box::pin(Self::open_read_only_fallback_with_vfs_and_env(
+                path, vfs, env,
+            ))
+            .await;
+        }
+        let (companion_ro, shm_existed) =
+            PagerBackend::probe_wal_companions_in_vfs(&path, &vfs, &bootstrap_cx);
+        let known_shm_absent = !shm_existed;
+        if companion_ro {
+            let mut conn = Box::pin(Self::open_read_only_fallback_with_vfs_and_env(
+                path.clone(),
+                vfs.clone(),
+                env.clone(),
+            ))
+            .await?;
+            if conn
+                .pragma_state
+                .borrow()
+                .journal_mode
+                .eq_ignore_ascii_case("wal")
+            {
+                return Ok(conn);
+            }
+            Box::pin(conn.close_best_effort_in_place()).await;
+        }
+        let pager = retry_busy_connection_bootstrap(&bootstrap_cx, || {
+            PagerBackend::open_with_vfs_mode(
+                &path,
+                vfs.clone(),
+                &bootstrap_cx,
+                PageSize::DEFAULT,
+                env.page_buffer_max(),
+                ConnectionPagerOpenMode::ExistingOnly(None),
+            )
+        })
+        .await?;
+        Box::pin(Self::open_with_env_and_pager_impl(
+            path,
+            env,
+            pager,
+            false,
+            None,
+            known_shm_absent,
+        ))
+        .await
+    }
+
+    /// Open a read-only schema-only connection backed by a caller-provided [`Vfs`].
+    pub async fn open_schema_only_with_vfs<V>(path: impl Into<String>, vfs: V) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_schema_only_with_vfs_and_env(path, vfs, ConnectionEnv::default()).await
+    }
+
+    /// Open a read-only schema-only connection backed by a caller-provided [`Vfs`]
+    /// and explicit [`ConnectionEnv`].
+    pub async fn open_schema_only_with_vfs_and_env<V>(
+        path: impl Into<String>,
+        vfs: V,
+        env: ConnectionEnv,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        let vfs = DynVfs::new(vfs);
+        Self::open_schema_only_with_optional_expected_identity_and_env_and_disposition(
+            path,
+            None,
+            env,
+            false,
+            false,
+            SchemaOnlyPagerDisposition::Ordinary,
+            Some(vfs),
+        )
+        .await
+    }
+
+    /// Open an `immutable=1` read-only connection backed by a caller-provided [`Vfs`].
+    pub async fn open_immutable_with_vfs_and_env<V>(
+        path: impl Into<String>,
+        vfs: V,
+        env: ConnectionEnv,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        let vfs = DynVfs::new(vfs);
+        Self::open_schema_only_with_optional_expected_identity_and_env_and_disposition(
+            path,
+            None,
+            env,
+            false,
+            false,
+            SchemaOnlyPagerDisposition::Immutable,
+            Some(vfs),
+        )
+        .await
+    }
+
+    /// Open a connection backed by a caller-provided [`Vfs`] and explicit
+    /// [`VfsOpenFlags`] (`READONLY`, `READONLY | NO_LOCK`, `READWRITE`, or
+    /// `READWRITE | CREATE`, optionally combined with `MAIN_DB`).
+    pub async fn open_with_vfs_and_flags<V>(
+        path: impl Into<String>,
+        vfs: V,
+        flags: VfsOpenFlags,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_with_vfs_flags_and_env(path, vfs, flags, ConnectionEnv::default()).await
+    }
+
+    /// Open a connection backed by a caller-provided [`Vfs`], explicit
+    /// [`VfsOpenFlags`], and explicit [`ConnectionEnv`].
+    pub async fn open_with_vfs_flags_and_env<V>(
+        path: impl Into<String>,
+        vfs: V,
+        flags: VfsOpenFlags,
+        env: ConnectionEnv,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        let supported = VfsOpenFlags::READONLY
+            | VfsOpenFlags::READWRITE
+            | VfsOpenFlags::CREATE
+            | VfsOpenFlags::MAIN_DB
+            | VfsOpenFlags::NO_LOCK;
+        let unsupported = flags.difference(supported);
+        if !unsupported.is_empty() {
+            return Err(FrankenError::TypeMismatch {
+                expected: "VfsOpenFlags subset of READONLY, READWRITE, CREATE, MAIN_DB, NO_LOCK"
+                    .to_owned(),
+                actual: format!("unsupported VfsOpenFlags bits 0x{:x}", unsupported.bits()),
+            });
+        }
+        let read_only = flags.contains(VfsOpenFlags::READONLY);
+        let read_write = flags.contains(VfsOpenFlags::READWRITE);
+        let create = flags.contains(VfsOpenFlags::CREATE);
+        let no_lock = flags.contains(VfsOpenFlags::NO_LOCK);
+        match (read_only, read_write, create, no_lock) {
+            (true, false, false, true) => Self::open_immutable_with_vfs_and_env(path, vfs, env).await,
+            (true, false, false, false) => {
+                Self::open_schema_only_with_vfs_and_env(path, vfs, env).await
+            }
+            (false, true, false, false) => {
+                Self::open_existing_with_vfs_and_env(path, vfs, env).await
+            }
+            (false, true, true, false) => Self::open_with_vfs_and_env(path, vfs, env).await,
+            _ => Err(FrankenError::TypeMismatch {
+                expected: "one of READONLY, READONLY | NO_LOCK, READWRITE, or READWRITE | CREATE"
+                    .to_owned(),
+                actual: format!("VfsOpenFlags(0x{:x})", flags.bits()),
+            }),
+        }
+    }
+
+    /// Open a connection backed by a caller-provided [`Vfs`] with a requested
+    /// page size and explicit [`ConnectionEnv`].
+    pub async fn open_with_vfs_page_size_and_env<V>(
+        path: impl Into<String>,
+        vfs: V,
+        page_size_bytes: u32,
+        env: ConnectionEnv,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        let path = path.into();
+        if path.is_empty() || path == ":memory:" {
+            return Err(FrankenError::CannotOpen {
+                path: std::path::PathBuf::from(path),
+            });
+        }
+        let requested_page_size =
+            PageSize::new(page_size_bytes).ok_or_else(|| FrankenError::OutOfRange {
+                what: "page_size".to_owned(),
+                value: page_size_bytes.to_string(),
+            })?;
+        let vfs = DynVfs::new(vfs);
+        let bootstrap_cx = env.bootstrap_cx();
+        let path = PagerBackend::resolve_stable_database_path_with_vfs(&path, &vfs, &bootstrap_cx)?;
+        let storage_existed = vfs.access(&bootstrap_cx, Path::new(&path), AccessFlags::EXISTS)?;
+        let mut known_shm_absent = !vfs.supports_native_wal_shm();
+        if storage_existed {
+            if PagerBackend::database_file_is_read_only_in_vfs(&path, &vfs, &bootstrap_cx) {
+                return Box::pin(Self::open_read_only_fallback_with_vfs_and_env(
+                    path, vfs, env,
+                ))
+                .await;
+            }
+            let (companion_ro, shm_existed) =
+                PagerBackend::probe_wal_companions_in_vfs(&path, &vfs, &bootstrap_cx);
+            known_shm_absent = !shm_existed;
+            if companion_ro {
+                let mut conn = Box::pin(Self::open_read_only_fallback_with_vfs_and_env(
+                    path.clone(),
+                    vfs.clone(),
+                    env.clone(),
+                ))
+                .await?;
+                if conn
+                    .pragma_state
+                    .borrow()
+                    .journal_mode
+                    .eq_ignore_ascii_case("wal")
+                {
+                    return Ok(conn);
+                }
+                Box::pin(conn.close_best_effort_in_place()).await;
+            }
+        }
+        Box::pin(retry_busy_connection_bootstrap(&bootstrap_cx, || async {
+            let pager = PagerBackend::open_with_vfs_mode(
+                &path,
+                vfs.clone(),
+                &bootstrap_cx,
+                requested_page_size,
+                env.page_buffer_max(),
+                ConnectionPagerOpenMode::CreateIfMissing,
+            )
+            .await?;
+            let storage_was_empty = pager.was_bootstrapped_empty();
+            Box::pin(Self::open_with_env_and_pager_impl(
+                path.clone(),
+                env.clone(),
+                pager,
+                storage_was_empty,
+                None,
+                known_shm_absent,
+            ))
+            .await
+        }))
+        .await
+    }
+
+    async fn open_read_only_fallback_with_vfs_and_env(
+        path: String,
+        vfs: DynVfs,
+        env: ConnectionEnv,
+    ) -> Result<Self> {
+        let disposition = if env.readonly_shm() || !vfs.supports_native_wal_shm() {
+            SchemaOnlyPagerDisposition::Ordinary
+        } else {
+            SchemaOnlyPagerDisposition::RecoverWalIndex
+        };
+        Box::pin(
+            Self::open_schema_only_with_optional_expected_identity_and_env_and_disposition(
+                path,
+                None,
+                env,
+                false,
+                false,
+                disposition,
+                Some(vfs),
+            ),
+        )
+        .await
     }
 
     /// Open an existing file-backed database with an explicit runtime
@@ -21346,13 +22118,19 @@ impl Connection {
         let bootstrap_cx = env.bootstrap_cx();
         bootstrap_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
         let pager_is_memory = pager.is_memory();
+        let uses_host_fs = pager.uses_host_filesystem();
+        let uses_native_wal_shm = pager.supports_native_wal_shm();
         let file_identity = if pager_is_memory {
             None
         } else {
             pager.file_identity(&bootstrap_cx).await?
         };
-        let shared_mvcc_state =
-            shared_mvcc_state_for_canonical_path(&path, file_identity, Arc::clone(env.runtime()))?;
+        let shared_mvcc_state = shared_mvcc_state_for_canonical_path(
+            &path,
+            file_identity,
+            pager.vfs_scope_id(),
+            Arc::clone(env.runtime()),
+        )?;
         let initial_visible_commit_seq = pager.published_snapshot().visible_commit_seq;
         shared_mvcc_state.align_commit_clock_floor(initial_visible_commit_seq);
         let (runtime_region, root_cx) = shared_mvcc_state.register_connection()?;
@@ -21792,7 +22570,7 @@ impl Connection {
             // `-shm` dead-man switch BEFORE the WAL backend attaches it. One
             // stat() when the marker is absent.
             #[cfg(feature = "native")]
-            let hole_reclaim_requested = !pager_is_memory
+            let hole_reclaim_requested = uses_host_fs
                 && !storage_was_empty
                 && !conn.pager.is_readonly()
                 && crate::migration::hole_marker_present(&conn.path)
@@ -21809,7 +22587,8 @@ impl Connection {
             // recovery, so a concurrent opener waits only through it.
             #[cfg(feature = "native")]
             let fresh_shm_requested = !hole_reclaim_requested
-                && !pager_is_memory
+                && uses_host_fs
+                && uses_native_wal_shm
                 && !conn.pager.is_readonly()
                 && (known_shm_absent
                     || !std::path::Path::new(&format!("{}-shm", conn.path)).exists())
@@ -21833,7 +22612,7 @@ impl Connection {
             // reload into a single read transaction, downgrading the DMS claim
             // right after recovery succeeds.
             #[cfg(all(feature = "native", unix))]
-            if !pager_is_memory {
+            if uses_native_wal_shm {
                 let hydrate_rows = conn.should_eagerly_hydrate_memdb_rows();
                 if hot_path_profile_enabled() {
                     FSQLITE_MEMDB_PAGER_RELOADS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -21865,7 +22644,7 @@ impl Connection {
                 )
                 .await?;
                 conn.publish_committed_schema_cookie(conn.schema_cookie());
-            } else if !storage_was_empty {
+            } else if !pager_is_memory || !storage_was_empty {
                 let hydrate_rows = conn.should_eagerly_hydrate_memdb_rows();
                 conn.reload_memdb_from_pager_with_mode(&op_cx, hydrate_rows)
                     .await?;
@@ -21899,7 +22678,7 @@ impl Connection {
             // version. Infallible: internal errors are logged rather than failing
             // the open, and the original is preserved at `<db>.pre-migration-bak`.
             #[cfg(feature = "native")]
-            if !pager_is_memory {
+            if uses_host_fs {
                 crate::migration::run_first_open_migration(&conn, storage_was_empty).await;
             }
             // bd-ioq6x: after recovery and the migration pass, while the
@@ -21914,7 +22693,7 @@ impl Connection {
             // per-file ledger (re-seeded across a drop-all from
             // `PENDING_DISOWNED_BY_PATH`). Fast O(1) no-op when the ledger is
             // empty, on `:memory:`, read-only, or non-WAL opens.
-            if !pager_is_memory && !storage_was_empty && !conn.pager.is_readonly() {
+            if uses_host_fs && !storage_was_empty && !conn.pager.is_readonly() {
                 let _ = conn.pager.sweep_disowned_ledger_on_open(&op_cx).await;
             }
             op_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
@@ -32581,6 +33360,7 @@ impl Connection {
             PagerBackend::Unix(_) => "unix",
             #[cfg(all(feature = "native", target_os = "windows"))]
             PagerBackend::Windows(_) => "windows",
+            PagerBackend::Custom(_) => "custom",
         }
     }
 
@@ -33616,10 +34396,16 @@ impl Connection {
             && self.select_grouped_inner_join_count_sum_is_vdbe_eligible(select)
     }
 
-    /// Returns the kind of pager backend in use (e.g. "memory", "iouring", or "unix").
+    /// Returns the kind of pager backend in use (e.g. "memory", "iouring", "unix", or "custom").
     #[must_use]
     pub fn pager_backend_kind(&self) -> &'static str {
         self.pager.kind_str()
+    }
+
+    /// Returns a reference to the underlying [`PagerBackend`] used by this connection.
+    #[must_use]
+    pub fn pager_backend(&self) -> &PagerBackend {
+        &self.pager
     }
 
     /// Validate that the pager backend is suitable for parity-certification.
@@ -33887,17 +34673,23 @@ impl Connection {
     /// this connection (`None` resets to the OS default temporary directory).
     pub fn set_temp_store_directory(&self, dir: Option<PathBuf>) -> Result<()> {
         if let Some(ref path) = dir {
-            let meta = std::fs::metadata(path).map_err(|err| {
-                FrankenError::FunctionError(format!(
-                    "temp_store_directory '{}' is not accessible: {err}",
-                    path.display()
-                ))
-            })?;
-            if !meta.is_dir() {
-                return Err(FrankenError::FunctionError(format!(
-                    "temp_store_directory '{}' is not a directory",
-                    path.display()
-                )));
+            if self.pager.uses_host_filesystem() || self.pager.is_memory() {
+                let meta = std::fs::metadata(path).map_err(|err| {
+                    FrankenError::FunctionError(format!(
+                        "temp_store_directory '{}' is not accessible: {err}",
+                        path.display()
+                    ))
+                })?;
+                if !meta.is_dir() {
+                    return Err(FrankenError::FunctionError(format!(
+                        "temp_store_directory '{}' is not a directory",
+                        path.display()
+                    )));
+                }
+            } else if path.as_os_str().is_empty() {
+                return Err(FrankenError::FunctionError(
+                    "temp_store_directory must not be empty".to_owned(),
+                ));
             }
         }
         *self.temp_store_directory.borrow_mut() = dir;
@@ -33932,7 +34724,11 @@ impl Connection {
             .is_none_or(|cached| cached.encrypt_temp_files != encrypt_temp_files);
         if needs_init {
             let dir = self.temp_store_directory.borrow().clone();
-            let backend = default_vfs_temp_file_backend(dir, encrypt_temp_files);
+            let backend = if let Some(vfs) = self.pager.custom_vfs() {
+                caller_vfs_temp_file_backend(vfs, dir, encrypt_temp_files)
+            } else {
+                default_vfs_temp_file_backend(dir, encrypt_temp_files)
+            };
             *self.cached_default_temp_backend.borrow_mut() = Some(Box::new(
                 CachedDefaultTempBackend {
                     encrypt_temp_files,
@@ -37021,6 +37817,43 @@ impl Connection {
             }
         }
 
+        // Close any attached databases cleanly before tearing down this
+        // connection's pager handles so attached VFS files observe explicit
+        // close calls before `close()` returns.
+        let attached_keys: Vec<String> = self
+            .attached_connections
+            .get_mut()
+            .keys()
+            .cloned()
+            .collect();
+        for key in attached_keys {
+            if let Some(child) = self.attached_connections.get_mut().get_mut(&key) {
+                if best_effort {
+                    Box::pin(child.close_best_effort_in_place()).await;
+                } else {
+                    Box::pin(child.close_internal(false, checkpoint_on_close)).await?;
+                }
+            }
+        }
+        self.attached_connections.get_mut().clear();
+
+        // Release any active ordinary database file mmap and any open statement
+        // engines / connection-local TEMP tables before closing the main and
+        // WAL VFS handles so VMA lifetimes and temp spill handles close first.
+        self.pager.unmap_mmap_for_close();
+        self.cached_vdbe_engine.get_mut().take();
+        self.db.borrow_mut().tables.clear();
+        self.temp_table_names.borrow_mut().clear();
+
+        // Explicitly close the pager's WAL and main database VFS handles so
+        // caller-provided VFSes observe deterministic `VfsFile::close` events
+        // and any close error propagates cleanly when `!best_effort`.
+        if best_effort {
+            let _ = self.pager.close_handles(&cx).await;
+        } else {
+            self.pager.close_handles(&cx).await?;
+        }
+
         if best_effort {
             let _ = self
                 ._shared_mvcc_state
@@ -37049,7 +37882,7 @@ impl Connection {
         // `finalize_publish` bleeds stale state into new connections opening a
         // fresh (smaller) file at the same path — causing "freelist trunk page N
         // exceeds db_size M" errors.
-        if self.path != ":memory:"
+        if self.pager.uses_host_filesystem()
             && self
                 ._shared_mvcc_state
                 .open_connection_count
@@ -37061,18 +37894,6 @@ impl Connection {
             #[cfg(not(target_arch = "wasm32"))]
             fsqlite_wal::remove_parallel_wal_coordinator(&db_path);
         }
-
-        // Release any active ordinary database file mmap before returning from
-        // close() / close_in_place() so VMA lifetimes stay strictly bounded
-        // (bd-dwjnq.3). Runs unconditionally even after runtime_region release.
-        self.pager.unmap_mmap_for_close();
-
-        // Release any open statement engines and connection-local TEMP tables
-        // before marking closed so every VFS temp spill handle is closed and
-        // unlinked before `close()` / `close_in_place()` returns (bd-dwjnq.5).
-        self.cached_vdbe_engine.get_mut().take();
-        self.db.borrow_mut().tables.clear();
-        self.temp_table_names.borrow_mut().clear();
 
         *self.closed.get_mut() = true;
         emit_compat_trace_event(trace_registration.as_ref(), TraceEvent::Close);
@@ -57711,7 +58532,31 @@ impl Connection {
                 let cx = self.op_cx()?;
                 let mut attach_env = self.attach_env.clone().with_bootstrap_cx(cx.clone());
                 attach_env.attached_as = Some(Arc::from(attach.schema.as_str()));
-                let attached_connection = if self.pager.is_readonly() {
+                let attached_connection = if let Some(vfs) = self.pager.custom_vfs() {
+                    if path == ":memory:" && !self.pager.is_readonly() {
+                        Box::new(
+                            boxed_future(|| Self::open_with_env(path.clone(), attach_env)).await?,
+                        )
+                    } else if self.pager.is_readonly() {
+                        Box::new(
+                            boxed_future(|| {
+                                Self::open_schema_only_with_vfs_and_env(
+                                    path.clone(),
+                                    vfs,
+                                    attach_env,
+                                )
+                            })
+                            .await?,
+                        )
+                    } else {
+                        Box::new(
+                            boxed_future(|| {
+                                Self::open_with_vfs_and_env(path.clone(), vfs, attach_env)
+                            })
+                            .await?,
+                        )
+                    }
+                } else if self.pager.is_readonly() {
                     Box::new(
                         boxed_future(|| Self::open_schema_only_with_env(path.clone(), attach_env))
                             .await?,
@@ -86028,23 +86873,32 @@ impl Connection {
                     // handle before the session is aborted and recycled.
                     drop(publication_lease.take());
                     self.txn_metrics_note_rollback();
-                    let rollback_result = Box::pin(txn.rollback(cx)).await;
-                    let rollback_succeeded = rollback_result.is_ok();
+                    let still_in_doubt = txn.pager_commit_state().retains_commit_obligation();
+                    let rollback_result = if still_in_doubt {
+                        Ok(())
+                    } else {
+                        Box::pin(txn.rollback(cx)).await
+                    };
+                    let rollback_succeeded = !still_in_doubt && rollback_result.is_ok();
                     let vtab_rollback_result = self.live_vtab_rollback_all(cx);
                     let registry_rollback_result = self.restore_live_vtab_registry_to(cx, 0);
                     if self.concurrent_txn.get() {
                         self.abort_current_concurrent_session();
                     }
                     (
-                        match rollback_result {
-                            Ok(()) => match vtab_rollback_result {
-                                Ok(()) => match registry_rollback_result {
-                                    Ok(()) => Err(e),
-                                    Err(registry_error) => Err(registry_error),
+                        if still_in_doubt {
+                            Err(e)
+                        } else {
+                            match rollback_result {
+                                Ok(()) => match vtab_rollback_result {
+                                    Ok(()) => match registry_rollback_result {
+                                        Ok(()) => Err(e),
+                                        Err(registry_error) => Err(registry_error),
+                                    },
+                                    Err(vtab_error) => Err(vtab_error),
                                 },
-                                Err(vtab_error) => Err(vtab_error),
-                            },
-                            Err(rollback_error) => Err(rollback_error),
+                                Err(rollback_error) => Err(rollback_error),
+                            }
                         },
                         false,
                         txn_has_pending_writes.then_some(rollback_succeeded),
@@ -94954,6 +95808,9 @@ impl Connection {
     ) -> Result<()> {
         if self.in_transaction.get() || !self.savepoints.borrow().is_empty() {
             return Err(FrankenError::VacuumWithinTransaction);
+        }
+        if !self.pager.uses_host_filesystem() && !self.pager.is_memory() {
+            return Err(FrankenError::Unsupported);
         }
 
         let cx = self.op_cx()?;
@@ -106870,18 +107727,31 @@ impl Connection {
                         perform_busy_retry_wait(wait).await;
                         let cleanup_cx = cx.create_child();
                         let _cleanup_mask = cleanup_cx.masked();
+                        let mut break_on_non_transient = false;
                         commit_res = {
                             let mut txn_guard = self.active_txn.borrow_mut();
                             if let Some(txn) = txn_guard.as_mut() {
                                 match txn.settle_commit(&cleanup_cx).await {
                                     Ok(PagerCommitState::Committed) => Ok(()),
                                     Ok(_) => Err(FrankenError::BusyRecovery),
-                                    Err(error) => Err(error),
+                                    Err(settle_error) => {
+                                        if !settle_error.is_transient() {
+                                            break_on_non_transient = true;
+                                            Err(post_durable_commit_error
+                                                .take()
+                                                .unwrap_or(settle_error))
+                                        } else {
+                                            Err(settle_error)
+                                        }
+                                    }
                                 }
                             } else {
                                 Ok(())
                             }
                         };
+                        if break_on_non_transient {
+                            break;
+                        }
                     }
                 }
             }
@@ -111907,7 +112777,19 @@ impl Connection {
             if let fsqlite_vdbe::pragma::PragmaOutput::Int(value) = output {
                 if pragma.value.is_some() {
                     let budget = next.raptorq_repair_symbols;
-                    if !self.pager.is_memory() {
+                    if !self.pager.uses_host_filesystem() && !self.pager.is_memory() {
+                        if self.pager.is_readonly() || next.query_only {
+                            return Err(FrankenError::ReadOnly);
+                        }
+                        if budget > 0 {
+                            return Err(FrankenError::Unsupported);
+                        }
+                        self.pragma_state.borrow_mut().raptorq_repair_symbols = 0;
+                        return Ok(vec![Row {
+                            values: vec![SqliteValue::Integer(0)],
+                        }]);
+                    }
+                    if self.pager.uses_host_filesystem() {
                         if self.pager.is_readonly() || next.query_only {
                             return Err(FrankenError::ReadOnly);
                         }
@@ -111925,7 +112807,7 @@ impl Connection {
                     }
                     // An opt-in in WAL mode starts the worker if it was not running.
                     if budget > 0
-                        && !self.pager.is_memory()
+                        && self.pager.uses_host_filesystem()
                         && self.pager.journal_mode() == JournalMode::Wal
                         && self.wal_fec_pipeline.borrow().is_none()
                     {
@@ -115408,7 +116290,7 @@ impl Connection {
     async fn ensure_wal_fec_pipeline(&self, cx: &Cx) -> Result<()> {
         use fsqlite_wal::wal_fec::{WalFecRepairPipeline, WalFecRepairPipelineConfig};
 
-        if self.pager.is_memory() {
+        if !self.pager.uses_host_filesystem() {
             return Ok(());
         }
         if self.wal_fec_pipeline.borrow().is_none() {
@@ -115623,7 +116505,8 @@ impl Connection {
                     let checkpoint = match self.pager.checkpoint(&cx, CheckpointMode::Truncate).await {
                         Ok(checkpoint) => checkpoint,
                         Err(FrankenError::BusyRecovery)
-                            if cfg!(all(feature = "native", unix)) && !self.pager.is_memory() =>
+                            if cfg!(all(feature = "native", unix))
+                                && self.pager.supports_native_wal_shm() =>
                         {
                             // An idle peer can still cache WAL mode after a
                             // completed peer transition retired its WAL file.
@@ -164616,6 +165499,7 @@ enum WriteCoordinatorServiceReservation {
 struct SharedMvccKey {
     path_key: String,
     file_identity: Option<FileIdentity>,
+    vfs_scope_id: Option<u64>,
     runtime_id: u64,
 }
 
@@ -164623,11 +165507,13 @@ impl SharedMvccKey {
     fn new(
         path_key: String,
         file_identity: Option<FileIdentity>,
+        vfs_scope_id: Option<u64>,
         runtime: &RuntimeContext,
     ) -> Self {
         Self {
             path_key,
             file_identity,
+            vfs_scope_id,
             runtime_id: runtime.runtime_id(),
         }
     }
@@ -165495,7 +166381,10 @@ static SHARED_MVCC_COORDINATION: OnceLock<
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SharedMvccCoordinationKey {
     File(FileIdentity),
-    Path(String),
+    Path {
+        path: String,
+        vfs_scope_id: Option<u64>,
+    },
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -165887,9 +166776,13 @@ fn mvcc_state_path_key(path: &str) -> String {
 fn shared_mvcc_coordination_for_file(
     path_key: &str,
     file_identity: Option<FileIdentity>,
+    vfs_scope_id: Option<u64>,
 ) -> Arc<SharedMvccCoordinationState> {
     let key = file_identity.map_or_else(
-        || SharedMvccCoordinationKey::Path(path_key.to_owned()),
+        || SharedMvccCoordinationKey::Path {
+            path: path_key.to_owned(),
+            vfs_scope_id,
+        },
         SharedMvccCoordinationKey::File,
     );
     let coordination_map = SHARED_MVCC_COORDINATION.get_or_init(|| Mutex::new(HashMap::new()));
@@ -165905,20 +166798,21 @@ fn shared_mvcc_coordination_for_file(
 fn shared_mvcc_state_for_canonical_path(
     canonical_path: &str,
     file_identity: Option<FileIdentity>,
+    vfs_scope_id: Option<u64>,
     runtime: Arc<RuntimeContext>,
 ) -> Result<Arc<SharedMvccState>> {
     if canonical_path == ":memory:" {
         let coordination = Arc::new(SharedMvccCoordinationState::new());
         return Ok(Arc::new(SharedMvccState::new(
-            SharedMvccKey::new(canonical_path.to_owned(), None, &runtime),
+            SharedMvccKey::new(canonical_path.to_owned(), None, None, &runtime),
             runtime,
             coordination,
         )?));
     }
 
     let path_key = canonical_path.to_owned();
-    let coordination = shared_mvcc_coordination_for_file(&path_key, file_identity);
-    let key = SharedMvccKey::new(path_key, file_identity, &runtime);
+    let coordination = shared_mvcc_coordination_for_file(&path_key, file_identity, vfs_scope_id);
+    let key = SharedMvccKey::new(path_key, file_identity, vfs_scope_id, &runtime);
     let state_map = SHARED_MVCC_STATE_BY_PATH.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = lock_unpoisoned(state_map);
 
@@ -165938,11 +166832,11 @@ fn shared_mvcc_state_for_path(
     runtime: Arc<RuntimeContext>,
 ) -> Result<Arc<SharedMvccState>> {
     if path == ":memory:" {
-        return shared_mvcc_state_for_canonical_path(path, file_identity, runtime);
+        return shared_mvcc_state_for_canonical_path(path, file_identity, None, runtime);
     }
 
     let path_key = mvcc_state_path_key(path);
-    shared_mvcc_state_for_canonical_path(&path_key, file_identity, runtime)
+    shared_mvcc_state_for_canonical_path(&path_key, file_identity, None, runtime)
 }
 
 /// Recursively walk an expression tree and eagerly evaluate subquery
@@ -187257,6 +188151,24 @@ struct EncryptedTempFileHandle {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 impl EncryptedTempFileHandle {
+    fn from_random_bytes(
+        mut dek: [u8; 32],
+        db_id_bytes: [u8; 16],
+        inner: Box<dyn TempFileHandle>,
+    ) -> Self {
+        let encryptor = Arc::new(PageEncryptor::new(&dek, DatabaseId::from_bytes(db_id_bytes)));
+        dek.fill(0);
+        let cipher = ActivePageCipher::new(encryptor, ENCRYPTED_TEMP_PAGE_SIZE);
+        Self {
+            inner,
+            cipher,
+            state: Mutex::new(EncryptedTempState {
+                logical_len: 0,
+                physical_pages: 0,
+            }),
+        }
+    }
+
     fn new(cx: &Cx, inner: Box<dyn TempFileHandle>) -> Self {
         let mut dek = [0u8; 32];
         let mut db_id_bytes = [0u8; 16];
@@ -187272,17 +188184,7 @@ impl EncryptedTempFileHandle {
             vfs.randomness(cx, &mut dek);
             vfs.randomness(cx, &mut db_id_bytes);
         }
-        let encryptor = Arc::new(PageEncryptor::new(&dek, DatabaseId::from_bytes(db_id_bytes)));
-        dek.fill(0);
-        let cipher = ActivePageCipher::new(encryptor, ENCRYPTED_TEMP_PAGE_SIZE);
-        Self {
-            inner,
-            cipher,
-            state: Mutex::new(EncryptedTempState {
-                logical_len: 0,
-                physical_pages: 0,
-            }),
-        }
+        Self::from_random_bytes(dek, db_id_bytes, inner)
     }
 
     fn temp_page_no(block_idx: u64) -> Result<u32> {
@@ -187494,6 +188396,182 @@ impl TempFileBackend for UnsupportedTempFileBackend {
     fn supports_file_storage(&self) -> bool {
         false
     }
+}
+
+fn block_on_vfs_future<F: std::future::Future>(future: F) -> F::Output {
+    struct UnparkWaker {
+        thread: std::thread::Thread,
+        notified: AtomicBool,
+    }
+
+    impl std::task::Wake for UnparkWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.notified.store(true, AtomicOrdering::Release);
+            self.thread.unpark();
+        }
+    }
+
+    let mut future = std::pin::pin!(future);
+    let unpark = Arc::new(UnparkWaker {
+        thread: std::thread::current(),
+        notified: AtomicBool::new(false),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&unpark));
+    let mut context = std::task::Context::from_waker(&waker);
+    loop {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        while !unpark.notified.swap(false, AtomicOrdering::Acquire) {
+            std::thread::park();
+        }
+    }
+}
+
+/// Temporary spill file backend routed exclusively through a caller-provided
+/// [`DynVfs`], never falling back to host filesystem temp paths.
+struct CallerVfsTempFileBackend {
+    vfs: DynVfs,
+    directory: Option<PathBuf>,
+    encrypt_temp_files: bool,
+}
+
+struct CallerVfsTempFileHandle {
+    file: Mutex<Option<DynVfsFile>>,
+}
+
+impl TempFileHandle for CallerVfsTempFileHandle {
+    fn write_at(&self, cx: &Cx, offset: u64, data: &[u8]) -> Result<()> {
+        if cx.is_cancel_requested() {
+            return Err(FrankenError::Abort);
+        }
+        let mut guard = lock_unpoisoned(&self.file);
+        let Some(file) = guard.as_mut() else {
+            return Err(FrankenError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "caller VFS temporary file already closed",
+            )));
+        };
+        block_on_vfs_future(file.write(cx, data, offset))
+    }
+
+    fn read_at(&self, cx: &Cx, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if cx.is_cancel_requested() {
+            return Err(FrankenError::Abort);
+        }
+        let guard = lock_unpoisoned(&self.file);
+        let Some(file) = guard.as_ref() else {
+            return Err(FrankenError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "caller VFS temporary file already closed",
+            )));
+        };
+        block_on_vfs_future(file.read(cx, buf, offset))
+    }
+
+    fn file_size(&self, cx: &Cx) -> Result<u64> {
+        if cx.is_cancel_requested() {
+            return Err(FrankenError::Abort);
+        }
+        let guard = lock_unpoisoned(&self.file);
+        let Some(file) = guard.as_ref() else {
+            return Ok(0);
+        };
+        file.file_size(cx)
+    }
+
+    fn truncate(&self, cx: &Cx, size: u64) -> Result<()> {
+        if cx.is_cancel_requested() {
+            return Err(FrankenError::Abort);
+        }
+        let mut guard = lock_unpoisoned(&self.file);
+        let Some(file) = guard.as_mut() else {
+            return Ok(());
+        };
+        file.truncate(cx, size)
+    }
+
+    fn close(&self, cx: &Cx) -> Result<()> {
+        let mut guard = lock_unpoisoned(&self.file);
+        if let Some(mut file) = guard.take() {
+            return file.close(cx);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CallerVfsTempFileHandle {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoisoned(&self.file);
+        if let Some(mut file) = guard.take() {
+            let cx = Cx::detached_rebind();
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+            if let Some(native_task_cx) = asupersync::Cx::current() {
+                cx.set_native_cx(native_task_cx);
+            }
+            let _mask = cx.masked();
+            let _ = file.close(&cx);
+        }
+    }
+}
+
+impl TempFileBackend for CallerVfsTempFileBackend {
+    fn create_temp_file(&self, cx: &Cx, purpose: &str) -> Result<Box<dyn TempFileHandle>> {
+        if cx.is_cancel_requested() {
+            return Err(FrankenError::Abort);
+        }
+        let flags = VfsOpenFlags::TEMP_DB
+            | VfsOpenFlags::READWRITE
+            | VfsOpenFlags::CREATE
+            | VfsOpenFlags::EXCLUSIVE
+            | VfsOpenFlags::DELETEONCLOSE;
+        let explicit_path = self.directory.as_ref().map(|dir| {
+            let mut rng_buf = [0u8; 16];
+            self.vfs.randomness(cx, &mut rng_buf);
+            let mut hex = String::with_capacity(32);
+            for b in rng_buf {
+                let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+            }
+            dir.join(format!("fsqlite_temp_{purpose}_{hex}.tmp"))
+        });
+        let (file, _) = self.vfs.open(cx, explicit_path.as_deref(), flags)?;
+        let raw_handle: Box<dyn TempFileHandle> = Box::new(CallerVfsTempFileHandle {
+            file: Mutex::new(Some(file)),
+        });
+
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+        if self.encrypt_temp_files {
+            let mut dek = [0u8; 32];
+            let mut db_id_bytes = [0u8; 16];
+            self.vfs.randomness(cx, &mut dek);
+            self.vfs.randomness(cx, &mut db_id_bytes);
+            return Ok(Box::new(EncryptedTempFileHandle::from_random_bytes(
+                dek,
+                db_id_bytes,
+                raw_handle,
+            )));
+        }
+        #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
+        let _ = self.encrypt_temp_files;
+
+        Ok(raw_handle)
+    }
+}
+
+fn caller_vfs_temp_file_backend(
+    vfs: DynVfs,
+    directory: Option<PathBuf>,
+    encrypt_temp_files: bool,
+) -> Arc<dyn TempFileBackend> {
+    Arc::new(CallerVfsTempFileBackend {
+        vfs,
+        directory,
+        encrypt_temp_files,
+    })
 }
 
 fn default_vfs_temp_file_backend(
@@ -277714,6 +278792,16 @@ mod autocommit_txn_tests {
                 let vfs = fsqlite_vfs::WindowsVfs::new();
                 install_failing_retained_flush_wal_backend_with_vfs(p, &vfs, &cx, &wal_path).await;
             }
+            PagerBackend::Custom(p) => {
+                let vfs = p.vfs_handle();
+                install_failing_retained_flush_wal_backend_with_vfs(
+                    p,
+                    vfs.as_ref(),
+                    &cx,
+                    &wal_path,
+                )
+                .await;
+            }
         }
     }
 
@@ -277812,6 +278900,17 @@ mod autocommit_txn_tests {
                 let vfs = fsqlite_vfs::WindowsVfs::new();
                 install_checkpoint_failing_retained_flush_wal_backend_with_vfs(
                     p, vfs, &cx, &wal_path, failure,
+                )
+                .await;
+            }
+            PagerBackend::Custom(p) => {
+                let vfs = p.vfs_handle();
+                install_checkpoint_failing_retained_flush_wal_backend_with_vfs(
+                    p,
+                    (*vfs).clone(),
+                    &cx,
+                    &wal_path,
+                    failure,
                 )
                 .await;
             }

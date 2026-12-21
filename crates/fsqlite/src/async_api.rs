@@ -54,13 +54,14 @@
 //! }
 //! ```
 
-use crate::compat::{OpenFlags, open_with_flags_with_env};
-use crate::{Connection, ConnectionEnv, FileIdentity, FrankenError, Row, SqliteValue};
+use crate::compat::{OpenFlags, open_with_flags_with_env, open_with_vfs_flags_and_env};
+use crate::{Connection, ConnectionEnv, DynVfs, FileIdentity, FrankenError, Row, SqliteValue};
 use asupersync::channel::{mpsc as async_mpsc, oneshot};
 use asupersync::cx::{Cx as NativeCx, cap as native_cap};
 use asupersync::runtime::Runtime;
 use asupersync::runtime::blocking_pool::{BlockingPoolHandle, BlockingTaskHandle};
 use fsqlite_types::cx::{CancelReason, Cx, LocalCancelRelay};
+use fsqlite_vfs::Vfs;
 use futures_lite::future;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1812,6 +1813,22 @@ enum WorkerOpenRequest {
         path: String,
         flags: OpenFlags,
     },
+    WithVfsAndEnv {
+        path: String,
+        vfs: DynVfs,
+        env: ConnectionEnv,
+    },
+    CancellableWithVfsAndEnv {
+        path: String,
+        vfs: DynVfs,
+        env: ConnectionEnv,
+        scope: Box<OpenBootstrapScope>,
+    },
+    WithVfsAndFlags {
+        path: String,
+        vfs: DynVfs,
+        flags: OpenFlags,
+    },
     ReservedWithExpectedIdentityAndEnv {
         path: String,
         expected_identity: FileIdentity,
@@ -1828,6 +1845,7 @@ impl WorkerOpenRequest {
     fn prepare_for_spawn(mut self) -> (Self, Option<Box<OpenBootstrapLineage>>) {
         let env = match &mut self {
             Self::WithEnv { env, .. }
+            | Self::WithVfsAndEnv { env, .. }
             | Self::SchemaOnlyWithEnv { env, .. }
             | Self::ExistingSchemaOnlyWithEnv { env, .. }
             | Self::ReservedWithExpectedIdentityAndEnv { env, .. }
@@ -1843,7 +1861,8 @@ impl WorkerOpenRequest {
 
     fn bootstrap_cancellation(&self) -> Option<Arc<OpenCancellation>> {
         match self {
-            Self::CancellableWithEnv { scope, .. } => Some(Arc::clone(&scope.cancellation)),
+            Self::CancellableWithEnv { scope, .. }
+            | Self::CancellableWithVfsAndEnv { scope, .. } => Some(Arc::clone(&scope.cancellation)),
             _ => None,
         }
     }
@@ -1900,6 +1919,24 @@ impl WorkerOpenRequest {
             Self::WithFlags { path, flags } => {
                 open_with_flags_with_env(
                     &path,
+                    flags,
+                    dedicated_worker_env(ConnectionEnv::default()),
+                )
+                .await
+            }
+            Self::WithVfsAndEnv { path, vfs, env } => {
+                Connection::open_with_vfs_and_env(path, vfs, dedicated_worker_env(env)).await
+            }
+            Self::CancellableWithVfsAndEnv {
+                path,
+                vfs,
+                env,
+                scope: _scope,
+            } => Connection::open_with_vfs_and_env(path, vfs, dedicated_worker_env(env)).await,
+            Self::WithVfsAndFlags { path, vfs, flags } => {
+                open_with_vfs_flags_and_env(
+                    &path,
+                    vfs,
                     flags,
                     dedicated_worker_env(ConnectionEnv::default()),
                 )
@@ -2058,6 +2095,45 @@ fn spawn_cancellable_pending_open(
     let worker = spawn_worker_thread(
         WorkerOpenRequest::CancellableWithEnv {
             path,
+            env: env.with_bootstrap_cx(bootstrap),
+            scope,
+        },
+        cmd_rx,
+        open_tx,
+        state,
+    )?;
+    let pending = PendingOpen::new(cmd_tx, worker).with_cancellation(cancellation);
+    Ok((pending, open_rx))
+}
+
+fn spawn_cancellable_pending_open_with_vfs(
+    path: String,
+    vfs: DynVfs,
+    env: ConnectionEnv,
+    state: Arc<WorkerState>,
+) -> Result<
+    (
+        PendingOpen,
+        oneshot::Receiver<Result<OpenHandshake, FrankenError>>,
+    ),
+    FrankenError,
+> {
+    let (bootstrap, lineage) = prepare_worker_bootstrap(&env);
+    let relay = bootstrap.local_cancel_relay();
+    let cancellation = Arc::new(OpenCancellation {
+        relay,
+        requested: AtomicBool::new(false),
+    });
+    let scope = Box::new(OpenBootstrapScope {
+        _lineage: lineage,
+        cancellation: Arc::clone(&cancellation),
+    });
+    let (open_tx, open_rx) = async_response_channel();
+    let (cmd_tx, cmd_rx) = command_channel(COMMAND_MAILBOX_CAPACITY);
+    let worker = spawn_worker_thread(
+        WorkerOpenRequest::CancellableWithVfsAndEnv {
+            path,
+            vfs,
             env: env.with_bootstrap_cx(bootstrap),
             scope,
         },
@@ -2317,6 +2393,38 @@ impl AsyncConnection {
         })
     }
 
+    /// Open a database backed by a caller-provided [`Vfs`] on the dedicated
+    /// large-stack worker thread without a capability context.
+    pub fn open_with_vfs_sync<V>(path: impl Into<String>, vfs: V) -> Result<Self, FrankenError>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_sync_with_request(WorkerOpenRequest::WithVfsAndEnv {
+            path: path.into(),
+            vfs: DynVfs::new(vfs),
+            env: ConnectionEnv::default(),
+        })
+    }
+
+    /// Open a database backed by a caller-provided [`Vfs`] and explicit
+    /// SQLite-compatible [`OpenFlags`] on the dedicated worker thread.
+    pub fn open_with_vfs_and_flags_sync<V>(
+        path: impl Into<String>,
+        vfs: V,
+        flags: OpenFlags,
+    ) -> Result<Self, FrankenError>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_sync_with_request(WorkerOpenRequest::WithVfsAndFlags {
+            path: path.into(),
+            vfs: DynVfs::new(vfs),
+            flags,
+        })
+    }
+
     /// Initialize an identity-bound caller-reserved empty file with an
     /// explicit runtime environment.
     ///
@@ -2453,6 +2561,46 @@ impl AsyncConnection {
         // Explicit cancellation first signals the worker's bootstrap context.
         // Disconnection then leaves exactly-once cleanup with the worker;
         // arbitrary Future Drop also stays nonblocking and never joins it.
+        Self::finish_pending_open(preflight, pending, open_rx, state).await
+    }
+
+    /// Open a database backed by a caller-provided [`Vfs`] asynchronously with
+    /// `Cx` integration.
+    pub async fn open_with_vfs<Caps, V>(
+        cx: &Cx<Caps>,
+        path: impl Into<String>,
+        vfs: V,
+    ) -> Result<Self, FrankenError>
+    where
+        Caps: fsqlite_types::cx::cap::SubsetOf<fsqlite_types::cx::cap::All>,
+        fsqlite_types::cx::cap::None: fsqlite_types::cx::cap::SubsetOf<Caps>,
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        Self::open_with_vfs_and_env(cx, path, vfs, ConnectionEnv::default()).await
+    }
+
+    /// Open a database backed by a caller-provided [`Vfs`] and explicit
+    /// [`ConnectionEnv`] asynchronously with `Cx` integration.
+    pub async fn open_with_vfs_and_env<Caps, V>(
+        cx: &Cx<Caps>,
+        path: impl Into<String>,
+        vfs: V,
+        env: ConnectionEnv,
+    ) -> Result<Self, FrankenError>
+    where
+        Caps: fsqlite_types::cx::cap::SubsetOf<fsqlite_types::cx::cap::All>,
+        fsqlite_types::cx::cap::None: fsqlite_types::cx::cap::SubsetOf<Caps>,
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        let preflight = preflight_async_call(cx)?;
+        let path = path.into();
+        let vfs = DynVfs::new(vfs);
+        let state = Arc::new(WorkerState::new());
+        preflight.check_cancellation()?;
+        let (pending, open_rx) =
+            spawn_cancellable_pending_open_with_vfs(path, vfs, env, Arc::clone(&state))?;
         Self::finish_pending_open(preflight, pending, open_rx, state).await
     }
 

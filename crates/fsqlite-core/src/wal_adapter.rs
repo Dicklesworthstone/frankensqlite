@@ -4982,6 +4982,10 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
             None,
         )
     }
+
+    fn close(&mut self, cx: &Cx) -> Result<()> {
+        self.wal.file_mut().close(cx)
+    }
 }
 
 impl<F: VfsFile> WalBackendAdapter<F> {
@@ -5904,9 +5908,10 @@ where
         let mut db_path_wal = db_path.as_ref().as_os_str().to_owned();
         db_path_wal.push("-wal");
         let wal_path_is_db_path_wal = Path::new(&db_path_wal) == wal_path.as_ref();
-        // A memory VFS is its own namespace: equal paths in two of them name
-        // different files, so its backends keep a slot of their own.
-        let in_process_authorized_certificate = if vfs.is_memory() {
+        // Non-host VFSes (memory or caller-provided virtual VFSes) own their
+        // own namespace: equal paths in two of them name different files, so
+        // their backends keep a slot of their own.
+        let in_process_authorized_certificate = if !vfs.uses_host_filesystem() {
             Arc::new(InProcessAuthorizedCertificate::default())
         } else {
             InProcessAuthorizedCertificate::for_wal_path(wal_path.as_ref())
@@ -10725,7 +10730,7 @@ where
                 self.fec_inspected_generation = None;
             }
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-            if !self.pending_fec_reclamation.is_empty() {
+            if !self.pending_fec_reclamation.is_empty() && self.vfs.uses_host_filesystem() {
                 let sidecar_path = fsqlite_wal::wal_fec_path_for_wal(&self.wal_path);
                 // The reset is already durable. Retire only that generation:
                 // another writer may have appended repair groups for a newer
@@ -10770,6 +10775,36 @@ where
             }
             Ok(result)
         })
+    }
+
+    fn close(&mut self, cx: &Cx) -> Result<()> {
+        let mut first_error = None;
+        if let Some(mut cached_db) = self.cached_verification_db.take()
+            && let Err(error) = cached_db.close(cx)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Some(mut cached_read) = self
+            .cached_certificate_read
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            && let Err(error) = cached_read.close(cx)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        self.drop_cached_certificate_append(cx);
+        if let Err(error) = self.inner.close(cx)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
