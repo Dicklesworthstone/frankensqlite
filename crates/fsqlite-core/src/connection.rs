@@ -56086,12 +56086,10 @@ impl Connection {
         precompiled: Option<&VdbeProgram>,
         derived_storage_log_select: Option<&SelectStatement>,
     ) -> Result<Vec<Row>> {
-        // bd-bld9w.3: a UTF-16 database is admitted READ-ONLY (its TEXT decodes
-        // correctly, but the record-encode/MakeRecord write path is not yet
-        // encoding-aware). Reject any statement that could serialize a record
-        // into it before it reaches the write path. Every statement — including
-        // trigger/cascade recursion — funnels through here, so this is the
-        // authoritative mutation gate.
+        // Reject any mutating statement if the database's text encoding is not
+        // write-supported (fail closed rather than serializing mismatched TEXT
+        // bytes). Every statement — including trigger/cascade recursion —
+        // funnels through here, so this is the authoritative mutation gate.
         self.guard_mutation_encoding_supported(statement)?;
         if matches!(
             statement,
@@ -80166,13 +80164,46 @@ impl Connection {
             )));
         }
         let root = page_number_from_schema_root(root_page, table_name, "table")?;
+        let (wr_desc_flags, wr_collations) = if without_rowid {
+            let metadata = self.table_execution_metadata();
+            (
+                metadata
+                    .index_desc_flags_by_root_page
+                    .get(&root_page)
+                    .cloned()
+                    .unwrap_or_default(),
+                metadata
+                    .index_collations_by_root_page
+                    .get(&root_page)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let db_text_encoding = self.db_text_encoding.get();
         self.with_pager_write_txn(async |cx, txn| {
-            let mut cursor =
-                Self::new_pager_btree_cursor(cx, txn, root, !without_rowid).await?;
             if without_rowid {
-                // WITHOUT ROWID tables are index b-trees whose full records are
-                // keys. Collect the rewritten keys, clear the old keys, then
-                // insert the new records through the index-cursor API.
+                // WITHOUT ROWID tables are index b-trees keyed by the declared
+                // PRIMARY KEY (including DESC directions, NOCASE/RTRIM/custom
+                // collations, and DB text encoding). Re-inserting through a
+                // bare cursor would collapse keys into raw BINARY-ASC order
+                // and corrupt the index B-tree.
+                let (usable_size, page_size) =
+                    Self::current_btree_cursor_sizes_in_txn(cx, txn).await?;
+                let mut cursor = fsqlite_btree::BtCursor::new_with_index_desc(
+                    TransactionPageIo::new(txn),
+                    root,
+                    usable_size,
+                    false,
+                    wr_desc_flags.clone(),
+                );
+                cursor.set_index_collation_context(
+                    wr_collations.clone(),
+                    Arc::clone(&self.collation_registry),
+                    db_text_encoding,
+                );
+                Self::configure_btree_cursor_page_size(&mut cursor, usable_size, page_size);
                 let mut rewritten = Vec::new();
                 if cursor.first(cx).await? {
                     loop {
@@ -80181,7 +80212,7 @@ impl Connection {
                         // re-serialize below: a UTF-8-hardcoded decode would corrupt
                         // every TEXT column of the table on DROP COLUMN over a
                         // UTF-16 DB (bd-o3rz4).
-                        let mut values = parse_record_with_encoding(&payload, self.db_text_encoding.get()).ok_or_else(|| {
+                        let mut values = parse_record_with_encoding(&payload, db_text_encoding).ok_or_else(|| {
                             FrankenError::DatabaseCorrupt {
                                 detail: format!(
                                     "WITHOUT ROWID table `{table_name}` key is not a valid SQLite record"
@@ -80191,7 +80222,7 @@ impl Connection {
                         if removed_slot < values.len() {
                             values.remove(removed_slot);
                         }
-                        rewritten.push(serialize_record_with_encoding(&values, self.db_text_encoding.get()));
+                        rewritten.push(serialize_record_with_encoding(&values, db_text_encoding));
                         if !cursor.next(cx).await? {
                             break;
                         }
@@ -80205,6 +80236,8 @@ impl Connection {
                 }
                 return Ok(());
             }
+            let mut cursor =
+                Self::new_pager_btree_cursor(cx, txn, root, true).await?;
             // Collect (rowid, rewritten record) first, then delete+reinsert so we
             // never mutate the tree while iterating it.
             let mut rewritten: Vec<(i64, Vec<u8>)> = Vec::new();
@@ -107996,6 +108029,9 @@ impl Connection {
         }
         if committed_write && let Some(schema_cookie) = schema_cookie_to_publish {
             self.publish_committed_schema_cookie(schema_cookie);
+            if schema_cookie != 0 {
+                self.pending_adopted_header_encoding.set(None);
+            }
             self.discard_cached_vdbe_engine();
         }
 
@@ -113034,9 +113070,29 @@ impl Connection {
             // path) and header bytes 56..60 (the header-backed `PRAGMA encoding`
             // reader and every reopen).
             if self.schema_cookie() == 0 {
-                self.db_text_encoding.set(target);
-                self.update_database_header_metadata(None, None, None, None, Some(target))
-                    .await?;
+                if self.pager.is_readonly()
+                    || self.pragma_state.borrow().query_only
+                    || self.in_transaction.get()
+                {
+                    // On an empty read-only/query_only database or inside an
+                    // active transaction, record the pending encoding purely in
+                    // memory without mutating page 1: matches stock SQLite
+                    // (zero bytes written under mode=ro/query_only, and survives
+                    // ROLLBACK so the first committed DDL stamps the chosen
+                    // encoding).
+                    self.db_text_encoding.set(target);
+                    self.pending_adopted_header_encoding.set(Some(target));
+                } else {
+                    // Persist page 1 BEFORE updating `db_text_encoding` so a
+                    // failed header write fails closed without poisoning
+                    // in-memory state. Keep `pending_adopted_header_encoding`
+                    // armed until the first schema object commits so a rolled-
+                    // back first DDL transaction preserves the chosen encoding.
+                    self.update_database_header_metadata(None, None, None, None, Some(target))
+                        .await?;
+                    self.db_text_encoding.set(target);
+                    self.pending_adopted_header_encoding.set(Some(target));
+                }
             }
             return Ok(Vec::new());
         }
@@ -113313,10 +113369,20 @@ impl Connection {
                 }
                 "schema_version" => SqliteValue::Integer(i64::from(self.schema_cookie())),
                 "encoding" => {
-                    let encoding = match header
-                        .as_ref()
-                        .map_or(TextEncoding::Utf8, |hdr| hdr.text_encoding)
+                    let effective = if let Some(hdr) =
+                        header.as_ref().filter(|hdr| hdr.schema_cookie != 0)
                     {
+                        hdr.text_encoding
+                    } else {
+                        self.pending_adopted_header_encoding
+                            .get()
+                            .unwrap_or_else(|| {
+                                header
+                                    .as_ref()
+                                    .map_or(self.db_text_encoding.get(), |hdr| hdr.text_encoding)
+                            })
+                    };
+                    let encoding = match effective {
                         TextEncoding::Utf8 => "UTF-8",
                         TextEncoding::Utf16le => "UTF-16le",
                         TextEncoding::Utf16be => "UTF-16be",
@@ -116085,9 +116151,16 @@ impl Connection {
                 }])
             }
             // PRAGMA encoding — return the database text encoding.
-            "encoding" if pragma.value.is_none() => Ok(vec![Row {
-                values: vec![SqliteValue::Text("UTF-8".into())],
-            }]),
+            "encoding" if pragma.value.is_none() => {
+                let encoding = match self.db_text_encoding.get() {
+                    TextEncoding::Utf8 => "UTF-8",
+                    TextEncoding::Utf16le => "UTF-16le",
+                    TextEncoding::Utf16be => "UTF-16be",
+                };
+                Ok(vec![Row {
+                    values: vec![SqliteValue::Text(encoding.into())],
+                }])
+            }
             // Only the final fallthrough is unknown. Supported setters and
             // introspection queries can legitimately return zero rows.
             _ if self.strict_pragmas.get() => Err(FrankenError::UnknownPragma {
@@ -141202,12 +141275,15 @@ impl Connection {
         // compilation caches have been invalidated. We reopen the bit at
         // the end of this function once the DDL state is fully consistent.
         self.set_fast_path_bit(fast_path_gate::SCHEMA_STABLE, false);
-        // bd-lzbku: on the aux's first DDL, piggyback the DEFERRED adopted-encoding
-        // header stamp (bytes 56..60) onto this same schema-cookie header write, so
-        // the on-disk encoding matches the (already-adopted) sqlite_master rows,
-        // then clear the pending flag so it fires exactly once. `None` for a
-        // non-adopting connection leaves the encoding byte untouched, as before.
-        let pending_encoding = self.pending_adopted_header_encoding.get();
+        // bd-lzbku: on the first DDL, piggyback the DEFERRED adopted/pending
+        // encoding header stamp (bytes 56..60) onto this same schema-cookie
+        // header write, so the on-disk encoding always matches the
+        // `sqlite_master` rows. Only clear the pending flag once committed
+        // (autocommit here, or COMMIT for explicit transactions) so a rolled-
+        // back first DDL transaction cannot strand page 1 in UTF-8.
+        let pending_encoding = self.pending_adopted_header_encoding.get().or_else(|| {
+            (*self.schema_cookie.borrow() == 0).then(|| self.db_text_encoding.get())
+        });
         if let Err(error) = self
             .update_database_header_metadata(Some(new_cookie), None, None, None, pending_encoding)
             .await
@@ -141215,7 +141291,7 @@ impl Connection {
             self.set_fast_path_bit(fast_path_gate::SCHEMA_STABLE, true);
             return Err(error);
         }
-        if pending_encoding.is_some() {
+        if !self.in_transaction.get() && pending_encoding.is_some() {
             self.pending_adopted_header_encoding.set(None);
         }
         *self.schema_cookie.borrow_mut() = new_cookie;
@@ -143069,11 +143145,18 @@ impl Connection {
         {
             self.discard_cached_vdbe_engine();
         }
-        self.db_text_encoding.set(
-            self.pending_adopted_header_encoding
-                .get()
-                .unwrap_or(header.text_encoding),
-        );
+        if header.schema_cookie != 0 {
+            if !self.in_transaction.get() {
+                self.pending_adopted_header_encoding.set(None);
+            }
+            self.db_text_encoding.set(header.text_encoding);
+        } else {
+            self.db_text_encoding.set(
+                self.pending_adopted_header_encoding
+                    .get()
+                    .unwrap_or(header.text_encoding),
+            );
+        }
         let mirror_row_image_is_stale = self.memdb_requires_active_txn_reload.get();
         self.finish_schema_only_reload(
             &header,
@@ -143143,11 +143226,18 @@ impl Connection {
             // the header is later stamped UTF-16le — the P0 corruption the eager
             // revert killed. Once the first write stamps the header and clears the
             // flag, later reloads read the persisted adopted encoding directly.
-            self.db_text_encoding.set(
-                self.pending_adopted_header_encoding
-                    .get()
-                    .unwrap_or(header.text_encoding),
-            );
+            if header.schema_cookie != 0 {
+                if !self.in_transaction.get() {
+                    self.pending_adopted_header_encoding.set(None);
+                }
+                self.db_text_encoding.set(header.text_encoding);
+            } else {
+                self.db_text_encoding.set(
+                    self.pending_adopted_header_encoding
+                        .get()
+                        .unwrap_or(header.text_encoding),
+                );
+            }
             // Admission belongs on the already-bound reload transaction: its
             // page 1 reflects the installed WAL snapshot, and the check still
             // precedes every schema or row-image mutation below. Opening a
@@ -212835,9 +212925,10 @@ fn eval_scalar_fn(name: &str, args: &[SqliteValue]) -> SqliteValue {
         },
         "length" | "len" => match args.first() {
             Some(SqliteValue::Text(s)) => {
-                // C SQLite: length() returns character count, not byte count.
+                // C SQLite: length() returns character count up to the first NUL.
+                let prefix = s.as_str().split_once('\0').map_or(s.as_str(), |(p, _)| p);
                 #[allow(clippy::cast_possible_wrap)]
-                SqliteValue::Integer(s.chars().count() as i64)
+                SqliteValue::Integer(prefix.chars().count() as i64)
             }
             Some(SqliteValue::Blob(b)) =>
             {
@@ -213099,10 +213190,20 @@ fn eval_scalar_fn(name: &str, args: &[SqliteValue]) -> SqliteValue {
             }
         }
         "hex" => match args.first() {
+            Some(SqliteValue::Null) => SqliteValue::Text("".into()),
             Some(SqliteValue::Blob(b)) => {
                 use std::fmt::Write;
                 let mut hex = String::with_capacity(b.len() * 2);
                 for &byte in b.iter() {
+                    let _ = write!(hex, "{byte:02X}");
+                }
+                SqliteValue::Text(hex.into())
+            }
+            Some(SqliteValue::Text(text)) => {
+                use std::fmt::Write;
+                let bytes = text.to_record_text_bytes(statement_text_encoding());
+                let mut hex = String::with_capacity(bytes.len() * 2);
+                for &byte in bytes.as_ref() {
                     let _ = write!(hex, "{byte:02X}");
                 }
                 SqliteValue::Text(hex.into())
@@ -213123,7 +213224,8 @@ fn eval_scalar_fn(name: &str, args: &[SqliteValue]) -> SqliteValue {
             Some(SqliteValue::Integer(n)) => SqliteValue::Text(n.to_string().into()),
             Some(v @ SqliteValue::Float(_)) => SqliteValue::Text(v.to_text().into()),
             Some(SqliteValue::Text(s)) => {
-                SqliteValue::Text(format!("'{}'", s.replace('\'', "''")).into())
+                let prefix = s.as_str().split_once('\0').map_or(s.as_str(), |(p, _)| p);
+                SqliteValue::Text(format!("'{}'", prefix.replace('\'', "''")).into())
             }
             Some(SqliteValue::Blob(b)) => {
                 use std::fmt::Write;

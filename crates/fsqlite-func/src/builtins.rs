@@ -484,10 +484,13 @@ impl ScalarFunction for HexFunc {
         if args[0].is_null() {
             return Ok(SqliteValue::Text(SmallText::new("")));
         }
+        let encoding = statement_text_encoding();
         let bytes: Cow<'_, [u8]> = match &args[0] {
             SqliteValue::Blob(b) => Cow::Borrowed(b.as_ref()),
-            SqliteValue::Text(text) => Cow::Borrowed(text.as_bytes_direct()),
-            // For non-blob: convert to text first, then hex-encode UTF-8 bytes.
+            // C SQLite's sqlite3_value_blob() returns a TEXT value's bytes in
+            // the database text encoding (UTF-8, UTF-16le, or UTF-16be), while
+            // coercing numeric values to UTF-8 decimal text first.
+            SqliteValue::Text(text) => text.to_record_text_bytes(encoding),
             other => Cow::Owned(other.to_text().into_bytes()),
         };
         let mut hex = String::with_capacity(bytes.len() * 2);
@@ -708,7 +711,7 @@ impl ScalarFunction for OctetLengthFunc {
         // regardless of encoding.
         let encoding = statement_text_encoding();
         let len = match &args[0] {
-            SqliteValue::Text(s) => text_octet_length(s.as_str(), encoding),
+            SqliteValue::Text(s) => s.record_text_byte_len(encoding),
             SqliteValue::Blob(b) => b.len(),
             other => text_octet_length(&other.to_text(), encoding),
         };
@@ -5166,6 +5169,71 @@ mod tests {
 
         // Restore the default so other tests on this thread are unaffected.
         set_statement_text_encoding(TextEncoding::Utf8);
+    }
+
+    #[test]
+    fn test_hex_honors_statement_text_encoding() {
+        let initial = statement_text_encoding();
+        let sample = SqliteValue::Text(SmallText::from_string("café"));
+        let nul_text = SqliteValue::Text(SmallText::from_string("a\0b"));
+        let emoji = SqliteValue::Text(SmallText::from_string("🚀"));
+
+        set_statement_text_encoding(TextEncoding::Utf8);
+        assert_eq!(
+            invoke1(&HexFunc, sample.clone()).unwrap(),
+            SqliteValue::Text("636166C3A9".into())
+        );
+        assert_eq!(
+            invoke1(&HexFunc, nul_text.clone()).unwrap(),
+            SqliteValue::Text("610062".into())
+        );
+        assert_eq!(
+            invoke1(&HexFunc, emoji.clone()).unwrap(),
+            SqliteValue::Text("F09F9A80".into())
+        );
+        assert_eq!(
+            invoke1(&HexFunc, SqliteValue::Integer(123)).unwrap(),
+            SqliteValue::Text("313233".into())
+        );
+
+        set_statement_text_encoding(TextEncoding::Utf16le);
+        assert_eq!(
+            invoke1(&HexFunc, sample.clone()).unwrap(),
+            SqliteValue::Text("630061006600E900".into())
+        );
+        assert_eq!(
+            invoke1(&HexFunc, nul_text.clone()).unwrap(),
+            SqliteValue::Text("610000006200".into())
+        );
+        assert_eq!(
+            invoke1(&HexFunc, emoji.clone()).unwrap(),
+            SqliteValue::Text("3DD880DE".into())
+        );
+        // Numeric inputs stringify to UTF-8 digits, matching SQLite's hex().
+        assert_eq!(
+            invoke1(&HexFunc, SqliteValue::Integer(123)).unwrap(),
+            SqliteValue::Text("313233".into())
+        );
+
+        set_statement_text_encoding(TextEncoding::Utf16be);
+        assert_eq!(
+            invoke1(&HexFunc, sample).unwrap(),
+            SqliteValue::Text("00630061006600E9".into())
+        );
+        assert_eq!(
+            invoke1(&HexFunc, nul_text).unwrap(),
+            SqliteValue::Text("006100000062".into())
+        );
+        assert_eq!(
+            invoke1(&HexFunc, emoji).unwrap(),
+            SqliteValue::Text("D83DDE80".into())
+        );
+        assert_eq!(
+            invoke1(&HexFunc, SqliteValue::Blob(vec![0x01, 0x02, 0xFE].into())).unwrap(),
+            SqliteValue::Text("0102FE".into())
+        );
+
+        set_statement_text_encoding(initial);
     }
 
     // ── lower/upper ──────────────────────────────────────────────────────

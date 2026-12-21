@@ -15128,14 +15128,20 @@ fn column_substr_prefix_whole_value_enabled() -> bool {
     }
 }
 
-fn sqlite_octet_length_value(value: &SqliteValue) -> SqliteValue {
+fn sqlite_octet_length_value(value: &SqliteValue, encoding: TextEncoding) -> SqliteValue {
     if value.is_null() {
         return SqliteValue::Null;
     }
     let len = match value {
-        SqliteValue::Text(text) => text.len(),
+        SqliteValue::Text(text) => text.record_text_byte_len(encoding),
         SqliteValue::Blob(bytes) => bytes.len(),
-        SqliteValue::Integer(_) | SqliteValue::Float(_) => value.to_text().len(),
+        SqliteValue::Integer(_) | SqliteValue::Float(_) => {
+            let text = value.to_text();
+            match encoding {
+                TextEncoding::Utf8 => text.len(),
+                TextEncoding::Utf16le | TextEncoding::Utf16be => 2 * text.encode_utf16().count(),
+            }
+        }
         SqliteValue::Null => unreachable!("NULL returned above"),
     };
     SqliteValue::Integer(i64::try_from(len).unwrap_or(i64::MAX))
@@ -30462,7 +30468,8 @@ impl VdbeEngine {
             return Ok(());
         }
         let value = self.cursor_column(op.p1, col_idx).await?;
-        self.set_reg_fast(op.p3, sqlite_octet_length_value(&value));
+        let encoding = self.text_encoding;
+        self.set_reg_fast(op.p3, sqlite_octet_length_value(&value, encoding));
         Ok(())
     }
 
@@ -32142,24 +32149,23 @@ impl VdbeEngine {
             SerialTypeClass::Null => Some(SqliteValue::Null),
             SerialTypeClass::Text => {
                 // A char prefix of `prefix_len` code points needs at most
-                // `4 * prefix_len` UTF-8 bytes; read a few more so the window
-                // is guaranteed to contain strictly more than `prefix_len`
-                // whole characters even in the all-4-byte-char worst case,
-                // and after trimming an incomplete trailing character. When
-                // the window is a strict prefix of the value, the first
-                // `prefix_len` characters (and any earlier embedded NUL) are
-                // fully present, so the shared prefix logic yields exactly the
-                // whole-value result.
+                // `4 * prefix_len` bytes in UTF-8 or UTF-16 (surrogate pairs);
+                // adding 8 bytes (always even) guarantees strictly more than
+                // `prefix_len` complete Unicode scalars even if the tail cuts
+                // a multi-byte UTF-8 sequence or UTF-16 surrogate pair.
+                let text_encoding = cursor.text_encoding;
                 let budget = prefix_len.saturating_mul(4).saturating_add(8);
                 if col_len <= budget {
                     // Small value: no memory concern. Defer to the generic
-                    // scalar path, which preserves every embedded-NUL and
-                    // invalid-UTF-8 edge exactly.
-                    return Ok(if col_len <= prefix_len {
-                        ColumnSubstrPrefixDirect::FitsPrefix
-                    } else {
-                        ColumnSubstrPrefixDirect::Generic
-                    });
+                    // scalar path, which preserves every embedded-NUL,
+                    // UTF-16 decode, and invalid-UTF-8 edge exactly.
+                    return Ok(
+                        if matches!(text_encoding, TextEncoding::Utf8) && col_len <= prefix_len {
+                            ColumnSubstrPrefixDirect::FitsPrefix
+                        } else {
+                            ColumnSubstrPrefixDirect::Generic
+                        },
+                    );
                 }
                 let window_end = start.saturating_add(budget);
                 ensure_storage_cursor_row_layout(cursor, window_end, collect_vdbe_metrics).await?;
@@ -32168,14 +32174,26 @@ impl VdbeEngine {
                         detail: format!("column {payload_idx} prefix window exceeds row image"),
                     }
                 })?;
-                // Storage TEXT is UTF-8; a bounded window can only cut an
-                // incomplete final character, which `valid_up_to` trims.
-                let valid = match std::str::from_utf8(window) {
-                    Ok(text) => text,
-                    Err(error) => std::str::from_utf8(&window[..error.valid_up_to()])
-                        .expect("valid_up_to prefix of UTF-8 storage bytes is valid UTF-8"),
-                };
-                Some(sqlite_substr_prefix_text(Cow::Borrowed(valid), prefix_len))
+                if matches!(text_encoding, TextEncoding::Utf8) {
+                    // Storage TEXT is UTF-8; a bounded window can only cut an
+                    // incomplete final character, which `valid_up_to` trims.
+                    let valid = match std::str::from_utf8(window) {
+                        Ok(text) => text,
+                        Err(error) => std::str::from_utf8(&window[..error.valid_up_to()])
+                            .expect("valid_up_to prefix of UTF-8 storage bytes is valid UTF-8"),
+                    };
+                    Some(sqlite_substr_prefix_text(Cow::Borrowed(valid), prefix_len))
+                } else {
+                    // UTF-16LE/BE storage: decode the even-length bounded
+                    // prefix window in the database encoding before slicing
+                    // characters so non-ASCII and surrogate pairs never leak
+                    // raw UTF-16 bytes.
+                    let decoded = SmallText::from_record_text_bytes(window, text_encoding);
+                    Some(sqlite_substr_prefix_text(
+                        Cow::Borrowed(decoded.as_str()),
+                        prefix_len,
+                    ))
+                }
             }
             // substr() of a zero-length BLOB is NULL in stock (see
             // `sqlite_substr_prefix_value`).

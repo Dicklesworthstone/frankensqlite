@@ -21697,10 +21697,20 @@ fn bootstrap_header_from_stale_main_file(
             header_bytes[54],
             header_bytes[55],
         ]),
-        // The authoritative encoding/schema header will be re-read from the
-        // WAL-backed page-1 snapshot on the first transaction begin.
-        text_encoding: fsqlite_types::TextEncoding::Utf8,
-        text_encoding_unset: false,
+        // Preserve the main-file header's text encoding during stale-header
+        // bootstrap so a UTF-16 database never transiently degrades to UTF-8
+        // before the WAL-backed page-1 snapshot is loaded.
+        text_encoding: match u32::from_be_bytes([
+            header_bytes[56],
+            header_bytes[57],
+            header_bytes[58],
+            header_bytes[59],
+        ]) {
+            2 => fsqlite_types::TextEncoding::Utf16le,
+            3 => fsqlite_types::TextEncoding::Utf16be,
+            _ => fsqlite_types::TextEncoding::Utf8,
+        },
+        text_encoding_unset: header_bytes[56..60] == [0; 4],
         user_version: u32::from_be_bytes([
             header_bytes[60],
             header_bytes[61],

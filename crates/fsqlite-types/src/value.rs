@@ -573,6 +573,22 @@ impl SmallText {
         }
     }
 
+    /// Byte length of this text value when serialized in `encoding`.
+    ///
+    /// Preserves raw byte counts for non-UTF-8 `Raw` values in UTF-8 mode and
+    /// exact native UTF-16 byte lengths for `RawUtf16` values (including
+    /// unpaired surrogates) without allocating.
+    #[must_use]
+    pub fn record_text_byte_len(&self, encoding: TextEncoding) -> usize {
+        match encoding {
+            TextEncoding::Utf8 => self.as_bytes_direct().len(),
+            TextEncoding::Utf16le | TextEncoding::Utf16be => match &self.repr {
+                SmallTextRepr::RawUtf16(raw) => raw.bytes.len(),
+                _ => 2 * self.as_str().encode_utf16().count(),
+            },
+        }
+    }
+
     /// Compare SQLite TEXT in the byte order of the BINARY collation.
     #[must_use]
     pub fn cmp_binary_in(&self, other: &Self, encoding: TextEncoding) -> Ordering {
@@ -3498,8 +3514,20 @@ mod tests {
                     text,
                     "round-trip {text:?} via {encoding:?}"
                 );
+                assert_eq!(
+                    value.record_text_byte_len(encoding),
+                    encoded.len(),
+                    "record_text_byte_len {text:?} via {encoding:?}"
+                );
             }
         }
+        // Raw invalid UTF-8 and RawUtf16 unpaired surrogate preserve exact lengths.
+        let raw_utf8 = SmallText::from_bytes(&[0x61, 0xFF, 0x62]);
+        assert_eq!(raw_utf8.record_text_byte_len(TextEncoding::Utf8), 3);
+        let raw_utf16le =
+            SmallText::from_record_text_bytes(&[0x00, 0xD8, 0x41, 0x00], TextEncoding::Utf16le);
+        assert_eq!(raw_utf16le.record_text_byte_len(TextEncoding::Utf16le), 4);
+        assert_eq!(raw_utf16le.record_text_byte_len(TextEncoding::Utf16be), 4);
         // UTF-8 encoding is zero-copy (borrows the value's exact bytes).
         let value = SmallText::new("borrow me");
         assert!(matches!(
