@@ -90,6 +90,24 @@ impl<S: VfsFile, M: VfsFile, C: NativeObjectCodec> DurableWriteCoordinator<S, M,
         Ok((sequence, time))
     }
 
+    /// Snapshot metadata readable even when the underlying log has a retained
+    /// torn tail (`append_blocked`), provided recovery succeeded and the owner
+    /// is neither poisoned nor closing.
+    pub(crate) fn published_snapshot_metadata_readable(&self) -> Result<(CommitSeq, Option<u64>)> {
+        if self.recovery_required || self.closing || !self.log.is_readable() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        let sequence = self.coordinator.commit_seq_tip;
+        if self.coordinator.allocated_seq_tip != sequence {
+            return Err(FrankenError::Busy);
+        }
+        if self.log.published_tip() != sequence {
+            return Err(corrupt("native snapshot coordinator/log tip mismatch"));
+        }
+        let time = (sequence != CommitSeq::ZERO).then_some(self.coordinator.last_commit_time_ns);
+        Ok((sequence, time))
+    }
+
     /// Capture one queued or indeterminate attempt without consuming its reply.
     ///
     /// Query before transfer to recovery, either after `queue` and before

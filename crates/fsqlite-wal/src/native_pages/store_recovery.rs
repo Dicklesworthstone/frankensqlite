@@ -119,6 +119,24 @@ impl<S: VfsFile, M: VfsFile, C: NativeObjectCodec> NativePageStore<S, M, C> {
         capture_snapshot(cx, &self.history, time)
     }
 
+    /// Capture an immutable read-only snapshot from a verified recovered store,
+    /// including one whose underlying log retained an uncommitted torn tail
+    /// (`append_blocked`). Never modifies storage or permits writes.
+    ///
+    /// # Errors
+    /// Refuses closed, poisoned, or inconsistent stores, or cancellation.
+    pub fn capture_recovered_snapshot(&self, cx: &Cx) -> Result<NativePageSnapshot> {
+        if self.closed || self.recovery_required {
+            return Err(FrankenError::BusyRecovery);
+        }
+        cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+        let (sequence, time) = self.driver.published_snapshot_metadata_readable()?;
+        if sequence != self.history.tip {
+            return Err(corrupt("native snapshot page/coordinator tip mismatch"));
+        }
+        capture_snapshot(cx, &self.history, time)
+    }
+
     /// Capture an admitted attempt before relinquishing this live store.
     ///
     /// Use the original transaction's `token()` after an errored or dropped

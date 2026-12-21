@@ -36,7 +36,20 @@ pub use fsqlite_core::connection::{
     WriteMergeMode, WriteMergeStats, init_global_runtime,
 };
 pub use fsqlite_core::vectorized_bridge::{ExecutionRoutePolicy, ExecutionRouteReport};
-pub use fsqlite_error::{DatabaseImagePublicationErrorClass, FrankenError};
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+pub use fsqlite_core::native_ecs::{
+    NATIVE_ECS_CAP_AUTHENTICATED_SYMBOLS, NATIVE_ECS_CAP_ENCRYPTED_XCHACHA20_POLY1305,
+    NATIVE_ECS_CAP_RAPTORQ_V1, NATIVE_ECS_CAP_TWO_BARRIER_DURABILITY,
+    NATIVE_ECS_DEFAULT_REPAIR_OVERHEAD_BPS, NATIVE_ECS_FORMAT_VERSION,
+    NATIVE_ECS_MANIFEST_MAGIC, NATIVE_ECS_MANIFEST_SIZE, NATIVE_ECS_MAX_BLOCK_SIZE,
+    NATIVE_ECS_MAX_REPAIR_OVERHEAD_BPS, NATIVE_ECS_MIN_REPAIR_OVERHEAD_BPS,
+    NATIVE_ECS_SYMBOL_SIZE, NativeEcsManifest, NativeEncryptionConfig, NativeOpenOptions,
+    NativeRecoverySummary, NativeStorageInfo, NativeWalProtectionMode, native_marker_stream_path,
+    native_symbol_stream_path,
+};
+pub use fsqlite_error::{
+    DatabaseImagePublicationErrorClass, FrankenError, SQLITE_CORRUPT_REPAIR_BUDGET,
+};
 pub use fsqlite_types::SqliteValue;
 pub use fsqlite_vfs;
 pub use fsqlite_vfs::{DynVfs, DynVfsFile, FileIdentity};

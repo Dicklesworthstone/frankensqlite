@@ -47,6 +47,8 @@ pub mod inter_object_coding;
 pub mod lrc;
 #[cfg(feature = "native")]
 pub mod migration;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+pub mod native_ecs;
 pub mod native_index;
 pub mod native_stack;
 pub mod permeation_map;

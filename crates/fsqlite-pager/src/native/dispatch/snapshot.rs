@@ -4,6 +4,9 @@
 //! Every persistent page read is answered by the selected immutable image;
 //! no absent historical page can fall through to a newer live database.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::cx::Cx;
 use fsqlite_types::{CommitSeq, PageData, PageNumber, PageSize, SecureDeleteMode, WitnessKey};
@@ -12,7 +15,7 @@ use fsqlite_wal::native_commit::durable::{DurableCommitAcknowledgement, NativeOb
 use fsqlite_wal::native_pages::{MAX_NATIVE_SAVEPOINTS, NativePageSnapshot};
 
 use super::{ErasedNativeTransaction, NativeFuture, NativeTransactionDispatch};
-use crate::native::NativePager;
+use crate::native::{NativePager, NativePagerCounters, NativePagerCountersSnapshot};
 use crate::traits::{PagerCommitState, TransactionHandle, TransactionKind, TransactionMode, sealed};
 
 /// Read-only transaction factory for an already-validated historical image.
@@ -27,6 +30,7 @@ use crate::traits::{PagerCommitState, TransactionHandle, TransactionKind, Transa
 pub struct NativeSnapshotPager {
     snapshot: NativePageSnapshot,
     page_size: PageSize,
+    counters: Arc<NativePagerCounters>,
 }
 
 impl NativeSnapshotPager {
@@ -36,11 +40,24 @@ impl NativeSnapshotPager {
     /// Refuses a page size unsupported by the sealed pager.
     pub fn new(snapshot: NativePageSnapshot) -> Result<Self> {
         let page_size = PageSize::new(snapshot.page_size()).ok_or(FrankenError::Unsupported)?;
-        Ok(Self { snapshot, page_size })
+        Ok(Self {
+            snapshot,
+            page_size,
+            counters: Arc::new(NativePagerCounters::default()),
+        })
     }
 
     #[must_use]
     pub fn snapshot(&self) -> &NativePageSnapshot { &self.snapshot }
+
+    #[must_use]
+    pub fn page_size(&self) -> PageSize { self.page_size }
+
+    #[must_use]
+    pub fn counters(&self) -> NativePagerCountersSnapshot { self.counters.snapshot() }
+
+    #[must_use]
+    pub fn counters_handle(&self) -> Arc<NativePagerCounters> { Arc::clone(&self.counters) }
 
     /// Begin an independent read-only handle at this image's fixed commit.
     ///
@@ -52,6 +69,7 @@ impl NativeSnapshotPager {
         Ok(NativeSnapshotTransaction {
             snapshot: self.snapshot.clone(), page_size: self.page_size,
             state: SnapshotState::Active, savepoints: Vec::new(),
+            counters: Arc::clone(&self.counters),
         })
     }
 }
@@ -80,6 +98,18 @@ impl<S: VfsFile, M: VfsFile, C: NativeObjectCodec> NativePager<S, M, C> {
         let store = self.shared.read()?;
         NativeSnapshotPager::new(store.capture_snapshot(cx)?)
     }
+
+    /// Freeze a read-only snapshot from a verified recovered native pager,
+    /// including one whose underlying log retained an uncommitted torn tail.
+    /// Never modifies storage or permits writes.
+    ///
+    /// # Errors
+    /// Returns `Busy`, `BusyRecovery`, or cancellation/allocation/history errors.
+    pub fn capture_recovered_snapshot(&self, cx: &Cx) -> Result<NativeSnapshotPager> {
+        cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+        let store = self.shared.read()?;
+        NativeSnapshotPager::new(store.capture_recovered_snapshot(cx)?)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +128,7 @@ pub struct NativeSnapshotTransaction {
     page_size: PageSize,
     state: SnapshotState,
     savepoints: Vec<String>,
+    counters: Arc<NativePagerCounters>,
 }
 
 impl NativeSnapshotTransaction {
@@ -153,6 +184,7 @@ impl TransactionHandle for NativeSnapshotTransaction {
         let bytes = self.snapshot.read_page(page).ok_or_else(|| FrankenError::DatabaseCorrupt {
             detail: format!("page {} is absent at native historical commit {}", page.get(), self.snapshot.commit_seq().get()),
         })?;
+        self.counters.page_reads.fetch_add(1, Ordering::Relaxed);
         // PageData permits mutation by consumers; give them a private copy,
         // never a mutable alias into the snapshot or another reader's buffer.
         let mut owned = Vec::new();

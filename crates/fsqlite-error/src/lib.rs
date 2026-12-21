@@ -341,6 +341,18 @@ pub enum FrankenError {
     #[error("WAL checkpoint failed: {detail}")]
     CheckpointFailed { detail: String },
 
+    /// Native ECS erasure-coded reconstruction exceeded its repair budget
+    /// (insufficient intact symbols to recover a committed object).
+    #[error(
+        "native ECS repair budget exceeded for object {object_id}: surviving_symbols={surviving_symbols}, required_symbols={required_symbols} ({detail})"
+    )]
+    RepairBudgetExceeded {
+        object_id: String,
+        surviving_symbols: usize,
+        required_symbols: usize,
+        detail: String,
+    },
+
     // === VFS Errors ===
     /// File locking failed.
     #[error("file locking failed: {detail}")]
@@ -547,6 +559,13 @@ pub const SQLITE_OPEN_NEWER_FORMAT: i32 = 0x0E | (0x7F << 8);
 /// [`FrankenError::IncompatiblePeerEngine`].
 pub const SQLITE_OPEN_INCOMPATIBLE_PEER: i32 = 0x0E | (0x7E << 8);
 
+/// Extended result code for native ECS repair-budget exhaustion
+/// (`SQLITE_CORRUPT` base = 11, private ext = `0x7D` → `32011`).
+///
+/// Returned by [`FrankenError::extended_error_code`] for
+/// [`FrankenError::RepairBudgetExceeded`].
+pub const SQLITE_CORRUPT_REPAIR_BUDGET: i32 = 0x0B | (0x7D << 8);
+
 /// `SQLITE_CONSTRAINT_PRIMARYKEY`: `19 | (6 << 8) = 1555`.
 ///
 /// The extended code of [`FrankenError::PrimaryKeyViolation`]. A VDBE
@@ -589,6 +608,13 @@ impl FrankenError {
         )
     }
 
+    /// Whether this error indicates native ECS erasure-coding repair budget
+    /// exhaustion (too many symbols were lost/corrupted to reconstruct).
+    #[must_use]
+    pub const fn is_repair_budget_exceeded(&self) -> bool {
+        matches!(self, Self::RepairBudgetExceeded { .. })
+    }
+
     /// Map this error to a SQLite error code for compatibility.
     #[allow(clippy::match_same_arms)]
     pub const fn error_code(&self) -> ErrorCode {
@@ -599,7 +625,8 @@ impl FrankenError {
             }
             Self::DatabaseCorrupt { .. }
             | Self::VirtualTableCorrupt { .. }
-            | Self::WalCorrupt { .. } => ErrorCode::Corrupt,
+            | Self::WalCorrupt { .. }
+            | Self::RepairBudgetExceeded { .. } => ErrorCode::Corrupt,
             Self::NotADatabase { .. } => ErrorCode::NotADb,
             // Refusing to open a newer on-disk format is an open failure
             // (SQLITE_CANTOPEN base); see `SQLITE_OPEN_NEWER_FORMAT` for the
@@ -720,6 +747,9 @@ impl FrankenError {
             Self::DatabaseCorrupt { .. } => {
                 Some("Run PRAGMA integrity_check; restore from backup if needed")
             }
+            Self::RepairBudgetExceeded { .. } => Some(
+                "Storage damage exceeded the native ECS repair budget; restore from backup or increase repair overhead",
+            ),
             Self::TooBig => Some("Reduce the size of the value being inserted"),
             Self::NotImplemented(_) => Some("This feature is not yet available in FrankenSQLite"),
             Self::ConcurrentUnavailable => Some(
@@ -823,6 +853,8 @@ impl FrankenError {
             Self::NewerFormat { .. } => SQLITE_OPEN_NEWER_FORMAT, // 14 | (0x7F << 8) = 32526
             // 14 | (0x7E << 8) = 32270
             Self::IncompatiblePeerEngine { .. } => SQLITE_OPEN_INCOMPATIBLE_PEER,
+            // 11 | (0x7D << 8) = 32011
+            Self::RepairBudgetExceeded { .. } => SQLITE_CORRUPT_REPAIR_BUDGET,
             _ => self.error_code() as i32,
         }
     }

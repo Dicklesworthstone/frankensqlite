@@ -505,6 +505,79 @@ pub fn generate_fresh_page_nonce(cx: &Cx) -> fsqlite_error::Result<[u8; NONCE_SI
     fill_csprng::<NONCE_SIZE>()
 }
 
+/// Magic header for encrypted native ECS object payloads (`8` bytes).
+pub const NATIVE_ECS_AEAD_MAGIC: [u8; 8] = *b"FNCE\x01\0\0\0";
+
+/// Encrypt an arbitrary native ECS object payload with XChaCha20-Poly1305 and
+/// associated data, returning `FNCE\x01\0\0\0 || nonce(24) || ciphertext+tag`.
+///
+/// Honors caller cancellation via `cx.checkpoint()` and draws a fresh random
+/// 24-byte nonce from the system CSPRNG.
+pub fn encrypt_native_ecs_payload(
+    cx: &Cx,
+    key: &[u8; KEY_SIZE],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> fsqlite_error::Result<Vec<u8>> {
+    let nonce = generate_fresh_page_nonce(cx)?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let xnonce: &XNonce = (&nonce).into();
+    let ciphertext = cipher
+        .encrypt(
+            xnonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| FrankenError::Internal("native ECS AEAD encryption failed".to_owned()))?;
+    let total_len = NATIVE_ECS_AEAD_MAGIC
+        .len()
+        .checked_add(NONCE_SIZE)
+        .and_then(|n| n.checked_add(ciphertext.len()))
+        .ok_or(FrankenError::TooBig)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len)
+        .map_err(|_| FrankenError::OutOfMemory)?;
+    out.extend_from_slice(&NATIVE_ECS_AEAD_MAGIC);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Decrypt an encrypted native ECS object payload produced by
+/// [`encrypt_native_ecs_payload`], authenticating the magic, nonce, ciphertext,
+/// and associated data.
+///
+/// Returns [`FrankenError::AuthDenied`] when decryption or authentication fails.
+pub fn decrypt_native_ecs_payload(
+    cx: &Cx,
+    key: &[u8; KEY_SIZE],
+    aad: &[u8],
+    envelope: &[u8],
+) -> fsqlite_error::Result<Vec<u8>> {
+    cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+    let prefix_len = NATIVE_ECS_AEAD_MAGIC.len() + NONCE_SIZE;
+    if envelope.len() < prefix_len + TAG_SIZE
+        || envelope[..NATIVE_ECS_AEAD_MAGIC.len()] != NATIVE_ECS_AEAD_MAGIC
+    {
+        return Err(FrankenError::AuthDenied);
+    }
+    let nonce = &envelope[NATIVE_ECS_AEAD_MAGIC.len()..prefix_len];
+    let ciphertext = &envelope[prefix_len..];
+    let xnonce = XNonce::try_from(nonce).map_err(|_| FrankenError::AuthDenied)?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(
+            &xnonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| FrankenError::AuthDenied)
+}
+
 // The shared interface is fallible on WASM. Native builds retain their existing
 // thread-local CSPRNG rather than adding a system call to every page write.
 #[cfg_attr(not(target_arch = "wasm32"), allow(clippy::unnecessary_wraps))]

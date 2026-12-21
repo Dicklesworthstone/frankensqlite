@@ -19,7 +19,7 @@ pub mod dispatch;
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fsqlite_error::{FrankenError, Result};
@@ -39,11 +39,51 @@ use crate::traits::{PagerCommitState, TransactionHandle, TransactionMode, sealed
 
 const MAX_SAVEPOINT_NAME_BYTES: usize = 1024;
 
+/// Live page-level counters observed on a [`NativePager`] or
+/// [`NativeSnapshotPager`](dispatch::NativeSnapshotPager).
+///
+/// Incremented directly by [`NativeTransaction`] and
+/// [`NativeSnapshotTransaction`](dispatch::NativeSnapshotTransaction) during
+/// actual page reads, writes, allocations, frees, and commits.
+#[derive(Debug, Default)]
+pub struct NativePagerCounters {
+    pub page_reads: AtomicU64,
+    pub page_writes: AtomicU64,
+    pub page_allocations: AtomicU64,
+    pub page_frees: AtomicU64,
+    pub commits: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`NativePagerCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativePagerCountersSnapshot {
+    pub page_reads: u64,
+    pub page_writes: u64,
+    pub page_allocations: u64,
+    pub page_frees: u64,
+    pub commits: u64,
+}
+
+impl NativePagerCounters {
+    #[must_use]
+    pub fn snapshot(&self) -> NativePagerCountersSnapshot {
+        NativePagerCountersSnapshot {
+            page_reads: self.page_reads.load(Ordering::Relaxed),
+            page_writes: self.page_writes.load(Ordering::Relaxed),
+            page_allocations: self.page_allocations.load(Ordering::Relaxed),
+            page_frees: self.page_frees.load(Ordering::Relaxed),
+            commits: self.commits.load(Ordering::Relaxed),
+        }
+    }
+}
+
 struct Shared<S: VfsFile, M: VfsFile, C: NativeObjectCodec> {
     store: RwLock<NativePageStore<S, M, C>>,
     page_size: PageSize,
     active: AtomicUsize,
     closed: AtomicBool,
+    last_commit_time_ns: AtomicU64,
+    counters: Arc<NativePagerCounters>,
 }
 
 impl<S: VfsFile, M: VfsFile, C: NativeObjectCodec> Shared<S, M, C> {
@@ -84,8 +124,28 @@ impl<S: VfsFile, M: VfsFile, C: NativeObjectCodec> NativePager<S, M, C> {
             shared: Arc::new(Shared {
                 store: RwLock::new(store), page_size,
                 active: AtomicUsize::new(0), closed: AtomicBool::new(false),
+                last_commit_time_ns: AtomicU64::new(0),
+                counters: Arc::new(NativePagerCounters::default()),
             }),
         })
+    }
+
+    /// Observe live page-level I/O counters for this native pager.
+    #[must_use]
+    pub fn counters(&self) -> NativePagerCountersSnapshot {
+        self.shared.counters.snapshot()
+    }
+
+    /// Share the live atomic counters handle for external telemetry.
+    #[must_use]
+    pub fn counters_handle(&self) -> Arc<NativePagerCounters> {
+        Arc::clone(&self.shared.counters)
+    }
+
+    /// The fixed page size of the underlying native store.
+    #[must_use]
+    pub fn page_size(&self) -> PageSize {
+        self.shared.page_size
     }
 
     /// Begin a fixed-snapshot transaction. Deferred remains optimistic/concurrent.
@@ -164,9 +224,15 @@ impl<S: VfsFile, M: VfsFile, C: NativeObjectCodec> NativePager<S, M, C> {
         // No await, allocation or callback remains before every handle is
         // finalized. Close cannot race active-slot release under this guard.
         for (transaction, acknowledgement) in transactions.iter_mut().zip(acknowledgements) {
+            if acknowledgement.is_some() {
+                self.shared.counters.commits.fetch_add(1, Ordering::Relaxed);
+            }
             transaction.acknowledgement = acknowledgement;
             transaction.complete();
         }
+        self.shared
+            .last_commit_time_ns
+            .fetch_max(now_unix_ns, Ordering::AcqRel);
         drop(store);
         Ok(())
     }
@@ -246,11 +312,25 @@ impl<S: VfsFile, M: VfsFile, C: NativeObjectCodec> NativePager<S, M, C> {
             Ok(shared) => shared,
             Err(shared) => return Err(Self { shared }),
         };
-        let Shared { store, page_size, active, closed } = shared;
+        let Shared {
+            store,
+            page_size,
+            active,
+            closed,
+            last_commit_time_ns,
+            counters,
+        } = shared;
         match store.into_inner().try_into_recovery() {
             Ok(recovery) => Ok(recovery),
             Err(store) => Err(Self {
-                shared: Arc::new(Shared { store: RwLock::new(store), page_size, active, closed }),
+                shared: Arc::new(Shared {
+                    store: RwLock::new(store),
+                    page_size,
+                    active,
+                    closed,
+                    last_commit_time_ns,
+                    counters,
+                }),
             }),
         }
     }
@@ -411,6 +491,7 @@ where
         let bytes = store.read_page(cx, &mut transaction, page_no)?.ok_or_else(|| {
             FrankenError::DatabaseCorrupt { detail: format!("native page {} is absent", page_no.get()) }
         })?;
+        self.shared.counters.page_reads.fetch_add(1, Ordering::Relaxed);
         let mut owned = Vec::new();
         owned.try_reserve_exact(bytes.len()).map_err(|_| FrankenError::OutOfMemory)?;
         owned.extend_from_slice(&bytes);
@@ -423,6 +504,7 @@ where
         let store = self.shared.read()?;
         store.write_page(cx, self.transaction.get_mut(), page_no, Some(data))?;
         drop(store);
+        self.shared.counters.page_writes.fetch_add(1, Ordering::Relaxed);
         self.mark_dirty(page_no);
         Ok(())
     }
@@ -433,6 +515,7 @@ where
         let store = self.shared.read()?;
         let page = store.allocate_page(cx, self.transaction.get_mut())?;
         drop(store);
+        self.shared.counters.page_allocations.fetch_add(1, Ordering::Relaxed);
         self.mark_dirty(page);
         Ok(page)
     }
@@ -447,6 +530,7 @@ where
         }
         store.write_page(cx, transaction, page_no, None)?;
         drop(store);
+        self.shared.counters.page_frees.fetch_add(1, Ordering::Relaxed);
         self.mark_dirty(page_no);
         Ok(())
     }
@@ -457,7 +541,9 @@ where
                 what: "native commit wall clock".to_owned(), value: "before Unix epoch".to_owned(),
             })?.as_nanos();
         let nanos = u64::try_from(nanos).map_err(|_| FrankenError::TooBig)?;
-        self.commit_at(cx, nanos).await
+        let floor = self.shared.last_commit_time_ns.load(Ordering::Acquire);
+        let monotonic = nanos.max(floor);
+        self.commit_at(cx, monotonic).await
     }
 
     fn pager_commit_state(&self) -> PagerCommitState {

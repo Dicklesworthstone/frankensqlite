@@ -4536,6 +4536,11 @@ pub enum PagerBackend {
     /// files, attached databases, and recovery through the supplied [`DynVfs`]
     /// without silently falling back to host filesystem (`std::fs`) paths.
     Custom(Arc<SimplePager<DynVfs>>),
+    /// Explicit Native ECS (Erasure-Coded Stream) storage backend backed by
+    /// a versioned binary manifest (`FSQLITE_NECS_V1\0`) and two-barrier
+    /// RaptorQ symbol + commit-marker streams.
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    Native(Arc<crate::native_ecs::NativeEcsBackend>),
 }
 
 impl std::fmt::Debug for PagerBackend {
@@ -4549,6 +4554,8 @@ impl std::fmt::Debug for PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => f.write_str("PagerBackend::Windows"),
             Self::Custom(_) => f.write_str("PagerBackend::Custom"),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => f.write_str("PagerBackend::Native"),
         }
     }
 }
@@ -4703,6 +4710,28 @@ impl PagerBackend {
         matches!(self, Self::Memory(_))
     }
 
+    /// Returns `true` if this backend uses the explicit Native ECS storage path.
+    #[must_use]
+    pub fn is_native_ecs(&self) -> bool {
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        {
+            matches!(self, Self::Native(_))
+        }
+        #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn native_ecs_backend(&self) -> Option<&Arc<crate::native_ecs::NativeEcsBackend>> {
+        match self {
+            Self::Native(backend) => Some(backend),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if this backend operates directly on the host OS
     /// filesystem namespace. Caller-provided VFSes default to `false` unless
     /// the VFS itself opts in via [`Vfs::uses_host_filesystem`].
@@ -4711,6 +4740,8 @@ impl PagerBackend {
         match self {
             Self::Memory(_) => false,
             Self::Custom(p) => p.vfs_handle().uses_host_filesystem(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => false,
             #[cfg(all(feature = "native", target_os = "linux"))]
             Self::IoUring(_) => true,
             #[cfg(all(feature = "native", unix))]
@@ -4727,6 +4758,8 @@ impl PagerBackend {
         match self {
             Self::Memory(_) => false,
             Self::Custom(p) => p.vfs_handle().supports_native_wal_shm(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => false,
             #[cfg(all(feature = "native", target_os = "linux"))]
             Self::IoUring(_) => true,
             #[cfg(all(feature = "native", unix))]
@@ -4771,6 +4804,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.was_bootstrapped_empty(),
             Self::Custom(p) => p.was_bootstrapped_empty(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.was_bootstrapped_empty(),
         }
     }
 
@@ -4785,6 +4820,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.close_handles(cx).await,
             Self::Custom(p) => p.close_handles(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.close(cx),
         }
     }
 
@@ -4841,6 +4878,8 @@ impl PagerBackend {
             Self::Custom(pager) => pager.set_commit_page_relocator(Arc::new(
                 fsqlite_btree::freelist::BtreeCommitPageRelocator,
             )),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -4856,6 +4895,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => true,
             Self::Custom(_) => true,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => true,
         }
     }
 
@@ -4871,6 +4912,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.db_path(),
             Self::Custom(p) => p.db_path(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.db_path(),
         }
     }
 
@@ -4885,6 +4928,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_vfs_busy_timeout_ms(cx, ms).await,
             Self::Custom(p) => p.set_vfs_busy_timeout_ms(cx, ms).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => {}
         }
     }
 
@@ -4901,6 +4946,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.pending_freelist_repair(),
             Self::Custom(p) => p.pending_freelist_repair(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => 0,
         }
     }
 
@@ -4920,6 +4967,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.repair_durable_freelist(cx).await,
             Self::Custom(p) => p.repair_durable_freelist(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(0),
         }
     }
 
@@ -4935,6 +4984,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.request_first_attach_exclusive(cx).await,
             Self::Custom(p) => p.request_first_attach_exclusive(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -4950,6 +5001,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.holds_first_attach_exclusive(cx).await,
             Self::Custom(p) => p.holds_first_attach_exclusive(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(false),
         }
     }
 
@@ -4965,6 +5018,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.end_first_attach_exclusive(cx).await,
             Self::Custom(p) => p.end_first_attach_exclusive(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -4979,6 +5034,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.fold_abandoned_pool_on_close(cx).await,
             Self::Custom(p) => p.fold_abandoned_pool_on_close(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(0),
         }
     }
 
@@ -4993,6 +5050,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.sweep_disowned_ledger_on_open(cx).await,
             Self::Custom(p) => p.sweep_disowned_ledger_on_open(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -5024,6 +5083,8 @@ impl PagerBackend {
                 p.forget_hole_marker_publication();
                 p.discard_in_range_parked_holes()
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -5037,6 +5098,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.validate_namespace_binding(),
             Self::Custom(p) => p.validate_namespace_binding(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -5050,6 +5113,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.finish_namespace_bootstrap(),
             Self::Custom(p) => p.finish_namespace_bootstrap(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -5063,6 +5128,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.capture_vacuum_source_image(cx).await,
             Self::Custom(p) => p.capture_vacuum_source_image(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5076,6 +5143,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.capture_vacuum_into_source_image(cx).await,
             Self::Custom(p) => p.capture_vacuum_into_source_image(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5089,6 +5158,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.inspect_database_image(cx, path).await,
             Self::Custom(p) => p.inspect_database_image(cx, path).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5122,6 +5193,8 @@ impl PagerBackend {
                 p.inspect_database_image_with_page_size(cx, path, expected_page_size)
                     .await
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5165,6 +5238,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.inspect_self_contained_database_image(cx, path).await,
             Self::Custom(p) => p.inspect_self_contained_database_image(cx, path).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5180,6 +5255,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.copy_database_to(cx, target_path).await,
             Self::Custom(p) => p.copy_database_to(cx, target_path).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5214,6 +5291,8 @@ impl PagerBackend {
                 p.restore_vacuum_candidate_change_counter(cx, path, expected, change_counter)
                     .await
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5285,6 +5364,8 @@ impl PagerBackend {
                 )
                 .await
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5319,6 +5400,8 @@ impl PagerBackend {
                 p.publish_validated_database_image(cx, path, source, candidate)
                     .await
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5384,6 +5467,8 @@ impl PagerBackend {
                 )
                 .await
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5402,6 +5487,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => Err(FrankenError::Unsupported),
             Self::Custom(_) => Err(FrankenError::Unsupported),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5417,6 +5504,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.wal_frame_count(cx).await,
             Self::Custom(p) => p.wal_frame_count(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => 0,
         }
     }
 
@@ -5432,6 +5521,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.try_wal_frame_count_fast(),
             Self::Custom(p) => p.try_wal_frame_count_fast(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Some(0),
         }
     }
 
@@ -5448,6 +5539,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.wal_backfilled_frame_count(cx).await,
             Self::Custom(p) => p.wal_backfilled_frame_count(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => 0,
         }
     }
 
@@ -5463,6 +5556,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.publication_write_count(),
             Self::Custom(p) => p.publication_write_count(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.committed_tip().get(),
         }
     }
 
@@ -5478,6 +5573,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.published_snapshot(),
             Self::Custom(p) => p.published_snapshot(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.published_snapshot(),
         }
     }
 
@@ -5492,6 +5589,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.published_visible_commit_seq(),
             Self::Custom(p) => p.published_visible_commit_seq(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.committed_tip(),
         }
     }
 
@@ -5507,6 +5606,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.refresh_published_snapshot(cx).await,
             Self::Custom(p) => p.refresh_published_snapshot(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => Ok(p.published_snapshot()),
         }
     }
 
@@ -5524,6 +5625,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.refresh_published_snapshot_for_clean_wal_read(cx).await,
             Self::Custom(p) => p.refresh_published_snapshot_for_clean_wal_read(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => Ok(p.published_snapshot()),
         }
     }
 
@@ -5538,6 +5641,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.bind_shared_connection_count(Arc::clone(&counter)),
             Self::Custom(p) => p.bind_shared_connection_count(counter),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => {}
         }
     }
 
@@ -5553,6 +5658,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.published_read_retry_count(),
             Self::Custom(p) => p.published_read_retry_count(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => 0,
         }
     }
 
@@ -5569,6 +5676,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.page_image_epoch(),
             Self::Custom(p) => p.page_image_epoch(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.committed_tip().get(),
         }
     }
 
@@ -5584,6 +5693,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => "windows",
             Self::Custom(_) => "custom",
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => "native_ecs",
         }
     }
 
@@ -5598,6 +5709,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.file_identity(cx).await,
             Self::Custom(p) => p.file_identity(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.file_identity(cx),
         }
     }
 
@@ -5617,6 +5730,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.mvcc_shm_map(cx, payload_bytes, create).await,
             Self::Custom(p) => p.mvcc_shm_map(cx, payload_bytes, create).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -5625,6 +5740,8 @@ impl PagerBackend {
         match self {
             Self::IoUring(p) => Some(p.vfs_handle().status_snapshot()),
             Self::Memory(_) | Self::Unix(_) | Self::Custom(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Native(_) => None,
         }
     }
 
@@ -5640,6 +5757,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.page_size(),
             Self::Custom(p) => p.page_size(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.page_size(),
         }
     }
 
@@ -5675,6 +5794,8 @@ impl PagerBackend {
                 p.reconfigure_empty_database_page_size(cx, new_page_size)
                     .await?
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => return Err(FrankenError::Unsupported),
         };
         match outcome {
             ReconfigureEmptyPageSizeOutcome::Unchanged => Ok(false),
@@ -5703,6 +5824,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.committed_reserved_per_page(),
             Self::Custom(p) => p.committed_reserved_per_page(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => 0,
         }
     }
 
@@ -6025,6 +6148,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.page_cipher_slot(),
             Self::Custom(p) => p.page_cipher_slot(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => PageCipherSlot::default(),
         }
     }
 
@@ -6040,6 +6165,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_page_cipher(active),
             Self::Custom(p) => p.set_page_cipher(active),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => {}
         }
     }
 
@@ -6059,6 +6186,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_mmap_size(cx, limit_bytes).await,
             Self::Custom(p) => p.set_mmap_size(cx, limit_bytes).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(fsqlite_vfs::VfsMmapStatus::default()),
         }
     }
 
@@ -6074,6 +6203,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.mmap_status(),
             Self::Custom(p) => p.mmap_status(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => fsqlite_vfs::VfsMmapStatus::default(),
         }
     }
 
@@ -6088,6 +6219,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.mmap_status_async(cx).await,
             Self::Custom(p) => p.mmap_status_async(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(fsqlite_vfs::VfsMmapStatus::default()),
         }
     }
 
@@ -6103,6 +6236,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.unmap_mmap_for_close(),
             Self::Custom(p) => p.unmap_mmap_for_close(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => {}
         }
     }
 
@@ -6117,6 +6252,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.inject_mmap_failure(remaining_failures),
             Self::Custom(p) => p.inject_mmap_failure(remaining_failures),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -6205,6 +6342,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.unlock_with_cipher(cx, active).await,
             Self::Custom(p) => p.unlock_with_cipher(cx, active).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -6239,6 +6378,7 @@ impl PagerBackend {
                 p.initialize_empty_encrypted_page1(cx, active, reserved_per_page)
                     .await
             }
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -6274,6 +6414,7 @@ impl PagerBackend {
                 p.replace_file_image_for_rekey(cx, staged_path, new_cipher, new_header)
                     .await
             }
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -6312,6 +6453,8 @@ impl PagerBackend {
                 .begin_read_only_for_open(cx)
                 .await
                 .map(TransactionKind::Custom),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Native(p) => p.begin(cx, TransactionMode::ReadOnly),
         }
     }
 
@@ -6405,6 +6548,8 @@ impl PagerBackend {
                     }
                 }
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.begin(cx, mode),
         }
     }
 
@@ -6520,6 +6665,8 @@ impl PagerBackend {
                     }
                 }
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => None,
         }
     }
 
@@ -6591,6 +6738,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.journal_mode(),
             Self::Custom(p) => p.journal_mode(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => JournalMode::Delete,
         }
     }
 
@@ -6604,6 +6753,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.is_readonly(),
             Self::Custom(p) => p.is_readonly(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.is_readonly(),
         }
     }
 
@@ -6617,6 +6768,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.is_immutable(),
             Self::Custom(p) => p.is_immutable(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => p.is_readonly(),
         }
     }
 
@@ -6631,6 +6784,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_reads_shm_readonly(readonly_shm),
             Self::Custom(p) => p.set_reads_shm_readonly(readonly_shm),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -6644,6 +6799,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.reads_shm_readonly(),
             Self::Custom(p) => p.reads_shm_readonly(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => false,
         }
     }
 
@@ -6657,6 +6814,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.disk_header_requests_wal(),
             Self::Custom(p) => p.disk_header_requests_wal(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => false,
         }
     }
 
@@ -6670,6 +6829,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.downgrade_to_readonly_shm(),
             Self::Custom(p) => p.downgrade_to_readonly_shm(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -6683,6 +6844,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.has_wal_backend(),
             Self::Custom(p) => p.has_wal_backend(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => false,
         }
     }
 
@@ -6696,6 +6859,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_journal_mode(cx, mode).await,
             Self::Custom(p) => p.set_journal_mode(cx, mode).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -6711,6 +6876,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_rollback_cleanup(cleanup),
             Self::Custom(p) => p.set_rollback_cleanup(cleanup),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -6734,6 +6901,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.namespace_binding(),
             Self::Custom(p) => p.namespace_binding(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Native(_) => None,
         };
         if let Some(binding) = binding {
             binding.quiesce();
@@ -6770,6 +6939,8 @@ impl PagerBackend {
                 let vfs = p.vfs_handle();
                 install_wal_backend_with_vfs(p, vfs.as_ref().clone(), cx, &wal_path).await
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -6852,6 +7023,8 @@ impl PagerBackend {
                 )
                 .await
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(false),
         }
     }
 
@@ -6904,6 +7077,13 @@ impl PagerBackend {
                     Ok(())
                 }
             }
+            Self::Native(_) => {
+                if producer.is_some() {
+                    Err(FrankenError::Unsupported)
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -6917,6 +7097,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_wal_commit_sync_policy(policy),
             Self::Custom(p) => p.set_wal_commit_sync_policy(policy),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -6931,6 +7113,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.wal_commit_sync_policy(),
             Self::Custom(p) => p.wal_commit_sync_policy(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => WalCommitSyncPolicy::PerCommit,
         }
     }
 
@@ -6966,6 +7150,8 @@ impl PagerBackend {
                 let vfs = p.vfs_handle();
                 wal_file_present_with_vfs(vfs.as_ref(), cx, &wal_path)
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => false,
         })
     }
 
@@ -6984,6 +7170,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.checkpoint(cx, mode).await,
             Self::Custom(p) => p.checkpoint(cx, mode).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -7003,6 +7191,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
             Self::Custom(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(None),
         }
     }
 
@@ -7018,6 +7208,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.main_file_attached_elsewhere(cx).await,
             Self::Custom(p) => p.main_file_attached_elsewhere(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(false),
         }
     }
 
@@ -7034,6 +7226,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.remove_wal_files_if_sole_attachment(cx).await,
             Self::Custom(p) => p.remove_wal_files_if_sole_attachment(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(false),
         }
     }
 
@@ -7047,6 +7241,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.export_database_bytes(cx).await,
             Self::Custom(p) => p.export_database_bytes(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -7061,6 +7257,23 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.cache_metrics_snapshot(),
             Self::Custom(p) => p.cache_metrics_snapshot(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(PageCacheMetricsSnapshot {
+                hits: 0,
+                misses: 0,
+                admits: 0,
+                evictions: 0,
+                cached_pages: 0,
+                pool_capacity: 0,
+                cache_page_budget: 0,
+                dirty_ratio_pct: 0,
+                t1_size: 0,
+                t2_size: 0,
+                b1_size: 0,
+                b2_size: 0,
+                p_target: 0,
+                mvcc_multi_version_pages: 0,
+            }),
         }
     }
 
@@ -7074,6 +7287,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_cache_page_budget(page_budget),
             Self::Custom(p) => p.set_cache_page_budget(page_budget),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -7087,6 +7302,13 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.cache_peak_snapshot(),
             Self::Custom(p) => p.cache_peak_snapshot(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(p) => Ok(fsqlite_pager::page_cache::PageCachePeakSnapshot {
+                peak_cached_pages: 0,
+                exact: true,
+                pool_capacity: 0,
+                page_size_bytes: p.page_size().as_usize(),
+            }),
         }
     }
 
@@ -7100,6 +7322,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.set_write_set_page_limit(page_limit),
             Self::Custom(p) => p.set_write_set_page_limit(page_limit),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -7113,6 +7337,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.write_set_stats(),
             Self::Custom(p) => p.write_set_stats(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => None,
         }
     }
 
@@ -7126,6 +7352,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.reset_cache_peak_residency(),
             Self::Custom(p) => p.reset_cache_peak_residency(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -7145,6 +7373,16 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.cache_metrics_lightweight_snapshot(),
             Self::Custom(p) => p.cache_metrics_lightweight_snapshot(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(fsqlite_pager::PageCacheLightweightSnapshot {
+                hits: 0,
+                misses: 0,
+                admits: 0,
+                evictions: 0,
+                cached_pages: 0,
+                pool_capacity: 0,
+                cache_page_budget: 0,
+            }),
         }
     }
 
@@ -7159,6 +7397,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.cache_page_snapshots(),
             Self::Custom(p) => p.cache_page_snapshots(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(Vec::new()),
         }
     }
 
@@ -7174,6 +7414,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.reset_cache_metrics(),
             Self::Custom(p) => p.reset_cache_metrics(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
         }
     }
 
@@ -7187,6 +7429,8 @@ impl PagerBackend {
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => Ok(None),
             Self::Custom(_) => Ok(None),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(None),
         }
     }
 }
@@ -8952,6 +9196,34 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
             "conversion_ns",
             "execution_ns",
             "peak_operator_bytes",
+        ];
+    }
+    if full_name_is("fsqlite.storage_backend") || full_name_is("storage_backend") {
+        return &["storage_backend"];
+    }
+    if full_name_is("fsqlite.native_storage_info") || full_name_is("native_storage_info") {
+        return &[
+            "format_version",
+            "page_size",
+            "symbol_size",
+            "repair_overhead_bps",
+            "capabilities",
+            "encrypted",
+            "authenticated_symbols",
+            "read_only",
+            "committed_tip",
+            "page_reads",
+            "page_writes",
+            "page_allocations",
+            "commits",
+            "objects_encoded",
+            "objects_decoded",
+            "symbols_encoded",
+            "symbols_decoded",
+            "repair_symbols_encoded",
+            "repair_reconstructions",
+            "recovered_commits",
+            "erased_symbols",
         ];
     }
     if full_name_is("fsqlite.ssi_e_process_alpha") || full_name_is("ssi_e_process_alpha") {
@@ -21984,6 +22256,103 @@ impl Connection {
         Self::open_existing_with_optional_expected_identity_and_env(path, None, env).await
     }
 
+    /// Open or create a Native ECS (Erasure-Coded Stream) database explicitly.
+    ///
+    /// Native ECS databases store a versioned 256-byte binary manifest
+    /// (`FSQLITE_NECS_V1\0`) at `path` bound to companion two-barrier RaptorQ
+    /// streams (`<path>-ecs-symbols` and `<path>-ecs-markers`).
+    ///
+    /// Ordinary SQLite compatibility files (`SQLite format 3\0`), incompatible
+    /// WAL/WAL-FEC/rollback-journal options, missing/wrong keys, and
+    /// mismatched format parameters are rejected fail-closed BEFORE any file
+    /// bytes are created or modified.
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub async fn open_native(
+        path: impl Into<String>,
+        options: crate::native_ecs::NativeOpenOptions,
+    ) -> Result<Self> {
+        Self::open_native_with_env(path, options, ConnectionEnv::default()).await
+    }
+
+    /// Open or create a Native ECS database with an explicit [`ConnectionEnv`].
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub async fn open_native_with_env(
+        path: impl Into<String>,
+        options: crate::native_ecs::NativeOpenOptions,
+        env: ConnectionEnv,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        let vfs = DynVfs::new(UnixVfs::new());
+        #[cfg(target_os = "windows")]
+        let vfs = DynVfs::new(fsqlite_vfs::WindowsVfs::new());
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            let _ = (path, options, env);
+            return Err(FrankenError::NotImplemented(
+                "native ECS host VFS not available on this platform".to_owned(),
+            ));
+        }
+        #[cfg(any(unix, target_os = "windows"))]
+        {
+            Self::open_native_with_vfs_and_env(path, vfs, options, env).await
+        }
+    }
+
+    /// Open or create a Native ECS database over a caller-provided [`Vfs`] and
+    /// explicit [`ConnectionEnv`].
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub async fn open_native_with_vfs_and_env<V>(
+        path: impl Into<String>,
+        vfs: V,
+        options: crate::native_ecs::NativeOpenOptions,
+        env: ConnectionEnv,
+    ) -> Result<Self>
+    where
+        V: Vfs + 'static,
+        V::File: 'static,
+    {
+        let path = path.into();
+        if path.is_empty() || path == ":memory:" {
+            return Err(FrankenError::CannotOpen {
+                path: PathBuf::from(path),
+            });
+        }
+        let vfs = DynVfs::new(vfs);
+        let bootstrap_cx = env.bootstrap_cx();
+        env.runtime().attach_io_native_cx_if_missing(&bootstrap_cx);
+        let _ambient = capture_ambient_io_native_cx(&bootstrap_cx).await;
+        let stable_path =
+            PagerBackend::resolve_stable_database_path_with_vfs(&path, &vfs, &bootstrap_cx)?;
+        let backend = crate::native_ecs::NativeEcsBackend::open_with_vfs(
+            &bootstrap_cx,
+            vfs,
+            PathBuf::from(&stable_path),
+            &options,
+        )
+        .await?;
+        let storage_was_empty = backend.was_bootstrapped_empty();
+        let pager = PagerBackend::Native(Arc::new(backend));
+        Box::pin(Self::open_with_env_and_pager_impl(
+            stable_path,
+            env,
+            pager,
+            storage_was_empty,
+            None,
+            true,
+        ))
+        .await
+    }
+
+    /// Return live metadata and I/O telemetry when this connection is backed by
+    /// Native ECS storage (`None` for compatibility and `:memory:` connections).
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn native_storage_info(&self) -> Option<crate::native_ecs::NativeStorageInfo> {
+        self.pager
+            .native_ecs_backend()
+            .map(|backend| backend.storage_info())
+    }
+
     /// Open an existing file-backed database with an explicit runtime
     /// environment only if its already-open VFS handle has
     /// `expected_identity`.
@@ -33566,6 +33935,8 @@ impl Connection {
             #[cfg(all(feature = "native", target_os = "windows"))]
             PagerBackend::Windows(_) => "windows",
             PagerBackend::Custom(_) => "custom",
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            PagerBackend::Native(_) => "native_ecs",
         }
     }
 
@@ -37625,6 +37996,10 @@ impl Connection {
     /// keep brand-new file databases on FrankenSQLite's WAL default, and use
     /// a sibling `-wal` file only when page 1 is not a valid authority.
     async fn bootstrap_journal_mode_from_storage(&self, storage_was_empty: bool) -> Result<()> {
+        if self.pager.is_native_ecs() {
+            "native_ecs".clone_into(&mut self.pragma_state.borrow_mut().journal_mode);
+            return Ok(());
+        }
         if self.path == ":memory:" {
             "memory".clone_into(&mut self.pragma_state.borrow_mut().journal_mode);
             return Ok(());
@@ -113714,14 +114089,28 @@ impl Connection {
             }]);
         }
         if pragma_schema.is_none() && matches!(pragma_name.as_str(), "key" | "hexkey") {
+            if self.pager.is_native_ecs() {
+                return Err(FrankenError::Unsupported);
+            }
             return self
                 .execute_pragma_key(pragma, pragma_name == "hexkey")
                 .await;
         }
         if pragma_schema.is_none() && matches!(pragma_name.as_str(), "rekey" | "hexrekey") {
+            if self.pager.is_native_ecs() {
+                return Err(FrankenError::Unsupported);
+            }
             return self
                 .execute_pragma_rekey(pragma, pragma_name == "hexrekey")
                 .await;
+        }
+        if pragma_name == "journal_mode" && self.pager.is_native_ecs() {
+            if pragma.value.is_some() {
+                return Err(FrankenError::Unsupported);
+            }
+            return Ok(vec![Row {
+                values: vec![SqliteValue::Text("native_ecs".into())],
+            }]);
         }
         if matches!(pragma_schema.as_deref(), None | Some("fsqlite"))
             && matches!(
@@ -113733,6 +114122,14 @@ impl Connection {
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         if pragma_name == "raptorq_repair_symbols" {
+            if self.pager.is_native_ecs() {
+                if pragma.value.is_some() {
+                    return Err(FrankenError::Unsupported);
+                }
+                return Ok(vec![Row {
+                    values: vec![SqliteValue::Integer(0)],
+                }]);
+            }
             let mut next = self.pragma_state.borrow().clone();
             let output = fsqlite_vdbe::pragma::apply_connection_pragma(&mut next, pragma)?;
             if let fsqlite_vdbe::pragma::PragmaOutput::Int(value) = output {
@@ -114668,6 +115065,62 @@ impl Connection {
                         ),
                     ],
                 }])
+            }
+            "fsqlite.storage_backend" | "storage_backend" => {
+                if pragma.value.is_some() {
+                    return Err(FrankenError::ReadOnly);
+                }
+                Ok(vec![Row {
+                    values: vec![SqliteValue::Text(self.pager_backend_label().into())],
+                }])
+            }
+            "fsqlite.native_storage_info" | "native_storage_info" => {
+                if pragma.value.is_some() {
+                    return Err(FrankenError::ReadOnly);
+                }
+                #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+                {
+                    let Some(info) = self.native_storage_info() else {
+                        return Ok(Vec::new());
+                    };
+                    Ok(vec![Row {
+                        values: vec![
+                            SqliteValue::Integer(i64::from(info.format_version)),
+                            SqliteValue::Integer(i64::from(info.page_size)),
+                            SqliteValue::Integer(i64::from(info.symbol_size)),
+                            SqliteValue::Integer(i64::from(info.repair_overhead_bps)),
+                            SqliteValue::Integer(i64::try_from(info.capabilities).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::from(info.encrypted)),
+                            SqliteValue::Integer(i64::from(info.authenticated_symbols)),
+                            SqliteValue::Integer(i64::from(info.read_only)),
+                            SqliteValue::Integer(i64::try_from(info.committed_tip).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::try_from(info.page_reads).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::try_from(info.page_writes).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::try_from(info.page_allocations).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::try_from(info.commits).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::try_from(info.objects_encoded).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::try_from(info.objects_decoded).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::try_from(info.symbols_encoded).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(i64::try_from(info.symbols_decoded).unwrap_or(i64::MAX)),
+                            SqliteValue::Integer(
+                                i64::try_from(info.repair_symbols_encoded).unwrap_or(i64::MAX),
+                            ),
+                            SqliteValue::Integer(
+                                i64::try_from(info.repair_reconstructions).unwrap_or(i64::MAX),
+                            ),
+                            SqliteValue::Integer(
+                                i64::try_from(info.recovery.recovered_commits).unwrap_or(i64::MAX),
+                            ),
+                            SqliteValue::Integer(
+                                i64::try_from(info.recovery.erased_symbols).unwrap_or(i64::MAX),
+                            ),
+                        ],
+                    }])
+                }
+                #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+                {
+                    Ok(Vec::new())
+                }
             }
             // ── SSI e-process Type-I error bound (spec §5.10) ────────────
             // Controls the `α` in the `1/α` rejection threshold of the
@@ -117590,6 +118043,12 @@ impl Connection {
     }
 
     async fn apply_journal_mode_to_pager(&self, journal_mode: &str) -> Result<()> {
+        if self.pager.is_native_ecs() {
+            if journal_mode.eq_ignore_ascii_case("native_ecs") {
+                return Ok(());
+            }
+            return Err(FrankenError::Unsupported);
+        }
         let cx = self.op_cx()?;
         let requested_mode = if journal_mode.eq_ignore_ascii_case("wal") {
             JournalMode::Wal

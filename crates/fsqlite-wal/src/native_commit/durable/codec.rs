@@ -46,12 +46,45 @@ const PIPELINE_OBJECT: u64 = 0x4653_4E43_0001;
 /// refuses tagged input rather than silently skipping its authentication.
 pub struct RaptorQNativeCodec {
     epoch_key: Option<[u8; 32]>,
+    repair_overhead: f64,
 }
 
 impl RaptorQNativeCodec {
     #[must_use]
     pub const fn new(epoch_key: Option<[u8; 32]>) -> Self {
-        Self { epoch_key }
+        Self {
+            epoch_key,
+            repair_overhead: 2.0,
+        }
+    }
+
+    /// Construct a native RaptorQ codec with an explicit repair overhead factor
+    /// in `[1.0, 4.0]` (for example `1.5` for 50% repair redundancy, `2.0` for
+    /// 100% repair redundancy).
+    ///
+    /// # Errors
+    /// Returns [`FrankenError::OutOfRange`] if `repair_overhead` is not finite
+    /// or outside `[1.0, 4.0]`.
+    pub fn with_repair_overhead(
+        epoch_key: Option<[u8; 32]>,
+        repair_overhead: f64,
+    ) -> Result<Self> {
+        if !repair_overhead.is_finite() || !(1.0..=4.0).contains(&repair_overhead) {
+            return Err(FrankenError::OutOfRange {
+                what: "native RaptorQ repair_overhead".to_owned(),
+                value: repair_overhead.to_string(),
+            });
+        }
+        Ok(Self {
+            epoch_key,
+            repair_overhead,
+        })
+    }
+
+    /// Configured repair overhead factor.
+    #[must_use]
+    pub const fn repair_overhead(&self) -> f64 {
+        self.repair_overhead
     }
 
     /// Derive the exact content identity used by `encode`, before submission.
@@ -80,7 +113,7 @@ impl NativeObjectCodec for RaptorQNativeCodec {
         let object_id = Self::object_id(payload)?;
         let native = native_context(cx)?;
         let mut sender = RaptorQSenderBuilder::new()
-            .config(configuration(2.0))
+            .config(configuration(self.repair_overhead))
             .transport(CollectSymbols::default())
             .build()
             .map_err(|error| corrupt(&format!("native RaptorQ sender: {error}")))?;
@@ -141,6 +174,7 @@ impl NativeObjectCodec for RaptorQNativeCodec {
         let native = native_context(cx)?;
         let pipeline_id = CodecObjectId::new_for_test(PIPELINE_OBJECT);
         let mut seen = BTreeMap::<u32, &[u8]>::new();
+        let mut block_counts = BTreeMap::<u8, usize>::new();
         let mut symbols = VecDeque::new();
         symbols
             .try_reserve(records.len())
@@ -172,6 +206,7 @@ impl NativeObjectCodec for RaptorQNativeCodec {
                 }
                 continue;
             }
+            *block_counts.entry(block).or_default() += 1;
             let symbol = Symbol::new(
                 SymbolId::new(pipeline_id, block, esi),
                 record.symbol_data.clone(),
@@ -183,6 +218,28 @@ impl NativeObjectCodec for RaptorQNativeCodec {
                 symbol,
                 AuthenticationTag::zero(),
             ));
+        }
+        for block_idx in 0..oti.z {
+            let block = u8::try_from(block_idx).map_err(|_| FrankenError::TooBig)?;
+            let offset = u64::from(block_idx) * 65_536;
+            let bytes = oti
+                .f
+                .checked_sub(offset)
+                .ok_or_else(|| corrupt("native RaptorQ block offset overflow"))?
+                .min(65_536);
+            let k_required =
+                usize::try_from(bytes.div_ceil(u64::from(SYMBOL_BYTES))).map_err(|_| FrankenError::TooBig)?;
+            let surviving = block_counts.get(&block).copied().unwrap_or(0);
+            if surviving < k_required {
+                return Err(FrankenError::RepairBudgetExceeded {
+                    object_id: object_id.to_string(),
+                    surviving_symbols: surviving,
+                    required_symbols: k_required,
+                    detail: format!(
+                        "source block {block} has {surviving} intact symbols, fewer than required {k_required}"
+                    ),
+                });
+            }
         }
         let block_symbols = len.min(BLOCK_BYTES).div_ceil(usize::from(SYMBOL_BYTES));
         let params = ObjectParams::new(
@@ -197,9 +254,16 @@ impl NativeObjectCodec for RaptorQNativeCodec {
             .source(StoredSymbols(symbols))
             .build()
             .map_err(|error| corrupt(&format!("native RaptorQ receiver: {error}")))?;
-        let outcome = receiver
-            .receive_object(&native, &params)
-            .map_err(|error| codec_error(error.kind(), error.to_string()))?;
+        let total_surviving = seen.len();
+        let outcome = receiver.receive_object(&native, &params).map_err(|error| {
+            decode_error(
+                error.kind(),
+                error.to_string(),
+                object_id,
+                total_surviving,
+                block_symbols,
+            )
+        })?;
         checkpoint(cx)?;
         if outcome.data.len() != len || Self::object_id(&outcome.data)? != object_id {
             return Err(corrupt(
@@ -286,6 +350,48 @@ fn codec_error(kind: ErrorKind, detail: String) -> FrankenError {
         | ErrorKind::PollQuotaExhausted
         | ErrorKind::CostQuotaExhausted => FrankenError::Interrupt,
         _ => corrupt(&format!("native RaptorQ failed: {detail}")),
+    }
+}
+
+fn decode_error(
+    kind: ErrorKind,
+    detail: String,
+    object_id: ObjectId,
+    surviving_symbols: usize,
+    required_symbols: usize,
+) -> FrankenError {
+    match kind {
+        ErrorKind::Cancelled
+        | ErrorKind::CancelTimeout
+        | ErrorKind::DeadlineExceeded
+        | ErrorKind::PollQuotaExhausted
+        | ErrorKind::CostQuotaExhausted => FrankenError::Interrupt,
+        _ => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("insufficient")
+                || lower.contains("rank")
+                || lower.contains("symbol")
+                || lower.contains("exhausted")
+                || lower.contains("decode")
+                || lower.contains("stream")
+                || matches!(
+                    kind,
+                    ErrorKind::InsufficientSymbols
+                        | ErrorKind::DecodingFailed
+                        | ErrorKind::StreamEnded
+                        | ErrorKind::ThresholdTimeout
+                )
+            {
+                FrankenError::RepairBudgetExceeded {
+                    object_id: object_id.to_string(),
+                    surviving_symbols,
+                    required_symbols,
+                    detail: format!("native RaptorQ decode failed: {detail}"),
+                }
+            } else {
+                corrupt(&format!("native RaptorQ failed: {detail}"))
+            }
+        }
     }
 }
 

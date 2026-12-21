@@ -144,6 +144,7 @@ pub struct NativeDurabilityLog<S: VfsFile, M: VfsFile> {
     markers: M,
     limits: NativeDurabilityLimits,
     index: BTreeMap<ObjectId, Vec<SymbolLocation>>,
+    erased_by_object: BTreeMap<ObjectId, usize>,
     record_count: usize,
     symbol_end: u64,
     marker_end: u64,
@@ -181,6 +182,7 @@ impl<S: VfsFile, M: VfsFile> NativeDurabilityLog<S, M> {
             markers,
             limits,
             index: BTreeMap::new(),
+            erased_by_object: BTreeMap::new(),
             record_count: 0,
             symbol_end: 0,
             marker_end: 0,
@@ -230,6 +232,11 @@ impl<S: VfsFile, M: VfsFile> NativeDurabilityLog<S, M> {
             return Err(FrankenError::BusyRecovery);
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn is_readable(&self) -> bool {
+        self.readable().is_ok()
     }
 
     /// Rebuild native append state from actual storage, starting at genesis.
@@ -305,6 +312,7 @@ impl<S: VfsFile, M: VfsFile> NativeDurabilityLog<S, M> {
             return Err(FrankenError::TooBig);
         }
         self.index.clear();
+        self.erased_by_object.clear();
         self.record_count = 0;
         self.symbol_end = symbol_end;
         self.marker_end = marker_end;
@@ -333,7 +341,13 @@ impl<S: VfsFile, M: VfsFile> NativeDurabilityLog<S, M> {
                         .or_default()
                         .push(SymbolLocation { offset, len });
                 }
-                Err(SymbolRecordError::IntegrityFailure { .. }) => erased_symbols += 1,
+                Err(SymbolRecordError::IntegrityFailure { .. }) => {
+                    erased_symbols += 1;
+                    if let Ok(id_bytes) = <[u8; 16]>::try_from(&header[5..21]) {
+                        let erased_id = ObjectId::from_bytes(id_bytes);
+                        *self.erased_by_object.entry(erased_id).or_default() += 1;
+                    }
+                }
                 Err(error) => return Err(corrupt(&error.to_string())),
             }
             self.record_count += 1;
@@ -524,10 +538,21 @@ impl<S: VfsFile, M: VfsFile> NativeDurabilityLog<S, M> {
     // Only the poisoned recovery owner may use the rebuilt index before the
     // durability barriers. Public reads still require `readable` above.
     async fn read_indexed_object(&self, cx: &Cx, object_id: ObjectId) -> Result<Vec<SymbolRecord>> {
-        let locations = self
-            .index
-            .get(&object_id)
-            .ok_or_else(|| corrupt("missing native object"))?;
+        let Some(locations) = self.index.get(&object_id) else {
+            if let Some(&erased) = self.erased_by_object.get(&object_id)
+                && erased > 0
+            {
+                return Err(FrankenError::RepairBudgetExceeded {
+                    object_id: object_id.to_string(),
+                    surviving_symbols: 0,
+                    required_symbols: 1,
+                    detail: format!(
+                        "all {erased} stored symbol envelopes failed integrity checks"
+                    ),
+                });
+            }
+            return Err(corrupt("missing native object"));
+        };
         let total = locations.iter().try_fold(0_usize, |sum, location| {
             sum.checked_add(location.len).ok_or(FrankenError::TooBig)
         })?;
@@ -556,7 +581,12 @@ impl<S: VfsFile, M: VfsFile> NativeDurabilityLog<S, M> {
             records.push(record);
         }
         if records.is_empty() {
-            return Err(corrupt("no intact symbols for native object"));
+            return Err(FrankenError::RepairBudgetExceeded {
+                object_id: object_id.to_string(),
+                surviving_symbols: 0,
+                required_symbols: 1,
+                detail: "no intact symbols survived for native object".to_owned(),
+            });
         }
         Ok(records)
     }
