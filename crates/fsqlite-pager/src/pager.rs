@@ -2092,6 +2092,13 @@ struct GroupCommitQueue {
     /// consolidator mutex was held (bd-mtmv9 keeps it at zero).
     #[cfg(test)]
     completion_wakes_under_consolidator: AtomicUsize,
+    /// Test-only deterministic setup handshake (#460): when armed with a value
+    /// greater than 1, the flusher holds at the pre-`begin_flush` seam (bounded
+    /// by a finite timeout) until at least that many batches have entered the
+    /// `Filling` consolidator. Compiled strictly under `#[cfg(test)]` with zero
+    /// production behavior change.
+    #[cfg(test)]
+    test_coalesce_min_batches: AtomicUsize,
 }
 
 type LaneStagedPreparedBatch = ParallelWalLaneBatch<traits::PreparedWalFrameBatch>;
@@ -2627,7 +2634,15 @@ impl GroupCommitQueue {
             unaccounted_epoch_wake_drops: AtomicUsize::new(0),
             #[cfg(test)]
             completion_wakes_under_consolidator: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_coalesce_min_batches: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn arm_test_coalesce_min_batches(&self, min_batches: usize) {
+        self.test_coalesce_min_batches
+            .store(min_batches, AtomicOrdering::Release);
     }
 
     fn parallel_wal_control(&self) -> &ParallelWalControlSurface {
@@ -35895,7 +35910,15 @@ where
         // arrive and no durable join is requested, transition an idle
         // consolidator straight into FLUSHING in one lock acquisition
         // (`bd-ih8ak` Lever 5 v3).
-        let try_immediate_flush = !peers_may_arrive && durable_join_target <= 1;
+        #[cfg(test)]
+        let test_coalesce_armed = queue
+            .test_coalesce_min_batches
+            .load(AtomicOrdering::Acquire)
+            > 1;
+        #[cfg(not(test))]
+        let test_coalesce_armed = false;
+        let try_immediate_flush =
+            !peers_may_arrive && durable_join_target <= 1 && !test_coalesce_armed;
         let t_consolidator_lock_start = phase_timing.then(Instant::now);
         let (
             submit_result,
@@ -36066,6 +36089,36 @@ where
                 {
                     prefetched
                 } else {
+                    #[cfg(test)]
+                    {
+                        let min_batches = queue
+                            .test_coalesce_min_batches
+                            .load(AtomicOrdering::Acquire);
+                        if min_batches > 1 {
+                            let wait_deadline = Instant::now() + Duration::from_secs(5);
+                            while Instant::now() < wait_deadline {
+                                let ready = {
+                                    let consolidator = queue
+                                        .consolidator
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    consolidator.phase()
+                                        != fsqlite_wal::ConsolidationPhase::Filling
+                                        || consolidator.pending_batch_count() >= min_batches
+                                        || consolidator.is_full()
+                                };
+                                if ready {
+                                    break;
+                                }
+                                cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+                                std::thread::sleep(Duration::from_millis(1));
+                                asupersync::runtime::yield_now().await;
+                            }
+                            queue
+                                .test_coalesce_min_batches
+                                .store(0, AtomicOrdering::Release);
+                        }
+                    }
                     let maybe_flush = {
                         #[cfg(test)]
                         record_commit_fast_path_lock(CommitFastPathLockClass::QueueConsolidator);
@@ -62626,6 +62679,7 @@ mod tests {
                     max_group_delay_ceiling: Duration::from_millis(10),
                     ..GroupCommitConfig::default()
                 }));
+                queue.arm_test_coalesce_min_batches(2);
                 let pool = pager.pool.clone();
                 let start = StdArc::new(std::sync::Barrier::new(3));
 
@@ -64642,6 +64696,7 @@ mod tests {
                 let inner = Arc::clone(&pager.inner);
                 let wal_backend = Arc::clone(&pager.wal_backend);
                 let queue = Arc::new(GroupCommitQueue::new(GroupCommitConfig::default()));
+                queue.arm_test_coalesce_min_batches(2);
                 let pool = pager.pool.clone();
                 let start = StdArc::new(std::sync::Barrier::new(3));
                 let fault_participant = _guard.participant();
@@ -64769,6 +64824,137 @@ mod tests {
             panic!(
                 "bead_id={BEAD_ID} case=group_commit_publish_hook_wakes_waiters could not coalesce flusher+waiter in allotted attempts"
             );
+        });
+    }
+
+    #[test]
+    fn test_gh460_group_commit_fault_hook_coalesces_deterministically_under_cpu_load() {
+        asupersync::test_utils::run_test(|| async {
+            let _guard = FAULT_HOOK_TEST_GUARD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let stop_load = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut load_threads = Vec::new();
+            for _ in 0..4 {
+                let stop = StdArc::clone(&stop_load);
+                load_threads.push(std::thread::spawn(move || {
+                    let mut acc = 0u64;
+                    while !stop.load(AtomicOrdering::Relaxed) {
+                        acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        std::hint::black_box(acc);
+                        std::thread::yield_now();
+                    }
+                }));
+            }
+
+            for iteration in 0..20 {
+                crate::fault_hooks::clear();
+
+                let vfs = MemoryVfs::new();
+                let path = PathBuf::from(format!("/wal_gh460_coalesce_load_{iteration}.db"));
+                let pager = SimplePager::open(vfs, &path, PageSize::DEFAULT)
+                    .await
+                    .unwrap();
+                let cx = Cx::new();
+                let (backend, _frames, _begin_calls, batch_calls, sync_calls) =
+                    MockWalBackend::new_with_sync_tracking();
+                pager.set_wal_backend(Box::new(backend)).unwrap();
+                pager.set_journal_mode(&cx, JournalMode::Wal).await.unwrap();
+                pager
+                    .set_wal_commit_sync_policy(WalCommitSyncPolicy::PerCommit)
+                    .unwrap();
+
+                crate::fault_hooks::arm_after_flush_before_publish(
+                    crate::fault_hooks::FaultHookArm::new(
+                        "gh460-deterministic-coalesce",
+                        "GROUP-COMMIT-PUBLISH",
+                        "group_commit_publish_recovery",
+                    ),
+                );
+
+                let inner = Arc::clone(&pager.inner);
+                let wal_backend = Arc::clone(&pager.wal_backend);
+                let queue = Arc::new(GroupCommitQueue::new(GroupCommitConfig::default()));
+                queue.arm_test_coalesce_min_batches(2);
+                let pool = pager.pool.clone();
+                let start = StdArc::new(std::sync::Barrier::new(3));
+                let fault_participant = _guard.participant();
+
+                let spawn_commit = |page_number: u32, fill: u8, delay_ms: u64| {
+                    let inner = Arc::clone(&inner);
+                    let wal_backend = Arc::clone(&wal_backend);
+                    let queue = Arc::clone(&queue);
+                    let pool = pool.clone();
+                    let start = StdArc::clone(&start);
+                    std::thread::spawn(move || {
+                        let _fault_participation = fault_participant.enter();
+                        let mut outcome = None;
+                        asupersync::test_utils::run_test(|| async {
+                            let cx = Cx::new();
+                            let page_no = PageNumber::new(page_number).unwrap();
+                            let page = StagedPage::from_bytes(&pool, &vec![fill; pool.page_size()])
+                                .unwrap();
+                            let mut write_set = HashMap::new();
+                            write_set.insert(page_no, page);
+                            let write_pages_sorted = vec![page_no];
+                            start.wait();
+                            if delay_ms > 0 {
+                                // Deliberately skew arrival well past GroupCommitConfig::default()'s
+                                // microsecond delay to simulate heavy full-suite scheduler preemption.
+                                std::thread::sleep(Duration::from_millis(delay_ms));
+                            }
+                            outcome = Some(
+                                SimpleTransaction::<MemoryVfs>::commit_wal_group_commit(
+                                    &cx,
+                                    &wal_backend,
+                                    &inner,
+                                    &write_set,
+                                    &write_pages_sorted,
+                                    &[],
+                                    &queue,
+                                )
+                                .await,
+                            );
+                        });
+                        outcome.expect("group-commit thread must record an outcome")
+                    })
+                };
+
+                let writer_a = spawn_commit(2, 0x11, 0);
+                let writer_b = spawn_commit(3, 0x22, 15);
+                start.wait();
+
+                let result_a = writer_a.join().unwrap();
+                let result_b = writer_b.join().unwrap();
+
+                assert_eq!(
+                    *batch_calls.lock().unwrap(),
+                    1,
+                    "gh460 iteration={iteration}: deterministic handshake must coalesce on the first attempt"
+                );
+                assert_eq!(
+                    *sync_calls.lock().unwrap(),
+                    1,
+                    "gh460 iteration={iteration}: single real sync for coalesced batch"
+                );
+                let error = match (result_a, result_b) {
+                    (Err(error), Ok(())) | (Ok(()), Err(error)) => error.to_string(),
+                    other => panic!(
+                        "gh460 iteration={iteration}: expected one flusher fault and one waiter ok, got {other:?}"
+                    ),
+                };
+                assert!(error.contains("fault_inject:after_flush_before_publish"));
+                let records = crate::fault_hooks::take_records();
+                assert_eq!(records.len(), 1);
+                assert!(records[0].detail.contains("batch_count=2"));
+                assert!(records[0].detail.contains("frame_count=2"));
+                crate::fault_hooks::clear();
+            }
+
+            stop_load.store(true, AtomicOrdering::Relaxed);
+            for handle in load_threads {
+                let _ = handle.join();
+            }
         });
     }
 
