@@ -94,6 +94,52 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-21 - REJECTED (bd-3wop3.10 G1: record-less group flushes, one WAL commit marker per logical commit; mechanism works, throughput flat: 4 writers +1.1% [-0.5, +2.6], 8 writers -0.1% [-3.2, +4.3], against a predicted +4..+10% and +6..+14%)
+
+- Target: the group-commit flush at 4 and 8 in-process writers (`mt-mvcc-bench --one-row-per-transaction
+  --separate-tables`). Bead evidence (main 941): certificate work (payload digest, `-wal-cert` tail pread, record
+  persist) about 6.5 us of a 44 us WAL_WRITE hold per flush at 8 writers, about 11.6k cycles per transaction at 4.
+- Change (not landed; patch `/data/tmp/fsq_work/pt/g1_v2.patch`, sha256 bdb1b0071d344ec7..., 9 files +1060/-101 in
+  fsqlite-wal, fsqlite-pager, fsqlite-core, fsqlite-e2e): a group flush that keeps the database size and writes no
+  page 1 gives each batch its own commit marker (`flatten_group_commit_batches_with_own_markers`), so no marker
+  carries more than one logical commit; under the owner decision of 2026-12-16 and the notUsed0 witness (bd-r919y)
+  it then writes no certificate record: no digest, no sidecar tail pread, no persist. The witness goes odd before
+  the first frame and new after the last marker, each commit is noted as an own uncertified commit, and the
+  combiner finalizes without a record (`finalize_pending_publication_uncertified`). Guard: no prepared lane batch,
+  `can_publish_without_certificate_record()`, a witness region, the flush follows the combiner's last published
+  certificate (otherwise the next sole flush is refused forever), and no growth (a growing single commit must keep
+  its record). Dropped-future recovery reconciles an uncertified interval
+  (`reconcile_uncertified_parallel_wal_commit`, `refresh_preserving_append_prefix_through`).
+- Mechanism check (strace, 4 writers x 2000 rows, base vs candidate): `-wal-cert` pwrite 4,662 -> 38, pread
+  4,691 -> 62. But `-wal` preads rose 5,223 -> 7,487. Attribution (strace -k on a symbolized candidate, 4 x 600
+  rows): 407 32-byte WAL header reads from `begin_native_read` -> `ensure_current_wal_path_for_native_read` (a
+  sibling's record-less commit moves the shared header past this handle's `NativeReadProof`, so the generation
+  proof fails and the header is read back), 380 4,120-byte frame reads from `get_nonresident_page` ->
+  `read_frame_page`.
+- Measured (mt-mvcc-bench, thinkstation1, tmpfs; base `mt_main1d` 9cc8c599d0343e02 built from main 1decdde06 -
+  byte-identical to the bd-3wop3.9 candidate `mt_syncbegin2`, so the build is reproducible; candidate `mt_g1`
+  4b8ac9007a26cc90 from the same clone plus the patch; stock 3.54.1 live in every run; own gate frozen; 20,000
+  rows/thread x2 and 2,000 x3 twice, arm order swapped in half; pt/ab_g1_*.log; 18 pairs per row, paired median of
+  fsqlite txn/s with bootstrap 95% CI, then median fsqlite/stock per run):
+  - 1w -0.8% [-1.5, +0.6], 12/18 negative; 0.622 -> 0.620
+  - 2w -0.3% [-4.4, +9.4], 10/18 negative; 0.575 -> 0.567
+  - 4w +1.1% [-0.5, +2.6], 5/18 negative; 0.503 -> 0.512; CPU per transaction -0.9% [-7.1, +4.5]
+  - 8w -0.1% [-3.2, +4.3], 10/18 negative; 0.674 -> 0.690; CPU +0.9% [-6.0, +4.4]
+- Kill line (8w below +3% with 4w below +2%) hit. Prediction miss: the bead assumed the WAL_WRITE hold bounds
+  throughput at 4-8 writers. The 1-vs-2-writer stage data says otherwise (bi51y profile: 41.0k txn/s at 1 writer,
+  39.7k at 2; every stage about 2x per transaction; writers on CPU 98% of the time), and the sibling side costs
+  above ate the saving.
+- Keepers written for it (in the patch): `writers_flushed_together_leave_one_marker_per_commit_and_no_record`
+  (4 threads x 60 rows: one marker per commit, no new record, stock 3.54.1 opens each marker's prefix with exactly
+  offset+1 rows) plus group/sync path assertions on the existing bd_ih8ak tests; hand mutants each red: the
+  single-marker flatten (182 markers for 240 commits), dropping the growth check, dropping the combiner-last
+  precondition. Gate before the kill: clippy rc 0, wal/pager libs ok, core lib only the known red bd-5x2gf,
+  keepers rc 0; integration and readers not run.
+- Retry when: (1) the 2-writer contention outside the hold is gone, so the hold is the binding resource (check
+  that 2 writers beat 1 first); and (2) record-less sibling commits cost a follower nothing: it adopts them into its
+  `NativeReadProof` from the in-process frame chain without a WAL header read, and their pages come through the
+  in-process commit view rather than `read_frame_page`.
+
 ## 2026-12-20 - KEPT AS MAINTENANCE (bd-3wop3.9 v2: the synchronous explicit BEGIN follows sibling commits, beside open siblings too, instead of falling back to the awaited BEGIN; 2 writers +19.1%, 4 writers +6.7%, 8 writers +5.7% txn/s, 1 writer flat; fsqlite/stock 0.48 -> 0.55, 0.48 -> 0.50, 0.66 -> 0.72, still a loss)
 
 - Target: explicit `BEGIN` (promoted to BEGIN CONCURRENT) beside in-process sibling writers
