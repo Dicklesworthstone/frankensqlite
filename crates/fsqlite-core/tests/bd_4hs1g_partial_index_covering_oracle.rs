@@ -752,3 +752,74 @@ fn partial_index_parameterized_covering_matches_stock() {
         fconn.close().await.expect("frank close");
     });
 }
+
+/// Regression test for partial-index + equality-prefix conjunct overlap:
+/// When a partial index's `WHERE` predicate pins the index's leading key column
+/// (e.g. `CREATE INDEX idx_jobs_pending ON jobs(status, priority DESC, submitted_at ASC)
+/// WHERE status = 'pending'`), querying `WHERE status = 'pending' AND submitted_at <= ?1`
+/// must NOT double-count `status = 'pending'` as satisfying both the partial predicate and
+/// the equality prefix while silently dropping the residual `submitted_at <= ?1` filter in
+/// either aggregate seek (`COUNT(*)`, `MIN`, `MAX`) or `ORDER BY` index-prefix plans.
+#[test]
+fn partial_index_overlapping_prefix_retains_residual_predicates_like_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let fconn = Connection::open(":memory:").await.expect("frank mem");
+        let sconn = rusqlite::Connection::open_in_memory().expect("stock mem");
+
+        let setup = [
+            "CREATE TABLE jobs (
+                job_id INTEGER PRIMARY KEY,
+                status TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                submitted_at INTEGER NOT NULL
+            )",
+            "CREATE INDEX idx_jobs_pending
+                ON jobs(status, priority DESC, submitted_at ASC)
+                WHERE status = 'pending'",
+            "INSERT INTO jobs VALUES
+                (1, 'pending',   10, 1000),
+                (2, 'pending',    5, 5000),
+                (3, 'completed', 20,  500),
+                (4, 'pending',   10, 2000),
+                (5, 'pending',    1, 9000)",
+        ];
+        for sql in setup {
+            fconn.execute(sql).await.expect("frank setup");
+            sconn.execute(sql, []).expect("stock setup");
+        }
+
+        let param_queries = [
+            "SELECT COUNT(*) FROM jobs WHERE status = 'pending' AND submitted_at <= ?1",
+            "SELECT MIN(submitted_at), MAX(submitted_at) FROM jobs WHERE status = 'pending' AND submitted_at <= ?1",
+            "SELECT job_id, priority, submitted_at FROM jobs WHERE status = 'pending' AND submitted_at <= ?1 ORDER BY priority DESC, submitted_at ASC",
+            "SELECT job_id FROM jobs WHERE status = 'pending' AND submitted_at <= ?1 ORDER BY priority DESC, submitted_at ASC, job_id ASC",
+        ];
+        for cutoff in [500_i64, 1000, 1500, 2000, 5000, 10000] {
+            let f_params = [SqliteValue::Integer(cutoff)];
+            let s_params = [RusqliteValue::Integer(cutoff)];
+            for sql in param_queries {
+                let f_rows = frank_rows_params(&fconn, sql, &f_params).await;
+                let s_rows = stock_rows_params(&sconn, sql, &s_params);
+                assert_eq!(
+                    f_rows, s_rows,
+                    "partial-index overlap mismatch for `{sql}` with ?1={cutoff}"
+                );
+            }
+        }
+
+        let literal_queries = [
+            "SELECT COUNT(*) FROM jobs WHERE status = 'pending' AND submitted_at <= 1500",
+            "SELECT COUNT(*) FROM jobs WHERE status = 'pending' AND submitted_at <= 500",
+            "SELECT job_id, priority, submitted_at FROM jobs WHERE status = 'pending' AND submitted_at <= 2000 ORDER BY priority DESC, submitted_at ASC",
+            "SELECT COUNT(*) FROM jobs WHERE status = 'pending' AND status = 'completed'",
+            "SELECT job_id FROM jobs WHERE status = 'pending' AND status = 'completed' ORDER BY priority DESC, submitted_at ASC",
+        ];
+        for sql in literal_queries {
+            let f_rows = frank_rows(&fconn, sql).await;
+            let s_rows = stock_rows(&sconn, sql);
+            assert_eq!(f_rows, s_rows, "partial-index literal mismatch for `{sql}`");
+        }
+
+        fconn.close().await.expect("frank close");
+    });
+}

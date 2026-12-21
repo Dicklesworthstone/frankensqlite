@@ -26479,15 +26479,18 @@ fn aggregate_index_eq_seek_target<'t, 'e>(
                 && index_supports_direct_lookup_for_conjuncts(index, &conjuncts, table, table_alias)
         })
         .filter_map(|index| {
-            let prefix =
-                extract_index_equality_prefix_exprs(index, table, table_alias, where_clause);
-            let non_partial_count = conjuncts
-                .iter()
-                .filter(|term| {
-                    !where_conjunct_is_discharged_by_partial_index(term, index, table, table_alias)
-                })
-                .count();
-            (!prefix.is_empty() && prefix.len() == non_partial_count).then_some((index, prefix))
+            let (prefix, consumed) =
+                extract_index_equality_prefix_with_consumed(index, table, table_alias, &conjuncts);
+            let all_conjuncts_covered = conjuncts.iter().enumerate().all(|(term_pos, term)| {
+                consumed.contains(&term_pos)
+                    || where_conjunct_is_discharged_by_partial_index(
+                        term,
+                        index,
+                        table,
+                        table_alias,
+                    )
+            });
+            (!prefix.is_empty() && all_conjuncts_covered).then_some((index, prefix))
         })
         .collect();
     stock_preferred_equality_index(table, candidates, covering)
@@ -49558,6 +49561,28 @@ fn extract_index_column_equality_expr<'a>(
     None
 }
 
+fn extract_index_equality_prefix_with_consumed<'a>(
+    index: &IndexSchema,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    conjuncts: &[&'a Expr],
+) -> (Vec<&'a Expr>, Vec<usize>) {
+    let mut prefix_exprs = Vec::new();
+    let mut consumed = Vec::new();
+    for (key_pos, index_column) in index.columns.iter().enumerate() {
+        let Some((term_pos, expr)) = conjuncts.iter().enumerate().find_map(|(term_pos, term)| {
+            let probe = extract_index_column_equality_expr(term, table, table_alias, index_column)?;
+            index_equality_term_uses_key_collation(term, table, table_alias, index, key_pos)
+                .then_some((term_pos, probe))
+        }) else {
+            break;
+        };
+        prefix_exprs.push(expr);
+        consumed.push(term_pos);
+    }
+    (prefix_exprs, consumed)
+}
+
 fn extract_index_equality_prefix_exprs<'a>(
     index: &IndexSchema,
     table: &TableSchema,
@@ -49570,19 +49595,7 @@ fn extract_index_equality_prefix_exprs<'a>(
 
     let mut conjuncts = Vec::new();
     collect_conjunctive_terms(where_expr, &mut conjuncts);
-
-    let mut prefix_exprs = Vec::new();
-    for (key_pos, index_column) in index.columns.iter().enumerate() {
-        let Some(expr) = conjuncts.iter().find_map(|term| {
-            let probe = extract_index_column_equality_expr(term, table, table_alias, index_column)?;
-            index_equality_term_uses_key_collation(term, table, table_alias, index, key_pos)
-                .then_some(probe)
-        }) else {
-            break;
-        };
-        prefix_exprs.push(expr);
-    }
-    prefix_exprs
+    extract_index_equality_prefix_with_consumed(index, table, table_alias, &conjuncts).0
 }
 
 /// Whether an indexable `column = constant` term compares under key term
@@ -50208,8 +50221,16 @@ fn resolve_order_by_index_plan(
         // `codegen_select_index_ordered_scan` applies), so it pins a key term only when the
         // comparison's own collation, explicit COLLATE included, is the index term's:
         // `k = 'v' COLLATE NOCASE` cannot seek a BINARY index. Later terms stay residual.
-        let prefix_exprs =
-            extract_index_equality_prefix_exprs(index, table, table_alias, where_clause);
+        let mut where_conjuncts = Vec::new();
+        if let Some(where_expr) = where_clause {
+            collect_conjunctive_terms(where_expr, &mut where_conjuncts);
+        }
+        let (prefix_exprs, prefix_consumed) = extract_index_equality_prefix_with_consumed(
+            index,
+            table,
+            table_alias,
+            &where_conjuncts,
+        );
         let equality_prefix_len = prefix_exprs
             .iter()
             .zip(&index.columns)
@@ -50314,22 +50335,20 @@ fn resolve_order_by_index_plan(
         let descending = traversal_descending.unwrap_or(false);
 
         let where_covered_by_prefix = !table.without_rowid
-            && where_clause.is_some_and(|where_expr| {
-                let mut conjuncts = Vec::new();
-                collect_conjunctive_terms(where_expr, &mut conjuncts);
-                let non_partial_count = conjuncts
-                    .iter()
-                    .filter(|term| {
-                        !where_conjunct_is_discharged_by_partial_index(
-                            term,
-                            index,
-                            table,
-                            table_alias,
-                        )
-                    })
-                    .count();
+            && where_clause.is_some_and(|_| {
+                let covered_consumed = &prefix_consumed[..equality_prefix_len];
+                let all_conjuncts_covered =
+                    where_conjuncts.iter().enumerate().all(|(term_pos, term)| {
+                        covered_consumed.contains(&term_pos)
+                            || where_conjunct_is_discharged_by_partial_index(
+                                term,
+                                index,
+                                table,
+                                table_alias,
+                            )
+                    });
                 (equality_prefix_len > 0 || index.where_clause.is_some())
-                    && non_partial_count == equality_prefix_len
+                    && all_conjuncts_covered
                     && (0..equality_prefix_len).all(|key_pos| {
                         let col_name = &index.columns[key_pos];
                         let expr = prefix_exprs[key_pos];
