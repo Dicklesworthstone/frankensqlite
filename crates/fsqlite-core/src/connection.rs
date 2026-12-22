@@ -281096,6 +281096,8 @@ mod autocommit_txn_tests {
                 )
                 .await;
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            PagerBackend::Native(_) => panic!("WAL fault injection needs a page-based pager"),
         }
     }
 
@@ -281208,6 +281210,8 @@ mod autocommit_txn_tests {
                 )
                 .await;
             }
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            PagerBackend::Native(_) => panic!("WAL fault injection needs a page-based pager"),
         }
     }
 
