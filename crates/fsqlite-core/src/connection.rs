@@ -57330,6 +57330,16 @@ impl Connection {
                 {
                     return Ok(rows);
                 }
+                if implicit_aggregate
+                    && !custom_implicit_aggregate
+                    && self.select_subquery_join_aggregate_is_vdbe_candidate(select)
+                    && let Some(rows) = boxed_future(|| {
+                        self.try_execute_subquery_join_aggregate_program(cx, select)
+                    })
+                    .await?
+                {
+                    return Ok(rows);
+                }
                 // Check if this is an expression-only SELECT (no FROM clause).
                 if is_expression_only_select(select) {
                     // Fallback codegen: eagerly rewrite IN subqueries.
@@ -70095,6 +70105,236 @@ impl Connection {
                     }
                 }
         })
+    }
+
+    /// GH#527: whether an implicit aggregate over a JOIN mixing plain base
+    /// table(s) and non-correlated derived-table subquery source(s) can run on
+    /// the streaming VDBE join-aggregate lane by materializing ONLY the
+    /// subquery source(s) into temporary MemDB tables while streaming the base
+    /// table(s) directly from the pager.
+    fn select_subquery_join_aggregate_is_vdbe_candidate(&self, select: &SelectStatement) -> bool {
+        use fsqlite_ast::{FunctionArgs, JoinConstraint, JoinKind};
+
+        let SelectCore::Select {
+            columns,
+            from: Some(from),
+            where_clause,
+            group_by,
+            having,
+            distinct,
+            ..
+        } = &select.body.select
+        else {
+            return false;
+        };
+        if self.time_travel_active.get()
+            || from.joins.is_empty()
+            || !group_by.is_empty()
+            || having.is_some()
+            || *distinct != Distinctness::All
+            || select.with.is_some()
+            || !select.body.compounds.is_empty()
+            || !select.order_by.is_empty()
+            || select.limit.is_some()
+            || has_ordered_aggregate(select)
+            || has_window_functions(select)
+            || has_table_function_source(select)
+            || select_contains_match_operator(select)
+            || select_contains_rewritable_subquery(select)
+            || select_has_correlated_join_subquery(select)
+            || select_contains_any_placeholder(select)
+            || self.has_primary_live_vtab_source(select)
+        {
+            return false;
+        }
+        let vdbe_expr = join_aggregate_condition_is_vdbe_candidate;
+        let is_base_table = |source: &TableOrSubquery| {
+            matches!(source, TableOrSubquery::Table { name, .. }
+                if !self.table_name_is_virtual(&name.name))
+                && !table_or_subquery_in_attached_schema(source)
+        };
+        let is_plain_subquery = |source: &TableOrSubquery| {
+            matches!(source, TableOrSubquery::Subquery { query, .. }
+                if !is_correlated_subquery_in_connection(query, self))
+        };
+        let mut base_count = 0usize;
+        let mut subq_count = 0usize;
+        for source in std::iter::once(&from.source).chain(from.joins.iter().map(|j| &j.table)) {
+            if is_base_table(source) {
+                base_count += 1;
+            } else if is_plain_subquery(source) {
+                subq_count += 1;
+            } else {
+                return false;
+            }
+        }
+        if base_count == 0 || subq_count == 0 {
+            return false;
+        }
+        let joined_by_where = |join: &fsqlite_ast::JoinClause| {
+            join.constraint.is_none()
+                && matches!(join.join_type.kind, JoinKind::Inner | JoinKind::Cross)
+                && where_clause.is_some()
+        };
+        let joined_by_on = |join: &fsqlite_ast::JoinClause| {
+            matches!(join.join_type.kind, JoinKind::Inner | JoinKind::Left)
+                && matches!(&join.constraint, Some(JoinConstraint::On(on)) if vdbe_expr(on))
+        };
+        if from.joins.iter().any(|join| {
+            join.join_type.natural || !(joined_by_on(join) || joined_by_where(join))
+        }) || (from.joins.len() > 1
+            && from.joins[..from.joins.len() - 1]
+                .iter()
+                .any(|join| join.join_type.kind == JoinKind::Left))
+            || where_clause.as_ref().is_some_and(|expr| !vdbe_expr(expr))
+        {
+            return false;
+        }
+        columns.iter().all(|column| {
+            let ResultColumn::Expr {
+                expr: Expr::FunctionCall { name, args, .. },
+                ..
+            } = column
+            else {
+                return false;
+            };
+            self.function_call_is_current_aggregate(name, args)
+                && current_application_function_kind(name, aggregate_args_len_for_lookup(args))
+                    .is_none()
+                && match args {
+                    FunctionArgs::Star => true,
+                    FunctionArgs::List(args) => {
+                        args.iter().all(join_aggregate_arg_is_vdbe_candidate)
+                    }
+                }
+        })
+    }
+
+    /// GH#527: materialize only the derived-table subquery source(s) of a
+    /// qualifying join aggregate into temporary MemDB tables and execute the
+    /// rewritten join through VDBE so large file-backed tables stream directly
+    /// from the pager without materializing rows in RAM.
+    async fn try_execute_subquery_join_aggregate_program(
+        &self,
+        cx: &Cx,
+        select: &SelectStatement,
+    ) -> Result<Option<Vec<Row>>> {
+        let mut materialized = MaterializedTablesCleanupGuard::new(self);
+        let mut rewritten = select.clone();
+        let mut subq_idx = 0usize;
+
+        let mut materialize_slot = |source: &mut TableOrSubquery| -> Option<(String, SelectStatement, Option<String>)> {
+            let TableOrSubquery::Subquery { query, alias } = source else {
+                return None;
+            };
+            let alias_clone = alias.clone();
+            let query_owned = query.as_ref().clone();
+            let mut temp_name = format!("__fsqlite_join_agg_subq_{subq_idx}");
+            {
+                let schema = self.schema.borrow();
+                while schema.iter().any(|t| t.name.eq_ignore_ascii_case(&temp_name)) {
+                    subq_idx += 1;
+                    temp_name = format!("__fsqlite_join_agg_subq_{subq_idx}");
+                }
+            }
+            subq_idx += 1;
+            *source = TableOrSubquery::Table {
+                name: QualifiedName::bare(temp_name.clone()),
+                alias: alias_clone.clone(),
+                index_hint: None,
+                time_travel: None,
+            };
+            Some((temp_name, query_owned, alias_clone))
+        };
+
+        let mut pending = Vec::new();
+        if let SelectCore::Select {
+            from: Some(from), ..
+        } = &mut rewritten.body.select
+        {
+            if let Some(entry) = materialize_slot(&mut from.source) {
+                pending.push(entry);
+            }
+            for join in &mut from.joins {
+                if let Some(entry) = materialize_slot(&mut join.table) {
+                    pending.push(entry);
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(None);
+        }
+
+        for (temp_name, query, _alias) in pending {
+            self.checkpoint_now()?;
+            let col_names = Self::deduplicate_relation_column_names(
+                self.select_result_column_names(&query, &[], &mut Vec::new()),
+            );
+            let metadata_schema = self.schema.borrow().clone();
+            let mut metadata_resolver = CteResultMetadataResolver::new(self, &metadata_schema);
+            let result_metadata = metadata_resolver.resolve_select(&query, None);
+            let stmt = Statement::Select(query);
+            let rows = boxed_future(|| self.execute_statement(&stmt, None)).await?;
+            let width = if col_names.is_empty() {
+                rows.first().map_or(1, |r| r.values().len())
+            } else {
+                col_names.len()
+            };
+            let col_infos: Vec<ColumnInfo> = if col_names.is_empty() {
+                (0..width)
+                    .map(|i| {
+                        materialized_result_column_info(
+                            format!("_c{i}"),
+                            result_metadata.columns.get(i),
+                        )
+                    })
+                    .collect()
+            } else {
+                col_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        materialized_result_column_info(
+                            name.clone(),
+                            result_metadata.columns.get(i),
+                        )
+                    })
+                    .collect()
+            };
+            let root_page = self
+                .allocate_schema_table_root(true, col_infos.len(), false)
+                .await?;
+            self.materialized_temp_root_pages
+                .borrow_mut()
+                .insert(root_page);
+            self.schema.borrow_mut().push(TableSchema {
+                name: temp_name.clone(),
+                root_page,
+                columns: col_infos,
+                indexes: Vec::new(),
+                strict: false,
+                without_rowid: false,
+                without_rowid_pk_conflict: None,
+                without_rowid_pk_terms: Vec::new(),
+                primary_key_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+                check_constraints: Vec::new(),
+            });
+            materialized.record_owned_temp_marker(&temp_name);
+            self.rebuild_schema_indices();
+            materialized.tables.push((temp_name, root_page));
+            if let Some(table) = self.db.borrow_mut().get_table_mut(root_page) {
+                for (i, row) in rows.into_iter().enumerate() {
+                    #[allow(clippy::cast_possible_wrap)]
+                    let rowid = (i + 1) as i64;
+                    table.insert_row(rowid, row.values);
+                }
+            }
+        }
+
+        let _cache_guard = BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true);
+        self.try_execute_join_aggregate_program(cx, &rewritten, None)
+            .await
     }
 
     /// Run an implicit aggregate over a join through VDBE codegen. `None`
@@ -154073,6 +154313,28 @@ fn join_aggregate_arg_is_vdbe_candidate(expr: &Expr) -> bool {
             join_aggregate_arg_is_vdbe_candidate(left)
                 && join_aggregate_arg_is_vdbe_candidate(right)
         }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(join_aggregate_condition_is_vdbe_candidate)
+                && whens.iter().all(|(when_expr, then_expr)| {
+                    join_aggregate_condition_is_vdbe_candidate(when_expr)
+                        && join_aggregate_arg_is_vdbe_candidate(then_expr)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(join_aggregate_arg_is_vdbe_candidate)
+        }
+        Expr::In { .. }
+        | Expr::Between { .. }
+        | Expr::IsNull { .. }
+        | Expr::BinaryOp { .. }
+        | Expr::UnaryOp { .. } => join_aggregate_condition_is_vdbe_candidate(expr),
         _ => !expr_has_any_subquery(expr) && join_expr_is_vdbe_eligible(expr),
     }
 }
@@ -154080,8 +154342,8 @@ fn join_aggregate_arg_is_vdbe_candidate(expr: &Expr) -> bool {
 /// Whether an ON or WHERE expression of an aggregate over a join is one VDBE
 /// codegen may compile: what [`join_expr_is_vdbe_eligible`] accepts, with the
 /// other binary operators the join emitter compiles (`/`, `%`, `||`, `&`,
-/// `|`, `<<`, `>>`) at any depth. `ON u.a = p.k % 2000` then reaches the
-/// lookup planner, which already takes such an expression as a key.
+/// `|`, `<<`, `>>`), `[NOT] IN (list)`, `CASE`, unary `NOT`, and plain scalar
+/// calls at any depth.
 fn join_aggregate_condition_is_vdbe_candidate(expr: &Expr) -> bool {
     match expr {
         Expr::BinaryOp {
@@ -154112,10 +154374,54 @@ fn join_aggregate_condition_is_vdbe_candidate(expr: &Expr) -> bool {
         }
         Expr::IsNull { expr, .. } => join_aggregate_condition_is_vdbe_candidate(expr),
         Expr::UnaryOp {
-            op: fsqlite_ast::UnaryOp::Negate | fsqlite_ast::UnaryOp::BitNot,
+            op: fsqlite_ast::UnaryOp::Negate | fsqlite_ast::UnaryOp::BitNot | fsqlite_ast::UnaryOp::Not,
             expr,
             ..
         } => join_aggregate_condition_is_vdbe_candidate(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            join_aggregate_condition_is_vdbe_candidate(expr)
+                && join_aggregate_condition_is_vdbe_candidate(low)
+                && join_aggregate_condition_is_vdbe_candidate(high)
+        }
+        Expr::In {
+            expr,
+            set: fsqlite_ast::InSet::List(items),
+            ..
+        } => {
+            !matches!(expr.as_ref(), Expr::RowValue(..))
+                && join_aggregate_condition_is_vdbe_candidate(expr)
+                && items.iter().all(|item| {
+                    !matches!(item, Expr::RowValue(..))
+                        && join_aggregate_condition_is_vdbe_candidate(item)
+                })
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(join_aggregate_condition_is_vdbe_candidate)
+                && whens.iter().all(|(when_expr, then_expr)| {
+                    join_aggregate_condition_is_vdbe_candidate(when_expr)
+                        && join_aggregate_condition_is_vdbe_candidate(then_expr)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(join_aggregate_condition_is_vdbe_candidate)
+        }
+        Expr::FunctionCall {
+            args: fsqlite_ast::FunctionArgs::List(args),
+            distinct: false,
+            order_by,
+            filter: None,
+            over: None,
+            ..
+        } if order_by.is_empty() => args.iter().all(join_aggregate_condition_is_vdbe_candidate),
         _ => !expr_has_any_subquery(expr) && join_expr_is_vdbe_eligible(expr),
     }
 }

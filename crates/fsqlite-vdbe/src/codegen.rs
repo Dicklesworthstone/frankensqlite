@@ -15098,13 +15098,110 @@ fn join_aggregate_terms(columns: &[ResultColumn]) -> Option<Vec<JoinAggregateTer
 /// columns of the joined tables and literals under arithmetic or concatenation.
 /// For min/max, a column with a non-BINARY collation is refused, since the
 /// comparison would have to honor it.
+fn join_aggregate_condition_supported(
+    expr: &Expr,
+    tables: &[(&TableSchema, Option<&str>)],
+) -> bool {
+    match expr {
+        Expr::Literal(..)
+        | Expr::BoundOuterValue { .. }
+        | Expr::Placeholder(fsqlite_ast::PlaceholderType::Numbered(_), _) => true,
+        Expr::Column(col_ref, _) => {
+            resolve_join_column_ref(col_ref.table.as_deref(), &col_ref.column, tables).is_ok()
+        }
+        Expr::BinaryOp {
+            left, op, right, ..
+        } => {
+            matches!(
+                op,
+                fsqlite_ast::BinaryOp::Eq
+                    | fsqlite_ast::BinaryOp::Ne
+                    | fsqlite_ast::BinaryOp::Lt
+                    | fsqlite_ast::BinaryOp::Le
+                    | fsqlite_ast::BinaryOp::Gt
+                    | fsqlite_ast::BinaryOp::Ge
+                    | fsqlite_ast::BinaryOp::Add
+                    | fsqlite_ast::BinaryOp::Subtract
+                    | fsqlite_ast::BinaryOp::Multiply
+                    | fsqlite_ast::BinaryOp::Divide
+                    | fsqlite_ast::BinaryOp::Modulo
+                    | fsqlite_ast::BinaryOp::Concat
+                    | fsqlite_ast::BinaryOp::BitAnd
+                    | fsqlite_ast::BinaryOp::BitOr
+                    | fsqlite_ast::BinaryOp::ShiftLeft
+                    | fsqlite_ast::BinaryOp::ShiftRight
+                    | fsqlite_ast::BinaryOp::And
+                    | fsqlite_ast::BinaryOp::Or
+            ) && join_aggregate_condition_supported(left, tables)
+                && join_aggregate_condition_supported(right, tables)
+        }
+        Expr::UnaryOp {
+            op: fsqlite_ast::UnaryOp::Negate | fsqlite_ast::UnaryOp::BitNot | fsqlite_ast::UnaryOp::Not,
+            expr,
+            ..
+        }
+        | Expr::IsNull { expr, .. } => join_aggregate_condition_supported(expr, tables),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            join_aggregate_condition_supported(expr, tables)
+                && join_aggregate_condition_supported(low, tables)
+                && join_aggregate_condition_supported(high, tables)
+        }
+        Expr::In {
+            expr,
+            set: fsqlite_ast::InSet::List(items),
+            ..
+        } => {
+            !matches!(expr.as_ref(), Expr::RowValue(..))
+                && join_aggregate_condition_supported(expr, tables)
+                && items.iter().all(|item| {
+                    !matches!(item, Expr::RowValue(..))
+                        && join_aggregate_condition_supported(item, tables)
+                })
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|op| join_aggregate_condition_supported(op, tables))
+                && whens.iter().all(|(when_expr, then_expr)| {
+                    join_aggregate_condition_supported(when_expr, tables)
+                        && join_aggregate_condition_supported(then_expr, tables)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|el| join_aggregate_condition_supported(el, tables))
+        }
+        Expr::FunctionCall {
+            name,
+            args,
+            distinct: false,
+            order_by,
+            filter: None,
+            over: None,
+            ..
+        } if order_by.is_empty() => join_scalar_call_args(name, args).is_some_and(|args| {
+            args.iter()
+                .all(|arg| join_aggregate_condition_supported(arg, tables))
+        }),
+        _ => false,
+    }
+}
+
 fn join_aggregate_arg_supported(
     expr: &Expr,
     tables: &[(&TableSchema, Option<&str>)],
     min_or_max: bool,
 ) -> bool {
     match expr {
-        Expr::Literal(..) => true,
+        Expr::Literal(..)
+        | Expr::BoundOuterValue { .. }
+        | Expr::Placeholder(fsqlite_ast::PlaceholderType::Numbered(_), _) => true,
         Expr::Column(col_ref, _) => {
             resolve_join_column(col_ref.table.as_deref(), &col_ref.column, tables).is_ok_and(
                 |(cursor, col_idx)| {
@@ -15119,7 +15216,7 @@ fn join_aggregate_arg_supported(
         Expr::BinaryOp {
             left, op, right, ..
         } => {
-            matches!(
+            if matches!(
                 op,
                 fsqlite_ast::BinaryOp::Add
                     | fsqlite_ast::BinaryOp::Subtract
@@ -15127,14 +15224,45 @@ fn join_aggregate_arg_supported(
                     | fsqlite_ast::BinaryOp::Divide
                     | fsqlite_ast::BinaryOp::Modulo
                     | fsqlite_ast::BinaryOp::Concat
-            ) && join_aggregate_arg_supported(left, tables, min_or_max)
-                && join_aggregate_arg_supported(right, tables, min_or_max)
+            ) {
+                join_aggregate_arg_supported(left, tables, min_or_max)
+                    && join_aggregate_arg_supported(right, tables, min_or_max)
+            } else {
+                join_aggregate_condition_supported(expr, tables)
+            }
         }
         Expr::UnaryOp {
             op: fsqlite_ast::UnaryOp::Negate,
             expr,
             ..
         } => join_aggregate_arg_supported(expr, tables, min_or_max),
+        Expr::UnaryOp {
+            op: fsqlite_ast::UnaryOp::BitNot | fsqlite_ast::UnaryOp::Not,
+            ..
+        }
+        | Expr::IsNull { .. }
+        | Expr::Between { .. }
+        | Expr::In {
+            set: fsqlite_ast::InSet::List(_),
+            ..
+        } => join_aggregate_condition_supported(expr, tables),
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|op| join_aggregate_condition_supported(op, tables))
+                && whens.iter().all(|(when_expr, then_expr)| {
+                    join_aggregate_condition_supported(when_expr, tables)
+                        && join_aggregate_arg_supported(then_expr, tables, min_or_max)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|el| join_aggregate_arg_supported(el, tables, min_or_max))
+        }
         Expr::FunctionCall {
             name,
             args,
@@ -17103,6 +17231,33 @@ fn collect_outer_index_reads_in_expr(
             collect_outer_index_reads_in_expr(inner, tables, index, needed_cols)
                 && collect_outer_index_reads_in_expr(low, tables, index, needed_cols)
                 && collect_outer_index_reads_in_expr(high, tables, index, needed_cols)
+        }
+        Expr::In {
+            expr: inner,
+            set: fsqlite_ast::InSet::List(items),
+            ..
+        } => {
+            collect_outer_index_reads_in_expr(inner, tables, index, needed_cols)
+                && items
+                    .iter()
+                    .all(|item| collect_outer_index_reads_in_expr(item, tables, index, needed_cols))
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|op| collect_outer_index_reads_in_expr(op, tables, index, needed_cols))
+                && whens.iter().all(|(when_expr, then_expr)| {
+                    collect_outer_index_reads_in_expr(when_expr, tables, index, needed_cols)
+                        && collect_outer_index_reads_in_expr(then_expr, tables, index, needed_cols)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|el| collect_outer_index_reads_in_expr(el, tables, index, needed_cols))
         }
         Expr::FunctionCall {
             args,
@@ -21052,6 +21207,125 @@ fn emit_join_expr(
             let comparisons = between_as_comparisons(operand, low, high, *not, *span);
             emit_join_expr(b, &comparisons, target, tables, _ctx, outer_row)
         }
+        // GH#527: `[NOT] IN (v1, v2, ...)` in JOIN codegen with exact SQLite
+        // three-valued NULL, affinity, and collation semantics.
+        Expr::In {
+            expr: operand,
+            set: fsqlite_ast::InSet::List(values),
+            not,
+            ..
+        } => {
+            if values.is_empty() {
+                b.emit_op(Opcode::Integer, i32::from(*not), target, 0, P4::None, 0);
+                return Ok(());
+            }
+            if matches!(operand.as_ref(), Expr::RowValue(..))
+                || values.iter().any(|v| matches!(v, Expr::RowValue(..)))
+            {
+                return Err(CodegenError::Unsupported(
+                    "row-value IN list in JOIN codegen".to_owned(),
+                ));
+            }
+            let r_operand = b.alloc_regs(1);
+            emit_join_expr(b, operand, r_operand, tables, _ctx, outer_row)?;
+            let in_collation = if singleton_in_compares_as_equality(values) {
+                join_comparison_collation_name(operand, &values[0], tables)
+            } else {
+                extract_collation(operand).or_else(|| join_declared_collation(operand, tables))
+            };
+            let collation_p4 = in_collation.map_or(P4::None, |c| P4::Collation(c.to_owned()));
+            let in_aff = combine_comparison_affinity(join_expr_affinity(operand, tables), b'A');
+            let null_label = b.emit_label();
+            let true_label = b.emit_label();
+            let done_label = b.emit_label();
+            b.emit_jump_to_label(Opcode::IsNull, r_operand, 0, null_label, P4::None, 0);
+            let r_saw_null = b.alloc_regs(1);
+            b.emit_op(Opcode::Integer, 0, r_saw_null, 0, P4::None, 0);
+            let r_val = b.alloc_regs(1);
+            for val_expr in values {
+                emit_join_expr(b, val_expr, r_val, tables, _ctx, outer_row)?;
+                b.emit_jump_to_label(
+                    Opcode::Eq,
+                    r_val,
+                    r_operand,
+                    true_label,
+                    collation_p4.clone(),
+                    in_aff,
+                );
+                let next_val = b.emit_label();
+                let set_flag = b.emit_label();
+                b.emit_jump_to_label(Opcode::IsNull, r_val, 0, set_flag, P4::None, 0);
+                b.emit_jump_to_label(Opcode::Goto, 0, 0, next_val, P4::None, 0);
+                b.resolve_label(set_flag);
+                b.emit_op(Opcode::Integer, 1, r_saw_null, 0, P4::None, 0);
+                b.resolve_label(next_val);
+            }
+            b.emit_jump_to_label(Opcode::If, r_saw_null, 0, null_label, P4::None, 0);
+            b.emit_op(Opcode::Integer, i32::from(*not), target, 0, P4::None, 0);
+            b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+            b.resolve_label(null_label);
+            b.emit_op(Opcode::Null, 0, target, 0, P4::None, 0);
+            b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+            b.resolve_label(true_label);
+            b.emit_op(Opcode::Integer, i32::from(!*not), target, 0, P4::None, 0);
+            b.resolve_label(done_label);
+            Ok(())
+        }
+        // GH#527: simple and searched `CASE WHEN ... THEN ... ELSE ... END` in
+        // JOIN codegen with short-circuiting searched WHEN evaluation.
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            let done_label = b.emit_label();
+            let r_operand = if let Some(op_expr) = operand.as_deref() {
+                let r = b.alloc_regs(1);
+                emit_join_expr(b, op_expr, r, tables, _ctx, outer_row)?;
+                Some(r)
+            } else {
+                None
+            };
+            for (when_expr, then_expr) in whens {
+                let next_when = b.emit_label();
+                if let Some(r_op) = r_operand {
+                    let r_when = b.alloc_regs(1);
+                    emit_join_expr(b, when_expr, r_when, tables, _ctx, outer_row)?;
+                    b.emit_jump_to_label(Opcode::IsNull, r_op, 0, next_when, P4::None, 0);
+                    b.emit_jump_to_label(Opcode::IsNull, r_when, 0, next_when, P4::None, 0);
+                    let cmp_aff = operand
+                        .as_deref()
+                        .map_or(0, |op_expr| join_comparison_affinity_p5(op_expr, when_expr, tables));
+                    let comparison_collation = operand
+                        .as_deref()
+                        .and_then(|op_expr| {
+                            join_comparison_collation_name(op_expr, when_expr, tables)
+                        })
+                        .map_or(P4::None, |c| P4::Collation(c.to_owned()));
+                    b.emit_jump_to_label(
+                        Opcode::Ne,
+                        r_when,
+                        r_op,
+                        next_when,
+                        comparison_collation,
+                        cmp_aff,
+                    );
+                } else {
+                    emit_join_truth_condition(b, when_expr, target, next_when, tables, _ctx, outer_row)?;
+                }
+                emit_join_expr(b, then_expr, target, tables, _ctx, outer_row)?;
+                b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+                b.resolve_label(next_when);
+            }
+            if let Some(el) = else_expr.as_deref() {
+                emit_join_expr(b, el, target, tables, _ctx, outer_row)?;
+            } else {
+                b.emit_op(Opcode::Null, 0, target, 0, P4::None, 0);
+            }
+            b.resolve_label(done_label);
+            Ok(())
+        }
         // A plain scalar call: its arguments, then one PureFunc, as the
         // single-table emitter compiles it. Reached only for an aggregate
         // argument that `join_aggregate_arg_supported` admitted.
@@ -21116,6 +21390,48 @@ fn emit_join_expr(
         _ => Err(CodegenError::Unsupported(format!(
             "expression {expr:?} in JOIN codegen"
         ))),
+    }
+}
+
+fn emit_join_truth_condition(
+    b: &mut ProgramBuilder,
+    cond: &Expr,
+    scratch: i32,
+    false_label: crate::Label,
+    tables: &[(&TableSchema, Option<&str>)],
+    ctx: &CodegenContext,
+    outer_row: Option<RegisterRow>,
+) -> Result<(), CodegenError> {
+    match cond {
+        Expr::BinaryOp {
+            left,
+            op: fsqlite_ast::BinaryOp::And,
+            right,
+            ..
+        } => {
+            emit_join_truth_condition(b, left, scratch, false_label, tables, ctx, outer_row)?;
+            emit_join_truth_condition(b, right, scratch, false_label, tables, ctx, outer_row)
+        }
+        Expr::BinaryOp {
+            left,
+            op: fsqlite_ast::BinaryOp::Or,
+            right,
+            ..
+        } => {
+            let left_false = b.emit_label();
+            let pass = b.emit_label();
+            emit_join_truth_condition(b, left, scratch, left_false, tables, ctx, outer_row)?;
+            b.emit_jump_to_label(Opcode::Goto, 0, 0, pass, P4::None, 0);
+            b.resolve_label(left_false);
+            emit_join_truth_condition(b, right, scratch, false_label, tables, ctx, outer_row)?;
+            b.resolve_label(pass);
+            Ok(())
+        }
+        _ => {
+            emit_join_expr(b, cond, scratch, tables, ctx, outer_row)?;
+            b.emit_jump_to_label(Opcode::IfNot, scratch, 1, false_label, P4::None, 0);
+            Ok(())
+        }
     }
 }
 
