@@ -72157,6 +72157,10 @@ impl Connection {
         };
 
         let sum_column_index = select_table_column_index(table, table_label, sum_arg)?;
+        // The rows it adds up hold NULL for a VIRTUAL column.
+        if table.columns.get(sum_column_index)?.is_virtual_generated() {
+            return None;
+        }
         self.remember_retained_autocommit_count_sum_interest(
             table.root_page,
             sum_column_index,

@@ -10430,7 +10430,9 @@ fn simple_group_by_rowid_bucket_sum_plan(
                 else {
                     return None;
                 };
-                if sum_out_idx.replace(out_idx).is_some() {
+                if table.columns[idx].is_virtual_generated()
+                    || sum_out_idx.replace(out_idx).is_some()
+                {
                     return None;
                 }
                 sum_col_idx = Some(idx);
@@ -10496,7 +10498,11 @@ fn simple_count_star_plus_sum_plan(
         {
             match resolve_column_ref(arg_expr, table, table_alias) {
                 Some(SortKeySource::Column(idx)) => {
-                    if sum_out_idx.replace(out_idx).is_some() {
+                    // The scan reads the record, which has no value for a
+                    // VIRTUAL column.
+                    if table.columns[idx].is_virtual_generated()
+                        || sum_out_idx.replace(out_idx).is_some()
+                    {
                         return None;
                     }
                     sum_col_idx = Some(idx);

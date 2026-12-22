@@ -155,5 +155,29 @@ fn hx3zu_virtual_generated_column_groupby_and_aggregate() {
             "SELECT k, sum(n) FROM t GROUP BY k HAVING sum(n) > 3 ORDER BY k",
         )
         .await;
+
+        // (7) Exactly count(*) and sum() of a VIRTUAL column: two shortcuts of
+        // their own add up the stored records and answered NULL. Twice, because
+        // the first run leaves a running total behind for the next.
+        for sql in [
+            "SELECT count(*), sum(n) FROM t",
+            "SELECT count(*), sum(n) FROM t",
+            "SELECT sum(n), count(*) FROM t",
+            "SELECT * FROM (SELECT count(*) AS c, sum(n) AS s FROM t)",
+            "WITH x AS (SELECT count(*) AS c, sum(n) AS s FROM t) SELECT s, c FROM x",
+            "SELECT count(*), sum(n) FROM t UNION ALL SELECT count(*), sum(rowid) FROM t",
+            "SELECT rowid / 3, sum(n) FROM t GROUP BY rowid / 3 ORDER BY 1",
+        ] {
+            assert_agree(&fconn, &rconn, sql).await;
+            for change in [
+                "INSERT INTO t(a) VALUES ('{\"k\":\"date\",\"n\":20}')",
+                "UPDATE t SET a = '{\"k\":\"date\",\"n\":21}' WHERE rowid = 2",
+                "DELETE FROM t WHERE rowid = 4",
+            ] {
+                fconn.execute(change).await.expect("franken change");
+                rconn.execute_batch(change).expect("rusqlite change");
+                assert_agree(&fconn, &rconn, sql).await;
+            }
+        }
     });
 }
