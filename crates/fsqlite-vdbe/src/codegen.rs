@@ -44042,14 +44042,45 @@ fn map_insert_select_row_to_table_order(
     Ok(table_regs)
 }
 
+/// `SorterOpen`'s P4 for records that begin with the primary key: the order of
+/// the table itself, in which stock applies the second pass of an UPDATE or
+/// DELETE. `sequenced` records carry an ascending sequence number after it.
+fn without_rowid_pk_sort_order(
+    table: &TableSchema,
+    pk_indices: &[usize],
+    sequenced: bool,
+) -> P4 {
+    let mut orders = String::with_capacity(pk_indices.len() + 1);
+    let mut collations = Vec::with_capacity(pk_indices.len() + 1);
+    for (slot, &column) in pk_indices.iter().enumerate() {
+        let descending = matches!(
+            table.without_rowid_pk_terms.get(slot),
+            Some((_, SortDirection::Desc))
+        );
+        orders.push(if descending { '-' } else { '+' });
+        collations.push(
+            table
+                .without_rowid_pk_collation(slot, column)
+                .unwrap_or_default(),
+        );
+    }
+    if sequenced {
+        orders.push('+');
+        collations.push("");
+    }
+    P4::Str(format!("{orders}|{}", collations.join(",")))
+}
+
 /// Emit pass 1 of a WITHOUT ROWID UPDATE/DELETE: scan the table, apply the WHERE
-/// filter, and collect each matching row's full record into a sorter (so the
+/// filter, and collect each matching row's primary key into a sorter (so the
 /// table b-tree is not mutated mid-scan). Returns the sorter cursor id.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+#[allow(clippy::too_many_arguments)]
 fn emit_without_rowid_collect_matches(
     b: &mut ProgramBuilder,
     table: &TableSchema,
     table_cursor: i32,
+    pk_indices: &[usize],
     schema: &[TableSchema],
     where_clause: Option<&Expr>,
     table_alias: Option<&str>,
@@ -44059,14 +44090,14 @@ fn emit_without_rowid_collect_matches(
     // emitted *after* this collect pass (bd-q3hu3).
     where_placeholder_base: u32,
 ) -> i32 {
-    let n_cols = table.columns.len();
+    let n_pk = pk_indices.len();
     let sorter_cursor = table.indexes.len() as i32 + 1;
     b.emit_op(
         Opcode::SorterOpen,
         sorter_cursor,
-        n_cols as i32,
+        n_pk as i32,
         0,
-        P4::Str("+".repeat(n_cols)),
+        without_rowid_pk_sort_order(table, pk_indices, false),
         0,
     );
 
@@ -44087,13 +44118,13 @@ fn emit_without_rowid_collect_matches(
             skip_label,
         );
     }
-    let row_regs = b.alloc_regs(n_cols as i32);
-    for i in 0..n_cols {
+    let pk_regs = b.alloc_regs(n_pk as i32);
+    for (j, &pk_col) in pk_indices.iter().enumerate() {
         b.emit_op(
             Opcode::Column,
             table_cursor,
-            i as i32,
-            row_regs + i as i32,
+            pk_col as i32,
+            pk_regs + j as i32,
             P4::None,
             0,
         );
@@ -44101,8 +44132,8 @@ fn emit_without_rowid_collect_matches(
     let rec_reg = b.alloc_reg();
     b.emit_op(
         Opcode::MakeRecord,
-        row_regs,
-        n_cols as i32,
+        pk_regs,
+        n_pk as i32,
         rec_reg,
         P4::None,
         0,
@@ -44120,6 +44151,64 @@ fn emit_without_rowid_collect_matches(
     b.resolve_label(scan_done);
 
     sorter_cursor
+}
+
+/// Emit the start of pass 2 for the match under `sorter_cursor`, whose record
+/// begins with the primary key: move `table_cursor` to that row, or jump to
+/// `gone` when it is no longer there. Returns the registers of the key and of
+/// the record made from it.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn emit_without_rowid_seek_match(
+    b: &mut ProgramBuilder,
+    table_cursor: i32,
+    sorter_cursor: i32,
+    n_pk: usize,
+    gone: Label,
+) -> (i32, i32) {
+    let pk_regs = b.alloc_regs(n_pk as i32);
+    for j in 0..n_pk as i32 {
+        b.emit_op(
+            Opcode::Column,
+            sorter_cursor,
+            j,
+            pk_regs + j,
+            P4::None,
+            0,
+        );
+    }
+    let pk_rec = b.alloc_reg();
+    b.emit_op(
+        Opcode::MakeRecord,
+        pk_regs,
+        n_pk as i32,
+        pk_rec,
+        P4::None,
+        0,
+    );
+    b.emit_jump_to_label(
+        Opcode::NoConflict,
+        table_cursor,
+        pk_rec,
+        gone,
+        P4::None,
+        0,
+    );
+    (pk_regs, pk_rec)
+}
+
+/// Read the row under `table_cursor` into `n_cols` new registers.
+///
+/// Pass 2 reads each row as it is when its turn comes, as stock does: with OR
+/// REPLACE, an earlier row of the same statement may have taken its key.
+/// Rewriting it from what pass 1 saw brought the replaced values back and left
+/// the index entries of the newer ones behind (bd-wrrep).
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn emit_without_rowid_read_row(b: &mut ProgramBuilder, table_cursor: i32, n_cols: usize) -> i32 {
+    let row_regs = b.alloc_regs(n_cols as i32);
+    for i in 0..n_cols as i32 {
+        b.emit_op(Opcode::Column, table_cursor, i, row_regs + i, P4::None, 0);
+    }
+    row_regs
 }
 
 /// Code generation for DELETE from a WITHOUT ROWID table.
@@ -44156,6 +44245,7 @@ fn codegen_delete_without_rowid(
         b,
         table,
         table_cursor,
+        &pk_indices,
         schema,
         stmt.where_clause.as_ref(),
         stmt.table.alias.as_deref(),
@@ -44182,50 +44272,13 @@ fn codegen_delete_without_rowid(
         P4::None,
         0,
     );
-    let row_regs = b.alloc_regs(n_cols as i32);
-    for i in 0..n_cols {
-        b.emit_op(
-            Opcode::Column,
-            sorter_cursor,
-            i as i32,
-            row_regs + i as i32,
-            P4::None,
-            0,
-        );
-    }
-    let pk_probe_regs = b.alloc_regs(n_pk as i32);
-    for (j, &pk_col) in pk_indices.iter().enumerate() {
-        b.emit_op(
-            Opcode::Copy,
-            row_regs + pk_col as i32,
-            pk_probe_regs + j as i32,
-            0,
-            P4::None,
-            0,
-        );
-    }
-    let pk_probe_rec = b.alloc_reg();
-    b.emit_op(
-        Opcode::MakeRecord,
-        pk_probe_regs,
-        n_pk as i32,
-        pk_probe_rec,
-        P4::None,
-        0,
-    );
     let not_found = b.emit_label();
-    b.emit_jump_to_label(
-        Opcode::NoConflict,
-        table_cursor,
-        pk_probe_rec,
-        not_found,
-        P4::None,
-        0,
-    );
+    emit_without_rowid_seek_match(b, table_cursor, sorter_cursor, n_pk, not_found);
+    let row_regs = emit_without_rowid_read_row(b, table_cursor, n_cols);
     emit_without_rowid_index_deletes(b, table, table_cursor, Some(row_regs), &pk_indices);
     b.emit_op(Opcode::IdxDelete, table_cursor, 0, 0, P4::None, 1);
-    // RETURNING: emit the deleted row image (row_regs holds the OLD values read
-    // from the sorter). Only reached when the row was actually found+deleted.
+    // RETURNING: emit the deleted row image (row_regs holds the OLD values).
+    // Only reached when the row was actually found+deleted.
     if !stmt.returning.is_empty() {
         emit_returning_from_regs(
             b,
@@ -44307,6 +44360,7 @@ fn codegen_update_without_rowid(
         b,
         table,
         table_cursor,
+        &pk_indices,
         schema,
         stmt.where_clause.as_ref(),
         stmt.table.alias.as_deref(),
@@ -44336,48 +44390,10 @@ fn codegen_update_without_rowid(
         P4::None,
         0,
     );
-    let col_regs = b.alloc_regs(n_cols as i32);
-    for i in 0..n_cols {
-        b.emit_op(
-            Opcode::Column,
-            sorter_cursor,
-            i as i32,
-            col_regs + i as i32,
-            P4::None,
-            0,
-        );
-    }
-
-    // Re-seek the OLD row by primary key (positions the table cursor).
-    let pk_probe_regs = b.alloc_regs(n_pk as i32);
-    for (j, &pk_col) in pk_indices.iter().enumerate() {
-        b.emit_op(
-            Opcode::Copy,
-            col_regs + pk_col as i32,
-            pk_probe_regs + j as i32,
-            0,
-            P4::None,
-            0,
-        );
-    }
-    let pk_probe_rec = b.alloc_reg();
-    b.emit_op(
-        Opcode::MakeRecord,
-        pk_probe_regs,
-        n_pk as i32,
-        pk_probe_rec,
-        P4::None,
-        0,
-    );
     let row_done = b.emit_label();
-    b.emit_jump_to_label(
-        Opcode::NoConflict,
-        table_cursor,
-        pk_probe_rec,
-        row_done,
-        P4::None,
-        0,
-    );
+    let (pk_probe_regs, _) =
+        emit_without_rowid_seek_match(b, table_cursor, sorter_cursor, n_pk, row_done);
+    let col_regs = emit_without_rowid_read_row(b, table_cursor, n_cols);
 
     // bd-yuj70: preserve the OLD image before the assignments overwrite
     // `col_regs`. The OLD secondary-index keys are derived from it *after* the
@@ -44661,18 +44677,18 @@ fn codegen_update_from_without_rowid(
         );
     }
 
-    // Sorter holds [OLD image (n_cols) || seq || NEW image (n_cols)]. `seq`
+    // Sorter holds [primary key (n_pk) || seq || NEW image (n_cols)]. `seq`
     // counts down per match, so a target row's matches sort newest first and
-    // pass 2 applies only the first of each OLD-key run: each target row is
+    // pass 2 applies only the first of each key's run: each target row is
     // rewritten (and counted) once, with the last matching FROM row winning,
-    // as in SQLite (bd-b5j26). Re-applying a stale OLD image corrupted the
-    // secondary indexes.
+    // as in SQLite (bd-b5j26).
+    let stash_width = n_pk + 1 + n_cols;
     b.emit_op(
         Opcode::SorterOpen,
         sorter_cursor,
-        (2 * n_cols + 1) as i32,
+        (n_pk + 1) as i32,
         0,
-        P4::Str("+".repeat(2 * n_cols + 1)),
+        without_rowid_pk_sort_order(table, &pk_indices, true),
         0,
     );
     let seq_reg = b.alloc_reg();
@@ -44741,32 +44757,26 @@ fn codegen_update_from_without_rowid(
         }
     }
 
-    // Match: build the OLD image, seed the NEW image from it, apply the
-    // assignments (RHS resolves target cols via the cursor and FROM cols via the
-    // secondaries), and stash [OLD || seq || NEW] into the sorter. Generated
-    // columns and constraints belong to the rewrite pass: only the selected
-    // match is applied, and FAIL must retain earlier successful rewrites.
-    let row_regs = b.alloc_regs((2 * n_cols + 1) as i32);
-    let old_regs = row_regs;
-    let seq_slot = row_regs + n_cols as i32;
+    // Match: seed the NEW image from the target row, apply the assignments (RHS
+    // resolves target cols via the cursor and FROM cols via the secondaries),
+    // and stash [primary key || seq || NEW] into the sorter. Generated columns
+    // and constraints belong to the rewrite pass: only the selected match is
+    // applied, and FAIL must retain earlier successful rewrites.
+    let row_regs = b.alloc_regs(stash_width as i32);
+    let seq_slot = row_regs + n_pk as i32;
     let new_regs = seq_slot + 1;
-    for i in 0..n_cols {
+    for (j, &pk_col) in pk_indices.iter().enumerate() {
         b.emit_op(
             Opcode::Column,
             target_cursor,
-            i as i32,
-            old_regs + i as i32,
+            pk_col as i32,
+            row_regs + j as i32,
             P4::None,
             0,
         );
-        b.emit_op(
-            Opcode::Copy,
-            old_regs + i as i32,
-            new_regs + i as i32,
-            0,
-            P4::None,
-            0,
-        );
+    }
+    for i in 0..n_cols as i32 {
+        b.emit_op(Opcode::Column, target_cursor, i, new_regs + i, P4::None, 0);
     }
     b.set_next_anon_placeholder(1);
     emit_update_assignments(b, &stmt.assignments, table, new_regs, None, &scan)?;
@@ -44776,7 +44786,7 @@ fn codegen_update_from_without_rowid(
     b.emit_op(
         Opcode::MakeRecord,
         row_regs,
-        (2 * n_cols + 1) as i32,
+        stash_width as i32,
         stash_rec,
         P4::None,
         0,
@@ -44827,51 +44837,9 @@ fn codegen_update_from_without_rowid(
         P4::None,
         0,
     );
-    let old_img = b.alloc_regs(n_cols as i32);
-    let new_img = b.alloc_regs(n_cols as i32);
-    for i in 0..n_cols {
-        b.emit_op(
-            Opcode::Column,
-            sorter_cursor,
-            i as i32,
-            old_img + i as i32,
-            P4::None,
-            0,
-        );
-    }
-    for i in 0..n_cols {
-        b.emit_op(
-            Opcode::Column,
-            sorter_cursor,
-            (n_cols + 1 + i) as i32,
-            new_img + i as i32,
-            P4::None,
-            0,
-        );
-    }
-
-    // Re-seek the OLD row by primary key; NoConflict skips if it is gone.
-    let pk_probe_regs = b.alloc_regs(n_pk as i32);
-    for (j, &pk_col) in pk_indices.iter().enumerate() {
-        b.emit_op(
-            Opcode::Copy,
-            old_img + pk_col as i32,
-            pk_probe_regs + j as i32,
-            0,
-            P4::None,
-            0,
-        );
-    }
-    let pk_probe_rec = b.alloc_reg();
-    b.emit_op(
-        Opcode::MakeRecord,
-        pk_probe_regs,
-        n_pk as i32,
-        pk_probe_rec,
-        P4::None,
-        0,
-    );
     let row_done = b.emit_label();
+    let (pk_probe_regs, pk_probe_rec) =
+        emit_without_rowid_seek_match(b, target_cursor, sorter_cursor, n_pk, row_done);
     // Only the newest match of each target row applies (see the stash layout).
     // Copy materializes the probe record into a plain register for the
     // byte-wise comparison with the previous row's key.
@@ -44879,14 +44847,32 @@ fn codegen_update_from_without_rowid(
     b.emit_op(Opcode::Copy, pk_probe_rec, cur_pk_rec, 0, P4::None, 0);
     b.emit_jump_to_label(Opcode::Eq, prev_pk_rec, cur_pk_rec, row_done, P4::None, 0);
     b.emit_op(Opcode::Copy, cur_pk_rec, prev_pk_rec, 0, P4::None, 0);
-    b.emit_jump_to_label(
-        Opcode::NoConflict,
-        target_cursor,
-        pk_probe_rec,
-        row_done,
-        P4::None,
-        0,
-    );
+
+    // The join decided what SET assigns; every other column keeps the value
+    // the row has now.
+    let old_img = emit_without_rowid_read_row(b, target_cursor, n_cols);
+    let mut assigned = vec![false; n_cols];
+    for assignment in &stmt.assignments {
+        let names = match &assignment.target {
+            AssignmentTarget::Column(name) => std::slice::from_ref(name),
+            AssignmentTarget::ColumnList(names) => names.as_slice(),
+        };
+        for name in names {
+            if let UpdateTarget::Column(column) = resolve_update_target(table, name)? {
+                assigned[column] = true;
+            }
+        }
+    }
+    let new_img = b.alloc_regs(n_cols as i32);
+    for (i, &assigned) in assigned.iter().enumerate() {
+        let i = i as i32;
+        if assigned {
+            let stashed = n_pk as i32 + 1 + i;
+            b.emit_op(Opcode::Column, sorter_cursor, stashed, new_img + i, P4::None, 0);
+        } else {
+            b.emit_op(Opcode::Copy, old_img + i, new_img + i, 0, P4::None, 0);
+        }
+    }
 
     // Validate the selected NEW image only after re-seeking its OLD row.
     // Checking while collecting the join rejects discarded matches and makes

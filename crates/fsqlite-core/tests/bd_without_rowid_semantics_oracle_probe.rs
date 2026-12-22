@@ -223,3 +223,120 @@ fn without_rowid_semantics_match_rusqlite_oracle() {
         );
     });
 }
+
+/// bd-wrrep: an UPDATE of a WITHOUT ROWID table picks its rows by key first and
+/// changes them one at a time. A change can remove or alter a row that is still
+/// to come, by REPLACE or by a trigger, so each row must be read when its turn
+/// comes. It was written back as it had been when it was picked: the wrong row
+/// survived `UPDATE OR REPLACE w SET f = 3`, and a secondary index kept entries
+/// of rows that were gone.
+#[test]
+fn updates_read_each_row_when_its_turn_comes() {
+    const TABLES: &[&str] = &[
+        "CREATE TABLE w(f INTEGER, g TEXT, v, u INTEGER, PRIMARY KEY(f, g)) WITHOUT ROWID",
+        "CREATE TABLE w(v, u INTEGER, g TEXT COLLATE NOCASE, f INTEGER, \
+         PRIMARY KEY(g, f DESC)) WITHOUT ROWID",
+        "CREATE TABLE w(f INTEGER, g TEXT, v, u INTEGER UNIQUE, PRIMARY KEY(f, g)) WITHOUT ROWID",
+        // The same statements on an ordinary table.
+        "CREATE TABLE w(f INTEGER, g TEXT, v, u INTEGER, PRIMARY KEY(f, g))",
+    ];
+    const TRIGGERS: &[&str] = &[
+        "CREATE TABLE log(m)",
+        "CREATE TRIGGER wu AFTER UPDATE ON w BEGIN INSERT INTO log \
+         VALUES (old.f || old.v || '>' || new.f || new.v || new.u); END",
+        // Changes a row that the statement has yet to reach.
+        "CREATE TRIGGER wn AFTER UPDATE OF f ON w WHEN new.v = 'a' BEGIN \
+         UPDATE w SET v = 'changed' WHERE v = 'e'; DELETE FROM w WHERE v = 'c'; END",
+    ];
+    const STATEMENTS: &[&str] = &[
+        "UPDATE OR REPLACE w SET f = 3",
+        "UPDATE OR REPLACE w SET f = 3 WHERE v <> 'a'",
+        "UPDATE OR REPLACE w SET f = 0, v = v || '!'",
+        "UPDATE OR REPLACE w SET f = f + 1",
+        "UPDATE OR REPLACE w SET f = f - 1 RETURNING f, v",
+        "UPDATE OR REPLACE w SET u = 30, v = v || '!'",
+        "UPDATE OR REPLACE w SET u = u + 10",
+        "UPDATE OR REPLACE w SET f = 3, u = 20",
+        "UPDATE OR REPLACE w SET g = 'B'",
+        "UPDATE OR REPLACE w SET f = s.k FROM (SELECT 3 AS k) AS s",
+        "UPDATE OR REPLACE w SET u = s.k, v = v || k FROM (SELECT 30 AS k) AS s",
+        "UPDATE OR IGNORE w SET f = f + 1",
+        "UPDATE w SET f = f + 10",
+        "DELETE FROM w WHERE f >= 2",
+    ];
+    const LOOK: &[&str] = &[
+        "SELECT changes()",
+        "SELECT f, g, v, u FROM w ORDER BY f, g",
+        "SELECT u, v FROM w INDEXED BY by_u WHERE u >= 0 ORDER BY u, v",
+        "SELECT count(*) FROM w",
+        "PRAGMA integrity_check",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let mut diffs = Vec::new();
+        for table in TABLES {
+            for triggers in [&[][..], TRIGGERS] {
+                for prepared in [false, true] {
+                    for sql in STATEMENTS {
+                        let f = Connection::open(":memory:").await.unwrap();
+                        let r = rusqlite::Connection::open_in_memory().unwrap();
+                        let rows = "INSERT INTO w(f, g, v, u) VALUES (0,'a','a',10), \
+                                    (2,'a','b',20), (3,'a','c',30), (3,'b','d',40), (4,'b','e',50)";
+                        for step in [*table, "CREATE INDEX by_u ON w(u)", rows]
+                            .iter()
+                            .chain(triggers)
+                        {
+                            f.execute(step).await.expect(step);
+                            r.execute(step, []).expect(step);
+                        }
+                        let returning = sql.contains("RETURNING");
+                        let done = match (prepared, returning) {
+                            (false, false) => f.execute(sql).await.map(|_| Vec::new()),
+                            (false, true) => f.query(sql).await,
+                            (true, _) => {
+                                let statement = f.prepare(sql).await.expect(sql);
+                                if returning {
+                                    statement.query().await
+                                } else {
+                                    statement.execute().await.map(|_| Vec::new())
+                                }
+                            }
+                        };
+                        let expected = if returning {
+                            Ok(rq(&r, sql))
+                        } else {
+                            r.execute(sql, []).map(|_| Vec::new())
+                        };
+                        let label = format!("{table}\n   triggers={} `{sql}`", !triggers.is_empty());
+                        if done.is_ok() != expected.is_ok() {
+                            diffs.push(format!("{label}: {done:?} stock {expected:?}"));
+                        } else if let (Ok(done), Ok(mut expected)) = (done, expected) {
+                            let mut done: Vec<Vec<String>> = done
+                                .iter()
+                                .map(|row| row.values().iter().map(tag_f).collect())
+                                .collect();
+                            done.sort();
+                            expected.sort();
+                            if done != expected {
+                                diffs.push(format!("{label}: returned {done:?} stock {expected:?}"));
+                            }
+                        }
+                        let log = (!triggers.is_empty()).then_some("SELECT m FROM log ORDER BY m");
+                        for look in LOOK.iter().copied().chain(log) {
+                            let (ours, stock) = (fq(&f, look).await, rq(&r, look));
+                            assert_ne!(stock, [["ERR"]], "{label}: {look}");
+                            if ours != stock {
+                                diffs.push(format!("{label}: {look}\n     {ours:?}\n     {stock:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "{} difference(s) from stock:\n{}",
+            diffs.len(),
+            diffs[..diffs.len().min(20)].join("\n")
+        );
+    });
+}
