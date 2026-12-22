@@ -254,7 +254,7 @@ async fn fsqlite_run(conn: &Connection, sql: &str, prepared: bool) -> String {
 }
 
 /// Stock's file for a case: `prefix` and the setup, run by stock, in `dir`.
-fn source(dir: &Path, prefix: &str) -> PathBuf {
+fn build_source(dir: &Path, prefix: &str) -> PathBuf {
     let source = dir.join("source.db");
     rusqlite::Connection::open(&source)
         .unwrap()
@@ -299,7 +299,7 @@ async fn divergences(prefix: &str, cases: &[Case]) -> Vec<String> {
     for case in cases {
         for prepared in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let source = source(dir.path(), prefix);
+            let source = build_source(dir.path(), prefix);
             let (stock, stock_readback) = stock_case(&source, dir.path(), case.statements);
             let (fsqlite, fs_readback) =
                 fsqlite_case(&source, dir.path(), case.statements, prepared).await;
@@ -353,7 +353,7 @@ fn utf16_sqlite_stat1_matches_stock() {
 #[test]
 fn stock_baseline_for_the_cases() {
     let dir = tempfile::tempdir().unwrap();
-    let source = source(dir.path(), "");
+    let source = build_source(dir.path(), "");
     let (bare, _) = stock_case(&source, dir.path(), CASES[0].statements);
     for expected in [
         "t|t_d|300 43",
@@ -377,7 +377,7 @@ fn stock_baseline_for_the_cases() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let source = source(dir.path(), "");
+    let source = build_source(dir.path(), "");
     let (deletes, _) = stock_case(&source, dir.path(), CASES[2].statements);
     assert!(
         deletes[3].contains("M|NULL|7") && !deletes[3].contains("m|other"),
@@ -392,7 +392,7 @@ fn stock_baseline_for_the_cases() {
     assert!(!deletes[9].contains("gone"), "{}", deletes[9]);
 
     let dir = tempfile::tempdir().unwrap();
-    let source = source(dir.path(), "");
+    let source = build_source(dir.path(), "");
     let (drops, _) = stock_case(&source, dir.path(), CASES[3].statements);
     assert!(
         !drops[3].contains("t_d") && drops[3].contains("t|T_D|1 1"),
@@ -402,7 +402,7 @@ fn stock_baseline_for_the_cases() {
     assert!(!drops[5].contains("Mixed_q"), "{}", drops[5]);
 
     let dir = tempfile::tempdir().unwrap();
-    let source = source(dir.path(), "");
+    let source = build_source(dir.path(), "");
     let (views, _) = stock_case(&source, dir.path(), CASES[6].statements);
     assert_eq!(views[0], "ok []");
     assert_eq!(views[1], "ok [1]");
@@ -415,7 +415,7 @@ fn stock_baseline_for_the_cases() {
     assert!(views[9].contains("v|NULL|3"), "{}", views[9]);
 
     let dir = tempfile::tempdir().unwrap();
-    let source = source(dir.path(), "");
+    let source = build_source(dir.path(), "");
     let (controls, _) = stock_case(&source, dir.path(), CASES[7].statements);
     assert!(
         controls[..4].iter().all(|out| out.starts_with("error ")),
