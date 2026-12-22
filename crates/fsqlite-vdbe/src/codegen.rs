@@ -27156,6 +27156,31 @@ fn stock_group_walk_index<'t>(
     best.map(|(_, index, reverse)| (index, reverse))
 }
 
+/// The index stock's planner scans instead of the table when no index groups
+/// the GROUP BY keys and there is no WHERE (bd-af27p): one that stores every
+/// column the statement reads (`covering`) and whose rows it estimates to be
+/// narrower than the table's. The cheapest wins, and on a tie the newest, as
+/// in [`stock_group_walk_index`]. The scan runs forward, into a sorter.
+fn stock_covering_scan_index<'t>(
+    table: &'t TableSchema,
+    covering: impl Fn(&IndexSchema) -> bool,
+) -> Option<&'t IndexSchema> {
+    let mut best: Option<(i16, &'t IndexSchema)> = None;
+    for index in table.indexes.iter().rev() {
+        if !index.supports_direct_column_lookup()
+            || stock_index_row_log_est(index, table) >= stock_table_row_log_est(table)
+            || !covering(index)
+        {
+            continue;
+        }
+        let cost = stock_index_full_scan_cost(table, index, true);
+        if best.is_none_or(|(best_cost, _)| cost < best_cost) {
+            best = Some((cost, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
 /// A sort-only key of a GROUP BY sorter that takes the order of an index walk
 /// stock makes and fsqlite does not (bd-af27p): an index key column past the
 /// GROUP BY keys, or the rowid.
@@ -27165,6 +27190,45 @@ enum GroupWalkSortKey {
     Column(usize),
     /// The row's rowid.
     Rowid,
+}
+
+/// The sort-only keys that put a group's rows in the order a walk of `index`
+/// reads them, each with its direction and collation: the index's key columns
+/// past those at `group_positions`, which the GROUP BY keys fix, and for a
+/// backward walk the rowid. The sorter keeps tied rows in scan order, which is
+/// the rowid order a forward walk has.
+fn group_walk_sort_keys<'t>(
+    table: &'t TableSchema,
+    index: &'t IndexSchema,
+    reverse: bool,
+    group_positions: &[usize],
+) -> Vec<(GroupWalkSortKey, bool, Option<&'t str>)> {
+    let mut keys = Vec::new();
+    for position in 0..index.key_term_count() {
+        if group_positions.contains(&position) {
+            continue;
+        }
+        let Some(column) = index.key_term_column(table, position) else {
+            continue;
+        };
+        let collation = index
+            .key_term_collation(position)
+            .or(table.columns[column].collation.as_deref());
+        let key = if table.columns[column].is_ipk {
+            GroupWalkSortKey::Rowid
+        } else {
+            GroupWalkSortKey::Column(column)
+        };
+        keys.push((
+            key,
+            index.key_term_descending(position) ^ reverse,
+            collation,
+        ));
+    }
+    if reverse {
+        keys.push((GroupWalkSortKey::Rowid, true, None));
+    }
+    keys
 }
 
 /// Choose the secondary index stock SQLite 3.54.1 picks for a single-table
@@ -34391,11 +34455,12 @@ enum GroupByOutputCol {
     /// An aggregate function column. `agg_index` is the position within the
     /// aggregate accumulator vector.
     Aggregate { agg_index: usize },
-    /// A non-grouped column from `SELECT *`. SQLite allows non-grouped,
-    /// non-aggregated columns in GROUP BY queries, returning an arbitrary
-    /// row's value. `table_col_index` is the column index in the table;
-    /// `sorter_col` is the column index in the sorter record; `is_ipk` is
-    /// true if this is an INTEGER PRIMARY KEY (rowid alias).
+    /// A bare column: neither a GROUP BY key nor aggregated, named in the
+    /// result list or by its `*`. SQLite reads it from the group's first row,
+    /// or from the row a min() or max() picks. `table_col_index` is the
+    /// column index in the table; `sorter_col` is the column index in the
+    /// sorter record; `is_ipk` is true for the rowid (an INTEGER PRIMARY KEY),
+    /// which `table_col_index` need not name.
     NonGroupedColumn {
         table_col_index: usize,
         sorter_col: usize,
@@ -34481,9 +34546,8 @@ fn parse_group_by_output(
             ResultColumn::Expr { expr, .. } => {
                 // Match result column to a GROUP BY key: try table/alias-aware
                 // column index first, then canonicalized expression matching.
-                let key_index = if let Some(SortKeySource::Column(col_idx)) =
-                    resolve_column_ref(expr, table, table_alias)
-                {
+                let source = resolve_column_ref(expr, table, table_alias);
+                let key_index = if let Some(SortKeySource::Column(col_idx)) = source {
                     group_by_keys
                         .iter()
                         .position(|k| matches!(k, GroupByKey::Column(c) if *c == col_idx))
@@ -34494,19 +34558,34 @@ fn parse_group_by_output(
                         }
                         GroupByKey::Column(_) => false,
                     })
-                }
-                .ok_or_else(|| {
-                    CodegenError::Unsupported("result column not in GROUP BY clause".to_owned())
-                })?;
-                output_cols.push(GroupByOutputCol::GroupKey {
-                    key_index,
-                    sorter_col: key_index,
+                };
+                output_cols.push(match (key_index, source) {
+                    (Some(key_index), _) => GroupByOutputCol::GroupKey {
+                        key_index,
+                        sorter_col: key_index,
+                    },
+                    (None, Some(SortKeySource::Column(table_col_index))) => {
+                        GroupByOutputCol::NonGroupedColumn {
+                            table_col_index,
+                            sorter_col: usize::MAX,
+                            is_ipk: false,
+                        }
+                    }
+                    (None, Some(SortKeySource::Rowid)) => GroupByOutputCol::NonGroupedColumn {
+                        table_col_index: usize::MAX,
+                        sorter_col: usize::MAX,
+                        is_ipk: true,
+                    },
+                    (None, _) => {
+                        return Err(CodegenError::Unsupported(
+                            "result column not in GROUP BY clause".to_owned(),
+                        ));
+                    }
                 });
             }
             ResultColumn::Star | ResultColumn::TableStar(_) => {
                 // Expand * to all table columns. Each column is either a
-                // GROUP BY key or a non-grouped column (SQLite allows this,
-                // returning an arbitrary row's value for non-grouped cols).
+                // GROUP BY key or a bare column.
                 for (col_idx, col_info) in table.columns.iter().enumerate() {
                     if let Some(key_index) = group_by_keys
                         .iter()
@@ -34517,8 +34596,8 @@ fn parse_group_by_output(
                             sorter_col: key_index,
                         });
                     } else {
-                        // Non-grouped column — sorter_col assigned later
-                        // in codegen_select_group_by_aggregate.
+                        // sorter_col is assigned later in
+                        // codegen_select_group_by_aggregate.
                         output_cols.push(GroupByOutputCol::NonGroupedColumn {
                             table_col_index: col_idx,
                             sorter_col: usize::MAX,
@@ -35355,8 +35434,9 @@ fn codegen_select_group_by_aggregate(
 
     // bd-36aed: with a builtin min() or max(), stock prints a group's keys as
     // the row that aggregate picks spells them (the last such aggregate's,
-    // as for bare columns, bd-6hoc8). That row is tracked only where the
-    // spellings of one key can differ: a key that is not a plain column of
+    // as for bare columns, bd-6hoc8), and reads the group's bare columns from
+    // that row. It is tracked only for a bare column, or where the spellings
+    // of one key can differ: a key that is not a plain column of
     // TEXT, NUMERIC or INTEGER affinity under BINARY (those store one spelling
     // per value). As in SQLite's updateAccumulator, an OP_CollSeq precedes each
     // min()/max() step, and a FILTERed one first copies the group's use flag
@@ -35381,7 +35461,20 @@ fn codegen_select_group_by_aggregate(
         .iter()
         .filter(|agg| agg_column_is_minmax(agg))
         .peekable();
-    let key_spelling_tracked = key_spellings_may_differ
+    let reads_bare_columns = output_cols
+        .iter()
+        .any(|col| matches!(col, GroupByOutputCol::NonGroupedColumn { .. }));
+    // Grouping on the rowid alone leaves one row per group: none to pick.
+    let key_is_rowid = |key: &GroupByKey| match key {
+        GroupByKey::Column(column) => table.columns[*column].is_ipk,
+        GroupByKey::Expression(expr) => matches!(
+            resolve_column_ref(expr, table, table_alias),
+            Some(SortKeySource::Rowid)
+        ),
+    };
+    let groups_by_rowid = matches!(group_by_keys.as_slice(), [key] if key_is_rowid(key));
+    let key_spelling_tracked = (key_spellings_may_differ
+        || (reads_bare_columns && !groups_by_rowid))
         && minmax_aggregates.peek().is_some()
         && minmax_aggregates
             .all(|agg| !agg.distinct && builtin_aggregate_semantics_available(&agg.name, 1));
@@ -35421,9 +35514,7 @@ fn codegen_select_group_by_aggregate(
     // distinct WHERE conjuncts, so repeated index keys cannot hide a
     // residual. TEXT and INTEGER columns only: their index values read back
     // as the table's do.
-    let index_fed_aggregates = !output_cols
-        .iter()
-        .any(|col| matches!(col, GroupByOutputCol::NonGroupedColumn { .. }))
+    let index_fed_aggregates = !reads_bare_columns
         && agg_columns.iter().all(|agg| {
             let count_star = agg.name.eq_ignore_ascii_case("count")
                 && agg.num_args == 0
@@ -35509,12 +35600,13 @@ fn codegen_select_group_by_aggregate(
         })
         .collect();
     let mut walk_sort_keys: Vec<(GroupWalkSortKey, bool, Option<&str>)> = Vec::new();
+    let index_position = |index: &IndexSchema, key: &GroupByKey| match key {
+        GroupByKey::Column(column) => index_key_position_of(index, table, *column)
+            .and_then(|position| usize::try_from(position).ok()),
+        GroupByKey::Expression(_) => None,
+    };
     if let Some((index, reverse)) = emulated_walk {
-        let key_position = |key: &GroupByKey| match key {
-            GroupByKey::Column(column) => index_key_position_of(index, table, *column)
-                .and_then(|position| usize::try_from(position).ok()),
-            GroupByKey::Expression(_) => None,
-        };
+        let key_position = |key: &GroupByKey| index_position(index, key);
         // A stable sort: keys at one index position keep their clause order,
         // and so the ORDER BY prefix the walk satisfies stays the prefix.
         let mut order: Vec<usize> = (0..num_group_keys).collect();
@@ -35536,30 +35628,28 @@ fn codegen_select_group_by_aggregate(
             .iter()
             .map(|&position| index.key_term_descending(position) ^ reverse)
             .collect();
-        for position in 0..index.key_term_count() {
-            if positions.contains(&position) {
-                continue;
-            }
-            let Some(column) = index.key_term_column(table, position) else {
-                continue;
-            };
-            let collation = index
-                .key_term_collation(position)
-                .or(table.columns[column].collation.as_deref());
-            let key = if table.columns[column].is_ipk {
-                GroupWalkSortKey::Rowid
-            } else {
-                GroupWalkSortKey::Column(column)
-            };
-            walk_sort_keys.push((
-                key,
-                index.key_term_descending(position) ^ reverse,
-                collation,
-            ));
-        }
-        if reverse {
-            walk_sort_keys.push((GroupWalkSortKey::Rowid, true, None));
-        }
+        walk_sort_keys = group_walk_sort_keys(table, index, reverse, &positions);
+    } else if stock_walk.is_none()
+        && allow_index_seek
+        && !table.without_rowid
+        && where_clause.is_none()
+        && required_index.is_none()
+        && agg_columns.iter().any(|agg| {
+            // Aggregates whose value shows the order of its rows. The others
+            // keep the hash grouping, which a sort-only key turns off.
+            !["count", "min", "max", "sum", "total", "avg"]
+                .iter()
+                .any(|name| agg.name.eq_ignore_ascii_case(name))
+        })
+        && let Some(index) = stock_covering_scan_index(table, stock_covering)
+    {
+        // No index groups the keys, so stock sorts too, but it scans the
+        // narrower covering index, and a group's rows arrive in its order.
+        let positions: Vec<usize> = group_by_keys
+            .iter()
+            .filter_map(|key| index_position(index, key))
+            .collect();
+        walk_sort_keys = group_walk_sort_keys(table, index, false, &positions);
     }
     let num_key_slots = num_group_keys + walk_sort_keys.len();
     let covers_grouping = |index: &IndexSchema| covers_grouping_keys(index, &group_by_keys);
@@ -35765,13 +35855,6 @@ fn codegen_select_group_by_aggregate(
     // or `rowid` itself, which `resolve_column_ref` resolves to the rowid) gets
     // one row per group in key order and exits early on LIMIT. A grouping that
     // tracks its keys' spellings for a min() or max() keeps the sorter.
-    let key_is_rowid = |key: &GroupByKey| match key {
-        GroupByKey::Column(column) => table.columns[*column].is_ipk,
-        GroupByKey::Expression(expr) => matches!(
-            resolve_column_ref(expr, table, table_alias),
-            Some(SortKeySource::Rowid)
-        ),
-    };
     let rowid_reverse = matches!(
         effective_order_by.first().and_then(|term| term.direction),
         Some(SortDirection::Desc)
@@ -35784,7 +35867,7 @@ fn codegen_select_group_by_aggregate(
         && covering_index.is_none()
         && !table.without_rowid
         && !key_spelling_tracked
-        && matches!(group_by_keys.as_slice(), [key] if key_is_rowid(key));
+        && groups_by_rowid;
     // Rows that arrive grouped skip the sorter: each one goes straight to the
     // group accumulation below, and a LIMIT ends the walk after its last
     // group. IN probes run once per distinct value in ascending order, each
@@ -36167,8 +36250,8 @@ fn codegen_select_group_by_aggregate(
             expr_reg += 1;
         }
 
-        // Non-grouped columns (from SELECT * expansion): store in sorter.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        // Bare columns: store in sorter. A VIRTUAL generated column is computed;
+        // the record holds only its NULL placeholder.
         for col in &output_cols {
             if let GroupByOutputCol::NonGroupedColumn {
                 table_col_index,
@@ -36179,13 +36262,14 @@ fn codegen_select_group_by_aggregate(
                 if *is_ipk {
                     b.emit_op(Opcode::Rowid, cursor, reg, 0, P4::None, 0);
                 } else {
-                    b.emit_op(
-                        Opcode::Column,
+                    emit_table_column_read(
+                        b,
                         cursor,
-                        *table_col_index as i32,
+                        table,
+                        table_alias,
+                        Some(schema),
+                        *table_col_index,
                         reg,
-                        P4::None,
-                        0,
                     );
                 }
                 reg += 1;
@@ -36705,10 +36789,11 @@ fn codegen_select_group_by_aggregate(
 
     // A group's keys print as its first row spells them, as stock's do
     // (bd-36aed): 3 and 3.0, or -0.0 and 0, are one group, and the previous-key
-    // registers take the row that starts it. With a min() or max() they follow
-    // the row that aggregate picks instead (`key_spelling_skip_reg`, below).
+    // registers take the row that starts it. Its bare columns read the same
+    // row. With a min() or max() both follow the row that aggregate picks
+    // instead (`key_spelling_skip_reg`, below).
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let copy_keys_to_previous = |b: &mut ProgramBuilder| {
+    let copy_row_to_previous = |b: &mut ProgramBuilder| {
         for i in 0..num_group_keys {
             b.emit_op(
                 Opcode::Copy,
@@ -36719,18 +36804,6 @@ fn codegen_select_group_by_aggregate(
                 0,
             );
         }
-    };
-    copy_keys_to_previous(b);
-    if let Some(use_flag) = key_spelling_use_flag {
-        b.emit_op(Opcode::Integer, 0, use_flag, 0, P4::None, 0);
-    }
-
-    // same_group: AggStep.
-    b.resolve_label(same_group_label);
-
-    // Copy non-grouped columns from the row to prev_nongrouped registers.
-    // These hold the latest (arbitrary) value for each non-grouped column.
-    {
         let mut ng_idx = 0i32;
         for col in &output_cols {
             if let GroupByOutputCol::NonGroupedColumn { sorter_col, .. } = col {
@@ -36738,7 +36811,14 @@ fn codegen_select_group_by_aggregate(
                 ng_idx += 1;
             }
         }
+    };
+    copy_row_to_previous(b);
+    if let Some(use_flag) = key_spelling_use_flag {
+        b.emit_op(Opcode::Integer, 0, use_flag, 0, P4::None, 0);
     }
+
+    // same_group: AggStep.
+    b.resolve_label(same_group_label);
 
     // AggStep for each aggregate.
     let mut extra_slots = extra_slots.into_iter();
@@ -36821,13 +36901,13 @@ fn codegen_select_group_by_aggregate(
             b.resolve_label(skip_lbl);
         }
     }
-    // bd-36aed: the keys take every row the min()/max() steps did not skip,
-    // so they end on the row the last of those aggregates picked.
+    // bd-36aed: the keys and bare columns take every row the min()/max() steps
+    // did not skip, so they end on the row the last of those aggregates picked.
     if let Some(skip_reg) = key_spelling_skip_reg {
-        let keep_keys = b.emit_label();
-        b.emit_jump_to_label(Opcode::If, skip_reg, 0, keep_keys, P4::None, 0);
-        copy_keys_to_previous(b);
-        b.resolve_label(keep_keys);
+        let keep_row = b.emit_label();
+        b.emit_jump_to_label(Opcode::If, skip_reg, 0, keep_row, P4::None, 0);
+        copy_row_to_previous(b);
+        b.resolve_label(keep_row);
     }
     if let Some(use_flag) = key_spelling_use_flag {
         b.emit_op(Opcode::Integer, 1, use_flag, 0, P4::None, 0);

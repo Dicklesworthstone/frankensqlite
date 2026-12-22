@@ -34919,11 +34919,6 @@ impl Connection {
             || select_contains_match_operator(select)
             || select_contains_rewritable_subquery_outside_having(select)
             || select_has_correlated_join_subquery(select)
-            // bd-xplxa: single min/max + bare columns must source bare columns
-            // from the extremum row, which the storage substrate does not track.
-            || self
-                .select_uses_builtin_minmax_bare_tracking(select)
-                .is_some()
         {
             return false;
         }
@@ -34931,6 +34926,7 @@ impl Connection {
         let SelectCore::Select {
             columns,
             from: Some(from),
+            where_clause,
             group_by,
             having,
             windows,
@@ -34971,7 +34967,7 @@ impl Connection {
         // disqualify it here and let the collation-aware connection path
         // (`execute_group_by_select`) handle these queries instead. The common
         // all-BINARY case is unaffected, so this adds no fast-path regression.
-        {
+        let bare_columns: Vec<bool> = {
             let schema = self.schema.borrow();
             let Some(table_schema) = schema
                 .iter()
@@ -34993,6 +34989,83 @@ impl Connection {
                 expr_effective_collation_for_table(expr, table_schema)
                     .is_some_and(|coll| !coll.eq_ignore_ascii_case("BINARY"))
             }) {
+                return false;
+            }
+
+            // bd-af27p: a bare column (neither aggregated nor a key) reads its
+            // group's first row, and where an index holds the keys, stock's
+            // walk of it decides which row that is and the order of the groups.
+            // The substrate follows that walk. Without such an index, or with
+            // a WHERE, `execute_group_by_select` keeps the query.
+            //
+            // A name's column position. Every name of the rowid (its INTEGER
+            // PRIMARY KEY, or `rowid` itself) is the position past the last.
+            let rowid_position = table_schema.columns.len();
+            let name_position = |name: &str| match table_schema.column_index(name) {
+                Some(position) if table_schema.columns[position].is_ipk => Some(rowid_position),
+                None if table_schema.resolves_to_hidden_rowid(name) => Some(rowid_position),
+                position => position,
+            };
+            let expr_position = |expr: &Expr| {
+                let mut expr = expr;
+                while let Expr::Collate { expr: inner, .. } = expr {
+                    expr = inner;
+                }
+                match expr {
+                    Expr::Column(column, _) => name_position(&column.column),
+                    _ => None,
+                }
+            };
+            // An expression key is `None`, which no index column matches.
+            let keys: HashSet<Option<usize>> = group_by.iter().map(expr_position).collect();
+            let bare_columns: Vec<bool> = columns
+                .iter()
+                .map(|column| match column {
+                    ResultColumn::Expr { expr, .. } => {
+                        let position = expr_position(expr);
+                        position.is_some() && !keys.contains(&position)
+                    }
+                    ResultColumn::Star | ResultColumn::TableStar(_) => false,
+                })
+                .collect();
+            let an_index_holds_the_keys = || {
+                table_schema.indexes.iter().any(|index| {
+                    index.where_clause.is_none()
+                        && index.columns.get(..keys.len()).is_some_and(|leading| {
+                            leading.iter().all(|name| {
+                                let position = name_position(name);
+                                position.is_some() && keys.contains(&position)
+                            })
+                        })
+                })
+            };
+            if bare_columns.contains(&true)
+                && (where_clause.is_some()
+                    || table_schema.without_rowid
+                    || !an_index_holds_the_keys())
+            {
+                return false;
+            }
+            bare_columns
+        };
+
+        // bd-xplxa: beside a min() or max(), stock reads the bare columns from
+        // the row that aggregate picks. The substrate tracks that row for the
+        // bare columns admitted above, unless the aggregate is DISTINCT. With
+        // those columns taken out nothing may be left to track: a bare column
+        // inside an expression or in HAVING stays with
+        // `execute_group_by_select`.
+        if let Some((.., distinct)) = self.select_uses_builtin_minmax_bare_tracking(select) {
+            let mut rest = select.clone();
+            if let SelectCore::Select { columns, .. } = &mut rest.body.select {
+                let mut bare = bare_columns.iter();
+                columns.retain(|_| bare.next() != Some(&true));
+            }
+            if distinct
+                || self
+                    .select_uses_builtin_minmax_bare_tracking(&rest)
+                    .is_some()
+            {
                 return false;
             }
         }
@@ -35028,17 +35101,19 @@ impl Connection {
             return true;
         }
         // bd-93im7: also allow aggregate-free GROUP BY shapes whose projected
-        // columns are direct GROUP BY keys (or `*`) so `SELECT x FROM e GROUP
-        // BY x HAVING (SELECT ...)` compiles cleanly on the storage substrate
-        // in both `:memory:` and file-backed strict parity-cert mode.
+        // columns are direct GROUP BY keys, `*`, or the bare columns admitted
+        // above, so `SELECT x FROM e GROUP BY x HAVING (SELECT ...)` compiles
+        // cleanly on the storage substrate in both `:memory:` and file-backed
+        // strict parity-cert mode.
         if group_by
             .iter()
             .any(|term| matches!(term, Expr::Literal(Literal::Integer(_), _)))
         {
             return false;
         }
-        columns.iter().all(|column| match column {
+        columns.iter().zip(&bare_columns).all(|(column, &bare)| match column {
             ResultColumn::Star | ResultColumn::TableStar(_) => true,
+            ResultColumn::Expr { .. } if bare => true,
             ResultColumn::Expr { expr, .. } => group_by.iter().any(|key| {
                 key == expr
                     || matches!(

@@ -30,8 +30,16 @@ type Rows = Vec<Vec<String>>;
 
 const TABLE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT, k TEXT, v INTEGER, s TEXT)";
 
+/// `TABLE` with a VIRTUAL generated column, whose value no record holds.
+const GENERATED_TABLE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT, k TEXT, \
+                               v INTEGER, s TEXT, kv TEXT AS (k || v))";
+
 /// Schemas whose index stock walks.
 const WALK_SCHEMAS: &[(&str, &[&str])] = &[
+    (
+        "generated",
+        &[GENERATED_TABLE, "CREATE INDEX tgv ON t(g, v)"],
+    ),
     ("permuted", &[TABLE, "CREATE INDEX tvg ON t(v, g)"]),
     ("desc", &[TABLE, "CREATE INDEX tgd ON t(g DESC)"]),
     ("trailing", &[TABLE, "CREATE INDEX tgv ON t(g, v)"]),
@@ -80,6 +88,7 @@ const WALK_SCHEMAS: &[(&str, &[&str])] = &[
 /// Controls: stock sorts in clause order, and so must fsqlite.
 const SORT_SCHEMAS: &[(&str, &[&str])] = &[
     ("rowid", &[TABLE]),
+    ("generated", &[GENERATED_TABLE]),
     (
         "nocase_index",
         &[TABLE, "CREATE INDEX tgn ON t(g COLLATE NOCASE)"],
@@ -125,6 +134,29 @@ const LAYOUT_QUERIES: &[&str] = &[
     "SELECT g, count(*), sum(v) FROM t GROUP BY g",
     "SELECT g, v, count(*), sum(id) FROM t GROUP BY g, v",
     "SELECT v, g, count(*), total(v) FROM t GROUP BY v, g",
+];
+
+/// Bare columns beside aggregates: read from the group's first row in the
+/// order of the walk, or from the row the last min() or max() picks.
+const BARE_COLUMN_QUERIES: &[&str] = &[
+    "SELECT * FROM t GROUP BY g",
+    "SELECT g, k, rowid, count(*) FROM t GROUP BY g",
+    "SELECT g, k, s, sum(v) FROM t GROUP BY g HAVING count(*) > 1",
+    "SELECT *, max(v) FROM t GROUP BY g",
+    "SELECT *, max(v), min(v) FROM t GROUP BY g",
+    "SELECT *, min(v), max(v) FROM t GROUP BY g",
+    "SELECT *, max(v) FILTER (WHERE v < 20), count(*) FROM t GROUP BY g",
+    "SELECT g, k, max(v) FROM t GROUP BY g",
+    "SELECT g, k FROM t GROUP BY g HAVING max(v) > 6",
+];
+
+/// Bare columns inside an expression or in HAVING, which the row evaluator
+/// answers. It reads the right row but returns the groups in ascending key
+/// order, so the `desc` schema, whose groups stock returns descending, is left
+/// out: bd-6mu9l tracks that order.
+const EVALUATED_BARE_COLUMN_QUERIES: &[&str] = &[
+    "SELECT g, k AS label, max(v) FROM t GROUP BY g HAVING label <> 'x'",
+    "SELECT g, k || max(v) FROM t GROUP BY g HAVING count(*) > 1",
 ];
 
 fn tag_f(value: &SqliteValue) -> String {
@@ -177,6 +209,14 @@ fn group_cell(rows: &Rows, group: &str, column: usize) -> String {
     rows.iter()
         .find(|row| row[0] == group)
         .unwrap_or_else(|| panic!("no group {group} in {rows:?}"))[column]
+        .clone()
+}
+
+/// The label `k` of group `b` in the rows of a `SELECT *` over `t`.
+fn group_cell_of(rows: &Rows) -> String {
+    rows.iter()
+        .find(|row| row[1] == "text:b")
+        .unwrap_or_else(|| panic!("no group b in {rows:?}"))[2]
         .clone()
 }
 
@@ -305,6 +345,27 @@ fn sorter_layout_behind_walk_sort_keys_matches_stock() {
         "stock premise: count / sum over tgd(g DESC) come out descending"
     );
     assert_queries_match_stock(WALK_SCHEMAS, LAYOUT_QUERIES);
+}
+
+#[test]
+fn bare_columns_read_the_row_stock_reads() {
+    // Stock premises: under tgv(g, v) group `b` starts at its row of least v,
+    // and the last of two extremum aggregates picks the row.
+    let stock = stock_open(schema_sql(WALK_SCHEMAS, "trailing"));
+    let label = |query: usize| group_cell_of(&stock_rows(&stock, BARE_COLUMN_QUERIES[query]));
+    assert_eq!(label(0), "text:t", "stock premise: the walk's first row");
+    assert_eq!(label(4), "text:t", "stock premise: min() is the last");
+    assert_eq!(label(5), "text:r", "stock premise: max() is the last");
+    assert_queries_match_stock(WALK_SCHEMAS, BARE_COLUMN_QUERIES);
+    assert_queries_match_stock(SORT_SCHEMAS, BARE_COLUMN_QUERIES);
+
+    let ascending: Vec<_> = WALK_SCHEMAS
+        .iter()
+        .copied()
+        .filter(|(schema, _)| *schema != "desc")
+        .collect();
+    assert_queries_match_stock(&ascending, EVALUATED_BARE_COLUMN_QUERIES);
+    assert_queries_match_stock(SORT_SCHEMAS, EVALUATED_BARE_COLUMN_QUERIES);
 }
 
 #[test]
