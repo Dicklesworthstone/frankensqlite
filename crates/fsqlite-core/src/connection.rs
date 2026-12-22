@@ -323592,6 +323592,85 @@ mod pager_routing_tests {
         );
     }
 
+    /// A peer's commit between a prepared INSERT's validation and its writer
+    /// changes nothing when it holds rows, and refuses the plan when it holds
+    /// DDL; the handle then re-prepares once.
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_peer_after_validation_accepts_data_and_reprepares_after_ddl() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("peer-schema.db");
+            let db = path.to_str().unwrap();
+            let conn = Connection::open(db).await.unwrap();
+            conn.execute("PRAGMA journal_mode=WAL").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT)")
+                .await
+                .unwrap();
+            conn.execute("CREATE INDEX first_idx ON t(k)")
+                .await
+                .unwrap();
+            let peer = Connection::open(db).await.unwrap();
+            let stmt = conn.prepare("INSERT INTO t VALUES(?1, 'a')").await.unwrap();
+            let route = stmt.precompiled_dml().unwrap();
+            assert!(route.direct_simple_insert.is_none());
+            let cx = conn.op_cx().unwrap();
+            for (id, change) in [
+                (2, "INSERT INTO t VALUES(1, 'b')"),
+                (3, "CREATE INDEX ix ON t(k DESC)"),
+            ] {
+                let proof = stmt
+                    .ensure_schema_unchanged_with_prebound_publication(&cx)
+                    .await
+                    .unwrap();
+                peer.execute(change).await.unwrap();
+                let params = [SqliteValue::Integer(id)];
+                let outcome = conn
+                    .execute_precompiled_prepared_insert(
+                        &cx,
+                        &stmt,
+                        &route.table_name,
+                        route.post_write_action,
+                        route.rollback_on_constraint_violation,
+                        route.preserve_prior_changes_on_constraint_violation,
+                        route.skip_statement_savepoint_in_explicit_txn,
+                        false,
+                        proof.publication,
+                        Some(&params),
+                        false,
+                    )
+                    .await;
+                assert!(conn.active_txn.borrow().is_none());
+                assert!(conn.concurrent_session_id.borrow().is_none());
+                if id == 2 {
+                    assert_eq!(outcome.unwrap(), 1);
+                    assert_eq!(stmt.reprepare_count(), 0);
+                } else {
+                    assert!(matches!(outcome, Err(FrankenError::SchemaChanged)));
+                    assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
+                    assert_eq!(stmt.reprepare_count(), 1);
+                }
+            }
+            drop(stmt);
+            peer.close().await.unwrap();
+            conn.close().await.unwrap();
+
+            let stock = rusqlite::Connection::open(path).unwrap();
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            let ids: String = stock
+                .query_row(
+                    "SELECT group_concat(id ORDER BY id) FROM t INDEXED BY ix WHERE k='a'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(ids, "2,3");
+        });
+    }
+
     #[test]
     fn test_prepared_dml_reprepares_after_schema_change() {
         // GH #239: an unrelated same-connection DDL must NOT permanently
