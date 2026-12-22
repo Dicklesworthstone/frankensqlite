@@ -859,6 +859,29 @@ mod tests {
         assert!(derived_native.is_cancel_requested());
     }
 
+    /// The codec runs under its caller's context. One made up inside the codec
+    /// would not see the caller's cancellation or deadline, so a caller that
+    /// has no native context is refused instead, in both directions.
+    #[test]
+    fn the_codec_refuses_a_caller_without_a_native_context_bd_d1tdm_1() {
+        let codec = AsupersyncCodec::default();
+        let data = vec![0xAB_u8; 4096];
+        let encoded = codec.encode(&test_cx(), &data, 512, 1.25).unwrap();
+        let bare = Cx::new();
+        let refused = [
+            codec.encode(&bare, &data, 512, 1.25).map(|_| ()),
+            codec
+                .decode(&bare, &encoded.source_symbols, encoded.k_source, 512)
+                .map(|_| ()),
+        ];
+        for result in refused {
+            assert!(
+                matches!(&result, Err(FrankenError::Internal(message)) if message.contains("requires an attached native Cx")),
+                "{result:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_derive_native_request_cx_requires_runtime_or_attachment() {
         let cx = Cx::new();
