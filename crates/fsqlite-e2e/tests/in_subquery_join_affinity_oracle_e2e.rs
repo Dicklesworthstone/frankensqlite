@@ -156,3 +156,86 @@ fn in_subquery_applies_lhs_affinity() {
         .await;
     });
 }
+
+/// bd-inaff: an index on the left column answers what a scan answers. Its keys
+/// are searched for the subquery's values as the comparison converts them, so
+/// an INTEGER column finds the numbers in a TEXT one, each once, and an index
+/// that is not in the comparison's order is left alone.
+#[test]
+fn in_subquery_through_an_index_converts_like_a_scan() {
+    asupersync::test_utils::run_test(|| async {
+        const COLUMNS: [(&str, &str); 7] = [
+            ("i", "INTEGER"),
+            ("t", "TEXT"),
+            ("r", "REAL"),
+            ("n", "NUMERIC"),
+            ("b", "BLOB"),
+            ("x", ""),
+            ("s", "TEXT COLLATE NOCASE"),
+        ];
+        const VALUES: [&str; 15] = [
+            "1", "2", "2.0", "2.5", "'2'", "' 2'", "'2.0'", "'2abc'", "'abc'", "'ABC'", "x'32'",
+            "NULL", "-3", "'-3'", "'1e0'",
+        ];
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        let columns = COLUMNS.map(|(name, declared)| format!("{name} {declared}"));
+        let mut setup = Vec::new();
+        for table in ["p", "c"] {
+            setup.push(format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY, {})",
+                columns.join(", ")
+            ));
+            for value in VALUES {
+                let row = [value; COLUMNS.len()].join(", ");
+                setup.push(format!("INSERT INTO {table} VALUES (NULL, {row})"));
+            }
+        }
+        for (name, declared) in COLUMNS {
+            setup.push(format!("CREATE INDEX p_{name} ON p({name})"));
+            setup.push(format!("CREATE TABLE only_{name}({name} {declared})"));
+            setup.push(format!("INSERT INTO only_{name} SELECT {name} FROM c"));
+        }
+        for sql in &setup {
+            f.execute(sql).await.unwrap();
+            r.execute_batch(sql).unwrap();
+        }
+        let mut found = 0;
+        for (left, _) in COLUMNS {
+            let mut sets = vec!["(SELECT id FROM c)".to_owned()];
+            for (right, _) in COLUMNS {
+                sets.extend([
+                    format!("(SELECT {right} FROM c)"),
+                    format!("(SELECT {right} FROM c WHERE id > 4)"),
+                    format!("(SELECT {right} || '' FROM c)"),
+                    format!("(SELECT {right} + 0 FROM c)"),
+                    format!("(SELECT CAST({right} AS TEXT) FROM c)"),
+                    format!("only_{right}"),
+                ]);
+            }
+            for set in sets {
+                for projection in ["id", "count(*)"] {
+                    let sql = format!("SELECT {projection} FROM p WHERE {left} IN {set}");
+                    let mut got = frank_rows(&f, &sql).await.expect(&sql);
+                    let mut expected = sqlite_rows(&r, &sql).expect(&sql);
+                    got.sort();
+                    expected.sort();
+                    assert_eq!(got, expected, "{sql}");
+                    found += expected.len();
+                }
+            }
+        }
+        assert!(found > 1000, "only {found} rows compared");
+
+        // An index of the right kind is searched, any other one is not.
+        for (left, right, searched) in [("i", "i", true), ("i", "t", true), ("t", "i", false)] {
+            let sql = format!("EXPLAIN SELECT id FROM p WHERE {left} IN (SELECT {right} FROM c)");
+            let program = f.query(&sql).await.expect(&sql);
+            let seeks = program
+                .iter()
+                .filter(|op| op.get(1) == Some(&SqliteValue::Text("SeekGE".into())))
+                .count();
+            assert_eq!(seeks > 0, searched, "{sql}");
+        }
+    });
+}

@@ -8005,7 +8005,7 @@ fn codegen_select_index_in_subquery_scan(
                 skip_row,
             );
         }
-        emit_in_probe_value(b, source_cursor, probe_source, r_value, &probe_scan);
+        emit_in_probe_index_value(b, table, idx_schema, probe_source, r_value, &probe_scan);
         b.emit_jump_to_label(Opcode::IsNull, r_value, 0, skip_row, P4::None, 0);
         b.emit_op(Opcode::MakeRecord, r_value, 1, r_key, P4::None, 0);
         b.emit_jump_to_label(Opcode::Found, probe_cursor, r_key, skip_row, P4::None, 0);
@@ -11757,7 +11757,7 @@ fn codegen_select_count_star_indexed_in_scan(
                 register_base: None,
                 secondaries: &[],
             };
-            emit_in_probe_value(b, source_cursor, &probe_source, r_value, &probe_scan);
+            emit_in_probe_index_value(b, table, idx_schema, &probe_source, r_value, &probe_scan);
 
             let skip_insert = b.emit_label();
             let next_value = b.emit_label();
@@ -52277,6 +52277,18 @@ fn extract_count_indexed_in_target<'a>(
         })
     };
 
+    let serves = |idx_schema: &IndexSchema, probe_source: &InProbeSource<'_>| {
+        let probe_scan = ScanCtx {
+            cursor: 0,
+            table: probe_source.table,
+            table_alias: probe_source.table_alias,
+            schema: Some(schema),
+            register_base: None,
+            secondaries: &[],
+        };
+        in_probe_index_affinity(table, idx_schema, probe_source, &probe_scan).is_some()
+    };
+
     match set {
         InSet::List(values)
             if can_use_once_materialized_in_list(values, operand, Some(scan_ctx)) =>
@@ -52297,7 +52309,7 @@ fn extract_count_indexed_in_target<'a>(
             }) {
                 Some((idx_schema, CountIndexedInTarget::ProbeSource(probe_source)))
             } else {
-                let idx_schema = find_index(false)?;
+                let idx_schema = find_index(false).filter(|idx| serves(idx, &probe_source))?;
                 can_use_once_materialized_in_probe_source(&probe_source, operand, scan_ctx)
                     .then_some((
                         idx_schema,
@@ -52307,7 +52319,7 @@ fn extract_count_indexed_in_target<'a>(
         }
         InSet::Table(_) => {
             let probe_source = resolve_in_probe_source(set, schema)?;
-            let idx_schema = find_index(false)?;
+            let idx_schema = find_index(false).filter(|idx| serves(idx, &probe_source))?;
             can_use_once_materialized_in_probe_source(&probe_source, operand, scan_ctx).then_some((
                 idx_schema,
                 CountIndexedInTarget::MaterializedProbeSource(probe_source),
@@ -53684,6 +53696,50 @@ fn in_probe_comparison_affinity(
         in_probe_value_affinity(probe_source, probe_scan),
         in_probe_value_has_declared_affinity(probe_source, probe_scan),
     )
+}
+
+/// The affinity that `column IN (SELECT probe ...)` gives the probe values
+/// before an index on `column` is searched for them: `Some(0)` for none, `None`
+/// where the index cannot serve the comparison. As in stock's
+/// `sqlite3IndexAffinityOk`, its keys must have been stored under the same kind
+/// of affinity: an index on a TEXT column does not hold the numbers that a
+/// comparison with an INTEGER looks for (bd-inaff).
+fn in_probe_index_affinity(
+    table: &TableSchema,
+    index: &IndexSchema,
+    probe_source: &InProbeSource<'_>,
+    probe_scan: &ScanCtx<'_>,
+) -> Option<u8> {
+    let column = table.column_index(index.columns.first()?)?;
+    let stored = schema_column_expr_affinity(&table.columns[column]);
+    let comparison = in_probe_comparison_affinity(stored, true, probe_source, probe_scan);
+    let comparison = u8::try_from(comparison).ok()?;
+    let served = match comparison {
+        0 => true,
+        b'B' => stored == b'B',
+        _ => matches!(stored, b'C' | b'D' | b'E'),
+    };
+    served.then_some(comparison)
+}
+
+/// [`emit_in_probe_value`] for a search of `index`: the value as the
+/// comparison converts it, so that `'2'` and `'2.0'` are one key of an INTEGER
+/// column.
+fn emit_in_probe_index_value(
+    b: &mut ProgramBuilder,
+    table: &TableSchema,
+    index: &IndexSchema,
+    probe_source: &InProbeSource<'_>,
+    reg: i32,
+    probe_scan: &ScanCtx<'_>,
+) {
+    emit_in_probe_value(b, probe_scan.cursor, probe_source, reg, probe_scan);
+    if let Some(affinity) = in_probe_index_affinity(table, index, probe_source, probe_scan)
+        && affinity != 0
+    {
+        let affinity = P4::Affinity(char::from(affinity).to_string());
+        b.emit_op(Opcode::Affinity, reg, 1, 0, affinity, 0);
+    }
 }
 
 /// Resolve the collation for `lhs IN (SELECT rhs ...)` with SQLite's
