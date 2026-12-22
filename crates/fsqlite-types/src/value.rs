@@ -2872,7 +2872,9 @@ impl<T: Into<Self>> From<Option<T>> for SqliteValue {
 
 /// Try to coerce a text string to INTEGER or REAL following SQLite NUMERIC
 /// affinity rules. Returns `None` if the text is not a well-formed numeric
-/// literal. Comparisons under numeric affinity use it too (the VDBE's
+/// literal.
+///
+/// Comparisons under numeric affinity use it too (the VDBE's
 /// `coerce_for_comparison`): where it returns an INTEGER for a value stock's
 /// `applyNumericAffinity(p, 0)` leaves REAL, the two are numerically equal.
 ///

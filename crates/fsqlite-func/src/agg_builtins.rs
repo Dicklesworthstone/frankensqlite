@@ -997,7 +997,9 @@ fn percentile_of_sorted(sorted: &[f64], p: f64, discrete: bool) -> f64 {
 }
 
 /// `median`, `percentile`, `percentile_cont` and `percentile_disc` as window
-/// functions: stock registers all four with `xValue` and `xInverse`, so each
+/// functions.
+///
+/// Stock registers all four with `xValue` and `xInverse`, so each
 /// also takes an `OVER` clause. The frame's values stay sorted, rows are
 /// stepped exactly as the aggregate steps them (the same errors, and the
 /// fraction must match the partition's first row), and the inverse takes out

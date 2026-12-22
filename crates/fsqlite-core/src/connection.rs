@@ -29587,7 +29587,7 @@ impl Connection {
     /// every source as a B-tree and a virtual table has none (its root page is
     /// 0), so a join that reads one runs on the join executor, which drives the
     /// vtab instance as stock's VFilter/VNext loop does.
-    fn from_clause_reads_virtual_table(&self, from: &FromClause) -> bool {
+    fn names_virtual_table_in(&self, from: &FromClause) -> bool {
         let mut pending: SmallVec<[&FromClause; 4]> = SmallVec::new();
         pending.push(from);
         while let Some(from) = pending.pop() {
@@ -29608,10 +29608,10 @@ impl Connection {
         false
     }
 
-    /// [`Self::from_clause_reads_virtual_table`] for `select`'s FROM clause.
+    /// [`Self::names_virtual_table_in`] for `select`'s FROM clause.
     fn select_join_reads_virtual_table(&self, select: &SelectStatement) -> bool {
         matches!(&select.body.select, SelectCore::Select { from: Some(from), .. }
-            if self.from_clause_reads_virtual_table(from))
+            if self.names_virtual_table_in(from))
     }
 
     fn active_txn_is_open_or_borrowed(&self) -> bool {
@@ -74751,7 +74751,7 @@ impl Connection {
         let Some(from) = &update.from else {
             return Ok(());
         };
-        if !self.from_clause_repeats_update_target(update, from) {
+        if !self.update_target_repeats_in(update, from) {
             return Ok(());
         }
         self.validate_update_from_aggregate_window_semantics(update)?;
@@ -74776,7 +74776,7 @@ impl Connection {
     /// bd-hy0ga: whether a term of `from` (or of a parenthesized join in it) is
     /// `update`'s target again: the same table of the same database under the
     /// same alias, compared without case, two missing aliases being equal.
-    fn from_clause_repeats_update_target(
+    fn update_target_repeats_in(
         &self,
         update: &fsqlite_ast::UpdateStatement,
         from: &FromClause,
@@ -74797,9 +74797,7 @@ impl Connection {
                         && self.dml_relation_database(name)
                             == self.dml_relation_database(&update.table.name)
                 }
-                TableOrSubquery::ParenJoin(inner) => {
-                    self.from_clause_repeats_update_target(update, inner)
-                }
+                TableOrSubquery::ParenJoin(inner) => self.update_target_repeats_in(update, inner),
                 TableOrSubquery::Subquery { .. } | TableOrSubquery::TableFunction { .. } => false,
             })
     }
@@ -107038,7 +107036,7 @@ impl Connection {
                 // the body, so stock does not refuse it there.
                 if check_target_assignments
                     && let Some(update_from) = &update.from
-                    && self.from_clause_repeats_update_target(update, update_from)
+                    && self.update_target_repeats_in(update, update_from)
                 {
                     return Err((self.update_from_repeated_target_error(update), None));
                 }
@@ -124849,14 +124847,22 @@ impl Connection {
             .as_deref()
             .filter(|schema| schema.eq_ignore_ascii_case("temp"))?;
         let name = &target.name;
-        let missing = !self
+        let is_temp_table = self
             .temp_table_names
             .borrow()
-            .contains(&name.to_ascii_lowercase())
-            && !(name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_"))
-            && !self.table_name_is_virtual(name)
-            && self.view_index_of(name).is_none();
-        missing.then_some(schema)
+            .contains(&name.to_ascii_lowercase());
+        let is_system_name = name
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sqlite_"));
+        if is_temp_table
+            || is_system_name
+            || self.table_name_is_virtual(name)
+            || self.view_index_of(name).is_some()
+        {
+            return None;
+        }
+        Some(schema)
     }
 
     /// Refuse an INSERT, UPDATE or DELETE whose target is qualified with a
@@ -154868,7 +154874,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                 affinity: typed
                     .get(index)
                     .copied()
-                    .unwrap_or_else(|| if index == typed.len() { current } else { None }),
+                    .unwrap_or(if index == typed.len() { current } else { None }),
                 collation: None,
             })
             .collect();

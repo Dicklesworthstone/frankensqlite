@@ -1459,8 +1459,9 @@ impl ScalarFunction for QuoteFunc {
             SqliteValue::Text(text) => {
                 let body = text_bytes_until_nul(text.as_bytes_direct());
                 if body.len().saturating_mul(2).saturating_add(2) >= PRINTF_MAX_LENGTH {
-                    let quotes = body.iter().filter(|&&byte| byte == b'\'').count();
-                    if body.len() + quotes + 2 >= PRINTF_MAX_LENGTH {
+                    // One piece more than there are quotes.
+                    let pieces = body.split(|&byte| byte == b'\'').count();
+                    if body.len() + pieces + 1 >= PRINTF_MAX_LENGTH {
                         return Err(FrankenError::TooBig);
                     }
                 }

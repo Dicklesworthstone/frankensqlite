@@ -16,6 +16,9 @@ use fsqlite_types::value::SqliteValue;
 
 const DROP_PREFIX_TRIGGER: &str = "error in trigger tr after drop column: no such column: ";
 
+/// Data, objects, ALTER statements, and one object's name and stock text.
+type RenameCase<'a> = (&'a str, &'a [&'a str], &'a [&'a str], (&'a str, &'a str));
+
 async fn frank_rows(conn: &Connection, sql: &str) -> Vec<Vec<String>> {
     conn.query(sql)
         .await
@@ -508,7 +511,7 @@ fn rename_rewrites_correlated_and_nested_references_like_stock() {
     // (data, objects, ALTERs in order (the last shows the schema still
     // resolves), one object's stock text after the first ALTER, so the case
     // cannot pass vacuously).
-    let cases: [(&str, &[&str], &[&str], (&str, &str)); 3] = [
+    let cases: [RenameCase<'_>; 3] = [
         (
             DATA,
             &rename_to,

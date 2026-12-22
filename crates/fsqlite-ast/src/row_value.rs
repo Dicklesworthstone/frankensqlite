@@ -100,8 +100,10 @@ pub fn lower_row_values_in_statement(statement: &mut Statement) {
 }
 
 /// Split each WHERE and ON term of `statement` that compares nested row values
-/// into its element terms, as stock's WHERE analysis does, for a statement
-/// [`check_statement_row_values`] accepted. Every other comparison stays.
+/// into its element terms, as stock's WHERE analysis does.
+///
+/// `statement` is one [`check_statement_row_values`] accepted. Every other
+/// comparison stays.
 ///
 /// In `((SELECT x, y FROM s), 1) = ((a, n), 1)` the subquery is a row value
 /// only once the term is split: `(SELECT x, y FROM s) = (a, n) AND 1 = 1`. The
@@ -127,8 +129,10 @@ pub fn check_and_lower_row_values_in_expr(expr: &mut Expr) -> Result<(), RowValu
 
 /// [`check_and_lower_row_values_in_expr`] for an expression that stock
 /// resolves before it expands the `*` of a subquery in it, a trigger's WHEN
-/// (bd-sxsf7): a comparison or `BETWEEN` there sizes such a subquery operand
-/// by its text, a `*` counting as one column.
+/// (bd-sxsf7).
+///
+/// A comparison or `BETWEEN` there sizes such a subquery operand by its text,
+/// a `*` counting as one column.
 ///
 /// # Errors
 ///
@@ -404,7 +408,9 @@ fn check_scalar(expr: &Expr) -> Check {
 }
 
 /// bd-sxsf7: `expr` is one stock resolves before it expands the `*` of a
-/// subquery in it. Stock's resolver tests the operand sizes of a comparison
+/// subquery in it.
+///
+/// Stock's resolver tests the operand sizes of a comparison
 /// or `BETWEEN` when it reaches the node, before it reaches the subquery
 /// below (resolveExprStep). A SELECT statement expands every `*` first,
 /// nested ones included (sqlite3SelectPrep), and so does a subquery the
