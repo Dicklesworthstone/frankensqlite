@@ -1451,9 +1451,22 @@ fn stale_write_across_merge(
 /// must not commit that page: under `BEGIN CONCURRENT` the COMMIT is refused
 /// with BusySnapshot and ends the transaction; under a plain `BEGIN` it is
 /// refused the same way or replayed (bd-q4o7z), and the caller's durable-row
-/// check decides that a replayed write landed where the tree routes it. A
-/// write on a leaf the merge left alone commits under either.
-fn assert_stale_commit(label: &str, begin: &str, outcome: &Outcome, on_freed_page: bool) {
+/// check decides that a replayed write landed where the tree routes it.
+///
+/// A write on a leaf the merge left alone commits under a plain `BEGIN`. Under
+/// `BEGIN CONCURRENT` it is refused too, on the root the merge rewrote
+/// (bd-mjl9z). The other process publishes changed pages, not keys, and a merge
+/// does not write the leaf it frees: the root is the only page that tells a
+/// transaction its keys may have moved to another leaf, where a later insert
+/// would go unnoticed. Without a serializable read set the root would not
+/// matter; see `docs/concurrency-contract.md`.
+fn assert_stale_commit(
+    label: &str,
+    begin: &str,
+    outcome: &Outcome,
+    on_freed_page: bool,
+    merged_roots: &[u32],
+) {
     assert!(
         outcome.insert_error.is_none(),
         "{label}: the stale statement succeeds: {outcome:?}"
@@ -1470,10 +1483,29 @@ fn assert_stale_commit(label: &str, begin: &str, outcome: &Outcome, on_freed_pag
             !outcome.in_transaction_after_commit,
             "{label}: the refused COMMIT ends its transaction"
         );
-    } else {
+    } else if begin == "BEGIN" {
         assert!(
             outcome.committed(),
             "{label}: a write on a leaf the merge left alone commits: {outcome:?}"
+        );
+    } else {
+        let (code, text) = outcome.commit_error.as_ref().unwrap_or_else(|| {
+            panic!("{label}: a COMMIT that read a root the merge rewrote is refused: {outcome:?}")
+        });
+        assert_eq!(
+            *code, SQLITE_BUSY_SNAPSHOT,
+            "{label}: the COMMIT is refused with BusySnapshot: {text}"
+        );
+        let page = text
+            .rsplit_once("pages: ")
+            .and_then(|(_, pages)| pages.trim_end_matches(')').parse::<u32>().ok());
+        assert!(
+            page.is_some_and(|page| merged_roots.contains(&page)),
+            "{label}: the refusal names a root the merge rewrote, {merged_roots:?}: {text}"
+        );
+        assert!(
+            !outcome.in_transaction_after_commit,
+            "{label}: the refused COMMIT ends its transaction"
         );
     }
 }
@@ -1681,7 +1713,7 @@ fn table_merge_case(label: &str, begin: &str, stale: StaleRow, on_freed_leaf: bo
         "{label}: stock integrity_check"
     );
     assert_eq!(fsqlite_integrity, "ok", "{label}: fsqlite integrity_check");
-    assert_stale_commit(label, begin, &outcome, on_freed_leaf);
+    assert_stale_commit(label, begin, &outcome, on_freed_leaf, &[fixture.root]);
 
     stock
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -1718,8 +1750,8 @@ fn cross_process_stock_merge_frees_the_leaf_of_a_stale_update_bd_p9wzl() {
 }
 
 /// bd-p9wzl, the negative: the same merge rewrites the root, but the stale
-/// writer's insert lands inside leaf D, which the merge left alone, so it
-/// commits.
+/// writer's insert lands inside leaf D, which the merge left alone. A plain
+/// `BEGIN` commits it; `BEGIN CONCURRENT` is refused on the root (bd-mjl9z).
 #[test]
 fn cross_process_stock_merge_keeps_an_insert_on_an_untouched_leaf_bd_p9wzl() {
     if std::env::var_os(MERGE_CHILD_ENV).is_some() {
@@ -1900,7 +1932,9 @@ fn index_merge_case(label: &str, begin: &str, key: &str, on_freed_leaf: bool) {
         "{label}: the durable rows are the fixture's, less the merge's delete, with exactly the \
          reported commit ({outcome:?})"
     );
-    assert_stale_commit(label, begin, &outcome, on_freed_leaf);
+    let mut merged_roots = vec![2, fixture.index_root];
+    merged_roots.retain(|page| merge_frames.contains(page));
+    assert_stale_commit(label, begin, &outcome, on_freed_leaf, &merged_roots);
 
     stock
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -1923,8 +1957,8 @@ fn cross_process_stock_merge_frees_the_index_leaf_of_a_stale_insert_bd_p9wzl() {
 }
 
 /// bd-p9wzl, the negative: the same merge rewrites the index root, but key
-/// '097' belongs to the index's right edge, which it left alone, so the
-/// insert commits.
+/// '097' belongs to the index's right edge, which it left alone. A plain
+/// `BEGIN` commits it; `BEGIN CONCURRENT` is refused on a root (bd-mjl9z).
 #[test]
 fn cross_process_stock_merge_keeps_an_index_insert_on_an_untouched_leaf_bd_p9wzl() {
     if std::env::var_os(MERGE_CHILD_ENV).is_some() {
