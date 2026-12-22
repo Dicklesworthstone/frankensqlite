@@ -58043,33 +58043,9 @@ impl Connection {
                 "cannot modify {name} because it is a view"
             )));
         }
-        // An explicit `main.X` DML target must not fall through to a TEMP-only
-        // X in the merged visible schema; stock fails `no such table: main.X`
-        // (a persistent trigger's pinned body depends on this too, bd-f5s4w).
-        let dml_target = match statement {
-            Statement::Insert(insert) => Some(&insert.table),
-            Statement::Update(update) => Some(&update.table.name),
-            Statement::Delete(delete) => Some(&delete.table.name),
-            _ => None,
-        };
-        if let Some(target) = dml_target
-            && self.main_target_is_temp_only(target)
-        {
-            return Err(FrankenError::NoSuchTable {
-                name: format!("main.{}", target.name),
-            });
-        }
-        // bd-51f3e: nor may an UPDATE or DELETE of `temp.X` fall through to
-        // MAIN's X when TEMP has no X: the executors find the table by bare
-        // name, so it wrote MAIN's rows. (INSERT resolves its target by scope.)
-        if let Statement::Update(UpdateStatement { table, .. })
-        | Statement::Delete(DeleteStatement { table, .. }) = statement
-            && let Some(schema) = self.temp_target_is_missing(&table.name)
-        {
-            return Err(FrankenError::NoSuchTable {
-                name: format!("{schema}.{}", table.name.name),
-            });
-        }
+        // Validation refuses this first; a statement that arrives already
+        // validated is checked here.
+        self.validate_dml_target_database(statement)?;
         match statement {
             Statement::CreateTable(create) => {
                 boxed_future(|| self.execute_create_table(create, CreateTableRun::Execute)).await?;
@@ -70061,6 +70037,7 @@ impl Connection {
         // through the dispatcher's `MemTable`-backed conflict path.
         Ok(self.targets_shadowed_main(&insert.table)
             || self.main_target_is_temp_only(&insert.table)
+            || self.temp_target_is_missing(&insert.table).is_some()
             || (!insert.upsert.is_empty() && self.targets_temp_table(&insert.table))
             || self.view_index_of(&insert.table.name).is_some()
             || fts5_maintenance_insert_command(insert).is_some()
@@ -73788,6 +73765,7 @@ impl Connection {
     }
 
     fn validate_statement_select_relations(&self, statement: &Statement) -> Result<()> {
+        self.validate_dml_target_database(statement)?;
         match statement {
             Statement::Select(select) => {
                 // bd-u01ku: stock's cursor budget at a CTE expansion.
@@ -124552,6 +124530,34 @@ impl Connection {
             && !self.table_name_is_virtual(name)
             && self.view_index_of(name).is_none();
         missing.then_some(schema)
+    }
+
+    /// Refuse an INSERT, UPDATE or DELETE whose target is qualified with a
+    /// database that has no such table. The merged visible schema finds a table
+    /// by bare name, so `main.X` would fall through to a TEMP-only X (a
+    /// persistent trigger's pinned body depends on this too, bd-f5s4w) and
+    /// `temp.X` to MAIN's X: an UPDATE or DELETE wrote MAIN's rows (bd-51f3e),
+    /// and an INSERT ... SELECT checked its column list against MAIN's table.
+    /// Stock looks the target up before anything else in the statement, while
+    /// it prepares (bd-cdcli). A view has its own refusal.
+    fn validate_dml_target_database(&self, statement: &Statement) -> Result<()> {
+        let target = match statement {
+            Statement::Insert(insert) => &insert.table,
+            Statement::Update(update) => &update.table.name,
+            Statement::Delete(delete) => &delete.table.name,
+            _ => return Ok(()),
+        };
+        let missing_from =
+            if self.main_target_is_temp_only(target) && self.view_index_of(&target.name).is_none() {
+                Some("main")
+            } else {
+                self.temp_target_is_missing(target)
+            };
+        missing_from.map_or(Ok(()), |schema| {
+            Err(FrankenError::NoSuchTable {
+                name: format!("{schema}.{}", target.name),
+            })
+        })
     }
 
     /// bd-tjvwc: point every relation an INSERT, UPDATE or DELETE names at its own

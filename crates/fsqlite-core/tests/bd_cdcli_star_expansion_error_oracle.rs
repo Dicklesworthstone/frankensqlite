@@ -238,6 +238,45 @@ const PINS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Writes whose qualified target is not in the schema they name, run with
+/// `only_temp` in TEMP and `t` in MAIN. Stock looks the target up first, so
+/// that error comes ahead of any other in the statement, and at prepare.
+const MISSING_TARGETS: &[(&str, &str)] = &[
+    ("INSERT INTO temp.t VALUES (1, 2)", "no such table: temp.t"),
+    (
+        "INSERT INTO temp.t(nosuch) SELECT *",
+        "no such table: temp.t",
+    ),
+    (
+        "INSERT INTO temp.t SELECT * FROM missing",
+        "no such table: temp.t",
+    ),
+    (
+        "WITH c AS (SELECT * FROM missing) INSERT INTO temp.t SELECT 1, 2",
+        "no such table: temp.t",
+    ),
+    (
+        "INSERT INTO main.only_temp VALUES (1)",
+        "no such table: main.only_temp",
+    ),
+    (
+        "UPDATE temp.t SET nosuch = 1 WHERE a = 1",
+        "no such table: temp.t",
+    ),
+    (
+        "UPDATE main.only_temp SET a = 1 WHERE a = 1",
+        "no such table: main.only_temp",
+    ),
+    (
+        "DELETE FROM temp.t WHERE nosuch = 1",
+        "no such table: temp.t",
+    ),
+    (
+        "DELETE FROM main.only_temp WHERE a = 1",
+        "no such table: main.only_temp",
+    ),
+];
+
 fn tag_f(v: &SqliteValue) -> String {
     match v {
         SqliteValue::Null => "NULL".to_owned(),
@@ -336,5 +375,51 @@ fn bd_cdcli_star_expansion_errors_match_stock() {
             PINS.len(),
             diffs.join("\n")
         );
+    });
+}
+
+/// Preparing the statement and running it both refuse with stock's text, and
+/// writes to the schema that does hold the table are accepted.
+#[test]
+fn a_target_missing_from_its_schema_is_refused_at_prepare() {
+    const TEMP: &str = "CREATE TEMP TABLE only_temp(a)";
+    asupersync::test_utils::run_test(|| async {
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        let conn = Connection::open(":memory:").await.unwrap();
+        for statement in SETUP.iter().copied().chain([TEMP]) {
+            stock.execute_batch(statement).unwrap();
+            conn.execute(statement).await.unwrap();
+        }
+        for (sql, expected) in MISSING_TARGETS {
+            let refused = stock.prepare(sql).err().map(stock_error);
+            assert_eq!(
+                refused.as_deref(),
+                Some(*expected),
+                "stock prepare `{sql}`"
+            );
+            let prepared = conn.prepare(sql).await.err().map(|e| e.to_string());
+            assert_eq!(
+                prepared.as_deref(),
+                Some(*expected),
+                "fsqlite prepare `{sql}`"
+            );
+            let executed = conn.execute(sql).await.err().map(|e| e.to_string());
+            assert_eq!(
+                executed.as_deref(),
+                Some(*expected),
+                "fsqlite execute `{sql}`"
+            );
+        }
+        for sql in [
+            "INSERT INTO main.t VALUES (1, 2)",
+            "INSERT INTO temp.only_temp VALUES (1)",
+            "UPDATE main.t SET a = 1 WHERE a = 1",
+            "DELETE FROM temp.only_temp WHERE a = 1",
+        ] {
+            assert!(stock.prepare(sql).is_ok(), "stock prepare `{sql}`");
+            if let Err(error) = conn.prepare(sql).await {
+                panic!("fsqlite prepare `{sql}`: {error}");
+            }
+        }
     });
 }
