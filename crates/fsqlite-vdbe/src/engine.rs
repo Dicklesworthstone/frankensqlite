@@ -8982,6 +8982,20 @@ impl CursorBackend {
         }
     }
 
+    /// Synchronous rightmost-leaf append for an index cursor already
+    /// positioned on the right edge (GH#491); `false` leaves cursor state
+    /// untouched so the async interpreter arm handles splits or non-staged
+    /// pages.
+    #[inline]
+    fn try_index_append_rightmost_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<bool> {
+        match self {
+            Self::Mem(c) => c.try_index_append_rightmost_resident_sync(cx, key),
+            Self::Temp(c) => c.try_index_append_rightmost_resident_sync(cx, key),
+            Self::Txn(c) => c.try_index_append_rightmost_resident_sync(cx, key),
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(false),
+        }
+    }
+
     /// The `IdxDelete` probe and delete of `key` without waiting, over
     /// resident pages (bd-gr02y): `Some(true)` deleted, `Some(false)` not in
     /// the index, `None` declined. A time-travel cursor never writes, and a
@@ -15045,8 +15059,10 @@ struct ColdVdbeState {
     conflict_skip_idx: bool,
     /// Index entries inserted for the current row (cursor_id, key_bytes).
     /// On secondary-index conflict rollback, these entries must be deleted to
-    /// avoid phantom index entries blocking future inserts.
-    pending_idx_entries: Vec<(i32, Vec<u8>)>,
+    /// avoid phantom index entries blocking future inserts. Inline storage up
+    /// to 32 bytes avoids a heap allocation on every inserted row for narrow
+    /// keys (GH#491).
+    pending_idx_entries: Vec<(i32, smallvec::SmallVec<[u8; 32]>)>,
     /// Secondary-index entries removed by the current UPDATE row's
     /// `IdxDelete | OPFLAG_ISUPDATE` opcodes (cursor_id, exact stored key).
     /// The row's `Delete` moves them into its `PendingUpdateRestore`.
@@ -15694,7 +15710,7 @@ impl VdbeEngine {
     }
 
     #[inline]
-    fn take_pending_idx_entries(&mut self) -> Vec<(i32, Vec<u8>)> {
+    fn take_pending_idx_entries(&mut self) -> Vec<(i32, smallvec::SmallVec<[u8; 32]>)> {
         self.cold_state_mut().map_or_else(Vec::new, |cold_state| {
             std::mem::take(&mut cold_state.pending_idx_entries)
         })
@@ -15716,6 +15732,17 @@ impl VdbeEngine {
 
     #[inline]
     fn push_pending_idx_entry(&mut self, cursor_id: i32, key_bytes: Vec<u8>) {
+        self.ensure_cold_state_for(StatementColdState::CONFLICT_TRACKING)
+            .pending_idx_entries
+            .push((cursor_id, smallvec::SmallVec::from_vec(key_bytes)));
+    }
+
+    #[inline]
+    fn push_pending_idx_entry_smallvec(
+        &mut self,
+        cursor_id: i32,
+        key_bytes: smallvec::SmallVec<[u8; 32]>,
+    ) {
         self.ensure_cold_state_for(StatementColdState::CONFLICT_TRACKING)
             .pending_idx_entries
             .push((cursor_id, key_bytes));
@@ -17619,7 +17646,7 @@ impl VdbeEngine {
                             .filter_map(|(cid, key)| {
                                 self.storage_cursors
                                     .get(cid)
-                                    .map(|sc| (sc.root_page, key.clone()))
+                                    .map(|sc| (sc.root_page, key.to_vec()))
                             })
                             .collect()
                     })
@@ -17674,7 +17701,7 @@ impl VdbeEngine {
                 .filter_map(|(cid, key)| {
                     self.cursors
                         .get(&cid)
-                        .map(|cursor| (cursor.root_page, key))
+                        .map(|cursor| (cursor.root_page, key.into_vec()))
                 })
                 .collect();
             let mem_op_cx = self.derive_execution_cx();
@@ -17746,7 +17773,7 @@ impl VdbeEngine {
         let mut new_inserts = Vec::with_capacity(entries.len());
         for (cid, key) in &entries {
             if let Some(sc) = self.storage_cursors.get(cid) {
-                new_inserts.push((sc.root_page, key.clone()));
+                new_inserts.push((sc.root_page, key.to_vec()));
             }
         }
         if new_inserts.is_empty() {
@@ -28774,6 +28801,9 @@ impl VdbeEngine {
                 Ok(self.execute_found_membership_hot(op, at))
             }
             Opcode::IdxInsert if op.p5 == 0 => Ok(self.execute_idx_insert_hot(op)?.then_some(at + 1)),
+            Opcode::IdxInsert if (op.p5 & 1) != 0 => Ok(self
+                .execute_idx_insert_unique_rightmost_hot(op)?
+                .then_some(at + 1)),
             Opcode::IdxDelete => Ok(self.execute_idx_delete_hot(op)?.then_some(at + 1)),
             Opcode::SeekGE | Opcode::SeekGT | Opcode::SeekLE | Opcode::SeekLT => {
                 self.execute_index_seek_hot(op, at)
@@ -28879,8 +28909,99 @@ impl VdbeEngine {
             self.collect_vdbe_metrics,
             DecodeCacheInvalidationReason::WriteMutation,
         );
-        let key = key_bytes.to_vec();
-        self.push_pending_idx_entry(cursor_id, key);
+        let pending_key = smallvec::SmallVec::from_slice(key_bytes);
+        self.push_pending_idx_entry_smallvec(cursor_id, pending_key);
+        if sideband_active {
+            self.make_record_lookaside.clear_buf_and_disarm();
+        }
+        if self.storage_cursor_memdb_count_shortcuts_safe {
+            self.mark_storage_table_dirty(cursor_id);
+        }
+        Ok(true)
+    }
+
+    /// Synchronous rightmost-append fast path for single-column integer
+    /// `UNIQUE` / `PRIMARY KEY` `IdxInsert` (GH#491).
+    ///
+    /// Runs only when the cursor's most recent insert is proven to be the
+    /// rightmost entry in the index, the index's leading column is ASC with
+    /// default bytewise ordering, the new key's leading column is a non-NULL
+    /// integer strictly greater than the previous rightmost integer, and the
+    /// staged rightmost leaf has room without splitting. Any other case
+    /// returns `Ok(false)` with zero state mutation so the interpreter's full
+    /// `IdxInsert` arm handles first-row inserts, splits, conflicts, NULLs,
+    /// non-integers, DESC indexes, and custom collations.
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_idx_insert_unique_rightmost_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        if op.p3 != 1
+            || (op.p5 & OPFLAG_IDX_NCHANGE) != 0
+            || self.conflict_skip_idx()
+        {
+            return Ok(false);
+        }
+        let cursor_id = op.p1;
+        let key_reg = op.p2;
+        let builtin_overridden = self.builtin_collations_overridden();
+        let sideband_active = self.make_record_lookaside.sideband_is_armed_for(key_reg);
+        let key_bytes = if sideband_active {
+            self.make_record_lookaside.buf_bytes()
+        } else {
+            if key_reg < 0 {
+                return Ok(false);
+            }
+            match self.registers.get(key_reg as usize) {
+                Some(SqliteValue::Blob(bytes)) => bytes.as_ref(),
+                _ => return Ok(false),
+            }
+        };
+        let Some(new_int) = decode_first_record_integer(key_bytes) else {
+            return Ok(false);
+        };
+        let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(false);
+        };
+        if !sc.writable || sc.staged_build.is_some() || sc.membership_set.is_some() {
+            return Ok(false);
+        }
+        if sc.cursor.index_desc_flags().first().copied() == Some(true) {
+            return Ok(false);
+        }
+        if let Some(Some(name)) = sc.cursor.index_collations().first()
+            && (builtin_overridden || !name.eq_ignore_ascii_case("BINARY"))
+        {
+            return Ok(false);
+        }
+        let Some(last_pos) = sc.last_rightmost_unique_index_position else {
+            return Ok(false);
+        };
+        let Some([SqliteValue::Integer(last_int)]) =
+            sc.last_rightmost_unique_index_prefix.as_deref()
+        else {
+            return Ok(false);
+        };
+        if new_int <= *last_int || sc.cursor.position_stamp() != Some(last_pos) {
+            return Ok(false);
+        }
+        if !sc
+            .cursor
+            .try_index_append_rightmost_resident_sync(&sc.cx, key_bytes)?
+        {
+            return Ok(false);
+        }
+        if let Some([slot]) = sc.last_rightmost_unique_index_prefix.as_deref_mut() {
+            *slot = SqliteValue::Integer(new_int);
+        }
+        sc.last_rightmost_unique_index_position = sc.cursor.position_stamp();
+        invalidate_storage_cursor_row_cache_with_reason(
+            sc,
+            self.collect_vdbe_metrics,
+            DecodeCacheInvalidationReason::WriteMutation,
+        );
+        let pending_key = smallvec::SmallVec::from_slice(key_bytes);
+        let oe_flag = (op.p5 >> 1) & 0x0F;
+        self.constraint_failure_action = ConstraintFailureAction::from_oe(oe_flag);
+        self.push_pending_idx_entry_smallvec(cursor_id, pending_key);
         if sideband_active {
             self.make_record_lookaside.clear_buf_and_disarm();
         }
@@ -36383,6 +36504,54 @@ fn parse_non_null_index_prefix(key_bytes: &[u8], key_columns: usize) -> Option<V
         return None;
     }
     Some(fields.into_iter().take(key_columns).collect())
+}
+
+/// Zero-allocation decoder for the leading integer column of a SQLite record.
+///
+/// Returns `Some(v)` strictly when column 0 has an integer serial type
+/// (`1..=6`, `8`, or `9`) and its payload bytes are in bounds. NULL, REAL,
+/// TEXT, BLOB, empty, or truncated records return `None`.
+#[inline]
+fn decode_first_record_integer(record: &[u8]) -> Option<i64> {
+    let (header_size_u64, hdr_len) = read_varint(record)?;
+    let header_size = usize::try_from(header_size_u64).ok()?;
+    if header_size <= hdr_len || header_size > record.len() {
+        return None;
+    }
+    let (serial_type, _) = read_varint(&record[hdr_len..header_size])?;
+    let body = &record[header_size..];
+    match serial_type {
+        8 => Some(0),
+        9 => Some(1),
+        1 => body.first().map(|&b| i64::from(i8::from_be_bytes([b]))),
+        2 => {
+            let bytes: [u8; 2] = body.get(..2)?.try_into().ok()?;
+            Some(i64::from(i16::from_be_bytes(bytes)))
+        }
+        3 => {
+            let bytes: [u8; 3] = body.get(..3)?.try_into().ok()?;
+            let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+            Some(i64::from(i32::from_be_bytes([
+                sign, bytes[0], bytes[1], bytes[2],
+            ])))
+        }
+        4 => {
+            let bytes: [u8; 4] = body.get(..4)?.try_into().ok()?;
+            Some(i64::from(i32::from_be_bytes(bytes)))
+        }
+        5 => {
+            let bytes: [u8; 6] = body.get(..6)?.try_into().ok()?;
+            let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+            Some(i64::from_be_bytes([
+                sign, sign, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+            ]))
+        }
+        6 => {
+            let bytes: [u8; 8] = body.get(..8)?.try_into().ok()?;
+            Some(i64::from_be_bytes(bytes))
+        }
+        _ => None,
+    }
 }
 
 /// Every field of an index record, when none is NULL.

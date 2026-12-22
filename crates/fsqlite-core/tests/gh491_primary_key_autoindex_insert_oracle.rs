@@ -1,0 +1,273 @@
+//! Differential oracle tests for GH#491: synchronous rightmost append on
+//! secondary-autoindex `PRIMARY KEY` / `UNIQUE` bulk inserts (`INT PRIMARY KEY`
+//! vs `INTEGER PRIMARY KEY`).
+
+use fsqlite_core::connection::Connection;
+use fsqlite_types::value::SqliteValue;
+use rusqlite::types::Value as RusqliteValue;
+use tempfile::tempdir;
+
+async fn fsqlite_rows(conn: &Connection, sql: &str) -> Vec<Vec<String>> {
+    conn.query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("fsqlite query failed for `{sql}`: {e}"))
+        .into_iter()
+        .map(|row| {
+            row.values()
+                .iter()
+                .map(|val| match val {
+                    SqliteValue::Null => "NULL".to_owned(),
+                    SqliteValue::Integer(i) => format!("I:{i}"),
+                    SqliteValue::Float(f) => format!("F:{f:.12}"),
+                    SqliteValue::Text(s) => format!("T:{s}"),
+                    SqliteValue::Blob(b) => format!("B:{b:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .unwrap_or_else(|e| panic!("rusqlite prepare failed for `{sql}`: {e}"));
+    let col_count = stmt.column_count();
+    stmt.query_map([], |row| {
+        let mut out = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            let val: RusqliteValue = row.get(idx)?;
+            let fmt = match val {
+                RusqliteValue::Null => "NULL".to_owned(),
+                RusqliteValue::Integer(i) => format!("I:{i}"),
+                RusqliteValue::Real(f) => format!("F:{f:.12}"),
+                RusqliteValue::Text(s) => format!("T:{s}"),
+                RusqliteValue::Blob(b) => format!("B:{b:?}"),
+            };
+            out.push(fmt);
+        }
+        Ok(out)
+    })
+    .unwrap_or_else(|e| panic!("rusqlite query failed for `{sql}`: {e}"))
+    .map(|r| r.expect("row"))
+    .collect()
+}
+
+async fn assert_parity(fconn: &Connection, rconn: &rusqlite::Connection, sql: &str) {
+    let got = fsqlite_rows(fconn, sql).await;
+    let want = sqlite_rows(rconn, sql);
+    assert_eq!(got, want, "result mismatch for `{sql}`");
+}
+
+async fn exec_both(fconn: &Connection, rconn: &rusqlite::Connection, stmts: &[&str]) {
+    for sql in stmts {
+        fconn
+            .execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("fsqlite execute failed for `{sql}`: {e}"));
+        rconn
+            .execute(sql, [])
+            .unwrap_or_else(|e| panic!("rusqlite execute failed for `{sql}`: {e}"));
+    }
+}
+
+async fn run_bulk_and_edge_suite(fconn: &Connection, rconn: &rusqlite::Connection) {
+    // 1. GH#491 repro shape (non-INTEGER INT PRIMARY KEY autoindex) large enough
+    //    to drive >100 leaf splits and multi-level interior splits.
+    exec_both(
+        fconn,
+        rconn,
+        &[
+            "CREATE TABLE t(a INT PRIMARY KEY, b VARCHAR);",
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 25000) \
+             INSERT INTO t SELECT x, 'name'||x FROM cnt;",
+        ],
+    )
+    .await;
+
+    assert_parity(fconn, rconn, "PRAGMA integrity_check;").await;
+    assert_parity(fconn, rconn, "SELECT count(*), min(a), max(a), sum(a) FROM t;").await;
+    assert_parity(
+        fconn,
+        rconn,
+        "SELECT a, b FROM t WHERE a IN (1, 2, 255, 256, 12345, 24999, 25000) ORDER BY a;",
+    )
+    .await;
+    assert_parity(fconn, rconn, "SELECT a, b FROM t ORDER BY a DESC LIMIT 5;").await;
+    assert_parity(fconn, rconn, "SELECT a, b FROM t ORDER BY a ASC LIMIT 5;").await;
+
+    // 2. Duplicate rejection (ABORT, IGNORE, REPLACE) and float-equal-to-int collision.
+    assert!(
+        fconn
+            .execute("INSERT INTO t VALUES (25000, 'dup');")
+            .await
+            .is_err(),
+        "duplicate rightmost PK must fail"
+    );
+    assert!(
+        rconn
+            .execute("INSERT INTO t VALUES (25000, 'dup');", [])
+            .is_err(),
+        "rusqlite duplicate rightmost PK must fail"
+    );
+    assert!(
+        fconn
+            .execute("INSERT INTO t VALUES (12345, 'dup_mid');")
+            .await
+            .is_err(),
+        "duplicate middle PK must fail"
+    );
+    assert!(
+        fconn
+            .execute("INSERT INTO t VALUES (25000.0, 'dup_float');")
+            .await
+            .is_err(),
+        "float equal to rightmost integer PK must fail"
+    );
+    assert!(
+        rconn
+            .execute("INSERT INTO t VALUES (25000.0, 'dup_float');", [])
+            .is_err(),
+        "rusqlite float equal to rightmost integer PK must fail"
+    );
+
+    exec_both(
+        fconn,
+        rconn,
+        &[
+            "INSERT OR IGNORE INTO t VALUES (25000, 'ignored'), (25001, 'added_after_ignore'), (25001, 'ignored_2'), (25002, 'added_2');",
+            "INSERT OR REPLACE INTO t VALUES (1, 'replaced_1'), (25002, 'replaced_last'), (25003, 'after_replace');",
+            "INSERT INTO t VALUES (NULL, 'null_pk_1'), (NULL, 'null_pk_2'), (-10, 'neg_10'), (-1, 'neg_1');",
+        ],
+    )
+    .await;
+
+    assert_parity(fconn, rconn, "PRAGMA integrity_check;").await;
+    assert_parity(fconn, rconn, "SELECT count(*), min(a), max(a), sum(a) FROM t;").await;
+    assert_parity(
+        fconn,
+        rconn,
+        "SELECT a, b FROM t WHERE a IS NULL OR a IN (-10, -1, 1, 25000, 25001, 25002, 25003) ORDER BY a, b;",
+    )
+    .await;
+
+    // 3. All SQLite integer serial-type width boundaries (i8/i16/i24/i32/i48/i64, 0, 1, negatives).
+    exec_both(
+        fconn,
+        rconn,
+        &[
+            "CREATE TABLE bounds(k INT PRIMARY KEY, tag TEXT);",
+            "INSERT INTO bounds VALUES \
+                (-9223372036854775808, 'i64_min'), \
+                (-140737488355329, 'neg_over_i48'), \
+                (-140737488355328, 'i48_min'), \
+                (-2147483649, 'neg_over_i32'), \
+                (-2147483648, 'i32_min'), \
+                (-8388609, 'neg_over_i24'), \
+                (-8388608, 'i24_min'), \
+                (-32769, 'neg_over_i16'), \
+                (-32768, 'i16_min'), \
+                (-129, 'neg_over_i8'), \
+                (-128, 'i8_min'), \
+                (-1, 'neg_1'), \
+                (0, 'zero'), \
+                (1, 'one'), \
+                (2, 'two'), \
+                (127, 'i8_max'), \
+                (128, 'over_i8'), \
+                (32767, 'i16_max'), \
+                (32768, 'over_i16'), \
+                (8388607, 'i24_max'), \
+                (8388608, 'over_i24'), \
+                (2147483647, 'i32_max'), \
+                (2147483648, 'over_i32'), \
+                (140737488355327, 'i48_max'), \
+                (140737488355328, 'over_i48'), \
+                (9223372036854775807, 'i64_max');",
+        ],
+    )
+    .await;
+    assert_parity(fconn, rconn, "PRAGMA integrity_check;").await;
+    assert_parity(fconn, rconn, "SELECT k, tag FROM bounds ORDER BY k;").await;
+    assert!(
+        fconn
+            .execute("INSERT INTO bounds VALUES (9223372036854775807, 'dup_max');")
+            .await
+            .is_err(),
+        "duplicate i64::MAX must fail"
+    );
+
+    // 4. DESC primary key and COLLATE NOCASE unique index must NOT misuse ASC BINARY fast path.
+    exec_both(
+        fconn,
+        rconn,
+        &[
+            "CREATE TABLE desc_pk(a INT PRIMARY KEY DESC, b TEXT);",
+            "INSERT INTO desc_pk VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e');",
+            "CREATE TABLE nocase_u(a TEXT UNIQUE COLLATE NOCASE, b INT);",
+            "INSERT INTO nocase_u VALUES ('alpha', 1), ('beta', 2);",
+        ],
+    )
+    .await;
+    assert!(
+        fconn
+            .execute("INSERT INTO desc_pk VALUES (3, 'dup');")
+            .await
+            .is_err(),
+        "DESC PK duplicate must fail"
+    );
+    assert!(
+        fconn
+            .execute("INSERT INTO nocase_u VALUES ('BETA', 3);")
+            .await
+            .is_err(),
+        "COLLATE NOCASE duplicate must fail"
+    );
+    assert_parity(fconn, rconn, "PRAGMA integrity_check;").await;
+    assert_parity(fconn, rconn, "SELECT a, b FROM desc_pk ORDER BY a DESC;").await;
+    assert_parity(fconn, rconn, "SELECT a, b FROM nocase_u ORDER BY b;").await;
+}
+
+#[test]
+fn gh491_int_primary_key_autoindex_oracle_memory() {
+    asupersync::test_utils::run_test(|| async {
+        let fconn = Connection::open(":memory:")
+            .await
+            .expect("open fsqlite :memory:");
+        let rconn = rusqlite::Connection::open_in_memory().expect("open rusqlite :memory:");
+        run_bulk_and_edge_suite(&fconn, &rconn).await;
+    });
+}
+
+#[test]
+fn gh491_int_primary_key_autoindex_oracle_file_wal() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempdir().expect("tempdir");
+        let fpath = dir.path().join("fsqlite_gh491.db");
+        let rpath = dir.path().join("sqlite_gh491.db");
+        let fpath_str = fpath.to_str().expect("utf8 temp path");
+        let fconn = Connection::open(fpath_str)
+            .await
+            .expect("open fsqlite file");
+        let rconn = rusqlite::Connection::open(&rpath).expect("open rusqlite file");
+        fconn
+            .execute("PRAGMA journal_mode=WAL;")
+            .await
+            .expect("fsqlite wal");
+        rconn
+            .execute_batch("PRAGMA journal_mode=WAL;")
+            .expect("rusqlite wal");
+        run_bulk_and_edge_suite(&fconn, &rconn).await;
+        drop(fconn);
+        // Reopen from disk to prove persisted B-tree integrity across WAL reload.
+        let reopened = Connection::open(fpath_str)
+            .await
+            .expect("reopen fsqlite file");
+        assert_parity(&reopened, &rconn, "PRAGMA integrity_check;").await;
+        assert_parity(
+            &reopened,
+            &rconn,
+            "SELECT count(*), min(a), max(a), sum(a) FROM t;",
+        )
+        .await;
+    });
+}

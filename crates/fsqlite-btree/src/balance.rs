@@ -72,6 +72,20 @@ pub(crate) struct QuickBalanceResult {
     pub(crate) new_cell_ptr: u16,
 }
 
+/// Result of an O(1) rightmost `LeafIndex` append split (GH#491), carrying
+/// both the updated parent interior page and the brand-new rightmost leaf so
+/// the cursor can keep its stack positioned at `R[0]` without a root-to-leaf
+/// re-seek.
+pub(crate) struct QuickIndexBalanceResult {
+    pub(crate) new_pgno: PageNumber,
+    pub(crate) new_page_data: PageData,
+    pub(crate) new_header: BtreePageHeader,
+    pub(crate) new_cell_ptr: u16,
+    pub(crate) parent_page_data: PageData,
+    pub(crate) parent_header: BtreePageHeader,
+    pub(crate) parent_new_cell_ptr: u16,
+}
+
 // ---------------------------------------------------------------------------
 // Gathered cell descriptor
 // ---------------------------------------------------------------------------
@@ -566,6 +580,221 @@ pub(crate) async fn balance_quick_known_divider_rowid<W: PageWriter>(
         new_page_data,
         new_header,
         new_cell_ptr: cell_ptr,
+    }))
+}
+
+/// O(1) rightmost `LeafIndex` append split (GH#491).
+///
+/// When sequentially appending to a full packed rightmost `LeafIndex` page
+/// `L` (`cell_count >= 2`, zero freeblocks, zero fragmented bytes, cells packed
+/// downward so the last cell sits at `content_offset` directly ahead of the
+/// penultimate cell and has no overflow chain), promote `L`'s last cell
+/// `c_{N-1}` into `parent_page_no` with `left_child = L`, pop `c_{N-1}` off
+/// `L` by advancing `L`'s `cell_content_offset` and decrementing `cell_count`,
+/// place `overflow_cell` onto a brand-new rightmost leaf `R`, and set
+/// `parent.right_child = R`.
+///
+/// Returns `Ok(None)` without writing anything whenever any precondition fails
+/// (parent is not `InteriorIndex`, `L` is not `parent.right_child`, `L` has
+/// freeblocks/fragmentation/non-adjacent tail/overflow on `c_{N-1}`, or
+/// `parent` lacks room for the promoted divider), leaving `balance_nonroot` to
+/// handle the general case.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn balance_quick_index_rightmost<W: PageWriter>(
+    cx: &Cx,
+    writer: &mut W,
+    parent_page_no: PageNumber,
+    leaf_page_no: PageNumber,
+    leaf_image: Option<PageData>,
+    overflow_cell: &[u8],
+    usable_size: u32,
+    page_size: u32,
+) -> Result<Option<QuickIndexBalanceResult>> {
+    let mut parent_data = writer.read_page_data(cx, parent_page_no).await?;
+    let parent_offset = header_offset_for_page(parent_page_no);
+    let parent_header = parse_page_header(parent_data.as_bytes(), parent_page_no)?;
+    if parent_header.page_type != BtreePageType::InteriorIndex
+        || parent_header.right_child != Some(leaf_page_no)
+    {
+        return Ok(None);
+    }
+
+    let mut leaf_data = match leaf_image {
+        Some(image) => image,
+        None => writer.read_page_data(cx, leaf_page_no).await?,
+    };
+    let leaf_offset = header_offset_for_page(leaf_page_no);
+    let leaf_header = parse_page_header(leaf_data.as_bytes(), leaf_page_no)?;
+    if leaf_header.page_type != BtreePageType::LeafIndex
+        || leaf_header.cell_count < 2
+        || leaf_header.first_freeblock != 0
+        || leaf_header.fragmented_free_bytes != 0
+    {
+        return Ok(None);
+    }
+
+    let leaf_usable = usable_prefix(leaf_data.as_bytes(), usable_size);
+    let last_idx = usize::from(leaf_header.cell_count - 1);
+    let prev_idx = last_idx - 1;
+    let ptrs_base = leaf_offset + usize::from(BTREE_LEAF_HEADER_SIZE);
+    let last_ptr_off = ptrs_base + last_idx * usize::from(CELL_POINTER_SIZE);
+    let prev_ptr_off = ptrs_base + prev_idx * usize::from(CELL_POINTER_SIZE);
+    if last_ptr_off + 2 > leaf_usable.len() {
+        return Ok(None);
+    }
+    let last_ptr = u16::from_be_bytes([leaf_usable[last_ptr_off], leaf_usable[last_ptr_off + 1]]);
+    let prev_ptr = u16::from_be_bytes([leaf_usable[prev_ptr_off], leaf_usable[prev_ptr_off + 1]]);
+    let leaf_content_offset = leaf_header.content_offset(usable_size);
+    if usize::from(last_ptr) != leaf_content_offset {
+        return Ok(None);
+    }
+
+    let last_cell = CellRef::parse(
+        leaf_usable,
+        usize::from(last_ptr),
+        BtreePageType::LeafIndex,
+        usable_size,
+    )?;
+    if last_cell.overflow_page.is_some() {
+        return Ok(None);
+    }
+    let last_cell_size = cell_on_page_size_from_ref(&last_cell, usize::from(last_ptr));
+    let last_alloc_len = last_cell_size.max(MIN_CELL_ALLOCATION);
+    let Some(next_leaf_content_offset) = usize::from(last_ptr).checked_add(last_alloc_len) else {
+        return Ok(None);
+    };
+    // Require `c_{N-2}` to sit immediately after `c_{N-1}` so popping `c_{N-1}`
+    // leaves `[next_leaf_content_offset .. usable_size]` 100% contiguous with
+    // zero freeblocks and zero fragmented bytes.
+    if next_leaf_content_offset != usize::from(prev_ptr)
+        || next_leaf_content_offset > usable_size as usize
+    {
+        return Ok(None);
+    }
+
+    // Check that the parent interior index page has room for the promoted cell
+    // `[4-byte left_child = leaf_page_no, last_cell_bytes]` without splitting.
+    let divider_size = 4 + last_cell_size;
+    let divider_alloc_len = divider_size.max(MIN_CELL_ALLOCATION);
+    let parent_ptr_write_offset = parent_offset
+        + usize::from(parent_header.page_type.header_size())
+        + (usize::from(parent_header.cell_count) * usize::from(CELL_POINTER_SIZE));
+    let Some(new_parent_content_offset) = parent_header
+        .content_offset(usable_size)
+        .checked_sub(divider_alloc_len)
+    else {
+        return Ok(None);
+    };
+    if parent_ptr_write_offset + usize::from(CELL_POINTER_SIZE) > new_parent_content_offset {
+        return Ok(None);
+    }
+
+    // Check that the overflow cell fits on a fresh rightmost leaf page.
+    let new_cell_size = overflow_cell.len();
+    let new_alloc_len = new_cell_size.max(MIN_CELL_ALLOCATION);
+    let Some(new_content_start) = (usable_size as usize).checked_sub(new_alloc_len) else {
+        return Ok(None);
+    };
+    if new_content_start < usize::from(BTREE_LEAF_HEADER_SIZE) + usize::from(CELL_POINTER_SIZE) {
+        return Ok(None);
+    }
+
+    // Copy the promoted leaf cell bytes before mutating `leaf_data`.
+    let promoted_cell_bytes =
+        leaf_usable[usize::from(last_ptr)..usize::from(last_ptr) + last_cell_size].to_vec();
+
+    // Allocate and initialize the fresh rightmost leaf `R` with `[overflow_cell]`.
+    let new_pgno = writer.allocate_page(cx).await?;
+    let new_offset = header_offset_for_page(new_pgno);
+    if new_content_start
+        < new_offset + usize::from(BTREE_LEAF_HEADER_SIZE) + usize::from(CELL_POINTER_SIZE)
+    {
+        let _ = writer.free_page(cx, new_pgno).await;
+        return Ok(None);
+    }
+    let mut new_page = vec![0u8; page_size as usize];
+    #[allow(clippy::cast_possible_truncation)]
+    let new_header = BtreePageHeader {
+        page_type: BtreePageType::LeafIndex,
+        first_freeblock: 0,
+        cell_count: 1,
+        cell_content_offset: new_content_start as u32,
+        fragmented_free_bytes: 0,
+        right_child: None,
+    };
+    new_header.write(&mut new_page, new_offset);
+    #[allow(clippy::cast_possible_truncation)]
+    let new_cell_ptr = new_content_start as u16;
+    let new_ptr_offset = new_offset + usize::from(BTREE_LEAF_HEADER_SIZE);
+    new_page[new_ptr_offset..new_ptr_offset + 2].copy_from_slice(&new_cell_ptr.to_be_bytes());
+    new_page[new_content_start..new_content_start + new_cell_size].copy_from_slice(overflow_cell);
+
+    let new_page_data = PageData::from_vec(new_page);
+    if let Err(err) = writer
+        .write_page_data(cx, new_pgno, new_page_data.clone())
+        .await
+    {
+        let _ = writer.free_page(cx, new_pgno).await;
+        return Err(err);
+    }
+
+    // Pop `c_{N-1}` from `L` by updating its header and clearing the removed
+    // pointer slot; all earlier cells `c_0..c_{N-2}` remain untouched in place.
+    let original_leaf_data = leaf_data.clone();
+    {
+        let leaf_bytes = leaf_data.as_bytes_mut();
+        leaf_bytes[last_ptr_off..last_ptr_off + 2].fill(0);
+        let mut updated_leaf_header = leaf_header;
+        updated_leaf_header.cell_count -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            updated_leaf_header.cell_content_offset = next_leaf_content_offset as u32;
+        }
+        updated_leaf_header.write(leaf_bytes, leaf_offset);
+    }
+    if let Err(err) = writer.write_page_data(cx, leaf_page_no, leaf_data).await {
+        let _ = writer.free_page(cx, new_pgno).await;
+        return Err(err);
+    }
+
+    // Append `[leaf_page_no, promoted_cell_bytes]` to `parent` and update
+    // `parent.right_child = Some(new_pgno)`.
+    #[allow(clippy::cast_possible_truncation)]
+    let parent_new_cell_ptr = new_parent_content_offset as u16;
+    let mut updated_parent_header = parent_header;
+    updated_parent_header.cell_count += 1;
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        updated_parent_header.cell_content_offset = new_parent_content_offset as u32;
+    }
+    updated_parent_header.right_child = Some(new_pgno);
+    {
+        let parent_bytes = parent_data.as_bytes_mut();
+        parent_bytes[new_parent_content_offset..new_parent_content_offset + 4]
+            .copy_from_slice(&leaf_page_no.get().to_be_bytes());
+        parent_bytes[new_parent_content_offset + 4..new_parent_content_offset + divider_size]
+            .copy_from_slice(&promoted_cell_bytes);
+        parent_bytes[parent_ptr_write_offset..parent_ptr_write_offset + 2]
+            .copy_from_slice(&parent_new_cell_ptr.to_be_bytes());
+        updated_parent_header.write(parent_bytes, parent_offset);
+    }
+    if let Err(err) = writer
+        .write_page_data(cx, parent_page_no, parent_data.clone())
+        .await
+    {
+        restore_page_best_effort(cx, writer, leaf_page_no, &original_leaf_data).await;
+        let _ = writer.free_page(cx, new_pgno).await;
+        return Err(err);
+    }
+
+    Ok(Some(QuickIndexBalanceResult {
+        new_pgno,
+        new_page_data,
+        new_header,
+        new_cell_ptr,
+        parent_page_data: parent_data,
+        parent_header: updated_parent_header,
+        parent_new_cell_ptr,
     }))
 }
 

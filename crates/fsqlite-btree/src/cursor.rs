@@ -12316,6 +12316,11 @@ impl<P: PageWriter> BtCursor<P> {
                 None
             };
 
+            let root_is_index_append = root_entry.header.page_type
+                == cell::BtreePageType::LeafIndex
+                && insert_idx == root_entry.header.cell_count
+                && root_entry.header.cell_count >= 2;
+
             // Leaf is the root — push root down first.
             let child_pgno = balance::balance_deeper(
                 cx,
@@ -12326,6 +12331,62 @@ impl<P: PageWriter> BtCursor<P> {
             )
             .await?;
             self.note_split_event();
+
+            // GH#491: when sequentially appending to a full root index leaf,
+            // promote its last cell into the new interior root and place the
+            // new key on a fresh rightmost leaf in O(1), keeping the cursor
+            // positioned at R[0] for immediate sync appends.
+            if root_is_index_append {
+                let quick_balance_start = instrumentation::profile_start();
+                match balance::balance_quick_index_rightmost(
+                    cx,
+                    &mut self.pager,
+                    self.root_page,
+                    child_pgno,
+                    None,
+                    cell_data,
+                    self.usable_size,
+                    self.page_size,
+                )
+                .await
+                {
+                    Ok(Some(result)) => {
+                        instrumentation::record_quick_balance_attempt(quick_balance_start, true);
+                        self.note_split_event();
+                        let parent_mut = Self::page_mutation_counter(&result.parent_page_data);
+                        let leaf_mut = Self::page_mutation_counter(&result.new_page_data);
+                        let parent_cell_idx = result.parent_header.cell_count;
+                        self.stack.clear();
+                        self.stack.push(StackEntry {
+                            page_no: self.root_page,
+                            page_data: result.parent_page_data,
+                            header: result.parent_header,
+                            cell_pointers: vec![result.parent_new_cell_ptr],
+                            mutation_counter: parent_mut,
+                            usable_size: self.usable_size,
+                            cell_idx: parent_cell_idx,
+                        });
+                        self.stack.push(StackEntry {
+                            page_no: result.new_pgno,
+                            page_data: result.new_page_data,
+                            header: result.new_header,
+                            cell_pointers: vec![result.new_cell_ptr],
+                            mutation_counter: leaf_mut,
+                            usable_size: self.usable_size,
+                            cell_idx: 0,
+                        });
+                        self.at_eof = false;
+                        self.last_index_insert_past_rightmost = true;
+                        self.last_known_depth = Some(2);
+                        self.clear_cell_slot_caches();
+                        return Ok(());
+                    }
+                    Ok(None) => {
+                        instrumentation::record_quick_balance_attempt(quick_balance_start, false);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
 
             // bd-71uar: when sequentially appending to a full root table leaf,
             // keep all existing cells packed on `child_pgno` and put only the
@@ -12493,6 +12554,64 @@ impl<P: PageWriter> BtCursor<P> {
                         }
                         Err(err) => return Err(err),
                     }
+                }
+            }
+
+            // GH#491: O(1) rightmost LeafIndex append split. Keeps the full
+            // leaf 99%+ packed by promoting only its last cell into the parent
+            // interior page and placing `cell_data` on a fresh rightmost leaf,
+            // updating `self.stack` in place so the next sequential key hits
+            // the synchronous append fast path without a root-to-leaf re-seek.
+            if leaf_page_type == cell::BtreePageType::LeafIndex
+                && insert_idx == leaf_cell_count
+                && leaf_cell_count >= 2
+                && child_idx == parent_cell_count as usize
+            {
+                let leaf_page_data = self.stack[depth - 1].page_data.clone();
+                let quick_balance_start = instrumentation::profile_start();
+                match balance::balance_quick_index_rightmost(
+                    cx,
+                    &mut self.pager,
+                    parent_page_no,
+                    leaf_page_no,
+                    Some(leaf_page_data),
+                    cell_data,
+                    self.usable_size,
+                    self.page_size,
+                )
+                .await
+                {
+                    Ok(Some(result)) => {
+                        instrumentation::record_quick_balance_attempt(quick_balance_start, true);
+                        self.note_split_event();
+                        let parent_mut = Self::page_mutation_counter(&result.parent_page_data);
+                        let leaf_mut = Self::page_mutation_counter(&result.new_page_data);
+                        let parent_cell_idx = result.parent_header.cell_count;
+                        let parent_entry = &mut self.stack[depth - 2];
+                        parent_entry.page_data = result.parent_page_data;
+                        parent_entry.header = result.parent_header;
+                        parent_entry.cell_pointers.push(result.parent_new_cell_ptr);
+                        parent_entry.mutation_counter = parent_mut;
+                        parent_entry.cell_idx = parent_cell_idx;
+                        self.stack[depth - 1] = StackEntry {
+                            page_no: result.new_pgno,
+                            page_data: result.new_page_data,
+                            header: result.new_header,
+                            cell_pointers: vec![result.new_cell_ptr],
+                            mutation_counter: leaf_mut,
+                            usable_size: self.usable_size,
+                            cell_idx: 0,
+                        };
+                        self.at_eof = false;
+                        self.last_index_insert_past_rightmost = true;
+                        self.last_known_depth = Some(depth);
+                        self.clear_cell_slot_caches();
+                        return Ok(());
+                    }
+                    Ok(None) => {
+                        instrumentation::record_quick_balance_attempt(quick_balance_start, false);
+                    }
+                    Err(err) => return Err(err),
                 }
             }
 
@@ -13426,6 +13545,87 @@ impl<P: PageWriter> BtCursor<P> {
         );
         self.last_known_depth = Some(self.stack.len());
         instrumentation::set_depth_gauge(self.stack.len());
+        instrumentation::record_operation(BtreeOpType::Insert);
+        instrumentation::record_no_split_reuse_hit();
+        self.bump_row_image_epoch();
+        Ok(true)
+    }
+
+    /// Synchronous rightmost-leaf append for an index cursor already positioned
+    /// on the rightmost insert edge whose staged leaf has room (GH#491).
+    ///
+    /// The caller must already have proved that `key` sorts strictly after
+    /// every key in the index (and satisfies uniqueness if the index is
+    /// UNIQUE). Returns `Ok(false)` with zero mutation whenever the cursor is
+    /// not on the rightmost leaf edge, b-tree debug tracing is enabled, `key`
+    /// spills to overflow pages, the leaf needs a split, or the leaf is not
+    /// currently staged as an in-place writable image.
+    pub fn try_index_append_rightmost_resident_sync(
+        &mut self,
+        cx: &Cx,
+        key: &[u8],
+    ) -> Result<bool> {
+        if self.is_table
+            || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG)
+            || !self.is_on_rightmost_insert_edge()
+        {
+            return Ok(false);
+        }
+        observe_cursor_cancellation(cx)?;
+        let mut cell_data = std::mem::take(&mut self.cell_buf);
+        let inserted = self.try_index_append_rightmost_resident_sync_with(cx, key, &mut cell_data);
+        self.cell_buf = cell_data;
+        inserted
+    }
+
+    fn try_index_append_rightmost_resident_sync_with(
+        &mut self,
+        _cx: &Cx,
+        key: &[u8],
+        cell_data: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let depth = self.stack.len();
+        if depth == 0 || self.stack[0].page_no != self.root_page {
+            return Ok(false);
+        }
+        if self.encode_index_leaf_cell_local_into(key, cell_data)? < key.len() {
+            return Ok(false);
+        }
+        let insert_idx = self.stack[depth - 1].header.cell_count;
+        let Some(plan) = Self::plan_leaf_insert(
+            &mut self.stack[depth - 1],
+            self.usable_size,
+            insert_idx,
+            cell_data.len(),
+        )?
+        else {
+            return Ok(false);
+        };
+        debug_assert!(!plan.used_freeblock, "index leaves allocate from the gap");
+        let leaf_page_no = self.stack[depth - 1].page_no;
+        self.clear_seek_cache();
+        let mut write = |page_bytes: &mut [u8]| plan.write(page_bytes, cell_data);
+        let Some(image) =
+            self.try_rewrite_top_page_in_staged_image(depth, leaf_page_no, &mut write)
+        else {
+            return Ok(false);
+        };
+        let entry = &mut self.stack[depth - 1];
+        entry.header = plan.new_header;
+        debug_assert_eq!(plan.insert_at, plan.old_len);
+        entry.cell_pointers.push(plan.new_cell_offset);
+        entry.mutation_counter = Self::page_mutation_counter(&image);
+        entry.page_data = image;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            entry.cell_idx = plan.insert_at as u16;
+        }
+        self.at_eof = false;
+        self.cached_leaf_image = CachedLeafImage::None;
+        self.clear_cell_slot_caches();
+        self.last_index_insert_past_rightmost = true;
+        self.last_known_depth = Some(depth);
+        instrumentation::set_depth_gauge(depth);
         instrumentation::record_operation(BtreeOpType::Insert);
         instrumentation::record_no_split_reuse_hit();
         self.bump_row_image_epoch();
