@@ -228,8 +228,10 @@ fn written_subquery_width(select: &SelectStatement) -> usize {
     }
 }
 
-/// `sqlite3ExprVectorSize` before any `*` is expanded.
-fn written_vector_size(expr: &Expr) -> usize {
+/// `sqlite3ExprVectorSize` before any `*` is expanded: the size stock tests an
+/// operand by in the positions [`check_written_sizes`] names.
+#[must_use]
+pub fn written_vector_size(expr: &Expr) -> usize {
     match expr {
         Expr::RowValue(items, _) => items.len(),
         Expr::Subquery(select, _) => written_subquery_width(select),
@@ -400,7 +402,11 @@ fn check_scalar(expr: &Expr) -> Check {
 /// text gives ([`written_vector_size`]): `(a, b) = (SELECT * FROM t)` is
 /// misuse whatever `t`'s width. A simple `CASE` and `IN` are not tested
 /// there, and nothing below a subquery is.
-fn check_written_sizes(expr: &Expr) -> Result<(), RowValueMisused> {
+///
+/// # Errors
+///
+/// [`RowValueMisused`] for operands whose written sizes differ.
+pub fn check_written_sizes(expr: &Expr) -> Result<(), RowValueMisused> {
     match expr {
         Expr::BinaryOp {
             left, op, right, ..

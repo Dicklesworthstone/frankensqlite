@@ -4116,20 +4116,8 @@ impl<'a> SelectStructureResolver<'a> {
                             Expr::BinaryOp {
                                 op, left, right, ..
                             } => {
-                                let connection = self.connection;
-                                let visible_ctes = self.visible_ctes();
-                                let operand_width = |operand: &Expr| -> usize {
-                                    match operand {
-                                        Expr::RowValue(values, _) => values.len(),
-                                        Expr::Subquery(sub, _) => connection
-                                            .select_result_column_count(
-                                                sub,
-                                                &visible_ctes,
-                                                &mut Vec::new(),
-                                            ),
-                                        _ => 1,
-                                    }
-                                };
+                                let operand_width =
+                                    |operand: &Expr| self.compared_operand_width(operand);
                                 if !self.view_definition_mode
                                     && matches!(
                                         op,
@@ -4211,18 +4199,31 @@ impl<'a> SelectStructureResolver<'a> {
                             Expr::Between {
                                 expr, low, high, ..
                             } => {
-                                stack.push(StructTask::Expr {
-                                    expr: high,
-                                    named_windows,
-                                });
-                                stack.push(StructTask::Expr {
-                                    expr: low,
-                                    named_windows,
-                                });
-                                stack.push(StructTask::Expr {
-                                    expr,
-                                    named_windows,
-                                });
+                                // bd-sxsf7: BETWEEN compares its operands two
+                                // by two, so sizes that differ are misuse, and
+                                // a subquery beside row values keeps its width.
+                                let operands: [&Expr; 3] = [expr, low, high];
+                                let widths = operands
+                                    .map(|operand| self.compared_operand_width(operand));
+                                let is_subquery =
+                                    |operand: &Expr| matches!(operand, Expr::Subquery(..));
+                                if !self.view_definition_mode
+                                    && operands.into_iter().any(is_subquery)
+                                    && !widths.contains(&0)
+                                    && widths.iter().any(|width| *width != widths[0])
+                                {
+                                    return Err(FrankenError::FunctionError(
+                                        "row value misused".to_owned(),
+                                    ));
+                                }
+                                let compares_row_values = widths.iter().any(|width| *width > 1);
+                                for operand in operands.into_iter().rev() {
+                                    stack.push(StructTask::ExprWithRowValueCtx {
+                                        expr: operand,
+                                        named_windows,
+                                        row_value_ctx: compares_row_values && is_subquery(operand),
+                                    });
+                                }
                             }
                             Expr::In { expr, set, .. } => {
                                 if matches!(set, InSet::List(values) if values.is_empty()) {

@@ -74106,9 +74106,11 @@ impl Connection {
         with: Option<&fsqlite_ast::WithClause>,
         enclosing_selects: &[&SelectStatement],
         row_value_ctx: bool,
+        sizes: DmlOperandSizes,
     ) -> Result<()> {
         let mut structure_resolver = SelectStructureResolver::new(self);
         structure_resolver.semantic_depth = 1;
+        structure_resolver.dml_operand_sizes = sizes;
         structure_resolver.column_reference_preflight_completed = true;
         if let Some(with) = with {
             structure_resolver.scopes.push(&with.ctes);
@@ -74191,15 +74193,23 @@ impl Connection {
                         || is_sqlite_schema_name(&insert.table.name)
                 }
             };
+            // Rows after the first make the VALUES a SELECT.
+            let sizes = if rows.len() == 1 {
+                DmlOperandSizes::AsWritten
+            } else {
+                DmlOperandSizes::Expanded
+            };
             for expr in rows.iter().flatten() {
                 if expr_has_any_subquery(expr) {
                     resolver.outer_scopes.clear();
+                    sizes.check(expr)?;
                     resolver.validate_dml_expr_subqueries(expr)?;
                     self.validate_dml_expr_subquery_structure(
                         expr,
                         insert.with.as_ref(),
                         &[],
                         false,
+                        sizes,
                     )?;
                 }
                 if target_columns_valid {
@@ -74225,12 +74235,14 @@ impl Connection {
                     };
                     resolver.outer_scopes.clear();
                     resolver.outer_scopes.push(target_scope);
+                    DmlOperandSizes::AsWritten.check(target_where)?;
                     resolver.validate_dml_expr_subqueries(target_where)?;
                     self.validate_dml_expr_subquery_structure(
                         target_where,
                         insert.with.as_ref(),
                         &[&target_select],
                         false,
+                        DmlOperandSizes::AsWritten,
                     )?;
                 }
                 validate_function_call_modifiers_in_expr(target_where)?;
@@ -74262,6 +74274,7 @@ impl Connection {
                         resolver.outer_scopes.clear();
                         resolver.outer_scopes.push(excluded_scope);
                         resolver.outer_scopes.push(target_scope);
+                        DmlOperandSizes::AsWritten.check(&assignment.value)?;
                         resolver.validate_dml_expr_subqueries(&assignment.value)?;
                         let row_value_ctx = matches!(
                             &assignment.target,
@@ -74272,6 +74285,7 @@ impl Connection {
                             insert.with.as_ref(),
                             &[&excluded_select, &target_select],
                             row_value_ctx,
+                            DmlOperandSizes::AsWritten,
                         )?;
                     }
                     validate_function_call_modifiers_in_expr(&assignment.value)?;
@@ -74295,12 +74309,14 @@ impl Connection {
                         resolver.outer_scopes.clear();
                         resolver.outer_scopes.push(excluded_scope);
                         resolver.outer_scopes.push(target_scope);
+                        DmlOperandSizes::AsWritten.check(predicate)?;
                         resolver.validate_dml_expr_subqueries(predicate)?;
                         self.validate_dml_expr_subquery_structure(
                             predicate,
                             insert.with.as_ref(),
                             &[&excluded_select, &target_select],
                             false,
+                            DmlOperandSizes::AsWritten,
                         )?;
                     }
                     validate_function_call_modifiers_in_expr(predicate)?;
@@ -74319,12 +74335,14 @@ impl Connection {
                 };
                 resolver.outer_scopes.clear();
                 resolver.outer_scopes.push(target_scope);
+                DmlOperandSizes::AsWritten.check(expr)?;
                 resolver.validate_dml_expr_subqueries(expr)?;
                 self.validate_dml_expr_subquery_structure(
                     expr,
                     insert.with.as_ref(),
                     &[&target_select],
                     false,
+                    DmlOperandSizes::AsWritten,
                 )?;
             }
             validate_function_call_modifiers_in_expr(expr)?;
@@ -74363,6 +74381,18 @@ impl Connection {
             resolver.validate_from_sources(from)?;
         }
 
+        // A FROM moves the SET values and the WHERE into a SELECT, an ORDER BY
+        // or a LIMIT the WHERE alone.
+        let set_sizes = if update.from.is_none() {
+            DmlOperandSizes::AsWritten
+        } else {
+            DmlOperandSizes::Expanded
+        };
+        let where_sizes = if update.order_by.is_empty() && update.limit.is_none() {
+            set_sizes
+        } else {
+            DmlOperandSizes::Expanded
+        };
         for assignment in &update.assignments {
             if expr_has_any_subquery(&assignment.value) {
                 let scope = if let Some(scope) = target_and_from_scope_slot.as_ref() {
@@ -74379,6 +74409,7 @@ impl Connection {
                 };
                 resolver.outer_scopes.clear();
                 resolver.outer_scopes.push(scope);
+                set_sizes.check(&assignment.value)?;
                 resolver.validate_dml_expr_subqueries(&assignment.value)?;
                 let row_value_ctx = matches!(
                     &assignment.target,
@@ -74389,6 +74420,7 @@ impl Connection {
                     update.with.as_ref(),
                     &[&target_and_from_select],
                     row_value_ctx,
+                    set_sizes,
                 )?;
             }
             validate_function_call_modifiers_in_expr(&assignment.value)?;
@@ -74410,12 +74442,14 @@ impl Connection {
                 };
                 resolver.outer_scopes.clear();
                 resolver.outer_scopes.push(scope);
+                where_sizes.check(predicate)?;
                 resolver.validate_dml_expr_subqueries(predicate)?;
                 self.validate_dml_expr_subquery_structure(
                     predicate,
                     update.with.as_ref(),
                     &[&target_and_from_select],
                     false,
+                    where_sizes,
                 )?;
             }
             validate_function_call_modifiers_in_expr(predicate)?;
@@ -74443,6 +74477,7 @@ impl Connection {
                     update.with.as_ref(),
                     &[&target_and_from_select],
                     false,
+                    DmlOperandSizes::Expanded,
                 )?;
             }
             validate_function_call_modifiers_in_expr(&term.expr)?;
@@ -74458,6 +74493,7 @@ impl Connection {
                         update.with.as_ref(),
                         &[],
                         false,
+                        DmlOperandSizes::Expanded,
                     )?;
                 }
                 validate_function_call_modifiers_in_expr(expr)?;
@@ -74499,12 +74535,14 @@ impl Connection {
                 };
                 resolver.outer_scopes.clear();
                 resolver.outer_scopes.push(scope);
+                DmlOperandSizes::AsWritten.check(expr)?;
                 resolver.validate_dml_expr_subqueries(expr)?;
                 self.validate_dml_expr_subquery_structure(
                     expr,
                     update.with.as_ref(),
                     &[&target_select],
                     false,
+                    DmlOperandSizes::AsWritten,
                 )?;
             }
             validate_function_call_modifiers_in_expr(expr)?;
@@ -74653,6 +74691,12 @@ impl Connection {
             resolver.cte_scopes.push(&with.ctes);
         }
 
+        // An ORDER BY or a LIMIT moves the WHERE into a SELECT.
+        let where_sizes = if delete.order_by.is_empty() && delete.limit.is_none() {
+            DmlOperandSizes::AsWritten
+        } else {
+            DmlOperandSizes::Expanded
+        };
         for expr in delete
             .where_clause
             .iter()
@@ -74668,12 +74712,14 @@ impl Connection {
                 };
                 resolver.outer_scopes.clear();
                 resolver.outer_scopes.push(scope);
+                where_sizes.check(expr)?;
                 resolver.validate_dml_expr_subqueries(expr)?;
                 self.validate_dml_expr_subquery_structure(
                     expr,
                     delete.with.as_ref(),
                     &[&target_select],
                     false,
+                    where_sizes,
                 )?;
             }
             validate_function_call_modifiers_in_expr(expr)?;
@@ -74689,6 +74735,7 @@ impl Connection {
                         delete.with.as_ref(),
                         &[],
                         false,
+                        DmlOperandSizes::Expanded,
                     )?;
                 }
                 validate_function_call_modifiers_in_expr(expr)?;
@@ -74706,12 +74753,14 @@ impl Connection {
                 };
                 resolver.outer_scopes.clear();
                 resolver.outer_scopes.push(scope);
+                DmlOperandSizes::AsWritten.check(expr)?;
                 resolver.validate_dml_expr_subqueries(expr)?;
                 self.validate_dml_expr_subquery_structure(
                     expr,
                     delete.with.as_ref(),
                     &[&target_select],
                     false,
+                    DmlOperandSizes::AsWritten,
                 )?;
             }
             validate_function_call_modifiers_in_expr(expr)?;
@@ -207129,6 +207178,29 @@ enum TableFunctionCatalogMatch {
     CallableVirtual,
 }
 
+/// bd-sxsf7: how stock sizes a subquery operand in a DML statement's own
+/// expression. It resolves most of them directly and sizes the subquery by its
+/// text, a `*` counting as one column. An expression it moves into a SELECT
+/// first (an UPDATE with FROM, a WHERE beside ORDER BY or LIMIT, a VALUES of
+/// several rows) has every `*` expanded by then.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DmlOperandSizes {
+    AsWritten,
+    Expanded,
+}
+
+impl DmlOperandSizes {
+    /// Stock tests the sizes when it reaches the comparison, ahead of any name
+    /// in its operands, so this check comes before those names resolve.
+    fn check(self, expr: &Expr) -> Result<()> {
+        match self {
+            Self::AsWritten => fsqlite_ast::row_value::check_written_sizes(expr)
+                .map_err(|misused| FrankenError::FunctionError(misused.to_string())),
+            Self::Expanded => Ok(()),
+        }
+    }
+}
+
 /// bd-wpfqs: whether a statement's row-value comparisons are as written or
 /// already expanded into scalar ones (`rewrite_subquery_statement`). Stock
 /// lets only a row-value comparison as written imply a forced partial index's
@@ -209166,6 +209238,8 @@ struct SelectStructureResolver<'a> {
     /// the column-reference checks it runs hold application calls to their
     /// trust flags. A view's body is checked by its own column resolver.
     schema_sql: bool,
+    /// bd-sxsf7: how a comparison outside every SELECT sizes its operands.
+    dml_operand_sizes: DmlOperandSizes,
 }
 
 impl<'a> SelectStructureResolver<'a> {
@@ -209179,6 +209253,7 @@ impl<'a> SelectStructureResolver<'a> {
             column_reference_preflight_completed: false,
             enclosing_selects: Vec::new(),
             schema_sql: connection.trigger_body_schema_sql.get(),
+            dml_operand_sizes: DmlOperandSizes::Expanded,
         }
     }
 
@@ -209328,6 +209403,17 @@ impl<'a> SelectStructureResolver<'a> {
                 &mut Vec::new(),
             ),
             _ => 1,
+        }
+    }
+
+    /// The size a comparison or BETWEEN tests `operand` by. A DML expression
+    /// itself stands at depth 1; every SELECT below it is deeper and has its
+    /// `*` expanded.
+    fn compared_operand_width(&self, operand: &Expr) -> usize {
+        if self.semantic_depth == 1 && self.dml_operand_sizes == DmlOperandSizes::AsWritten {
+            fsqlite_ast::row_value::written_vector_size(operand)
+        } else {
+            self.operand_vector_width(operand)
         }
     }
 
@@ -221663,6 +221749,8 @@ fn error_is_prepare_time(error: &FrankenError) -> bool {
         "multiple references to recursive table: ",
         "recursive reference in a subquery: ",
         "VIEWs and/or subqueries nested too deep",
+        "cannot UPSERT a view",
+        "all VALUES must have the same number of terms",
     ];
     match error {
         FrankenError::SyntaxError { .. }

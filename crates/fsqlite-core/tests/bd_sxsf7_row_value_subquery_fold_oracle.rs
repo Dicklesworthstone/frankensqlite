@@ -365,6 +365,7 @@ fn fsqlite_value(value: &fsqlite_types::SqliteValue) -> String {
     match value {
         fsqlite_types::SqliteValue::Null => "NULL".to_owned(),
         fsqlite_types::SqliteValue::Float(v) => v.to_string(),
+        fsqlite_types::SqliteValue::Text(v) => v.to_string(),
         fsqlite_types::SqliteValue::Blob(v) => format!("blob{:?}", &**v),
         other => other.to_string(),
     }

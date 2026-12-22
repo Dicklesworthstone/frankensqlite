@@ -298,8 +298,12 @@ fn instead_of_view_dml_matches_stock() {
                     let dir = tempfile::tempdir().unwrap();
                     let (f, r) = open_pair(&dir, file_backed).await;
                     let expected = (stock(&r, sql), stock(&r, CHECK));
+                    // A reopened connection counts from zero, so the needle of
+                    // the case that reads total_changes() holds in memory only.
+                    let counts_from_zero = file_backed && sql.contains("total_changes()");
                     assert!(
-                        format!("{expected:?}").contains(&format!("\"{needle}\"")),
+                        counts_from_zero
+                            || format!("{expected:?}").contains(&format!("\"{needle}\"")),
                         "stock: {sql} -> {expected:?} lacks {needle}"
                     );
                     let returned = fsqlite(&f, sql, prepared).await;
