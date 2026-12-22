@@ -129613,7 +129613,6 @@ impl Connection {
                 .frame
                 .clone()
                 .unwrap_or_else(|| default_window_frame(!window.order_by.is_empty()));
-            let order_by = window.order_by.clone();
             let order_keys = vec![order_values];
             let order_collations = window
                 .order_by
@@ -129621,20 +129620,16 @@ impl Connection {
                 .map(|term| extract_collation(&term.expr).map(str::to_owned))
                 .collect::<Vec<_>>();
             let collation_registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
-            let peer_groups = vec![vec![0]];
-            let frame_rows = window_frame_rows_for_current(
-                0,
+            let frames = WindowPartitionFrames::new(
                 &[0],
-                &order_by,
+                &frame,
+                &window.order_by,
                 &order_keys,
                 &order_collations,
                 &collation_registry,
-                &frame,
-                &peer_groups,
             );
-            let peer_rows = peer_rows_for_current_row(&peer_groups, 0);
             (
-                apply_frame_exclusion(frame_rows, 0, &peer_rows, frame.exclude).contains(&0),
+                frames.included_rows(0).contains(&0),
                 frame.exclude.is_some(),
             )
         } else {
@@ -129650,10 +129645,10 @@ impl Connection {
                 } else {
                     &[]
                 };
-                evaluate_application_window_finalized_frame(
+                evaluate_window_finalized_frame(
                     function.as_ref(),
-                    &args_by_row,
-                    target_rows,
+                    &args_by_row[..],
+                    target_rows.iter().copied(),
                 )?
             }
             _ if !is_builtin => evaluate_single_row_window_lifecycle(
@@ -135460,20 +135455,20 @@ impl Connection {
 
             // SQLite materializes each window row in SQL expression order:
             // arguments first, then FILTER.  Both may call observable scalar
-            // functions, so keep them interleaved per row.  Cached arguments
-            // are reused unchanged for step and inverse as the frame moves.
-            let mut application_args = (!info.is_builtin).then(|| Vec::with_capacity(total_rows));
+            // functions, so keep them interleaved per row.  Every function's
+            // arguments are evaluated once and reused unchanged for step and
+            // inverse as the frame moves (a volatile argument is not drawn
+            // again per frame).
+            let mut args_by_row = Vec::with_capacity(total_rows);
             let mut filter_matches = Vec::with_capacity(total_rows);
             for row in &row_values {
-                if let Some(args_by_row) = application_args.as_mut() {
-                    args_by_row.push(build_window_args(
-                        &info.args,
-                        info.args_are_star,
-                        &rewritten_ob,
-                        row,
-                        &col_map,
-                    )?);
-                }
+                args_by_row.push(build_window_args(
+                    &info.args,
+                    info.args_are_star,
+                    &rewritten_ob,
+                    row,
+                    &col_map,
+                )?);
                 let filter_match = if let Some(filter_expr) = info.filter.as_ref() {
                     let value = self.eval_join_expr_with_registry(filter_expr, row, &col_map)?;
                     is_sqlite_truthy(&value)
@@ -135493,24 +135488,30 @@ impl Connection {
                 }
                 func_row_order.extend_from_slice(partition_indices);
                 let fname = &info.name;
-                let frame = &info.frame;
                 let has_order = !rewritten_ob.is_empty();
-                if !info.is_builtin {
-                    let args_by_row = application_args.as_deref().ok_or_else(|| {
-                        FrankenError::Internal(
-                            "application window arguments were not materialized".to_owned(),
-                        )
-                    })?;
-                    func_vals.extend(evaluate_application_window_partition(
-                        info.func.as_ref(),
+                let default_frame;
+                let effective_frame = if let Some(frame_spec) = info.frame.as_ref() {
+                    frame_spec
+                } else {
+                    default_frame = default_window_frame(has_order);
+                    &default_frame
+                };
+                let partition_frames = || {
+                    WindowPartitionFrames::new(
                         partition_indices,
-                        args_by_row,
-                        &filter_matches,
+                        effective_frame,
                         &rewritten_ob,
                         &order_keys,
                         &rewritten_ob_collations,
                         &collation_registry_snap,
-                        frame.as_ref(),
+                    )
+                };
+                if !info.is_builtin {
+                    func_vals.extend(evaluate_window_partition_lifecycle(
+                        info.func.as_ref(),
+                        &partition_frames(),
+                        args_by_row.as_slice(),
+                        &filter_matches,
                     )?);
                     continue;
                 }
@@ -135524,14 +135525,11 @@ impl Connection {
                     }
                     continue;
                 }
-                let mut state = info.func.initial_state();
-                if info.is_builtin
-                    && matches!(
-                        fname.as_str(),
-                        "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST"
-                    )
-                {
-                    let peer_groups = build_peer_groups_collated_snapshot(
+                if matches!(
+                    fname.as_str(),
+                    "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST"
+                ) {
+                    let peer_groups = WindowPeerGroups::new(
                         partition_indices,
                         &order_keys,
                         &rewritten_ob_collations,
@@ -135569,258 +135567,34 @@ impl Connection {
                     }
                     continue;
                 }
-                let frame_start_unbounded = frame
-                    .as_ref()
-                    .is_none_or(|f| matches!(f.start, FrameBound::UnboundedPreceding));
-                let frame_end_unbounded = frame.as_ref().map_or(!has_order, |f| {
-                    f.end
-                        .as_ref()
-                        .is_some_and(|e| matches!(e, FrameBound::UnboundedFollowing))
-                });
-                let is_positional = info.is_builtin
-                    && matches!(
-                        fname.as_str(),
-                        "NTILE" | "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
-                    );
-                let uses_inverse_counter =
-                    info.is_builtin && matches!(fname.as_str(), "NTILE" | "LEAD" | "LAG");
-                let frame_sensitive =
-                    window_function_is_frame_sensitive(fname.as_str(), info.is_builtin);
-                if info.is_builtin && fname == "NTH_VALUE" {
-                    let default_frame;
-                    let effective_frame = if let Some(frame_spec) = frame.as_ref() {
-                        frame_spec
-                    } else {
-                        default_frame = default_window_frame(has_order);
-                        &default_frame
-                    };
-                    let peer_groups = build_peer_groups_collated_snapshot(
-                        partition_indices,
-                        &order_keys,
-                        &rewritten_ob_collations,
-                        &collation_registry_snap,
-                    );
-                    for (pos, &ri) in partition_indices.iter().enumerate() {
-                        let frame_rows = window_frame_rows_for_current(
-                            pos,
-                            partition_indices,
-                            &rewritten_ob,
-                            &order_keys,
-                            &rewritten_ob_collations,
-                            &collation_registry_snap,
-                            effective_frame,
-                            &peer_groups,
-                        );
-                        let peer_rows = peer_rows_for_current_row(&peer_groups, ri);
-                        let included_rows = apply_frame_exclusion(
-                            frame_rows,
-                            ri,
-                            &peer_rows,
-                            effective_frame.exclude,
-                        );
-                        let current_args = build_window_args(
-                            &info.args,
-                            info.args_are_star,
-                            &rewritten_ob,
-                            &row_values[ri],
-                            &col_map,
-                        )?;
-                        let mut frame_arg_rows = Vec::with_capacity(included_rows.len());
-                        for slot_ri in included_rows {
-                            if !row_passes_filter(slot_ri) {
-                                continue;
-                            }
-                            frame_arg_rows.push(build_window_args(
-                                &info.args,
-                                info.args_are_star,
-                                &rewritten_ob,
-                                &row_values[slot_ri],
-                                &col_map,
-                            )?);
-                        }
-                        func_vals.push(nth_value_from_frame_args(&current_args, &frame_arg_rows)?);
+                if !matches!(fname.as_str(), "NTILE" | "LAG" | "LEAD") {
+                    // Every other builtin (an aggregate, first_value,
+                    // last_value or nth_value) depends on its frame, explicit
+                    // or the default one: RANGE from UNBOUNDED PRECEDING to the
+                    // current row's last peer with ORDER BY, the whole
+                    // partition without. Peers share one value (bd-rk242).
+                    func_vals.extend(evaluate_builtin_window_partition(
+                        info.func.as_ref(),
+                        fname,
+                        &partition_frames(),
+                        args_by_row.as_slice(),
+                        &filter_matches,
+                    )?);
+                    continue;
+                }
+                // ntile, lag and lead step the whole partition, then advance
+                // their row counter with inverse() after each value.
+                debug_assert!(info.two_pass);
+                let mut state = info.func.initial_state();
+                for &ri in partition_indices {
+                    if !row_passes_filter(ri) {
+                        continue;
                     }
-                } else if frame_sensitive && let Some(frame_spec) = frame.as_ref() {
-                    let peer_groups = build_peer_groups_collated_snapshot(
-                        partition_indices,
-                        &order_keys,
-                        &rewritten_ob_collations,
-                        &collation_registry_snap,
-                    );
-                    for (pos, &ri) in partition_indices.iter().enumerate() {
-                        let frame_rows = window_frame_rows_for_current(
-                            pos,
-                            partition_indices,
-                            &rewritten_ob,
-                            &order_keys,
-                            &rewritten_ob_collations,
-                            &collation_registry_snap,
-                            frame_spec,
-                            &peer_groups,
-                        );
-                        let peer_rows = peer_rows_for_current_row(&peer_groups, ri);
-                        let included_rows =
-                            apply_frame_exclusion(frame_rows, ri, &peer_rows, frame_spec.exclude);
-                        let mut excluded_state = info.func.initial_state();
-                        for slot_ri in included_rows {
-                            if !row_passes_filter(slot_ri) {
-                                continue;
-                            }
-                            let args = build_window_args(
-                                &info.args,
-                                info.args_are_star,
-                                &rewritten_ob,
-                                &row_values[slot_ri],
-                                &col_map,
-                            )?;
-                            info.func.step(&mut excluded_state, &args)?;
-                        }
-                        func_vals.push(info.func.value(&excluded_state)?);
-                    }
-                } else if info.two_pass && !is_positional {
-                    // Two-pass non-peer-aware: step all rows, then
-                    // single value repeated (full-frame aggregate without
-                    // ORDER BY, e.g. SUM() OVER ()).
-                    for &ri in partition_indices {
-                        if !row_passes_filter(ri) {
-                            continue;
-                        }
-                        let args = build_window_args(
-                            &info.args,
-                            info.args_are_star,
-                            &rewritten_ob,
-                            &row_values[ri],
-                            &col_map,
-                        )?;
-                        info.func.step(&mut state, &args)?;
-                    }
-                    let val = info.func.value(&state)?;
-                    for _ in partition_indices {
-                        func_vals.push(val.clone());
-                    }
-                } else if info.two_pass && uses_inverse_counter {
-                    let all_args: Vec<Vec<SqliteValue>> = partition_indices
-                        .iter()
-                        .map(|&ri| {
-                            build_window_args(
-                                &info.args,
-                                info.args_are_star,
-                                &rewritten_ob,
-                                &row_values[ri],
-                                &col_map,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let mut st2 = info.func.initial_state();
-                    for (&ri, row_args) in partition_indices.iter().zip(all_args.iter()) {
-                        if !row_passes_filter(ri) {
-                            continue;
-                        }
-                        info.func.step(&mut st2, row_args)?;
-                    }
-                    for _ in partition_indices {
-                        func_vals.push(info.func.value(&st2)?);
-                        info.func.inverse(&mut st2, &[])?;
-                    }
-                } else if info.two_pass && (!has_order || frame_end_unbounded) {
-                    for &ri in partition_indices {
-                        if !row_passes_filter(ri) {
-                            continue;
-                        }
-                        let args = build_window_args(
-                            &info.args,
-                            info.args_are_star,
-                            &rewritten_ob,
-                            &row_values[ri],
-                            &col_map,
-                        )?;
-                        info.func.step(&mut state, &args)?;
-                    }
-                    let val = info.func.value(&state)?;
-                    for _ in partition_indices {
-                        func_vals.push(val.clone());
-                    }
-                } else if info.two_pass && frame_start_unbounded {
-                    let mut running_state = info.func.initial_state();
-                    for &ri in partition_indices {
-                        if row_passes_filter(ri) {
-                            let args = build_window_args(
-                                &info.args,
-                                info.args_are_star,
-                                &rewritten_ob,
-                                &row_values[ri],
-                                &col_map,
-                            )?;
-                            info.func.step(&mut running_state, &args)?;
-                        }
-                        func_vals.push(info.func.value(&running_state)?);
-                    }
-                } else if is_positional {
-                    // Positional functions need all row args.
-                    let all_args: Vec<Vec<SqliteValue>> = partition_indices
-                        .iter()
-                        .map(|&ri| {
-                            build_window_args(
-                                &info.args,
-                                info.args_are_star,
-                                &rewritten_ob,
-                                &row_values[ri],
-                                &col_map,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    for (pos, _) in partition_indices.iter().enumerate() {
-                        let mut st2 = info.func.initial_state();
-                        for (j, (&ri, row_args)) in
-                            partition_indices.iter().zip(all_args.iter()).enumerate()
-                        {
-                            if !row_passes_filter(ri) {
-                                continue;
-                            }
-                            info.func.step(&mut st2, row_args)?;
-                            if j == pos && !info.two_pass {
-                                break;
-                            }
-                        }
-                        let val = info.func.value(&st2)?;
-                        func_vals.push(val);
-                    }
-                } else if frame_start_unbounded && !frame_end_unbounded {
-                    // Running aggregate (UNBOUNDED PRECEDING TO CURRENT ROW).
-                    for &ri in partition_indices {
-                        if !row_passes_filter(ri) {
-                            func_vals.push(info.func.value(&state)?);
-                            continue;
-                        }
-                        let args = build_window_args(
-                            &info.args,
-                            info.args_are_star,
-                            &rewritten_ob,
-                            &row_values[ri],
-                            &col_map,
-                        )?;
-                        info.func.step(&mut state, &args)?;
-                        func_vals.push(info.func.value(&state)?);
-                    }
-                } else {
-                    // Full-frame aggregate.
-                    for &ri in partition_indices {
-                        if !row_passes_filter(ri) {
-                            continue;
-                        }
-                        let args = build_window_args(
-                            &info.args,
-                            info.args_are_star,
-                            &rewritten_ob,
-                            &row_values[ri],
-                            &col_map,
-                        )?;
-                        info.func.step(&mut state, &args)?;
-                    }
-                    let val = info.func.value(&state)?;
-                    for _ in partition_indices {
-                        func_vals.push(val.clone());
-                    }
+                    info.func.step(&mut state, &args_by_row[ri])?;
+                }
+                for _ in partition_indices {
+                    func_vals.push(info.func.value(&state)?);
+                    info.func.inverse(&mut state, &[])?;
                 }
             }
 
@@ -136636,10 +136410,9 @@ impl Connection {
             let fname = &win_func_names[wi];
             let is_builtin = win_is_builtin[wi];
             // SQLite materializes one raw input row at a time.  For each row,
-            // application-window arguments precede FILTER, then PARTITION BY,
-            // then ORDER BY.  Besides matching callback order, this preserves
+            // the window arguments precede FILTER, then PARTITION BY, then
+            // ORDER BY.  Besides matching callback order, this preserves
             // which observable expression error wins.
-            let mut application_args = (!is_builtin).then(|| Vec::with_capacity(total_rows));
             let mut filter_matches = Vec::with_capacity(total_rows);
             // A one-column plain key is read from the scanned rows in place;
             // any other key is evaluated into one flat vector (bd-w4pr1.12).
@@ -136651,11 +136424,13 @@ impl Connection {
                 [term] => window_key_row_column(&term.expr, &row_values, &col_map),
                 _ => None,
             };
-            // bd-w4pr1.12 lever W5: arguments that are each one plain column are
-            // read from the scanned row's slots, resolved here as the keys
-            // above are; a row's values go in a two-value inline vector. Any
-            // other argument list is evaluated per row as before.
-            let arg_slots: Option<smallvec::SmallVec<[usize; 2]>> = if win_args_are_star[wi] {
+            // bd-w4pr1.12 lever W5: a builtin's arguments that are each one
+            // plain column are read from the scanned row's slots, resolved here
+            // as the keys above are. Any other argument list (and every
+            // application function's) is evaluated once per row below.
+            let column_slots: Option<smallvec::SmallVec<[usize; 2]>> = if !is_builtin {
+                None
+            } else if win_args_are_star[wi] {
                 Some(smallvec::SmallVec::new())
             } else {
                 win_args[wi]
@@ -136663,18 +136438,9 @@ impl Connection {
                     .map(|expr| window_key_row_column(expr, &row_values, &col_map))
                     .collect()
             };
-            let window_args = |row: &[SqliteValue]| -> Result<WindowArgValues> {
-                match &arg_slots {
-                    Some(slots) => Ok(slots.iter().map(|&slot| row[slot].clone()).collect()),
-                    None => build_window_args(
-                        &win_args[wi],
-                        win_args_are_star[wi],
-                        &win_order_by[wi],
-                        row,
-                        &col_map,
-                    )
-                    .map(WindowArgValues::from_vec),
-                }
+            let mut arg_source = match column_slots {
+                Some(slots) => WindowArgSource::Columns(slots),
+                None => WindowArgSource::Evaluated(Vec::with_capacity(total_rows)),
             };
             let mut partition_values = partition_column
                 .is_none()
@@ -136683,7 +136449,7 @@ impl Connection {
                 .is_none()
                 .then(|| Vec::with_capacity(total_rows.saturating_mul(ob.len())));
             for row in row_values.iter_rows() {
-                if let Some(args_by_row) = application_args.as_mut() {
+                if let WindowArgSource::Evaluated(args_by_row) = &mut arg_source {
                     args_by_row.push(build_window_args(
                         &win_args[wi],
                         win_args_are_star[wi],
@@ -136710,6 +136476,10 @@ impl Connection {
                     }
                 }
             }
+            let window_args = WindowSourceArgs {
+                source: &arg_source,
+                rows: &row_values,
+            };
             let partition_keys = match partition_column {
                 Some(column) => WindowKeys::RowColumn {
                     rows: &row_values,
@@ -136851,22 +136621,29 @@ impl Connection {
                 // Determine effective frame bounds.
                 let frame = &win_frame_specs[wi];
                 let has_order = !win_order_by[wi].is_empty();
-                if !is_builtin {
-                    let args_by_row = application_args.as_deref().ok_or_else(|| {
-                        FrankenError::Internal(
-                            "application window arguments were not materialized".to_owned(),
-                        )
-                    })?;
-                    func_vals.extend(evaluate_application_window_partition(
-                        func.as_ref(),
+                let default_frame;
+                let effective_frame = if let Some(frame_spec) = frame.as_ref() {
+                    frame_spec
+                } else {
+                    default_frame = default_window_frame(has_order);
+                    &default_frame
+                };
+                let partition_frames = || {
+                    WindowPartitionFrames::new(
                         partition_indices,
-                        args_by_row,
-                        &filter_matches,
+                        effective_frame,
                         &win_order_by[wi],
                         &order_keys,
                         ob_coll,
                         &collation_registry_snap,
-                        frame.as_ref(),
+                    )
+                };
+                if !is_builtin {
+                    func_vals.extend(evaluate_window_partition_lifecycle(
+                        func.as_ref(),
+                        &partition_frames(),
+                        &window_args,
+                        &filter_matches,
                     )?);
                     continue;
                 }
@@ -136887,7 +136664,7 @@ impl Connection {
                         "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST"
                     )
                 {
-                    let peer_groups = build_peer_groups_collated_snapshot(
+                    let peer_groups = WindowPeerGroups::new(
                         partition_indices,
                         &order_keys,
                         ob_coll,
@@ -136925,144 +136702,37 @@ impl Connection {
                     }
                     continue;
                 }
-                // Default frame: with ORDER BY → RANGE UNBOUNDED PRECEDING TO CURRENT ROW,
-                // without ORDER BY → RANGE UNBOUNDED PRECEDING TO UNBOUNDED FOLLOWING.
-                let frame_start_unbounded = frame
-                    .as_ref()
-                    .is_none_or(|f| matches!(f.start, FrameBound::UnboundedPreceding));
-                let frame_end_unbounded = frame.as_ref().map_or(!has_order, |f| {
-                    f.end
-                        .as_ref()
-                        .is_some_and(|e| matches!(e, FrameBound::UnboundedFollowing))
-                });
+                // A builtin whose value depends on its frame reads an explicit
+                // frame through the shared evaluator. So do first_value,
+                // last_value and nth_value with the default frame (RANGE from
+                // UNBOUNDED PRECEDING to the current row's last peer with ORDER
+                // BY, the whole partition without; bd-rk242); the other
+                // aggregates take the running paths below for it.
+                if window_function_is_frame_sensitive(fname.as_str(), is_builtin)
+                    && (frame.is_some()
+                        || matches!(fname.as_str(), "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"))
+                {
+                    func_vals.extend(evaluate_builtin_window_partition(
+                        func.as_ref(),
+                        fname,
+                        &partition_frames(),
+                        &window_args,
+                        &filter_matches,
+                    )?);
+                    continue;
+                }
                 // Functions that track row position via inverse() (ntile, lag, lead)
                 // must always use the generic value+inverse loop after stepping
-                // the full partition. They must NOT be rerouted through the
-                // running-frame path which never calls inverse().
-                let uses_inverse_counter =
-                    is_builtin && matches!(fname.as_str(), "NTILE" | "LAG" | "LEAD");
+                // the full partition.
+                let uses_inverse_counter = matches!(fname.as_str(), "NTILE" | "LAG" | "LEAD");
 
-                let frame_sensitive =
-                    window_function_is_frame_sensitive(fname.as_str(), is_builtin);
-                if is_builtin && fname == "NTH_VALUE" {
-                    let default_frame;
-                    let effective_frame = if let Some(frame_spec) = frame.as_ref() {
-                        frame_spec
-                    } else {
-                        default_frame = default_window_frame(has_order);
-                        &default_frame
-                    };
-                    let peer_groups = build_peer_groups_collated_snapshot(
-                        partition_indices,
-                        &order_keys,
-                        ob_coll,
-                        &collation_registry_snap,
-                    );
-                    for (pos, &ri) in partition_indices.iter().enumerate() {
-                        let frame_rows = window_frame_rows_for_current(
-                            pos,
-                            partition_indices,
-                            &win_order_by[wi],
-                            &order_keys,
-                            ob_coll,
-                            &collation_registry_snap,
-                            effective_frame,
-                            &peer_groups,
-                        );
-                        let peer_rows = peer_rows_for_current_row(&peer_groups, ri);
-                        let included_rows = apply_frame_exclusion(
-                            frame_rows,
-                            ri,
-                            &peer_rows,
-                            effective_frame.exclude,
-                        );
-                        let current_args = build_window_args(
-                            &win_args[wi],
-                            win_args_are_star[wi],
-                            &win_order_by[wi],
-                            &row_values[ri],
-                            &col_map,
-                        )?;
-                        let mut frame_arg_rows = Vec::with_capacity(included_rows.len());
-                        for slot_ri in included_rows {
-                            if !row_passes_filter(slot_ri) {
-                                continue;
-                            }
-                            frame_arg_rows.push(build_window_args(
-                                &win_args[wi],
-                                win_args_are_star[wi],
-                                &win_order_by[wi],
-                                &row_values[slot_ri],
-                                &col_map,
-                            )?);
-                        }
-                        func_vals.push(nth_value_from_frame_args(&current_args, &frame_arg_rows)?);
-                    }
-                    continue;
-                }
-                if frame_sensitive && let Some(frame_spec) = frame.as_ref() {
-                    let peer_groups = build_peer_groups_collated_snapshot(
-                        partition_indices,
-                        &order_keys,
-                        ob_coll,
-                        &collation_registry_snap,
-                    );
-                    for (pos, &ri) in partition_indices.iter().enumerate() {
-                        let frame_rows = window_frame_rows_for_current(
-                            pos,
-                            partition_indices,
-                            &win_order_by[wi],
-                            &order_keys,
-                            ob_coll,
-                            &collation_registry_snap,
-                            frame_spec,
-                            &peer_groups,
-                        );
-                        let peer_rows = peer_rows_for_current_row(&peer_groups, ri);
-                        let included_rows =
-                            apply_frame_exclusion(frame_rows, ri, &peer_rows, frame_spec.exclude);
-                        let mut excluded_state = func.initial_state();
-                        for slot_ri in included_rows {
-                            if !row_passes_filter(slot_ri) {
-                                continue;
-                            }
-                            let args = window_args(&row_values[slot_ri])?;
-                            func.step(&mut excluded_state, &args)?;
-                        }
-                        func_vals.push(func.value(&excluded_state)?);
-                    }
-                    continue;
-                }
-
-                // ROWS sliding frame: recompute aggregate per row over the
-                // explicit numeric frame bounds.
-                let sliding = is_rows_sliding_frame(frame.as_ref());
-                if sliding && !uses_inverse_counter {
-                    let fspec = frame.as_ref().ok_or_else(|| {
-                        FrankenError::Internal("ROWS sliding frame missing frame spec".to_string())
-                    })?;
-                    let psize = partition_indices.len();
-                    for (pos, &ri) in partition_indices.iter().enumerate() {
-                        let (fs, fe) = rows_frame_bounds(pos, psize, fspec);
-                        let mut sliding_state = func.initial_state();
-                        for &slot_ri in &partition_indices[fs..fe] {
-                            if !row_passes_filter(slot_ri) {
-                                continue;
-                            }
-                            let args = window_args(&row_values[slot_ri])?;
-                            func.step(&mut sliding_state, &args)?;
-                        }
-                        let _ = ri; // used only for symmetry with other paths
-                        func_vals.push(func.value(&sliding_state)?);
-                    }
-                } else if win_two_pass[wi] {
+                if win_two_pass[wi] {
                     // Two-pass: step all rows first.
                     for &ri in partition_indices {
                         if !row_passes_filter(ri) {
                             continue;
                         }
-                        let args = window_args(&row_values[ri])?;
-                        func.step(&mut state, &args)?;
+                        func.step(&mut state, &window_args.row_args(ri)?)?;
                     }
                     if uses_inverse_counter {
                         // Functions relying on inverse() to advance row
@@ -137071,159 +136741,51 @@ impl Connection {
                             func_vals.push(func.value(&state)?);
                             func.inverse(&mut state, &[])?;
                         }
-                    } else if !has_order {
-                        // No ORDER BY → frame is entire partition.
-                        let val = func.value(&state)?;
-                        for _ in partition_indices {
-                            func_vals.push(val.clone());
-                        }
-                    } else if frame_start_unbounded && frame_end_unbounded {
-                        // UNBOUNDED PRECEDING TO UNBOUNDED FOLLOWING: same value for all rows.
-                        let val = func.value(&state)?;
-                        for _ in partition_indices {
-                            func_vals.push(val.clone());
-                        }
-                    } else if frame_start_unbounded {
-                        // UNBOUNDED PRECEDING TO CURRENT ROW (or similar):
-                        // Never call inverse (no rows exit from the left).
-                        // For first_value: value is always the partition's first.
-                        // For nth_value with UNBOUNDED FOLLOWING: use full-partition value.
-                        // Re-initialize and step row-by-row for running frame.
-                        let mut running_state = func.initial_state();
-                        for &ri in partition_indices {
-                            if row_passes_filter(ri) {
-                                let args = window_args(&row_values[ri])?;
-                                func.step(&mut running_state, &args)?;
-                            }
-                            func_vals.push(func.value(&running_state)?);
-                        }
                     } else {
-                        // Generic two-pass: value+inverse per row.
+                        // An aggregate without ORDER BY: every frame is the
+                        // whole partition.
+                        debug_assert!(!has_order);
+                        let val = func.value(&state)?;
                         for _ in partition_indices {
-                            func_vals.push(func.value(&state)?);
-                            func.inverse(&mut state, &[])?;
+                            func_vals.push(val.clone());
                         }
                     }
                 } else {
-                    // Single-pass: step then value per row.
-                    // For RANGE/GROUPS frame (default with ORDER BY), aggregate
-                    // functions must treat peer groups (rows with equal ORDER
-                    // BY keys) as sharing the same accumulated value.
-                    // Numbering/positional functions (row_number, rank,
-                    // dense_rank, lag) always produce per-row values.
-                    let is_numbering_or_positional = is_builtin
-                        && matches!(fname.as_str(), "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "LAG");
-                    let is_range_or_groups_frame = has_order
-                        && !is_numbering_or_positional
-                        && frame.as_ref().is_none_or(|f| {
-                            matches!(f.frame_type, FrameType::Range | FrameType::Groups)
-                        });
-                    // Detect numeric offset bounds (N PRECEDING / N FOLLOWING)
-                    // for RANGE or GROUPS frames — these need per-row
-                    // recomputation instead of running accumulation.
-                    let has_numeric_offset = frame.as_ref().is_some_and(|f| {
-                        matches!(f.start, FrameBound::Preceding(_) | FrameBound::Following(_))
-                            || f.end.as_ref().is_some_and(|e| {
-                                matches!(e, FrameBound::Preceding(_) | FrameBound::Following(_))
-                            })
-                    });
-                    if is_range_or_groups_frame && has_numeric_offset {
-                        // RANGE/GROUPS with offset: sliding recomputation.
-                        let fspec = frame.as_ref().ok_or_else(|| {
-                            FrankenError::Internal(
-                                "RANGE/GROUPS offset frame missing frame spec".to_string(),
-                            )
-                        })?;
-                        let peer_groups = build_peer_groups_collated_snapshot(
-                            partition_indices,
-                            &order_keys,
-                            ob_coll,
-                            &collation_registry_snap,
-                        );
-                        if matches!(fspec.frame_type, FrameType::Groups) {
-                            // GROUPS with offset: bounds refer to group indices.
-                            for (gi, group) in peer_groups.iter().enumerate() {
-                                let (gs, ge) = groups_frame_bounds(gi, peer_groups.len(), fspec);
-                                let mut gs_state = func.initial_state();
-                                for group_rows in &peer_groups[gs..ge] {
-                                    for &ri in group_rows {
-                                        if !row_passes_filter(ri) {
-                                            continue;
-                                        }
-                                        let args = window_args(&row_values[ri])?;
-                                        func.step(&mut gs_state, &args)?;
-                                    }
-                                }
-                                let val = func.value(&gs_state)?;
-                                for _ in group {
-                                    func_vals.push(val.clone());
-                                }
+                    // An aggregate over the default ordered frame (RANGE from
+                    // UNBOUNDED PRECEDING to the current row's last peer):
+                    // each peer group steps its rows and shares one value.
+                    debug_assert!(has_order && frame.is_none());
+                    let psize = partition_indices.len();
+                    let mut pos = 0;
+                    while pos < psize {
+                        let mut peer_end = pos + 1;
+                        while peer_end < psize {
+                            let ri_a = partition_indices[pos];
+                            let ri_b = partition_indices[peer_end];
+                            let same = order_by_keys_equal_collated_snapshot(
+                                ri_a,
+                                ri_b,
+                                &order_keys,
+                                ob_coll,
+                                &collation_registry_snap,
+                            );
+                            if !same {
+                                break;
                             }
-                        } else {
-                            // RANGE with offset: bounds refer to ORDER BY values.
-                            for (pos, _ri) in partition_indices.iter().enumerate() {
-                                let (fs, fe) = range_value_frame_bounds(
-                                    pos,
-                                    partition_indices,
-                                    &win_order_by[wi],
-                                    &order_keys,
-                                    ob_coll,
-                                    &collation_registry_snap,
-                                    fspec,
-                                );
-                                let mut rs_state = func.initial_state();
-                                for &slot_ri in &partition_indices[fs..fe] {
-                                    if !row_passes_filter(slot_ri) {
-                                        continue;
-                                    }
-                                    let args = window_args(&row_values[slot_ri])?;
-                                    func.step(&mut rs_state, &args)?;
-                                }
-                                func_vals.push(func.value(&rs_state)?);
-                            }
+                            peer_end += 1;
                         }
-                    } else if is_range_or_groups_frame {
-                        let psize = partition_indices.len();
-                        let mut pos = 0;
-                        while pos < psize {
-                            let mut peer_end = pos + 1;
-                            while peer_end < psize {
-                                let ri_a = partition_indices[pos];
-                                let ri_b = partition_indices[peer_end];
-                                let same = order_by_keys_equal_collated_snapshot(
-                                    ri_a,
-                                    ri_b,
-                                    &order_keys,
-                                    ob_coll,
-                                    &collation_registry_snap,
-                                );
-                                if !same {
-                                    break;
-                                }
-                                peer_end += 1;
+                        // Step all peers in this group.
+                        for &ri in &partition_indices[pos..peer_end] {
+                            if !row_passes_filter(ri) {
+                                continue;
                             }
-                            // Step all peers in this group.
-                            for &ri in &partition_indices[pos..peer_end] {
-                                if !row_passes_filter(ri) {
-                                    continue;
-                                }
-                                let args = window_args(&row_values[ri])?;
-                                func.step(&mut state, &args)?;
-                            }
-                            let val = func.value(&state)?;
-                            for _ in pos..peer_end {
-                                func_vals.push(val.clone());
-                            }
-                            pos = peer_end;
+                            func.step(&mut state, &window_args.row_args(ri)?)?;
                         }
-                    } else {
-                        for &ri in partition_indices {
-                            if row_passes_filter(ri) {
-                                let args = window_args(&row_values[ri])?;
-                                func.step(&mut state, &args)?;
-                            }
-                            func_vals.push(func.value(&state)?);
+                        let val = func.value(&state)?;
+                        for _ in pos..peer_end {
+                            func_vals.push(val.clone());
                         }
+                        pos = peer_end;
                     }
                 }
             }
@@ -188736,12 +188298,12 @@ fn rows_frame_bounds(pos: usize, partition_size: usize, frame: &FrameSpec) -> (u
     let start = match &frame.start {
         FrameBound::UnboundedPreceding => 0,
         FrameBound::CurrentRow => pos,
-        FrameBound::Preceding(expr) => {
-            let n = resolve_frame_bound_offset(&FrameBound::Preceding(expr.clone())).unwrap_or(0);
+        bound @ FrameBound::Preceding(_) => {
+            let n = resolve_frame_bound_offset(bound).unwrap_or(0);
             pos.saturating_sub(n)
         }
-        FrameBound::Following(expr) => {
-            let n = resolve_frame_bound_offset(&FrameBound::Following(expr.clone())).unwrap_or(0);
+        bound @ FrameBound::Following(_) => {
+            let n = resolve_frame_bound_offset(bound).unwrap_or(0);
             pos.saturating_add(n).min(partition_size)
         }
         FrameBound::UnboundedFollowing => partition_size,
@@ -188749,12 +188311,12 @@ fn rows_frame_bounds(pos: usize, partition_size: usize, frame: &FrameSpec) -> (u
     let end = match frame.end.as_ref().unwrap_or(&FrameBound::CurrentRow) {
         FrameBound::UnboundedFollowing => partition_size,
         FrameBound::CurrentRow => pos.saturating_add(1).min(partition_size),
-        FrameBound::Following(expr) => {
-            let n = resolve_frame_bound_offset(&FrameBound::Following(expr.clone())).unwrap_or(0);
+        bound @ FrameBound::Following(_) => {
+            let n = resolve_frame_bound_offset(bound).unwrap_or(0);
             pos.saturating_add(n).saturating_add(1).min(partition_size)
         }
-        FrameBound::Preceding(expr) => {
-            let n = resolve_frame_bound_offset(&FrameBound::Preceding(expr.clone())).unwrap_or(0);
+        bound @ FrameBound::Preceding(_) => {
+            let n = resolve_frame_bound_offset(bound).unwrap_or(0);
             if n > pos { 0 } else { pos - n + 1 }
         }
         FrameBound::UnboundedPreceding => usize::from(partition_size > 0),
@@ -188764,26 +188326,6 @@ fn rows_frame_bounds(pos: usize, partition_size: usize, frame: &FrameSpec) -> (u
     } else {
         (start, end)
     }
-}
-
-/// Check if a frame spec uses ROWS with explicit numeric bounds (not all unbounded).
-fn is_rows_sliding_frame(frame: Option<&FrameSpec>) -> bool {
-    let Some(f) = frame else { return false };
-    if !matches!(f.frame_type, FrameType::Rows) {
-        return false;
-    }
-    let start_explicit = matches!(
-        f.start,
-        FrameBound::Preceding(_) | FrameBound::Following(_) | FrameBound::CurrentRow
-    );
-    let end_explicit = f.end.as_ref().is_some_and(|e| {
-        matches!(
-            e,
-            FrameBound::Preceding(_) | FrameBound::Following(_) | FrameBound::CurrentRow
-        )
-    });
-    // At least one bound is not UNBOUNDED.
-    start_explicit || end_explicit
 }
 
 /// Window key values by raw row index: row `ri`'s PARTITION BY or ORDER BY
@@ -189489,39 +189031,185 @@ fn window_key_row_column(
     rows.every_row_has_column(column).then_some(column)
 }
 
-fn build_peer_groups_collated_snapshot(
-    partition_indices: &[usize],
-    order_keys: &(impl WindowKeyRows + ?Sized),
-    order_collations: &[Option<String>],
-    registry: &CollationRegistry,
-) -> Vec<Vec<usize>> {
-    if partition_indices.is_empty() {
-        return Vec::new();
-    }
-    let mut groups: Vec<Vec<usize>> = vec![vec![partition_indices[0]]];
-    for &ri in &partition_indices[1..] {
-        let Some(prev_ri) = groups.last().and_then(|group| group.last()).copied() else {
-            groups.push(vec![ri]);
-            continue;
-        };
-        let same = order_by_keys_equal_collated_snapshot(
-            prev_ri,
-            ri,
-            order_keys,
-            order_collations,
-            registry,
-        );
-        if same {
-            if let Some(group) = groups.last_mut() {
-                group.push(ri);
-            } else {
-                groups.push(vec![ri]);
+/// The peer groups of one window partition, in partition order: the runs of
+/// consecutive partition positions whose ORDER BY keys compare equal under
+/// their collations (without ORDER BY keys the partition is one group). A
+/// position finds its group without searching the partition (bd-f333j: the
+/// per-row searches made every explicit frame quadratic).
+struct WindowPeerGroups<'a> {
+    partition_indices: &'a [usize],
+    /// The first position of each group, then the partition length.
+    starts: Vec<usize>,
+    /// The group of each partition position.
+    group_of_position: Vec<usize>,
+}
+
+impl<'a> WindowPeerGroups<'a> {
+    fn new(
+        partition_indices: &'a [usize],
+        order_keys: &(impl WindowKeyRows + ?Sized),
+        order_collations: &[Option<String>],
+        registry: &CollationRegistry,
+    ) -> Self {
+        let mut starts = Vec::new();
+        let mut group_of_position = Vec::with_capacity(partition_indices.len());
+        for (position, &row) in partition_indices.iter().enumerate() {
+            let continues_group = position > 0
+                && order_by_keys_equal_collated_snapshot(
+                    partition_indices[position - 1],
+                    row,
+                    order_keys,
+                    order_collations,
+                    registry,
+                );
+            if !continues_group {
+                starts.push(position);
             }
-        } else {
-            groups.push(vec![ri]);
+            group_of_position.push(starts.len() - 1);
+        }
+        starts.push(partition_indices.len());
+        Self {
+            partition_indices,
+            starts,
+            group_of_position,
         }
     }
-    groups
+
+    /// The number of peer groups.
+    fn len(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    /// The rows of peer group `group`.
+    fn group(&self, group: usize) -> &'a [usize] {
+        let rows: &'a [usize] = self.partition_indices;
+        &rows[self.starts[group]..self.starts[group + 1]]
+    }
+
+    /// The peer groups, in partition order.
+    fn iter(&self) -> impl Iterator<Item = &'a [usize]> + '_ {
+        (0..self.len()).map(|group| self.group(group))
+    }
+
+    /// The peer group of partition position `position`.
+    fn group_of(&self, position: usize) -> usize {
+        self.group_of_position[position]
+    }
+
+    /// The partition positions `start..end` covered by groups
+    /// `group_start..group_end`.
+    fn positions(&self, group_start: usize, group_end: usize) -> (usize, usize) {
+        (self.starts[group_start], self.starts[group_end])
+    }
+}
+
+/// One window partition's frames. Before EXCLUDE removes rows, every frame
+/// is a contiguous run of partition positions: a ROWS frame counts
+/// positions, a GROUPS frame (and a RANGE frame without a value offset)
+/// counts peer groups, and a RANGE value-offset frame comes from cursors
+/// that only move forward, as SQLite's do. Built once per partition, so a
+/// row's frame, its peers and its excluded frame cost no partition search
+/// (bd-f333j).
+struct WindowPartitionFrames<'a> {
+    partition_indices: &'a [usize],
+    frame: &'a FrameSpec,
+    ordered: bool,
+    peer_groups: WindowPeerGroups<'a>,
+    /// Each position's raw RANGE value-offset bounds (see
+    /// `range_value_frame_raw_bounds`), for a RANGE frame with an offset.
+    range_raw_bounds: Option<Vec<(usize, usize)>>,
+}
+
+impl<'a> WindowPartitionFrames<'a> {
+    fn new(
+        partition_indices: &'a [usize],
+        frame: &'a FrameSpec,
+        order_by: &[OrderingTerm],
+        order_keys: &(impl WindowKeyRows + ?Sized),
+        order_collations: &[Option<String>],
+        registry: &CollationRegistry,
+    ) -> Self {
+        let peer_groups =
+            WindowPeerGroups::new(partition_indices, order_keys, order_collations, registry);
+        let range_raw_bounds = (matches!(frame.frame_type, FrameType::Range)
+            && range_frame_has_value_offset(frame))
+        .then(|| {
+            range_value_frame_raw_bounds(
+                partition_indices,
+                order_by,
+                order_keys,
+                order_collations,
+                registry,
+                frame,
+            )
+        });
+        Self {
+            partition_indices,
+            frame,
+            ordered: !order_by.is_empty(),
+            peer_groups,
+            range_raw_bounds,
+        }
+    }
+
+    /// Raw RANGE value-offset bounds of partition position `position`: the
+    /// cursor positions SQLite reaches, possibly with the end before the
+    /// start. The whole partition for any other frame.
+    fn range_raw_bounds(&self, position: usize) -> (usize, usize) {
+        self.range_raw_bounds
+            .as_ref()
+            .map_or((0, self.partition_indices.len()), |bounds| {
+                bounds[position]
+            })
+    }
+
+    /// The frame of partition position `position` before EXCLUDE, as the
+    /// partition positions `start..end` (`start <= end`).
+    fn bounds(&self, position: usize) -> (usize, usize) {
+        let partition_size = self.partition_indices.len();
+        match self.frame.frame_type {
+            FrameType::Rows => rows_frame_bounds(position, partition_size, self.frame),
+            FrameType::Range if !self.ordered => (0, partition_size),
+            FrameType::Range if self.range_raw_bounds.is_some() => {
+                let (start, end) = self.range_raw_bounds(position);
+                (start, end.max(start))
+            }
+            FrameType::Groups | FrameType::Range => {
+                let (group_start, group_end) = groups_frame_bounds(
+                    self.peer_groups.group_of(position),
+                    self.peer_groups.len(),
+                    self.frame,
+                );
+                self.peer_groups.positions(group_start, group_end)
+            }
+        }
+    }
+
+    /// The rows of partition position `position`'s frame after EXCLUDE, in
+    /// frame order.
+    fn included_rows(&self, position: usize) -> Cow<'a, [usize]> {
+        let rows: &'a [usize] = self.partition_indices;
+        let (start, end) = self.bounds(position);
+        let current_group = self.peer_groups.group_of(position);
+        let (peer_start, peer_end) = self
+            .peer_groups
+            .positions(current_group, current_group + 1);
+        let is_peer = |candidate: usize| (peer_start..peer_end).contains(&candidate);
+        let kept = |keep: &dyn Fn(usize) -> bool| -> Cow<'a, [usize]> {
+            Cow::Owned(
+                (start..end)
+                    .filter(|&candidate| keep(candidate))
+                    .map(|candidate| rows[candidate])
+                    .collect(),
+            )
+        };
+        match self.frame.exclude.unwrap_or(FrameExclude::NoOthers) {
+            FrameExclude::NoOthers => Cow::Borrowed(&rows[start..end]),
+            FrameExclude::CurrentRow => kept(&|candidate| candidate != position),
+            FrameExclude::Group => kept(&|candidate| !is_peer(candidate)),
+            FrameExclude::Ties => kept(&|candidate| candidate == position || !is_peer(candidate)),
+        }
+    }
 }
 
 fn order_by_keys_equal_collated_snapshot(
@@ -189540,104 +189228,6 @@ fn order_by_keys_equal_collated_snapshot(
             let coll = order_collations.get(idx).and_then(|c| c.as_deref());
             cmp_sqlite_values_collated_snapshot(va, vb, coll, registry) == std::cmp::Ordering::Equal
         })
-}
-
-fn peer_rows_for_current_row(peer_groups: &[Vec<usize>], current_ri: usize) -> Vec<usize> {
-    peer_groups
-        .iter()
-        .find(|group| group.contains(&current_ri))
-        .cloned()
-        .unwrap_or_else(|| vec![current_ri])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn window_frame_rows_for_current(
-    pos: usize,
-    partition_indices: &[usize],
-    order_by: &[OrderingTerm],
-    order_keys: &(impl WindowKeyRows + ?Sized),
-    order_collations: &[Option<String>],
-    registry: &CollationRegistry,
-    frame: &FrameSpec,
-    peer_groups: &[Vec<usize>],
-) -> Vec<usize> {
-    match frame.frame_type {
-        FrameType::Rows => {
-            let (frame_start, frame_end) = rows_frame_bounds(pos, partition_indices.len(), frame);
-            partition_indices[frame_start..frame_end].to_vec()
-        }
-        FrameType::Groups => {
-            let current_ri = partition_indices[pos];
-            let group_pos = peer_groups
-                .iter()
-                .position(|group| group.contains(&current_ri))
-                .unwrap_or(0);
-            let (group_start, group_end) = groups_frame_bounds(group_pos, peer_groups.len(), frame);
-            peer_groups[group_start..group_end]
-                .iter()
-                .flatten()
-                .copied()
-                .collect()
-        }
-        FrameType::Range => {
-            if order_by.is_empty() {
-                partition_indices.to_vec()
-            } else if !range_frame_has_value_offset(frame) {
-                let current_ri = partition_indices[pos];
-                let group_pos = peer_groups
-                    .iter()
-                    .position(|group| group.contains(&current_ri))
-                    .unwrap_or(0);
-                let (group_start, group_end) =
-                    groups_frame_bounds(group_pos, peer_groups.len(), frame);
-                peer_groups[group_start..group_end]
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .collect()
-            } else {
-                let (frame_start, frame_end) = range_value_frame_bounds(
-                    pos,
-                    partition_indices,
-                    order_by,
-                    order_keys,
-                    order_collations,
-                    registry,
-                    frame,
-                );
-                partition_indices[frame_start..frame_end].to_vec()
-            }
-        }
-    }
-}
-
-fn apply_frame_exclusion(
-    frame_rows: Vec<usize>,
-    current_ri: usize,
-    peer_rows: &[usize],
-    exclude: Option<FrameExclude>,
-) -> Vec<usize> {
-    match exclude.unwrap_or(FrameExclude::NoOthers) {
-        FrameExclude::NoOthers => frame_rows,
-        FrameExclude::CurrentRow => frame_rows
-            .into_iter()
-            .filter(|&ri| ri != current_ri)
-            .collect(),
-        FrameExclude::Group => {
-            let peer_set: HashSet<usize> = peer_rows.iter().copied().collect();
-            frame_rows
-                .into_iter()
-                .filter(|ri| !peer_set.contains(ri))
-                .collect()
-        }
-        FrameExclude::Ties => {
-            let peer_set: HashSet<usize> = peer_rows.iter().copied().collect();
-            frame_rows
-                .into_iter()
-                .filter(|&ri| ri == current_ri || !peer_set.contains(&ri))
-                .collect()
-        }
-    }
 }
 
 fn window_frame_type_label(frame: Option<&FrameSpec>, has_order: bool) -> &'static str {
@@ -189729,12 +189319,12 @@ fn groups_frame_bounds(group_pos: usize, num_groups: usize, frame: &FrameSpec) -
     let start = match &frame.start {
         FrameBound::UnboundedPreceding => 0,
         FrameBound::CurrentRow => group_pos,
-        FrameBound::Preceding(expr) => {
-            let n = resolve_frame_bound_offset(&FrameBound::Preceding(expr.clone())).unwrap_or(0);
+        bound @ FrameBound::Preceding(_) => {
+            let n = resolve_frame_bound_offset(bound).unwrap_or(0);
             group_pos.saturating_sub(n)
         }
-        FrameBound::Following(expr) => {
-            let n = resolve_frame_bound_offset(&FrameBound::Following(expr.clone())).unwrap_or(0);
+        bound @ FrameBound::Following(_) => {
+            let n = resolve_frame_bound_offset(bound).unwrap_or(0);
             group_pos.saturating_add(n).min(num_groups)
         }
         FrameBound::UnboundedFollowing => num_groups,
@@ -189742,15 +189332,15 @@ fn groups_frame_bounds(group_pos: usize, num_groups: usize, frame: &FrameSpec) -
     let end = match frame.end.as_ref().unwrap_or(&FrameBound::CurrentRow) {
         FrameBound::UnboundedFollowing => num_groups,
         FrameBound::CurrentRow => group_pos.saturating_add(1).min(num_groups),
-        FrameBound::Following(expr) => {
-            let n = resolve_frame_bound_offset(&FrameBound::Following(expr.clone())).unwrap_or(0);
+        bound @ FrameBound::Following(_) => {
+            let n = resolve_frame_bound_offset(bound).unwrap_or(0);
             group_pos
                 .saturating_add(n)
                 .saturating_add(1)
                 .min(num_groups)
         }
-        FrameBound::Preceding(expr) => {
-            let n = resolve_frame_bound_offset(&FrameBound::Preceding(expr.clone())).unwrap_or(0);
+        bound @ FrameBound::Preceding(_) => {
+            let n = resolve_frame_bound_offset(bound).unwrap_or(0);
             if n > group_pos { 0 } else { group_pos - n + 1 }
         }
         FrameBound::UnboundedPreceding => usize::from(num_groups > 0),
@@ -189941,20 +189531,27 @@ fn window_range_values_are_peers(
         == std::cmp::Ordering::Equal
 }
 
-/// Compute RANGE frame bounds based on ORDER BY values.
-/// Returns `(start_row_idx, end_row_idx_exclusive)` within the partition.
-#[allow(clippy::too_many_arguments)]
+/// Raw RANGE value-offset bounds of every partition position:
+/// `(start, end_exclusive)` in partition positions, the end possibly before
+/// the start for an empty frame. A bound is the first position whose ORDER
+/// BY value passes SQLite's `windowCodeRangeTest()` against the current
+/// row's (`sqlite_range_boundary_test`). The partition is sorted by that
+/// value, so along the partition each test fails and then passes, and the
+/// first passing position never moves back as the current row advances:
+/// every cursor resumes where the previous row left it, as SQLite's
+/// cursors do (bd-f333j; scanning the partition for every row made RANGE
+/// offset frames quadratic).
 fn range_value_frame_raw_bounds(
-    pos: usize,
     partition_indices: &[usize],
     order_by: &[OrderingTerm],
     order_keys: &(impl WindowKeyRows + ?Sized),
     order_collations: &[Option<String>],
     registry: &CollationRegistry,
     frame: &FrameSpec,
-) -> (usize, usize) {
+) -> Vec<(usize, usize)> {
+    let partition_size = partition_indices.len();
     let Some(order_term) = order_by.first() else {
-        return (0, partition_indices.len());
+        return vec![(0, partition_size); partition_size];
     };
     let order_desc = order_term.direction == Some(SortDirection::Desc);
     let big_null = matches!(
@@ -189962,27 +189559,17 @@ fn range_value_frame_raw_bounds(
         (false, Some(NullsOrder::Last)) | (true, Some(NullsOrder::First))
     );
 
-    let order_values: Vec<SqliteValue> = partition_indices
+    let null = SqliteValue::Null;
+    let order_values: Vec<&SqliteValue> = partition_indices
         .iter()
-        .map(|&ri| order_keys.key(ri).first().cloned().unwrap_or(SqliteValue::Null))
+        .map(|&ri| order_keys.key(ri).first().unwrap_or(&null))
         .collect();
-    let current_value = order_values.get(pos).cloned().unwrap_or(SqliteValue::Null);
     let order_collation = order_collations
         .first()
         .and_then(|collation| collation.as_deref());
-    let first_peer = order_values
-        .iter()
-        .position(|value| {
-            window_range_values_are_peers(&current_value, value, order_collation, registry)
-        })
-        .unwrap_or(pos);
-    let last_peer_exclusive = order_values
-        .iter()
-        .rposition(|value| {
-            window_range_values_are_peers(&current_value, value, order_collation, registry)
-        })
-        .map_or(pos + 1, |idx| idx + 1);
-
+    let is_peer = |current: &SqliteValue, candidate: &SqliteValue| {
+        window_range_values_are_peers(current, candidate, order_collation, registry)
+    };
     let boundary_test = |lhs: &SqliteValue, bound: &FrameBound, rhs: &SqliteValue, comparison| {
         sqlite_range_boundary_test(
             lhs,
@@ -189995,101 +189582,399 @@ fn range_value_frame_raw_bounds(
             registry,
         )
     };
-
-    let start = match &frame.start {
-        FrameBound::UnboundedPreceding => 0,
-        FrameBound::CurrentRow => first_peer,
-        FrameBound::Preceding(_) => order_values
-            .iter()
-            .position(|candidate| {
-                boundary_test(
-                    candidate,
-                    &frame.start,
-                    &current_value,
-                    RangeBoundaryComparison::GreaterOrEqual,
-                )
-            })
-            .unwrap_or(first_peer),
-        FrameBound::Following(_) => order_values
-            .iter()
-            .position(|candidate| {
-                boundary_test(
-                    &current_value,
-                    &frame.start,
-                    candidate,
-                    RangeBoundaryComparison::LessOrEqual,
-                )
-            })
-            .unwrap_or(order_values.len()),
-        FrameBound::UnboundedFollowing => order_values.len(),
-    };
-
     let end_bound = frame.end.as_ref().unwrap_or(&FrameBound::CurrentRow);
-    let end = match end_bound {
-        FrameBound::UnboundedFollowing => order_values.len(),
-        FrameBound::CurrentRow => last_peer_exclusive,
-        FrameBound::Preceding(_) => order_values
-            .iter()
-            .position(|candidate| {
-                boundary_test(
-                    candidate,
-                    end_bound,
-                    &current_value,
-                    RangeBoundaryComparison::Greater,
-                )
-            })
-            .unwrap_or(order_values.len()),
-        FrameBound::Following(_) => order_values
-            .iter()
-            .position(|candidate| {
-                !boundary_test(
-                    &current_value,
-                    end_bound,
-                    candidate,
-                    RangeBoundaryComparison::GreaterOrEqual,
-                )
-            })
-            .unwrap_or(order_values.len()),
-        FrameBound::UnboundedPreceding => 0,
-    };
-    let end = if matches!(frame.start, FrameBound::Preceding(_))
-        && matches!(end_bound, FrameBound::Preceding(_))
-    {
-        // SQLite keeps same-direction PRECEDING cursors ordered while the
-        // current peer is being materialized. In particular, REAL rounding
-        // must not let the ending cursor step into a future peer even when
-        // `candidate + offset > current` remains false there.
-        end.min(last_peer_exclusive)
-    } else {
-        end
-    };
 
-    (start, end)
+    let mut first_peer = 0usize;
+    let mut last_peer_exclusive = 0usize;
+    let mut start_cursor = 0usize;
+    let mut end_cursor = 0usize;
+    let mut bounds = Vec::with_capacity(partition_size);
+    for (position, &current_value) in order_values.iter().enumerate() {
+        // The current row's peers are the run of equal values around it.
+        while !is_peer(current_value, order_values[first_peer]) {
+            first_peer += 1;
+        }
+        last_peer_exclusive = last_peer_exclusive.max(position + 1);
+        while last_peer_exclusive < partition_size
+            && is_peer(current_value, order_values[last_peer_exclusive])
+        {
+            last_peer_exclusive += 1;
+        }
+
+        let start = match &frame.start {
+            FrameBound::UnboundedPreceding => 0,
+            FrameBound::CurrentRow => first_peer,
+            FrameBound::Preceding(_) => {
+                while start_cursor < partition_size
+                    && !boundary_test(
+                        order_values[start_cursor],
+                        &frame.start,
+                        current_value,
+                        RangeBoundaryComparison::GreaterOrEqual,
+                    )
+                {
+                    start_cursor += 1;
+                }
+                if start_cursor < partition_size {
+                    start_cursor
+                } else {
+                    first_peer
+                }
+            }
+            FrameBound::Following(_) => {
+                while start_cursor < partition_size
+                    && !boundary_test(
+                        current_value,
+                        &frame.start,
+                        order_values[start_cursor],
+                        RangeBoundaryComparison::LessOrEqual,
+                    )
+                {
+                    start_cursor += 1;
+                }
+                start_cursor
+            }
+            FrameBound::UnboundedFollowing => partition_size,
+        };
+
+        let end = match end_bound {
+            FrameBound::UnboundedFollowing => partition_size,
+            FrameBound::CurrentRow => last_peer_exclusive,
+            FrameBound::Preceding(_) => {
+                while end_cursor < partition_size
+                    && !boundary_test(
+                        order_values[end_cursor],
+                        end_bound,
+                        current_value,
+                        RangeBoundaryComparison::Greater,
+                    )
+                {
+                    end_cursor += 1;
+                }
+                end_cursor
+            }
+            FrameBound::Following(_) => {
+                while end_cursor < partition_size
+                    && boundary_test(
+                        current_value,
+                        end_bound,
+                        order_values[end_cursor],
+                        RangeBoundaryComparison::GreaterOrEqual,
+                    )
+                {
+                    end_cursor += 1;
+                }
+                end_cursor
+            }
+            FrameBound::UnboundedPreceding => 0,
+        };
+        let end = if matches!(frame.start, FrameBound::Preceding(_))
+            && matches!(end_bound, FrameBound::Preceding(_))
+        {
+            // SQLite keeps same-direction PRECEDING cursors ordered while the
+            // current peer is being materialized. In particular, REAL rounding
+            // must not let the ending cursor step into a future peer even when
+            // `candidate + offset > current` remains false there.
+            end.min(last_peer_exclusive)
+        } else {
+            end
+        };
+        bounds.push((start, end));
+    }
+    bounds
 }
 
-#[allow(clippy::too_many_arguments)]
-fn range_value_frame_bounds(
-    pos: usize,
-    partition_indices: &[usize],
-    order_by: &[OrderingTerm],
-    order_keys: &(impl WindowKeyRows + ?Sized),
-    order_collations: &[Option<String>],
-    registry: &CollationRegistry,
-    frame: &FrameSpec,
-) -> (usize, usize) {
-    let (start, end) = range_value_frame_raw_bounds(
-        pos,
-        partition_indices,
-        order_by,
-        order_keys,
-        order_collations,
-        registry,
-        frame,
-    );
-    if end < start {
-        (start, start)
-    } else {
-        (start, end)
+#[cfg(test)]
+mod window_range_cursor_tests {
+    use super::{
+        CollationRegistry, FrameBound, FrameSpec, FrameType, RangeBoundaryComparison,
+        cmp_sqlite_values_collated_snapshot, range_frame_has_value_offset,
+        range_value_frame_raw_bounds, sqlite_range_boundary_test, window_range_values_are_peers,
+    };
+    use fsqlite_ast::{Expr, Literal, NullsOrder, OrderingTerm, SortDirection, Span};
+    use fsqlite_types::SqliteValue;
+    use std::cmp::Ordering;
+    use std::sync::Arc;
+
+    /// The per-row scan the cursors replaced (bd-f333j), as it was but for
+    /// taking the partition's order values directly: every bound is the first
+    /// partition position passing its test, searched from the partition start.
+    fn per_row_scan_bounds(
+        order_values: &[SqliteValue],
+        term: &OrderingTerm,
+        collation: Option<&str>,
+        registry: &CollationRegistry,
+        frame: &FrameSpec,
+    ) -> Vec<(usize, usize)> {
+        let order_desc = term.direction == Some(SortDirection::Desc);
+        let big_null = matches!(
+            (order_desc, term.nulls),
+            (false, Some(NullsOrder::Last)) | (true, Some(NullsOrder::First))
+        );
+        let boundary_test = |lhs: &SqliteValue, bound: &FrameBound, rhs: &SqliteValue, comparison| {
+            sqlite_range_boundary_test(
+                lhs, bound, rhs, comparison, order_desc, big_null, collation, registry,
+            )
+        };
+        let n = order_values.len();
+        (0..n)
+            .map(|pos| {
+                let current = &order_values[pos];
+                let is_peer = |value: &SqliteValue| {
+                    window_range_values_are_peers(current, value, collation, registry)
+                };
+                let first_peer = order_values.iter().position(is_peer).unwrap_or(pos);
+                let last_peer_exclusive = order_values
+                    .iter()
+                    .rposition(is_peer)
+                    .map_or(pos + 1, |index| index + 1);
+                let start = match &frame.start {
+                    FrameBound::UnboundedPreceding => 0,
+                    FrameBound::CurrentRow => first_peer,
+                    FrameBound::Preceding(_) => order_values
+                        .iter()
+                        .position(|candidate| {
+                            boundary_test(
+                                candidate,
+                                &frame.start,
+                                current,
+                                RangeBoundaryComparison::GreaterOrEqual,
+                            )
+                        })
+                        .unwrap_or(first_peer),
+                    FrameBound::Following(_) => order_values
+                        .iter()
+                        .position(|candidate| {
+                            boundary_test(
+                                current,
+                                &frame.start,
+                                candidate,
+                                RangeBoundaryComparison::LessOrEqual,
+                            )
+                        })
+                        .unwrap_or(n),
+                    FrameBound::UnboundedFollowing => n,
+                };
+                let end_bound = frame.end.as_ref().unwrap_or(&FrameBound::CurrentRow);
+                let end = match end_bound {
+                    FrameBound::UnboundedFollowing => n,
+                    FrameBound::CurrentRow => last_peer_exclusive,
+                    FrameBound::Preceding(_) => order_values
+                        .iter()
+                        .position(|candidate| {
+                            boundary_test(
+                                candidate,
+                                end_bound,
+                                current,
+                                RangeBoundaryComparison::Greater,
+                            )
+                        })
+                        .unwrap_or(n),
+                    FrameBound::Following(_) => order_values
+                        .iter()
+                        .position(|candidate| {
+                            !boundary_test(
+                                current,
+                                end_bound,
+                                candidate,
+                                RangeBoundaryComparison::GreaterOrEqual,
+                            )
+                        })
+                        .unwrap_or(n),
+                    FrameBound::UnboundedPreceding => 0,
+                };
+                let end = if matches!(frame.start, FrameBound::Preceding(_))
+                    && matches!(end_bound, FrameBound::Preceding(_))
+                {
+                    end.min(last_peer_exclusive)
+                } else {
+                    end
+                };
+                (start, end)
+            })
+            .collect()
+    }
+
+    /// The window sort's order for one ORDER BY term.
+    fn sort_order(
+        term: &OrderingTerm,
+        collation: Option<&str>,
+        registry: &CollationRegistry,
+        left: &SqliteValue,
+        right: &SqliteValue,
+    ) -> Ordering {
+        let desc = term.direction == Some(SortDirection::Desc);
+        let nulls_first = match term.nulls {
+            Some(NullsOrder::First) => true,
+            Some(NullsOrder::Last) => false,
+            None => !desc,
+        };
+        match (
+            matches!(left, SqliteValue::Null),
+            matches!(right, SqliteValue::Null),
+        ) {
+            (true, true) => Ordering::Equal,
+            (true, false) if nulls_first => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            (false, true) if nulls_first => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                let order = cmp_sqlite_values_collated_snapshot(left, right, collation, registry);
+                if desc { order.reverse() } else { order }
+            }
+        }
+    }
+
+    /// A deterministic value source (64-bit LCG).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn draw(&mut self, below: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % below
+        }
+
+        fn index(&mut self, below: usize) -> usize {
+            usize::try_from(self.draw(u64::try_from(below).unwrap())).unwrap()
+        }
+    }
+
+    /// NULLs, integers and reals that tie across classes (2 and 2.0), text
+    /// that ties under NOCASE ('B' and 'b'), and blobs.
+    fn order_value(rng: &mut Lcg) -> SqliteValue {
+        match rng.draw(10) {
+            0 => SqliteValue::Null,
+            1..=4 => SqliteValue::Integer(i64::try_from(rng.draw(12)).unwrap() - 3),
+            5 | 6 => SqliteValue::Float(f64::from(i32::try_from(rng.draw(20)).unwrap() - 4) / 2.0),
+            7 | 8 => SqliteValue::Text(["a", "B", "b", "c", "10", ""][rng.index(6)].into()),
+            _ => SqliteValue::Blob(Arc::from(&[u8::try_from(rng.draw(3)).unwrap()][..])),
+        }
+    }
+
+    fn frame_bounds() -> Vec<FrameBound> {
+        let int = |n: i64| Box::new(Expr::Literal(Literal::Integer(n), Span::ZERO));
+        let real = |x: f64| Box::new(Expr::Literal(Literal::Float(x), Span::ZERO));
+        vec![
+            FrameBound::UnboundedPreceding,
+            FrameBound::Preceding(int(0)),
+            FrameBound::Preceding(int(1)),
+            FrameBound::Preceding(real(2.5)),
+            FrameBound::Preceding(int(100)),
+            FrameBound::CurrentRow,
+            FrameBound::Following(int(0)),
+            FrameBound::Following(int(1)),
+            FrameBound::Following(real(2.5)),
+            FrameBound::Following(int(100)),
+            FrameBound::UnboundedFollowing,
+        ]
+    }
+
+    /// A RANGE frame SQLite accepts that has a value offset (the frames the
+    /// cursors serve).
+    fn accepted_offset_frame(frame: &FrameSpec) -> bool {
+        let end = frame.end.as_ref().unwrap_or(&FrameBound::CurrentRow);
+        let refused = matches!(frame.start, FrameBound::UnboundedFollowing)
+            || matches!(end, FrameBound::UnboundedPreceding)
+            || (matches!(frame.start, FrameBound::CurrentRow)
+                && matches!(end, FrameBound::Preceding(_)))
+            || (matches!(frame.start, FrameBound::Following(_))
+                && matches!(end, FrameBound::Preceding(_) | FrameBound::CurrentRow));
+        !refused && range_frame_has_value_offset(frame)
+    }
+
+    /// The forward-only cursors give every row the bounds the per-row scan
+    /// gave it, on mixed-class keys in every direction and NULL placement,
+    /// with and without a collation, for every accepted offset frame shape.
+    #[test]
+    fn range_offset_cursors_match_the_per_row_scan() {
+        let registry = CollationRegistry::default();
+        let mut rng = Lcg(0x5eed_f333);
+        let orders = [
+            (None, None),
+            (Some(SortDirection::Asc), Some(NullsOrder::Last)),
+            (Some(SortDirection::Desc), None),
+            (Some(SortDirection::Desc), Some(NullsOrder::First)),
+        ];
+        let mut frames_checked = 0usize;
+        let mut reversed_raw_bounds = 0usize;
+        for round in 0..120 {
+            let len = rng.index(14);
+            // Raw rows in insertion order; the partition lists them in ORDER
+            // BY order, as the window sort leaves them.
+            let order_keys: Vec<Vec<SqliteValue>> =
+                (0..len).map(|_| vec![order_value(&mut rng)]).collect();
+            for (direction, nulls) in orders {
+                for collation in [None, Some("NOCASE")] {
+                    let term = OrderingTerm {
+                        expr: Expr::Literal(Literal::Null, Span::ZERO),
+                        direction,
+                        nulls,
+                    };
+                    let mut partition: Vec<usize> = (0..len).rev().collect();
+                    partition.sort_by(|&left, &right| {
+                        sort_order(
+                            &term,
+                            collation,
+                            &registry,
+                            &order_keys[left][0],
+                            &order_keys[right][0],
+                        )
+                    });
+                    let order_values: Vec<SqliteValue> = partition
+                        .iter()
+                        .map(|&row| order_keys[row][0].clone())
+                        .collect();
+                    let collations = vec![collation.map(str::to_owned)];
+                    for start in frame_bounds() {
+                        for end in frame_bounds() {
+                            let frame = FrameSpec {
+                                frame_type: FrameType::Range,
+                                start: start.clone(),
+                                end: Some(end),
+                                exclude: None,
+                            };
+                            if !accepted_offset_frame(&frame) {
+                                continue;
+                            }
+                            let expected = per_row_scan_bounds(
+                                &order_values,
+                                &term,
+                                collation,
+                                &registry,
+                                &frame,
+                            );
+                            let got = range_value_frame_raw_bounds(
+                                &partition,
+                                std::slice::from_ref(&term),
+                                &order_keys,
+                                &collations,
+                                &registry,
+                                &frame,
+                            );
+                            assert_eq!(
+                                got, expected,
+                                "round {round}, {direction:?} {nulls:?} {collation:?}, frame \
+                                 {:?} .. {:?}, keys {order_values:?}",
+                                frame.start, frame.end
+                            );
+                            reversed_raw_bounds += expected
+                                .iter()
+                                .filter(|&&(start, end)| end < start)
+                                .count();
+                            frames_checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Of the 121 start/end pairs, 45 are refused and 4 have no offset:
+        // all 72 offset shapes ran on every partition in every order. The raw
+        // bounds included reversed (empty) frames, which the evaluators clamp.
+        assert_eq!(frames_checked, 120 * 4 * 2 * 72);
+        assert!(reversed_raw_bounds > 0, "no reversed raw bounds were exercised");
     }
 }
 
@@ -190121,15 +190006,93 @@ fn build_window_args(
     }
 }
 
-fn evaluate_application_window_finalized_frame(
+/// One window function call's arguments, by raw row index.
+trait WindowArgRows {
+    type Args<'r>: std::ops::Deref<Target = [SqliteValue]>
+    where
+        Self: 'r;
+
+    fn row_args(&self, row_index: usize) -> Result<Self::Args<'_>>;
+}
+
+/// Arguments materialized before any frame is evaluated: an application
+/// function observes SQLite's order of argument, FILTER and key evaluation.
+impl WindowArgRows for [Vec<SqliteValue>] {
+    type Args<'r>
+        = &'r [SqliteValue]
+    where
+        Self: 'r;
+
+    fn row_args(&self, row_index: usize) -> Result<&[SqliteValue]> {
+        Ok(&self[row_index])
+    }
+}
+
+/// Where one window function's per-row arguments come from in a table window
+/// SELECT.
+enum WindowArgSource {
+    /// A builtin whose arguments are each one plain column: read from the
+    /// scanned row in place (bd-w4pr1.12, lever W5).
+    Columns(smallvec::SmallVec<[usize; 2]>),
+    /// Any other argument list, evaluated once per row in SQL order (before
+    /// FILTER and the keys). A row then brings the same values every time it
+    /// enters or leaves a frame, as stock reads them back from its ephemeral
+    /// table: a volatile argument such as `random()` is not drawn again per
+    /// frame, and an inverse removes exactly what its step added.
+    Evaluated(Vec<Vec<SqliteValue>>),
+}
+
+/// One row's arguments from a [`WindowArgSource`].
+enum WindowRowArgs<'r> {
+    Evaluated(&'r [SqliteValue]),
+    Columns(WindowArgValues),
+}
+
+impl std::ops::Deref for WindowRowArgs<'_> {
+    type Target = [SqliteValue];
+
+    fn deref(&self) -> &[SqliteValue] {
+        match self {
+            Self::Evaluated(args) => args,
+            Self::Columns(args) => args,
+        }
+    }
+}
+
+/// One window function's arguments over a table window SELECT's rows.
+struct WindowSourceArgs<'a> {
+    source: &'a WindowArgSource,
+    rows: &'a WindowScanRows,
+}
+
+impl WindowArgRows for WindowSourceArgs<'_> {
+    type Args<'r>
+        = WindowRowArgs<'r>
+    where
+        Self: 'r;
+
+    fn row_args(&self, row_index: usize) -> Result<WindowRowArgs<'_>> {
+        Ok(match self.source {
+            WindowArgSource::Columns(slots) => {
+                let row = self.rows.row(row_index);
+                WindowRowArgs::Columns(slots.iter().map(|&slot| row[slot].clone()).collect())
+            }
+            WindowArgSource::Evaluated(args_by_row) => {
+                WindowRowArgs::Evaluated(&args_by_row[row_index])
+            }
+        })
+    }
+}
+
+fn evaluate_window_finalized_frame(
     function: &ErasedWindowFunction,
-    args_by_row: &[Vec<SqliteValue>],
-    target_rows: &[usize],
+    args_by_row: &(impl WindowArgRows + ?Sized),
+    target_rows: impl IntoIterator<Item = usize>,
 ) -> Result<SqliteValue> {
     let mut state = function.initial_state();
     let step_result = (|| -> Result<()> {
-        for &row_index in target_rows {
-            function.step(&mut state, &args_by_row[row_index])?;
+        for row_index in target_rows {
+            function.step(&mut state, &args_by_row.row_args(row_index)?)?;
         }
         Ok(())
     })();
@@ -190168,38 +190131,29 @@ fn evaluate_single_row_window_lifecycle(
     }
 }
 
-/// Evaluate one application-defined window function over one non-empty
-/// partition.
+/// Evaluate one window function over one non-empty partition with SQLite's
+/// window lifecycle.
 ///
-/// Application callbacks observe SQLite's window lifecycle.  Without an
-/// explicit EXCLUDE clause, one accumulator is created per partition, rows
-/// enter through `step`, rows leaving a moving frame exit through `inverse`,
-/// peer groups obtain values through `value`, and `finalize` consumes the
-/// accumulator exactly once.  Explicit EXCLUDE clauses instead use a fresh
-/// `step`/`finalize` aggregate lifecycle per output frame, including empty
-/// frames, matching
-/// SQLite.  Arguments and FILTER predicates are materialized by the caller so
-/// frame evaluation never re-evaluates a user expression.
-#[allow(clippy::too_many_arguments)]
-fn evaluate_application_window_partition(
+/// Without an explicit EXCLUDE clause, one accumulator is created per
+/// partition, rows enter through `step`, rows leaving a moving frame exit
+/// through `inverse`, peer groups obtain values through `value`, and
+/// `finalize` consumes the accumulator exactly once. Explicit EXCLUDE
+/// clauses instead use a fresh `step`/`finalize` aggregate lifecycle per
+/// output frame, including empty frames, matching SQLite. Application
+/// callbacks observe this lifecycle; a builtin takes it when its inverse is
+/// exact or its frame never loses a row (`builtin_window_frame_route`).
+/// FILTER predicates are materialized by the caller, and so are an
+/// application function's arguments, so frame evaluation never
+/// re-evaluates a user expression.
+fn evaluate_window_partition_lifecycle(
     function: &ErasedWindowFunction,
-    partition_indices: &[usize],
-    args_by_row: &[Vec<SqliteValue>],
+    frames: &WindowPartitionFrames<'_>,
+    args_by_row: &(impl WindowArgRows + ?Sized),
     filter_matches: &[bool],
-    order_by: &[OrderingTerm],
-    order_keys: &(impl WindowKeyRows + ?Sized),
-    order_collations: &[Option<String>],
-    collation_registry: &CollationRegistry,
-    explicit_frame: Option<&FrameSpec>,
 ) -> Result<Vec<SqliteValue>> {
+    let partition_indices = frames.partition_indices;
+    let frame = frames.frame;
     debug_assert!(!partition_indices.is_empty());
-    let default_frame;
-    let frame = if let Some(frame) = explicit_frame {
-        frame
-    } else {
-        default_frame = default_window_frame(!order_by.is_empty());
-        &default_frame
-    };
     // SQLite evaluates any syntactically explicit EXCLUDE frame by building a
     // fresh aggregate state for each output frame and consuming it through
     // xFinal.  It does not call xValue/xInverse on this route; even an empty
@@ -190207,35 +190161,16 @@ fn evaluate_application_window_partition(
     // explicit EXCLUDE NO OTHERS (omitting EXCLUDE uses the normal sliding
     // lifecycle below).
     if frame.exclude.is_some() {
-        let peer_groups = build_peer_groups_collated_snapshot(
-            partition_indices,
-            order_keys,
-            order_collations,
-            collation_registry,
-        );
-
         let mut values = Vec::with_capacity(partition_indices.len());
-        for (position, &current_row) in partition_indices.iter().enumerate() {
-            let frame_rows = window_frame_rows_for_current(
-                position,
-                partition_indices,
-                order_by,
-                order_keys,
-                order_collations,
-                collation_registry,
-                frame,
-                &peer_groups,
-            );
-            let peer_rows = peer_rows_for_current_row(&peer_groups, current_row);
-            let target_rows =
-                apply_frame_exclusion(frame_rows, current_row, &peer_rows, frame.exclude)
-                    .into_iter()
-                    .filter(|&row_index| filter_matches[row_index])
-                    .collect::<Vec<_>>();
-            values.push(evaluate_application_window_finalized_frame(
+        for position in 0..partition_indices.len() {
+            let included_rows = frames.included_rows(position);
+            values.push(evaluate_window_finalized_frame(
                 function,
                 args_by_row,
-                &target_rows,
+                included_rows
+                    .iter()
+                    .copied()
+                    .filter(|&row_index| filter_matches[row_index]),
             )?);
         }
         return Ok(values);
@@ -190271,21 +190206,21 @@ fn evaluate_application_window_partition(
                 {
                     let row_index = partition_indices[removed];
                     if row_is_included(row_index) {
-                        function.inverse(&mut state, &args_by_row[row_index])?;
+                        function.inverse(&mut state, &args_by_row.row_args(row_index)?)?;
                     }
                     removed += 1;
                     continue;
                 }
                 let row_index = partition_indices[entered];
                 if row_is_included(row_index) {
-                    function.step(&mut state, &args_by_row[row_index])?;
+                    function.step(&mut state, &args_by_row.row_args(row_index)?)?;
                 }
                 entered += 1;
             }
             while removed < initial_start {
                 let row_index = partition_indices[removed];
                 if row_is_included(row_index) {
-                    function.inverse(&mut state, &args_by_row[row_index])?;
+                    function.inverse(&mut state, &args_by_row.row_args(row_index)?)?;
                 }
                 removed += 1;
             }
@@ -190296,21 +190231,21 @@ fn evaluate_application_window_partition(
                 while removed < next_start && removed < entered {
                     let row_index = partition_indices[removed];
                     if row_is_included(row_index) {
-                        function.inverse(&mut state, &args_by_row[row_index])?;
+                        function.inverse(&mut state, &args_by_row.row_args(row_index)?)?;
                     }
                     removed += 1;
                 }
                 while entered < next_end {
                     let row_index = partition_indices[entered];
                     if row_is_included(row_index) {
-                        function.step(&mut state, &args_by_row[row_index])?;
+                        function.step(&mut state, &args_by_row.row_args(row_index)?)?;
                     }
                     entered += 1;
                 }
                 while removed < next_start {
                     let row_index = partition_indices[removed];
                     if row_is_included(row_index) {
-                        function.inverse(&mut state, &args_by_row[row_index])?;
+                        function.inverse(&mut state, &args_by_row.row_args(row_index)?)?;
                     }
                     removed += 1;
                 }
@@ -190322,13 +190257,12 @@ fn evaluate_application_window_partition(
         }
 
         let end = frame.end.as_ref().unwrap_or(&FrameBound::CurrentRow);
-
-        let peer_groups = build_peer_groups_collated_snapshot(
-            partition_indices,
-            order_keys,
-            order_collations,
-            collation_registry,
-        );
+        let peer_groups = &frames.peer_groups;
+        // RANGE and GROUPS frames are evaluated once per peer group; a row
+        // whose predecessor is its peer reuses that value.
+        let continues_peer_group = |position: usize| {
+            position > 0 && peer_groups.group_of(position) == peer_groups.group_of(position - 1)
+        };
 
         // SQLite recognizes an offset interval whose end is statically before
         // its start as empty without advancing either GROUPS cursor.  Unlike
@@ -190352,10 +190286,10 @@ fn evaluate_application_window_partition(
         {
             for &row_index in partition_indices {
                 if row_is_included(row_index) {
-                    function.step(&mut state, &args_by_row[row_index])?;
+                    function.step(&mut state, &args_by_row.row_args(row_index)?)?;
                 }
             }
-            for peer_group in &peer_groups {
+            for peer_group in peer_groups.iter() {
                 let value = function.value(&state)?;
                 for _ in peer_group {
                     values.push(value.clone());
@@ -190371,10 +190305,10 @@ fn evaluate_application_window_partition(
             && matches!(frame.start, FrameBound::UnboundedPreceding)
             && matches!(end, FrameBound::CurrentRow)
         {
-            for peer_group in &peer_groups {
+            for peer_group in peer_groups.iter() {
                 for &row_index in peer_group {
                     if row_is_included(row_index) {
-                        function.step(&mut state, &args_by_row[row_index])?;
+                        function.step(&mut state, &args_by_row.row_args(row_index)?)?;
                     }
                 }
                 let value = function.value(&state)?;
@@ -190393,33 +190327,21 @@ fn evaluate_application_window_partition(
         if matches!(frame.frame_type, FrameType::Range) && range_frame_has_value_offset(frame) {
             let mut entered = 0usize;
             let mut removed = 0usize;
-            let mut previous_current_row = None;
             let mut previous_value: Option<SqliteValue> = None;
-            let end = frame.end.as_ref().unwrap_or(&FrameBound::CurrentRow);
             let enter_before_remove = matches!(frame.start, FrameBound::Following(_))
                 || matches!(end, FrameBound::Preceding(_));
-            for (position, &current_row) in partition_indices.iter().enumerate() {
-                let peer_rows = peer_rows_for_current_row(&peer_groups, current_row);
-                if previous_current_row.is_some_and(|row| peer_rows.contains(&row)) {
+            for position in 0..partition_indices.len() {
+                if continues_peer_group(position) {
                     let value = previous_value.clone().ok_or_else(|| {
                         FrankenError::Internal(
-                            "application window RANGE peer value was not materialized".to_owned(),
+                            "window RANGE peer value was not materialized".to_owned(),
                         )
                     })?;
                     values.push(value);
-                    previous_current_row = Some(current_row);
                     continue;
                 }
 
-                let (raw_start, next_end) = range_value_frame_raw_bounds(
-                    position,
-                    partition_indices,
-                    order_by,
-                    order_keys,
-                    order_collations,
-                    collation_registry,
-                    frame,
-                );
+                let (raw_start, next_end) = frames.range_raw_bounds(position);
                 // When same-direction offsets are reversed, SQLite advances
                 // both cursors only through the nearer raw ending boundary,
                 // leaving an empty state without probing as far as the
@@ -190429,14 +190351,14 @@ fn evaluate_application_window_partition(
                     while entered < next_end {
                         let row_index = partition_indices[entered];
                         if row_is_included(row_index) {
-                            function.step(&mut state, &args_by_row[row_index])?;
+                            function.step(&mut state, &args_by_row.row_args(row_index)?)?;
                         }
                         entered += 1;
                     }
                     while removed < next_start {
                         let row_index = partition_indices[removed];
                         if row_is_included(row_index) {
-                            function.inverse(&mut state, &args_by_row[row_index])?;
+                            function.inverse(&mut state, &args_by_row.row_args(row_index)?)?;
                         }
                         removed += 1;
                     }
@@ -190444,63 +190366,41 @@ fn evaluate_application_window_partition(
                     while removed < next_start {
                         let row_index = partition_indices[removed];
                         if row_is_included(row_index) {
-                            function.inverse(&mut state, &args_by_row[row_index])?;
+                            function.inverse(&mut state, &args_by_row.row_args(row_index)?)?;
                         }
                         removed += 1;
                     }
                     while entered < next_end {
                         let row_index = partition_indices[entered];
                         if row_is_included(row_index) {
-                            function.step(&mut state, &args_by_row[row_index])?;
+                            function.step(&mut state, &args_by_row.row_args(row_index)?)?;
                         }
                         entered += 1;
                     }
                 }
                 let value = function.value(&state)?;
-                previous_current_row = Some(current_row);
                 previous_value = Some(value.clone());
                 values.push(value);
             }
             return Ok(values);
         }
 
-        // General RANGE/GROUPS transitions can remove rows from the front or
-        // reintroduce rows before the retained suffix.  The WindowFunction API
-        // only appends through step, so retain the largest suffix of the active
-        // frame that is a prefix of the next frame, then drain/rebuild the
-        // remainder in frame order when necessary.
-        let mut active_rows: Vec<usize> = Vec::new();
-        let mut previous_current_row = None;
+        // General RANGE/GROUPS frames: each is a contiguous run of partition
+        // positions whose start and end only move forward. Rows leaving the
+        // front exit through inverse and rows entering at the end through
+        // step, each in frame order; a frame starting past the previous one's
+        // end first drains every active row.
+        let (mut active_start, mut active_end) = (0usize, 0usize);
         let mut previous_value = None;
-        for (position, &current_row) in partition_indices.iter().enumerate() {
-            let frame_rows = window_frame_rows_for_current(
-                position,
-                partition_indices,
-                order_by,
-                order_keys,
-                order_collations,
-                collation_registry,
-                frame,
-                &peer_groups,
-            );
-            let peer_rows = peer_rows_for_current_row(&peer_groups, current_row);
-            if matches!(frame.frame_type, FrameType::Range | FrameType::Groups)
-                && previous_current_row.is_some_and(|row| peer_rows.contains(&row))
-            {
+        for position in 0..partition_indices.len() {
+            if continues_peer_group(position) {
                 let value = previous_value.clone().ok_or_else(|| {
-                    FrankenError::Internal(
-                        "application window peer value was not materialized".to_owned(),
-                    )
+                    FrankenError::Internal("window peer value was not materialized".to_owned())
                 })?;
                 values.push(value);
-                previous_current_row = Some(current_row);
                 continue;
             }
-            let target_rows =
-                apply_frame_exclusion(frame_rows, current_row, &peer_rows, frame.exclude)
-                    .into_iter()
-                    .filter(|&row_index| row_is_included(row_index))
-                    .collect::<Vec<_>>();
+            let (start, end) = frames.bounds(position);
 
             if position == 0 {
                 match frame.frame_type {
@@ -190520,25 +190420,29 @@ fn evaluate_application_window_partition(
                                 && removed_group < entered_group
                                 && entered_group - removed_group >= initial_width
                             {
-                                for &row_index in &peer_groups[removed_group] {
+                                for &row_index in peer_groups.group(removed_group) {
                                     if row_is_included(row_index) {
-                                        function.inverse(&mut state, &args_by_row[row_index])?;
+                                        function.inverse(
+                                            &mut state,
+                                            &args_by_row.row_args(row_index)?,
+                                        )?;
                                     }
                                 }
                                 removed_group += 1;
                                 continue;
                             }
-                            for &row_index in &peer_groups[entered_group] {
+                            for &row_index in peer_groups.group(entered_group) {
                                 if row_is_included(row_index) {
-                                    function.step(&mut state, &args_by_row[row_index])?;
+                                    function.step(&mut state, &args_by_row.row_args(row_index)?)?;
                                 }
                             }
                             entered_group += 1;
                         }
                         while removed_group < initial_start {
-                            for &row_index in &peer_groups[removed_group] {
+                            for &row_index in peer_groups.group(removed_group) {
                                 if row_is_included(row_index) {
-                                    function.inverse(&mut state, &args_by_row[row_index])?;
+                                    function
+                                        .inverse(&mut state, &args_by_row.row_args(row_index)?)?;
                                 }
                             }
                             removed_group += 1;
@@ -190546,43 +190450,26 @@ fn evaluate_application_window_partition(
                     }
                     FrameType::Rows => unreachable!("ROWS returned through its cursor path"),
                 }
-                active_rows = target_rows;
+                (active_start, active_end) = (start, end);
                 let value = function.value(&state)?;
-                previous_current_row = Some(current_row);
                 previous_value = Some(value.clone());
                 values.push(value);
                 continue;
             }
 
-            // Raw row indices are unique and frame order is stable, so only
-            // the suffix beginning at the target's first row can overlap its
-            // prefix.  Locate and compare that one candidate instead of
-            // trying every length (which made exclusion workloads cubic).
-            let overlap = target_rows.first().map_or(0, |target_first| {
-                active_rows
-                    .iter()
-                    .position(|active_row| active_row == target_first)
-                    .map_or(0, |active_position| {
-                        let suffix = &active_rows[active_position..];
-                        if suffix.len() <= target_rows.len()
-                            && suffix == &target_rows[..suffix.len()]
-                        {
-                            suffix.len()
-                        } else {
-                            0
-                        }
-                    })
-            });
-            let outgoing_count = active_rows.len() - overlap;
-            for &row_index in &active_rows[..outgoing_count] {
-                function.inverse(&mut state, &args_by_row[row_index])?;
+            debug_assert!(start >= active_start && end >= active_end);
+            for &row_index in &partition_indices[active_start..start.min(active_end)] {
+                if row_is_included(row_index) {
+                    function.inverse(&mut state, &args_by_row.row_args(row_index)?)?;
+                }
             }
-            for &row_index in &target_rows[overlap..] {
-                function.step(&mut state, &args_by_row[row_index])?;
+            for &row_index in &partition_indices[active_end.max(start)..end] {
+                if row_is_included(row_index) {
+                    function.step(&mut state, &args_by_row.row_args(row_index)?)?;
+                }
             }
-            active_rows = target_rows;
+            (active_start, active_end) = (start, end);
             let value = function.value(&state)?;
-            previous_current_row = Some(current_row);
             previous_value = Some(value.clone());
             values.push(value);
         }
@@ -190601,6 +190488,114 @@ fn evaluate_application_window_partition(
         Err(error) => {
             let _ = finalize_result;
             Err(error)
+        }
+    }
+}
+
+/// How a builtin window function whose value depends on its frame evaluates
+/// a partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinWindowFrameRoute {
+    /// SQLite's running state (`evaluate_window_partition_lifecycle`): the
+    /// function's inverse is exact (sum, total, avg, count, last_value), or
+    /// no row ever leaves the frame (its start is UNBOUNDED PRECEDING and
+    /// nothing is excluded).
+    Lifecycle,
+    /// The frame's first or nth row, found by position (first_value,
+    /// nth_value).
+    Positional,
+    /// A fresh state for every frame: an EXCLUDE clause (SQLite aggregates
+    /// such frames afresh too), or a function without an exact inverse
+    /// (min, max, group_concat, ...) on a frame that loses rows.
+    PerFrame,
+}
+
+/// The route of builtin window function `name` (upper case) over `frame`.
+fn builtin_window_frame_route(name: &str, frame: &FrameSpec) -> BuiltinWindowFrameRoute {
+    match name {
+        "FIRST_VALUE" | "NTH_VALUE" => BuiltinWindowFrameRoute::Positional,
+        _ if frame.exclude.is_some() => BuiltinWindowFrameRoute::PerFrame,
+        "SUM" | "TOTAL" | "AVG" | "COUNT" | "LAST_VALUE" => BuiltinWindowFrameRoute::Lifecycle,
+        _ if matches!(frame.start, FrameBound::UnboundedPreceding) => {
+            BuiltinWindowFrameRoute::Lifecycle
+        }
+        _ => BuiltinWindowFrameRoute::PerFrame,
+    }
+}
+
+/// Evaluate one builtin window function whose value depends on its frame
+/// (an aggregate, first_value, last_value or nth_value; `name` upper case)
+/// over one non-empty partition. Each route costs time linear in the
+/// partition except PerFrame, which is linear in each frame (bd-f333j).
+fn evaluate_builtin_window_partition(
+    function: &ErasedWindowFunction,
+    name: &str,
+    frames: &WindowPartitionFrames<'_>,
+    args_by_row: &(impl WindowArgRows + ?Sized),
+    filter_matches: &[bool],
+) -> Result<Vec<SqliteValue>> {
+    let partition_indices = frames.partition_indices;
+    match builtin_window_frame_route(name, frames.frame) {
+        BuiltinWindowFrameRoute::Lifecycle => {
+            evaluate_window_partition_lifecycle(function, frames, args_by_row, filter_matches)
+        }
+        BuiltinWindowFrameRoute::Positional => {
+            // The partition positions whose row passes FILTER, and how many
+            // of them precede each position.
+            let mut included_positions = Vec::new();
+            let mut included_before = Vec::with_capacity(partition_indices.len() + 1);
+            for (position, &row_index) in partition_indices.iter().enumerate() {
+                included_before.push(included_positions.len());
+                if filter_matches[row_index] {
+                    included_positions.push(position);
+                }
+            }
+            included_before.push(included_positions.len());
+            let mut values = Vec::with_capacity(partition_indices.len());
+            for (position, &current_row) in partition_indices.iter().enumerate() {
+                // nth_value takes N from the current row; first_value is the
+                // frame's first row.
+                let target_index = if name == "NTH_VALUE" {
+                    nth_value_target_index(&args_by_row.row_args(current_row)?)?
+                } else {
+                    0
+                };
+                let target_row = if frames.frame.exclude.is_some() {
+                    frames
+                        .included_rows(position)
+                        .iter()
+                        .copied()
+                        .filter(|&row_index| filter_matches[row_index])
+                        .nth(target_index)
+                } else {
+                    let (start, end) = frames.bounds(position);
+                    let index = included_before[start].saturating_add(target_index);
+                    (index < included_before[end])
+                        .then(|| partition_indices[included_positions[index]])
+                };
+                values.push(match target_row {
+                    Some(row_index) => args_by_row
+                        .row_args(row_index)?
+                        .first()
+                        .cloned()
+                        .unwrap_or(SqliteValue::Null),
+                    None => SqliteValue::Null,
+                });
+            }
+            Ok(values)
+        }
+        BuiltinWindowFrameRoute::PerFrame => {
+            let mut values = Vec::with_capacity(partition_indices.len());
+            for position in 0..partition_indices.len() {
+                let mut state = function.initial_state();
+                for &row_index in frames.included_rows(position).iter() {
+                    if filter_matches[row_index] {
+                        function.step(&mut state, &args_by_row.row_args(row_index)?)?;
+                    }
+                }
+                values.push(function.value(&state)?);
+            }
+            Ok(values)
         }
     }
 }
