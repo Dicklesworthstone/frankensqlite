@@ -72,6 +72,12 @@ signature fails closed rather than silently downgrading authenticity.
 | Cross-process MVCC | No | Partial (shared-memory coordination, bounded by the measured harness scale) |
 | Embedded, zero-config | Yes | Yes |
 
+### Companion skill
+
+The [frankensqlite-mega-skill skill](https://jeffreys-skills.md/skills/frankensqlite-mega-skill?utm_source=github&utm_campaign=frankensqlite) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to embed FrankenSQLite in a Rust project, add SQL features and fix engine bugs.
+It needs a paid subscription; FrankenSQLite works without it.
+
 ---
 
 ## Design Philosophy

@@ -136,7 +136,7 @@ fn clean_close_folds_rolled_back_eof_pages_below_a_peer_growth() {
             #[cfg(target_os = "linux")]
             PagerBackend::IoUring(pager) => q1_rollback_shape(pager, &cx, base).await,
             PagerBackend::Unix(pager) => q1_rollback_shape(pager, &cx, base).await,
-            PagerBackend::Memory(_) | PagerBackend::Custom(_) => {
+            PagerBackend::Memory(_) | PagerBackend::Custom(_) | PagerBackend::Native(_) => {
                 panic!("a host file-backed pager is expected")
             }
         };
