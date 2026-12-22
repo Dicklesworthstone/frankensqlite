@@ -50730,20 +50730,18 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
     ) -> Result<SyncDirectInsertOutcome> {
-        let outcome = match self.try_execute_prepared_direct_simple_insert_row_sync(
-            execution_cx,
-            table_name,
-            direct,
-            params,
-            autocommit_hint,
-        ) {
-            Err(FrankenError::NotNullViolation { column })
-                if direct.not_null_violation_is_ignored(table_name, &column) =>
-            {
-                Ok(SyncDirectInsertOutcome::Completed(None))
-            }
-            other => other,
-        };
+        let outcome = self
+            .try_execute_prepared_direct_simple_insert_row_sync(
+                execution_cx,
+                table_name,
+                direct,
+                params,
+                autocommit_hint,
+            )
+            .or_else(|error| {
+                self.resolve_prepared_direct_insert_row_error(table_name, direct, params, error)
+                    .map(SyncDirectInsertOutcome::Completed)
+            });
         // The row ran on the direct lane whether it was written, skipped or
         // refused (a conflict, a constraint); the async lane counts a row on
         // entry, so a Fallback is counted there instead.
@@ -51242,20 +51240,43 @@ impl Connection {
         direct: &PreparedDirectSimpleInsert,
         params: Option<&[SqliteValue]>,
     ) -> Result<Option<i64>> {
-        match self
-            .execute_prepared_direct_simple_insert_row(execution_cx, table_name, direct, params)
+        self.execute_prepared_direct_simple_insert_row(execution_cx, table_name, direct, params)
             .await
-        {
-            // bd-m3jt4: a NULL for a NOT NULL column whose conflict resolves
-            // to IGNORE (the statement's OR clause, else the column's NOT NULL
-            // ON CONFLICT) skips the row, as the general path does. This lane
-            // detects the violation while building the row, before writing.
-            Err(FrankenError::NotNullViolation { column })
+            .or_else(|error| {
+                self.resolve_prepared_direct_insert_row_error(table_name, direct, params, error)
+            })
+    }
+
+    /// What a row the direct lane refused comes to: `Ok(None)` when it is
+    /// skipped, else the statement's error. The lane checks a row's columns in
+    /// order while building it, before writing.
+    ///
+    /// Stock checks an explicit rowid (`MustBeInt`) before any NOT NULL or
+    /// STRICT type check, so a bad key in a later column is the error, and
+    /// IGNORE does not skip it. bd-m3jt4: a NULL for a NOT NULL column whose
+    /// conflict resolves to IGNORE (the statement's OR clause, else the
+    /// column's NOT NULL ON CONFLICT) skips the row, as the general path does.
+    #[cold]
+    fn resolve_prepared_direct_insert_row_error(
+        &self,
+        table_name: &str,
+        direct: &PreparedDirectSimpleInsert,
+        params: Option<&[SqliteValue]>,
+        error: FrankenError,
+    ) -> Result<Option<i64>> {
+        if matches!(
+            error,
+            FrankenError::NotNullViolation { .. } | FrankenError::DatatypeViolation { .. }
+        ) {
+            self.eval_prepared_direct_simple_insert_explicit_rowid_only(direct, params)?;
+        }
+        match error {
+            FrankenError::NotNullViolation { column }
                 if direct.not_null_violation_is_ignored(table_name, &column) =>
             {
                 Ok(None)
             }
-            other => other,
+            other => Err(other),
         }
     }
 
@@ -320912,6 +320933,74 @@ mod pager_routing_tests {
                     SqliteValue::Null,
                 ],
             );
+        });
+    }
+
+    /// Stock checks an explicit INTEGER PRIMARY KEY value (`MustBeInt`) before
+    /// any NOT NULL or STRICT type check, even when the key is a later column,
+    /// so a bad key is "datatype mismatch" whatever else is wrong with the row,
+    /// and OR IGNORE does not skip it.
+    #[test]
+    fn test_prepared_direct_simple_insert_checks_rowid_before_not_null() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("late-rowid.db");
+            for path in [":memory:", file.to_str().unwrap()] {
+                let conn = Connection::open(path).await.unwrap();
+                let stock = rusqlite::Connection::open_in_memory().unwrap();
+                let setup = "CREATE TABLE t(k TEXT NOT NULL, id INTEGER PRIMARY KEY);
+                             CREATE TABLE s(k INTEGER NOT NULL, id INTEGER PRIMARY KEY) STRICT;
+                             BEGIN;";
+                conn.execute_batch(setup).await.unwrap();
+                stock.execute_batch(setup).unwrap();
+                for with_index in [false, true] {
+                    if with_index {
+                        let index = "CREATE INDEX tk ON t(k)";
+                        conn.execute(index).await.unwrap();
+                        stock.execute(index, []).unwrap();
+                    }
+                    for sql in [
+                        "INSERT INTO t(k,id) VALUES(?1,?2)",
+                        "INSERT OR IGNORE INTO t(k,id) VALUES(?1,?2)",
+                        "INSERT INTO s(k,id) VALUES(?1,?2)",
+                        // The direct lane does not compile a function call.
+                        "INSERT INTO t(k,id) VALUES(nullif(?1,''),?2)",
+                    ] {
+                        let stmt = conn.prepare(sql).await.unwrap();
+                        let old_id = conn.last_insert_rowid();
+                        for value in [None, Some("text")] {
+                            let expected = stock.execute(sql, (value, "bad")).unwrap_err();
+                            assert_eq!(expected.to_string(), "datatype mismatch", "{sql}");
+                            let actual = stmt
+                                .execute_with_params(&[
+                                    value.map_or(SqliteValue::Null, SqliteValue::from),
+                                    SqliteValue::from("bad"),
+                                ])
+                                .await
+                                .unwrap_err();
+                            assert!(
+                                matches!(actual, FrankenError::DatatypeMismatch),
+                                "{path}: {sql}, indexed={with_index}, value={value:?}: {actual}"
+                            );
+                            assert_eq!(conn.last_insert_rowid(), old_id);
+                            assert_eq!(conn.last_change_count(), 0);
+                            assert_eq!(stock.changes(), 0);
+                        }
+                        let expected = stock.execute(sql, (7, rusqlite::types::Null)).unwrap();
+                        let affected = stmt
+                            .execute_with_params(&[SqliteValue::Integer(7), SqliteValue::Null])
+                            .await
+                            .unwrap();
+                        assert_eq!(affected, expected);
+                        assert_eq!(conn.last_insert_rowid(), stock.last_insert_rowid());
+                    }
+                }
+                conn.execute("COMMIT").await.unwrap();
+                stock.execute_batch("COMMIT").unwrap();
+                let values = conn.query("SELECT count(*) FROM t").await.unwrap();
+                assert_eq!(values[0].values(), &[SqliteValue::Integer(6)]);
+                conn.close().await.unwrap();
+            }
         });
     }
 
