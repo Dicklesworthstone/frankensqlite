@@ -1588,7 +1588,12 @@ pub fn try_vectorized_hash_aggregate(
     let e0 = Instant::now();
     let agg_batch = match aggregate_batch_hash(&batch, &group_batch_cols, &agg_specs) {
         Ok(b) => b,
-        Err(msg) if msg == "integer overflow" => return Err(FrankenError::IntegerOverflow),
+        // Stock raises the overflow only when it reaches the group, which a
+        // LIMIT may stop it from doing. The row-at-a-time path decides.
+        Err(msg) if msg == "integer overflow" => {
+            record_route_fallback("scalar_aggregate", "sum_overflow");
+            return Ok(VectorizedOutcome::Fallback("sum_overflow"));
+        }
         Err(msg) => {
             return Err(FrankenError::Internal(format!(
                 "vectorized aggregate_batch_hash: {msg}"
@@ -1703,7 +1708,11 @@ fn execute_spilled_vectorized_hash_aggregate(
         let e0 = Instant::now();
         let agg_batch = match aggregate_batch_hash(&batch, group_batch_cols, agg_specs) {
             Ok(b) => b,
-            Err(msg) if msg == "integer overflow" => return Err(FrankenError::IntegerOverflow),
+            // As in `try_vectorized_hash_aggregate`.
+            Err(msg) if msg == "integer overflow" => {
+                record_route_fallback("scalar_aggregate", "sum_overflow");
+                return Ok(VectorizedOutcome::Fallback("sum_overflow"));
+            }
             Err(msg) => {
                 return Err(FrankenError::Internal(format!(
                     "vectorized spill aggregate_batch_hash: {msg}"
