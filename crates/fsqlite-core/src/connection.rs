@@ -73923,6 +73923,7 @@ impl Connection {
                 SelectStructureResolver::new(self).validate_select_without_relation_preflight(
                     select,
                     column_reference_preflight,
+                    spelling,
                 )?;
                 // bd-h4lyw: reject aggregate/window calls in JOIN ON before
                 // filter folds can drop `0 AND count(*)`. If a misuse is found
@@ -73966,6 +73967,7 @@ impl Connection {
                     SelectStructureResolver::new(self).validate_select_without_relation_preflight(
                         select,
                         column_reference_preflight,
+                        spelling,
                     )?;
                     // bd-h4lyw: reject aggregate/window misuse in INSERT ... SELECT
                     // sources (e.g. `INSERT INTO t SELECT a FROM h WHERE count(*)`).
@@ -73989,7 +73991,7 @@ impl Connection {
                 }
                 // bd-u01ku + bd-x9br8: VALUES rows, then the upserts, then RETURNING
                 // (a SELECT source's calls and names are resolved with the SELECT above).
-                self.validate_insert_dml_expr_semantics(insert)?;
+                self.validate_insert_dml_expr_semantics(insert, spelling)?;
                 // bd-mqsc4: an aggregate or window call in a VALUES term or a
                 // DO UPDATE value or WHERE.
                 self.reject_dml_aggregate_misuse(statement)?;
@@ -74013,6 +74015,7 @@ impl Connection {
                     SelectStructureResolver::new(self).validate_select_without_relation_preflight(
                         select,
                         column_reference_preflight,
+                        spelling,
                     )?;
                     // bd-h4lyw + bd-zki6v: reject aggregate/window misuse in CTAS
                     // sources, giving column/table resolution precedence on the
@@ -74065,12 +74068,12 @@ impl Connection {
                     }
                 }
                 // bd-u01ku + bd-x9br8: SET values, then WHERE, then ORDER BY/LIMIT.
-                self.validate_update_dml_expr_semantics(update)?;
+                self.validate_update_dml_expr_semantics(update, spelling)?;
                 // bd-hy0ga: a FROM term that is the target again, which stock
                 // finds once those names resolve and before it reads RETURNING.
                 self.reject_update_from_repeating_target(update)?;
                 // bd-u01ku + bd-x9br8: then RETURNING.
-                self.validate_update_returning_expr_semantics(update)?;
+                self.validate_update_returning_expr_semantics(update, spelling)?;
                 // bd-mqsc4: an aggregate or window call in a SET value or WHERE.
                 self.reject_dml_aggregate_misuse(statement)?;
                 // bd-wlo29 L10: a forced partial INDEXED BY on the UPDATE target
@@ -74105,7 +74108,7 @@ impl Connection {
                 // erred on an uncovered forced partial index where stock silently
                 // truncates. Gate the parent check on FK enforcement.
                 // bd-u01ku + bd-x9br8: WHERE, ORDER BY/LIMIT, then RETURNING.
-                self.validate_delete_dml_expr_semantics(delete)?;
+                self.validate_delete_dml_expr_semantics(delete, spelling)?;
                 // bd-mqsc4: an aggregate or window call in the WHERE.
                 self.reject_dml_aggregate_misuse(statement)?;
                 let uses_truncate_opt = delete.where_clause.is_none()
@@ -74145,12 +74148,14 @@ impl Connection {
         &self,
         expr: &Expr,
         with: Option<&fsqlite_ast::WithClause>,
+        spelling: RowValueSpelling,
         enclosing_selects: &[&SelectStatement],
         row_value_ctx: bool,
         sizes: DmlOperandSizes,
     ) -> Result<()> {
         let mut structure_resolver = SelectStructureResolver::new(self);
         structure_resolver.semantic_depth = 1;
+        structure_resolver.row_value_spelling = spelling;
         structure_resolver.dml_operand_sizes = sizes;
         structure_resolver.column_reference_preflight_completed = true;
         if let Some(with) = with {
@@ -74170,6 +74175,7 @@ impl Connection {
     fn validate_insert_dml_expr_semantics(
         &self,
         insert: &fsqlite_ast::InsertStatement,
+        spelling: RowValueSpelling,
     ) -> Result<()> {
         let target_source = TableOrSubquery::Table {
             name: insert.table.clone(),
@@ -74248,6 +74254,7 @@ impl Connection {
                     self.validate_dml_expr_subquery_structure(
                         expr,
                         insert.with.as_ref(),
+                        spelling,
                         &[],
                         false,
                         sizes,
@@ -74281,6 +74288,7 @@ impl Connection {
                     self.validate_dml_expr_subquery_structure(
                         target_where,
                         insert.with.as_ref(),
+                        spelling,
                         &[&target_select],
                         false,
                         DmlOperandSizes::AsWritten,
@@ -74324,6 +74332,7 @@ impl Connection {
                         self.validate_dml_expr_subquery_structure(
                             &assignment.value,
                             insert.with.as_ref(),
+                            spelling,
                             &[&excluded_select, &target_select],
                             row_value_ctx,
                             DmlOperandSizes::AsWritten,
@@ -74355,6 +74364,7 @@ impl Connection {
                         self.validate_dml_expr_subquery_structure(
                             predicate,
                             insert.with.as_ref(),
+                            spelling,
                             &[&excluded_select, &target_select],
                             false,
                             DmlOperandSizes::AsWritten,
@@ -74381,6 +74391,7 @@ impl Connection {
                 self.validate_dml_expr_subquery_structure(
                     expr,
                     insert.with.as_ref(),
+                    spelling,
                     &[&target_select],
                     false,
                     DmlOperandSizes::AsWritten,
@@ -74399,6 +74410,7 @@ impl Connection {
     fn validate_update_dml_expr_semantics(
         &self,
         update: &fsqlite_ast::UpdateStatement,
+        spelling: RowValueSpelling,
     ) -> Result<()> {
         let target_source = dml_target_source(&update.table);
         let target_and_from_select = select_of_result_exprs(
@@ -74459,6 +74471,7 @@ impl Connection {
                 self.validate_dml_expr_subquery_structure(
                     &assignment.value,
                     update.with.as_ref(),
+                    spelling,
                     &[&target_and_from_select],
                     row_value_ctx,
                     set_sizes,
@@ -74488,6 +74501,7 @@ impl Connection {
                 self.validate_dml_expr_subquery_structure(
                     predicate,
                     update.with.as_ref(),
+                    spelling,
                     &[&target_and_from_select],
                     false,
                     where_sizes,
@@ -74516,6 +74530,7 @@ impl Connection {
                 self.validate_dml_expr_subquery_structure(
                     &term.expr,
                     update.with.as_ref(),
+                    spelling,
                     &[&target_and_from_select],
                     false,
                     DmlOperandSizes::Expanded,
@@ -74532,6 +74547,7 @@ impl Connection {
                     self.validate_dml_expr_subquery_structure(
                         expr,
                         update.with.as_ref(),
+                        spelling,
                         &[],
                         false,
                         DmlOperandSizes::Expanded,
@@ -74548,6 +74564,7 @@ impl Connection {
     fn validate_update_returning_expr_semantics(
         &self,
         update: &fsqlite_ast::UpdateStatement,
+        spelling: RowValueSpelling,
     ) -> Result<()> {
         if update.returning.is_empty() {
             return Ok(());
@@ -74581,6 +74598,7 @@ impl Connection {
                 self.validate_dml_expr_subquery_structure(
                     expr,
                     update.with.as_ref(),
+                    spelling,
                     &[&target_select],
                     false,
                     DmlOperandSizes::AsWritten,
@@ -74716,6 +74734,7 @@ impl Connection {
     fn validate_delete_dml_expr_semantics(
         &self,
         delete: &fsqlite_ast::DeleteStatement,
+        spelling: RowValueSpelling,
     ) -> Result<()> {
         let target_source = dml_target_source(&delete.table);
         let target_select = select_of_result_exprs(
@@ -74758,6 +74777,7 @@ impl Connection {
                 self.validate_dml_expr_subquery_structure(
                     expr,
                     delete.with.as_ref(),
+                    spelling,
                     &[&target_select],
                     false,
                     where_sizes,
@@ -74774,6 +74794,7 @@ impl Connection {
                     self.validate_dml_expr_subquery_structure(
                         expr,
                         delete.with.as_ref(),
+                        spelling,
                         &[],
                         false,
                         DmlOperandSizes::Expanded,
@@ -74799,6 +74820,7 @@ impl Connection {
                 self.validate_dml_expr_subquery_structure(
                     expr,
                     delete.with.as_ref(),
+                    spelling,
                     &[&target_select],
                     false,
                     DmlOperandSizes::AsWritten,
@@ -76534,12 +76556,44 @@ impl Connection {
         select: &SelectStatement,
         spelling: RowValueSpelling,
     ) -> Result<()> {
+        for core in std::iter::once(&select.body.select)
+            .chain(select.body.compounds.iter().map(|(_, core)| core))
+        {
+            self.validate_core_index_hints(core, select, spelling, None)?;
+        }
+        Ok(())
+    }
+
+    /// The `INDEXED BY` hints of one arm of `select`. `outer` is the structure
+    /// walk that reached a nested SELECT: it visits derived tables itself and
+    /// knows the CTEs in scope there.
+    fn validate_core_index_hints(
+        &self,
+        core: &SelectCore,
+        select: &SelectStatement,
+        spelling: RowValueSpelling,
+        outer: Option<&SelectStructureResolver<'_>>,
+    ) -> Result<()> {
         if let SelectCore::Select {
             from: Some(from),
             where_clause,
             ..
-        } = &select.body.select
+        } = core
         {
+            // Most queries have no hint to check and need no conjunct lists.
+            let sources = || {
+                std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table))
+            };
+            if !sources().any(|source| match source {
+                TableOrSubquery::Table { index_hint, .. } => {
+                    matches!(index_hint, Some(fsqlite_ast::IndexHint::IndexedBy(_)))
+                }
+                TableOrSubquery::Subquery { .. } => outer.is_none(),
+                TableOrSubquery::TableFunction { .. } | TableOrSubquery::ParenJoin(_) => false,
+            }) {
+                return Ok(());
+            }
+
             // Partition the query's conjuncts by how the join tree exposes them
             // to each source (bd-wlo29 H4). WHERE terms and INNER/CROSS join-ON
             // terms constrain every source (`regular_conjuncts`); an OUTER join's
@@ -76588,15 +76642,14 @@ impl Connection {
                 }
             }
 
-            let sources: Vec<&TableOrSubquery> = std::iter::once(&from.source)
-                .chain(from.joins.iter().map(|j| &j.table))
-                .collect();
-            for (si, tos) in sources.iter().enumerate() {
+            for (si, tos) in sources().enumerate() {
                 // Derived tables carry their own INDEXED BY hints; recurse so a
                 // subquery source is validated exactly like a top-level SELECT
                 // (bd-wlo29 L10).
                 if let TableOrSubquery::Subquery { query, .. } = tos {
-                    self.validate_select_index_hints(query, spelling)?;
+                    if outer.is_none() {
+                        self.validate_select_index_hints(query, spelling)?;
+                    }
                     continue;
                 }
                 if let TableOrSubquery::Table {
@@ -76606,6 +76659,15 @@ impl Connection {
                     ..
                 } = tos
                 {
+                    // A CTE owns no index, whatever table its name hides. Stock
+                    // quotes the index name here and nowhere else.
+                    if with_defines_relation(select.with.as_ref(), name)
+                        || outer.is_some_and(|walk| walk.visible_cte(name).is_some())
+                    {
+                        return Err(FrankenError::FunctionError(format!(
+                            "no such index: \"{idx}\""
+                        )));
+                    }
                     if let Some(table) =
                         self.local_dml_target_table(&name.name, name.schema.as_deref())
                     {
@@ -76658,16 +76720,11 @@ impl Connection {
                     }) {
                         // Attached schemas are owned by child connections and
                         // validated by the attached-statement path.
-                    } else if select.with.as_ref().is_some_and(|with| {
-                        with.ctes
-                            .iter()
-                            .any(|cte| cte.name.eq_ignore_ascii_case(&name.name))
-                    }) || self.local_view_index_for_relation(name).is_some()
-                    {
-                        // CTEs and views are valid relations but cannot own a
-                        // persistent index selected with INDEXED BY.
+                    } else if self.local_view_index_for_relation(name).is_some() {
+                        // A view is a valid relation but cannot own a persistent
+                        // index selected with INDEXED BY.
                         return Err(FrankenError::FunctionError(format!("no such index: {idx}")));
-                    } else {
+                    } else if outer.is_none() {
                         // EQP can deliberately fall back when bytecode
                         // compilation is unavailable, so it cannot rely on a
                         // later compilation failure to reject an unknown
@@ -172069,7 +172126,7 @@ impl Connection {
             Self::build_update_from_target_select(update, projections, update.where_clause.as_ref());
         self.validate_select_column_references(&select)?;
         SelectStructureResolver::new(self)
-            .validate_select_without_relation_preflight(&select, true)?;
+            .validate_select_without_relation_preflight(&select, true, RowValueSpelling::Expanded)?;
         validate_aggregate_window_misuse(&select)
     }
 
@@ -209404,6 +209461,9 @@ struct SelectStructureResolver<'a> {
     schema_sql: bool,
     /// bd-sxsf7: how a comparison outside every SELECT sizes its operands.
     dml_operand_sizes: DmlOperandSizes,
+    /// How the statement spells its row values, for the forced partial index
+    /// checks of its subqueries.
+    row_value_spelling: RowValueSpelling,
 }
 
 impl<'a> SelectStructureResolver<'a> {
@@ -209418,6 +209478,7 @@ impl<'a> SelectStructureResolver<'a> {
             enclosing_selects: Vec::new(),
             schema_sql: connection.trigger_body_schema_sql.get(),
             dml_operand_sizes: DmlOperandSizes::Expanded,
+            row_value_spelling: RowValueSpelling::Expanded,
         }
     }
 
@@ -209456,8 +209517,10 @@ impl<'a> SelectStructureResolver<'a> {
         &mut self,
         select: &'a SelectStatement,
         column_reference_preflight_completed: bool,
+        spelling: RowValueSpelling,
     ) -> Result<()> {
         self.column_reference_preflight_completed = column_reference_preflight_completed;
+        self.row_value_spelling = spelling;
         self.validate_select_semantics(select)
     }
 

@@ -3407,6 +3407,7 @@ struct OrderExprContext<'a> {
 enum StructTask<'a> {
     Select(&'a SelectStatement),
     SelectSemantics(&'a SelectStatement),
+    IndexHints(&'a SelectStatement),
     RestoreSelectFrame {
         scope_depth: usize,
         enclosing_depth: usize,
@@ -3591,7 +3592,26 @@ impl<'a> SelectStructureResolver<'a> {
                             SelectRelationResolver::new(self.connection)
                                 .validate_select(select)?;
                         }
+                        // A stored view's hints are looked up when it is used.
+                        if !self.view_definition_mode {
+                            stack.push(StructTask::IndexHints(select));
+                        }
                         stack.push(StructTask::SelectSemantics(select));
+                    }
+                    StructTask::IndexHints(select) => {
+                        // A correlated subquery may never run as a SELECT of
+                        // its own, so nothing later would refuse its hints.
+                        // Folded operands and unused CTEs never reach here.
+                        for core in std::iter::once(&select.body.select)
+                            .chain(select.body.compounds.iter().map(|(_, core)| core))
+                        {
+                            self.connection.validate_core_index_hints(
+                                core,
+                                select,
+                                self.row_value_spelling,
+                                Some(&*self),
+                            )?;
+                        }
                     }
                     StructTask::SelectSemantics(select) => {
                         let semantic_depth = self.semantic_depth;

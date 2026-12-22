@@ -59,6 +59,186 @@ async fn ex(f: &Connection, r: &rusqlite::Connection, sql: &str) {
     let _ = r.execute(sql, []);
 }
 
+#[test]
+fn correlated_index_hints_are_checked_before_reading_outer_rows() {
+    const SETUP: &str = "
+        CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER);
+        CREATE INDEX pk ON p(k);
+        CREATE INDEX pos ON p(k) WHERE k>0;
+        CREATE TABLE c(fk INTEGER);
+        CREATE INDEX cf ON c(fk);
+        INSERT INTO p VALUES(1,0),(2,1);";
+    asupersync::test_utils::run_test(|| async {
+        let frank = Connection::open(":memory:").await.unwrap();
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        frank.execute_batch(SETUP).await.unwrap();
+        stock.execute_batch(SETUP).unwrap();
+        for change in [
+            "",
+            "INSERT INTO c VALUES(1),(2),(3),(NULL)",
+            "DROP INDEX cf",
+        ] {
+            if !change.is_empty() {
+                frank.execute(change).await.unwrap();
+                stock.execute(change, []).unwrap();
+            }
+            for (sql, reason) in [
+                (
+                    "SELECT count(*) FROM c WHERE EXISTS(SELECT 1 FROM p INDEXED BY bad
+                     WHERE p.id=c.fk AND p.id<77)",
+                    "no such index: bad",
+                ),
+                (
+                    "SELECT 1 FROM c WHERE EXISTS(SELECT 1 FROM p INDEXED BY cf WHERE p.id=c.fk)",
+                    "no such index: cf",
+                ),
+                (
+                    "SELECT EXISTS(SELECT 1 FROM p INDEXED BY bad WHERE p.id=c.fk) FROM c",
+                    "no such index: bad",
+                ),
+                (
+                    "SELECT 1 FROM c WHERE EXISTS(SELECT 1 FROM p INDEXED BY pos WHERE p.id=c.fk)",
+                    "no query solution",
+                ),
+                (
+                    "SELECT 1 FROM c WHERE EXISTS(SELECT 1 FROM p INDEXED BY bad WHERE p.id=c.fk)
+                     LIMIT 0",
+                    "no such index: bad",
+                ),
+                (
+                    "SELECT (SELECT k FROM p INDEXED BY bad WHERE p.id=c.fk) FROM c",
+                    "no such index: bad",
+                ),
+                (
+                    "SELECT 1 FROM c WHERE fk IN (SELECT k FROM p INDEXED BY bad WHERE id=c.fk)",
+                    "no such index: bad",
+                ),
+                (
+                    "SELECT 1 FROM c WHERE EXISTS(SELECT 1 FROM p WHERE id=c.fk UNION ALL
+                     SELECT 1 FROM p INDEXED BY bad WHERE id=c.fk)",
+                    "no such index: bad",
+                ),
+            ] {
+                assert!(
+                    stock
+                        .prepare(sql)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(reason),
+                    "{sql}"
+                );
+                let error = frank
+                    .prepare(sql)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("prepared {sql} after {change:?}"));
+                assert_eq!(error.to_string(), reason, "{sql} after {change:?}");
+                assert_eq!(
+                    frank.query(sql).await.unwrap_err().to_string(),
+                    reason,
+                    "{sql}"
+                );
+            }
+            for sql in [
+                "SELECT count(*) FROM c WHERE EXISTS(SELECT 1 FROM p INDEXED BY pk
+                 WHERE p.id=c.fk AND p.id<77)",
+                "SELECT count(*) FROM c WHERE EXISTS(SELECT 1 FROM p INDEXED BY pos
+                 WHERE p.id=c.fk AND p.k>0)",
+                "SELECT count(*) FROM c WHERE 0 AND EXISTS(SELECT 1 FROM p INDEXED BY bad
+                 WHERE p.id=c.fk)",
+                "WITH unused AS (SELECT 1 FROM p INDEXED BY bad) SELECT count(*) FROM c",
+            ] {
+                let expected = rq(&stock, sql);
+                assert_ne!(expected, vec![vec!["ERR".to_owned()]], "{sql}");
+                assert_eq!(fq(&frank, sql).await, expected, "{sql} after {change:?}");
+            }
+        }
+    });
+}
+
+/// Hints in every nested place a statement can hold one are refused, or
+/// accepted, when it is prepared, with stock's message.
+#[test]
+fn nested_index_hints_prepare_as_stock_does() {
+    const SETUP: &str = "
+        CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER);
+        CREATE INDEX pk ON p(k);
+        CREATE INDEX pos ON p(k) WHERE k>0;
+        CREATE INDEX pair ON p(k) WHERE (k, id) > (0, 0);
+        CREATE TABLE c(fk INTEGER);
+        CREATE VIEW vp AS SELECT * FROM p;
+        INSERT INTO p VALUES(1,0),(2,1);";
+    asupersync::test_utils::run_test(|| async {
+        let frank = Connection::open(":memory:").await.unwrap();
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        frank.execute_batch(SETUP).await.unwrap();
+        stock.execute_batch(SETUP).unwrap();
+        let mut mismatches = Vec::new();
+        let mut refused = 0;
+        let mut accepted = 0;
+        for sql in [
+            // A CTE hides a table, or names nothing else.
+            "WITH p AS (SELECT 1 AS k) SELECT * FROM p INDEXED BY pk",
+            "WITH q AS (SELECT 1 AS k) SELECT * FROM q INDEXED BY bad",
+            "WITH p AS (SELECT 1 AS k) SELECT 1 FROM c
+             WHERE EXISTS (SELECT 1 FROM p INDEXED BY pk WHERE k = fk)",
+            "WITH p AS (SELECT 1 AS k) DELETE FROM c
+             WHERE EXISTS (SELECT 1 FROM p INDEXED BY pk WHERE k = fk)",
+            "WITH p AS (SELECT 1 AS k) SELECT * FROM main.p INDEXED BY pk",
+            "WITH u AS (SELECT 1 FROM p INDEXED BY bad) SELECT count(*) FROM u",
+            "WITH u AS (SELECT 1 FROM p INDEXED BY bad) SELECT count(*) FROM c",
+            // A view.
+            "SELECT * FROM vp INDEXED BY pk",
+            "SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM vp INDEXED BY pk WHERE k = fk)",
+            // Each arm of a compound.
+            "SELECT 1 FROM p UNION ALL SELECT 1 FROM p INDEXED BY bad",
+            "SELECT 1 FROM p UNION ALL SELECT 1 FROM p INDEXED BY pos WHERE k = 5",
+            "SELECT 1 FROM p UNION ALL SELECT 1 FROM p INDEXED BY pos WHERE k > 0",
+            "INSERT INTO c SELECT 1 FROM p UNION ALL SELECT 1 FROM p INDEXED BY bad",
+            // A write's subqueries.
+            "DELETE FROM c WHERE EXISTS (SELECT 1 FROM p INDEXED BY bad WHERE id = fk)",
+            "UPDATE c SET fk = (SELECT k FROM p INDEXED BY bad WHERE id = fk)",
+            "UPDATE c SET fk = 1 WHERE fk IN (SELECT k FROM p INDEXED BY pos WHERE id = fk)",
+            "INSERT INTO c VALUES ((SELECT k FROM p INDEXED BY bad))",
+            "DELETE FROM c RETURNING (SELECT k FROM p INDEXED BY bad WHERE id = fk)",
+            // A partial index on a row-value comparison, as written.
+            "DELETE FROM c WHERE EXISTS (SELECT 1 FROM p INDEXED BY pair WHERE (k, id) > (0, 0))",
+            "SELECT 1 FROM c WHERE EXISTS
+             (SELECT 1 FROM p INDEXED BY pair WHERE (k, id) > (0, 0) AND id = fk)",
+            "DELETE FROM c WHERE EXISTS (SELECT 1 FROM p INDEXED BY pair WHERE k > 0)",
+            "SELECT 1 FROM c WHERE EXISTS
+             (SELECT 1 FROM p JOIN c AS c2 INDEXED BY pk ON c2.fk = p.id)",
+            "DELETE FROM c WHERE 0 AND EXISTS (SELECT 1 FROM p INDEXED BY bad WHERE id = fk)",
+            "DELETE FROM c WHERE EXISTS (SELECT 1 FROM p NOT INDEXED WHERE id = fk)",
+        ] {
+            let expected = match stock.prepare(sql) {
+                Ok(_) => {
+                    accepted += 1;
+                    Ok(())
+                }
+                Err(
+                    rusqlite::Error::SqlInputError { msg, .. }
+                    | rusqlite::Error::SqliteFailure(_, Some(msg)),
+                ) => {
+                    refused += 1;
+                    Err(msg)
+                }
+                Err(error) => panic!("{sql}: {error}"),
+            };
+            let actual = frank
+                .prepare(sql)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            if actual != expected {
+                mismatches.push(format!("{sql}\n  fsqlite {actual:?}\n  stock   {expected:?}"));
+            }
+        }
+        assert!(refused >= 12 && accepted >= 5, "{refused} / {accepted}");
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    });
+}
+
 /// bd-cfdm9. The named index must drive the read, not just receive index
 /// maintenance writes. Include both a covering scan and DML with a residual.
 #[test]
