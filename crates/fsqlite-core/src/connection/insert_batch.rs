@@ -3881,6 +3881,7 @@ impl Connection {
         attempted: &[SqliteValue],
         params: Option<&[SqliteValue]>,
     ) -> Result<fsqlite_ast::InsertStatement> {
+        let attempted = &*self.upsert_attempted_row(&insert.table.name, attempted)?;
         let mut bound =
             canonicalize_insert_placeholders_with_state(insert, &mut BindParamState::default())?;
         let mut taken = None;
@@ -4179,6 +4180,15 @@ impl Connection {
             if !index.has_plain_column_key() || index.where_clause.is_some() {
                 return Ok(None);
             }
+            // The stored rows hold NULL for a VIRTUAL column.
+            if index
+                .columns
+                .iter()
+                .filter_map(|name| table.column_index(name))
+                .any(|column| table.columns[column].is_virtual_generated())
+            {
+                return Ok(None);
+            }
             let Some(col_indices) = index
                 .columns
                 .iter()
@@ -4364,6 +4374,10 @@ impl Connection {
                             slot.clone().apply_affinity(affinity_char_to_type(col.affinity));
                         *slot = converted;
                     }
+                }
+                if non_generated_cols.len() < table.columns.len() {
+                    attempted_values =
+                        self.row_with_generated_columns(&table, &attempted_values)?;
                 }
                 // A handled UPSERT bypasses the INSERT program. Its candidate
                 // rowid still feeds excluded.id and advances sqlite_sequence.

@@ -83070,6 +83070,62 @@ impl Connection {
             .await
     }
 
+    /// The row an upsert attempts as its program holds it: each value with its
+    /// column's affinity applied, and the generated columns computed. The
+    /// image has the statement's values, and NULL for a generated column, but
+    /// a conflict target or `excluded` may name any of them.
+    fn upsert_attempted_row<'a>(
+        &self,
+        table_name: &str,
+        attempted: &'a [SqliteValue],
+    ) -> Result<Cow<'a, [SqliteValue]>> {
+        let schema = self.schema.borrow();
+        let Some(table) = schema
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(table_name))
+            .filter(|table| {
+                table.columns.iter().zip(attempted).any(|(column, value)| {
+                    column.generated_expr.is_some()
+                        || !value_matches_column_affinity(
+                            value,
+                            Some(affinity_char_to_type(column.affinity)),
+                        )
+                })
+            })
+        else {
+            return Ok(Cow::Borrowed(attempted));
+        };
+        self.row_with_generated_columns(table, attempted)
+            .map(Cow::Owned)
+    }
+
+    /// `row`, a row about to be written, with its generated columns computed
+    /// from its other columns.
+    fn row_with_generated_columns(
+        &self,
+        table: &TableSchema,
+        row: &[SqliteValue],
+    ) -> Result<Vec<SqliteValue>> {
+        let mut row: Vec<SqliteValue> = row
+            .iter()
+            .zip(&table.columns)
+            .map(|(value, column)| {
+                value
+                    .clone()
+                    .apply_affinity(affinity_char_to_type(column.affinity))
+            })
+            .collect();
+        let rowid_alias = table.columns.iter().position(|column| column.is_ipk);
+        let rowid = rowid_alias
+            .and_then(|index| row.get(index))
+            .and_then(SqliteValue::as_integer)
+            .unwrap_or(-1);
+        self.with_fallback_function_registry(|| {
+            Self::fill_generated_columns(table, rowid, rowid_alias, &mut row, true)
+        })?;
+        Ok(row)
+    }
+
     /// bd-bwm0x: Route a (single-row) upsert to the ON CONFLICT clause the VDBE
     /// would apply, and return that TAKEN clause's `UPDATE OF` columns plus its
     /// OLD/NEW plan for BEFORE/AFTER UPDATE trigger firing and parent-side FK
@@ -83080,6 +83136,7 @@ impl Connection {
         attempted: &[SqliteValue],
         params: Option<&[SqliteValue]>,
     ) -> Result<Option<(Vec<String>, UpsertUpdatePlan)>> {
+        let attempted = &*self.upsert_attempted_row(&insert.table.name, attempted)?;
         for clause in &insert.upsert {
             match self
                 .probe_upsert_conflict_row(insert, clause.target.as_ref(), attempted, params)

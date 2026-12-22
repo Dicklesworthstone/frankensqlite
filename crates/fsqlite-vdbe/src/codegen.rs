@@ -36800,34 +36800,20 @@ fn emit_upsert_probe(
         let idx_cursor = cursor + 1 + idx_offset as i32;
         let n_key_cols = index.key_term_count() as i32;
 
-        // Build probe key from attempted insert values: a column key copies
-        // the column's register, an expression key (bd-d8s37) is computed
-        // from the attempted row, as index maintenance computes it.
+        // The probe key is computed from the attempted row as index
+        // maintenance computes it. A VIRTUAL column's register holds NULL, so
+        // its value is computed too: copying the register, a probe on such a
+        // key never found the conflict.
         let key_val_regs = b.alloc_regs(n_key_cols);
         #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-        if index.has_plain_column_key() {
-            for (key_pos, col_name) in index.columns.iter().enumerate() {
-                if let Some(col_idx) = table.column_index(col_name) {
-                    b.emit_op(
-                        Opcode::Copy,
-                        val_regs + col_idx as i32,
-                        key_val_regs + key_pos as i32,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                }
-            }
-        } else {
-            for key_pos in 0..index.key_term_count() {
-                emit_index_key_term(
-                    b,
-                    index,
-                    key_pos,
-                    key_val_regs + key_pos as i32,
-                    &attempted_row_ctx,
-                );
-            }
+        for key_pos in 0..index.key_term_count() {
+            emit_index_key_term(
+                b,
+                index,
+                key_pos,
+                key_val_regs + key_pos as i32,
+                &attempted_row_ctx,
+            );
         }
         let key_rec_reg = b.alloc_reg();
         b.emit_op(
@@ -36871,12 +36857,7 @@ fn emit_upsert_probe(
         );
 
         existing_rowid_reg
-    } else if target.is_none()
-        && table
-            .indexes
-            .iter()
-            .any(|index| index.is_unique && index.has_plain_column_key())
-    {
+    } else if target.is_none() && table.indexes.iter().any(|index| index.is_unique) {
         // Omitted conflict target (SQLite 3.35+): DO UPDATE fires on whichever
         // uniqueness constraint the new row violates first. Probe the rowid/IPK
         // PRIMARY KEY, then every UNIQUE index in stock's check order; the first
@@ -36893,26 +36874,23 @@ fn emit_upsert_probe(
         b.resolve_label(pk_miss);
         #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
         for (idx_offset, index) in indexes_in_conflict_check_order(table) {
-            if !index.is_unique || !index.has_plain_column_key() {
+            if !index.is_unique {
                 continue;
             }
             let idx_miss = b.emit_label();
             emit_index_predicate_guard(b, index, &attempted_row_ctx, idx_miss);
             let idx_cursor = cursor + 1 + idx_offset as i32;
-            let n_key_cols = index.columns.len() as i32;
+            let n_key_cols = index.key_term_count() as i32;
             let key_val_regs = b.alloc_regs(n_key_cols);
             #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-            for (key_pos, col_name) in index.columns.iter().enumerate() {
-                if let Some(col_idx) = table.column_index(col_name) {
-                    b.emit_op(
-                        Opcode::Copy,
-                        val_regs + col_idx as i32,
-                        key_val_regs + key_pos as i32,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                }
+            for key_pos in 0..index.key_term_count() {
+                emit_index_key_term(
+                    b,
+                    index,
+                    key_pos,
+                    key_val_regs + key_pos as i32,
+                    &attempted_row_ctx,
+                );
             }
             let key_rec_reg = b.alloc_reg();
             b.emit_op(
