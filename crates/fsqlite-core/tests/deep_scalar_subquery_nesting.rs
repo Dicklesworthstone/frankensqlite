@@ -16,6 +16,12 @@
 //! 700 levels after the SELECT itself was fixed, because each was cloned
 //! before any checkpoint sized for its nesting.
 //!
+//! Some subqueries run as statements of their own, each on the stack of the
+//! one around it: `IN (...) AND ...` filters, HAVING, an aggregate's FILTER,
+//! nested WITH. Those use up any stack at some depth, so past it they must be
+//! refused with a typed error; 12 levels used to abort a 2 MiB thread
+//! (bd-nstak).
+//!
 //! Stock SQLite refuses this chain much earlier: 3.54 answers 43 levels and
 //! refuses 44 with the same message, because it adds the heights of nested
 //! SELECTs together while resolving names. The shallow cases here are
@@ -151,6 +157,15 @@ enum Shape {
     Update,
     /// `DELETE FROM t WHERE S`, which deletes every row.
     Delete,
+    // Shapes that run each level as a statement of its own.
+    /// `SELECT k FROM t WHERE k IN (SELECT k FROM t WHERE k IN (...) AND k > 0)`.
+    InFilter,
+    /// `(SELECT 1 FROM t GROUP BY v HAVING (SELECT 1 FROM t GROUP BY v HAVING ...))`.
+    Having,
+    /// `(SELECT count(*) FILTER (WHERE (SELECT count(*) FILTER (WHERE ...))))`.
+    AggregateFilter,
+    /// `WITH w AS (WITH w AS (...) SELECT x FROM w) SELECT x FROM w`.
+    With,
 }
 
 /// The table the statement kinds work on.
@@ -185,8 +200,20 @@ impl Shape {
         Self::Delete,
     ];
 
+    /// The shapes that run each level as a statement of its own.
+    const NESTED_STATEMENTS: [Self; 4] = [
+        Self::InFilter,
+        Self::Having,
+        Self::AggregateFilter,
+        Self::With,
+    ];
+
     fn label(self) -> &'static str {
         match self {
+            Self::InFilter => "in-filter",
+            Self::Having => "having",
+            Self::AggregateFilter => "aggregate-filter",
+            Self::With => "with",
             Self::Plain => "plain",
             Self::Counting => "counting",
             Self::TableWhere => "table-where",
@@ -211,6 +238,7 @@ impl Shape {
         Self::SELECTS
             .into_iter()
             .chain(Self::STATEMENTS)
+            .chain(Self::NESTED_STATEMENTS)
             .find(|shape| shape.label() == text)
             .unwrap_or_else(|| panic!("bad shape {text:?}"))
     }
@@ -225,8 +253,12 @@ impl Shape {
             | Self::CreateTableAs
             | Self::Explain
             | Self::ExplainQueryPlan
+            | Self::AggregateFilter
+            | Self::With
             | Self::ViewRead => &[],
             Self::TableWhere
+            | Self::InFilter
+            | Self::Having
             | Self::InsertValues
             | Self::InsertSelect
             | Self::Upsert
@@ -240,6 +272,7 @@ impl Shape {
     /// Whether the deep statement itself returns the rows to check.
     fn returns_rows(self) -> bool {
         Self::SELECTS.contains(&self)
+            || Self::NESTED_STATEMENTS.contains(&self)
             || matches!(
                 self,
                 Self::Returning | Self::Explain | Self::ExplainQueryPlan
@@ -295,7 +328,26 @@ impl Shape {
             }
             sql
         };
+        let wrap = |open: &str, leaf: &str, close: &str| {
+            format!("{}{leaf}{}", open.repeat(depth), close.repeat(depth))
+        };
         match self {
+            Self::InFilter => format!(
+                "{} ORDER BY k;",
+                wrap("SELECT k FROM t WHERE k IN (", "SELECT k FROM t", ") AND k > 0")
+            ),
+            Self::Having => format!(
+                "SELECT {};",
+                wrap("(SELECT 1 FROM t GROUP BY v HAVING ", "1", ")")
+            ),
+            Self::AggregateFilter => format!(
+                "SELECT {};",
+                wrap("(SELECT count(*) FILTER (WHERE ", "1", "))")
+            ),
+            Self::With => format!(
+                "{};",
+                wrap("WITH w AS (", "SELECT 7 AS x", ") SELECT x FROM w")
+            ),
             Self::Plain => format!("SELECT {};", nest("(SELECT ", "7")),
             Self::Counting => format!("SELECT {};", nest("(SELECT 1 + ", "0")),
             Self::TableWhere => format!(
@@ -352,10 +404,14 @@ impl Shape {
             | Self::CreateTableAs
             | Self::Trigger
             | Self::ViewRead
+            | Self::With
             | Self::Update => vec!["int:7".to_owned()],
+            Self::InFilter => ["int:1", "int:2", "int:3"].map(str::to_owned).to_vec(),
             Self::Counting => vec![format!("int:{depth}")],
             Self::TableWhere => vec!["int:2".to_owned()],
-            Self::Exists | Self::InSubquery => vec!["int:1".to_owned()],
+            Self::Exists | Self::InSubquery | Self::Having | Self::AggregateFilter => {
+                vec!["int:1".to_owned()]
+            }
             Self::Explain | Self::ExplainQueryPlan => vec!["explained".to_owned()],
             Self::Delete => vec!["int:0".to_owned()],
         }
@@ -387,6 +443,21 @@ fn render_stock(value: &rusqlite::types::Value) -> String {
 enum Outcome {
     Rows(Vec<String>),
     Refused(String),
+    /// Expected of a case that may use up its stack: these rows, or a refusal
+    /// that says so. No child reports it.
+    RowsOrTooDeep(Vec<String>),
+}
+
+impl Outcome {
+    fn accepts(&self, actual: &Self) -> bool {
+        match (self, actual) {
+            (Self::RowsOrTooDeep(expected), Self::Rows(rows)) => rows == expected,
+            (Self::RowsOrTooDeep(_), Self::Refused(message)) => {
+                message.starts_with("VIEWs and/or subqueries nested too deep")
+            }
+            _ => self == actual,
+        }
+    }
 }
 
 /// Run the case on this process's main thread or on a spawned thread, and
@@ -421,6 +492,7 @@ fn child(spec: &str) {
     let line = match outcome {
         Outcome::Rows(rows) => format!("rows {}", rows.join(",")),
         Outcome::Refused(message) => format!("refused {message}"),
+        Outcome::RowsOrTooDeep(_) => unreachable!("only an expectation"),
     };
     println!(
         "{RESULT_PREFIX}{line} ({} ms)",
@@ -585,7 +657,7 @@ fn run_child(case: &Case) -> Result<(), String> {
     } else {
         return Err(format!("`{spec}` printed an unreadable result: {line:?}"));
     };
-    if actual == case.expected {
+    if case.expected.accepts(&actual) {
         Ok(())
     } else {
         Err(format!(
@@ -824,6 +896,45 @@ fn main() {
                 api: Api::Query,
                 expected,
             });
+        }
+    }
+
+    // 5. The shapes that run each level as a statement of its own: answered
+    //    where every stack has room, and past that answered or refused.
+    for shape in Shape::NESTED_STATEMENTS {
+        for depth in [1, 3, 20] {
+            assert_eq!(
+                stock(shape, depth),
+                Outcome::Rows(shape.expected(depth)),
+                "stock's answer for {shape:?} at depth {depth}"
+            );
+        }
+        for (placement, depths) in [(Placement::Main, [3, 16]), (small, [1, 3])] {
+            for depth in depths {
+                cases.push(Case {
+                    placement,
+                    shape,
+                    depth,
+                    api: Api::Query,
+                    expected: Outcome::Rows(shape.expected(depth)),
+                });
+            }
+            for (depth, api) in [
+                (8, Api::Query),
+                (12, Api::Query),
+                (24, Api::Query),
+                (43, Api::Query),
+                (43, Api::Prepared),
+                (150, Api::Query),
+            ] {
+                cases.push(Case {
+                    placement,
+                    shape,
+                    depth,
+                    api,
+                    expected: Outcome::RowsOrTooDeep(shape.expected(depth)),
+                });
+            }
         }
     }
 

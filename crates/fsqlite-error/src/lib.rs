@@ -320,7 +320,9 @@ pub enum FrankenError {
     TriggerRecursionDepthExceeded,
 
     /// A statement expands views nested more deeply than the engine's view
-    /// nesting limit, `max` views. The text is stock SQLite's.
+    /// nesting limit, `max` views, or nests more than `max` SELECTs that run as
+    /// statements of their own, which is all the running thread has stack for.
+    /// The text is stock SQLite's.
     #[error("VIEWs and/or subqueries nested too deep")]
     ViewNestingTooDeep { max: usize },
 

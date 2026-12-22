@@ -1074,6 +1074,51 @@ fn ensure_native_stack_headroom(depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// Native stack that must still be free after the projected cost of one more
+/// nested statement: for running its program, and for the refusal to return.
+const NESTED_STATEMENT_STACK_RESERVE_BYTES: usize = 128 * 1024;
+
+thread_local! {
+    /// `(statement nesting depth, native stack remaining)` at the outermost
+    /// nested statement of the current descent on this thread.
+    static NESTED_STATEMENT_STACK_BASELINE: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Refuse a statement that runs inside `depth` others when the running thread
+/// does not have the native stack for it (bd-nstak).
+///
+/// The fallback executors run a subquery as a statement of its own, on the
+/// stack of the statement around it: about 175 KiB a level in a release build.
+/// `x IN (SELECT ... WHERE x IN (SELECT ...) AND ...)` nested 12 deep aborted
+/// the process on a 2 MiB thread, and 48 deep on an 8 MiB main thread.
+///
+/// As in [`ensure_native_stack_headroom`], a level is priced by what the levels
+/// so far took, so the same code fits every optimization level. The first
+/// nested level is always admitted.
+fn ensure_nested_statement_headroom(depth: usize) -> Result<()> {
+    if depth == 0 {
+        return Ok(());
+    }
+    let Some(remaining) = remaining_native_stack() else {
+        return Ok(());
+    };
+    let outermost = NESTED_STATEMENT_STACK_BASELINE
+        .with(std::cell::Cell::get)
+        .filter(|&(outer_depth, outer_remaining)| {
+            outer_depth < depth && outer_remaining > remaining
+        });
+    let Some((outer_depth, outer_remaining)) = outermost else {
+        NESTED_STATEMENT_STACK_BASELINE.with(|cell| cell.set(Some((depth, remaining))));
+        return Ok(());
+    };
+    let level = (outer_remaining - remaining) / (depth - outer_depth);
+    if remaining < level.saturating_add(NESTED_STATEMENT_STACK_RESERVE_BYTES) {
+        return Err(FrankenError::ViewNestingTooDeep { max: depth });
+    }
+    Ok(())
+}
+
 /// bd-7mnz8 Phase 1: values produced by the pre-dispatch preparation phase of
 /// `execute_statement_impl_after_background_status`, returned by the hoisted
 /// [`Connection::plan_statement_execution`] helper. Bundling these lets the
@@ -56433,6 +56478,7 @@ impl Connection {
     ) -> Result<Vec<Row>> {
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::DISPATCH_IMPL);
+        ensure_nested_statement_headroom(self.statement_exec_depth.get())?;
         let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::CoreConnection);
         self.clear_table_program_error_state();
         self.reset_top_level_statement_tracking();
