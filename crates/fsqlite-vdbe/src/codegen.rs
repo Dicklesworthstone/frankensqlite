@@ -767,6 +767,8 @@ pub struct PlannerIndexRangeTarget {
     pub lower: Option<PlannerIndexRangeBound>,
     /// Optional upper bound (`<=` / `<` / `BETWEEN` high).
     pub upper: Option<PlannerIndexRangeBound>,
+    /// The bounds are those of a LIKE or GLOB prefix, which matches BLOBs too.
+    pub like_prefix: bool,
 }
 
 /// Planner-produced directive for a single-table SELECT lowering path.
@@ -8977,6 +8979,17 @@ struct ColumnRangeBound<'a> {
 }
 
 impl ColumnRangeBound<'_> {
+    /// The bytes of a text bound as a BLOB.
+    fn as_blob(&self) -> Option<Expr> {
+        let Expr::Literal(Literal::String(text), span) = self.expr() else {
+            return None;
+        };
+        Some(Expr::Literal(
+            Literal::Blob(text.as_bytes().to_vec()),
+            *span,
+        ))
+    }
+
     fn expr(&self) -> &Expr {
         match &self.expr {
             ColumnRangeExpr::Borrowed(expr) => expr,
@@ -8989,6 +9002,55 @@ impl ColumnRangeBound<'_> {
 struct ColumnRangeTarget<'a> {
     lower: Option<ColumnRangeBound<'a>>,
     upper: Option<ColumnRangeBound<'a>>,
+    /// The bounds are those of a LIKE or GLOB prefix: see [`KeyRangeWalk`].
+    like_prefix: bool,
+}
+
+/// A walk over the entries of an index between two bounds.
+///
+/// A LIKE or GLOB prefix also matches a BLOB that holds its bytes, and an
+/// index keeps BLOBs after all text. As in stock, such a range is walked twice:
+/// between the bounds as text and between the same bytes as BLOBs (bd-likeb).
+struct KeyRangeWalk {
+    /// Whether the second walk has begun (a register), and where a walk starts.
+    twice: Option<(i32, crate::Label)>,
+    /// Where to go when no entry is left between the bounds.
+    range_done: crate::Label,
+}
+
+impl KeyRangeWalk {
+    /// Goes before the seek that starts the walk; `done` follows the last one.
+    fn begin(b: &mut ProgramBuilder, like_prefix: bool, done: crate::Label) -> Self {
+        if !like_prefix {
+            return Self {
+                twice: None,
+                range_done: done,
+            };
+        }
+        let begun = b.alloc_reg();
+        b.emit_op(Opcode::Integer, 0, begun, 0, P4::None, 0);
+        let start = b.emit_label();
+        b.resolve_label(start);
+        Self {
+            twice: Some((begun, start)),
+            range_done: b.emit_label(),
+        }
+    }
+
+    /// Goes after the walk's loop. `affinity` is that of the second walk's
+    /// `bounds`.
+    fn end(self, b: &mut ProgramBuilder, bounds: [i32; 2], affinity: u8, done: crate::Label) {
+        let Some((begun, start)) = self.twice else {
+            return;
+        };
+        b.resolve_label(self.range_done);
+        b.emit_jump_to_label(Opcode::If, begun, 0, done, P4::None, 0);
+        b.emit_op(Opcode::Integer, 1, begun, 0, P4::None, 0);
+        for bound in bounds {
+            b.emit_op(Opcode::Cast, bound, i32::from(affinity), 0, P4::None, 0);
+        }
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, start, P4::None, 0);
+    }
 }
 
 fn planner_index_range_target_from_column_range(
@@ -9003,6 +9065,7 @@ fn planner_index_range_target_from_column_range(
             expr: bound.expr().clone(),
             inclusive: bound.inclusive,
         }),
+        like_prefix: range.like_prefix,
     }
 }
 
@@ -9327,6 +9390,7 @@ fn codegen_select_index_range_scan(
         0,
     );
 
+    let walk = KeyRangeWalk::begin(b, index_range.like_prefix, done_label);
     if let Some((lower_reg, _)) = lower_probe.as_ref() {
         let probe_record_reg = b.alloc_reg();
         b.emit_op(
@@ -9341,7 +9405,7 @@ fn codegen_select_index_range_scan(
             Opcode::SeekGE,
             idx_cursor,
             probe_record_reg,
-            done_label,
+            walk.range_done,
             P4::None,
             0,
         );
@@ -9382,7 +9446,7 @@ fn codegen_select_index_range_scan(
             stop_opcode,
             upper_reg.expect("upper bound register should exist"),
             current_key_reg.expect("upper bound should read current key"),
-            done_label,
+            walk.range_done,
             P4::None,
             0,
         );
@@ -9462,6 +9526,9 @@ fn codegen_select_index_range_scan(
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let loop_body = loop_top as i32;
     b.emit_op(Opcode::Next, idx_cursor, loop_body, 0, P4::None, 0);
+    if let (Some((lower_reg, _)), Some(upper_reg)) = (lower_probe.as_ref(), upper_reg) {
+        walk.end(b, [*lower_reg, upper_reg], b'A', done_label);
+    }
 
     b.resolve_label(done_label);
     b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
@@ -9574,6 +9641,14 @@ fn codegen_select_index_range_scan_desc(
         0,
     );
 
+    if range.like_prefix
+        && let (Some((lower_reg, _)), Some((upper_base, _))) = (lower_reg, upper_probe)
+    {
+        for bound in [lower_reg, upper_base] {
+            b.emit_op(Opcode::Cast, bound, i32::from(b'A'), 0, P4::None, 0);
+        }
+    }
+    let walk = KeyRangeWalk::begin(b, range.like_prefix, done_label);
     if let Some((upper_base, _)) = upper_probe.as_ref() {
         let probe_record_reg = b.alloc_reg();
         b.emit_op(
@@ -9588,7 +9663,7 @@ fn codegen_select_index_range_scan_desc(
             Opcode::SeekLE,
             idx_cursor,
             probe_record_reg,
-            done_label,
+            walk.range_done,
             P4::None,
             0,
         );
@@ -9609,7 +9684,7 @@ fn codegen_select_index_range_scan_desc(
     // (exclusive `>`) ends the scan.
     if let Some((lreg, inclusive)) = lower_reg {
         let stop = if inclusive { Opcode::Lt } else { Opcode::Le };
-        b.emit_jump_to_label(stop, lreg, current_key_reg, done_label, P4::None, 0);
+        b.emit_jump_to_label(stop, lreg, current_key_reg, walk.range_done, P4::None, 0);
     }
     // Exclusive upper: `SeekLE` may land on `col == upper`; skip those (only at the very top).
     if let Some((upper_base, inclusive)) = upper_probe.as_ref()
@@ -9654,6 +9729,9 @@ fn codegen_select_index_range_scan_desc(
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let loop_body = loop_top as i32;
     b.emit_op(Opcode::Prev, idx_cursor, loop_body, 0, P4::None, 0);
+    if let (Some((lower_reg, _)), Some((upper_base, _))) = (lower_reg, upper_probe) {
+        walk.end(b, [lower_reg, upper_base], b'B', done_label);
+    }
 
     b.resolve_label(done_label);
     b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
@@ -28476,7 +28554,16 @@ fn codegen_select_count_star_index_range(
                 .upper
                 .as_ref()
                 .map(|bound| (key_record(b, Some(bound.expr())), bound.inclusive));
-            vec![(Some(start), upper)]
+            let mut runs = vec![(Some(start), upper)];
+            // The BLOBs a LIKE or GLOB prefix matches: see `KeyRangeWalk`.
+            if range.like_prefix
+                && let (Some(lower), Some(upper)) = (range.lower.as_ref(), range.upper.as_ref())
+                && let (Some(lower), Some(upper)) = (lower.as_blob(), upper.as_blob())
+            {
+                let start = (key_record(b, Some(&lower)), Opcode::SeekGE);
+                runs.push((Some(start), Some((key_record(b, Some(&upper)), false))));
+            }
+            runs
         }
         CountIndexRange::Nulls => vec![(None, Some((key_record(b, None), true)))],
         CountIndexRange::NotNulls => vec![(Some((key_record(b, None), Opcode::SeekGT)), None)],
@@ -30746,11 +30833,7 @@ fn codegen_select_aggregate(
     {
         aggregate_index_is_null_target(where_clause, table, table_alias, required_index).map(
             |index| {
-                let nulls = ColumnRangeTarget {
-                    lower: None,
-                    upper: None,
-                };
-                (index, nulls, false, true)
+                (index, ColumnRangeTarget::default(), false, true)
             },
         )
     } else {
@@ -31642,6 +31725,7 @@ fn codegen_select_aggregate(
             0,
         );
 
+        let walk = KeyRangeWalk::begin(b, index_range.like_prefix, finalize_label);
         if let Some((lower_reg, _)) = lower_probe.as_ref() {
             let probe_record_reg = b.alloc_reg();
             b.emit_op(
@@ -31656,7 +31740,7 @@ fn codegen_select_aggregate(
                 Opcode::SeekGE,
                 idx_cursor,
                 probe_record_reg,
-                finalize_label,
+                walk.range_done,
                 P4::None,
                 0,
             );
@@ -31696,7 +31780,7 @@ fn codegen_select_aggregate(
                 stop,
                 up_reg,
                 current_key_reg.expect("upper bound reads current key"),
-                finalize_label,
+                walk.range_done,
                 P4::None,
                 0,
             );
@@ -31777,6 +31861,9 @@ fn codegen_select_aggregate(
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let loop_body = loop_top as i32;
         b.emit_op(Opcode::Next, idx_cursor, loop_body, 0, P4::None, 0);
+        if let (Some((lower_reg, _)), Some((upper_reg, _))) = (lower_probe, upper_reg) {
+            walk.end(b, [lower_reg, upper_reg], b'A', finalize_label);
+        }
         skip_scan = true;
     } else if let Some(comp) = composite_prefix_range_seek {
         // bd-agg-composite-prefix-range: seek the `a = v` block bounded by the range on the next key
@@ -52592,6 +52679,7 @@ fn composite_index_prefix_range_target<'a>(
             let range = ColumnRangeTarget {
                 lower: Some(borrowed_column_range_bound(last, true)),
                 upper: Some(borrowed_column_range_bound(last, true)),
+                like_prefix: false,
             };
             (prefix, key_terms - 1, range)
         } else {
@@ -52872,20 +52960,13 @@ fn is_case_stable_like_prefix(prefix: &str) -> bool {
     prefix.chars().all(|ch| !ch.is_ascii_alphabetic())
 }
 
+/// The first text, and the first bytes, after everything that starts with
+/// `prefix`: its last byte plus one. `None` where that is no text.
 fn prefix_upper_bound(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    for idx in (0..chars.len()).rev() {
-        let codepoint = u32::from(chars[idx]);
-        if codepoint == u32::from(char::MAX) {
-            continue;
-        }
-        if let Some(next) = char::from_u32(codepoint + 1) {
-            chars[idx] = next;
-            chars.truncate(idx + 1);
-            return Some(chars.into_iter().collect());
-        }
-    }
-    None
+    let mut bytes = prefix.as_bytes().to_vec();
+    let last = bytes.last_mut()?;
+    *last = last.checked_add(1)?;
+    String::from_utf8(bytes).ok()
 }
 
 fn extract_like_glob_prefix_range<'a>(
@@ -52910,6 +52991,13 @@ fn extract_like_glob_prefix_range<'a>(
         | fsqlite_ast::LikeOp::Match
         | fsqlite_ast::LikeOp::Regexp => None,
     }?;
+    // A number is matched by its text, but an index keeps it before all text. That text begins with a
+    // digit, a minus sign or the I of Inf; only a TEXT column holds no numbers.
+    let may_match_numbers =
+        prefix.starts_with(|first: char| first.is_ascii_digit() || matches!(first, '-' | 'I'));
+    if may_match_numbers && table.columns[table.column_index(&column_name)?].affinity != 'B' {
+        return None;
+    }
     let upper_bound = prefix_upper_bound(&prefix)?;
     Some((
         column_name,
@@ -52981,6 +53069,7 @@ fn collect_column_range_bounds<'a>(
             table_alias,
         )
         .is_some_and(|(column_name, lower, upper)| {
+            target.like_prefix = true;
             assign_column_range_bound(
                 target_column,
                 target,
@@ -67641,6 +67730,7 @@ mod tests {
                         expr: placeholder(2),
                         inclusive: false,
                     }),
+                    like_prefix: false,
                 }),
                 covering: false,
                 access_kind: PlannerSelectAccessKind::IndexRange,
@@ -67697,6 +67787,7 @@ mod tests {
                         expr: placeholder(2),
                         inclusive: false,
                     }),
+                    like_prefix: false,
                 }),
                 covering: false,
                 access_kind: PlannerSelectAccessKind::IndexRange,

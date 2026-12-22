@@ -120496,6 +120496,7 @@ impl Connection {
                                 Some(PlannerIndexRangeTarget {
                                     lower: lo,
                                     upper: hi,
+                                    like_prefix: false,
                                 })
                             } else {
                                 None

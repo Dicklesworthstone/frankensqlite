@@ -1204,3 +1204,119 @@ fn index_with_another_collation_is_not_searched() {
         }
     });
 }
+
+/// bd-likeb: a LIKE or GLOB prefix is searched in an index as a range of texts.
+/// It also matches a number or a BLOB with that text, which the index keeps
+/// before and after all text.
+#[test]
+fn index_search_for_a_pattern_prefix_finds_numbers_and_blobs() {
+    asupersync::test_utils::run_test(|| async {
+        let patterns = [
+            "LIKE '2%'",
+            "LIKE '-%'",
+            "LIKE '-2%'",
+            "LIKE '(%'",
+            "LIKE 'é%'",
+            "LIKE '2 %'",
+            "LIKE 'a%'",
+            "LIKE '%%'",
+            "GLOB '2*'",
+            "GLOB 'a*'",
+            "GLOB 'ab*'",
+            "GLOB 'I*'",
+            "GLOB '-I*'",
+            "GLOB '\u{7f}*'",
+            "GLOB '\u{bf}*'",
+        ];
+        for column in [
+            "",
+            "BLOB",
+            "TEXT",
+            "INTEGER",
+            "REAL",
+            "NUMERIC",
+            "TEXT COLLATE NOCASE",
+        ] {
+            for index in ["c", "c DESC", "k, c", "c, k"] {
+                let mut setup = vec![format!(
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, c {column})"
+                )];
+                for (i, value) in [
+                    "2",
+                    "'2'",
+                    "2.5",
+                    "'2b'",
+                    "x'32'",
+                    "x'3261'",
+                    "21",
+                    "'2 b'",
+                    "NULL",
+                    "'ab'",
+                    "'AB'",
+                    "'a'",
+                    "x'6162'",
+                    "-2",
+                    "'-2'",
+                    "'-x'",
+                    "x'2d32'",
+                    "3",
+                    "'3'",
+                    "'é1'",
+                    "x'c3a931'",
+                    "'(2)'",
+                    "x'28'",
+                    "''",
+                    "x''",
+                    "'\u{7f}z'",
+                    "x'7f7a'",
+                    "x'80'",
+                    "'\u{bf}z'",
+                    "x'c2bf'",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    setup.push(format!(
+                        "INSERT INTO t VALUES ({}, {}, {value})",
+                        i + 1,
+                        i % 2
+                    ));
+                }
+                setup.push(format!("CREATE INDEX i ON t({index})"));
+                let mut queries = Vec::new();
+                let mut writes = Vec::new();
+                for pattern in patterns {
+                    let filter = format!("c {pattern}");
+                    queries.extend([
+                        format!("SELECT id FROM t WHERE {filter}"),
+                        format!("SELECT count(*) FROM t WHERE {filter}"),
+                        format!("SELECT count(*), sum(id), max(k) FROM t WHERE {filter}"),
+                        format!("SELECT id, c FROM t WHERE {filter} ORDER BY c, id"),
+                        format!("SELECT id, c FROM t WHERE {filter} ORDER BY c DESC, id DESC"),
+                        format!("SELECT id FROM t WHERE {filter} ORDER BY c, id LIMIT 2 OFFSET 1"),
+                        format!("SELECT id FROM t WHERE {filter} ORDER BY c DESC, id DESC LIMIT 3"),
+                        format!(
+                            "SELECT typeof(c), count(*) FROM t WHERE {filter} GROUP BY typeof(c)"
+                        ),
+                        format!("SELECT id FROM t WHERE c NOT {pattern}"),
+                        format!("SELECT id FROM t WHERE k = 1 AND {filter}"),
+                    ]);
+                    writes.push(format!("UPDATE t SET k = 9 WHERE {filter}"));
+                    writes.push(format!("DELETE FROM t WHERE {filter}"));
+                }
+                let f = compare_with_sqlite(&setup, &queries, &writes).await;
+                if column == "TEXT" && index == "c" {
+                    for sql in [
+                        "SELECT id FROM t WHERE c LIKE '2%'",
+                        "SELECT count(*) FROM t WHERE c LIKE '2%'",
+                        "SELECT sum(id) FROM t WHERE c GLOB 'a*'",
+                        "SELECT id FROM t WHERE c LIKE '2%' ORDER BY c DESC, id DESC",
+                    ] {
+                        let ops = opcodes(&f, sql).await;
+                        assert!(takes_range_seek(&ops), "`{sql}` scans: {ops:?}");
+                    }
+                }
+            }
+        }
+    });
+}
