@@ -885,3 +885,442 @@ fn c2_concurrent_writer_fairness() {
         );
     });
 }
+
+// ─── GH#469: Instrumented C2 fairness diagnostics, persisted-state & stock-SQLite comparison ───
+
+#[derive(Debug, Default, Clone)]
+struct WriterStageTelemetry {
+    tid: u64,
+    startup_open_us: u64,
+    committed: u64,
+    begin_ok: u64,
+    begin_busy: u64,
+    begin_busy_snapshot: u64,
+    begin_other: u64,
+    insert_ok: u64,
+    insert_busy: u64,
+    insert_busy_snapshot: u64,
+    insert_other: u64,
+    commit_ok: u64,
+    commit_busy: u64,
+    commit_busy_snapshot: u64,
+    commit_other: u64,
+    rollbacks: u64,
+}
+
+fn jain_index(counts: &[u64]) -> f64 {
+    let n = counts.len() as f64;
+    let sum: f64 = counts.iter().map(|&x| x as f64).sum();
+    let sum_sq: f64 = counts.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    if sum_sq == 0.0 {
+        0.0
+    } else {
+        (sum * sum) / (n * sum_sq)
+    }
+}
+
+fn classify_fsqlite_err(err: &fsqlite_error::FrankenError) -> &'static str {
+    match err {
+        fsqlite_error::FrankenError::Busy => "busy",
+        fsqlite_error::FrankenError::BusySnapshot { .. } => "busy_snapshot",
+        fsqlite_error::FrankenError::BusyRecovery => "busy_recovery",
+        _ => "other",
+    }
+}
+
+fn run_instrumented_fsqlite_fairness(
+    label: &str,
+    duration: Duration,
+    use_start_barrier: bool,
+    backoff_on_conflict: bool,
+    cpu_contenders: usize,
+) -> (Vec<WriterStageTelemetry>, f64) {
+    let dir = test_tmpdir();
+    let db_path = dir.path().join(format!("{label}.db"));
+    let path_str = db_path.to_str().expect("path").to_owned();
+
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(&path_str).await.expect("open setup");
+        conn.execute("CREATE TABLE fair (id INTEGER PRIMARY KEY, writer INTEGER)")
+            .await
+            .expect("create");
+        conn.close().await.expect("close setup");
+    });
+
+    let n_threads = 4u64;
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = use_start_barrier.then(|| Arc::new(std::sync::Barrier::new(n_threads as usize + 1)));
+
+    let contender_stop = Arc::new(AtomicBool::new(false));
+    let contenders: Vec<_> = (0..cpu_contenders)
+        .map(|cid| {
+            let s = Arc::clone(&contender_stop);
+            std::thread::spawn(move || {
+                let mut acc = cid as u64 + 1;
+                while !s.load(Ordering::Relaxed) {
+                    acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    std::hint::black_box(acc);
+                }
+            })
+        })
+        .collect();
+
+    let spawn_epoch = std::time::Instant::now();
+    let threads: Vec<_> = (0..n_threads)
+        .map(|tid| {
+            let path = path_str.clone();
+            let s = Arc::clone(&stop);
+            let b = barrier.as_ref().map(Arc::clone);
+            std::thread::spawn(move || {
+                let mut stats = WriterStageTelemetry {
+                    tid,
+                    ..Default::default()
+                };
+                asupersync::test_utils::run_test(|| async {
+                    let conn = Connection::open(&path).await.expect("open writer");
+                    stats.startup_open_us = spawn_epoch.elapsed().as_micros() as u64;
+                    if let Some(ref bar) = b {
+                        bar.wait();
+                    }
+                    let mut seq = 0u64;
+                    let mut consecutive_conflicts = 0u32;
+                    while !s.load(Ordering::Relaxed) {
+                        let id = tid * 10_000_000 + seq;
+                        let mut conflicted = false;
+                        match conn.execute("BEGIN").await {
+                            Ok(_) => {
+                                stats.begin_ok += 1;
+                                match conn
+                                    .execute(&format!("INSERT INTO fair VALUES ({id}, {tid})"))
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        stats.insert_ok += 1;
+                                        match conn.execute("COMMIT").await {
+                                            Ok(_) => {
+                                                stats.commit_ok += 1;
+                                                stats.committed += 1;
+                                                consecutive_conflicts = 0;
+                                            }
+                                            Err(err) => {
+                                                conflicted = true;
+                                                match classify_fsqlite_err(&err) {
+                                                    "busy" | "busy_recovery" => stats.commit_busy += 1,
+                                                    "busy_snapshot" => stats.commit_busy_snapshot += 1,
+                                                    _ => stats.commit_other += 1,
+                                                }
+                                                let _ = conn.execute("ROLLBACK").await;
+                                                stats.rollbacks += 1;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        conflicted = true;
+                                        match classify_fsqlite_err(&err) {
+                                            "busy" | "busy_recovery" => stats.insert_busy += 1,
+                                            "busy_snapshot" => stats.insert_busy_snapshot += 1,
+                                            _ => stats.insert_other += 1,
+                                        }
+                                        let _ = conn.execute("ROLLBACK").await;
+                                        stats.rollbacks += 1;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                conflicted = true;
+                                match classify_fsqlite_err(&err) {
+                                    "busy" | "busy_recovery" => stats.begin_busy += 1,
+                                    "busy_snapshot" => stats.begin_busy_snapshot += 1,
+                                    _ => stats.begin_other += 1,
+                                }
+                            }
+                        }
+                        if conflicted && backoff_on_conflict {
+                            consecutive_conflicts = consecutive_conflicts.saturating_add(1).min(5);
+                            let base_us = 50u64 << consecutive_conflicts;
+                            let jitter_us = ((tid.wrapping_mul(31) ^ seq) % 97) + 1;
+                            std::thread::sleep(Duration::from_micros((base_us + jitter_us).min(2_000)));
+                        }
+                        seq += 1;
+                    }
+                    let _ = conn.close().await;
+                });
+                stats
+            })
+        })
+        .collect();
+
+    if let Some(ref bar) = barrier {
+        bar.wait();
+    }
+    std::thread::sleep(duration);
+    stop.store(true, Ordering::Relaxed);
+
+    let telemetry: Vec<WriterStageTelemetry> = threads
+        .into_iter()
+        .map(|t| t.join().expect("writer thread must not panic"))
+        .collect();
+
+    contender_stop.store(true, Ordering::Relaxed);
+    for c in contenders {
+        c.join().expect("contender thread must not panic");
+    }
+
+    let counts: Vec<u64> = telemetry.iter().map(|t| t.committed).collect();
+    let total: u64 = counts.iter().sum();
+    let jain = jain_index(&counts);
+
+    // Persisted-state reopen + PRAGMA integrity_check + exact per-writer & distinct-id validation
+    asupersync::test_utils::run_test(|| async {
+        let verify = Connection::open(&path_str).await.expect("reopen verify");
+        let integrity_rows = verify
+            .query("PRAGMA integrity_check")
+            .await
+            .expect("integrity_check");
+        assert_eq!(integrity_rows.len(), 1, "{label}: expected 1 integrity_check row");
+        assert_eq!(
+            integrity_rows[0].get(0),
+            Some(&SqliteValue::Text("ok".into())),
+            "{label}: PRAGMA integrity_check failed: {:?}",
+            integrity_rows[0].get(0)
+        );
+        let actual_total = count_rows(&verify, "SELECT * FROM fair").await as u64;
+        assert_eq!(
+            actual_total, total,
+            "{label}: persisted row count {actual_total} != committed {total}"
+        );
+        let distinct_ids = get_int(&verify, "SELECT COUNT(DISTINCT id) FROM fair")
+            .await
+            .expect("distinct id count") as u64;
+        assert_eq!(
+            distinct_ids, total,
+            "{label}: distinct id count {distinct_ids} != committed {total}"
+        );
+        for t in &telemetry {
+            let writer_rows = count_rows(
+                &verify,
+                &format!("SELECT * FROM fair WHERE writer = {}", t.tid),
+            )
+            .await as u64;
+            assert_eq!(
+                writer_rows, t.committed,
+                "{label}: writer {} persisted={writer_rows} != committed={}",
+                t.tid, t.committed
+            );
+        }
+        verify.close().await.expect("close verify");
+    });
+
+    eprintln!(
+        "GH469[{label}]: window={:?} barrier={use_start_barrier} backoff={backoff_on_conflict} contenders={cpu_contenders} commits={:?} total={total} jain={jain:.4} startup_us={:?}",
+        duration,
+        counts,
+        telemetry.iter().map(|t| t.startup_open_us).collect::<Vec<_>>()
+    );
+    for t in &telemetry {
+        eprintln!(
+            "  writer {}: committed={} begin(ok={},busy={},snap={},other={}) insert(ok={},busy={},snap={},other={}) commit(ok={},busy={},snap={},other={}) rollbacks={}",
+            t.tid,
+            t.committed,
+            t.begin_ok,
+            t.begin_busy,
+            t.begin_busy_snapshot,
+            t.begin_other,
+            t.insert_ok,
+            t.insert_busy,
+            t.insert_busy_snapshot,
+            t.insert_other,
+            t.commit_ok,
+            t.commit_busy,
+            t.commit_busy_snapshot,
+            t.commit_other,
+            t.rollbacks
+        );
+    }
+
+    (telemetry, jain)
+}
+
+fn run_comparable_stock_sqlite_fairness(
+    label: &str,
+    duration: Duration,
+    backoff_on_conflict: bool,
+) -> (Vec<u64>, f64, Vec<u64>) {
+    let dir = test_tmpdir();
+    let db_path = dir.path().join(format!("{label}_sqlite.db"));
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("sqlite setup open");
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .expect("sqlite WAL");
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .expect("sqlite sync");
+        conn.execute(
+            "CREATE TABLE fair (id INTEGER PRIMARY KEY, writer INTEGER)",
+            [],
+        )
+        .expect("sqlite create");
+    }
+
+    let n_threads = 4u64;
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(std::sync::Barrier::new(n_threads as usize + 1));
+
+    let threads: Vec<_> = (0..n_threads)
+        .map(|tid| {
+            let path = db_path.clone();
+            let s = Arc::clone(&stop);
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(&path).expect("sqlite writer open");
+                conn.busy_timeout(Duration::from_millis(5_000))
+                    .expect("sqlite busy_timeout");
+                conn.pragma_update(None, "synchronous", "NORMAL")
+                    .expect("sqlite sync");
+                b.wait();
+                let mut committed = 0u64;
+                let mut busy_errors = 0u64;
+                let mut seq = 0u64;
+                let mut consecutive = 0u32;
+                while !s.load(Ordering::Relaxed) {
+                    let id = (tid * 10_000_000 + seq) as i64;
+                    let mut conflicted = false;
+                    if conn.execute_batch("BEGIN").is_ok() {
+                        if conn
+                            .execute(
+                                "INSERT INTO fair VALUES (?1, ?2)",
+                                rusqlite::params![id, tid as i64],
+                            )
+                            .is_ok()
+                        {
+                            if conn.execute_batch("COMMIT").is_ok() {
+                                committed += 1;
+                                consecutive = 0;
+                            } else {
+                                conflicted = true;
+                                busy_errors += 1;
+                                let _ = conn.execute_batch("ROLLBACK");
+                            }
+                        } else {
+                            conflicted = true;
+                            busy_errors += 1;
+                            let _ = conn.execute_batch("ROLLBACK");
+                        }
+                    } else {
+                        conflicted = true;
+                        busy_errors += 1;
+                    }
+                    if conflicted && backoff_on_conflict {
+                        consecutive = consecutive.saturating_add(1).min(5);
+                        let base_us = 50u64 << consecutive;
+                        let jitter_us = ((tid.wrapping_mul(31) ^ seq) % 97) + 1;
+                        std::thread::sleep(Duration::from_micros((base_us + jitter_us).min(2_000)));
+                    }
+                    seq += 1;
+                }
+                (committed, busy_errors)
+            })
+        })
+        .collect();
+
+    barrier.wait();
+    std::thread::sleep(duration);
+    stop.store(true, Ordering::Relaxed);
+
+    let results: Vec<(u64, u64)> = threads
+        .into_iter()
+        .map(|t| t.join().expect("sqlite writer must not panic"))
+        .collect();
+    let counts: Vec<u64> = results.iter().map(|&(c, _)| c).collect();
+    let busy_errs: Vec<u64> = results.iter().map(|&(_, b)| b).collect();
+    let total: u64 = counts.iter().sum();
+    let jain = jain_index(&counts);
+
+    // Persisted reopen + PRAGMA integrity_check on stock SQLite
+    let verify = rusqlite::Connection::open(&db_path).expect("sqlite reopen verify");
+    let integrity: String = verify
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("sqlite integrity_check");
+    assert_eq!(integrity, "ok", "{label}: stock sqlite integrity_check failed");
+    let actual_total: i64 = verify
+        .query_row("SELECT COUNT(*) FROM fair", [], |r| r.get(0))
+        .expect("sqlite count");
+    assert_eq!(actual_total as u64, total);
+    for (tid, &expected) in counts.iter().enumerate() {
+        let w_rows: i64 = verify
+            .query_row(
+                "SELECT COUNT(*) FROM fair WHERE writer = ?1",
+                rusqlite::params![tid as i64],
+                |r| r.get(0),
+            )
+            .expect("sqlite writer count");
+        assert_eq!(w_rows as u64, expected);
+    }
+
+    eprintln!(
+        "GH469[{label}_stock_sqlite]: window={:?} backoff={backoff_on_conflict} commits={:?} total={total} jain={jain:.4} busy_errs={:?}",
+        duration, counts, busy_errs
+    );
+    (counts, jain, busy_errs)
+}
+
+#[test]
+fn c2_gh469_instrumented_fairness_startup_errors_persisted_and_sqlite_comparison() {
+    // 1. Unbarriered hot-retry (2s) mirroring C2 with full startup/error/reopen telemetry
+    let (unbarriered_2s, _jain_u2) =
+        run_instrumented_fsqlite_fairness("fsqlite_unbarriered_2s", Duration::from_secs(2), false, false, 0);
+    assert!(
+        unbarriered_2s.iter().map(|t| t.committed).sum::<u64>() > 0,
+        "unbarriered 2s must commit rows and pass persisted integrity checks"
+    );
+
+    // 2. Barrier-synchronized hot-retry (2s & 5s)
+    let (barrier_2s, _jain_b2) =
+        run_instrumented_fsqlite_fairness("fsqlite_barrier_hot_2s", Duration::from_secs(2), true, false, 0);
+    assert!(barrier_2s.iter().map(|t| t.committed).sum::<u64>() > 0);
+
+    let (barrier_5s, _jain_b5) =
+        run_instrumented_fsqlite_fairness("fsqlite_barrier_hot_5s", Duration::from_secs(5), true, false, 0);
+    assert!(
+        barrier_5s.iter().all(|t| t.committed > 0),
+        "all 4 writers must make non-zero progress over 5s barriered hot-retry: {:?}",
+        barrier_5s.iter().map(|t| t.committed).collect::<Vec<_>>()
+    );
+
+    // 3. Barrier-synchronized with bounded conflict backoff (5s)
+    let (backoff_5s, jain_backoff_5s) =
+        run_instrumented_fsqlite_fairness("fsqlite_barrier_backoff_5s", Duration::from_secs(5), true, true, 0);
+    assert!(
+        backoff_5s.iter().all(|t| t.committed > 0),
+        "all 4 writers must commit under 5s bounded backoff"
+    );
+    assert!(
+        jain_backoff_5s > 0.5,
+        "barriered 5s bounded-backoff fairness regressed below 0.5: {jain_backoff_5s:.4}"
+    );
+
+    // 4. Comparable same-invocation stock SQLite baselines (2s hot + 5s backoff)
+    let (sqlite_hot_2s, _sq_jain_2s, _) =
+        run_comparable_stock_sqlite_fairness("sqlite_barrier_hot_2s", Duration::from_secs(2), false);
+    assert!(sqlite_hot_2s.iter().sum::<u64>() > 0);
+
+    let (sqlite_backoff_5s, _sq_jain_5s, _) =
+        run_comparable_stock_sqlite_fairness("sqlite_barrier_backoff_5s", Duration::from_secs(5), true);
+    assert!(sqlite_backoff_5s.iter().all(|&c| c > 0));
+}
+
+#[test]
+fn c2_gh469_contended_cpu_fairness_and_persisted_integrity() {
+    // Compare isolated 5s vs 4-CPU-contender 5s with full persisted-state reopen verification
+    let (contended, jain_contended) =
+        run_instrumented_fsqlite_fairness("fsqlite_contended_5s", Duration::from_secs(5), true, true, 4);
+    assert!(
+        contended.iter().all(|t| t.committed > 0),
+        "all 4 writers must make progress under CPU contention: {:?}",
+        contended.iter().map(|t| t.committed).collect::<Vec<_>>()
+    );
+    assert!(
+        jain_contended > 0.5,
+        "contended 5s bounded-backoff fairness fell below 0.5: {jain_contended:.4}"
+    );
+}
