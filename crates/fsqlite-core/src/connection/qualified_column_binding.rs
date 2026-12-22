@@ -324,11 +324,21 @@ impl Connection {
                 return Some(QualifiedColumnRelation::table(database, table));
             }
             let index = self.schema_index_of(name)?;
-            return self
-                .schema
-                .borrow()
-                .get(index)
-                .map(|table| QualifiedColumnRelation::table(database, table));
+            return self.schema.borrow().get(index).map(|table| {
+                let mut relation = QualifiedColumnRelation::table(database, table);
+                // bd-r35it: a CTE or subquery already materialized as a table
+                // still belongs to no database and has no rowid, so that a
+                // table sharing its alias is not taken for the same item.
+                if self
+                    .materialized_temp_root_pages
+                    .borrow()
+                    .contains(&table.root_page)
+                {
+                    relation.database = None;
+                    relation.rowid_names.clear();
+                }
+                relation
+            });
         }
         let index = self.view_index_for_scope(name, scope)?;
         let view = self.views.borrow().get(index)?.clone();

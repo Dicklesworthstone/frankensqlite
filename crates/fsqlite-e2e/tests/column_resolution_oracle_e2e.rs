@@ -33,8 +33,17 @@ async fn frank_rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>, St
         .collect())
 }
 
+/// SQLite's own message: rusqlite's display of an error that carries an
+/// offset adds the statement and the offset to it.
+fn stock_message(error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
 fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(sql).map_err(stock_message)?;
     let n = stmt.column_count();
     stmt.query_map([], |row| {
         let mut out = Vec::with_capacity(n);
@@ -537,7 +546,7 @@ fn r35_stock(case: &R35Case) -> (R35Outcome, Result<Vec<Vec<String>>, String>) {
     } else {
         match r.execute_batch(case.sql) {
             Ok(()) => R35Outcome::Rows(Vec::new()),
-            Err(e) => R35Outcome::Refused(e.to_string()),
+            Err(e) => R35Outcome::Refused(stock_message(e)),
         }
     };
     (outcome, sqlite_rows(&r, R35_STATE))
