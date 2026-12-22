@@ -3995,6 +3995,9 @@ pub struct BtCursor<P> {
     /// leak through to the pager, *increasing* pager-level memory pressure
     /// under the very flag intended to reduce per-cursor memory).
     last_range_witness_page: Option<PageNumber>,
+    /// The leaf the last point witness named: where the last seek landed, even
+    /// when the seek then stepped on to a successor on the next leaf.
+    last_seek_leaf: Option<PageNumber>,
     /// Active per-operation observability stats while a `btree_op` span is open.
     active_op_stats: Option<BtreeOpRuntimeStats>,
     /// Reusable buffer for cell encoding — avoids per-insert heap allocation.
@@ -4666,6 +4669,7 @@ impl<P: PageReader> BtCursor<P> {
             read_witness_cap_warned: false,
             read_witness_retention: ReadWitnessRetention::Keep,
             last_range_witness_page: None,
+            last_seek_leaf: None,
             active_op_stats: None,
             cell_buf: Vec::new(),
             defrag_ptrs_scratch: Vec::new(),
@@ -4869,6 +4873,9 @@ impl<P: PageReader> BtCursor<P> {
         // the historical (pre-cap) semantics where dedup keyed off the
         // vec-tail and any non-Page push reset the chain.
         self.last_range_witness_page = None;
+        if let WitnessKey::Cell { leaf_page, .. } = &key {
+            self.last_seek_leaf = Some(*leaf_page);
+        }
         // Canonical SSI evidence still goes to the pager regardless of cap —
         // that's the source of truth for transaction isolation. The cap only
         // bounds the per-cursor copy returned by `witness_keys()`.
@@ -4882,6 +4889,33 @@ impl<P: PageReader> BtCursor<P> {
             return;
         }
         self.read_witnesses.push(key);
+    }
+
+    /// Record the leaf the last seek landed on as read as a whole.
+    ///
+    /// A seek's own witness names only the key it sought, so a peer may change
+    /// the neighbours of that key without a conflict. That is right for a point
+    /// lookup. A caller that sought a missing key to read "the first row after
+    /// it" (or before it, or that there is none) has read the gap too, and
+    /// calls this.
+    pub fn record_range_landing(&mut self, cx: &Cx) {
+        if let Some(leaf_page) = self.last_seek_leaf {
+            self.record_range_page_witness(cx, leaf_page);
+        }
+    }
+
+    /// Record the leaf a scan is about to step along, or off, as read as a
+    /// whole. `first`, `last` and entering the next leaf have recorded theirs;
+    /// this is for the leaf a seek landed on.
+    #[inline]
+    fn record_scan_leaf(&mut self, cx: &Cx) {
+        if let Some(top) = self.stack.last()
+            && self.last_range_witness_page != Some(top.page_no)
+            && top.header.page_type.is_leaf()
+        {
+            let leaf_page = top.page_no;
+            self.record_range_page_witness(cx, leaf_page);
+        }
     }
 
     fn record_range_page_witness(&mut self, cx: &Cx, page_no: PageNumber) {
@@ -8401,9 +8435,10 @@ impl<P: PageReader> BtCursor<P> {
     /// cursor untouched whenever the general path is needed: end of the leaf,
     /// end of the scan, or the before-first state. An in-leaf step does
     /// exactly what `advance_next_impl` does for it — observe cancellation,
-    /// then bump the cell index. It enters no page, so there is no leaf
-    /// witness to record and no I/O to wait for.
+    /// then bump the cell index. It enters no page, so there is no I/O to wait
+    /// for; the leaf is recorded as `next` records it.
     pub fn try_advance_next_within_leaf(&mut self, cx: &Cx) -> Result<Option<bool>> {
+        self.record_scan_leaf(cx);
         if self.at_eof {
             return Ok(None);
         }
@@ -18023,10 +18058,12 @@ impl<P: PageWriter> BtreeCursorOps for BtCursor<P> {
     }
 
     async fn next(&mut self, cx: &Cx) -> Result<bool> {
+        self.record_scan_leaf(cx);
         self.advance_next(cx).await
     }
 
     async fn prev(&mut self, cx: &Cx) -> Result<bool> {
+        self.record_scan_leaf(cx);
         self.advance_prev(cx).await
     }
 

@@ -130352,7 +130352,9 @@ impl Connection {
         // SeekGE semantics: `Found` lands on `lower_bound` itself, `NotFound`
         // lands on its successor (or at EOF), so the cursor starts at the
         // first rowid `>= lower_bound` either way.
-        cursor.table_move_to(cx, lower_bound).await?;
+        if !cursor.table_move_to(cx, lower_bound).await?.is_found() {
+            cursor.record_range_landing(cx);
+        }
         let mut valid = !cursor.eof();
         while valid {
             let (rowid, payload) = cursor.rowid_and_payload_cow(cx).await?;

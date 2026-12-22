@@ -8782,6 +8782,18 @@ impl CursorBackend {
         }
     }
 
+    /// Record the leaf the last seek landed on as read as a whole
+    /// ([`BtCursor::record_range_landing`]).
+    fn record_range_landing(&mut self, cx: &Cx) {
+        match self {
+            Self::Mem(c) => c.record_range_landing(cx),
+            Self::Temp(c) => c.record_range_landing(cx),
+            Self::Txn(c) => c.record_range_landing(cx),
+            Self::TimeTravel(c) => c.record_range_landing(cx),
+            Self::SortedAutoindex(_) => {}
+        }
+    }
+
     /// [`Self::last`] without the SSI read witness on the rightmost leaf
     /// ([`BtCursor::last_without_read_witness`], bd-t17i4).
     async fn last_without_read_witness(&mut self, cx: &Cx) -> Result<bool> {
@@ -22723,6 +22735,12 @@ impl VdbeEngine {
                             };
                             let seek_result =
                                 lean_future(|| cursor.cursor.table_move_to(&cursor.cx, key)).await?;
+                            if !seek_result.is_found() {
+                                // The answer is a neighbour of the missing key, or
+                                // that there is none: a read of the gap, which the
+                                // seek's witness on the key alone does not cover.
+                                cursor.cursor.record_range_landing(&cursor.cx);
+                            }
 
                             match seek_opcode {
                                 Opcode::SeekGE => {
