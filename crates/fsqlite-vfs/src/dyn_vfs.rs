@@ -941,12 +941,10 @@ impl DynVfsFile {
     }
 
     fn restore_fallback_lock_level(&mut self, cx: &Cx, target: LockLevel) -> Result<()> {
-        if target < self.lock_level {
-            <Self as VfsFile>::unlock(self, cx, target)
-        } else if target > self.lock_level {
-            <Self as VfsFile>::lock(self, cx, target)
-        } else {
-            Ok(())
+        match target.cmp(&self.lock_level) {
+            std::cmp::Ordering::Less => <Self as VfsFile>::unlock(self, cx, target),
+            std::cmp::Ordering::Greater => <Self as VfsFile>::lock(self, cx, target),
+            std::cmp::Ordering::Equal => Ok(()),
         }
     }
 }

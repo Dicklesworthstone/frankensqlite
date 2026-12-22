@@ -5,10 +5,11 @@
 //! Win32 stack-bounds query inside `fsqlite-vfs` alongside the rest of the
 //! workspace's OS FFI.
 
-/// Return `(floor, top)` — the lowest and highest usable addresses of the
-/// calling thread's native stack — or `None` when the target platform does not
-/// expose thread stack bounds (`wasm32`, unsupported Unix variants, or a failed
-/// OS query).
+/// Return `(floor, top)`, the lowest and highest usable stack addresses.
+///
+/// They describe the calling thread's native stack. The result is `None` when
+/// the target platform does not expose thread stack bounds (`wasm32`,
+/// unsupported Unix variants, or a failed OS query).
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(target_os = "linux", target_os = "android")

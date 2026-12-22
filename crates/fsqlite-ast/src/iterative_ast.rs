@@ -991,7 +991,7 @@ impl<'a> AstCloner<'a> {
     }
 }
 
-pub(crate) fn clone_expr(expr: &Expr) -> Expr {
+pub fn clone_expr(expr: &Expr) -> Expr {
     match expr {
         Expr::Literal(lit, span) => Expr::Literal(lit.clone(), *span),
         Expr::BoundOuterValue {
@@ -1016,21 +1016,21 @@ pub(crate) fn clone_expr(expr: &Expr) -> Expr {
     }
 }
 
-pub(crate) fn clone_select(select: &SelectStatement) -> SelectStatement {
+pub fn clone_select(select: &SelectStatement) -> SelectStatement {
     let mut cloner = AstCloner::new();
     cloner.tasks.push(CloneTask::Select(select));
     cloner.run();
     cloner.pop_select()
 }
 
-pub(crate) fn clone_from(from: &FromClause) -> FromClause {
+pub fn clone_from(from: &FromClause) -> FromClause {
     let mut cloner = AstCloner::new();
     cloner.tasks.push(CloneTask::From(from));
     cloner.run();
     cloner.pop_from()
 }
 
-pub(crate) fn clone_select_body(body: &SelectBody) -> SelectBody {
+pub fn clone_select_body(body: &SelectBody) -> SelectBody {
     let mut cloner = AstCloner::new();
     for (_, core) in body.compounds.iter().rev() {
         cloner.tasks.push(CloneTask::Core(core));
@@ -1717,19 +1717,19 @@ fn run_eq_pairs(mut stack: SmallVec<[EqPair<'_>; 32]>) -> bool {
     true
 }
 
-pub(crate) fn eq_expr(a: &Expr, b: &Expr) -> bool {
+pub fn eq_expr(a: &Expr, b: &Expr) -> bool {
     let mut stack = SmallVec::new();
     stack.push(EqPair::Expr(a, b));
     run_eq_pairs(stack)
 }
 
-pub(crate) fn eq_select(a: &SelectStatement, b: &SelectStatement) -> bool {
+pub fn eq_select(a: &SelectStatement, b: &SelectStatement) -> bool {
     let mut stack = SmallVec::new();
     stack.push(EqPair::Select(a, b));
     run_eq_pairs(stack)
 }
 
-pub(crate) fn eq_select_body(a: &SelectBody, b: &SelectBody) -> bool {
+pub fn eq_select_body(a: &SelectBody, b: &SelectBody) -> bool {
     if a.compounds.len() != b.compounds.len() {
         return false;
     }
@@ -1744,7 +1744,7 @@ pub(crate) fn eq_select_body(a: &SelectBody, b: &SelectBody) -> bool {
     run_eq_pairs(stack)
 }
 
-pub(crate) fn eq_from(a: &FromClause, b: &FromClause) -> bool {
+pub fn eq_from(a: &FromClause, b: &FromClause) -> bool {
     let mut stack = SmallVec::new();
     stack.push(EqPair::From(a, b));
     run_eq_pairs(stack)
@@ -1756,7 +1756,7 @@ pub(crate) fn eq_from(a: &FromClause, b: &FromClause) -> bool {
 
 enum DropNode {
     Expr(Expr),
-    Select(SelectStatement),
+    Select(Box<SelectStatement>),
     Core(SelectCore),
     From(FromClause),
     Source(TableOrSubquery),
@@ -1812,7 +1812,7 @@ fn drain_drop_stack(mut stack: Vec<DropNode>) {
                                 stack.push(DropNode::Expr(item));
                             }
                         }
-                        InSet::Subquery(sub) => stack.push(DropNode::Select(*sub)),
+                        InSet::Subquery(sub) => stack.push(DropNode::Select(sub)),
                         InSet::Table(_) => {}
                     }
                 }
@@ -1846,7 +1846,7 @@ fn drain_drop_stack(mut stack: Vec<DropNode>) {
                     }
                 }
                 Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-                    stack.push(DropNode::Select(*subquery));
+                    stack.push(DropNode::Select(subquery));
                 }
                 Expr::FunctionCall {
                     args,
@@ -1886,7 +1886,7 @@ fn drain_drop_stack(mut stack: Vec<DropNode>) {
             DropNode::Select(mut select) => {
                 if let Some(with) = select.with.take() {
                     for cte in with.ctes {
-                        stack.push(DropNode::Select(cte.query));
+                        stack.push(DropNode::Select(Box::new(cte.query)));
                     }
                 }
                 let primary = std::mem::replace(
@@ -1958,7 +1958,7 @@ fn drain_drop_stack(mut stack: Vec<DropNode>) {
             DropNode::Source(source) => match source {
                 TableOrSubquery::Table { .. } => {}
                 TableOrSubquery::Subquery { query, .. } => {
-                    stack.push(DropNode::Select(*query));
+                    stack.push(DropNode::Select(query));
                 }
                 TableOrSubquery::TableFunction { args, .. } => {
                     for arg in args {
@@ -1985,7 +1985,7 @@ fn drain_drop_stack(mut stack: Vec<DropNode>) {
     }
 }
 
-pub(crate) fn drop_select_body(body: &mut SelectBody) {
+pub fn drop_select_body(body: &mut SelectBody) {
     if body.compounds.is_empty()
         && matches!(&body.select, SelectCore::Values(v) if v.rows.is_empty())
     {
@@ -2108,7 +2108,7 @@ fn push_direct_operands<'a>(expr: &'a Expr, stack: &mut SmallVec<[&'a Expr; 32]>
     }
 }
 
-pub(crate) fn expr_contains_raise(root: &Expr) -> bool {
+pub fn expr_contains_raise(root: &Expr) -> bool {
     let mut stack: SmallVec<[&Expr; 32]> = SmallVec::new();
     stack.push(root);
     while let Some(expr) = stack.pop() {
@@ -2120,7 +2120,7 @@ pub(crate) fn expr_contains_raise(root: &Expr) -> bool {
     false
 }
 
-pub(crate) fn expr_calls_function(root: &Expr) -> bool {
+pub fn expr_calls_function(root: &Expr) -> bool {
     let mut stack: SmallVec<[&Expr; 32]> = SmallVec::new();
     stack.push(root);
     while let Some(expr) = stack.pop() {
@@ -2141,7 +2141,7 @@ pub(crate) fn expr_calls_function(root: &Expr) -> bool {
     false
 }
 
-pub(crate) fn expr_and_folds_to_zero(root: &Expr) -> bool {
+pub fn expr_and_folds_to_zero(root: &Expr) -> bool {
     enum Step<'a> {
         Visit(&'a Expr),
         Combine(&'a Expr),
@@ -2191,7 +2191,7 @@ pub(crate) fn expr_and_folds_to_zero(root: &Expr) -> bool {
     results.pop().unwrap_or(false)
 }
 
-pub(crate) fn expr_contains_subquery(root: &Expr) -> bool {
+pub fn expr_contains_subquery(root: &Expr) -> bool {
     let mut stack: SmallVec<[&Expr; 32]> = SmallVec::new();
     stack.push(root);
     while let Some(expr) = stack.pop() {
@@ -2235,7 +2235,7 @@ pub(crate) fn expr_contains_subquery(root: &Expr) -> bool {
     false
 }
 
-pub(crate) fn expr_simplified_and_or(root: &Expr) -> &Expr {
+pub fn expr_simplified_and_or(root: &Expr) -> &Expr {
     enum Step<'a> {
         Visit(&'a Expr),
         Combine(&'a Expr),
@@ -2287,7 +2287,7 @@ pub(crate) fn expr_simplified_and_or(root: &Expr) -> &Expr {
     results.pop().unwrap_or(root)
 }
 
-pub(crate) fn expr_codes_raise(root: &Expr) -> bool {
+pub fn expr_codes_raise(root: &Expr) -> bool {
     if !expr_contains_raise(root) {
         return false;
     }

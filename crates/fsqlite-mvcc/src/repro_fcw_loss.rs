@@ -1,7 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use crate::write_coordinator::{WriteCoordinator, CoordinatorMode, CompatCommitRequest, CompatCommitResponse, CommitWriteSet};
-    use fsqlite_types::{TxnToken, TxnId, TxnEpoch, CommitSeq, PageNumber, PageData, Snapshot};
+    use crate::write_coordinator::{
+        CommitWriteSet, CompatCommitRequest, CompatCommitResponse, CoordinatorMode,
+        WriteCoordinator,
+    };
+    use fsqlite_types::{CommitSeq, PageData, PageNumber, Snapshot, TxnEpoch, TxnId, TxnToken};
     use std::collections::{HashMap, HashSet};
 
     fn test_token(id: u64) -> TxnToken {
@@ -49,7 +52,10 @@ mod tests {
             wal_fec_r: 0,
         };
         let resp1 = coord1.compat_commit(&req1);
-        let CompatCommitResponse::Ok { commit_seq: seq1, .. } = resp1 else {
+        let CompatCommitResponse::Ok {
+            commit_seq: seq1, ..
+        } = resp1
+        else {
             panic!("T1 failed to commit");
         };
         assert_eq!(seq1.get(), 1);
@@ -75,7 +81,7 @@ mod tests {
         };
 
         let resp2 = coord2.compat_commit(&req2);
-        
+
         // This assertion will FAIL if the bug exists.
         // T2 will succeed because coord2 doesn't know about T1.
         if let CompatCommitResponse::Ok { .. } = resp2 {

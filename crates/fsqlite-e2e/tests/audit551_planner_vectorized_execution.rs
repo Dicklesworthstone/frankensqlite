@@ -337,9 +337,11 @@ fn acceptance_1_joins_ctes_windows_aggregates_insert_select_route_disable_and_re
         assert_rows_approx_equal("insert_select_vs_sqlite", &log_fsql, &log_rsql);
 
         // 1f. Memory-image consistency across writes, DDL schema changes, and full reopen!
-        fsql.execute("UPDATE emp SET salary = salary + 5000 WHERE dept_id = 1 AND salary IS NOT NULL")
-            .await
-            .expect("update emp");
+        fsql.execute(
+            "UPDATE emp SET salary = salary + 5000 WHERE dept_id = 1 AND salary IS NOT NULL",
+        )
+        .await
+        .expect("update emp");
         rsql.execute(
             "UPDATE emp SET salary = salary + 5000 WHERE dept_id = 1 AND salary IS NOT NULL",
             [],
@@ -369,9 +371,7 @@ fn acceptance_1_joins_ctes_windows_aggregates_insert_select_route_disable_and_re
         let post_ddl_sql = "SELECT d.name, d.tier, COUNT(*), SUM(e.salary) \
                             FROM emp e LEFT JOIN dept d ON e.dept_id = d.id \
                             GROUP BY d.name, d.tier ORDER BY d.name ASC NULLS FIRST";
-        let before_reopen = rows_to_vecs(
-            fsql.query(post_ddl_sql).await.expect("post ddl query"),
-        );
+        let before_reopen = rows_to_vecs(fsql.query(post_ddl_sql).await.expect("post ddl query"));
         let expected_post_ddl = rusqlite_query(&rsql, post_ddl_sql);
         assert_rows_approx_equal(
             "post_write_ddl_before_reopen",

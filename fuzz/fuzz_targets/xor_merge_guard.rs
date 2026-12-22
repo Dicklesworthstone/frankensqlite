@@ -92,13 +92,8 @@ fuzz_target!(|input: FuzzInput| {
     // For all structured page kinds: merge must fail with RawXorForbidden or
     // LabUnsafeRejectedInRelease — never succeed.
     for &kind in &STRUCTURED_KINDS {
-        let result = attempt_raw_xor_merge(
-            &input.base,
-            &input.delta_a,
-            &input.delta_b,
-            kind,
-            policy,
-        );
+        let result =
+            attempt_raw_xor_merge(&input.base, &input.delta_a, &input.delta_b, kind, policy);
         assert!(
             result.is_err(),
             "raw XOR merge must fail for structured page kind {kind:?} policy {policy:?}"

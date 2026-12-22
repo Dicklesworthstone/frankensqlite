@@ -4,8 +4,8 @@
 use super::validation::read_checkpoint_frame_headers;
 
 fn checkpoint_integrity_wal_bytes(wal: &WalFile<impl VfsFile>, cx: &Cx) -> Vec<u8> {
-    let len = usize::try_from(wal.file().file_size(cx).expect("WAL size"))
-        .expect("test WAL fits usize");
+    let len =
+        usize::try_from(wal.file().file_size(cx).expect("WAL size")).expect("test WAL fits usize");
     let mut bytes = vec![0; len];
     assert_eq!(wal.file().read(cx, &mut bytes, 0).expect("read WAL"), len);
     bytes
@@ -15,7 +15,10 @@ fn checkpoint_integrity_flip(wal: &WalFile<impl VfsFile>, cx: &Cx, frame: usize,
     let offset = u64::try_from(crate::checksum::WAL_HEADER_SIZE + frame * wal.frame_size() + byte)
         .expect("test offset fits u64");
     let mut value = [0];
-    assert_eq!(wal.file().read(cx, &mut value, offset).expect("read byte"), 1);
+    assert_eq!(
+        wal.file().read(cx, &mut value, offset).expect("read byte"),
+        1
+    );
     value[0] ^= 0x80;
     wal.file().write(cx, &value, offset).expect("corrupt byte");
 }
@@ -41,8 +44,9 @@ fn checkpoint_integrity_rejects_corruption_before_any_database_write() {
         for byte in [0, 4, 8, 16, crate::checksum::WAL_FRAME_HEADER_SIZE + 123] {
             let cx = test_cx();
             let vfs = MemoryVfs::new();
-            let mut wal = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
-                .expect("create WAL");
+            let mut wal =
+                WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+                    .expect("create WAL");
             populate_wal(&mut wal, &cx, 3);
             let good = checkpoint_integrity_wal_bytes(&wal, &cx);
             // Corrupt after append, while cached WalFile metadata stays valid.
@@ -57,7 +61,10 @@ fn checkpoint_integrity_rejects_corruption_before_any_database_write() {
             };
             let error = execute_checkpoint(&cx, &mut wal, mode, state, &mut target)
                 .expect_err("corrupt WAL must not become a checkpoint baseline");
-            assert!(matches!(error, FrankenError::WalCorrupt { .. }), "{error:?}");
+            assert!(
+                matches!(error, FrankenError::WalCorrupt { .. }),
+                "{error:?}"
+            );
             checkpoint_integrity_assert_no_effects(&target);
             assert_eq!(wal.frame_count(), 3);
             assert_eq!(*wal.header(), header);
@@ -130,7 +137,10 @@ fn checkpoint_integrity_rejects_short_final_payload_before_writing_earlier_pages
     .expect_err("preflight must include the final payload");
     assert!(matches!(error, FrankenError::WalCorrupt { .. }));
     checkpoint_integrity_assert_no_effects(&target);
-    assert_eq!(wal.file().file_size(&cx).expect("unchanged WAL length"), len - 1);
+    assert_eq!(
+        wal.file().file_size(&cx).expect("unchanged WAL length"),
+        len - 1
+    );
 }
 
 #[test]
@@ -148,8 +158,8 @@ fn checkpoint_integrity_verified_windows_cover_page_sizes_and_read_boundaries() 
                 .expect("append committed page");
         }
         for start in [0, 1, count - 1] {
-            let headers = read_checkpoint_frame_headers(&wal, &cx, start, count)
-                .expect("verified window");
+            let headers =
+                read_checkpoint_frame_headers(&wal, &cx, start, count).expect("verified window");
             assert_eq!(headers.len(), count - start);
             assert_eq!(
                 headers[0].0.page_number,
@@ -232,7 +242,11 @@ fn checkpoint_integrity_db_page(target: &ReadbackTarget, cx: &Cx, page: u32) -> 
     let mut bytes = vec![0; usize::try_from(PAGE_SIZE).expect("page size")];
     let offset = u64::from(page - 1) * u64::from(PAGE_SIZE);
     assert_eq!(
-        target.file.read(cx, &mut bytes, offset).wait().expect("read page"),
+        target
+            .file
+            .read(cx, &mut bytes, offset)
+            .wait()
+            .expect("read page"),
         bytes.len()
     );
     bytes
@@ -294,7 +308,11 @@ fn checkpoint_integrity_wal_of(
     let mut wal = WalFile::create(cx, open_wal_file(vfs, cx), PAGE_SIZE, 0, test_salts())
         .expect("create WAL");
     for (frame, &page) in pages.iter().enumerate() {
-        let commit = if frame + 1 == pages.len() { pages.len() } else { 0 };
+        let commit = if frame + 1 == pages.len() {
+            pages.len()
+        } else {
+            0
+        };
         wal.append_frame(
             cx,
             page,
@@ -351,7 +369,10 @@ fn checkpoint_integrity_copy_pass_is_bound_to_validated_source_bytes() {
             "read_back={read_back}: page 2 must hold the validated bytes"
         );
         if read_back {
-            assert!(result.is_err(), "the read-back must refuse a changed source");
+            assert!(
+                result.is_err(),
+                "the read-back must refuse a changed source"
+            );
             assert!(target.inner.published_prefixes.is_empty());
             assert!(target.inner.truncate_to.is_some());
             assert_eq!(wal.frame_count(), 2);
@@ -415,7 +436,10 @@ fn checkpoint_integrity_never_writes_a_source_changed_after_its_run_was_read() {
             "read_back={read_back}: page 3 must hold the validated bytes"
         );
         if read_back {
-            assert!(result.is_err(), "the read-back must refuse a changed source");
+            assert!(
+                result.is_err(),
+                "the read-back must refuse a changed source"
+            );
             assert!(target.inner.published_prefixes.is_empty());
             assert_eq!(wal.frame_count(), 3);
         } else {
@@ -435,8 +459,9 @@ fn checkpoint_integrity_refuses_uncommitted_suffix_without_consuming_retry() {
         for first_committed in [false, true] {
             let cx = test_cx();
             let vfs = MemoryVfs::new();
-            let mut wal = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
-                .expect("create WAL");
+            let mut wal =
+                WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+                    .expect("create WAL");
             let first_size = if first_committed { 1 } else { 0 };
             wal.append_frame(&cx, 1, &sample_page(1), first_size)
                 .expect("first frame");

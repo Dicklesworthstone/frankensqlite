@@ -915,7 +915,7 @@ fn jain_index(counts: &[u64]) -> f64 {
     if sum_sq == 0.0 {
         0.0
     } else {
-        (sum * sum) / (n * sum_sq)
+        sum.powi(2) / (n * sum_sq)
     }
 }
 
@@ -949,7 +949,8 @@ fn run_instrumented_fsqlite_fairness(
 
     let n_threads = 4u64;
     let stop = Arc::new(AtomicBool::new(false));
-    let barrier = use_start_barrier.then(|| Arc::new(std::sync::Barrier::new(n_threads as usize + 1)));
+    let barrier =
+        use_start_barrier.then(|| Arc::new(std::sync::Barrier::new(n_threads as usize + 1)));
 
     let contender_stop = Arc::new(AtomicBool::new(false));
     let contenders: Vec<_> = (0..cpu_contenders)
@@ -1005,8 +1006,12 @@ fn run_instrumented_fsqlite_fairness(
                                             Err(err) => {
                                                 conflicted = true;
                                                 match classify_fsqlite_err(&err) {
-                                                    "busy" | "busy_recovery" => stats.commit_busy += 1,
-                                                    "busy_snapshot" => stats.commit_busy_snapshot += 1,
+                                                    "busy" | "busy_recovery" => {
+                                                        stats.commit_busy += 1;
+                                                    }
+                                                    "busy_snapshot" => {
+                                                        stats.commit_busy_snapshot += 1;
+                                                    }
                                                     _ => stats.commit_other += 1,
                                                 }
                                                 let _ = conn.execute("ROLLBACK").await;
@@ -1039,7 +1044,9 @@ fn run_instrumented_fsqlite_fairness(
                             consecutive_conflicts = consecutive_conflicts.saturating_add(1).min(5);
                             let base_us = 50u64 << consecutive_conflicts;
                             let jitter_us = ((tid.wrapping_mul(31) ^ seq) % 97) + 1;
-                            std::thread::sleep(Duration::from_micros((base_us + jitter_us).min(2_000)));
+                            std::thread::sleep(Duration::from_micros(
+                                (base_us + jitter_us).min(2_000),
+                            ));
                         }
                         seq += 1;
                     }
@@ -1077,7 +1084,11 @@ fn run_instrumented_fsqlite_fairness(
             .query("PRAGMA integrity_check")
             .await
             .expect("integrity_check");
-        assert_eq!(integrity_rows.len(), 1, "{label}: expected 1 integrity_check row");
+        assert_eq!(
+            integrity_rows.len(),
+            1,
+            "{label}: expected 1 integrity_check row"
+        );
         assert_eq!(
             integrity_rows[0].get(0),
             Some(&SqliteValue::Text("ok".into())),
@@ -1115,7 +1126,10 @@ fn run_instrumented_fsqlite_fairness(
         "GH469[{label}]: window={:?} barrier={use_start_barrier} backoff={backoff_on_conflict} contenders={cpu_contenders} commits={:?} total={total} jain={jain:.4} startup_us={:?}",
         duration,
         counts,
-        telemetry.iter().map(|t| t.startup_open_us).collect::<Vec<_>>()
+        telemetry
+            .iter()
+            .map(|t| t.startup_open_us)
+            .collect::<Vec<_>>()
     );
     for t in &telemetry {
         eprintln!(
@@ -1241,7 +1255,10 @@ fn run_comparable_stock_sqlite_fairness(
     let integrity: String = verify
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .expect("sqlite integrity_check");
-    assert_eq!(integrity, "ok", "{label}: stock sqlite integrity_check failed");
+    assert_eq!(
+        integrity, "ok",
+        "{label}: stock sqlite integrity_check failed"
+    );
     let actual_total: i64 = verify
         .query_row("SELECT COUNT(*) FROM fair", [], |r| r.get(0))
         .expect("sqlite count");
@@ -1267,20 +1284,35 @@ fn run_comparable_stock_sqlite_fairness(
 #[test]
 fn c2_gh469_instrumented_fairness_startup_errors_persisted_and_sqlite_comparison() {
     // 1. Unbarriered hot-retry (2s) mirroring C2 with full startup/error/reopen telemetry
-    let (unbarriered_2s, _jain_u2) =
-        run_instrumented_fsqlite_fairness("fsqlite_unbarriered_2s", Duration::from_secs(2), false, false, 0);
+    let (unbarriered_2s, _jain_u2) = run_instrumented_fsqlite_fairness(
+        "fsqlite_unbarriered_2s",
+        Duration::from_secs(2),
+        false,
+        false,
+        0,
+    );
     assert!(
         unbarriered_2s.iter().map(|t| t.committed).sum::<u64>() > 0,
         "unbarriered 2s must commit rows and pass persisted integrity checks"
     );
 
     // 2. Barrier-synchronized hot-retry (2s & 5s)
-    let (barrier_2s, _jain_b2) =
-        run_instrumented_fsqlite_fairness("fsqlite_barrier_hot_2s", Duration::from_secs(2), true, false, 0);
+    let (barrier_2s, _jain_b2) = run_instrumented_fsqlite_fairness(
+        "fsqlite_barrier_hot_2s",
+        Duration::from_secs(2),
+        true,
+        false,
+        0,
+    );
     assert!(barrier_2s.iter().map(|t| t.committed).sum::<u64>() > 0);
 
-    let (barrier_5s, _jain_b5) =
-        run_instrumented_fsqlite_fairness("fsqlite_barrier_hot_5s", Duration::from_secs(5), true, false, 0);
+    let (barrier_5s, _jain_b5) = run_instrumented_fsqlite_fairness(
+        "fsqlite_barrier_hot_5s",
+        Duration::from_secs(5),
+        true,
+        false,
+        0,
+    );
     assert!(
         barrier_5s.iter().all(|t| t.committed > 0),
         "all 4 writers must make non-zero progress over 5s barriered hot-retry: {:?}",
@@ -1288,8 +1320,13 @@ fn c2_gh469_instrumented_fairness_startup_errors_persisted_and_sqlite_comparison
     );
 
     // 3. Barrier-synchronized with bounded conflict backoff (5s)
-    let (backoff_5s, jain_backoff_5s) =
-        run_instrumented_fsqlite_fairness("fsqlite_barrier_backoff_5s", Duration::from_secs(5), true, true, 0);
+    let (backoff_5s, jain_backoff_5s) = run_instrumented_fsqlite_fairness(
+        "fsqlite_barrier_backoff_5s",
+        Duration::from_secs(5),
+        true,
+        true,
+        0,
+    );
     assert!(
         backoff_5s.iter().all(|t| t.committed > 0),
         "all 4 writers must commit under 5s bounded backoff"
@@ -1300,20 +1337,31 @@ fn c2_gh469_instrumented_fairness_startup_errors_persisted_and_sqlite_comparison
     );
 
     // 4. Comparable same-invocation stock SQLite baselines (2s hot + 5s backoff)
-    let (sqlite_hot_2s, _sq_jain_2s, _) =
-        run_comparable_stock_sqlite_fairness("sqlite_barrier_hot_2s", Duration::from_secs(2), false);
+    let (sqlite_hot_2s, _sq_jain_2s, _) = run_comparable_stock_sqlite_fairness(
+        "sqlite_barrier_hot_2s",
+        Duration::from_secs(2),
+        false,
+    );
     assert!(sqlite_hot_2s.iter().sum::<u64>() > 0);
 
-    let (sqlite_backoff_5s, _sq_jain_5s, _) =
-        run_comparable_stock_sqlite_fairness("sqlite_barrier_backoff_5s", Duration::from_secs(5), true);
+    let (sqlite_backoff_5s, _sq_jain_5s, _) = run_comparable_stock_sqlite_fairness(
+        "sqlite_barrier_backoff_5s",
+        Duration::from_secs(5),
+        true,
+    );
     assert!(sqlite_backoff_5s.iter().all(|&c| c > 0));
 }
 
 #[test]
 fn c2_gh469_contended_cpu_fairness_and_persisted_integrity() {
     // Compare isolated 5s vs 4-CPU-contender 5s with full persisted-state reopen verification
-    let (contended, jain_contended) =
-        run_instrumented_fsqlite_fairness("fsqlite_contended_5s", Duration::from_secs(5), true, true, 4);
+    let (contended, jain_contended) = run_instrumented_fsqlite_fairness(
+        "fsqlite_contended_5s",
+        Duration::from_secs(5),
+        true,
+        true,
+        4,
+    );
     assert!(
         contended.iter().all(|t| t.committed > 0),
         "all 4 writers must make progress under CPU contention: {:?}",

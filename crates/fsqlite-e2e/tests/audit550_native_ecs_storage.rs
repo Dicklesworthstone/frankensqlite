@@ -74,7 +74,11 @@ fn parse_symbol_stream(bytes: &[u8]) -> Vec<ParsedSymbolSpan> {
         });
         offset += wire_len;
     }
-    assert_eq!(offset, bytes.len(), "baseline symbol stream had unexpected tail");
+    assert_eq!(
+        offset,
+        bytes.len(),
+        "baseline symbol stream had unexpected tail"
+    );
     out
 }
 
@@ -253,8 +257,14 @@ fn acceptance_1_external_create_indexed_commit_and_fresh_process_reopen() {
         conn.execute("COMMIT").await.expect("commit");
 
         let info1 = conn.native_storage_info().unwrap();
-        assert!(info1.page_reads > 0, "expected native page reads: {info1:?}");
-        assert!(info1.page_writes > 0, "expected native page writes: {info1:?}");
+        assert!(
+            info1.page_reads > 0,
+            "expected native page reads: {info1:?}"
+        );
+        assert!(
+            info1.page_writes > 0,
+            "expected native page writes: {info1:?}"
+        );
         assert!(
             info1.page_allocations > 0,
             "expected native page allocations: {info1:?}"
@@ -286,8 +296,20 @@ fn acceptance_1_external_create_indexed_commit_and_fresh_process_reopen() {
     let manifest_bytes = fs::read(&db_path).expect("read manifest");
     assert_eq!(manifest_bytes.len(), NATIVE_ECS_MANIFEST_SIZE);
     assert_eq!(&manifest_bytes[..16], &NATIVE_ECS_MANIFEST_MAGIC);
-    assert!(native_symbol_stream_path(&db_path).metadata().unwrap().len() > 0);
-    assert!(native_marker_stream_path(&db_path).metadata().unwrap().len() > 0);
+    assert!(
+        native_symbol_stream_path(&db_path)
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert!(
+        native_marker_stream_path(&db_path)
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
     assert_no_compat_sidecars(&db_path);
 
     // Spawn a genuinely fresh child process to reopen, query via index, and append.
@@ -363,9 +385,12 @@ fn acceptance_2_cut_writes_at_data_repair_commit_boundaries_and_exceed_repair_bu
 
     // Phase 2: commit C2 on top of C1.
     block_on(async {
-        let conn = Connection::open_native(path_str(&base_db), opts.clone().with_create_if_missing(false))
-            .await
-            .expect("reopen for C2");
+        let conn = Connection::open_native(
+            path_str(&base_db),
+            opts.clone().with_create_if_missing(false),
+        )
+        .await
+        .expect("reopen for C2");
         conn.execute("BEGIN").await.unwrap();
         for i in 11..=30 {
             conn.execute(&format!(
@@ -380,7 +405,10 @@ fn acceptance_2_cut_writes_at_data_repair_commit_boundaries_and_exceed_repair_bu
     });
     let (_manifest_c2, symbols_c2, markers_c2) = snapshot_native_files(&base_db);
     assert!(symbols_c2.len() > symbols_c1.len());
-    assert_eq!(markers_c2.len(), markers_c1.len() + COMMIT_MARKER_RECORD_V1_SIZE);
+    assert_eq!(
+        markers_c2.len(),
+        markers_c1.len() + COMMIT_MARKER_RECORD_V1_SIZE
+    );
 
     let c2_spans = parse_symbol_stream(&symbols_c2[symbols_c1.len()..]);
     let first_c2_source = c2_spans
@@ -484,8 +512,16 @@ fn acceptance_2_cut_writes_at_data_repair_commit_boundaries_and_exceed_repair_bu
         .iter()
         .max_by_key(|(_, spans)| spans.len())
         .expect("C2 capsule object");
-    let capsule_sources: Vec<_> = capsule_spans.iter().filter(|s| !s.is_repair).copied().collect();
-    let capsule_repairs: Vec<_> = capsule_spans.iter().filter(|s| s.is_repair).copied().collect();
+    let capsule_sources: Vec<_> = capsule_spans
+        .iter()
+        .filter(|s| !s.is_repair)
+        .copied()
+        .collect();
+    let capsule_repairs: Vec<_> = capsule_spans
+        .iter()
+        .filter(|s| s.is_repair)
+        .copied()
+        .collect();
     assert!(
         !capsule_sources.is_empty() && !capsule_repairs.is_empty(),
         "C2 capsule must have both source ({}) and repair ({}) symbols",
@@ -557,7 +593,10 @@ fn acceptance_2_cut_writes_at_data_repair_commit_boundaries_and_exceed_repair_bu
     let mut unrepairable_symbols = symbols_c2.clone();
     // Corrupt ALL repair symbols + one source symbol of C2's capsule so fewer
     // than K intact symbols remain (strictly exceeding repair budget).
-    for span in capsule_repairs.iter().chain(std::iter::once(&capsule_sources[0])) {
+    for span in capsule_repairs
+        .iter()
+        .chain(std::iter::once(&capsule_sources[0]))
+    {
         let pos = symbols_c1.len() + span.offset + 51 + 11;
         unrepairable_symbols[pos] ^= 0xA5;
     }
@@ -646,7 +685,10 @@ fn acceptance_3_wrong_format_incompatible_options_and_missing_or_wrong_key_prese
             .await
             .expect("reopen ordinary SQLite database");
         let rows = conn.query("SELECT v FROM t WHERE k = 1").await.unwrap();
-        assert_eq!(rows[0].values()[0], SqliteValue::Text("compat-preserved".into()));
+        assert_eq!(
+            rows[0].values()[0],
+            SqliteValue::Text("compat-preserved".into())
+        );
         conn.close().await.unwrap();
     });
 

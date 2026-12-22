@@ -546,9 +546,7 @@ impl<S: VfsFile, M: VfsFile> NativeDurabilityLog<S, M> {
                     object_id: object_id.to_string(),
                     surviving_symbols: 0,
                     required_symbols: 1,
-                    detail: format!(
-                        "all {erased} stored symbol envelopes failed integrity checks"
-                    ),
+                    detail: format!("all {erased} stored symbol envelopes failed integrity checks"),
                 });
             }
             return Err(corrupt("missing native object"));

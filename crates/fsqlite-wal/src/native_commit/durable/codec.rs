@@ -65,10 +65,7 @@ impl RaptorQNativeCodec {
     /// # Errors
     /// Returns [`FrankenError::OutOfRange`] if `repair_overhead` is not finite
     /// or outside `[1.0, 4.0]`.
-    pub fn with_repair_overhead(
-        epoch_key: Option<[u8; 32]>,
-        repair_overhead: f64,
-    ) -> Result<Self> {
+    pub fn with_repair_overhead(epoch_key: Option<[u8; 32]>, repair_overhead: f64) -> Result<Self> {
         if !repair_overhead.is_finite() || !(1.0..=4.0).contains(&repair_overhead) {
             return Err(FrankenError::OutOfRange {
                 what: "native RaptorQ repair_overhead".to_owned(),
@@ -227,8 +224,8 @@ impl NativeObjectCodec for RaptorQNativeCodec {
                 .checked_sub(offset)
                 .ok_or_else(|| corrupt("native RaptorQ block offset overflow"))?
                 .min(65_536);
-            let k_required =
-                usize::try_from(bytes.div_ceil(u64::from(SYMBOL_BYTES))).map_err(|_| FrankenError::TooBig)?;
+            let k_required = usize::try_from(bytes.div_ceil(u64::from(SYMBOL_BYTES)))
+                .map_err(|_| FrankenError::TooBig)?;
             let surviving = block_counts.get(&block).copied().unwrap_or(0);
             if surviving < k_required {
                 return Err(FrankenError::RepairBudgetExceeded {

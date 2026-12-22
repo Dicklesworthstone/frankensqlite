@@ -456,6 +456,7 @@ pub enum FcwResult {
 ///
 /// A `ConcurrentHandle` tracks the write set, page locks, snapshot, and SSI
 /// state for a single `BEGIN CONCURRENT` transaction.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 pub struct ConcurrentHandle {
     /// Read snapshot established at `BEGIN CONCURRENT` time.
@@ -1354,7 +1355,8 @@ impl ConcurrentHandle {
             return;
         }
         if let Some(witnesses) = self.write_index.get_mut(&leaf_page) {
-            witnesses.retain(|existing| !matches!(existing, WitnessKey::Page(p) if *p == leaf_page));
+            witnesses
+                .retain(|existing| !matches!(existing, WitnessKey::Page(p) if *p == leaf_page));
             if witnesses.is_empty() {
                 self.write_index.remove(&leaf_page);
             }

@@ -399,7 +399,7 @@ fn ucr42_facade_and_core_bounded_nesting_limits_and_recovery() {
                     && c_after.values() == [SqliteValue::Integer(42)];
                 report.record(
                     "scalar_above_limit_1000_and_recovery",
-                    "ExpressionTooDeep{max:1000} + post-error SELECT 41+1 = 42".to_owned(),
+                    "ExpressionTooDeep(max 1000) + post-error SELECT 41+1 = 42".to_owned(),
                     format!("facade={f_err:?}, core={c_err:?}, recovered={recovered}"),
                     ok && recovered,
                 );
@@ -541,7 +541,7 @@ fn ucr42_facade_and_core_bounded_nesting_limits_and_recovery() {
                     && recovered;
                 report.record(
                     "flat_cte_chain_below_at_above_999",
-                    "50==stock, 998->1, 999->1, 1000->ViewNestingTooDeep{max:999}".to_owned(),
+                    "50==stock, 998->1, 999->1, 1000->ViewNestingTooDeep(max 999)".to_owned(),
                     format!(
                         "50={actual_50:?}, 998={:?}, 999={:?}, 1000={err1000:?}, recovered={recovered}",
                         v998.values(),
@@ -609,7 +609,7 @@ fn ucr42_facade_and_core_bounded_nesting_limits_and_recovery() {
                     && recovered;
                 report.record(
                     "view_chain_below_at_above_999",
-                    "v50==stock, v998->1, v999->1, v1000->ViewNestingTooDeep{max:999}".to_owned(),
+                    "v50==stock, v998->1, v999->1, v1000->ViewNestingTooDeep(max 999)".to_owned(),
                     format!(
                         "v50={f_50:?}, v998={:?}, v999={:?}, v1000={f_1000:?}, recovered={recovered}",
                         f_998.values(),

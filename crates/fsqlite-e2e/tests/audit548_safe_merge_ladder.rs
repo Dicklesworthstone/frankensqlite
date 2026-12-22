@@ -71,7 +71,7 @@ async fn query_kv_rows(conn: &Connection, table: &str) -> BTreeMap<i64, String> 
             };
             let v = match &row.values()[1] {
                 SqliteValue::Text(s) => s.to_string(),
-                ref other => panic!("expected text v, got {other:?}"),
+                other => panic!("expected text v, got {other:?}"),
             };
             (id, v)
         })
@@ -398,7 +398,10 @@ fn acceptance_1_disjoint_same_leaf_merges_survives_reopen_and_matches_serial() {
             off_stats.aborts_policy_off >= 1,
             "OFF refusal must be recorded in stats: {off_stats:?}"
         );
-        let off_pragma = off_b.query("PRAGMA fsqlite.write_merge_stats;").await.unwrap();
+        let off_pragma = off_b
+            .query("PRAGMA fsqlite.write_merge_stats;")
+            .await
+            .unwrap();
         assert_eq!(off_pragma[0].values()[0], SqliteValue::Text("OFF".into()));
         assert_eq!(
             off_pragma[0].values()[1],
@@ -432,8 +435,14 @@ fn acceptance_2_adverse_races_and_faulty_merge_detection() {
         let sb = open_wal_concurrent(&skew_db, "SAFE").await;
         sa.execute("BEGIN CONCURRENT;").await.unwrap();
         sb.execute("BEGIN CONCURRENT;").await.unwrap();
-        let _ = sa.query("SELECT bal FROM acct WHERE id = 2;").await.unwrap();
-        let _ = sb.query("SELECT bal FROM acct WHERE id = 1;").await.unwrap();
+        let _ = sa
+            .query("SELECT bal FROM acct WHERE id = 2;")
+            .await
+            .unwrap();
+        let _ = sb
+            .query("SELECT bal FROM acct WHERE id = 1;")
+            .await
+            .unwrap();
         sa.execute("UPDATE acct SET bal = 0 WHERE id = 1;")
             .await
             .unwrap();
@@ -564,11 +573,9 @@ fn acceptance_2_adverse_races_and_faulty_merge_detection() {
                 .unwrap();
             assert_eq!(integrity, "ok");
             let dup_count: i64 = stock
-                .query_row(
-                    "SELECT COUNT(*) FROM uniq_t WHERE code = 'DUP';",
-                    [],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT COUNT(*) FROM uniq_t WHERE code = 'DUP';", [], |r| {
+                    r.get(0)
+                })
                 .unwrap();
             assert_eq!(dup_count, 1, "unique index must retain exactly one DUP row");
         }
@@ -944,11 +951,8 @@ fn run_same_leaf_corpus(db_path: &Path, mode: &str) -> CorpusRunSummary {
     });
 
     let start_barrier = Arc::new(Barrier::new(THREADS));
-    let round_barriers: Arc<Vec<Barrier>> = Arc::new(
-        (0..ROUNDS)
-            .map(|_| Barrier::new(THREADS))
-            .collect(),
-    );
+    let round_barriers: Arc<Vec<Barrier>> =
+        Arc::new((0..ROUNDS).map(|_| Barrier::new(THREADS)).collect());
     let agg = Arc::new(Mutex::new(CorpusRunSummary {
         mode: mode.to_owned(),
         ..CorpusRunSummary::default()
@@ -1035,11 +1039,9 @@ fn run_same_leaf_corpus(db_path: &Path, mode: &str) -> CorpusRunSummary {
     for tid in 0..THREADS {
         let row_id = (tid as i64) + 1;
         let cnt: i64 = stock
-            .query_row(
-                "SELECT cnt FROM corpus_kv WHERE id = ?1;",
-                [row_id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT cnt FROM corpus_kv WHERE id = ?1;", [row_id], |r| {
+                r.get(0)
+            })
             .unwrap();
         let expected = i64::try_from(ROUNDS).unwrap();
         if cnt != expected {
@@ -1093,7 +1095,10 @@ fn acceptance_3_concurrent_writer_corpus_safe_vs_off() {
 
     assert_eq!(safe_summary.committed_txns, 100);
     assert_eq!(off_summary.committed_txns, 100);
-    assert_eq!(safe_summary.lost_updates, 0, "SAFE must have 0 lost updates");
+    assert_eq!(
+        safe_summary.lost_updates, 0,
+        "SAFE must have 0 lost updates"
+    );
     assert_eq!(off_summary.lost_updates, 0, "OFF must have 0 lost updates");
     assert!(
         safe_summary.stats.structured_merges > 0,
