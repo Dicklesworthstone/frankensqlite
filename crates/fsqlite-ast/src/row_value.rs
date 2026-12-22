@@ -96,7 +96,19 @@ pub fn check_statement_row_values(statement: &Statement) -> Result<bool, RowValu
 /// ...)`), so a caller numbers anonymous and named placeholders first: a
 /// repeated `?` would otherwise take a new number.
 pub fn lower_row_values_in_statement(statement: &mut Statement) {
-    lower_statement(statement);
+    lower_statement(statement, Lowering::Comparisons);
+}
+
+/// Split each WHERE and ON term of `statement` that compares nested row values
+/// into its element terms, as stock's WHERE analysis does, for a statement
+/// [`check_statement_row_values`] accepted. Every other comparison stays.
+///
+/// In `((SELECT x, y FROM s), 1) = ((a, n), 1)` the subquery is a row value
+/// only once the term is split: `(SELECT x, y FROM s) = (a, n) AND 1 = 1`. The
+/// connection runs a row-value subquery operand before it lowers the
+/// comparisons, and would size this one as a single value.
+pub fn split_nested_row_value_terms(statement: &mut Statement) {
+    lower_statement(statement, Lowering::NestedTerms);
 }
 
 /// Check `expr`, which stands where one value is expected, and rewrite its
@@ -108,7 +120,7 @@ pub fn lower_row_values_in_statement(statement: &mut Statement) {
 /// is left unchanged then.
 pub fn check_and_lower_row_values_in_expr(expr: &mut Expr) -> Result<(), RowValueMisused> {
     if check_scalar(expr)? {
-        lower_expr(expr);
+        lower_expr(expr, Lowering::Comparisons);
     }
     Ok(())
 }
@@ -133,12 +145,12 @@ pub fn check_and_lower_unexpanded_row_values_in_expr(
 /// Rewrite every row-value comparison of `expr` without checking for misuse:
 /// a comparison of operands whose sizes differ is left as it is.
 pub fn lower_row_values_in_expr(expr: &mut Expr) {
-    lower_expr(expr);
+    lower_expr(expr, Lowering::Comparisons);
 }
 
 /// [`lower_row_values_in_expr`] over every expression of `select`.
 pub fn lower_row_values_in_select(select: &mut SelectStatement) {
-    lower_select(select);
+    lower_select(select, Lowering::Comparisons);
 }
 
 const fn is_comparison(op: BinaryOp) -> bool {
@@ -1206,29 +1218,84 @@ fn lowered_node(expr: &Expr) -> Option<Expr> {
     }
 }
 
+/// What a walk over a statement rewrites.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lowering {
+    /// Every row-value comparison.
+    Comparisons,
+    /// Only the WHERE and ON terms [`split_nested_terms`] splits.
+    NestedTerms,
+}
+
+/// Split each top-level AND conjunct of `expr`, a WHERE or ON clause, that
+/// compares two row values holding a row value or a subquery of several
+/// columns, and again each element term that does (see [`check_where`]).
+fn split_nested_terms(expr: &mut Expr) {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => {
+            split_nested_terms(left);
+            split_nested_terms(right);
+        }
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOp::Eq | BinaryOp::Is),
+            right,
+            span,
+        } => {
+            if let (Expr::RowValue(lefts, _), Expr::RowValue(rights, _)) = (&**left, &**right)
+                && lefts.len() == rights.len()
+                && lefts
+                    .iter()
+                    .chain(rights)
+                    .any(|item| vector_size(item) != Some(1))
+                && let Some(mut terms) = expand_comparison(lefts, *op, rights, *span)
+            {
+                split_nested_terms(&mut terms);
+                *expr = terms;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rewrite a WHERE or ON clause in place.
+fn lower_where(expr: &mut Expr, how: Lowering) {
+    if how == Lowering::NestedTerms {
+        split_nested_terms(expr);
+    }
+    lower_expr(expr, how);
+}
+
 /// Rewrite `expr` in place: the node first, then everything below it,
 /// nested subqueries included.
-fn lower_expr(expr: &mut Expr) {
-    if let Some(lowered) = lowered_node(expr) {
+fn lower_expr(expr: &mut Expr, how: Lowering) {
+    if how == Lowering::Comparisons
+        && let Some(lowered) = lowered_node(expr)
+    {
         *expr = lowered;
     }
     match expr {
         Expr::BinaryOp { left, right, .. } => {
-            lower_expr(left);
-            lower_expr(right);
+            lower_expr(left, how);
+            lower_expr(right, how);
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            lower_expr(expr);
-            lower_expr(low);
-            lower_expr(high);
+            lower_expr(expr, how);
+            lower_expr(low, how);
+            lower_expr(high, how);
         }
         Expr::In { expr, set, .. } => {
-            lower_expr(expr);
+            lower_expr(expr, how);
             match set {
-                InSet::List(items) => items.iter_mut().for_each(lower_expr),
-                InSet::Subquery(select) => lower_select(select),
+                InSet::List(items) => lower_exprs(items, how),
+                InSet::Subquery(select) => lower_select(select, how),
                 InSet::Table(_) => {}
             }
         }
@@ -1239,35 +1306,35 @@ fn lower_expr(expr: &mut Expr) {
             ..
         } => {
             if let Some(operand) = operand {
-                lower_expr(operand);
+                lower_expr(operand, how);
             }
             for (when, then) in whens {
-                lower_expr(when);
-                lower_expr(then);
+                lower_expr(when, how);
+                lower_expr(then, how);
             }
             if let Some(else_expr) = else_expr {
-                lower_expr(else_expr);
+                lower_expr(else_expr, how);
             }
         }
         Expr::UnaryOp { expr, .. }
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => lower_expr(expr),
+        | Expr::Collate { expr, .. } => lower_expr(expr, how),
         Expr::Like {
             expr,
             pattern,
             escape,
             ..
         } => {
-            lower_expr(expr);
-            lower_expr(pattern);
+            lower_expr(expr, how);
+            lower_expr(pattern, how);
             if let Some(escape) = escape {
-                lower_expr(escape);
+                lower_expr(escape, how);
             }
         }
         Expr::JsonAccess { expr, path, .. } => {
-            lower_expr(expr);
-            lower_expr(path);
+            lower_expr(expr, how);
+            lower_expr(path, how);
         }
         Expr::FunctionCall {
             args,
@@ -1277,21 +1344,21 @@ fn lower_expr(expr: &mut Expr) {
             ..
         } => {
             if let FunctionArgs::List(args) = args {
-                args.iter_mut().for_each(lower_expr);
+                lower_exprs(args, how);
             }
-            lower_ordering(order_by);
+            lower_ordering(order_by, how);
             if let Some(filter) = filter {
-                lower_expr(filter);
+                lower_expr(filter, how);
             }
             if let Some(window) = over {
-                lower_window(window);
+                lower_window(window, how);
             }
         }
-        Expr::RowValue(items, _) => items.iter_mut().for_each(lower_expr),
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => lower_select(subquery),
+        Expr::RowValue(items, _) => lower_exprs(items, how),
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => lower_select(subquery, how),
         Expr::Raise { message, .. } => {
             if let Some(message) = message {
-                lower_expr(message);
+                lower_expr(message, how);
             }
         }
         Expr::Literal(..)
@@ -1301,67 +1368,73 @@ fn lower_expr(expr: &mut Expr) {
     }
 }
 
-fn lower_ordering(terms: &mut [OrderingTerm]) {
-    for term in terms {
-        lower_expr(&mut term.expr);
+fn lower_exprs(exprs: &mut [Expr], how: Lowering) {
+    for expr in exprs {
+        lower_expr(expr, how);
     }
 }
 
-fn lower_limit(limit: Option<&mut LimitClause>) {
+fn lower_ordering(terms: &mut [OrderingTerm], how: Lowering) {
+    for term in terms {
+        lower_expr(&mut term.expr, how);
+    }
+}
+
+fn lower_limit(limit: Option<&mut LimitClause>, how: Lowering) {
     if let Some(limit) = limit {
-        lower_expr(&mut limit.limit);
+        lower_expr(&mut limit.limit, how);
         if let Some(offset) = &mut limit.offset {
-            lower_expr(offset);
+            lower_expr(offset, how);
         }
     }
 }
 
-fn lower_window(window: &mut WindowSpec) {
-    window.partition_by.iter_mut().for_each(lower_expr);
-    lower_ordering(&mut window.order_by);
+fn lower_window(window: &mut WindowSpec, how: Lowering) {
+    lower_exprs(&mut window.partition_by, how);
+    lower_ordering(&mut window.order_by, how);
     if let Some(frame) = &mut window.frame {
         for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
             if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = bound {
-                lower_expr(expr);
+                lower_expr(expr, how);
             }
         }
     }
 }
 
-fn lower_with(with: Option<&mut WithClause>) {
+fn lower_with(with: Option<&mut WithClause>, how: Lowering) {
     for cte in with.into_iter().flat_map(|with| &mut with.ctes) {
-        lower_select(&mut cte.query);
+        lower_select(&mut cte.query, how);
     }
 }
 
-fn lower_result_columns(columns: &mut [ResultColumn]) {
+fn lower_result_columns(columns: &mut [ResultColumn], how: Lowering) {
     for column in columns {
         if let ResultColumn::Expr { expr, .. } = column {
-            lower_expr(expr);
+            lower_expr(expr, how);
         }
     }
 }
 
-fn lower_source(source: &mut TableOrSubquery) {
+fn lower_source(source: &mut TableOrSubquery, how: Lowering) {
     match source {
         TableOrSubquery::Table { .. } => {}
-        TableOrSubquery::Subquery { query, .. } => lower_select(query),
-        TableOrSubquery::TableFunction { args, .. } => args.iter_mut().for_each(lower_expr),
-        TableOrSubquery::ParenJoin(from) => lower_from(from),
+        TableOrSubquery::Subquery { query, .. } => lower_select(query, how),
+        TableOrSubquery::TableFunction { args, .. } => lower_exprs(args, how),
+        TableOrSubquery::ParenJoin(from) => lower_from(from, how),
     }
 }
 
-fn lower_from(from: &mut FromClause) {
-    lower_source(&mut from.source);
+fn lower_from(from: &mut FromClause, how: Lowering) {
+    lower_source(&mut from.source, how);
     for join in &mut from.joins {
-        lower_source(&mut join.table);
+        lower_source(&mut join.table, how);
         if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
-            lower_expr(expr);
+            lower_where(expr, how);
         }
     }
 }
 
-fn lower_core(core: &mut SelectCore) {
+fn lower_core(core: &mut SelectCore, how: Lowering) {
     match core {
         SelectCore::Select {
             columns,
@@ -1372,64 +1445,66 @@ fn lower_core(core: &mut SelectCore) {
             windows,
             ..
         } => {
-            lower_result_columns(columns);
+            lower_result_columns(columns, how);
             if let Some(from) = from {
-                lower_from(from);
+                lower_from(from, how);
             }
             if let Some(expr) = where_clause {
-                lower_expr(expr);
+                lower_where(expr, how);
             }
-            group_by.iter_mut().for_each(lower_expr);
+            lower_exprs(group_by, how);
             if let Some(expr) = having {
-                lower_expr(expr);
+                lower_expr(expr, how);
             }
             for window in windows {
-                lower_window(&mut window.spec);
+                lower_window(&mut window.spec, how);
             }
         }
         SelectCore::Values(values) => {
             for row in values.iter_mut() {
-                row.iter_mut().for_each(lower_expr);
+                lower_exprs(row, how);
             }
         }
     }
 }
 
-fn lower_select(select: &mut SelectStatement) {
-    lower_with(select.with.as_mut());
-    lower_core(&mut select.body.select);
+fn lower_select(select: &mut SelectStatement, how: Lowering) {
+    lower_with(select.with.as_mut(), how);
+    lower_core(&mut select.body.select, how);
     for (_, core) in &mut select.body.compounds {
-        lower_core(core);
+        lower_core(core, how);
     }
-    lower_ordering(&mut select.order_by);
-    lower_limit(select.limit.as_mut());
+    lower_ordering(&mut select.order_by, how);
+    lower_limit(select.limit.as_mut(), how);
 }
 
-fn lower_assignments(assignments: &mut [Assignment]) {
+fn lower_assignments(assignments: &mut [Assignment], how: Lowering) {
     for assignment in assignments {
-        lower_expr(&mut assignment.value);
+        lower_expr(&mut assignment.value, how);
     }
 }
 
-fn lower_statement(statement: &mut Statement) {
+fn lower_statement(statement: &mut Statement, how: Lowering) {
     match statement {
-        Statement::Select(select) => lower_select(select),
+        Statement::Select(select) => lower_select(select, how),
         Statement::Insert(insert) => {
-            lower_with(insert.with.as_mut());
+            lower_with(insert.with.as_mut(), how);
             match &mut insert.source {
                 InsertSource::Values(rows) => {
-                    rows.iter_mut().flatten().for_each(lower_expr);
+                    for row in rows {
+                        lower_exprs(row, how);
+                    }
                 }
-                InsertSource::Select(select) => lower_select(select),
+                InsertSource::Select(select) => lower_select(select, how),
                 InsertSource::DefaultValues => {}
             }
             for upsert in &mut insert.upsert {
                 if let Some(target) = &mut upsert.target {
                     for column in &mut target.columns {
-                        lower_expr(&mut column.expr);
+                        lower_expr(&mut column.expr, how);
                     }
                     if let Some(expr) = &mut target.where_clause {
-                        lower_expr(expr);
+                        lower_expr(expr, how);
                     }
                 }
                 if let UpsertAction::Update {
@@ -1437,37 +1512,37 @@ fn lower_statement(statement: &mut Statement) {
                     where_clause,
                 } = &mut upsert.action
                 {
-                    lower_assignments(assignments);
+                    lower_assignments(assignments, how);
                     if let Some(expr) = where_clause {
-                        lower_expr(expr);
+                        lower_expr(expr, how);
                     }
                 }
             }
-            lower_result_columns(&mut insert.returning);
+            lower_result_columns(&mut insert.returning, how);
         }
         Statement::Update(update) => {
-            lower_with(update.with.as_mut());
-            lower_assignments(&mut update.assignments);
+            lower_with(update.with.as_mut(), how);
+            lower_assignments(&mut update.assignments, how);
             if let Some(from) = &mut update.from {
-                lower_from(from);
+                lower_from(from, how);
             }
             if let Some(expr) = &mut update.where_clause {
-                lower_expr(expr);
+                lower_where(expr, how);
             }
-            lower_result_columns(&mut update.returning);
-            lower_ordering(&mut update.order_by);
-            lower_limit(update.limit.as_mut());
+            lower_result_columns(&mut update.returning, how);
+            lower_ordering(&mut update.order_by, how);
+            lower_limit(update.limit.as_mut(), how);
         }
         Statement::Delete(delete) => {
-            lower_with(delete.with.as_mut());
+            lower_with(delete.with.as_mut(), how);
             if let Some(expr) = &mut delete.where_clause {
-                lower_expr(expr);
+                lower_where(expr, how);
             }
-            lower_result_columns(&mut delete.returning);
-            lower_ordering(&mut delete.order_by);
-            lower_limit(delete.limit.as_mut());
+            lower_result_columns(&mut delete.returning, how);
+            lower_ordering(&mut delete.order_by, how);
+            lower_limit(delete.limit.as_mut(), how);
         }
-        Statement::Explain { stmt, .. } => lower_statement(stmt),
+        Statement::Explain { stmt, .. } => lower_statement(stmt, how),
         _ => {}
     }
 }
@@ -1749,11 +1824,11 @@ mod tests {
             Ok(())
         );
         // A compound has the written width of its last SELECT.
-        let compound_eq = |mut first: SelectStatement, last: SelectStatement| {
+        let compound_eq = |mut first: SelectStatement, last: &SelectStatement| {
             first
                 .body
                 .compounds
-                .push((CompoundOp::Union, last.body.select));
+                .push((CompoundOp::Union, last.body.select.clone()));
             cmp(
                 pair(),
                 BinaryOp::Eq,
@@ -1763,14 +1838,14 @@ mod tests {
         assert_eq!(
             check_written_sizes(&compound_eq(
                 select_of(vec![int(2), int(3)]),
-                star_select(Vec::new())
+                &star_select(Vec::new())
             )),
             Err(RowValueMisused)
         );
         assert_eq!(
             check_written_sizes(&compound_eq(
                 star_select(Vec::new()),
-                select_of(vec![int(2), int(3)])
+                &select_of(vec![int(2), int(3)])
             )),
             Ok(())
         );
@@ -1861,6 +1936,48 @@ mod tests {
         // An element pair whose sizes differ is misuse even in a conjunct.
         let uneven = cmp(nested(col("a")), BinaryOp::Eq, row(vec![col("a"), int(1)]));
         assert_eq!(check_where(&uneven), Err(RowValueMisused));
+    }
+
+    #[test]
+    fn splitting_nested_terms_leaves_every_other_comparison() {
+        let pair = || row(vec![col("a"), col("n")]);
+        let wide = || subquery(vec![int(1), int(2)]);
+        // ((SELECT 1, 2), 1) = ((a, n), 1) holds the subquery as a row value
+        // of its own term.
+        let nested = || {
+            cmp(
+                row(vec![wide(), int(1)]),
+                BinaryOp::Eq,
+                row(vec![pair(), int(1)]),
+            )
+        };
+        let split = || {
+            cmp(
+                cmp(wide(), BinaryOp::Eq, pair()),
+                BinaryOp::And,
+                cmp(int(1), BinaryOp::Eq, int(1)),
+            )
+        };
+        let flat = || cmp(pair(), BinaryOp::Eq, row(vec![int(5), int(6)]));
+        let select_where = |list: Vec<Expr>, filter: Expr| {
+            let mut select = select_of(list);
+            if let SelectCore::Select { where_clause, .. } = &mut select.body.select {
+                *where_clause = Some(Box::new(filter));
+            }
+            Statement::Select(select)
+        };
+        // A term under AND splits; one of flat row values stays whole.
+        let mut statement = select_where(vec![col("a")], cmp(nested(), BinaryOp::And, flat()));
+        split_nested_row_value_terms(&mut statement);
+        assert_eq!(
+            statement,
+            select_where(vec![col("a")], cmp(split(), BinaryOp::And, flat()))
+        );
+        // Under OR and in the result list no term is split.
+        let mut statement = select_where(vec![nested()], cmp(nested(), BinaryOp::Or, int(1)));
+        let as_written = statement.clone();
+        split_nested_row_value_terms(&mut statement);
+        assert_eq!(statement, as_written);
     }
 
     fn collate(expr: Expr, collation: &str) -> Expr {

@@ -60560,6 +60560,7 @@ impl Connection {
             // into one copy per column. The rewrite also gives a `*`, compound
             // or VALUES subquery its width, so the statement is checked again.
             if statement_contains_rewritable_subquery(&numbered) {
+                fsqlite_ast::row_value::split_nested_row_value_terms(&mut numbered);
                 let mut rewritten = Box::pin(self.rewrite_statement_subqueries(&numbered, params))
                     .await?
                     .into_owned();
