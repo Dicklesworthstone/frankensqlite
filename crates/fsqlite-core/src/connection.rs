@@ -106439,7 +106439,10 @@ impl Connection {
             .cloned()
             .collect();
         for trigger in &triggers {
-            if let Err(err) = self.validate_single_trigger_for_alter_rename(trigger, owner_label) {
+            // The names include the connection's own functions (bd-4xgk8).
+            if let Err(err) = self.with_fallback_function_registry(|| {
+                self.validate_single_trigger_for_alter_rename(trigger, owner_label)
+            }) {
                 return Err(FrankenError::FunctionError(format!(
                     "error in trigger {}{context}: {err}",
                     trigger.name
@@ -106497,10 +106500,10 @@ impl Connection {
                 schema: trigger.table_schema.clone(),
                 name: trigger.table_name.clone(),
             };
-            self.with_fallback_function_registry(|| resolver.validate_catalog_relation(&target))?;
+            resolver.validate_catalog_relation(&target)?;
         }
         if let Some(when) = &trigger.when_clause {
-            self.with_fallback_function_registry(|| resolver.validate_expr(when))?;
+            resolver.validate_expr(when)?;
             if let Some(frame) = &frame {
                 let mut bound = when.clone();
                 bind_trigger_columns_in_expr(&mut bound, frame);
@@ -106511,9 +106514,7 @@ impl Connection {
             }
         }
         for (index, statement) in trigger.body.iter().enumerate() {
-            self.with_fallback_function_registry(|| {
-                resolver.validate_trigger_body_statement(statement)
-            })?;
+            resolver.validate_trigger_body_statement(statement)?;
             if let Some(frame) = &frame {
                 let (mut bound, _) =
                     bind_trigger_body_statement(statement, frame, !trigger.temporary);
