@@ -139930,10 +139930,14 @@ impl Connection {
 
         let cte = &with.ctes[0];
         let cte_name = &cte.name;
+        // The compiled expressions compare BINARY without affinity, so columns
+        // that carry the anchor's affinity or collation take the materialized
+        // path (bd-m284w): `x < '5'` over an INTEGER x never ended here.
         if cte_self_reference_error(cte).is_some()
             || cte.query.with.is_some()
             || !cte.query.order_by.is_empty()
             || cte.query.body.compounds.is_empty()
+            || self.recursive_cte_has_typed_columns(cte)
         {
             return Ok(None);
         }
@@ -140139,6 +140143,7 @@ impl Connection {
         }
 
         let collation_ctx = Arc::new(JoinEvalCollationContext {
+            json_value_type_columns: Vec::new(),
             declared_json_keys: (0..num_columns).collect(),
             column_collations: vec![None; num_columns],
             column_affinities: vec![TypeAffinity::Blob; num_columns],
@@ -140189,7 +140194,7 @@ impl Connection {
                                 emitted_cte_rows += 1;
                                 let include = match compiled_outer_where.as_ref() {
                                     Some(pred) => {
-                                        let v = pred.eval(input_row, &outer_col_map);
+                                        let v = pred.eval(input_row, &outer_col_map)?;
                                         is_sqlite_truthy(&v)
                                     }
                                     None => true,
@@ -140200,7 +140205,7 @@ impl Connection {
                                         .unwrap_or_else(|| Vec::with_capacity(out_width));
                                     out.clear();
                                     for expr in &compiled_outer_exprs {
-                                        out.push(expr.eval(input_row, &outer_col_map));
+                                        out.push(expr.eval(input_row, &outer_col_map)?);
                                     }
                                     pending_out.push(out);
                                 }
@@ -140214,7 +140219,7 @@ impl Connection {
                             if !cte_done {
                                 for arm in &compiled_arms {
                                     if let Some(pred) = arm.where_expr.as_ref() {
-                                        let v = pred.eval(input_row, arm.col_map);
+                                        let v = pred.eval(input_row, arm.col_map)?;
                                         if !is_sqlite_truthy(&v) {
                                             continue;
                                         }
@@ -140224,7 +140229,7 @@ impl Connection {
                                         .unwrap_or_else(|| Vec::with_capacity(num_columns));
                                     child.clear();
                                     for expr in &arm.results {
-                                        child.push(expr.eval(input_row, arm.col_map));
+                                        child.push(expr.eval(input_row, arm.col_map)?);
                                     }
                                     next_frontier.push(child);
                                 }
@@ -153366,8 +153371,12 @@ impl<'a> CompiledDirectCteExpr<'a> {
     }
 
     #[inline]
-    fn eval(&self, row: &[SqliteValue], col_map: &[(String, String, bool)]) -> SqliteValue {
-        match self {
+    fn eval(
+        &self,
+        row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+    ) -> Result<SqliteValue> {
+        Ok(match self {
             Self::Column(idx) => row[*idx].clone(),
             Self::Literal(val) => val.clone(),
             Self::Binary {
@@ -153378,16 +153387,15 @@ impl<'a> CompiledDirectCteExpr<'a> {
                 right_ast,
                 truth_test,
             } => {
+                let l = left.eval(row, col_map)?;
                 if let Some(expected) = truth_test {
-                    let lv = left.eval(row, col_map);
-                    return sqlite_truth_test_result(&lv, *expected, *op);
+                    return Ok(sqlite_truth_test_result(&l, *expected, *op));
                 }
-                let l = left.eval(row, col_map);
-                let r = right.eval(row, col_map);
-                eval_join_binary_op(left_ast, &l, *op, right_ast, &r, col_map)
+                let r = right.eval(row, col_map)?;
+                eval_join_binary_op(left_ast, &l, *op, right_ast, &r, col_map)?
             }
             Self::Unary { op, inner } => {
-                let val = inner.eval(row, col_map);
+                let val = inner.eval(row, col_map)?;
                 match op {
                     UnaryOp::Negate => val.sql_negate(),
                     UnaryOp::Plus => val,
@@ -153408,11 +153416,11 @@ impl<'a> CompiledDirectCteExpr<'a> {
                 }
             }
             Self::IsNull { inner, not } => {
-                let val = inner.eval(row, col_map);
+                let val = inner.eval(row, col_map)?;
                 let result = if *not { !val.is_null() } else { val.is_null() };
                 SqliteValue::Integer(i64::from(result))
             }
-        }
+        })
     }
 }
 

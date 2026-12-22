@@ -343,3 +343,97 @@ fn recursive_cte_columns_are_typed_like_stock() {
         );
     });
 }
+
+/// `INSERT INTO sink WITH RECURSIVE ...` with a tagged value stock stores. The
+/// streaming insert (GH#491) evaluates the arms itself. Every recursion has a
+/// second bound, so a wrong comparison stores wrong rows and still ends.
+const INSERTS: &[(&str, &str)] = &[
+    // typed: INTEGER against a text bound, in the arm. Untyped, it ran on.
+    (
+        "INSERT INTO sink WITH RECURSIVE c(k, v) AS (SELECT 1, i FROM b WHERE rowid = 1 \
+         UNION ALL SELECT k + 1, v + 1 FROM c WHERE v < '8' AND k < 20) SELECT k, v FROM c",
+        "int:8",
+    ),
+    (
+        "INSERT INTO sink WITH RECURSIVE c(k, v) AS (SELECT 1, r FROM b WHERE rowid = 1 \
+         UNION ALL SELECT k + 1, v + 1 FROM c WHERE NOT v > '7' AND k < 20) SELECT k, v FROM c",
+        "real:8",
+    ),
+    // typed: TEXT against a number. Untyped, it stopped at once.
+    (
+        "INSERT INTO sink WITH RECURSIVE c(k, v) AS (SELECT 1, t FROM b WHERE rowid = 1 \
+         UNION ALL SELECT k + 1, v FROM c WHERE v = 5 AND k < 4) SELECT k, v FROM c",
+        "int:4",
+    ),
+    // typed: NOCASE in the arm, and in the consumer.
+    (
+        "INSERT INTO sink WITH RECURSIVE c(k, v) AS (SELECT 1, n FROM b WHERE rowid = 1 \
+         UNION ALL SELECT k + 1, v FROM c WHERE v = 'ABC' AND k < 3) SELECT k, v FROM c",
+        "int:3",
+    ),
+    (
+        "INSERT INTO sink WITH RECURSIVE c(k, v) AS (SELECT 1, n FROM b UNION ALL \
+         SELECT k + 1, v FROM c WHERE k < 2) SELECT k, v FROM c WHERE v = 'ABD'",
+        "text:616264",
+    ),
+    // control: untyped columns, more rows than one batch, a filter and a LIMIT.
+    (
+        "INSERT INTO sink WITH RECURSIVE c(k, v) AS (SELECT 1, 1 UNION ALL \
+         SELECT k + 1, v + 2 FROM c WHERE k < 700) SELECT k, v FROM c WHERE v > 201",
+        "int:1399",
+    ),
+    (
+        "INSERT INTO sink WITH RECURSIVE c(k, v) AS (SELECT 1, '1' UNION ALL \
+         SELECT k + 1, v || k FROM c WHERE v < 5 OR k < 9 LIMIT 5 OFFSET 2) SELECT k, v FROM c",
+        "int:7",
+    ),
+];
+
+#[test]
+fn recursive_cte_inserts_store_the_rows_stock_stores() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        f.execute_batch(SETUP).await.unwrap();
+        r.execute_batch(SETUP).unwrap();
+        f.execute("CREATE TABLE sink(k, v)").await.unwrap();
+        r.execute_batch("CREATE TABLE sink(k, v)").unwrap();
+        let stored = "SELECT k, v, changes() FROM sink";
+        let mut diffs = Vec::new();
+        for &(sql, needle) in INSERTS {
+            r.execute_batch(sql).unwrap();
+            let expected = stock(&r, stored);
+            assert!(
+                format!("{expected:?}").contains(&format!("\"{needle}\"")),
+                "stock: {sql} -> {expected:?} lacks {needle}"
+            );
+            r.execute_batch("DELETE FROM sink").unwrap();
+            for prepared in [false, true] {
+                if prepared {
+                    f.prepare(sql)
+                        .await
+                        .unwrap()
+                        .execute_with_params(&[])
+                        .await
+                        .unwrap();
+                } else {
+                    f.execute(sql).await.unwrap();
+                }
+                let actual = fsqlite(&f, stored, false).await;
+                if actual != expected {
+                    diffs.push(format!(
+                        "prepared={prepared} {sql}: fsqlite={actual:?}, stock={expected:?}"
+                    ));
+                }
+                f.execute("DELETE FROM sink").await.unwrap();
+            }
+        }
+        f.close().await.unwrap();
+        assert!(
+            diffs.is_empty(),
+            "{} divergence(s):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    });
+}
