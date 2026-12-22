@@ -29,7 +29,7 @@ use crate::witness_objects::{
     AbortPolicy, AbortReason, AbortWitness, DependencyEdgeKind, EcsCommitProof, EcsDependencyEdge,
     EdgeKeyBasis, KeySummary,
 };
-use crate::witness_plane::witness_keys_overlap;
+use crate::witness_plane::read_overlaps_write;
 
 // ---------------------------------------------------------------------------
 // SSI Error
@@ -465,7 +465,7 @@ fn has_any_read_overlap(
             if reader
                 .keys
                 .iter()
-                .any(|rk| witness_keys_overlap(rk, write_key))
+                .any(|rk| read_overlaps_write(rk, write_key))
             {
                 return true;
             }
@@ -559,7 +559,7 @@ pub fn discover_incoming_edges(
             if reader
                 .keys
                 .iter()
-                .any(|k| crate::witness_plane::witness_keys_overlap(k, write_key))
+                .any(|k| read_overlaps_write(k, write_key))
             {
                 if seen_sources.insert(reader.token) {
                     debug!(
@@ -663,11 +663,7 @@ pub fn discover_outgoing_edges(
         }
 
         for read_key in read_keys {
-            if writer
-                .keys
-                .iter()
-                .any(|k| crate::witness_plane::witness_keys_overlap(k, read_key))
-            {
+            if writer.keys.iter().any(|k| read_overlaps_write(read_key, k)) {
                 if seen_targets.insert(writer.token) {
                     debug!(
                         bead_id = "bd-31bo",

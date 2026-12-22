@@ -472,3 +472,410 @@ fn ssi_rw_antidependency_structure() {
         assert_eq!(get_int(&final_bob, 0), 0, "Bob status should be 0");
     });
 }
+
+// ─── Overlapping Write-Skew Through Every Read Shape ────────────────────
+//
+// The tests above run one transaction at a time. Here two overlap: each reads
+// one table and changes the other so that the peer's read would now answer
+// differently. No serial order explains both commits, so one must be refused.
+// A table fits in one leaf page, which is where a range that starts with a
+// seek and then steps along the leaf has to be seen as reading more than the
+// key it sought, or has two rows a leaf below an interior root.
+
+/// `(name, read, change)`; `{t}` is `a` for one transaction and `b` for its
+/// peer. Rows are 10, 20, ... 100; `{t}k` has them in the indexed column `k`.
+const SKEW_SHAPES: &[(&str, &str, &str)] = &[
+    (
+        "full scan",
+        "SELECT sum(v) FROM {t}",
+        "INSERT INTO {t} VALUES (75, 1)",
+    ),
+    (
+        "range, insert inside",
+        "SELECT count(*) FROM {t} WHERE id > 45",
+        "INSERT INTO {t} VALUES (75, 1)",
+    ),
+    (
+        "range, insert at the end",
+        "SELECT count(*) FROM {t} WHERE id > 45",
+        "INSERT INTO {t} VALUES (105, 1)",
+    ),
+    (
+        "range, update inside",
+        "SELECT sum(v) FROM {t} WHERE id > 45",
+        "UPDATE {t} SET v = 0 WHERE id = 80",
+    ),
+    (
+        "range, delete inside",
+        "SELECT v FROM {t} WHERE id > 45",
+        "DELETE FROM {t} WHERE id = 80",
+    ),
+    (
+        "range from a row that exists",
+        "SELECT v FROM {t} WHERE id >= 50",
+        "INSERT INTO {t} VALUES (75, 1)",
+    ),
+    (
+        "between",
+        "SELECT v FROM {t} WHERE id BETWEEN 45 AND 95",
+        "INSERT INTO {t} VALUES (75, 1)",
+    ),
+    (
+        "range below",
+        "SELECT v FROM {t} WHERE id < 45",
+        "INSERT INTO {t} VALUES (25, 1)",
+    ),
+    (
+        "descending range",
+        "SELECT v FROM {t} WHERE id < 85 ORDER BY id DESC",
+        "INSERT INTO {t} VALUES (45, 1)",
+    ),
+    (
+        "first row above",
+        "SELECT id FROM {t} WHERE id > 45 ORDER BY id LIMIT 1",
+        "INSERT INTO {t} VALUES (47, 1)",
+    ),
+    (
+        "last row",
+        "SELECT id FROM {t} ORDER BY id DESC LIMIT 1",
+        "INSERT INTO {t} VALUES (105, 1)",
+    ),
+    (
+        "max",
+        "SELECT max(id) FROM {t}",
+        "INSERT INTO {t} VALUES (105, 1)",
+    ),
+    (
+        "min",
+        "SELECT min(id) FROM {t}",
+        "INSERT INTO {t} VALUES (5, 1)",
+    ),
+    (
+        "empty range at the end",
+        "SELECT count(*) FROM {t} WHERE id > 100",
+        "INSERT INTO {t} VALUES (105, 1)",
+    ),
+    (
+        "exists",
+        "SELECT EXISTS (SELECT 1 FROM {t} WHERE id > 100)",
+        "INSERT INTO {t} VALUES (105, 1)",
+    ),
+    (
+        "missing row",
+        "SELECT v FROM {t} WHERE id = 75",
+        "INSERT INTO {t} VALUES (75, 1)",
+    ),
+    (
+        "one row",
+        "SELECT v FROM {t} WHERE id = 80",
+        "UPDATE {t} SET v = 0 WHERE id = 80",
+    ),
+    (
+        "in list",
+        "SELECT v FROM {t} WHERE id IN (75, 85)",
+        "INSERT INTO {t} VALUES (75, 1)",
+    ),
+    (
+        "index range",
+        "SELECT count(*) FROM {t}k WHERE k > 45",
+        "INSERT INTO {t}k VALUES (1000, 75, 1)",
+    ),
+    (
+        "index equality, insert",
+        "SELECT v FROM {t}k WHERE k = 80",
+        "INSERT INTO {t}k VALUES (1000, 80, 1)",
+    ),
+    (
+        "index equality, update of the row",
+        "SELECT v FROM {t}k WHERE k = 80",
+        "UPDATE {t}k SET v = 0 WHERE id = 80",
+    ),
+    (
+        "index range, update moves a key in",
+        "SELECT v FROM {t}k WHERE k BETWEEN 45 AND 95",
+        "UPDATE {t}k SET k = 75 WHERE id = 10",
+    ),
+];
+
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    /// Both read, both write, then both commit.
+    Interleaved,
+    /// The peer reads, writes and commits before the first transaction reads.
+    PeerFirst,
+}
+
+async fn skew_read(conn: &fsqlite::Connection, sql: &str, prepared: bool) -> Vec<String> {
+    let rows = if prepared {
+        let statement = conn.prepare(sql).await.expect("prepare the read");
+        statement.query().await.expect("prepared read")
+    } else {
+        conn.query(sql).await.expect("read")
+    };
+    rows.iter()
+        .map(|row| format!("{:?}", row.values()))
+        .collect()
+}
+
+async fn skew_finish(conn: &fsqlite::Connection, change: &str) -> Result<(), String> {
+    let result = match conn.execute(change).await {
+        Ok(_) => conn.execute("COMMIT").await.map(drop),
+        Err(error) => Err(error),
+    };
+    result.map_err(|error| {
+        assert!(
+            matches!(
+                error,
+                fsqlite_error::FrankenError::BusySnapshot { .. }
+                    | fsqlite_error::FrankenError::Busy
+            ),
+            "{change}: refused for another reason: {error}"
+        );
+        error.to_string()
+    })
+}
+
+/// Runs one shape and returns whether both transactions committed. Without
+/// `cycle` the peer reads nothing, so both must.
+async fn skew_case(
+    shape: (&str, &str, &str),
+    order: Order,
+    prepared: bool,
+    cycle: bool,
+    many_leaves: bool,
+) -> bool {
+    let (name, read, change) = shape;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("skew.db");
+    let path = path.to_str().expect("utf-8 path");
+    let first = fsqlite::Connection::open(path).await.expect("open first");
+    first
+        .execute("PRAGMA journal_mode = WAL")
+        .await
+        .expect("wal");
+    for t in ["a", "b"] {
+        for sql in [
+            format!("CREATE TABLE {t} (id INTEGER PRIMARY KEY, v INTEGER)"),
+            format!("CREATE TABLE {t}k (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)"),
+            format!("CREATE INDEX {t}ki ON {t}k (k)"),
+        ] {
+            first.execute(&sql).await.expect("schema");
+        }
+        for id in (10..=100).step_by(10) {
+            // As a number, the text is `id` too.
+            let v = if many_leaves {
+                format!("'{id}{}'", "x".repeat(1_500))
+            } else {
+                id.to_string()
+            };
+            for sql in [
+                format!("INSERT INTO {t} VALUES ({id}, {v})"),
+                format!("INSERT INTO {t}k VALUES ({id}, {id}, {v})"),
+            ] {
+                first.execute(&sql).await.expect("seed");
+            }
+        }
+    }
+    let peer = fsqlite::Connection::open(path).await.expect("open peer");
+    let on = |sql: &str, table: &str| sql.replace("{t}", table);
+    let (read_a, read_b) = (on(read, "a"), on(read, "b"));
+    let (change_a, change_b) = (on(change, "a"), on(change, "b"));
+
+    for conn in [&first, &peer] {
+        conn.execute("BEGIN CONCURRENT").await.expect("begin");
+    }
+    let peer_saw = if cycle {
+        Some(skew_read(&peer, &read_b, prepared).await)
+    } else {
+        None
+    };
+    let (first_saw, first_result, peer_result) = match order {
+        Order::Interleaved => {
+            let saw = skew_read(&first, &read_a, prepared).await;
+            // Both changes are staged before either commit.
+            first.execute(&change_b).await.expect("first's change");
+            let peer_result = skew_finish(&peer, &change_a).await;
+            let first_result = first.execute("COMMIT").await.map(drop);
+            (saw, first_result.map_err(|e| e.to_string()), peer_result)
+        }
+        Order::PeerFirst => {
+            let peer_result = skew_finish(&peer, &change_a).await;
+            let saw = skew_read(&first, &read_a, prepared).await;
+            (saw, skew_finish(&first, &change_b).await, peer_result)
+        }
+    };
+    let both = first_result.is_ok() && peer_result.is_ok();
+    if both {
+        // The shape is a real one: each change alters what the other read.
+        assert_ne!(
+            skew_read(&first, &read_a, prepared).await,
+            first_saw,
+            "{name}: the peer's change must alter the first read"
+        );
+        if let Some(peer_saw) = peer_saw {
+            assert_ne!(
+                skew_read(&first, &read_b, prepared).await,
+                peer_saw,
+                "{name}: the first change must alter the peer's read"
+            );
+        }
+    }
+    for (conn, result) in [(&first, &first_result), (&peer, &peer_result)] {
+        if result.is_err() {
+            // A refused COMMIT may already have ended the transaction.
+            let _ = conn.execute("ROLLBACK").await;
+        }
+    }
+    eprintln!(
+        "skew {name:?} {order:?} prepared={prepared} many_leaves={many_leaves} cycle={cycle}: \
+         first={first_result:?} peer={peer_result:?}"
+    );
+    first.close().await.expect("close first");
+    peer.close().await.expect("close peer");
+    both
+}
+
+#[test]
+fn overlapping_write_skew_is_refused_for_every_read_shape() {
+    asupersync::test_utils::run_test(|| async {
+        let mut committed_skews = Vec::new();
+        let mut refused_controls = Vec::new();
+        for &shape in SKEW_SHAPES {
+            for order in [Order::Interleaved, Order::PeerFirst] {
+                for (prepared, many_leaves) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let case = format!(
+                        "{} {order:?} prepared={prepared} many_leaves={many_leaves}",
+                        shape.0
+                    );
+                    if skew_case(shape, order, prepared, true, many_leaves).await {
+                        committed_skews.push(case.clone());
+                    }
+                    if !skew_case(shape, order, prepared, false, many_leaves).await {
+                        refused_controls.push(case);
+                    }
+                }
+            }
+        }
+        assert!(
+            committed_skews.is_empty(),
+            "both transactions of a write skew committed:\n{}",
+            committed_skews.join("\n")
+        );
+        assert!(
+            refused_controls.is_empty(),
+            "refused without a cycle, so the refusals above prove nothing:\n{}",
+            refused_controls.join("\n")
+        );
+    });
+}
+
+// ─── No Cycle, No Refusal: Different Rows of One Table ──────────────────
+
+/// `(name, the first transaction, its peer)` over rows 10, 20, ... 4000 of a
+/// table of many leaves. The two never touch one leaf and read nothing the
+/// other changes, so both must commit.
+const DISTANT_WRITES: &[(&str, &[&str], &[&str])] = &[
+    (
+        "update, update",
+        &["UPDATE t SET v = 'a' WHERE id = 20"],
+        &["UPDATE t SET v = 'b' WHERE id = 3900"],
+    ),
+    (
+        "insert, insert",
+        &["INSERT INTO t VALUES (25, 'a')"],
+        &["INSERT INTO t VALUES (3905, 'b')"],
+    ),
+    (
+        "delete, delete",
+        &["DELETE FROM t WHERE id = 20"],
+        &["DELETE FROM t WHERE id = 3900"],
+    ),
+    (
+        "insert, append",
+        &["INSERT INTO t VALUES (25, 'a')"],
+        &["INSERT INTO t VALUES (4010, 'b')"],
+    ),
+    (
+        "read and update, read and update",
+        &[
+            "SELECT v FROM t WHERE id = 30",
+            "UPDATE t SET v = 'a' WHERE id = 20",
+        ],
+        &[
+            "SELECT v FROM t WHERE id = 3910",
+            "UPDATE t SET v = 'b' WHERE id = 3900",
+        ],
+    ),
+    (
+        "range read and update, range read and update",
+        &[
+            "SELECT v FROM t WHERE id BETWEEN 15 AND 35",
+            "UPDATE t SET v = 'a' WHERE id = 20",
+        ],
+        &[
+            "SELECT v FROM t WHERE id BETWEEN 3895 AND 3905",
+            "UPDATE t SET v = 'b' WHERE id = 3900",
+        ],
+    ),
+    (
+        "inserts that split a leaf, update",
+        &[
+            "INSERT INTO t SELECT id + 1, v FROM t WHERE id BETWEEN 10 AND 300",
+            "INSERT INTO t SELECT id + 2, v FROM t WHERE id % 10 = 0 AND id BETWEEN 10 AND 300",
+        ],
+        &["UPDATE t SET v = 'b' WHERE id = 3900"],
+    ),
+];
+
+#[test]
+fn writers_of_distant_rows_of_one_table_all_commit() {
+    asupersync::test_utils::run_test(|| async {
+        let mut refused = Vec::new();
+        for &(name, first_sql, peer_sql) in DISTANT_WRITES {
+            for first_commits_first in [true, false] {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let path = dir.path().join("distant.db");
+                let path = path.to_str().expect("utf-8 path");
+                let first = fsqlite::Connection::open(path).await.expect("open first");
+                for sql in [
+                    "PRAGMA journal_mode = WAL",
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+                    "WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 10 FROM n WHERE i < 4000) \
+                     INSERT INTO t SELECT i, printf('%0200d', i) FROM n",
+                ] {
+                    first.execute(sql).await.expect("seed");
+                }
+                let peer = fsqlite::Connection::open(path).await.expect("open peer");
+                for conn in [&first, &peer] {
+                    conn.execute("BEGIN CONCURRENT").await.expect("begin");
+                }
+                for (conn, statements) in [(&first, first_sql), (&peer, peer_sql)] {
+                    for sql in statements {
+                        conn.query(sql).await.expect("statement");
+                    }
+                }
+                let mut committers = [("first", &first), ("peer", &peer)];
+                if !first_commits_first {
+                    committers.reverse();
+                }
+                for (who, conn) in committers {
+                    if let Err(error) = conn.execute("COMMIT").await {
+                        refused.push(format!(
+                            "{name}, first_commits_first={first_commits_first}: {who}: {error}"
+                        ));
+                        let _ = conn.execute("ROLLBACK").await;
+                    }
+                }
+                first.close().await.expect("close first");
+                peer.close().await.expect("close peer");
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "transactions that touch different leaves were refused:\n{}",
+            refused.join("\n")
+        );
+    });
+}

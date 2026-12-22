@@ -3411,9 +3411,14 @@ struct HandleViewParts {
     read_pages: Vec<PageNumber>,
     read_page_witness_pages: Vec<PageNumber>,
     read_exact_cells: Vec<(PageNumber, u64)>,
+    /// Whether `read_page_witness_pages` holds the root of a key-range read.
+    reads_key_range: bool,
     write_pages: Vec<PageNumber>,
     write_page_witness_pages: Vec<PageNumber>,
     write_exact_cells: Vec<(PageNumber, u64)>,
+    /// `write_pages` without the b-tree roots that only cell writes name: a
+    /// cell write changes its leaf, not the root above it.
+    write_changed_pages: Vec<PageNumber>,
 }
 
 impl std::ops::Deref for HandleView {
@@ -3579,6 +3584,16 @@ impl HandleViewParts {
         // sorted. Sort+dedup the combined Vec once instead of paying
         // per-insert hashing.
         let mut write_pages: Vec<PageNumber> = handle.tracked_write_conflict_pages_iter().collect();
+        let mut write_changed_pages = write_pages.clone();
+        write_changed_pages.extend_from_slice(&write_summary.page_witness_pages);
+        write_changed_pages.extend(
+            write_summary
+                .cell_witnesses
+                .iter()
+                .map(|cell| cell.leaf_page),
+        );
+        write_changed_pages.sort_unstable();
+        write_changed_pages.dedup();
         write_pages.extend_from_slice(&write_summary.pages);
         write_pages.sort_unstable();
         write_pages.dedup();
@@ -3606,9 +3621,11 @@ impl HandleViewParts {
             read_pages: read_summary.pages.clone(),
             read_page_witness_pages: read_summary.page_witness_pages.clone(),
             read_exact_cells,
+            reads_key_range: read_summary.has_key_ranges,
             write_pages,
             write_page_witness_pages: write_summary.page_witness_pages.clone(),
             write_exact_cells,
+            write_changed_pages,
         }
     }
 }
@@ -3618,6 +3635,7 @@ struct WitnessKeySummary {
     pages: Vec<PageNumber>,
     page_witness_pages: Vec<PageNumber>,
     cell_witnesses: Vec<ExactCellWitness>,
+    has_key_ranges: bool,
     has_global_keys: bool,
 }
 
@@ -3627,6 +3645,7 @@ static EMPTY_WITNESS_KEY_SUMMARY: WitnessKeySummary = WitnessKeySummary {
     pages: Vec::new(),
     page_witness_pages: Vec::new(),
     cell_witnesses: Vec::new(),
+    has_key_ranges: false,
     has_global_keys: false,
 };
 
@@ -3692,6 +3711,7 @@ fn summarize_witness_keys(keys: &[WitnessKey]) -> WitnessKeySummary {
     let mut pages = Vec::new();
     let mut page_witness_pages = Vec::new();
     let mut cell_witnesses = Vec::new();
+    let mut has_key_ranges = false;
     let mut has_global_keys = false;
     for key in keys {
         match key {
@@ -3700,6 +3720,7 @@ fn summarize_witness_keys(keys: &[WitnessKey]) -> WitnessKeySummary {
                 page_witness_pages.push(*page);
             }
             WitnessKey::KeyRange { btree_root, .. } => {
+                has_key_ranges = true;
                 pages.push(*btree_root);
                 page_witness_pages.push(*btree_root);
             }
@@ -3727,6 +3748,7 @@ fn summarize_witness_keys(keys: &[WitnessKey]) -> WitnessKeySummary {
         pages,
         page_witness_pages,
         cell_witnesses,
+        has_key_ranges,
         has_global_keys,
     }
 }
@@ -4541,6 +4563,9 @@ impl ActiveTxnView for HandleView {
         &[]
     }
 
+    // The two checks decide what `read_overlaps_write` decides for a pair of
+    // keys: a page read of a b-tree's root does not see a cell write below it.
+
     fn check_read_overlap(&self, key: &WitnessKey) -> bool {
         match key {
             WitnessKey::Page(p) | WitnessKey::ByteRange { page: p, .. } => {
@@ -4552,12 +4577,13 @@ impl ActiveTxnView for HandleView {
                 tag,
             } => {
                 self.read_page_witness_pages
-                    .binary_search(btree_root)
+                    .binary_search(leaf_page)
                     .is_ok()
-                    || self
-                        .read_page_witness_pages
-                        .binary_search(leaf_page)
-                        .is_ok()
+                    || (self.reads_key_range
+                        && self
+                            .read_page_witness_pages
+                            .binary_search(btree_root)
+                            .is_ok())
                     || self
                         .read_exact_cells
                         .binary_search(&(*btree_root, *tag))
@@ -4574,9 +4600,8 @@ impl ActiveTxnView for HandleView {
 
     fn check_write_overlap(&self, key: &WitnessKey) -> bool {
         match key {
-            WitnessKey::Page(p) | WitnessKey::ByteRange { page: p, .. } => {
-                self.write_pages.binary_search(p).is_ok()
-            }
+            WitnessKey::Page(p) => self.write_changed_pages.binary_search(p).is_ok(),
+            WitnessKey::ByteRange { page: p, .. } => self.write_pages.binary_search(p).is_ok(),
             WitnessKey::Cell {
                 btree_root,
                 leaf_page,
@@ -9410,6 +9435,49 @@ mod tests {
         );
     }
 
+    /// The view's checks and `read_overlaps_write` agree on every pair of
+    /// page and cell keys, in both directions.
+    #[test]
+    fn test_handle_view_checks_agree_with_the_key_rule() {
+        let cell = |root: u32, leaf: u32, tag| WitnessKey::Cell {
+            btree_root: test_page(root),
+            leaf_page: test_page(leaf),
+            tag,
+        };
+        let keys = [
+            WitnessKey::Page(test_page(41)),
+            WitnessKey::Page(test_page(410)),
+            WitnessKey::Page(test_page(411)),
+            cell(41, 410, 1),
+            cell(41, 411, 1),
+            cell(41, 411, 2),
+            cell(42, 410, 1),
+            cell(41, 41, 1),
+        ];
+        let mut overlapping = 0;
+        for read in &keys {
+            for write in &keys {
+                let expected = crate::witness_plane::read_overlaps_write(read, write);
+                overlapping += usize::from(expected);
+                let mut reader = ConcurrentHandle::new(test_snapshot(10), test_token(3012));
+                reader.record_read_witness(read.clone());
+                assert_eq!(
+                    HandleView::new(&mut reader).check_read_overlap(write),
+                    expected,
+                    "reader of {read:?}, write {write:?}"
+                );
+                let mut writer = ConcurrentHandle::new(test_snapshot(10), test_token(3013));
+                writer.record_write_witness(write.clone());
+                assert_eq!(
+                    HandleView::new(&mut writer).check_write_overlap(read),
+                    expected,
+                    "writer of {write:?}, read {read:?}"
+                );
+            }
+        }
+        assert!(overlapping > keys.len() && overlapping < keys.len() * keys.len());
+    }
+
     #[test]
     fn test_page_write_witness_preserves_overlap_without_claiming_lock() {
         let page = test_page(17);
@@ -9656,9 +9724,11 @@ mod tests {
                             read_pages: rng.pages(),
                             read_page_witness_pages: rng.pages(),
                             read_exact_cells: rng.cells(),
+                            reads_key_range: false,
                             write_pages: rng.pages(),
                             write_page_witness_pages: rng.pages(),
                             write_exact_cells: rng.cells(),
+                            write_changed_pages: Vec::new(),
                         }),
                         has_in_rw: std::cell::Cell::new(false),
                         has_out_rw: std::cell::Cell::new(false),
@@ -12207,9 +12277,11 @@ mod tests {
                     read_pages: read_pages.clone(),
                     read_page_witness_pages: read_pages,
                     read_exact_cells: Vec::new(),
+                    reads_key_range: false,
                     write_pages: write_pages.clone(),
-                    write_page_witness_pages: write_pages,
+                    write_page_witness_pages: write_pages.clone(),
                     write_exact_cells: Vec::new(),
+                    write_changed_pages: write_pages,
                 }),
                 has_in_rw: Cell::new(false),
                 has_out_rw: Cell::new(false),
@@ -12415,9 +12487,11 @@ mod tests {
                     read_pages: Vec::new(),
                     read_page_witness_pages: Vec::new(),
                     read_exact_cells: Vec::new(),
+                    reads_key_range: false,
                     write_pages: write_pages.clone(),
-                    write_page_witness_pages: write_pages,
+                    write_page_witness_pages: write_pages.clone(),
                     write_exact_cells: Vec::new(),
+                    write_changed_pages: write_pages,
                 }),
                 has_in_rw: Cell::new(false),
                 has_out_rw: Cell::new(false),

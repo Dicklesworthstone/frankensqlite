@@ -636,7 +636,9 @@ pub use witness_objects::{
     HotPlaneCandidates, KeySummary, KeySummaryChunk, LogicalTime, WitnessDelta, WitnessDeltaKind,
     WitnessParticipation, WriteKind, cold_plane_refine, hot_plane_discover,
 };
-pub use witness_plane::{WitnessSet, validate_txn_token, witness_keys_overlap};
+pub use witness_plane::{
+    WitnessSet, read_overlaps_write, validate_txn_token, witness_keys_overlap,
+};
 pub use witness_publication::{
     ActiveSlotSnapshot, CommitMarkerStore, CommittedPublication, DefaultProofValidator,
     GcEligibility, ProofCarryingCommit, ProofCarryingValidator, PublicationError, PublicationPhase,

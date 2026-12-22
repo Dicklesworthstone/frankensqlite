@@ -242,6 +242,21 @@ pub fn witness_keys_overlap(a: &WitnessKey, b: &WitnessKey) -> bool {
     }
 }
 
+/// Whether a transaction that read `read` depends on one that wrote `write`:
+/// [`witness_keys_overlap`] for two keys whose roles are known.
+///
+/// A cell write names its b-tree's root to be matched with cell reads of that
+/// tree, but it changes only its leaf. A page read of the root alone, which
+/// opening a cursor records, does not depend on it. A write that changes the
+/// root, such as a split, records the root as a page.
+#[must_use]
+pub fn read_overlaps_write(read: &WitnessKey, write: &WitnessKey) -> bool {
+    match (read, write) {
+        (WitnessKey::Page(page), WitnessKey::Cell { leaf_page, .. }) => page == leaf_page,
+        _ => witness_keys_overlap(read, write),
+    }
+}
+
 /// Validate that a TxnToken matches the expected identity for a slot-derived candidate.
 ///
 /// Returns true if the (txn_id, txn_epoch) pair matches, meaning this is
@@ -482,6 +497,34 @@ mod tests {
             !writer_ws.overlaps_write(&other_key),
             "must not detect overlap for different key"
         );
+    }
+
+    #[test]
+    fn a_cell_write_is_seen_by_a_page_read_of_its_leaf_but_not_of_its_root() {
+        let (root, leaf, other_leaf) = (page(2), page(10), page(11));
+        let cell = |leaf_page, tag| WitnessKey::Cell {
+            btree_root: root,
+            leaf_page,
+            tag,
+        };
+        let write = cell(leaf, 7);
+        assert!(read_overlaps_write(&WitnessKey::Page(leaf), &write));
+        assert!(!read_overlaps_write(&WitnessKey::Page(root), &write));
+        assert!(!read_overlaps_write(&WitnessKey::Page(other_leaf), &write));
+        // The same key read through any leaf, and a range over the whole tree.
+        assert!(read_overlaps_write(&cell(other_leaf, 7), &write));
+        assert!(!read_overlaps_write(&cell(leaf, 8), &write));
+        let range = WitnessKey::KeyRange {
+            btree_root: root,
+            lo: vec![0],
+            hi: vec![9],
+        };
+        assert!(read_overlaps_write(&range, &write));
+        // A peer that wrote the root itself (a split) is seen by a cell read.
+        assert!(read_overlaps_write(&write, &WitnessKey::Page(root)));
+        // A table of one leaf: the root is the leaf.
+        let root_leaf = cell(root, 7);
+        assert!(read_overlaps_write(&WitnessKey::Page(root), &root_leaf));
     }
 
     #[test]

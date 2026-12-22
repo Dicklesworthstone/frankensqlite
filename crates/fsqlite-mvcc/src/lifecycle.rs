@@ -40,7 +40,7 @@ use crate::ssi_validation::{
     ActiveTxnView, CommittedReaderInfo, CommittedWriterInfo, discover_incoming_edges,
     discover_outgoing_edges,
 };
-use crate::witness_plane::witness_keys_overlap;
+use crate::witness_plane::read_overlaps_write;
 
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 100;
 const DEFAULT_SERIALIZED_WRITER_LEASE_SECS: u64 = 30;
@@ -555,13 +555,13 @@ impl ActiveTxnView for WitnessTxnView {
     fn check_read_overlap(&self, write_key: &WitnessKey) -> bool {
         self.read_keys
             .iter()
-            .any(|k| witness_keys_overlap(k, write_key))
+            .any(|k| read_overlaps_write(k, write_key))
     }
 
     fn check_write_overlap(&self, read_key: &WitnessKey) -> bool {
         self.write_keys
             .iter()
-            .any(|k| witness_keys_overlap(k, read_key))
+            .any(|k| read_overlaps_write(read_key, k))
     }
 
     fn has_in_rw(&self) -> bool {
