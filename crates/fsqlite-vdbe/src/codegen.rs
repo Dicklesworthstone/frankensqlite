@@ -52574,39 +52574,26 @@ struct CompositePrefixRange<'a> {
     range: ColumnRangeTarget<'a>,
 }
 
-/// Whether a single WHERE conjunct is fully enforced by the composite prefix+range seek — i.e. it is
-/// an equality on one of the pinned prefix columns, or an equality / range comparison (`>`,`>=`,`<`,
-/// `<=`) / `BETWEEN` on the range column. The seek applies NO residual filter, so any conjunct that is
-/// none of these (e.g. `c = 1` on a non-key column, or a second, unpinnable predicate) would be
-/// silently dropped; the caller declines then, letting the full scan enforce the whole WHERE.
+/// Whether the composite prefix+range seek enforces a WHERE conjunct: it uses the conjunct's value as a
+/// pin of the prefix or as a bound of the range. The seek applies NO residual filter, so any other
+/// conjunct would be silently dropped, also one on the same columns, such as the second equality of
+/// `a = 1 AND a = 3` or a `BETWEEN` whose bounds are no constants (bd-dropc). The caller declines then,
+/// letting the full scan enforce the whole WHERE.
 fn conjunct_pins_prefix_or_range(
     term: &Expr,
-    index: &IndexSchema,
-    range_pos: usize,
-    table: &TableSchema,
-    table_alias: Option<&str>,
+    prefix_exprs: &[&Expr],
+    range: &ColumnRangeTarget<'_>,
 ) -> bool {
-    if index.columns[..range_pos]
-        .iter()
-        .any(|pcol| extract_index_column_equality_expr(term, table, table_alias, pcol).is_some())
-    {
-        return true;
-    }
-    let range_col = &index.columns[range_pos];
-    // Equality on the range column covers the demoted full-eq case (last column's `=` → degenerate range).
-    if extract_index_column_equality_expr(term, table, table_alias, range_col).is_some() {
-        return true;
-    }
+    let is_used = |value: &Expr| {
+        prefix_exprs.iter().any(|pin| std::ptr::eq(*pin, value))
+            || [range.lower.as_ref(), range.upper.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|bound| std::ptr::eq(bound.expr(), value))
+    };
     match term {
-        Expr::BinaryOp {
-            left, op, right, ..
-        } => extract_column_range_bound(left, *op, right, table, table_alias)
-            .is_some_and(|(col, _, _)| col.eq_ignore_ascii_case(range_col)),
-        Expr::Between {
-            expr, not: false, ..
-        } => {
-            column_name(expr, table, table_alias).is_some_and(|c| c.eq_ignore_ascii_case(range_col))
-        }
+        Expr::BinaryOp { left, right, .. } => is_used(left) || is_used(right),
+        Expr::Between { low, high, .. } => is_used(low) && is_used(high),
         _ => false,
     }
 }
@@ -52722,7 +52709,7 @@ fn composite_index_prefix_range_target<'a>(
         collect_conjunctive_terms(where_expr, &mut all_conjuncts);
         if !all_conjuncts
             .iter()
-            .all(|term| conjunct_pins_prefix_or_range(term, index, range_pos, table, table_alias))
+            .all(|term| conjunct_pins_prefix_or_range(term, &prefix_exprs, &range))
             || !index_partial_predicate_is_covered_by_query_conjuncts(
                 index,
                 &all_conjuncts,

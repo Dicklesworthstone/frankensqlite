@@ -1320,3 +1320,84 @@ fn index_search_for_a_pattern_prefix_finds_numbers_and_blobs() {
         }
     });
 }
+
+/// bd-dropc: a search of a composite index answers a WHERE without a filter if
+/// it enforces every condition. It counted conditions it did not use, such as a
+/// second equality on a column or a BETWEEN with other columns as its bounds.
+#[test]
+fn composite_index_search_drops_no_condition() {
+    asupersync::test_utils::run_test(|| async {
+        let filters = [
+            "a = 1 AND a = 3 AND d > 0",
+            "a = 3 AND a = 1 AND d < 5",
+            "a = 1 AND a = 3 AND d BETWEEN 0 AND 9",
+            "a = 1 AND a = 3 AND d > 0 AND d < 9",
+            "a = 1 AND a = 1 AND d > 1",
+            "a = 1 AND d > 0 AND d BETWEEN b AND 5",
+            "a = 1 AND d < 5 AND d BETWEEN b AND 9",
+            "a = 1 AND d BETWEEN 1 AND b AND d > 1",
+            "a = 1 AND d >= 1 AND d <= b",
+            "a = 1 AND a = b AND d > 0",
+            "a = 1 AND a <= b AND d > 0",
+            "a = 1 AND a > 0 AND d > 1",
+            "a = 1 AND a < 0 AND d > 1",
+            "a = 1 AND d = 2 AND d = 3",
+            "a = 1 AND d = 2 AND d > 1",
+            "a = 1 AND d = 2 AND d > 2",
+            "a = 1 AND d > 1 AND d > 2",
+            "a = 1 AND d > 1 AND d IN (2, 3)",
+            "a = 1 AND d > 1 AND d <> 3",
+            "a <= 7 AND a = 1",
+            "a >= 1 AND a = 3",
+            "a BETWEEN 1 AND 7 AND a = 3",
+            "a > 0 AND a BETWEEN d AND 5",
+            "a > 0 AND a BETWEEN 1 AND b",
+            "a = 1 AND d > 1",
+            "a = 1 AND d BETWEEN 2 AND 3",
+        ];
+        for column in ["INTEGER", "TEXT", ""] {
+            for index in [
+                "a, d",
+                "a, d, b",
+                "a, d, k",
+                "a COLLATE NOCASE, d",
+                "a, d COLLATE NOCASE",
+                "d, a",
+                "a, d DESC",
+            ] {
+                let mut setup = vec![format!(
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, a {column}, d {column}, b INT)"
+                )];
+                for id in 1..=40 {
+                    let (a, d, b) = ([1, 1, 3, 1, 5][id % 5], id * 7 % 6, id * 5 % 11);
+                    setup.push(format!(
+                        "INSERT INTO t VALUES ({id}, {}, {a}, {d}, {b})",
+                        id % 3
+                    ));
+                }
+                setup.push(format!("CREATE INDEX i ON t({index})"));
+                let mut queries = Vec::new();
+                let mut writes = Vec::new();
+                for filter in filters {
+                    queries.extend([
+                        format!("SELECT id FROM t WHERE {filter}"),
+                        format!("SELECT a, d FROM t WHERE {filter}"),
+                        format!("SELECT id, b FROM t WHERE {filter} ORDER BY d, id"),
+                        format!("SELECT count(*) FROM t WHERE {filter}"),
+                        format!("SELECT count(*), sum(id), sum(b), max(d) FROM t WHERE {filter}"),
+                        format!("SELECT min(d) FROM t WHERE {filter}"),
+                        format!("SELECT d, count(*) FROM t WHERE {filter} GROUP BY d"),
+                        format!("SELECT DISTINCT d FROM t WHERE {filter}"),
+                    ]);
+                    writes.push(format!("UPDATE t SET k = 9 WHERE {filter}"));
+                    writes.push(format!("DELETE FROM t WHERE {filter}"));
+                }
+                let f = compare_with_sqlite(&setup, &queries, &writes).await;
+                if column == "INTEGER" && index == "a, d" {
+                    let ops = opcodes(&f, "SELECT count(*) FROM t WHERE a = 1 AND d > 1").await;
+                    assert!(takes_range_seek(&ops), "{ops:?}");
+                }
+            }
+        }
+    });
+}
