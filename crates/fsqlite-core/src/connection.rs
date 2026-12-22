@@ -227178,6 +227178,8 @@ mod tests {
     fn test_issue_285_predicate_heavy_join_hashes_equality_and_evaluates_residual_linearly() {
         asupersync::test_utils::run_test(|| async {
             let _serial = super::fsqlite_core_test_serializer();
+            // The LIMIT keeps the aggregate off the streaming join program
+            // (GH#527), which this is not about.
             const SQL: &str = "SELECT count(*) FROM a JOIN b ON b.id = a.id \
              AND typeof(b.d0)='integer' AND typeof(b.d1)='integer' \
              AND typeof(b.d2)='integer' AND typeof(b.d3)='integer' \
@@ -227188,7 +227190,7 @@ mod tests {
              AND typeof(a.c2)='integer' AND typeof(a.c3)='integer' \
              AND typeof(a.c4)='integer' AND typeof(a.c5)='integer' \
              AND typeof(a.c6)='integer' AND typeof(a.c7)='integer' \
-             AND typeof(a.c8)='integer' AND typeof(a.c9)='integer'";
+             AND typeof(a.c8)='integer' AND typeof(a.c9)='integer' LIMIT 1";
 
             let mut binding_hit_counts = Vec::new();
             for row_count in [500usize, 1_000, 2_000] {
@@ -227297,10 +227299,12 @@ mod tests {
             )
             .await
             .unwrap();
+            // The LIMIT keeps the aggregate off the streaming join program
+            // (GH#527), which this is not about.
             let statement = conn
                 .prepare(
                     "SELECT count(*) FROM l JOIN r ON r.id = l.id
-                 WHERE typeof(l.payload) = 'text' AND r.payload IS NOT NULL",
+                 WHERE typeof(l.payload) = 'text' AND r.payload IS NOT NULL LIMIT 1",
                 )
                 .await
                 .unwrap();
