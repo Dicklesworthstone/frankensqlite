@@ -273,3 +273,104 @@ fn derived_table_column_aggregates() {
         .await;
     });
 }
+
+const ITEMS: &[&str] = &[
+    "CREATE TABLE item(id INTEGER PRIMARY KEY, prod INT, qty INT, code TEXT, nick TEXT COLLATE NOCASE)",
+    "INSERT INTO item VALUES (1,1,10,'6','AB'),(2,3,1,'2','b'),(3,1,2,'3','c'),(4,2,4,'4','d'),\
+     (5,4,3,'5','e'),(6,9,1,'6','f')",
+    "CREATE TABLE tag(prod INT, word TEXT)",
+    "INSERT INTO tag VALUES (1,'ab'),(1,'x'),(2,'y')",
+];
+
+/// bd-aggbs: an expression over finished aggregates also reads the row that
+/// SQLite takes bare columns from. It used to read NULL there.
+#[test]
+fn values_of_the_row_beside_an_aggregate() {
+    let has_tag = "EXISTS (SELECT 1 FROM tag WHERE tag.prod = item.prod)";
+    let outputs = [
+        "qty + count(*)".to_owned(),
+        "count(*) || rowid".to_owned(),
+        "item.qty * 2 + count(*) + id".to_owned(),
+        "json_array(qty, count(*), max(prod, 2))".to_owned(),
+        "typeof(qty) || count(*)".to_owned(),
+        "CASE WHEN count(*) > 3 THEN prod ELSE -prod END".to_owned(),
+        "count(*) BETWEEN qty AND 9".to_owned(),
+        "count(*) IN (6, qty)".to_owned(),
+        "min(qty, count(*))".to_owned(),
+        "count(*) FILTER (WHERE qty > 2) + qty".to_owned(),
+        "group_concat(qty) || prod".to_owned(),
+        "sum(qty) + qty * (SELECT max(prod) FROM tag)".to_owned(),
+        // The column brings its affinity and collation to a comparison.
+        "code = count(*)".to_owned(),
+        "count(*) = code".to_owned(),
+        "group_concat(DISTINCT lower(nick)) = nick || ',b,c,d,e,f'".to_owned(),
+        "(SELECT max(word) FROM tag WHERE prod = 1) = nick OR count(*) = 0".to_owned(),
+        "substr(group_concat(lower(nick)), 1, 2) = nick".to_owned(),
+        // Subqueries over the row, and over nothing but their own table.
+        format!("json_array({has_tag}, count(*))"),
+        format!("iif({has_tag}, count(*), 0) + 1"),
+        "json_object('n', count(*), 't', (SELECT count(*) FROM tag WHERE tag.prod = item.prod))"
+            .to_owned(),
+        "count(*) + (qty IN (SELECT 10 FROM tag WHERE tag.prod = item.prod))".to_owned(),
+        "iif(count(*) > 1, (SELECT max(word) FROM tag), (SELECT min(word) FROM tag))".to_owned(),
+        "count(*) IN (SELECT 6 FROM tag)".to_owned(),
+    ];
+    let mut queries = Vec::new();
+    for output in &outputs {
+        queries.push(format!("SELECT {output} FROM item"));
+        queries.push(format!("SELECT {output}, prod FROM item WHERE id > 1"));
+        queries.push(format!("SELECT {output} FROM item WHERE id > 99"));
+        queries.push(format!("SELECT x FROM (SELECT {output} AS x FROM item)"));
+        queries.push(format!(
+            "SELECT word, CASE WHEN word > 'a' THEN (SELECT {output} FROM item) END FROM tag"
+        ));
+    }
+    for having in [
+        has_tag.to_owned(),
+        format!("NOT {has_tag}"),
+        format!("{has_tag} AND count(*) > 1"),
+        format!("json_array({has_tag}, count(*)) = '[1,6]'"),
+        "qty + count(*) > 15".to_owned(),
+        "(SELECT count(*) FROM tag WHERE tag.prod = item.prod) = 2".to_owned(),
+        "count(*) > 1 AND qty IN (SELECT 10 FROM tag)".to_owned(),
+    ] {
+        queries.push(format!("SELECT count(*) FROM item HAVING {having}"));
+        queries.push(format!("SELECT count(*), prod FROM item WHERE id > 1 HAVING {having}"));
+        queries.push(format!("SELECT count(*) FROM item WHERE id > 99 HAVING {having}"));
+    }
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        for s in ITEMS {
+            f.execute(s).await.unwrap();
+            r.execute_batch(s).unwrap();
+        }
+        let mut wrong = Vec::new();
+        for sql in &queries {
+            let stock = rq(&r, sql);
+            let prepared = match f.prepare(sql).await {
+                Ok(statement) => statement.query().await.map_or_else(
+                    |e| vec![vec![format!("<ERR {e:?}>")]],
+                    |rows| {
+                        rows.iter()
+                            .map(|row| row.values().iter().map(tag_f).collect())
+                            .collect()
+                    },
+                ),
+                Err(e) => vec![vec![format!("<ERR {e:?}>")]],
+            };
+            for (how, ours) in [("query", fq(&f, sql).await), ("prepared", prepared)] {
+                if ours != stock {
+                    wrong.push(format!("{how} `{sql}`\n    ours  {ours:?}\n    stock {stock:?}"));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} differ:\n{}",
+            wrong.len(),
+            queries.len() * 2,
+            wrong.join("\n")
+        );
+    });
+}

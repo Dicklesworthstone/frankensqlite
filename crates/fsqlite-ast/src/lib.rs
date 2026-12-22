@@ -1254,6 +1254,95 @@ impl Expr {
         }
     }
 
+    /// Calls `visit` on each of this expression's direct operands, leaving its
+    /// subqueries out: the operands [`Self::any_operand`] tests.
+    pub fn for_each_operand_mut(&mut self, mut visit: impl FnMut(&mut Self)) {
+        match self {
+            Self::BinaryOp { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Self::UnaryOp { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::Collate { expr, .. }
+            | Self::IsNull { expr, .. } => visit(expr),
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                visit(expr);
+                visit(low);
+                visit(high);
+            }
+            Self::In { expr, set, .. } => {
+                visit(expr);
+                if let InSet::List(values) = set {
+                    values.iter_mut().for_each(visit);
+                }
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                visit(expr);
+                visit(pattern);
+                if let Some(escape) = escape {
+                    visit(escape);
+                }
+            }
+            Self::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    visit(operand);
+                }
+                for (when, then) in whens {
+                    visit(when);
+                    visit(then);
+                }
+                if let Some(else_expr) = else_expr {
+                    visit(else_expr);
+                }
+            }
+            Self::FunctionCall {
+                args,
+                order_by,
+                filter,
+                ..
+            } => {
+                if let FunctionArgs::List(exprs) = args {
+                    exprs.iter_mut().for_each(&mut visit);
+                }
+                for term in order_by {
+                    visit(&mut term.expr);
+                }
+                if let Some(filter) = filter {
+                    visit(filter);
+                }
+            }
+            Self::JsonAccess { expr, path, .. } => {
+                visit(expr);
+                visit(path);
+            }
+            Self::RowValue(values, _) => values.iter_mut().for_each(visit),
+            Self::Raise { message, .. } => {
+                if let Some(message) = message {
+                    visit(message);
+                }
+            }
+            Self::Exists { .. }
+            | Self::Subquery(..)
+            | Self::BoundOuterValue { .. }
+            | Self::Literal(..)
+            | Self::Column(..)
+            | Self::Placeholder(..) => {}
+        }
+    }
+
     /// Whether this expression contains a `RAISE(...)` outside its subqueries.
     #[must_use]
     pub fn contains_raise(&self) -> bool {

@@ -14406,7 +14406,7 @@ struct AggColumn {
     hidden: bool,
     /// For multi-aggregate wrappers: the indices (into the agg_columns vec) of
     /// all aggregates referenced by the wrapper expression.  Placeholder columns
-    /// `__agg_0__`, `__agg_1__`, … map to these indices.
+    /// ([`finished_aggregate_name`]) map to these indices.
     multi_agg_indices: Vec<usize>,
     /// Bare (non-aggregate) expression in an aggregate query without GROUP BY.
     /// SQLite allows `SELECT max(x), y FROM t` — `y` takes its value from the
@@ -24648,6 +24648,48 @@ struct BareRowCapture {
     minmax_filtered_magnet: bool,
 }
 
+/// bd-9zlcs: a scan-referencing bare expression such as `typeof(a)` captured
+/// its value on the first scanned row (gated by `first_row_flag`). Over an
+/// EMPTY input group the scan never ran, so `accum_reg` still holds its NULL
+/// init — but stock evaluates the expression against NULL columns (e.g.
+/// `typeof(a)` over zero rows = typeof(NULL) = 'null', not NULL). Emit that
+/// empty-group evaluation, guarded so a non-empty group keeps its captured
+/// value byte-for-byte.
+fn emit_bare_value_of_empty_group(
+    b: &mut ProgramBuilder,
+    bare: &Expr,
+    accum_reg: i32,
+    first_row_flag: i32,
+    row: &ScanCtx<'_>,
+) {
+    let skip_empty = b.emit_label();
+    b.emit_jump_to_label(Opcode::If, first_row_flag, 0, skip_empty, P4::None, 0);
+    let ncols = i32::try_from(row.table.columns.len()).unwrap_or(0);
+    if ncols > 0 {
+        let null_base = b.alloc_regs(ncols);
+        b.emit_op(
+            Opcode::Null,
+            0,
+            null_base,
+            null_base + ncols - 1,
+            P4::None,
+            0,
+        );
+        let null_ctx = ScanCtx {
+            cursor: row.cursor,
+            table: row.table,
+            table_alias: row.table_alias,
+            schema: row.schema,
+            register_base: Some(RegisterRow::columns(null_base)),
+            secondaries: &[],
+        };
+        emit_expr(b, bare, accum_reg, Some(&null_ctx));
+    } else {
+        emit_expr(b, bare, accum_reg, None);
+    }
+    b.resolve_label(skip_empty);
+}
+
 /// Whether an aggregate column is a one-argument min() or max().
 fn agg_column_is_minmax(agg: &AggColumn) -> bool {
     agg.bare_expr.is_none()
@@ -30494,7 +30536,7 @@ fn codegen_select_aggregate(
     }
 
     // Parse aggregate columns: extract function name, arg count, arg column index.
-    let mut agg_columns = parse_aggregate_columns(columns, table, table_alias)?;
+    let mut agg_columns = parse_aggregate_columns(columns, table, table_alias, schema)?;
 
     // Leaf-seek fast path for `MAX(rowid)` / `MIN(rowid)` with no WHERE/HAVING
     // (this function is only reached when GROUP BY is empty). Stock SQLite
@@ -30676,6 +30718,7 @@ fn codegen_select_aggregate(
         // so a HAVING predicate on an unprojected column resolves to a real
         // value instead of NULL.
         collect_having_bare_columns(having_expr, table, table_alias, &mut agg_columns);
+        collect_having_row_subqueries(having_expr, table, table_alias, schema, &mut agg_columns);
         agg_exprs.resize(agg_columns.len(), None);
     }
 
@@ -32717,40 +32760,15 @@ fn codegen_select_aggregate(
             if !expr_references_scan(bare, table, table_alias) {
                 emit_expr(b, bare, accum_reg, None);
             } else {
-                // bd-9zlcs: a scan-referencing bare expression such as
-                // `typeof(a)` captured its value on the first scanned row
-                // (gated by `first_row_flag`). Over an EMPTY input group the
-                // scan never ran, so `accum_reg` still holds its NULL init —
-                // but stock evaluates the expression against NULL columns
-                // (e.g. `typeof(a)` over zero rows = typeof(NULL) = 'null',
-                // not NULL). Emit that empty-group evaluation, guarded so a
-                // non-empty group keeps its captured value byte-for-byte.
-                let skip_empty = b.emit_label();
-                b.emit_jump_to_label(Opcode::If, first_row_flag, 0, skip_empty, P4::None, 0);
-                let ncols = i32::try_from(table.columns.len()).unwrap_or(0);
-                if ncols > 0 {
-                    let null_base = b.alloc_regs(ncols);
-                    b.emit_op(
-                        Opcode::Null,
-                        0,
-                        null_base,
-                        null_base + ncols - 1,
-                        P4::None,
-                        0,
-                    );
-                    let null_ctx = ScanCtx {
-                        cursor,
-                        table,
-                        table_alias,
-                        schema: Some(schema),
-                        register_base: Some(RegisterRow::columns(null_base)),
-                        secondaries: &[],
-                    };
-                    emit_expr(b, bare, accum_reg, Some(&null_ctx));
-                } else {
-                    emit_expr(b, bare, accum_reg, None);
-                }
-                b.resolve_label(skip_empty);
+                let row = ScanCtx {
+                    cursor,
+                    table,
+                    table_alias,
+                    schema: Some(schema),
+                    register_base: None,
+                    secondaries: &[],
+                };
+                emit_bare_value_of_empty_group(b, bare, accum_reg, first_row_flag, &row);
             }
             continue;
         }
@@ -32823,14 +32841,22 @@ fn codegen_select_aggregate(
                 } else {
                     // Multi-aggregate wrapper: build fake table with columns
                     // for each referenced accumulator.
+                    let row = ScanCtx {
+                        cursor,
+                        table,
+                        table_alias,
+                        schema: Some(schema),
+                        register_base: None,
+                        secondaries: &[],
+                    };
                     emit_multi_agg_wrapper(
                         b,
                         wrapper,
                         result_reg,
                         accum_base,
+                        &agg_columns,
                         &agg.multi_agg_indices,
-                        cursor,
-                        Some(schema),
+                        &row,
                     );
                 }
             }
@@ -32932,6 +32958,7 @@ fn parse_aggregate_columns(
     columns: &[ResultColumn],
     table: &TableSchema,
     table_alias: Option<&str>,
+    schema: &[TableSchema],
 ) -> Result<Vec<AggColumn>, CodegenError> {
     let mut agg_cols = Vec::with_capacity(columns.len());
     for col in columns {
@@ -33033,8 +33060,11 @@ fn parse_aggregate_columns(
                 let single_ok = if let Some((inner_agg, ref wrapper)) =
                     extract_inner_aggregate(expr, table, table_alias)
                 {
-                    if is_aggregate_expr(wrapper) {
-                        // Wrapper still contains aggregates → need multi-agg path.
+                    if is_aggregate_expr(wrapper)
+                        || reads_scanned_row(wrapper, table, table_alias, schema)
+                    {
+                        // The wrapper needs other values beside this aggregate
+                        // → need multi-agg path.
                         false
                     } else {
                         agg_cols.push(AggColumn {
@@ -33048,7 +33078,7 @@ fn parse_aggregate_columns(
                 };
                 if !single_ok {
                     // Multi-aggregate: e.g. MAX(x) - MIN(x).
-                    let (extracted, wrapper) =
+                    let (mut extracted, mut wrapper) =
                         extract_all_inner_aggregates(expr, table, table_alias);
                     if extracted.is_empty() {
                         return Err(CodegenError::Unsupported(
@@ -33056,6 +33086,13 @@ fn parse_aggregate_columns(
                                 .to_owned(),
                         ));
                     }
+                    capture_scanned_row_values(
+                        &mut wrapper,
+                        table,
+                        table_alias,
+                        schema,
+                        &mut extracted,
+                    );
                     // Record indices of hidden agg columns for the wrapper.
                     let base_idx = agg_cols.len();
                     let indices: Vec<usize> = (base_idx..base_idx + extracted.len()).collect();
@@ -33107,6 +33144,119 @@ fn parse_aggregate_columns(
     Ok(agg_cols)
 }
 
+/// Whether `expr`, an operand of an expression over finished aggregates, is a
+/// value of the scanned row: one of its columns, or a subquery that may read
+/// them.
+fn is_scanned_row_value(
+    expr: &Expr,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+) -> bool {
+    match expr {
+        Expr::Column(..) => resolve_column_ref(expr, table, table_alias).is_some(),
+        Expr::Subquery(select, _)
+        | Expr::Exists {
+            subquery: select, ..
+        } => !scalar_probe_is_independent(select, schema),
+        Expr::In {
+            set: InSet::Subquery(select),
+            ..
+        } => !is_aggregate_expr(expr) && !scalar_probe_is_independent(select, schema),
+        _ => false,
+    }
+}
+
+/// Whether an expression over finished aggregates also reads the scanned row.
+fn reads_scanned_row(
+    expr: &Expr,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+) -> bool {
+    is_scanned_row_value(expr, table, table_alias, schema)
+        || expr.any_operand(|operand| reads_scanned_row(operand, table, table_alias, schema))
+}
+
+/// An expression over finished aggregates is evaluated after the scan, when no
+/// row is left to read. Give each value it takes from the scanned row a hidden
+/// bare column, which keeps the value of the row SQLite takes bare columns
+/// from, and read that instead (bd-aggbs).
+fn capture_scanned_row_values(
+    expr: &mut Expr,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+    agg_cols: &mut Vec<AggColumn>,
+) {
+    if !is_scanned_row_value(expr, table, table_alias, schema) {
+        expr.for_each_operand_mut(|operand| {
+            capture_scanned_row_values(operand, table, table_alias, schema, agg_cols);
+        });
+        return;
+    }
+    let index = push_hidden_bare_aggregate(agg_cols, expr);
+    let name = finished_aggregate_name(index, Some(&*expr));
+    *expr = Expr::Column(ColumnRef::bare(name.as_str()), expr.span());
+}
+
+/// Capture `expr` from the scanned row in a hidden bare column, unless one
+/// already holds it. Returns the column's index.
+fn push_hidden_bare_aggregate(agg_cols: &mut Vec<AggColumn>, expr: &Expr) -> usize {
+    if let Some(index) = agg_cols
+        .iter()
+        .position(|agg| agg.bare_expr.as_deref() == Some(expr))
+    {
+        return index;
+    }
+    push_bare_aggregate_expr(agg_cols, expr.clone());
+    let index = agg_cols.len() - 1;
+    agg_cols[index].hidden = true;
+    index
+}
+
+/// The name an expression over finished aggregates reads the value at `index`
+/// by. Only a captured table column has a declared affinity and collation.
+fn finished_aggregate_name(index: usize, bare_expr: Option<&Expr>) -> String {
+    if matches!(bare_expr, Some(Expr::Column(..))) {
+        format!("__agg_{index}__")
+    } else {
+        format!("{HAVING_COMPUTED_COL_PREFIX}agg_{index}")
+    }
+}
+
+/// The column that stands for the finished value `index` in an expression over
+/// aggregates: an aggregate's result, or the row value `bare_expr` captured in
+/// the scan `row`.
+fn finished_aggregate_column(
+    index: usize,
+    bare_expr: Option<&Expr>,
+    row: Option<&ScanCtx<'_>>,
+) -> ColumnInfo {
+    let affinity = match bare_expr {
+        Some(expr) if expr_has_declared_affinity(expr, row) => {
+            char::from(expr_affinity(expr, row))
+        }
+        _ => ColumnInfo::NO_AFFINITY,
+    };
+    ColumnInfo {
+        name: finished_aggregate_name(index, bare_expr),
+        affinity,
+        is_ipk: false,
+        type_name: Some("ANY".to_owned()),
+        notnull: false,
+        unique: false,
+        default_value: None,
+        strict_type: None,
+        generated_expr: None,
+        generated_stored: None,
+        collation: bare_expr
+            .and_then(|expr| declared_collation_ctx(expr, row))
+            .map(str::to_owned),
+        conflict_action: None,
+    }
+}
+
 /// Emit bytecode for an aggregate wrapper expression.
 ///
 /// Handles COALESCE/IFNULL patterns: if the aggregate result in `result_reg`
@@ -33118,12 +33268,20 @@ fn emit_agg_wrapper(
     cursor: i32,
     schema: &[TableSchema],
 ) {
-    let names = vec!["__agg_result__".to_owned()];
-    emit_agg_placeholder_expr(b, wrapper, result_reg, names, result_reg, cursor, Some(schema));
+    let columns = vec![finished_aggregate_column(0, None, None)];
+    emit_agg_placeholder_expr(
+        b,
+        wrapper,
+        result_reg,
+        columns,
+        result_reg,
+        cursor,
+        Some(schema),
+    );
 }
 
 /// Evaluate an expression over finished aggregates, whose values it reads as
-/// columns: the column `names[i]` is register `values + i`.
+/// columns: `columns[i]` is register `values + i`.
 ///
 /// `schema` lets the expression hold a subquery over tables
 /// (`count(*) IN (SELECT ...)`), which scans on cursors numbered from
@@ -33132,28 +33290,11 @@ fn emit_agg_placeholder_expr(
     b: &mut ProgramBuilder,
     expr: &Expr,
     result_reg: i32,
-    names: Vec<String>,
+    columns: Vec<ColumnInfo>,
     values: i32,
     cursor: i32,
     schema: Option<&[TableSchema]>,
 ) {
-    let columns = names
-        .into_iter()
-        .map(|name| ColumnInfo {
-            name,
-            affinity: ColumnInfo::NO_AFFINITY,
-            is_ipk: false,
-            type_name: Some("ANY".to_owned()),
-            notnull: false,
-            unique: false,
-            default_value: None,
-            strict_type: None,
-            generated_expr: None,
-            generated_stored: None,
-            collation: None,
-            conflict_action: None,
-        })
-        .collect();
     let placeholders = TableSchema {
         name: String::new(),
         root_page: 0,
@@ -33185,29 +33326,33 @@ fn emit_agg_placeholder_expr(
 ///
 /// Evaluate a simple aggregate wrapper expression (e.g. `COUNT(*) - 1`).
 ///
-/// The wrapper uses a single placeholder column `__agg_result__` that maps
-/// to the finalized aggregate value in `accum_reg`.
+/// The wrapper uses a single placeholder column that maps to the finalized
+/// aggregate value in `accum_reg`. `row` is the aggregate's own scan.
 fn emit_simple_agg_wrapper(
     b: &mut ProgramBuilder,
     wrapper: &Expr,
     result_reg: i32,
     accum_reg: i32,
+    row: &ScanCtx<'_>,
 ) {
-    let names = vec!["__agg_result__".to_owned()];
-    emit_agg_placeholder_expr(b, wrapper, result_reg, names, accum_reg, 0, None);
+    let columns = vec![finished_aggregate_column(0, None, None)];
+    emit_agg_placeholder_expr(
+        b, wrapper, result_reg, columns, accum_reg, row.cursor, row.schema,
+    );
 }
 
 /// Handles patterns like `MAX(x) - MIN(x)` where the wrapper contains
-/// placeholder columns `__agg_0__`, `__agg_1__`, … that map to accumulator
-/// registers at `accum_base + multi_agg_indices[N]`.
+/// numbered placeholder columns ([`finished_aggregate_name`]) that map to
+/// accumulator registers at `accum_base + multi_agg_indices[N]`. `row` is the
+/// aggregates' own scan.
 fn emit_multi_agg_wrapper(
     b: &mut ProgramBuilder,
     wrapper: &Expr,
     result_reg: i32,
     accum_base: i32,
+    agg_columns: &[AggColumn],
     multi_agg_indices: &[usize],
-    cursor: i32,
-    schema: Option<&[TableSchema]>,
+    row: &ScanCtx<'_>,
 ) {
     // Copy accumulators into a contiguous register block so the fake scan
     // context can address them via register_base + column_index.
@@ -33220,17 +33365,23 @@ fn emit_multi_agg_wrapper(
         b.emit_op(Opcode::Copy, src, dst, 0, P4::None, 0);
     }
 
-    let names = (0..multi_agg_indices.len())
-        .map(|i| format!("__agg_{i}__"))
+    let columns = multi_agg_indices
+        .iter()
+        .enumerate()
+        .map(|(i, &agg_idx)| {
+            finished_aggregate_column(i, agg_columns[agg_idx].bare_expr.as_deref(), Some(row))
+        })
         .collect();
-    emit_agg_placeholder_expr(b, wrapper, result_reg, names, fake_base, cursor, schema);
+    emit_agg_placeholder_expr(
+        b, wrapper, result_reg, columns, fake_base, row.cursor, row.schema,
+    );
 }
 
 /// Extract the single aggregate function call from a wrapper expression.
 ///
 /// Returns `(AggColumn, wrapper_expr)` where `wrapper_expr` has the aggregate
-/// call replaced with a `ColumnRef` placeholder named `__agg_result__` that
-/// the codegen emitter will substitute with the accumulator register.
+/// call replaced with a `ColumnRef` placeholder ([`finished_aggregate_name`])
+/// that the codegen emitter will substitute with the accumulator register.
 ///
 /// Handles patterns like `COALESCE(MAX(x), 0)`, `ABS(SUM(x))`, etc.
 fn extract_inner_aggregate(
@@ -33317,7 +33468,10 @@ fn extract_inner_aggregate(
                 }
             }
         };
-        let placeholder = Expr::Column(ColumnRef::bare("__agg_result__"), fsqlite_ast::Span::ZERO);
+        let placeholder = Expr::Column(
+            ColumnRef::bare(finished_aggregate_name(0, None).as_str()),
+            fsqlite_ast::Span::ZERO,
+        );
         return Some((agg_col, placeholder));
     }
 
@@ -33511,7 +33665,7 @@ fn extract_inner_aggregate(
 }
 
 /// Extract ALL aggregate function calls from an expression, replacing each
-/// with a numbered placeholder `__agg_N__`.  Returns the list of extracted
+/// with a numbered placeholder.  Returns the list of extracted
 /// aggregates and the rewritten wrapper expression.
 ///
 /// Used for expressions like `MAX(x) - MIN(x)` that contain multiple
@@ -33527,7 +33681,7 @@ fn extract_all_inner_aggregates(
 }
 
 /// Recursively rewrite an expression, replacing each aggregate function call
-/// with a `ColumnRef::bare("__agg_N__")` placeholder and collecting the
+/// with a `ColumnRef` placeholder ([`finished_aggregate_name`]) and collecting the
 /// corresponding `AggColumn`.
 fn rewrite_aggregates_recursive(
     expr: &Expr,
@@ -33620,7 +33774,7 @@ fn rewrite_aggregates_recursive(
             }
         };
         agg_cols.push(agg_col);
-        let placeholder_name = format!("__agg_{idx}__");
+        let placeholder_name = finished_aggregate_name(idx, None);
         return Expr::Column(
             ColumnRef::bare(placeholder_name.as_str()),
             fsqlite_ast::Span::ZERO,
@@ -34751,6 +34905,31 @@ fn collect_having_bare_columns(
             }
         }
         _ => {}
+    }
+}
+
+/// Capture every subquery of a HAVING clause that may read the scanned row, as
+/// [`collect_having_bare_columns`] captures the row's columns: HAVING is
+/// evaluated after the scan (bd-aggbs).
+fn collect_having_row_subqueries(
+    expr: &Expr,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+    agg_columns: &mut Vec<AggColumn>,
+) {
+    match expr {
+        Expr::FunctionCall { name, args, .. } if is_aggregate_function_call(name, args) => {}
+        Expr::Column(..) => {}
+        _ if is_scanned_row_value(expr, table, table_alias, schema) => {
+            push_hidden_bare_aggregate(agg_columns, expr);
+        }
+        _ => {
+            expr.any_operand(|operand| {
+                collect_having_row_subqueries(operand, table, table_alias, schema, agg_columns);
+                false
+            });
+        }
     }
 }
 
@@ -46968,7 +47147,8 @@ fn having_scalar_subquery_is_vdbe_supported(
         return false;
     }
     if is_aggregate_expr(expr) {
-        let Ok(agg_cols) = parse_aggregate_columns(columns, inner_table, inner_alias) else {
+        let Ok(agg_cols) = parse_aggregate_columns(columns, inner_table, inner_alias, schema)
+        else {
             return false;
         };
         if agg_cols.is_empty() {
@@ -47380,6 +47560,28 @@ fn lower_having_expr(
             }
         }
         return Expr::Literal(Literal::Null, *span);
+    }
+
+    // A subquery that reads the scanned row was captured with the bare columns.
+    if env.prev_key_base.is_none()
+        && matches!(
+            expr,
+            Expr::Subquery(..)
+                | Expr::Exists { .. }
+                | Expr::In {
+                    set: InSet::Subquery(_),
+                    ..
+                }
+        )
+        && let Some(agg_i) = env
+            .agg_columns
+            .iter()
+            .position(|agg| agg.bare_expr.as_deref() == Some(expr))
+    {
+        let captured = finished_aggregate_column(agg_i, Some(expr), Some(env.scan));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let source_reg = env.accum_base + agg_i as i32;
+        return slots.bind_slot(source_reg, true, captured.affinity, None, expr.span());
     }
 
     // 4. Recurse into all compound / scalar expressions.
@@ -58749,7 +58951,12 @@ fn emit_scalar_aggregate_subquery(
     _done_label: crate::Label,
 ) {
     // Parse the aggregate columns.
-    let Ok(agg_cols) = parse_aggregate_columns(columns, sub_ctx.table, sub_ctx.table_alias) else {
+    let Ok(agg_cols) = parse_aggregate_columns(
+        columns,
+        sub_ctx.table,
+        sub_ctx.table_alias,
+        sub_ctx.schema.unwrap_or_default(),
+    ) else {
         return;
     };
 
@@ -58760,11 +58967,12 @@ fn emit_scalar_aggregate_subquery(
     let accum_reg = b.alloc_temp();
     b.emit_op(Opcode::Null, 0, accum_reg, 0, P4::None, 0);
 
-    // Separate real (hidden) aggregates from the output entry (which may
-    // have a wrapper_expr for complex expressions like COUNT(*) - 1).
+    // Separate the accumulated values, aggregates and the row values beside
+    // them, from the output entry (which may have a wrapper_expr for complex
+    // expressions like COUNT(*) - 1).
     let real_aggs: Vec<&AggColumn> = agg_cols
         .iter()
-        .filter(|a| a.bare_expr.is_none() && (!a.name.is_empty() || a.multi_agg_indices.is_empty()))
+        .filter(|a| !a.name.is_empty() || a.multi_agg_indices.is_empty())
         .collect();
     let output_entry = agg_cols.last();
 
@@ -58781,6 +58989,14 @@ fn emit_scalar_aggregate_subquery(
         #[allow(clippy::cast_possible_wrap)]
         b.emit_op(Opcode::Null, 0, accum_base + i as i32, 0, P4::None, 0);
     }
+    // Row values beside the aggregates come from the first row.
+    let first_row_flag = real_aggs
+        .iter()
+        .any(|agg| agg.bare_expr.is_some())
+        .then(|| b.alloc_reg());
+    if let Some(flag) = first_row_flag {
+        b.emit_op(Opcode::Integer, 0, flag, 0, P4::None, 0);
+    }
 
     let finalize_label = b.emit_label();
     emit_scalar_subquery_rows(
@@ -58793,6 +59009,15 @@ fn emit_scalar_aggregate_subquery(
         &mut |b, _next| {
             // AggStep for each real aggregate in the loop body.
             for (i, agg) in real_aggs.iter().enumerate() {
+                if let (Some(bare), Some(flag)) = (agg.bare_expr.as_deref(), first_row_flag) {
+                    let skip_bare = b.emit_label();
+                    b.emit_jump_to_label(Opcode::If, flag, 0, skip_bare, P4::None, 0);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let accum_reg = accum_base + i as i32;
+                    emit_expr_with_fallback(b, bare, accum_reg, sub_ctx, Some(outer_ctx));
+                    b.resolve_label(skip_bare);
+                    continue;
+                }
                 let total_args = agg.num_args.max(1);
                 let arg_base = b.alloc_regs(total_args);
                 if agg.num_args > 0 {
@@ -58832,12 +59057,21 @@ fn emit_scalar_aggregate_subquery(
                     );
                 }
             }
+            if let Some(flag) = first_row_flag {
+                b.emit_op(Opcode::Integer, 1, flag, 0, P4::None, 0);
+            }
         },
     );
 
     // Finalize all accumulators.
     b.resolve_label(finalize_label);
     for (i, agg) in real_aggs.iter().enumerate() {
+        if let (Some(bare), Some(flag)) = (agg.bare_expr.as_deref(), first_row_flag) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let accum_reg = accum_base + i as i32;
+            emit_bare_value_of_empty_group(b, bare, accum_reg, flag, sub_ctx);
+            continue;
+        }
         #[allow(clippy::cast_possible_wrap)]
         b.emit_op(
             Opcode::AggFinal,
@@ -58854,17 +59088,17 @@ fn emit_scalar_aggregate_subquery(
         if let Some(ref wrapper) = entry.wrapper_expr {
             if entry.multi_agg_indices.is_empty() {
                 // Simple wrapper (e.g. COUNT(*) - 1): evaluate the wrapper
-                // expression with __agg_result__ mapped to accum_reg.
-                emit_simple_agg_wrapper(b, wrapper, reg, accum_reg);
+                // expression with its placeholder mapped to accum_reg.
+                emit_simple_agg_wrapper(b, wrapper, reg, accum_reg, sub_ctx);
             } else {
                 emit_multi_agg_wrapper(
                     b,
                     wrapper,
                     reg,
                     accum_base,
+                    &agg_cols,
                     &entry.multi_agg_indices,
-                    0,
-                    None,
+                    sub_ctx,
                 );
             }
         } else {
@@ -79096,7 +79330,7 @@ mod tests {
                 assert!(test_failure(), "aggregate fixture must be a SELECT core");
                 return (stmt, Vec::new());
             };
-            let aggregates = parse_aggregate_columns(columns, table, None)
+            let aggregates = parse_aggregate_columns(columns, table, None, &[])
                 .expect("aggregate fixture should parse");
             (stmt, aggregates)
         }
