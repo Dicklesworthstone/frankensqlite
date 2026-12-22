@@ -123361,7 +123361,7 @@ impl Connection {
                 rewrite_rowid_aliases_in_expr(expr, &table_schema, real_col);
             }
         }
-        resolve_group_by_aliases(&mut group_by_rewritten, &expanded_columns, &col_map);
+        resolve_group_by_aliases(&mut group_by_rewritten, &expanded_columns, &col_map)?;
         if group_by_rewritten.iter().any(expr_has_any_subquery) {
             return Ok(None);
         }
