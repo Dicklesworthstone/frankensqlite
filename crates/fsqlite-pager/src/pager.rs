@@ -51103,7 +51103,7 @@ mod tests {
             // 3. On a fresh pager reading the same file (matching a read-only
             //    connection), scanning all 64 pages allocates at most BUDGET
             //    pool slots and retains 0 idle aligned PageBuf bytes.
-            let (ro_pager, _) = {
+            let ro_pager = {
                 let vfs = MemoryVfs::new();
                 let seed_pager =
                     SimplePager::open(vfs.clone(), Path::new("/gh525_ro_compact.db"), PageSize::DEFAULT)
@@ -51116,10 +51116,9 @@ mod tests {
                     w.write_page(&cx, pno, &sample_page(marker)).await.unwrap();
                 }
                 w.commit(&cx).await.unwrap();
-                let ro = SimplePager::open(vfs, Path::new("/gh525_ro_compact.db"), PageSize::DEFAULT)
+                SimplePager::open(vfs, Path::new("/gh525_ro_compact.db"), PageSize::DEFAULT)
                     .await
-                    .unwrap();
-                (ro, ())
+                    .unwrap()
             };
             ro_pager.bind_shared_connection_count(Arc::new(AtomicUsize::new(1)));
             ro_pager.set_cache_page_budget(BUDGET).unwrap();
