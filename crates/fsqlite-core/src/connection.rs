@@ -92989,11 +92989,38 @@ impl Connection {
             return Ok(());
         }
 
+        // Taken before the module creates its shadow tables: their CREATE TABLE
+        // reads the same slot. Stock reads a database name in stored text as
+        // corruption, so the fallback rendering drops it too (bd-ppy1z).
+        let stored_sql = self
+            .take_pending_ddl_source_for_storage(StoredCreateTail::LastToken)
+            .as_deref()
+            .and_then(normalize_create_object_sql_for_storage)
+            .unwrap_or_else(|| {
+                let mut stored_create = create.clone();
+                stored_create.name.schema = None;
+                stored_create.if_not_exists = false;
+                stored_create.to_string()
+            });
+
         // Try the registered module registry first, then fall back to FTS5.
         let factory = {
             let modules = self.vtab_modules.borrow();
             modules.get(&module_key).cloned()
         };
+        // bd-4yswv: there are no TEMP virtual tables yet, and creating one in
+        // MAIN leaves a file neither engine opens. An unknown module keeps
+        // stock's own error below.
+        let targets_temp = create
+            .name
+            .schema
+            .as_deref()
+            .is_some_and(|schema| schema.eq_ignore_ascii_case("temp"));
+        if targets_temp && (factory.is_some() || module_key == "FTS5") {
+            return Err(FrankenError::NotImplemented(format!(
+                "TEMP virtual tables are not supported yet: temp.{table_name}"
+            )));
+        }
         if let Some(factory) = factory {
             // Build the args vector following the SQLite convention:
             //   args[0] = module name
@@ -93030,7 +93057,7 @@ impl Connection {
                     .create_rootpage_zero_fts5_virtual_table(
                         &table_name,
                         col_infos,
-                        &create.to_string(),
+                        &stored_sql,
                         pending_instance,
                         &create.args,
                     )
@@ -93044,7 +93071,7 @@ impl Connection {
                     .create_rootpage_zero_rtree_virtual_table(
                         &table_name,
                         col_infos,
-                        &create.to_string(),
+                        &stored_sql,
                         pending_instance,
                     )
                     .await;
@@ -93089,14 +93116,8 @@ impl Connection {
                 ));
             }
 
-            self.insert_sqlite_master_row(
-                "table",
-                &table_name,
-                &table_name,
-                root_page,
-                &create.to_string(),
-            )
-            .await?;
+            self.insert_sqlite_master_row("table", &table_name, &table_name, root_page, &stored_sql)
+                .await?;
             self.increment_schema_cookie().await?;
             return Ok(());
         }
@@ -93137,14 +93158,8 @@ impl Connection {
         });
         self.rebuild_schema_indices();
 
-        self.insert_sqlite_master_row(
-            "table",
-            &table_name,
-            &table_name,
-            root_page,
-            &create.to_string(),
-        )
-        .await?;
+        self.insert_sqlite_master_row("table", &table_name, &table_name, root_page, &stored_sql)
+            .await?;
         self.increment_schema_cookie().await?;
         Ok(())
     }
@@ -158496,9 +158511,10 @@ fn normalize_create_table_sql_for_storage(source: &str) -> Option<String> {
 }
 
 /// The `sqlite_master.sql` text stock SQLite stores for `CREATE [UNIQUE] INDEX`,
-/// `CREATE [TEMP] VIEW` or `CREATE [TEMP] TRIGGER`: `CREATE [UNIQUE ]<KIND> `
-/// followed by the source from the object name onward, verbatim. `TEMP`, `IF
-/// NOT EXISTS` and a schema qualifier are dropped (bd-i95tk).
+/// `CREATE [TEMP] VIEW`, `CREATE [TEMP] TRIGGER` or `CREATE VIRTUAL TABLE`:
+/// `CREATE [UNIQUE ]<KIND> ` followed by the source from the object name
+/// onward, verbatim. `TEMP`, `IF NOT EXISTS` and a schema qualifier are dropped
+/// (bd-i95tk).
 fn normalize_create_object_sql_for_storage(source: &str) -> Option<String> {
     use fsqlite_parser::{Lexer, TokenKind};
 
@@ -158515,6 +158531,12 @@ fn normalize_create_object_sql_for_storage(source: &str) -> Option<String> {
         TokenKind::KwIndex => "INDEX",
         TokenKind::KwView if !unique => "VIEW",
         TokenKind::KwTrigger if !unique => "TRIGGER",
+        TokenKind::KwVirtual if !unique => {
+            if lexer.next_token().kind != TokenKind::KwTable {
+                return None;
+            }
+            "VIRTUAL TABLE"
+        }
         _ => return None,
     };
     let mut name = lexer.next_token();
@@ -158600,6 +158622,7 @@ fn stock_ships_virtual_table_module(module: &str) -> bool {
 fn statement_keeps_verbatim_source(statement: &Statement) -> bool {
     match statement {
         Statement::CreateTable(_)
+        | Statement::CreateVirtualTable(_)
         | Statement::CreateIndex(_)
         | Statement::CreateView(_)
         | Statement::CreateTrigger(_) => true,

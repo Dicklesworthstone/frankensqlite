@@ -14,6 +14,7 @@
 //! oracle on the identical DDL.
 
 use fsqlite::Connection;
+use fsqlite_error::FrankenError;
 use fsqlite_types::SqliteValue;
 
 async fn frank_master_sql(conn: &Connection, kind: &str, name: &str) -> String {
@@ -113,5 +114,130 @@ fn create_view_redundant_parens_persist_verbatim_gh350() {
             "v_guard",
         )
         .await;
+    });
+}
+
+/// Stock's view of a file: the stored text of `name`, its row count and the
+/// integrity check, or the first error.
+fn stock_reads(path: &std::path::Path, name: &str) -> rusqlite::Result<(String, i64, String)> {
+    let stock = rusqlite::Connection::open(path)?;
+    let sql = stock.query_row(
+        "SELECT sql FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
+        [name],
+        |row| row.get(0),
+    )?;
+    let rows = stock.query_row(&format!("SELECT count(*) FROM {name}"), [], |row| {
+        row.get(0)
+    })?;
+    let integrity = stock.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    Ok((sql, rows, integrity))
+}
+
+/// bd-ppy1z: stock reads a database name inside a stored CREATE VIRTUAL TABLE
+/// as corruption and refuses the whole file, so every form is written to a file
+/// by fsqlite and read back by stock.
+#[test]
+fn create_virtual_table_stores_the_text_stock_stores() {
+    const FTS: &str = "INSERT INTO vt VALUES ('hello world')";
+    const RTREE: &str = "INSERT INTO vt VALUES (1, 0.0, 1.0)";
+    // The first form is the control: it passes without the fix.
+    let cases = [
+        ("CREATE VIRTUAL TABLE vt USING fts5(x)", FTS),
+        ("CREATE VIRTUAL TABLE main.vt USING fts5(x)", FTS),
+        ("CREATE VIRTUAL TABLE \"main\".vt USING fts5(x)", FTS),
+        ("CREATE VIRTUAL TABLE [main].[vt] USING fts5(x)", FTS),
+        ("CREATE VIRTUAL TABLE main . vt USING fts5(x)", FTS),
+        (
+            "CREATE VIRTUAL TABLE IF NOT EXISTS main.vt USING fts5(x)",
+            FTS,
+        ),
+        (
+            "create virtual table \"Vt\" using fts5 ( x , prefix='2 3' ) ; -- end",
+            FTS,
+        ),
+        ("CREATE VIRTUAL TABLE vt /* c */ USING fts5(x)", FTS),
+        (
+            "CREATE VIRTUAL TABLE main.vt USING rtree(id, lo, hi)",
+            RTREE,
+        ),
+        (
+            "CREATE TABLE t(a); CREATE VIRTUAL TABLE main.vt USING fts5(x); CREATE INDEX i ON t(a)",
+            FTS,
+        ),
+    ];
+    asupersync::test_utils::run_test(|| async move {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut wrong = Vec::new();
+        for (index, (ddl, insert)) in cases.into_iter().enumerate() {
+            let ours = dir.path().join(format!("ours-{index}.db"));
+            let theirs = dir.path().join(format!("theirs-{index}.db"));
+            let conn = Connection::open(ours.to_str().expect("utf-8 path"))
+                .await
+                .expect("open");
+            conn.execute_batch(ddl)
+                .await
+                .unwrap_or_else(|error| panic!("fsqlite `{ddl}`: {error}"));
+            conn.execute(insert).await.expect("fsqlite insert");
+            conn.close().await.expect("close");
+            let stock = rusqlite::Connection::open(&theirs).expect("open stock");
+            stock
+                .execute_batch(&format!("{ddl}\n; {insert}"))
+                .unwrap_or_else(|error| panic!("stock `{ddl}`: {error}"));
+            drop(stock);
+
+            let expected = stock_reads(&theirs, "vt").expect("stock reads its own file");
+            match stock_reads(&ours, "vt") {
+                Ok(actual) if actual == expected => {}
+                actual => wrong.push(format!(
+                    "`{ddl}`\n  stock   {expected:?}\n  fsqlite {actual:?}"
+                )),
+            }
+            let reopened = Connection::open(ours.to_str().expect("utf-8 path"))
+                .await
+                .expect("reopen");
+            let rows = reopened
+                .query("SELECT count(*) FROM vt")
+                .await
+                .expect("fsqlite reads its own file");
+            assert_eq!(rows[0].values()[0], SqliteValue::Integer(1), "`{ddl}`");
+            reopened.close().await.expect("close reopened");
+        }
+        assert!(wrong.is_empty(), "stock disagrees:\n{}", wrong.join("\n"));
+    });
+}
+
+/// bd-ppy1z: `temp.vt` used to be created in MAIN, after which neither engine
+/// opened the file. It is refused until TEMP virtual tables exist (bd-4yswv).
+#[test]
+fn temp_virtual_table_is_refused_and_writes_nothing() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("temp-vtab.db");
+        let conn = Connection::open(path.to_str().expect("utf-8 path"))
+            .await
+            .expect("open");
+        conn.execute("CREATE TABLE keep(a)").await.expect("create");
+        for ddl in [
+            "CREATE VIRTUAL TABLE temp.vt USING fts5(x)",
+            "CREATE VIRTUAL TABLE \"TEMP\".vt USING rtree(id, lo, hi)",
+        ] {
+            let error = conn.execute(ddl).await.expect_err(ddl);
+            assert!(
+                matches!(error, FrankenError::NotImplemented(_)),
+                "`{ddl}`: {error:?}"
+            );
+        }
+        conn.execute("INSERT INTO keep VALUES (1)")
+            .await
+            .expect("the connection still works");
+        conn.close().await.expect("close");
+
+        let stock = rusqlite::Connection::open(&path).expect("open stock");
+        let names: String = stock
+            .query_row("SELECT group_concat(name) FROM sqlite_master", [], |row| {
+                row.get(0)
+            })
+            .expect("stock opens the file");
+        assert_eq!(names, "keep");
     });
 }
