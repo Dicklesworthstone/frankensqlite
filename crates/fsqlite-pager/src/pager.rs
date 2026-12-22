@@ -73379,6 +73379,38 @@ mod tests {
         assert_eq!(slot.active_async_waiter_count(), 0);
     }
 
+    /// Dropping one async waiter neither takes the broadcast from the waiter
+    /// that stays nor leaves it behind for a waiter that arrives later.
+    #[test]
+    fn test_keyed_wait_slot_async_cancel_does_not_steal_or_replay_broadcast() {
+        let slot = KeyedWaitSlot::default();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let observed = slot.generation();
+        let mut survivor = std::pin::pin!(slot.wait_for_change_async(observed));
+        assert!(survivor.as_mut().poll(&mut cx).is_pending());
+        {
+            let mut cancelled = std::pin::pin!(slot.wait_for_change_async(observed));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(slot.active_async_waiter_count(), 2);
+        }
+        assert_eq!(slot.active_async_waiter_count(), 1);
+        slot.signal();
+        assert_eq!(
+            survivor.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(KeyedWaitResult::Signaled)
+        );
+        assert_eq!(slot.active_async_waiter_count(), 0);
+        let mut fresh = std::pin::pin!(slot.wait_for_change_async(slot.generation()));
+        assert!(fresh.as_mut().poll(&mut cx).is_pending());
+        slot.signal();
+        assert_eq!(
+            fresh.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(KeyedWaitResult::Signaled)
+        );
+        assert_eq!(slot.active_async_waiter_count(), 0);
+        assert_eq!(slot.timeout_recovery_count(), 0);
+    }
+
     #[test]
     fn test_keyed_wait_registry_prunes_stale_slots_after_last_waiter_drops() {
         let registry = KeyedWaitRegistry::new();

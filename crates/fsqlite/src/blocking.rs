@@ -7728,6 +7728,55 @@ mod tests {
         assert_eq!(mine, theirs);
     }
 
+    /// Nested drivers on one thread, and a waker kept after its driver
+    /// returned, each have their own wake target, so a stale wake cannot
+    /// resume another driver.
+    #[test]
+    fn block_on_nested_and_retained_wakers_are_independent() {
+        let old = block_on(std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())));
+        let retained = block_on(std::future::poll_fn(|outer| {
+            assert!(!old.will_wake(outer.waker()));
+            block_on(std::future::poll_fn(|inner| {
+                assert!(!old.will_wake(inner.waker()));
+                assert!(!outer.waker().will_wake(inner.waker()));
+                Poll::Ready(())
+            }));
+            Poll::Ready(outer.waker().clone())
+        }));
+        block_on(std::future::poll_fn(|next| {
+            assert!(!retained.will_wake(next.waker()));
+            retained.wake_by_ref();
+            Poll::Ready(())
+        }));
+    }
+
+    /// A thread-local destructor may drive a future while its thread exits.
+    #[test]
+    fn block_on_can_run_during_thread_local_teardown() {
+        struct AtExit(Option<std::sync::mpsc::Sender<u32>>);
+        impl Drop for AtExit {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    sender.send(block_on(std::future::ready(7))).unwrap();
+                }
+            }
+        }
+        thread_local! {
+            static EXIT: std::cell::RefCell<AtExit> =
+                const { std::cell::RefCell::new(AtExit(None)) };
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            // Initialize this destructor before the first driver, so it is
+            // still pending if the driver has thread-local storage of its own.
+            EXIT.with(|slot| slot.borrow_mut().0 = Some(tx));
+            block_on(std::future::ready(()));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), 7);
+    }
+
     /// A future that is pending until another thread wakes it must resume: a
     /// driver that polled once, or lost a wake that arrived before it parked,
     /// would hang or return early here.

@@ -242159,6 +242159,166 @@ mod tests {
         });
     }
 
+    /// Statements prepared before a peer commits follow its rows, keep a pinned
+    /// transaction's view, and after the peer resets the WAL and alters the
+    /// table reprepare exactly once.
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_reads_follow_a_peer_commit_wal_reset_and_ddl() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prepared-read-peer.db");
+            let db = path.to_str().unwrap();
+            let conn = Connection::open(db).await.unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v BLOB);
+                 CREATE INDEX t_k ON t(k);
+                 INSERT INTO t VALUES (1, 10, NULL), (2, 20, zeroblob(131072));",
+            )
+            .await
+            .unwrap();
+            let by_id = conn.prepare("SELECT * FROM t WHERE id=?1").await.unwrap();
+            let by_key = conn.prepare("SELECT id FROM t WHERE k=?1").await.unwrap();
+            let one = [SqliteValue::Integer(1)];
+            conn.execute("INSERT INTO t VALUES (3, 30, NULL)").await.unwrap();
+            let first = by_id.query_row_with_params(&one).await.unwrap();
+            assert_eq!(row_values(&first)[1], SqliteValue::Integer(10));
+
+            let peer = Connection::open(db).await.unwrap();
+            peer.execute("UPDATE t SET k=11 WHERE id=1").await.unwrap();
+            let rows = by_key
+                .query_with_params(&[SqliteValue::Integer(11)])
+                .await
+                .unwrap();
+            assert_eq!(rows.iter().map(row_values).collect::<Vec<_>>(), vec![one.to_vec()]);
+            assert!(
+                by_key
+                    .query_with_params(&[SqliteValue::Integer(10)])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(!conn.active_txn_is_open_or_borrowed());
+
+            // A pinned transaction must not pick up the peer's new view.
+            conn.execute("BEGIN").await.unwrap();
+            let before = by_id.query_row_with_params(&one).await.unwrap();
+            peer.execute("UPDATE t SET k=12 WHERE id=1").await.unwrap();
+            let pinned = by_id.query_row_with_params(&one).await.unwrap();
+            assert_eq!(row_values(&before)[1], SqliteValue::Integer(11));
+            assert_eq!(row_values(&pinned), row_values(&before));
+            conn.execute("ROLLBACK").await.unwrap();
+            let reset = peer.query_row("PRAGMA wal_checkpoint(TRUNCATE)").await.unwrap();
+            assert_eq!(row_values(&reset)[0], SqliteValue::Integer(0));
+            peer.execute("ALTER TABLE t ADD COLUMN z TEXT DEFAULT 'new'")
+                .await
+                .unwrap();
+            let generation = by_id.reprepare_generation.get();
+            let result = by_id.query_row_with_params(&one).await.unwrap();
+            assert_eq!(by_id.reprepare_generation.get(), generation + 1);
+            assert_eq!(
+                row_values(&result),
+                vec![
+                    SqliteValue::Integer(1),
+                    SqliteValue::Integer(12),
+                    SqliteValue::Null,
+                    SqliteValue::Text("new".into()),
+                ]
+            );
+            assert!(!conn.active_txn_is_open_or_borrowed());
+            drop((by_id, by_key));
+            peer.close().await.unwrap();
+            conn.close().await.unwrap();
+            let stock = rusqlite::Connection::open(path).unwrap();
+            assert_eq!(
+                stock
+                    .query_row("SELECT k, z FROM t WHERE id=1", [], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .unwrap(),
+                (12, "new".to_owned())
+            );
+        });
+    }
+
+    /// Each autocommit insert through a prepared statement, including one that
+    /// splits a leaf, is visible to a stock reader before the next one runs, and
+    /// the insert is reprepared when a peer adds an index to its table.
+    #[cfg(feature = "native")]
+    #[test]
+    fn prepared_insert_autocommit_publishes_each_row_to_stock() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prepared-commits.db");
+            let db = path.to_str().unwrap();
+            let conn = Connection::open(db).await.unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v TEXT)",
+            )
+            .await
+            .unwrap();
+            let stmt = conn
+                .prepare("INSERT INTO t(k, v) VALUES(?1, ?2)")
+                .await
+                .unwrap();
+            let stock = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            for n in 1_i64..=120 {
+                let payload = format!("row-{n:04}-λ-{}", "x".repeat(100));
+                let args = [
+                    SqliteValue::Integer(n),
+                    SqliteValue::Text(payload.clone().into()),
+                ];
+                assert_eq!(stmt.execute_with_params(&args).await.unwrap(), 1);
+                assert_eq!(conn.last_insert_rowid(), n);
+                assert_eq!(conn.last_change_count(), 1);
+                assert_eq!(conn.total_change_count(), usize::try_from(n).unwrap());
+                let observed: (i64, String) = stock
+                    .query_row("SELECT k,v FROM t WHERE id=?1", [n], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .unwrap();
+                assert_eq!(observed, (n, payload));
+            }
+            conn.execute("PRAGMA query_only=ON").await.unwrap();
+            let args = [SqliteValue::Integer(121), SqliteValue::Null];
+            assert!(matches!(
+                stmt.execute_with_params(&args).await,
+                Err(FrankenError::ReadOnly)
+            ));
+            conn.execute("PRAGMA query_only=OFF").await.unwrap();
+            let peer = Connection::open(db).await.unwrap();
+            peer.execute("CREATE INDEX ix ON t(k)").await.unwrap();
+            assert_eq!(stmt.execute_with_params(&args).await.unwrap(), 1);
+            assert_eq!(stmt.reprepare_count(), 1);
+            let indexed: i64 = stock
+                .query_row("SELECT id FROM t INDEXED BY ix WHERE k=121", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(indexed, 121);
+            let seen: (i64, i64) = stock
+                .query_row("SELECT count(*),sum(k) FROM t", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(seen, (121, 7381));
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            drop(stock);
+            drop(stmt);
+            peer.close().await.unwrap();
+            conn.close().await.unwrap();
+        });
+    }
+
     #[test]
     fn prepared_reads_from_a_warm_file_still_prevent_write_skew() {
         asupersync::test_utils::run_test(|| async {
@@ -327566,6 +327726,60 @@ mod pager_routing_tests {
                 "file-backed WAL concurrent BEGIN should take its publication from the transaction it opens: {profile:?}"
             );
             conn.execute("ROLLBACK;").await.unwrap();
+        });
+    }
+
+    /// A ROLLBACK after a peer's DDL leaves the connection on the peer's
+    /// schema and commit, checked before a later statement could repair it.
+    #[test]
+    fn rollback_after_peer_ddl_adopts_the_peer_schema_and_commit() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rollback_peer_schema.db");
+            let path = path.to_str().unwrap();
+            let conn = Connection::open(path).await.unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO t VALUES(1, 'kept');",
+            )
+            .await
+            .unwrap();
+            let peer = Connection::open(path).await.unwrap();
+            conn.execute_batch("BEGIN; INSERT INTO t VALUES(2, 'discarded');")
+                .await
+                .unwrap();
+            assert!(conn.concurrent_txn.get());
+            peer.execute_batch("CREATE TABLE u(x INTEGER); INSERT INTO u VALUES(42);")
+                .await
+                .unwrap();
+            assert_ne!(conn.schema_cookie(), peer.schema_cookie());
+            let peer_commit = peer.pager.published_snapshot().visible_commit_seq;
+            assert!(*conn.memdb_visible_commit_seq.borrow() < peer_commit);
+
+            conn.execute("ROLLBACK").await.unwrap();
+            assert_eq!(conn.schema_cookie(), peer.schema_cookie());
+            assert_eq!(*conn.memdb_visible_commit_seq.borrow(), peer_commit);
+            assert!(!conn.memdb_requires_active_txn_reload.get());
+            assert!(!conn.in_transaction.get());
+            assert_eq!(
+                conn.query_row("SELECT count(*), sum(id) FROM t")
+                    .await
+                    .unwrap()
+                    .values(),
+                &[SqliteValue::Integer(1), SqliteValue::Integer(1)]
+            );
+            assert_eq!(
+                conn.query_row("SELECT x FROM u").await.unwrap().get(0),
+                Some(&SqliteValue::Integer(42))
+            );
+            conn.execute_batch("BEGIN; INSERT INTO u VALUES(43); COMMIT;")
+                .await
+                .unwrap();
+            assert_eq!(
+                peer.query_row("SELECT sum(x) FROM u").await.unwrap().get(0),
+                Some(&SqliteValue::Integer(85))
+            );
         });
     }
 
