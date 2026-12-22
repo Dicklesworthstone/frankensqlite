@@ -519,9 +519,21 @@ mod tests {
             return Err(format!("unexpected {phase} error: {primary_error:?}"));
         }
 
-        // BusySnapshot invalidates the whole transaction. Full ROLLBACK is the
-        // engine contract that releases page locks and reloads committed state
-        // before the next BEGIN binds a fresh publication snapshot.
+        // A COMMIT refused with BusySnapshot has ended its transaction already
+        // (bd-reality-check-1022-llk6g.5.1), so a ROLLBACK would only report that
+        // none is active. One that stayed open could never commit.
+        if phase == "commit" && matches!(primary_error, FrankenError::BusySnapshot { .. }) {
+            return if conn.in_transaction() {
+                Err("a COMMIT refused with BusySnapshot left its transaction open".to_owned())
+            } else {
+                Ok(())
+            };
+        }
+
+        // Before that, BusySnapshot invalidates the whole transaction but leaves
+        // it open. Full ROLLBACK is the engine contract that releases page locks
+        // and reloads committed state before the next BEGIN binds a fresh
+        // publication snapshot.
         if let Err(rollback_error) = conn.execute("ROLLBACK;").await {
             outcome
                 .attempts_log
