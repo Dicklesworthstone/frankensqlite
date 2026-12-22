@@ -127057,8 +127057,9 @@ impl Connection {
 
     /// GH#419 / bd-m2tjm: scan the probe table with a precompiled flat sync
     /// expression program. Zero per-probe AST refilling, zero per-row Vec
-    /// allocation, zero TLS/HashMap/Arc churn, short-circuiting AND/OR, and
-    /// zero-copy borrowed text slicing for ASCII `substr()`.
+    /// allocation, zero TLS/HashMap/Arc churn, outer-invariant hoisting
+    /// (LICM), short-circuiting AND/OR, and zero-copy borrowed text slicing
+    /// for ASCII `substr()`.
     fn run_compiled_scan_exists_probe(
         &self,
         program: &CompiledScanProgram,
@@ -127067,24 +127068,28 @@ impl Connection {
         let db = self.db.borrow();
         let table = db.get_table(program.root_page)?;
         let text_encoding = statement_text_encoding();
+        let outer = SplitOuterRow::single(outer_row);
         let mut outer_text_ascii: SmallVec<[bool; 4]> =
             SmallVec::with_capacity(program.outer_text_slots.len());
-        for &slot in &program.outer_text_slots {
-            let is_ascii_no_nul = matches!(
-                outer_row.get(slot),
-                Some(SqliteValue::Text(st))
-                    if st.as_str_checked().is_some_and(|s| {
-                        s.as_bytes().iter().all(|&b| b != 0 && b < 0x80)
-                    })
-            );
-            outer_text_ascii.push(is_ascii_no_nul);
-        }
+        let mut hoisted: SmallVec<[ScanVal<'_>; 8]> =
+            SmallVec::with_capacity(program.hoisted_roots.len());
+        let mut prepared = false;
         for (rowid, values) in table.iter_rows() {
+            if !prepared {
+                program.fill_outer_text_ascii(outer, &mut outer_text_ascii);
+                if let Err(error) =
+                    program.fill_hoisted(outer, &outer_text_ascii, text_encoding, &mut hoisted)
+                {
+                    return Some(Err(error));
+                }
+                prepared = true;
+            }
             match program.eval_predicate(
-                outer_row,
+                outer,
                 values,
                 rowid,
                 &outer_text_ascii,
+                &hoisted,
                 text_encoding,
             ) {
                 Ok(true) => return Some(Ok(true)),
@@ -127093,6 +127098,65 @@ impl Connection {
             }
         }
         Some(Ok(false))
+    }
+
+    /// Resolve (or build and cache in `exists_probe_memo`) the precompiled
+    /// flat sync program for a pinned `EXISTS` subquery so a join loop can
+    /// reuse it across all outer rows without per-row memo or table lookups.
+    fn resolve_compiled_scan_exists_program(
+        &self,
+        subquery: &SelectStatement,
+        col_map: &[(String, String, bool)],
+        outer_width: usize,
+    ) -> Option<Arc<CompiledScanProgram>> {
+        let key = std::ptr::from_ref(subquery) as usize;
+        let outer_context_ptr = current_join_eval_collation_context_ptr();
+        {
+            let memo = self.exists_probe_memo.borrow();
+            if memo.depth == 0 {
+                return None;
+            }
+            if let Some(frame) = memo.pinned_frames.last()
+                && frame.col_map_ptr == col_map.as_ptr() as usize
+                && frame.col_map_len == col_map.len()
+                && frame.outer_context_ptr == outer_context_ptr
+                && frame.exists_addrs.contains(&key)
+                && let Some(template) = memo.scan_templates.get(&key)
+                && template.outer_width == outer_width
+            {
+                return template
+                    .ready
+                    .as_ref()
+                    .and_then(|ready| ready.compiled.as_ref().map(Arc::clone));
+            }
+        }
+        let outer_context = current_join_eval_collation_context_snapshot();
+        let cached = {
+            let mut memo = self.exists_probe_memo.borrow_mut();
+            if memo.depth == 0 {
+                return None;
+            }
+            memo.scan_templates.remove(&key)
+        };
+        let template = match cached {
+            Some(template)
+                if template.matches(subquery, col_map, outer_width, outer_context.as_ref()) =>
+            {
+                template
+            }
+            _ => self.with_fallback_function_registry(|| {
+                self.build_scan_exists_template(subquery, col_map, outer_width, outer_context)
+            }),
+        };
+        let compiled = template
+            .ready
+            .as_ref()
+            .and_then(|ready| ready.compiled.as_ref().map(Arc::clone));
+        self.exists_probe_memo
+            .borrow_mut()
+            .scan_templates
+            .insert(key, template);
+        compiled
     }
 
     /// GH#419: the scan probe through a per-query template, so a correlated
@@ -127241,6 +127305,7 @@ impl Connection {
             // disable compiled scan probes.
             let compiled = if !self.scalar_function_overridden.get() {
                 compile_scan_exists_program(original_where, substituted_where, outer_width, &plan)
+                    .map(Arc::new)
             } else {
                 None
             };
@@ -140055,59 +140120,193 @@ impl Connection {
                 let remaining_conjuncts = &conjuncts[left_prefix_len..];
                 let left_rows = std::mem::take(&mut combined);
                 let combined_width = current_width + right_width;
-                combined = self
-                    .with_subquery_memo(
-                        [where_expr],
-                        Box::pin(async {
+                // GH#419: when the single post-join conjunct is a compiled
+                // correlated `[NOT] EXISTS` table scan (and not handled by the
+                // O(1) direct hash/set probe), pre-resolve the compiled
+                // program and inner table rows once per join, hoist
+                // left-row-only subexpressions once per left row, and probe
+                // `(left_row, right_row)` via `SplitOuterRow` without cloning
+                // rejected pairs into a combined scratch row.
+                let fast_compiled_exists = if remaining_conjuncts.len() == 1
+                    && !left_rows.is_empty()
+                    && !right_rows.is_empty()
+                    && left_rows.iter().all(|row| row.len() == current_width)
+                    && right_rows.iter().all(|row| row.len() >= right_width)
+                    && let Some((subquery, negated)) = unpack_exists_expr(remaining_conjuncts[0])
+                {
+                    let mut probe_row = Vec::with_capacity(combined_width);
+                    probe_row.extend_from_slice(&left_rows[0]);
+                    probe_row.extend_from_slice(&right_rows[0][..right_width]);
+                    if self
+                        .try_direct_exists_probe(subquery, negated, &probe_row, &col_map)
+                        .is_none()
+                    {
+                        self.resolve_compiled_scan_exists_program(
+                            subquery,
+                            &col_map,
+                            combined_width,
+                        )
+                        .map(|program| (program, negated))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((program, negated)) = fast_compiled_exists
+                    && let Some(fast_filtered) = {
+                        let db = self.db.borrow();
+                        if let Some(table) = db.get_table(program.root_page) {
+                            let inner_rows: SmallVec<[(i64, &[SqliteValue]); 16]> =
+                                table.iter_rows().collect();
+                            let text_encoding = statement_text_encoding();
+                            let left_only_text = program
+                                .max_outer_text_slot
+                                .is_none_or(|max| max < current_width);
+                            let left_only_hoisted = program
+                                .max_hoisted_outer_slot
+                                .is_none_or(|max| max < current_width);
+                            let _left_guard = left_prefix_bindings
+                                .as_ref()
+                                .map(|b| JoinExprBindingsGuard::push_shared(Arc::clone(b)));
+                            let mut outer_text_ascii: SmallVec<[bool; 4]> =
+                                SmallVec::with_capacity(program.outer_text_slots.len());
+                            let mut hoisted: SmallVec<[ScanVal<'_>; 8]> =
+                                SmallVec::with_capacity(program.hoisted_roots.len());
                             let mut filtered: Vec<Vec<SqliteValue>> = Vec::new();
-                            let mut scratch: Vec<SqliteValue> =
-                                Vec::with_capacity(combined_width);
-                            'outer: for left_row in left_rows {
-                                if left_prefix_len > 0 {
-                                    let _left_guard = left_prefix_bindings
-                                        .as_ref()
-                                        .map(|b| JoinExprBindingsGuard::push_shared(Arc::clone(b)));
-                                    let mut left_ok = true;
-                                    for expr in &conjuncts[..left_prefix_len] {
-                                        // `expr_uses_only_plain_columns_in` admits no function
-                                        // calls, so no fallback function registry push is needed.
-                                        if !eval_join_predicate(expr, &left_row, &col_map)? {
-                                            left_ok = false;
-                                            break;
+                            let run_res: Result<()> = (|| {
+                                'fast_outer: for left_row in &left_rows {
+                                    if left_prefix_len > 0 {
+                                        for expr in &conjuncts[..left_prefix_len] {
+                                            if !eval_join_predicate(expr, left_row, &col_map)? {
+                                                continue 'fast_outer;
+                                            }
                                         }
                                     }
-                                    if !left_ok {
+                                    if inner_rows.is_empty() {
+                                        if negated {
+                                            for right_row in right_rows {
+                                                let mut out = Vec::with_capacity(combined_width);
+                                                out.extend_from_slice(left_row);
+                                                out.extend_from_slice(&right_row[..right_width]);
+                                                filtered.push(out);
+                                                if where_row_limit
+                                                    .is_some_and(|cap| filtered.len() >= cap)
+                                                {
+                                                    break 'fast_outer;
+                                                }
+                                            }
+                                        }
                                         continue;
                                     }
-                                }
-                                scratch.clear();
-                                scratch.extend_from_slice(&left_row);
-                                for right_row in right_rows {
-                                    scratch.truncate(current_width);
-                                    scratch.extend_from_slice(&right_row[..right_width]);
-                                    let keep = if remaining_conjuncts.is_empty() {
-                                        true
-                                    } else if remaining_conjuncts.len() == 1 {
-                                        let expr = remaining_conjuncts[0];
-                                        if let Some(sync_result) = self
-                                            .try_eval_expr_truthiness_sync(
-                                                expr, true, &scratch, &col_map,
-                                            )
-                                        {
-                                            sync_result?.unwrap_or(false)
-                                        } else {
-                                            lean_future(|| {
-                                                self.eval_expr_truthiness(
-                                                    expr, true, &scratch, &col_map, None,
-                                                )
-                                            })
-                                            .await?
-                                            .unwrap_or(false)
+                                    let left_outer = SplitOuterRow::single(left_row);
+                                    if left_only_text {
+                                        program.fill_outer_text_ascii(
+                                            left_outer,
+                                            &mut outer_text_ascii,
+                                        );
+                                    }
+                                    if left_only_hoisted && left_only_text {
+                                        program.fill_hoisted(
+                                            left_outer,
+                                            &outer_text_ascii,
+                                            text_encoding,
+                                            &mut hoisted,
+                                        )?;
+                                    }
+                                    for right_row in right_rows {
+                                        let outer = SplitOuterRow {
+                                            left: left_row,
+                                            right: &right_row[..right_width],
+                                        };
+                                        if !left_only_text {
+                                            program.fill_outer_text_ascii(
+                                                outer,
+                                                &mut outer_text_ascii,
+                                            );
                                         }
-                                    } else {
-                                        let mut all_ok = true;
-                                        for expr in remaining_conjuncts {
-                                            let passed = if let Some(sync_result) = self
+                                        if !left_only_hoisted || !left_only_text {
+                                            program.fill_hoisted(
+                                                outer,
+                                                &outer_text_ascii,
+                                                text_encoding,
+                                                &mut hoisted,
+                                            )?;
+                                        }
+                                        let mut found = false;
+                                        for &(rowid, values) in &inner_rows {
+                                            if program.eval_predicate(
+                                                outer,
+                                                values,
+                                                rowid,
+                                                &outer_text_ascii,
+                                                &hoisted,
+                                                text_encoding,
+                                            )? {
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                        let keep = if negated { !found } else { found };
+                                        if keep {
+                                            let mut out = Vec::with_capacity(combined_width);
+                                            out.extend_from_slice(left_row);
+                                            out.extend_from_slice(&right_row[..right_width]);
+                                            filtered.push(out);
+                                            if where_row_limit
+                                                .is_some_and(|cap| filtered.len() >= cap)
+                                            {
+                                                break 'fast_outer;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            Some(run_res.map(|()| filtered))
+                        } else {
+                            None
+                        }
+                    }
+                {
+                    combined = fast_filtered?;
+                    where_already_applied = true;
+                } else {
+                    combined = self
+                        .with_subquery_memo(
+                            [where_expr],
+                            Box::pin(async {
+                                let mut filtered: Vec<Vec<SqliteValue>> = Vec::new();
+                                let mut scratch: Vec<SqliteValue> =
+                                    Vec::with_capacity(combined_width);
+                                'outer: for left_row in left_rows {
+                                    if left_prefix_len > 0 {
+                                        let _left_guard = left_prefix_bindings
+                                            .as_ref()
+                                            .map(|b| JoinExprBindingsGuard::push_shared(Arc::clone(b)));
+                                        let mut left_ok = true;
+                                        for expr in &conjuncts[..left_prefix_len] {
+                                            // `expr_uses_only_plain_columns_in` admits no function
+                                            // calls, so no fallback function registry push is needed.
+                                            if !eval_join_predicate(expr, &left_row, &col_map)? {
+                                                left_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if !left_ok {
+                                            continue;
+                                        }
+                                    }
+                                    scratch.clear();
+                                    scratch.extend_from_slice(&left_row);
+                                    for right_row in right_rows {
+                                        scratch.truncate(current_width);
+                                        scratch.extend_from_slice(&right_row[..right_width]);
+                                        let keep = if remaining_conjuncts.is_empty() {
+                                            true
+                                        } else if remaining_conjuncts.len() == 1 {
+                                            let expr = remaining_conjuncts[0];
+                                            if let Some(sync_result) = self
                                                 .try_eval_expr_truthiness_sync(
                                                     expr, true, &scratch, &col_map,
                                                 )
@@ -140121,29 +140320,48 @@ impl Connection {
                                                 })
                                                 .await?
                                                 .unwrap_or(false)
-                                            };
-                                            if !passed {
-                                                all_ok = false;
-                                                break;
                                             }
-                                        }
-                                        all_ok
-                                    };
-                                    if keep {
-                                        filtered.push(scratch.clone());
-                                        if where_row_limit
-                                            .is_some_and(|cap| filtered.len() >= cap)
-                                        {
-                                            break 'outer;
+                                        } else {
+                                            let mut all_ok = true;
+                                            for expr in remaining_conjuncts {
+                                                let passed = if let Some(sync_result) = self
+                                                    .try_eval_expr_truthiness_sync(
+                                                        expr, true, &scratch, &col_map,
+                                                    )
+                                                {
+                                                    sync_result?.unwrap_or(false)
+                                                } else {
+                                                    lean_future(|| {
+                                                        self.eval_expr_truthiness(
+                                                            expr, true, &scratch, &col_map, None,
+                                                        )
+                                                    })
+                                                    .await?
+                                                    .unwrap_or(false)
+                                                };
+                                                if !passed {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            all_ok
+                                        };
+                                        if keep {
+                                            filtered.push(scratch.clone());
+                                            if where_row_limit
+                                                .is_some_and(|cap| filtered.len() >= cap)
+                                            {
+                                                break 'outer;
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            Ok::<_, FrankenError>(filtered)
-                        }),
-                    )
-                    .await?;
-                where_already_applied = true;
+                                Ok::<_, FrankenError>(filtered)
+                            }),
+                        )
+                        .await?;
+                    where_already_applied = true;
+                }
             } else {
                 let right_using_skip = table_sources[join_idx + 1]
                     .paren_join_meta
@@ -184930,7 +185148,48 @@ struct ScanExistsProbeReady {
     /// GH#419 / bd-m2tjm: flat zero-copy compiled evaluator for supported
     /// WHERE trees, built once per query when no application scalar overrides
     /// exist. `None` falls back to the refilled-AST `eval_join_expr` lane.
-    compiled: Option<CompiledScanProgram>,
+    compiled: Option<Arc<CompiledScanProgram>>,
+}
+
+/// Unwrap `[NOT] EXISTS (subquery)` (including stacked `NOT`) into the inner
+/// subquery and effective polarity (`true` = negated / `NOT EXISTS`).
+fn unpack_exists_expr(expr: &Expr) -> Option<(&SelectStatement, bool)> {
+    match expr {
+        Expr::Exists { subquery, not, .. } => Some((subquery.as_ref(), *not)),
+        Expr::UnaryOp {
+            op: UnaryOp::Not,
+            expr: inner,
+            ..
+        } => unpack_exists_expr(inner).map(|(subquery, not)| (subquery, !not)),
+        _ => None,
+    }
+}
+
+/// Zero-copy view over an outer row split across a join's `(left, right)`
+/// slices so correlated `EXISTS` probes avoid cloning rejected join pairs.
+#[derive(Clone, Copy)]
+struct SplitOuterRow<'a> {
+    left: &'a [SqliteValue],
+    right: &'a [SqliteValue],
+}
+
+impl<'a> SplitOuterRow<'a> {
+    #[inline]
+    const fn single(row: &'a [SqliteValue]) -> Self {
+        Self {
+            left: row,
+            right: &[],
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: usize) -> Option<&'a SqliteValue> {
+        if slot < self.left.len() {
+            self.left.get(slot)
+        } else {
+            self.right.get(slot - self.left.len())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -184969,6 +185228,9 @@ enum CompiledScanNode {
     OuterCol(usize),
     InnerCol(usize),
     InnerRowId,
+    /// Pre-evaluated outer-invariant subexpression slot (LICM across inner
+    /// scan rows and, when left-only, across right-side join rows).
+    Hoisted(u16),
     Arith {
         left: u32,
         right: u32,
@@ -185018,6 +185280,13 @@ struct CompiledScanProgram {
     /// Outer column slots passed directly as arg 0 of `substr()`, whose
     /// ASCII/no-NUL status is computed once per outer row before scanning.
     outer_text_slots: SmallVec<[usize; 4]>,
+    /// Maximum outer slot index referenced by `outer_text_slots`.
+    max_outer_text_slot: Option<usize>,
+    /// Pure outer-invariant subexpression roots hoisted out of the inner
+    /// table scan loop.
+    hoisted_roots: SmallVec<[u32; 8]>,
+    /// Maximum outer slot index referenced by any hoisted subexpression.
+    max_hoisted_outer_slot: Option<usize>,
     registry: CollationRegistry,
 }
 
@@ -185030,6 +185299,17 @@ enum ScanVal<'a> {
 }
 
 impl ScanVal<'_> {
+    #[inline]
+    fn reborrow(&self) -> ScanVal<'_> {
+        match self {
+            Self::Null => ScanVal::Null,
+            Self::Int(n) => ScanVal::Int(*n),
+            Self::TextSlice(s) => ScanVal::TextSlice(s),
+            Self::Borrowed(v) => ScanVal::Borrowed(v),
+            Self::Owned(v) => ScanVal::Borrowed(v),
+        }
+    }
+
     #[inline]
     fn is_null(&self) -> bool {
         matches!(
@@ -185426,23 +185706,337 @@ fn compile_scan_exists_program(
         outer_text_slots: SmallVec::new(),
     };
     let root = builder.compile(original_where, substituted_where)?;
+    let orig_len = builder.nodes.len();
+    let mut dep_inner = vec![false; orig_len];
+    let mut pure_hoistable = vec![false; orig_len];
+    let mut max_outer_slot: Vec<Option<usize>> = vec![None; orig_len];
+    let merge_max = |a: Option<usize>, b: Option<usize>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, y) => x.or(y),
+    };
+    for (idx, node) in builder.nodes.iter().enumerate() {
+        match *node {
+            CompiledScanNode::Literal(_) => {
+                dep_inner[idx] = false;
+                pure_hoistable[idx] = true;
+            }
+            CompiledScanNode::OuterCol(slot) => {
+                dep_inner[idx] = false;
+                pure_hoistable[idx] = true;
+                max_outer_slot[idx] = Some(slot);
+            }
+            CompiledScanNode::InnerCol(_) | CompiledScanNode::InnerRowId => {
+                dep_inner[idx] = true;
+                pure_hoistable[idx] = false;
+            }
+            CompiledScanNode::Hoisted(_) => {
+                dep_inner[idx] = false;
+                pure_hoistable[idx] = false;
+            }
+            CompiledScanNode::Arith { left, right, .. } => {
+                let (l, r) = (left as usize, right as usize);
+                dep_inner[idx] = dep_inner[l] || dep_inner[r];
+                pure_hoistable[idx] = pure_hoistable[l] && pure_hoistable[r];
+                max_outer_slot[idx] = merge_max(max_outer_slot[l], max_outer_slot[r]);
+            }
+            CompiledScanNode::Unary { inner, .. }
+            | CompiledScanNode::IsNull { inner, .. }
+            | CompiledScanNode::Cast { inner, .. } => {
+                let i = inner as usize;
+                dep_inner[idx] = dep_inner[i];
+                pure_hoistable[idx] = pure_hoistable[i];
+                max_outer_slot[idx] = max_outer_slot[i];
+            }
+            CompiledScanNode::And { left, right }
+            | CompiledScanNode::Or { left, right }
+            | CompiledScanNode::Compare { left, right, .. } => {
+                let (l, r) = (left as usize, right as usize);
+                dep_inner[idx] = dep_inner[l] || dep_inner[r];
+                pure_hoistable[idx] = false;
+                max_outer_slot[idx] = merge_max(max_outer_slot[l], max_outer_slot[r]);
+            }
+            CompiledScanNode::Substr {
+                src, start, len, ..
+            } => {
+                let (s, st) = (src as usize, start as usize);
+                dep_inner[idx] =
+                    dep_inner[s] || dep_inner[st] || len.is_some_and(|l| dep_inner[l as usize]);
+                pure_hoistable[idx] = false;
+                let mut m = merge_max(max_outer_slot[s], max_outer_slot[st]);
+                if let Some(l) = len {
+                    m = merge_max(m, max_outer_slot[l as usize]);
+                }
+                max_outer_slot[idx] = m;
+            }
+        }
+    }
+
+    // Hoist maximal pure outer-invariant non-trivial subexpressions out of
+    // inner-dependent parent nodes so they are evaluated once per outer row
+    // (or once per left row in a join) instead of once per inner table row.
+    let mut hoisted_roots: SmallVec<[u32; 8]> = SmallVec::new();
+    let mut hoisted_nodes: SmallVec<[u32; 8]> = SmallVec::new();
+    let mut max_hoisted_outer_slot: Option<usize> = None;
+    let mut nodes = builder.nodes;
+    let is_hoist_candidate = |child: u32, nodes: &[CompiledScanNode]| {
+        let c = child as usize;
+        c < orig_len
+            && !dep_inner[c]
+            && pure_hoistable[c]
+            && !matches!(
+                nodes[c],
+                CompiledScanNode::Literal(_) | CompiledScanNode::OuterCol(_)
+            )
+    };
+    let mut hoist_child = |child: &mut u32, nodes: &mut Vec<CompiledScanNode>| {
+        let orig_child = *child;
+        if !is_hoist_candidate(orig_child, nodes) {
+            return;
+        }
+        if let Some(pos) = hoisted_roots.iter().position(|&r| r == orig_child) {
+            *child = hoisted_nodes[pos];
+            return;
+        }
+        let Ok(slot) = u16::try_from(hoisted_roots.len()) else {
+            return;
+        };
+        let Ok(hoisted_idx) = u32::try_from(nodes.len()) else {
+            return;
+        };
+        hoisted_roots.push(orig_child);
+        hoisted_nodes.push(hoisted_idx);
+        max_hoisted_outer_slot = merge_max(max_hoisted_outer_slot, max_outer_slot[orig_child as usize]);
+        nodes.push(CompiledScanNode::Hoisted(slot));
+        *child = hoisted_idx;
+    };
+    for idx in 0..orig_len {
+        if !dep_inner[idx] {
+            continue;
+        }
+        let mut children: SmallVec<[u32; 3]> = match nodes[idx] {
+            CompiledScanNode::Arith { left, right, .. }
+            | CompiledScanNode::And { left, right }
+            | CompiledScanNode::Or { left, right }
+            | CompiledScanNode::Compare { left, right, .. } => SmallVec::from_slice(&[left, right]),
+            CompiledScanNode::Unary { inner, .. }
+            | CompiledScanNode::IsNull { inner, .. }
+            | CompiledScanNode::Cast { inner, .. } => SmallVec::from_slice(&[inner]),
+            CompiledScanNode::Substr {
+                src, start, len, ..
+            } => {
+                let mut v = SmallVec::from_slice(&[src, start]);
+                if let Some(l) = len {
+                    v.push(l);
+                }
+                v
+            }
+            _ => continue,
+        };
+        for child in &mut children {
+            hoist_child(child, &mut nodes);
+        }
+        match &mut nodes[idx] {
+            CompiledScanNode::Arith { left, right, .. }
+            | CompiledScanNode::And { left, right }
+            | CompiledScanNode::Or { left, right }
+            | CompiledScanNode::Compare { left, right, .. } => {
+                *left = children[0];
+                *right = children[1];
+            }
+            CompiledScanNode::Unary { inner, .. }
+            | CompiledScanNode::IsNull { inner, .. }
+            | CompiledScanNode::Cast { inner, .. } => {
+                *inner = children[0];
+            }
+            CompiledScanNode::Substr {
+                src, start, len, ..
+            } => {
+                *src = children[0];
+                *start = children[1];
+                if let Some(l) = len {
+                    *l = children[2];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let max_outer_text_slot = builder.outer_text_slots.iter().copied().max();
     Some(CompiledScanProgram {
         root_page: plan.root_page,
-        nodes: builder.nodes,
+        nodes,
         root,
         outer_text_slots: builder.outer_text_slots,
+        max_outer_text_slot,
+        hoisted_roots,
+        max_hoisted_outer_slot,
         registry: plan.context.registry.clone(),
     })
 }
 
 impl CompiledScanProgram {
     #[inline]
+    fn fill_outer_text_ascii(
+        &self,
+        outer_row: SplitOuterRow<'_>,
+        out: &mut SmallVec<[bool; 4]>,
+    ) {
+        out.clear();
+        for &slot in &self.outer_text_slots {
+            let is_ascii_no_nul = matches!(
+                outer_row.get(slot),
+                Some(SqliteValue::Text(st))
+                    if st.as_str_checked()
+                        .is_some_and(|s| s.is_ascii() && !s.as_bytes().contains(&0))
+            );
+            out.push(is_ascii_no_nul);
+        }
+    }
+
+    #[inline]
+    fn fill_hoisted<'a>(
+        &'a self,
+        outer_row: SplitOuterRow<'a>,
+        outer_text_ascii: &[bool],
+        text_encoding: TextEncoding,
+        out: &mut SmallVec<[ScanVal<'a>; 8]>,
+    ) -> Result<()> {
+        out.clear();
+        for &root_idx in &self.hoisted_roots {
+            if let Some(n) = self.eval_i64_fast(root_idx, outer_row, &[], 0, &[]) {
+                out.push(ScanVal::Int(n));
+            } else {
+                let val = self.eval_val(
+                    root_idx,
+                    outer_row,
+                    &[],
+                    0,
+                    outer_text_ascii,
+                    &[],
+                    text_encoding,
+                )?;
+                out.push(val);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn eval_i64_fast(
+        &self,
+        node_idx: u32,
+        outer_row: SplitOuterRow<'_>,
+        inner_row: &[SqliteValue],
+        rowid: i64,
+        hoisted: &[ScanVal<'_>],
+    ) -> Option<i64> {
+        match &self.nodes[node_idx as usize] {
+            CompiledScanNode::Literal(SqliteValue::Integer(n)) => Some(*n),
+            CompiledScanNode::OuterCol(slot) => match outer_row.get(*slot) {
+                Some(SqliteValue::Integer(n)) => Some(*n),
+                _ => None,
+            },
+            CompiledScanNode::InnerCol(col) => match inner_row.get(*col) {
+                Some(SqliteValue::Integer(n)) => Some(*n),
+                _ => None,
+            },
+            CompiledScanNode::InnerRowId => Some(rowid),
+            CompiledScanNode::Hoisted(slot) => match hoisted.get(usize::from(*slot)) {
+                Some(ScanVal::Int(n)) => Some(*n),
+                _ => None,
+            },
+            CompiledScanNode::Arith { left, right, op } => {
+                let a = self.eval_i64_fast(*left, outer_row, inner_row, rowid, hoisted)?;
+                let b = self.eval_i64_fast(*right, outer_row, inner_row, rowid, hoisted)?;
+                match op {
+                    CompiledArithOp::Add => a.checked_add(b),
+                    CompiledArithOp::Sub => a.checked_sub(b),
+                    CompiledArithOp::Mul => a.checked_mul(b),
+                    CompiledArithOp::Div => {
+                        if b == 0 {
+                            None
+                        } else {
+                            a.checked_div(b)
+                        }
+                    }
+                    CompiledArithOp::Mod => {
+                        if b == 0 {
+                            None
+                        } else {
+                            Some(a.checked_rem(b).unwrap_or(0))
+                        }
+                    }
+                }
+            }
+            CompiledScanNode::Unary {
+                inner,
+                op: UnaryOp::Negate,
+            } => self
+                .eval_i64_fast(*inner, outer_row, inner_row, rowid, hoisted)?
+                .checked_neg(),
+            CompiledScanNode::Unary {
+                inner,
+                op: UnaryOp::Plus,
+            } => self.eval_i64_fast(*inner, outer_row, inner_row, rowid, hoisted),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn try_eval_text_bytes_fast<'a>(
+        &'a self,
+        node_idx: u32,
+        outer_row: SplitOuterRow<'a>,
+        inner_row: &'a [SqliteValue],
+        rowid: i64,
+        outer_text_ascii: &[bool],
+        hoisted: &'a [ScanVal<'a>],
+    ) -> Option<&'a [u8]> {
+        match &self.nodes[node_idx as usize] {
+            CompiledScanNode::Literal(SqliteValue::Text(st)) => Some(st.as_bytes_direct()),
+            CompiledScanNode::OuterCol(slot) => match outer_row.get(*slot) {
+                Some(SqliteValue::Text(st)) => Some(st.as_bytes_direct()),
+                _ => None,
+            },
+            CompiledScanNode::InnerCol(col) => match inner_row.get(*col) {
+                Some(SqliteValue::Text(st)) => Some(st.as_bytes_direct()),
+                _ => None,
+            },
+            CompiledScanNode::Hoisted(slot) => hoisted.get(usize::from(*slot))?.text_bytes(),
+            CompiledScanNode::Substr {
+                src,
+                start,
+                len,
+                outer_text_cache_idx: Some(cache_idx),
+            } if *outer_text_ascii.get(*cache_idx)? => {
+                let CompiledScanNode::OuterCol(src_slot) = self.nodes[*src as usize] else {
+                    return None;
+                };
+                let Some(SqliteValue::Text(st)) = outer_row.get(src_slot) else {
+                    return None;
+                };
+                let start_i = self.eval_i64_fast(*start, outer_row, inner_row, rowid, hoisted)?;
+                let len_i = match len {
+                    Some(l) => Some(self.eval_i64_fast(*l, outer_row, inner_row, rowid, hoisted)?),
+                    None => None,
+                };
+                let bytes = st.as_str().as_bytes();
+                let (skip, take) =
+                    fsqlite_func::builtins::sqlite_substr_window(start_i, len_i, bytes.len());
+                Some(&bytes[skip..skip + take])
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
     fn eval_predicate(
         &self,
-        outer_row: &[SqliteValue],
+        outer_row: SplitOuterRow<'_>,
         inner_row: &[SqliteValue],
         rowid: i64,
         outer_text_ascii: &[bool],
+        hoisted: &[ScanVal<'_>],
         text_encoding: TextEncoding,
     ) -> Result<bool> {
         Ok(self
@@ -185452,18 +186046,21 @@ impl CompiledScanProgram {
                 inner_row,
                 rowid,
                 outer_text_ascii,
+                hoisted,
                 text_encoding,
             )?
             .unwrap_or(false))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_bool(
         &self,
         node_idx: u32,
-        outer_row: &[SqliteValue],
+        outer_row: SplitOuterRow<'_>,
         inner_row: &[SqliteValue],
         rowid: i64,
         outer_text_ascii: &[bool],
+        hoisted: &[ScanVal<'_>],
         text_encoding: TextEncoding,
     ) -> Result<Option<bool>> {
         match &self.nodes[node_idx as usize] {
@@ -185474,6 +186071,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )? {
                     Some(false) => Ok(Some(false)),
@@ -185483,6 +186081,7 @@ impl CompiledScanProgram {
                         inner_row,
                         rowid,
                         outer_text_ascii,
+                        hoisted,
                         text_encoding,
                     ),
                     None => match self.eval_bool(
@@ -185491,6 +186090,7 @@ impl CompiledScanProgram {
                         inner_row,
                         rowid,
                         outer_text_ascii,
+                        hoisted,
                         text_encoding,
                     )? {
                         Some(false) => Ok(Some(false)),
@@ -185505,6 +186105,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )? {
                     Some(true) => Ok(Some(true)),
@@ -185514,6 +186115,7 @@ impl CompiledScanProgram {
                         inner_row,
                         rowid,
                         outer_text_ascii,
+                        hoisted,
                         text_encoding,
                     ),
                     None => match self.eval_bool(
@@ -185522,6 +186124,7 @@ impl CompiledScanProgram {
                         inner_row,
                         rowid,
                         outer_text_ascii,
+                        hoisted,
                         text_encoding,
                     )? {
                         Some(true) => Ok(Some(true)),
@@ -185536,6 +186139,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 let is_null = val.is_null();
@@ -185551,6 +186155,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?
                 .map(|b| !b)),
@@ -185561,12 +186166,54 @@ impl CompiledScanProgram {
                 affinity,
                 collation,
             } => {
+                // Zero-boxing fast path for UTF-8 BINARY text comparisons
+                // (including `outer_col = substr(ascii_outer_s, expr, len)`).
+                if !matches!(
+                    affinity,
+                    Some(TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric)
+                ) && matches!(collation, CompiledCollation::BinaryBuiltin)
+                    && text_encoding == TextEncoding::Utf8
+                    && let (Some(lb), Some(rb)) = (
+                        self.try_eval_text_bytes_fast(
+                            *left,
+                            outer_row,
+                            inner_row,
+                            rowid,
+                            outer_text_ascii,
+                            hoisted,
+                        ),
+                        self.try_eval_text_bytes_fast(
+                            *right,
+                            outer_row,
+                            inner_row,
+                            rowid,
+                            outer_text_ascii,
+                            hoisted,
+                        ),
+                    )
+                {
+                    return Ok(Some(match op {
+                        CompiledCmpOp::Eq | CompiledCmpOp::Is => lb == rb,
+                        CompiledCmpOp::Ne | CompiledCmpOp::IsNot => lb != rb,
+                        _ => apply_compiled_cmp_op(*op, lb.cmp(rb)),
+                    }));
+                }
+                // Register-only integer comparison fast path.
+                if *affinity != Some(TypeAffinity::Text)
+                    && let (Some(a), Some(b)) = (
+                        self.eval_i64_fast(*left, outer_row, inner_row, rowid, hoisted),
+                        self.eval_i64_fast(*right, outer_row, inner_row, rowid, hoisted),
+                    )
+                {
+                    return Ok(Some(apply_compiled_cmp_op(*op, a.cmp(&b))));
+                }
                 let lv = self.eval_val(
                     *left,
                     outer_row,
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 let rv = self.eval_val(
@@ -185575,6 +186222,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 Ok(self.eval_compare(&lv, &rv, *op, *affinity, collation, text_encoding))
@@ -185586,6 +186234,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 if val.is_null() {
@@ -185672,15 +186321,17 @@ impl CompiledScanProgram {
         clippy::cast_possible_wrap,
         clippy::cast_precision_loss,
         clippy::cast_sign_loss,
+        clippy::too_many_arguments,
         clippy::too_many_lines
     )]
     fn eval_val<'a>(
         &'a self,
         node_idx: u32,
-        outer_row: &'a [SqliteValue],
+        outer_row: SplitOuterRow<'a>,
         inner_row: &'a [SqliteValue],
         rowid: i64,
         outer_text_ascii: &[bool],
+        hoisted: &'a [ScanVal<'a>],
         text_encoding: TextEncoding,
     ) -> Result<ScanVal<'a>> {
         match &self.nodes[node_idx as usize] {
@@ -185692,6 +186343,9 @@ impl CompiledScanProgram {
                 .get(*col)
                 .map_or(ScanVal::Null, ScanVal::Borrowed)),
             CompiledScanNode::InnerRowId => Ok(ScanVal::Int(rowid)),
+            CompiledScanNode::Hoisted(slot) => Ok(hoisted
+                .get(usize::from(*slot))
+                .map_or(ScanVal::Null, ScanVal::reborrow)),
             CompiledScanNode::Arith { left, right, op } => {
                 let lv = self.eval_val(
                     *left,
@@ -185699,6 +186353,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 let rv = self.eval_val(
@@ -185707,6 +186362,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 if let (Some(a), Some(b)) = (lv.as_int(), rv.as_int()) {
@@ -185768,6 +186424,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 Ok(match op {
@@ -185799,6 +186456,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 let is_null = val.is_null();
@@ -185813,6 +186471,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )? {
                     None => ScanVal::Null,
@@ -185826,6 +186485,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 Ok(ScanVal::Owned(apply_cast(val.into_owned(), *affinity)))
@@ -185836,12 +186496,33 @@ impl CompiledScanProgram {
                 len,
                 outer_text_cache_idx,
             } => {
+                if let Some(cache_idx) = *outer_text_cache_idx
+                    && outer_text_ascii[cache_idx]
+                    && let CompiledScanNode::OuterCol(src_slot) = self.nodes[*src as usize]
+                    && let Some(SqliteValue::Text(st)) = outer_row.get(src_slot)
+                    && let Some(start_i) =
+                        self.eval_i64_fast(*start, outer_row, inner_row, rowid, hoisted)
+                {
+                    let len_fast = match len {
+                        Some(l) => self
+                            .eval_i64_fast(*l, outer_row, inner_row, rowid, hoisted)
+                            .map(Some),
+                        None => Some(None),
+                    };
+                    if let Some(len_i) = len_fast {
+                        let s = st.as_str();
+                        let (skip, take) =
+                            fsqlite_func::builtins::sqlite_substr_window(start_i, len_i, s.len());
+                        return Ok(ScanVal::TextSlice(&s[skip..skip + take]));
+                    }
+                }
                 let src_val = self.eval_val(
                     *src,
                     outer_row,
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 let start_val = self.eval_val(
@@ -185850,6 +186531,7 @@ impl CompiledScanProgram {
                     inner_row,
                     rowid,
                     outer_text_ascii,
+                    hoisted,
                     text_encoding,
                 )?;
                 let len_val = match len {
@@ -185859,6 +186541,7 @@ impl CompiledScanProgram {
                         inner_row,
                         rowid,
                         outer_text_ascii,
+                        hoisted,
                         text_encoding,
                     )?),
                     None => None,
@@ -185877,9 +186560,8 @@ impl CompiledScanProgram {
                         if let Some(cache_idx) = *outer_text_cache_idx {
                             outer_text_ascii[cache_idx].then_some(st.as_str())
                         } else {
-                            st.as_str_checked().filter(|s| {
-                                s.as_bytes().iter().all(|&b| b != 0 && b < 0x80)
-                            })
+                            st.as_str_checked()
+                                .filter(|s| s.is_ascii() && !s.as_bytes().contains(&0))
                         }
                     }
                     _ => None,
@@ -186309,6 +186991,9 @@ mod exists_value_set_tests {
                 .as_ref()
                 .expect("Sudoku EXISTS subquery must compile into CompiledScanProgram");
             assert_eq!(compiled.outer_text_slots.as_slice(), &[0]);
+            assert_eq!(compiled.max_outer_text_slot, Some(0));
+            assert_eq!(compiled.hoisted_roots.len(), 3);
+            assert_eq!(compiled.max_hoisted_outer_slot, Some(1));
 
             let board = "53..7....6..195....98....6.8...6...34..8.3..17...2...6.6....28....419..5....8..79";
             // ind = 3 (row 0, col 2): '5' conflicts in row 0, '4' is legal.
@@ -186335,6 +187020,123 @@ mod exists_value_set_tests {
                     .unwrap()
                     .unwrap()
             );
+            // Negative / edge-case checks on hoisted arithmetic & ASCII substr:
+            // NULL outer `ind` must evaluate predicate to NULL -> false.
+            let null_ind_row = vec![
+                SqliteValue::from(board),
+                SqliteValue::Null,
+                SqliteValue::from("5"),
+                SqliteValue::Integer(5),
+            ];
+            assert!(
+                !conn
+                    .run_compiled_scan_exists_probe(compiled, &null_ind_row)
+                    .unwrap()
+                    .unwrap()
+            );
+            // Non-ASCII multibyte UTF-8 text must bypass ASCII byte slicing and
+            // match by character index (char 2 of "é5" is '5', byte index 2).
+            let utf8_board = "é5".to_owned() + &".".repeat(79);
+            let utf8_conflict_row = vec![
+                SqliteValue::from(utf8_board),
+                SqliteValue::Integer(1),
+                SqliteValue::from("5"),
+                SqliteValue::Integer(5),
+            ];
+            assert!(
+                conn.run_compiled_scan_exists_probe(compiled, &utf8_conflict_row)
+                    .unwrap()
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn compiled_scan_exists_hoisted_join_edge_cases_gh419() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE outer_l(s TEXT, k INTEGER)")
+                .await
+                .unwrap();
+            conn.execute("CREATE TABLE outer_r(ch TEXT)").await.unwrap();
+            conn.execute("CREATE TABLE inner_d(lp INTEGER)")
+                .await
+                .unwrap();
+            conn.execute(
+                "INSERT INTO outer_l VALUES ('abXcd', 2), ('éXcd', 1), ('ab'||char(0)||'X', 2), ('abcd', NULL), ('abcd', 0)",
+            )
+            .await
+            .unwrap();
+            conn.execute("INSERT INTO outer_r VALUES ('X'), ('Z'), (NULL)")
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO inner_d VALUES (1), (2)")
+                .await
+                .unwrap();
+
+            // Exercises: hoisted outer-invariant arithmetic with NULL & div-by-zero
+            // (`1 / k`), UTF-8 multibyte, embedded NUL, and `NOT EXISTS`.
+            let rows = conn
+                .query(
+                    "SELECT outer_l.k, outer_r.ch \
+                     FROM outer_l, outer_r \
+                     WHERE NOT EXISTS ( \
+                         SELECT 1 FROM inner_d \
+                         WHERE outer_r.ch = substr(outer_l.s, (outer_l.k * 1) + lp, 1) \
+                            OR (outer_l.k != 0 AND (1 / outer_l.k) = 999) \
+                     ) \
+                     ORDER BY outer_l.k NULLS FIRST, outer_r.ch NULLS FIRST",
+                )
+                .await
+                .unwrap();
+            // For k=2 ('abXcd'): lp=1 -> pos 3 ('X'), lp=2 -> pos 4 ('c'), so 'X' is excluded; 'Z' and NULL kept.
+            // For k=2 ('ab'||char(0)||'X'): SQLite substr() stops at embedded NUL (length 2), so substr(..., 3..4, 1) is '' and all 3 outer_r rows ('X', 'Z', NULL) are kept.
+            // For k=1 ('éXcd'): lp=1 -> pos 2 ('X'), so 'X' is excluded; 'Z' and NULL kept.
+            // For k=NULL / k=0: substr returns NULL/empty, so all 3 outer_r rows kept for each.
+            let got: Vec<(Option<i64>, Option<String>)> = rows
+                .iter()
+                .map(|r| {
+                    let k = match &r.values[0] {
+                        SqliteValue::Integer(n) => Some(*n),
+                        _ => None,
+                    };
+                    let ch = match &r.values[1] {
+                        SqliteValue::Text(t) => Some(t.as_str().to_owned()),
+                        _ => None,
+                    };
+                    (k, ch)
+                })
+                .collect();
+            let expected = vec![
+                (None, None),
+                (None, Some("X".to_owned())),
+                (None, Some("Z".to_owned())),
+                (Some(0), None),
+                (Some(0), Some("X".to_owned())),
+                (Some(0), Some("Z".to_owned())),
+                (Some(1), None),
+                (Some(1), Some("Z".to_owned())),
+                (Some(2), None),
+                (Some(2), None),
+                (Some(2), Some("X".to_owned())),
+                (Some(2), Some("Z".to_owned())),
+                (Some(2), Some("Z".to_owned())),
+            ];
+            assert_eq!(got, expected);
+
+            // Empty inner table: NOT EXISTS must return all pairs without evaluating WHERE.
+            conn.execute("DELETE FROM inner_d").await.unwrap();
+            let all_count = conn
+                .query(
+                    "SELECT count(*) FROM outer_l, outer_r \
+                     WHERE NOT EXISTS ( \
+                         SELECT 1 FROM inner_d \
+                         WHERE outer_r.ch = substr(outer_l.s, (outer_l.k + 0) + lp, 1) \
+                     )",
+                )
+                .await
+                .unwrap();
+            assert_eq!(all_count[0].values[0], SqliteValue::Integer(15));
         });
     }
 
