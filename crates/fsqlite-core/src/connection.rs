@@ -39359,13 +39359,17 @@ impl Connection {
     /// frames move by xStep and xInverse on one state, which a result can show:
     /// `decimal_sum` keeps the fraction length of a value that left the frame
     /// (bd-b0rs4). A built-in may instead sum each frame afresh.
+    ///
+    /// A registered function is recognized without calling it: its `name` is
+    /// application code, which runs once, when it is registered.
     fn is_custom_window_function(&self, function: &Arc<ErasedWindowFunction>) -> bool {
-        (cfg!(feature = "ext-misc") && function.name().eq_ignore_ascii_case("decimal_sum"))
-            || self
-                .custom_window_functions
-                .borrow()
-                .values()
-                .any(|registered| Arc::ptr_eq(registered, function))
+        let registered = self
+            .custom_window_functions
+            .borrow()
+            .values()
+            .any(|registered| Arc::ptr_eq(registered, function));
+        registered
+            || (cfg!(feature = "ext-misc") && function.name().eq_ignore_ascii_case("decimal_sum"))
     }
 
     /// Register a virtual-table module factory under the given name.
