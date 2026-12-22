@@ -2445,9 +2445,20 @@ mod tests {
             ("percentile_cont", 2),
             ("percentile_disc", 2),
         ] {
-            assert!(registry.find_window(name, arity).is_some(), "{name}");
-            assert!(registry.find_window(name, 3 - arity).is_none(), "{name}");
+            let form = registry.find_window(name, arity).expect(name);
+            assert!(form.value(&form.initial_state()).is_ok(), "{name}");
+            // As in stock, a known name with another number of arguments is
+            // that error, not an unknown function.
+            let refused = registry.find_window(name, 3 - arity).expect(name);
+            let error = refused.value(&refused.initial_state()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("wrong number of arguments to function {name}()")),
+                "{name}: {error}"
+            );
         }
+        assert!(registry.find_window("median_of_nothing", 1).is_none());
     }
 
     #[test]
