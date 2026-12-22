@@ -120882,10 +120882,20 @@ impl Connection {
         else {
             return Ok(None);
         };
-        let TableOrSubquery::TableFunction { name, args, .. } = &from.source else {
+        let TableOrSubquery::TableFunction {
+            schema,
+            name,
+            args,
+            alias,
+        } = &from.source
+        else {
             return Ok(None);
         };
         let is_product = !from.joins.is_empty();
+        let is_builtin_generate_series = !is_product
+            && name.eq_ignore_ascii_case("generate_series")
+            && schema.as_deref().is_none_or(is_builtin_schema)
+            && self.builtin_generate_series_module().is_some();
         let plain_clause = |expr: &Expr| {
             !expr_has_any_subquery(expr)
                 && !expr_contains_agg(expr)
@@ -120893,6 +120903,21 @@ impl Connection {
                 && join_expr_effective_collation(expr, col_map).is_none()
                 && (!is_product || self.streaming_table_function_expr_supported(expr))
         };
+        let predicate_has_subquery = where_clause
+            .as_deref()
+            .is_some_and(expr_has_any_subquery);
+        let where_clause_admitted = where_clause.as_deref().is_none_or(|predicate| {
+            if is_product {
+                return false;
+            }
+            if is_builtin_generate_series && predicate_has_subquery {
+                !expr_contains_agg(predicate)
+                    && !expr_has_window_function(predicate)
+                    && join_expr_effective_collation(predicate, col_map).is_none()
+            } else {
+                plain_clause(predicate)
+            }
+        });
         if select.with.is_some()
             || !select.body.compounds.is_empty()
             || !select.order_by.is_empty()
@@ -120913,10 +120938,7 @@ impl Connection {
             // The general join WHERE evaluator short-circuits truth contexts;
             // eval_join_predicate below is a value evaluator. Do not change
             // which predicate arms, subqueries or errors are observed.
-            || (is_product && where_clause.is_some())
-            || where_clause
-                .as_deref()
-                .is_some_and(|predicate| !plain_clause(predicate))
+            || !where_clause_admitted
         {
             return Ok(None);
         }
@@ -121128,12 +121150,13 @@ impl Connection {
             return Ok(None);
         }
 
-        if is_product {
+        if is_product || is_builtin_generate_series {
             // Resolve nested column references even if no tuple will reach
-            // the evaluator. An empty product must not conceal a missing or
-            // ambiguous column in an aggregate or grouping expression. Do
-            // this after admission and after dropping the module-map borrow:
-            // unsupported subqueries can invoke application metadata callbacks.
+            // the evaluator. An empty product or empty generate_series range
+            // must not conceal a missing or ambiguous column in an aggregate,
+            // WHERE/EXISTS subquery, or grouping expression. Do this after
+            // admission and after dropping the module-map borrow: unsupported
+            // subqueries can invoke application metadata callbacks.
             self.validate_select_column_references(select)?;
         }
 
@@ -121157,14 +121180,17 @@ impl Connection {
         let include_hidden_rowid = col_map.iter().any(|(_, _, hidden)| *hidden);
         let predicate = where_clause.as_deref();
         // GH#436: resolve column references and function calls once for the
-        // whole scan, under the registry the rows evaluate with.
+        // whole scan, under the registry the rows evaluate with. Never bind
+        // a WHERE containing subqueries: correlated probes substitute ASTs.
         let _join_expr_bindings_guard = self.with_fallback_function_registry(|| {
             let mut bindings = JoinExprBindings::default();
             let mut bind = |expr: &Expr| {
                 bindings.bind_expr(expr, col_map, None);
                 bindings.bind_functions(expr, col_map);
             };
-            if let Some(predicate) = predicate {
+            if let Some(predicate) = predicate
+                && !predicate_has_subquery
+            {
                 bind(predicate);
             }
             for expr in &group_by_exprs {
@@ -121187,6 +121213,240 @@ impl Connection {
             }
             JoinExprBindingsGuard::push(bindings)
         });
+        if is_builtin_generate_series {
+            let label = alias.as_deref().unwrap_or(name.as_str());
+            let expected_len =
+                GENERATE_SERIES_TABLE_COLUMN_NAMES.len() + usize::from(include_hidden_rowid);
+            let layout_matches = col_map.len() == expected_len
+                && col_map
+                    .iter()
+                    .take(GENERATE_SERIES_TABLE_COLUMN_NAMES.len())
+                    .zip(GENERATE_SERIES_TABLE_COLUMN_NAMES)
+                    .all(|((table, col, hidden), expected)| {
+                        table.eq_ignore_ascii_case(label)
+                            && col.eq_ignore_ascii_case(expected)
+                            && !hidden
+                    });
+            if layout_matches {
+                if args.is_empty() {
+                    return Err(FrankenError::FunctionError(
+                        "generate_series: start argument is required".to_owned(),
+                    ));
+                }
+                if args.len() > 3 {
+                    return Err(FrankenError::FunctionError(format!(
+                        "too many arguments on {name}() - max 3",
+                    )));
+                }
+                let empty_row: Vec<SqliteValue> = Vec::new();
+                let empty_col_map: Vec<(String, String, bool)> = Vec::new();
+                let mut arg_values = Vec::with_capacity(args.len());
+                for arg in args {
+                    arg_values.push(
+                        self.eval_expr_with_subqueries(arg, &empty_row, &empty_col_map, params)
+                            .await?,
+                    );
+                }
+                let any_null = arg_values.iter().any(|v| {
+                    v.is_null() || matches!(v, SqliteValue::Float(number) if number.is_nan())
+                });
+                let cx = self.op_cx()?;
+                cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                let (start, stop, step_eff, total_count) = if any_null {
+                    (0_i64, 0_i64, 1_i64, 0_i128)
+                } else {
+                    let start = arg_values[0].to_integer();
+                    let stop = arg_values
+                        .get(1)
+                        .map_or(GENERATE_SERIES_DEFAULT_STOP_I64, SqliteValue::to_integer);
+                    let raw_step = arg_values.get(2).map_or(1, SqliteValue::to_integer);
+                    let step_eff = if raw_step == 0 { 1 } else { raw_step };
+                    let count = generate_series_row_count(start, stop, step_eff);
+                    (start, stop, step_eff, count)
+                };
+
+                // O(1) closed-form fast path for unfiltered ungrouped COUNT / MIN / MAX
+                // over builtin generate_series (every column is a non-NULL integer).
+                if predicate.is_none()
+                    && group_by_exprs.is_empty()
+                    && let Ok(count_i64) = i64::try_from(total_count)
+                    && outputs.iter().all(|output| {
+                        matches!(
+                            output,
+                            SimpleStreamingGroupByOutput::CountStar
+                                | SimpleStreamingGroupByOutput::CountValue {
+                                    arg_col: Some(_),
+                                    arg_expr: None,
+                                }
+                                | SimpleStreamingGroupByOutput::MinValue {
+                                    arg_col: Some(0),
+                                    arg_expr: None,
+                                }
+                                | SimpleStreamingGroupByOutput::MaxValue {
+                                    arg_col: Some(0),
+                                    arg_expr: None,
+                                }
+                        )
+                    })
+                {
+                    let (min_val, max_val) = if total_count == 0 {
+                        (SqliteValue::Null, SqliteValue::Null)
+                    } else {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let last =
+                            (i128::from(start) + (total_count - 1) * i128::from(step_eff)) as i64;
+                        (
+                            SqliteValue::Integer(start.min(last)),
+                            SqliteValue::Integer(start.max(last)),
+                        )
+                    };
+                    let mut values = Vec::with_capacity(outputs.len());
+                    for output in &outputs {
+                        match output {
+                            SimpleStreamingGroupByOutput::CountStar
+                            | SimpleStreamingGroupByOutput::CountValue { .. } => {
+                                values.push(SqliteValue::Integer(count_i64));
+                            }
+                            SimpleStreamingGroupByOutput::MinValue { .. } => {
+                                values.push(min_val.clone());
+                            }
+                            SimpleStreamingGroupByOutput::MaxValue { .. } => {
+                                values.push(max_val.clone());
+                            }
+                            _ => unreachable!("guarded by closed-form predicate"),
+                        }
+                    }
+                    return Ok(Some(vec![Row::from_values(values)]));
+                }
+
+                // Narrow iteration range from top-level constant numeric bounds on
+                // `value` when the predicate has no function calls or subqueries.
+                let (first_val, iter_count) = if total_count == 0 {
+                    (i128::from(start), 0_i128)
+                } else if let Some(pred) = predicate
+                    && !predicate_has_subquery
+                    && !expr_contains_function_call(pred)
+                    && let Some((lower, upper)) =
+                        extract_const_generate_series_value_bounds(pred, label)
+                {
+                    generate_series_subrange(start, stop, step_eff, lower, upper)
+                } else {
+                    (i128::from(start), total_count)
+                };
+
+                let mut grouping =
+                    SimpleStreamingGroupBy::new(&group_by_exprs, &outputs, col_map);
+                let mut row = vec![SqliteValue::Null; col_map.len()];
+                row[1] = SqliteValue::Integer(start);
+                row[2] = SqliteValue::Integer(stop);
+                row[3] = SqliteValue::Integer(step_eff);
+                let step_i128 = i128::from(step_eff);
+
+                if predicate_has_subquery {
+                    let pred = predicate.expect("predicate_has_subquery implies Some");
+                    let _exists_memo_guard = self.arm_exists_probe_memo_pinned(pred, col_map);
+                    let needs_func_registry = !group_by_exprs.is_empty()
+                        || outputs.iter().any(|output| {
+                            matches!(
+                                output,
+                                SimpleStreamingGroupByOutput::Plain(_)
+                                    | SimpleStreamingGroupByOutput::CountValue {
+                                        arg_expr: Some(_),
+                                        ..
+                                    }
+                                    | SimpleStreamingGroupByOutput::SumValue {
+                                        arg_expr: Some(_),
+                                        ..
+                                    }
+                                    | SimpleStreamingGroupByOutput::AvgValue {
+                                        arg_expr: Some(_),
+                                        ..
+                                    }
+                                    | SimpleStreamingGroupByOutput::MinValue {
+                                        arg_expr: Some(_),
+                                        ..
+                                    }
+                                    | SimpleStreamingGroupByOutput::MaxValue {
+                                        arg_expr: Some(_),
+                                        ..
+                                    }
+                            )
+                        });
+                    self.with_subquery_memo(
+                        [pred],
+                        Box::pin(async {
+                            let mut until_checkpoint = 4096_u16;
+                            for idx in 0..iter_count {
+                                if until_checkpoint == 0 {
+                                    cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                                    until_checkpoint = 4096;
+                                }
+                                until_checkpoint -= 1;
+                                #[allow(clippy::cast_possible_truncation)]
+                                let cur = (first_val + idx * step_i128) as i64;
+                                row[0] = SqliteValue::Integer(cur);
+                                if include_hidden_rowid {
+                                    row[4] = SqliteValue::Integer(cur);
+                                }
+                                let keep = if params.is_none()
+                                    && let Some(sync_result) = self
+                                        .try_eval_expr_truthiness_sync(pred, true, &row, col_map)
+                                {
+                                    sync_result?.unwrap_or(false)
+                                } else {
+                                    lean_future(|| {
+                                        self.eval_expr_truthiness(pred, true, &row, col_map, params)
+                                    })
+                                    .await?
+                                    .unwrap_or(false)
+                                };
+                                if keep {
+                                    if needs_func_registry {
+                                        self.with_fallback_function_registry(|| {
+                                            grouping.push(&row)
+                                        })?;
+                                    } else {
+                                        grouping.push(&row)?;
+                                    }
+                                }
+                            }
+                            Ok::<_, FrankenError>(())
+                        }),
+                    )
+                    .await?;
+                } else {
+                    self.with_fallback_function_registry(|| -> Result<()> {
+                        let mut until_checkpoint = 4096_u16;
+                        for idx in 0..iter_count {
+                            if until_checkpoint == 0 {
+                                cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                                until_checkpoint = 4096;
+                            }
+                            until_checkpoint -= 1;
+                            #[allow(clippy::cast_possible_truncation)]
+                            let cur = (first_val + idx * step_i128) as i64;
+                            row[0] = SqliteValue::Integer(cur);
+                            if include_hidden_rowid {
+                                row[4] = SqliteValue::Integer(cur);
+                            }
+                            if let Some(pred) = predicate
+                                && !eval_join_predicate(pred, &row, col_map)?
+                            {
+                                continue;
+                            }
+                            grouping.push(&row)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                return self.with_fallback_function_registry(|| {
+                    grouping.finish(None).map(|(rows, _)| Some(rows))
+                });
+            }
+            if predicate_has_subquery {
+                return Ok(None);
+            }
+        }
         let mut grouping = SimpleStreamingGroupBy::new(&group_by_exprs, &outputs, col_map);
         if is_product {
             let mut inputs = Vec::with_capacity(product_sources.len());
@@ -125534,6 +125794,24 @@ impl Connection {
             TableOrSubquery::Table { name, alias, .. } if name.schema.is_none() => {
                 (&name.name, alias.as_deref().unwrap_or(&name.name), name)
             }
+            TableOrSubquery::TableFunction {
+                schema,
+                name,
+                args,
+                alias,
+            } if name.eq_ignore_ascii_case("generate_series")
+                && schema.as_deref().is_none_or(is_builtin_schema)
+                && self.builtin_generate_series_module().is_some() =>
+            {
+                return self.try_direct_generate_series_exists_probe(
+                    subquery,
+                    args,
+                    alias.as_deref().unwrap_or(name.as_str()),
+                    not,
+                    row,
+                    col_map,
+                );
+            }
             _ => return None,
         };
         // Gate: WHERE clause must exist and decompose into 1..=N AND terms.
@@ -125542,12 +125820,10 @@ impl Connection {
         if terms.is_empty() {
             return None;
         }
-        let inner_table_names_buf = [table_name.as_str(), inner_binding_name];
-        let inner_table_names: &[&str] = if table_name.eq_ignore_ascii_case(inner_binding_name) {
-            &inner_table_names_buf[..1]
-        } else {
-            &inner_table_names_buf[..2]
-        };
+        // In SQLite, an explicit alias (`FROM t AS t1`) hides the original
+        // table name `t` inside the subquery, so `t.col` resolves to the outer
+        // `t` (GH#533). Only `inner_binding_name` is in the inner FROM scope.
+        let inner_table_names = &[inner_binding_name];
 
         let context = current_join_eval_collation_context_snapshot()?;
         let (root_page, rowid_alias_col_idx, mut resolved) = {
@@ -125775,6 +126051,166 @@ impl Connection {
             let total = memo.linear_rows_scanned.entry(key).or_default();
             *total = total.saturating_add(rows_scanned);
         }
+        let truth = if not { !found } else { found };
+        Some(Ok(SqliteValue::Integer(i64::from(truth))))
+    }
+
+    /// GH#533: O(1) correlated/uncorrelated `EXISTS` probe over builtin
+    /// `generate_series(start, stop[, step])` via exact `i128` interval
+    /// intersection in sequence-index space (matching `series_scan.rs`).
+    fn try_direct_generate_series_exists_probe(
+        &self,
+        subquery: &SelectStatement,
+        args: &[Expr],
+        inner_binding_name: &str,
+        not: bool,
+        row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+    ) -> Option<Result<SqliteValue>> {
+        if args.is_empty() || args.len() > 3 {
+            return None;
+        }
+        let SelectCore::Select {
+            columns,
+            where_clause,
+            ..
+        } = &subquery.body.select
+        else {
+            return None;
+        };
+        // Ensure result expressions cannot skip a prepare-time error or side effect.
+        for column in columns {
+            match column {
+                ResultColumn::Star => {}
+                ResultColumn::TableStar(tbl)
+                    if tbl.schema.is_none()
+                        && tbl.name.eq_ignore_ascii_case(inner_binding_name) => {}
+                ResultColumn::Expr { expr, .. } => match expr {
+                    Expr::Literal(..) | Expr::BoundOuterValue { .. } => {}
+                    Expr::Column(col_ref, _) if col_ref.schema.is_none() => {
+                        let is_inner = col_ref
+                            .table
+                            .as_deref()
+                            .is_none_or(|t| t.eq_ignore_ascii_case(inner_binding_name))
+                            && is_generate_series_column_name(&col_ref.column);
+                        let is_outer = col_ref
+                            .table
+                            .as_deref()
+                            .is_some_and(|t| !t.eq_ignore_ascii_case(inner_binding_name))
+                            && find_col_in_map(
+                                col_map,
+                                col_ref.table.as_deref(),
+                                &col_ref.column,
+                                None,
+                            )
+                            .is_ok();
+                        if !is_inner && !is_outer {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                },
+                ResultColumn::TableStar(_) => return None,
+            }
+        }
+
+        let context = current_join_eval_collation_context_snapshot();
+        let mut arg_vals = SmallVec::<[SqliteValue; 3]>::with_capacity(args.len());
+        for arg in args {
+            let (val, _, _) = eval_generate_series_operand_sync(
+                arg,
+                row,
+                col_map,
+                context.as_deref(),
+                inner_binding_name,
+            )?;
+            if val.is_null() || matches!(val, SqliteValue::Float(f) if f.is_nan()) {
+                return Some(Ok(SqliteValue::Integer(i64::from(not))));
+            }
+            arg_vals.push(val);
+        }
+        let start = arg_vals[0].to_integer();
+        let stop = arg_vals
+            .get(1)
+            .map_or(GENERATE_SERIES_DEFAULT_STOP_I64, SqliteValue::to_integer);
+        let raw_step = arg_vals.get(2).map_or(1, SqliteValue::to_integer);
+        let step_eff = if raw_step == 0 { 1 } else { raw_step };
+
+        let mut lower = i128::from(i64::MIN);
+        let mut upper = i128::from(i64::MAX);
+        if let Some(where_expr) = where_clause.as_deref() {
+            let terms = decompose_where_simple(where_expr);
+            if terms.is_empty() {
+                return None;
+            }
+            for term in terms {
+                let Expr::BinaryOp {
+                    left, op, right, ..
+                } = term
+                else {
+                    return None;
+                };
+                if !matches!(
+                    op,
+                    BinaryOp::Eq | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le
+                ) {
+                    return None;
+                }
+                let (effective_op, other_expr) =
+                    if is_inner_generate_series_value_col(left, inner_binding_name) {
+                        (*op, right.as_ref())
+                    } else if is_inner_generate_series_value_col(right, inner_binding_name) {
+                        (flip_comparison_op(*op)?, left.as_ref())
+                    } else {
+                        return None;
+                    };
+                let (rhs_val, rhs_is_declared_col, rhs_affinity) =
+                    eval_generate_series_operand_sync(
+                        other_expr,
+                        row,
+                        col_map,
+                        context.as_deref(),
+                        inner_binding_name,
+                    )?;
+                match rhs_val {
+                    SqliteValue::Null => {
+                        return Some(Ok(SqliteValue::Integer(i64::from(not))));
+                    }
+                    SqliteValue::Float(f) if f.is_nan() => {
+                        return Some(Ok(SqliteValue::Integer(i64::from(not))));
+                    }
+                    SqliteValue::Integer(n) => {
+                        intersect_gs_integer_bound(&mut lower, &mut upper, effective_op, i128::from(n));
+                    }
+                    SqliteValue::Float(f) => {
+                        intersect_gs_real_bound(&mut lower, &mut upper, effective_op, f);
+                    }
+                    SqliteValue::Text(_) | SqliteValue::Blob(_) => {
+                        // `generate_series.value` is a declared column with
+                        // BLOB (NONE) affinity. Comparing a declared BLOB column
+                        // against a literal/BLOB/declared-TEXT operand applies no
+                        // type conversion: INTEGER < TEXT < BLOB.
+                        if rhs_affinity == TypeAffinity::Blob
+                            || (rhs_is_declared_col && rhs_affinity == TypeAffinity::Text)
+                        {
+                            match effective_op {
+                                BinaryOp::Eq | BinaryOp::Gt | BinaryOp::Ge => {
+                                    lower = 1;
+                                    upper = 0;
+                                }
+                                BinaryOp::Lt | BinaryOp::Le => {}
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
+        let (_, count) = generate_series_subrange(start, stop, step_eff, lower, upper);
+        let found = count > 0;
         let truth = if not { !found } else { found };
         Some(Ok(SqliteValue::Integer(i64::from(truth))))
     }
@@ -132865,8 +133301,9 @@ impl Connection {
             else {
                 return false;
             };
-            matches!(&body_from.source, TableOrSubquery::Table { name: body_name, .. }
+            (matches!(&body_from.source, TableOrSubquery::Table { name: body_name, .. }
                 if !names_cte(body_name))
+                || matches!(&body_from.source, TableOrSubquery::TableFunction { .. }))
                 && from.joins.is_empty()
                 && body_from.joins.is_empty()
                 && cte.query.body.compounds.is_empty()
@@ -137928,7 +138365,12 @@ impl Connection {
                         }
                         *pre = Some(row_data);
                     }
-                    TableOrSubquery::TableFunction { name, args, .. } => {
+                    TableOrSubquery::TableFunction {
+                        schema,
+                        name,
+                        args,
+                        alias,
+                    } => {
                         if limit_is_zero {
                             *pre = Some(Vec::new());
                             continue;
@@ -137954,7 +138396,86 @@ impl Connection {
                         .flatten();
                         let include_hidden_rowid =
                             table_sources[i].hidden_rowid_projection.is_some();
-                        *pre = Some(
+                        let bounded_gs = if i == 0
+                            && from.joins.is_empty()
+                            && name.eq_ignore_ascii_case("generate_series")
+                            && schema.as_deref().is_none_or(is_builtin_schema)
+                            && self.builtin_generate_series_module().is_some()
+                            && (1..=3).contains(&args.len())
+                            && let Some(where_expr) = where_clause.as_deref()
+                            && let Some((lower, upper)) =
+                                extract_const_generate_series_value_bounds(
+                                    where_expr,
+                                    alias.as_deref().unwrap_or(name.as_str()),
+                                )
+                        {
+                            let empty_row: Vec<SqliteValue> = Vec::new();
+                            let empty_col_map: Vec<(String, String, bool)> = Vec::new();
+                            let mut arg_values = Vec::with_capacity(args.len());
+                            for arg in args {
+                                arg_values.push(
+                                    self.eval_expr_with_subqueries(
+                                        arg,
+                                        &empty_row,
+                                        &empty_col_map,
+                                        params,
+                                    )
+                                    .await?,
+                                );
+                            }
+                            let any_null = arg_values.iter().any(|v| {
+                                v.is_null()
+                                    || matches!(v, SqliteValue::Float(number) if number.is_nan())
+                            });
+                            let cx = self.op_cx()?;
+                            cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                            if any_null {
+                                Some(Vec::new())
+                            } else {
+                                let start = arg_values[0].to_integer();
+                                let stop = arg_values.get(1).map_or(
+                                    GENERATE_SERIES_DEFAULT_STOP_I64,
+                                    SqliteValue::to_integer,
+                                );
+                                let raw_step = arg_values.get(2).map_or(1, SqliteValue::to_integer);
+                                let step_eff = if raw_step == 0 { 1 } else { raw_step };
+                                let (first_val, count) =
+                                    generate_series_subrange(start, stop, step_eff, lower, upper);
+                                let cap = single_source_tvf_budget.unwrap_or(usize::MAX);
+                                let emit_count = usize::try_from(count)
+                                    .unwrap_or(usize::MAX)
+                                    .min(cap);
+                                let mut out = Vec::with_capacity(emit_count.min(4096));
+                                let step_i128 = i128::from(step_eff);
+                                let mut until_checkpoint = 4096_u16;
+                                for idx in 0..emit_count {
+                                    if until_checkpoint == 0 {
+                                        cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                                        until_checkpoint = 4096;
+                                    }
+                                    until_checkpoint -= 1;
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    let cur = (first_val + (idx as i128) * step_i128) as i64;
+                                    let mut row = Vec::with_capacity(
+                                        4 + usize::from(include_hidden_rowid),
+                                    );
+                                    row.push(SqliteValue::Integer(cur));
+                                    row.push(SqliteValue::Integer(start));
+                                    row.push(SqliteValue::Integer(stop));
+                                    row.push(SqliteValue::Integer(step_eff));
+                                    if include_hidden_rowid {
+                                        row.push(SqliteValue::Integer(cur));
+                                    }
+                                    out.push(row);
+                                }
+                                Some(out)
+                            }
+                        } else {
+                            None
+                        };
+                        *pre = Some(if let Some(rows) = bounded_gs {
+                            rows
+                        } else {
                             lean_future(|| {
                                 self.execute_table_function_rows_with_limit(
                                     name,
@@ -137964,8 +138485,8 @@ impl Connection {
                                     single_source_tvf_budget,
                                 )
                             })
-                            .await?,
-                        );
+                            .await?
+                        });
                     }
                     TableOrSubquery::ParenJoin(inner) => {
                         if limit_is_zero {
@@ -162142,8 +162663,39 @@ fn flatten_from_subquery_select(
         return None;
     }
     // A table function's hidden argument columns are not exposed by `*`.
+    // For builtin `generate_series`, a lone `*` (or `<alias>.*`) exposes only
+    // the single visible `value` column while keeping hidden columns unreachable.
     if inner_is_table_function && projection_map.passthrough_columns {
-        return None;
+        let is_builtin_gs_star = match &inner_from.source {
+            TableOrSubquery::TableFunction {
+                schema,
+                name,
+                alias,
+                ..
+            } if name.eq_ignore_ascii_case("generate_series")
+                && schema.as_deref().is_none_or(is_builtin_schema)
+                && conn.builtin_generate_series_module().is_some()
+                && inner_columns.len() == 1 =>
+            {
+                let inner_label = alias.as_deref().unwrap_or(name.as_str());
+                match &inner_columns[0] {
+                    ResultColumn::Star => true,
+                    ResultColumn::TableStar(tbl) => {
+                        tbl.schema.is_none() && tbl.name.eq_ignore_ascii_case(inner_label)
+                    }
+                    ResultColumn::Expr { .. } => false,
+                }
+            }
+            _ => false,
+        };
+        if !is_builtin_gs_star {
+            return None;
+        }
+        projection_map.passthrough_columns = false;
+        projection_map.columns.insert(
+            "value".to_owned(),
+            Expr::Column(ColumnRef::bare("value"), Span::new(0, 0)),
+        );
     }
     let flattened_columns = flatten_outer_result_columns(
         outer_columns,
@@ -169801,6 +170353,360 @@ fn try_correlated_pair<'a>(
         outer_value,
         inner_on_left,
     })
+}
+
+const GENERATE_SERIES_DEFAULT_STOP_I64: i64 = u32::MAX as i64;
+
+fn is_generate_series_column_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("value")
+        || name.eq_ignore_ascii_case("start")
+        || name.eq_ignore_ascii_case("stop")
+        || name.eq_ignore_ascii_case("step")
+        || is_rowid_alias(name)
+}
+
+fn is_inner_generate_series_value_col(expr: &Expr, inner_binding_name: &str) -> bool {
+    let Expr::Column(col_ref, _) = expr else {
+        return false;
+    };
+    col_ref.schema.is_none()
+        && col_ref
+            .table
+            .as_deref()
+            .is_none_or(|t| t.eq_ignore_ascii_case(inner_binding_name))
+        && col_ref.column.eq_ignore_ascii_case("value")
+}
+
+const fn flip_comparison_op(op: BinaryOp) -> Option<BinaryOp> {
+    match op {
+        BinaryOp::Eq => Some(BinaryOp::Eq),
+        BinaryOp::Gt => Some(BinaryOp::Lt),
+        BinaryOp::Ge => Some(BinaryOp::Le),
+        BinaryOp::Lt => Some(BinaryOp::Gt),
+        BinaryOp::Le => Some(BinaryOp::Ge),
+        _ => None,
+    }
+}
+
+fn eval_generate_series_const_numeric(expr: &Expr) -> Option<SqliteValue> {
+    match expr {
+        Expr::Literal(lit, _) => Some(literal_to_join_value(lit)),
+        Expr::BoundOuterValue { value, .. } => Some(value.clone()),
+        Expr::UnaryOp {
+            op: UnaryOp::Negate,
+            expr: inner,
+            ..
+        } => {
+            if let Some(val) = UnaryOp::Negate.fold_literal_negation(inner) {
+                return Some(val);
+            }
+            match eval_generate_series_const_numeric(inner)? {
+                SqliteValue::Integer(n) => n.checked_neg().map(SqliteValue::Integer),
+                SqliteValue::Float(f) => Some(SqliteValue::Float(-f)),
+                SqliteValue::Null => Some(SqliteValue::Null),
+                _ => None,
+            }
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Plus,
+            expr: inner,
+            ..
+        } => eval_generate_series_const_numeric(inner),
+        _ => None,
+    }
+}
+
+fn eval_generate_series_operand_sync(
+    expr: &Expr,
+    row: &[SqliteValue],
+    col_map: &[(String, String, bool)],
+    context: Option<&JoinEvalCollationContext>,
+    inner_binding_name: &str,
+) -> Option<(SqliteValue, bool, TypeAffinity)> {
+    match expr {
+        Expr::Literal(lit, _) => Some((literal_to_join_value(lit), false, TypeAffinity::Blob)),
+        Expr::BoundOuterValue {
+            value, affinity, ..
+        } => Some((value.clone(), false, affinity.unwrap_or(TypeAffinity::Blob))),
+        Expr::UnaryOp {
+            op: UnaryOp::Negate,
+            expr: inner,
+            ..
+        } => {
+            if let Some(val) = UnaryOp::Negate.fold_literal_negation(inner) {
+                return Some((val, false, TypeAffinity::Blob));
+            }
+            let (val, _, _) = eval_generate_series_operand_sync(
+                inner,
+                row,
+                col_map,
+                context,
+                inner_binding_name,
+            )?;
+            let negated = match val {
+                SqliteValue::Null => SqliteValue::Null,
+                SqliteValue::Integer(n) => SqliteValue::Integer(n.checked_neg()?),
+                SqliteValue::Float(f) => SqliteValue::Float(-f),
+                _ => return None,
+            };
+            Some((negated, false, TypeAffinity::Blob))
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Plus,
+            expr: inner,
+            ..
+        } => {
+            let (val, _, _) = eval_generate_series_operand_sync(
+                inner,
+                row,
+                col_map,
+                context,
+                inner_binding_name,
+            )?;
+            Some((val, false, TypeAffinity::Blob))
+        }
+        Expr::Column(col_ref, _) => {
+            if col_ref.schema.is_some() {
+                return None;
+            }
+            if let Some(qualifier) = col_ref.table.as_deref() {
+                if qualifier.eq_ignore_ascii_case(inner_binding_name) {
+                    return None;
+                }
+            } else if is_generate_series_column_name(&col_ref.column) {
+                return None;
+            }
+            let outer_index =
+                find_col_in_map(col_map, col_ref.table.as_deref(), &col_ref.column, None).ok()?;
+            let outer_value = row.get(outer_index)?.clone();
+            let outer_affinity = context?
+                .column_affinities
+                .get(outer_index)
+                .copied()?;
+            Some((outer_value, true, outer_affinity))
+        }
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply),
+            right,
+            ..
+        } => {
+            let (lv, _, _) = eval_generate_series_operand_sync(
+                left,
+                row,
+                col_map,
+                context,
+                inner_binding_name,
+            )?;
+            let (rv, _, _) = eval_generate_series_operand_sync(
+                right,
+                row,
+                col_map,
+                context,
+                inner_binding_name,
+            )?;
+            match (lv, rv) {
+                (SqliteValue::Null, _) | (_, SqliteValue::Null) => {
+                    Some((SqliteValue::Null, false, TypeAffinity::Blob))
+                }
+                (SqliteValue::Integer(a), SqliteValue::Integer(b)) => {
+                    let res = match op {
+                        BinaryOp::Add => a.checked_add(b)?,
+                        BinaryOp::Subtract => a.checked_sub(b)?,
+                        BinaryOp::Multiply => a.checked_mul(b)?,
+                        _ => unreachable!(),
+                    };
+                    Some((SqliteValue::Integer(res), false, TypeAffinity::Blob))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn intersect_gs_integer_bound(lower: &mut i128, upper: &mut i128, op: BinaryOp, value: i128) {
+    match op {
+        BinaryOp::Eq => {
+            *lower = (*lower).max(value);
+            *upper = (*upper).min(value);
+        }
+        BinaryOp::Gt => *lower = (*lower).max(value + 1),
+        BinaryOp::Ge => *lower = (*lower).max(value),
+        BinaryOp::Lt => *upper = (*upper).min(value - 1),
+        BinaryOp::Le => *upper = (*upper).min(value),
+        _ => {}
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn intersect_gs_real_bound(lower: &mut i128, upper: &mut i128, op: BinaryOp, value: f64) {
+    const MINIMUM: f64 = -9_223_372_036_854_775_808.0;
+    const END_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
+    if value.is_nan() {
+        *lower = 1;
+        *upper = 0;
+    } else if value >= END_EXCLUSIVE {
+        intersect_gs_integer_bound(lower, upper, op, i128::from(i64::MAX) + 1);
+    } else if value < MINIMUM {
+        intersect_gs_integer_bound(lower, upper, op, i128::from(i64::MIN) - 1);
+    } else {
+        let floor = value.floor() as i128;
+        let ceil = value.ceil() as i128;
+        match op {
+            BinaryOp::Eq if floor != ceil => {
+                *lower = 1;
+                *upper = 0;
+            }
+            BinaryOp::Eq => intersect_gs_integer_bound(lower, upper, BinaryOp::Eq, floor),
+            BinaryOp::Gt => intersect_gs_integer_bound(lower, upper, BinaryOp::Ge, floor + 1),
+            BinaryOp::Ge => intersect_gs_integer_bound(lower, upper, BinaryOp::Ge, ceil),
+            BinaryOp::Lt => intersect_gs_integer_bound(lower, upper, BinaryOp::Le, ceil - 1),
+            BinaryOp::Le => intersect_gs_integer_bound(lower, upper, BinaryOp::Le, floor),
+            _ => {}
+        }
+    }
+}
+
+fn generate_series_row_count(start: i64, stop: i64, step_eff: i64) -> i128 {
+    debug_assert!(step_eff != 0);
+    if (step_eff > 0 && start > stop) || (step_eff < 0 && start < stop) {
+        return 0;
+    }
+    let span = (i128::from(stop) - i128::from(start)).abs();
+    let stride = i128::from(step_eff).abs();
+    span / stride + 1
+}
+
+/// Exact `i128` intersection of `generate_series(start, stop, step_eff)` with
+/// `[lower, upper]`, returning `(first_matching_value, matching_row_count)`.
+fn generate_series_subrange(
+    start: i64,
+    stop: i64,
+    step_eff: i64,
+    lower: i128,
+    upper: i128,
+) -> (i128, i128) {
+    let total = generate_series_row_count(start, stop, step_eff);
+    let start_i = i128::from(start);
+    if total == 0 || lower > upper {
+        return (start_i, 0);
+    }
+    let maximum = total - 1;
+    let step_i = i128::from(step_eff);
+    let (n_min, n_max) = if step_i > 0 {
+        let n_min = if lower <= start_i {
+            0
+        } else {
+            (lower - start_i + step_i - 1) / step_i
+        };
+        let n_max = if upper < start_i {
+            -1
+        } else {
+            ((upper - start_i) / step_i).min(maximum)
+        };
+        (n_min, n_max)
+    } else {
+        let stride = -step_i;
+        let n_min = if upper >= start_i {
+            0
+        } else {
+            (start_i - upper + stride - 1) / stride
+        };
+        let n_max = if lower > start_i {
+            -1
+        } else {
+            ((start_i - lower) / stride).min(maximum)
+        };
+        (n_min, n_max)
+    };
+    if n_min > n_max {
+        (start_i, 0)
+    } else {
+        (start_i + n_min * step_i, n_max - n_min + 1)
+    }
+}
+
+fn extract_const_generate_series_value_bounds(
+    where_expr: &Expr,
+    binding_name: &str,
+) -> Option<(i128, i128)> {
+    let terms = decompose_where_simple(where_expr);
+    let mut lower = i128::from(i64::MIN);
+    let mut upper = i128::from(i64::MAX);
+    let mut tightened = false;
+    let apply_const_val =
+        |lower: &mut i128, upper: &mut i128, op: BinaryOp, val: SqliteValue| -> bool {
+            match val {
+                SqliteValue::Null => {
+                    *lower = 1;
+                    *upper = 0;
+                    true
+                }
+                SqliteValue::Float(f) if f.is_nan() => {
+                    *lower = 1;
+                    *upper = 0;
+                    true
+                }
+                SqliteValue::Integer(n) => {
+                    intersect_gs_integer_bound(lower, upper, op, i128::from(n));
+                    true
+                }
+                SqliteValue::Float(f) => {
+                    intersect_gs_real_bound(lower, upper, op, f);
+                    true
+                }
+                _ => false,
+            }
+        };
+    for term in terms {
+        match term {
+            Expr::BinaryOp {
+                left, op, right, ..
+            } if matches!(
+                op,
+                BinaryOp::Eq | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le
+            ) =>
+            {
+                let (effective_op, other_expr) =
+                    if is_inner_generate_series_value_col(left, binding_name) {
+                        (*op, right.as_ref())
+                    } else if is_inner_generate_series_value_col(right, binding_name) {
+                        let Some(flipped) = flip_comparison_op(*op) else {
+                            continue;
+                        };
+                        (flipped, left.as_ref())
+                    } else {
+                        continue;
+                    };
+                if let Some(val) = eval_generate_series_const_numeric(other_expr)
+                    && apply_const_val(&mut lower, &mut upper, effective_op, val)
+                {
+                    tightened = true;
+                }
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                not: false,
+                ..
+            } if is_inner_generate_series_value_col(expr, binding_name) => {
+                if let Some(low_val) = eval_generate_series_const_numeric(low)
+                    && apply_const_val(&mut lower, &mut upper, BinaryOp::Ge, low_val)
+                {
+                    tightened = true;
+                }
+                if let Some(high_val) = eval_generate_series_const_numeric(high)
+                    && apply_const_val(&mut lower, &mut upper, BinaryOp::Le, high_val)
+                {
+                    tightened = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    tightened.then_some((lower, upper))
 }
 
 /// Compare two SQLite values for ordering (NULL sorts before everything).
