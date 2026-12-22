@@ -455,6 +455,67 @@ const CASES: &[(&str, &[&str])] = &[
             "INSERT OR IGNORE INTO p(id, v) VALUES (2, 9)",
         ],
     ),
+    (
+        "an ignored rowid of an INSERT ... SELECT",
+        &[
+            "INSERT INTO p(v) VALUES (2), (3)",
+            ZERO_ROW,
+            "INSERT OR IGNORE INTO p(id, v) SELECT 2, 9",
+        ],
+    ),
+    (
+        "the ignored rowids of a whole-table copy",
+        &[
+            "CREATE TABLE mytab(id INTEGER PRIMARY KEY AUTOINCREMENT, v)",
+            "INSERT INTO mytab(id, v) VALUES (1, 8), (30, 9)",
+            "INSERT INTO p(id, v) VALUES (30, 3)",
+            ZERO_ROW,
+            "INSERT OR IGNORE INTO p SELECT * FROM mytab",
+        ],
+    ),
+    // Any row a constraint discards raises it too, stored or not: stock takes
+    // the rowid before it checks a constraint.
+    (
+        "DO NOTHING on the rowid, then on a UNIQUE column",
+        &[
+            "CREATE TABLE mytab(id INTEGER PRIMARY KEY AUTOINCREMENT, v UNIQUE)",
+            "INSERT INTO mytab(v) VALUES (1), (2), (3)",
+            "UPDATE sqlite_sequence SET seq = 0 WHERE name = 'mytab'",
+            "INSERT INTO mytab(id, v) VALUES (2, 9) ON CONFLICT DO NOTHING",
+            "?SELECT name, seq FROM sqlite_sequence",
+            "INSERT INTO mytab(id, v) VALUES (20, 3) ON CONFLICT DO NOTHING",
+        ],
+    ),
+    (
+        "DO UPDATE of the row in the way",
+        &[
+            "CREATE TABLE mytab(id INTEGER PRIMARY KEY AUTOINCREMENT, v UNIQUE)",
+            "INSERT INTO mytab(v) VALUES (1), (2), (3)",
+            "INSERT INTO mytab(id, v) VALUES (20, 3) ON CONFLICT(v) DO UPDATE SET v = 33",
+        ],
+    ),
+    (
+        "OR IGNORE of a UNIQUE, a NOT NULL and a CHECK failure",
+        &[
+            "CREATE TABLE mytab(id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             v NOT NULL UNIQUE CHECK (v > 0))",
+            "INSERT INTO mytab(v) VALUES (1), (2), (3)",
+            "INSERT OR IGNORE INTO mytab(id, v) VALUES (20, 3)",
+            "?SELECT name, seq FROM sqlite_sequence",
+            "INSERT OR IGNORE INTO mytab(id, v) VALUES (30, NULL)",
+            "?SELECT name, seq FROM sqlite_sequence",
+            "INSERT OR IGNORE INTO mytab(id, v) SELECT 40, -1",
+        ],
+    ),
+    (
+        "a constraint's own ON CONFLICT IGNORE",
+        &[
+            "CREATE TABLE mytab(id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             v UNIQUE ON CONFLICT IGNORE)",
+            "INSERT INTO mytab(v) VALUES (1), (2), (3)",
+            "INSERT INTO mytab(id, v) VALUES (20, 3)",
+        ],
+    ),
     // The counter's value, integerified.
     (
         "a text counter's integer prefix",

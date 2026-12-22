@@ -451,6 +451,10 @@ const OPFLAG_IDX_NCHANGE: u16 = 0x40;
 /// fills it), and no opcode reads the cursor's position after the probe, so
 /// the engine may answer from the cursor's `MembershipMemo` without seeking.
 const OPFLAG_PROBE_MEMBERSHIP_ONLY: u16 = 0x01;
+/// On `MemMax`: P1 is the cursor of the AUTOINCREMENT table an INSERT writes
+/// and register P2 a rowid it takes. The rowid raises that table's counter now,
+/// before the constraint checks can discard the row (bd-eq8pg).
+const OPFLAG_AUTOINCREMENT_ROWID: u16 = 0x01;
 /// On `RowData`: the next opcode is the `Insert` of its register and nothing
 /// else reads that register, so the engine may hand the record to the
 /// `Insert` through the `MakeRecord` sideband (bd-j4e7a).
@@ -23580,6 +23584,10 @@ impl VdbeEngine {
                                         {
                                             lean_future(|| self.restore_pending_update_after_conflict(update_restore))
                                             .await?;
+                                        } else {
+                                            // bd-eq8pg: the ignored row's
+                                            // explicit rowid still counts.
+                                            self.note_ignored_autoincrement_rowid(cursor_id, rowid);
                                         }
                                     } else {
                                         // Default (ABORT/FAIL/ROLLBACK): constraint error.
@@ -26403,6 +26411,21 @@ impl VdbeEngine {
                 }
 
                 // ── MemMax: P2 = max(P2, P1) ─────────────────────────
+                // With OPFLAG_AUTOINCREMENT_ROWID, P1 is an INSERT's table cursor
+                // and P2 = max(P2, P1) runs on that table's counter instead.
+                Opcode::MemMax if (op.p5 & OPFLAG_AUTOINCREMENT_ROWID) != 0 => {
+                    let root_page = self
+                        .storage_cursors
+                        .get(&op.p1)
+                        .map(|cursor| cursor.root_page)
+                        .or_else(|| self.cursors.get(&op.p1).map(|cursor| cursor.root_page));
+                    if let Some(root_page) = root_page {
+                        let rowid = self.get_reg(op.p2).to_integer();
+                        self.record_autoinc_alloc_high_water(root_page, rowid);
+                    }
+                    pc += 1;
+                }
+
                 Opcode::MemMax => {
                     let val1 = self.get_reg(op.p1).to_integer();
                     let val2 = self.get_reg(op.p2).to_integer();

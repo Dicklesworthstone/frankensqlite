@@ -239,6 +239,10 @@ const OPFLAG_IDX_NCHANGE: u16 = 0x40;
 /// after it, so the engine may answer a repeated probe record without seeking
 /// (bd-w4pr1.13.15).
 const OPFLAG_PROBE_MEMBERSHIP_ONLY: u16 = 0x01;
+/// On `MemMax`: P1 is the cursor of the AUTOINCREMENT table an INSERT writes
+/// and register P2 a rowid it takes; the engine raises that table's counter
+/// instead of a register (bd-eq8pg).
+const OPFLAG_AUTOINCREMENT_ROWID: u16 = 0x01;
 /// On `RowData`: the next opcode is the `Insert` of its register and nothing
 /// else reads that register, so the engine may hand the record over without
 /// materializing it (bd-j4e7a).
@@ -309,6 +313,40 @@ fn effective_rowid_oe(table: &TableSchema, stmt_level: Option<ConflictAction>) -
             .find(|column| column.is_ipk)
             .and_then(|column| column.conflict_action),
     )
+}
+
+/// Raise an AUTOINCREMENT table's counter to the rowid an INSERT's row has just
+/// taken, as stock's `autoIncStep` does before the constraint checks, so a row
+/// that OR IGNORE, an upsert or a constraint's own ON CONFLICT IGNORE then
+/// discards still counts (bd-eq8pg). A statement that can discard no row needs
+/// no such op: `NewRowid` records the rowids it allocates, and the connection
+/// reads a stored row's back from the table.
+fn emit_autoincrement_rowid(
+    b: &mut ProgramBuilder,
+    table: &TableSchema,
+    cursor: i32,
+    rowid_reg: i32,
+    stmt_level: Option<ConflictAction>,
+    has_upsert: bool,
+    ctx: &CodegenContext,
+) {
+    if !ctx.autoincrement_target {
+        return;
+    }
+    let ignores = |declared| effective_oe(stmt_level, declared) == OE_IGNORE;
+    if has_upsert
+        || table.columns.iter().any(|column| ignores(column.conflict_action))
+        || table.indexes.iter().any(|index| ignores(index.conflict_action))
+    {
+        b.emit_op(
+            Opcode::MemMax,
+            cursor,
+            rowid_reg,
+            0,
+            P4::None,
+            OPFLAG_AUTOINCREMENT_ROWID,
+        );
+    }
 }
 
 /// Whether an INSERT ... SELECT or UPDATE row body needs its second `Affinity`,
@@ -3008,6 +3046,8 @@ pub struct CodegenContext {
     /// stock's transfer optimization does when the two schemas are compatible
     /// ([`insert_transfer_source`]).
     pub insert_transfer: bool,
+    /// bd-eq8pg: the INSERT's target is an AUTOINCREMENT table.
+    pub autoincrement_target: bool,
 }
 
 /// Row estimates in `sqlite_stat1`'s shape, keyed by lowercased table and
@@ -38069,6 +38109,15 @@ fn codegen_insert_values(
                 0,
             );
         }
+        emit_autoincrement_rowid(
+            b,
+            table,
+            cursor,
+            rowid_reg,
+            stmt_level,
+            !upserts.is_empty(),
+            ctx,
+        );
 
         // Evaluate STORED generated columns before packing the record.
         emit_stored_generated_columns(b, table, val_regs);
@@ -39208,6 +39257,16 @@ fn codegen_insert_select(
         );
     }
 
+    emit_autoincrement_rowid(
+        b,
+        target_table,
+        write_cursor,
+        rowid_reg,
+        stmt_level,
+        false,
+        ctx,
+    );
+
     // Evaluate STORED generated columns before packing the record.
     emit_stored_generated_columns(b, target_table, final_regs);
 
@@ -39503,6 +39562,16 @@ fn codegen_insert_select_without_from(
             0,
         );
     }
+
+    emit_autoincrement_rowid(
+        b,
+        target_table,
+        write_cursor,
+        rowid_reg,
+        stmt_level,
+        false,
+        ctx,
+    );
 
     // Evaluate STORED generated columns before packing the record.
     emit_stored_generated_columns(b, target_table, final_regs);

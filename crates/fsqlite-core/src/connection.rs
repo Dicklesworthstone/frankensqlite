@@ -147676,6 +147676,8 @@ impl Connection {
             insert_select_function_columns: self.insert_select_function_columns(&insert),
             insert_transfer: !targets_shadowed_main
                 && self.insert_may_transfer(&insert, &temp_roots),
+            autoincrement_target: self
+                .is_autoincrement_target(&insert.table.name, insert.table.schema.as_deref()),
             ..CodegenContext::default()
         };
         let mut insert = insert;
