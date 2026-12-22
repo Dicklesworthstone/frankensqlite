@@ -3733,6 +3733,17 @@ fn is_hidden_rowid_alias_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("oid")
 }
 
+/// A result column that is a bare rowid name with no alias of its own.
+fn result_column_is_unaliased_rowid(column: &ResultColumn) -> bool {
+    matches!(
+        column,
+        ResultColumn::Expr {
+            expr: Expr::Column(column_ref, _),
+            alias: None,
+        } if is_hidden_rowid_alias_name(&column_ref.column)
+    )
+}
+
 /// I/O polling strategy for the shared runtime context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoPollStrategy {
@@ -110530,6 +110541,29 @@ impl Connection {
                     return None;
                 };
                 *alias = Some(name.clone());
+            }
+        } else if let SelectCore::Select { columns, .. } = &body.body.select
+            && columns.iter().any(result_column_is_unaliased_rowid)
+        {
+            // bd-g2cjb: a view names an unaliased rowid after the column it
+            // binds to (the INTEGER PRIMARY KEY, else `rowid`), so the query
+            // reads it by that name and not as the body spells it.
+            let (names, widths) =
+                self.resolved_select_result_column_names(&body, &[], &mut Vec::new());
+            let SelectCore::Select { columns, .. } = &mut body.body.select else {
+                return None;
+            };
+            if widths.len() != columns.len() {
+                return None;
+            }
+            let mut position = 0;
+            for (column, width) in columns.iter_mut().zip(widths) {
+                if result_column_is_unaliased_rowid(column)
+                    && let ResultColumn::Expr { alias, .. } = column
+                {
+                    *alias = Some(names.get(position)?.clone());
+                }
+                position += width;
             }
         }
         Some(body)
