@@ -19097,6 +19097,11 @@ pub struct Connection {
     /// for an admitted plain/`OR ABORT` outbound-FK table and validates the
     /// deduplicated parent keys once at statement end.
     suppress_inner_batched_insert_fk_check: Cell<bool>,
+    /// GH#491: prevents `InsertSelectReplayBatch` multi-row `VALUES` batches
+    /// larger than `MORSEL_INSERT_THRESHOLD` from re-entering
+    /// `execute_morsel_insert` if a batch ever falls through to statement
+    /// dispatch.
+    suppress_morsel_insert_dispatch: Cell<bool>,
     /// Recursive-program depth inherited from a delegating parent connection
     /// (bd-wymdl.3). Attached-schema statements execute on a separately opened
     /// child `Connection`; seeding this baseline at every delegation makes
@@ -21631,6 +21636,7 @@ impl Connection {
             fk_cascade_depth: Cell::new(0),
             fk_action_checks_suppressed: Cell::new(false),
             suppress_inner_batched_insert_fk_check: Cell::new(false),
+            suppress_morsel_insert_dispatch: Cell::new(false),
             inherited_recursive_program_depth: Cell::new(0),
             deferred_fk_checks: RefCell::new(Vec::new()),
             fk_force_immediate_check: Cell::new(false),
@@ -22930,6 +22936,7 @@ impl Connection {
             fk_cascade_depth: Cell::new(0),
             fk_action_checks_suppressed: Cell::new(false),
             suppress_inner_batched_insert_fk_check: Cell::new(false),
+            suppress_morsel_insert_dispatch: Cell::new(false),
             inherited_recursive_program_depth: Cell::new(0),
             deferred_fk_checks: RefCell::new(Vec::new()),
             fk_force_immediate_check: Cell::new(false),
@@ -62147,7 +62154,8 @@ impl BatchedInsertFkCollector {
 /// row to the next. Admitted only where a multi-row VALUES statement has the
 /// per-row replay's semantics (see `insert_select_replay_batch_rows`).
 struct InsertSelectReplayBatch<'conn> {
-    prepared: PreparedStatement<'conn>,
+    prepared: Option<PreparedStatement<'conn>>,
+    sql: String,
     rows: usize,
     /// The buffered rows' values, row after row.
     values: Vec<SqliteValue>,
@@ -62232,9 +62240,37 @@ impl InsertSelectReplayEmitter<'_> {
         };
         batch.values.extend_from_slice(row_values);
         let result = if batch.values.len() == batch.rows * self.source_column_count {
-            let result = self.replay(Some(&batch.prepared), &batch.values).await;
-            batch.values.clear();
-            result
+            let prepare_result = if batch.prepared.is_none() {
+                let _suppress_morsel = BoolCellRestoreGuard::new(
+                    &self.connection.suppress_morsel_insert_dispatch,
+                    true,
+                );
+                match self
+                    .connection
+                    .prepare_after_background_status(&batch.sql)
+                    .await
+                {
+                    Ok(prepared) => {
+                        batch.prepared = Some(prepared);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                Ok(())
+            };
+            match prepare_result {
+                Ok(()) => {
+                    let prepared = batch
+                        .prepared
+                        .as_ref()
+                        .expect("batch prepared immediately above");
+                    let result = self.replay(Some(prepared), &batch.values).await;
+                    batch.values.clear();
+                    result
+                }
+                Err(err) => Err(err),
+            }
         } else {
             Ok(())
         };
@@ -62292,6 +62328,9 @@ impl InsertSelectReplayEmitter<'_> {
             .set_statement_change_count(self.previous_changes);
         let _suppress_inner_fk = self.batched_fk.is_some().then(|| {
             BoolCellRestoreGuard::new(&self.connection.suppress_inner_batched_insert_fk_check, true)
+        });
+        let _suppress_morsel = batch_prepared.is_some().then(|| {
+            BoolCellRestoreGuard::new(&self.connection.suppress_morsel_insert_dispatch, true)
         });
         let row_result = if let Some(prepared) = batch_prepared {
             self.connection
@@ -64694,9 +64733,10 @@ impl Connection {
                     let batch_sql =
                         self.build_insert_select_replay_sql(insert, &layout, batch_rows);
                     Some(InsertSelectReplayBatch {
-                        prepared: self.prepare_after_background_status(&batch_sql).await?,
+                        prepared: None,
+                        sql: batch_sql,
                         rows: batch_rows,
-                        values: Vec::with_capacity(batch_rows * source_column_count),
+                        values: Vec::new(),
                     })
                 } else {
                     None
@@ -64760,12 +64800,14 @@ impl Connection {
         outcome
     }
 
-    /// Source rows per batched replay statement (bd-i3csr). Below
-    /// `MORSEL_INSERT_THRESHOLD`, so a batch statement is never itself split
-    /// back into per-row replay.
-    const INSERT_SELECT_REPLAY_BATCH_ROWS: usize = 32;
+    /// Source rows per batched replay statement (bd-i3csr / GH#491).
+    /// Lazily prepared only once a full batch accumulates, with
+    /// `suppress_morsel_insert_dispatch` guarding against recursive morsel
+    /// re-entry so large streaming inserts amortize VDBE setup and keep
+    /// B-tree rightmost-append cursor hints hot across 256-row runs.
+    const INSERT_SELECT_REPLAY_BATCH_ROWS: usize = 256;
     /// Placeholders per batched replay statement: wide rows batch fewer rows.
-    const INSERT_SELECT_REPLAY_BATCH_VALUES: usize = 1024;
+    const INSERT_SELECT_REPLAY_BATCH_VALUES: usize = 2048;
 
     /// How many source rows one batched replay statement inserts, or 0 when
     /// rows replay one at a time. A multi-row VALUES statement inserts its rows
@@ -135817,6 +135859,384 @@ impl Connection {
             .await
     }
 
+    /// GH#491: stream a single `UNION ALL` sync-evaluable recursive CTE
+    /// directly into `execute_insert_select_row_stream` without triple-
+    /// materializing the full CTE result into `all_rows`, a `MemTable`, and
+    /// `source_rows`. Preserves exact SQLite semantics for CTE `LIMIT`/`OFFSET`,
+    /// outer `WHERE`, target conflict resolution (`OR IGNORE`/`OR REPLACE`/etc.),
+    /// constraints, FKs, column-count mismatches, and cancellation checkpoints.
+    #[allow(clippy::too_many_lines)]
+    async fn try_execute_streaming_recursive_cte_insert(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Option<Vec<Row>>> {
+        let Some(with) = insert.with.as_ref() else {
+            return Ok(None);
+        };
+        if !with.recursive
+            || with.ctes.len() != 1
+            || !insert.returning.is_empty()
+            || !insert.upsert.is_empty()
+        {
+            return Ok(None);
+        }
+        let InsertSource::Select(select_stmt) = &insert.source else {
+            return Ok(None);
+        };
+        let table = &insert.table;
+        if table
+            .schema
+            .as_deref()
+            .is_some_and(|schema| !schema.eq_ignore_ascii_case("main"))
+            || is_sqlite_schema_name(&table.name)
+            || table.name.eq_ignore_ascii_case("sqlite_sequence")
+            || self.schema_index_of(&table.name).is_none()
+            || self.has_live_vtab_instance(&table.name)
+            || self.view_index_of(&table.name).is_some()
+            || self.targets_shadowed_main(table)
+            || self
+                .temp_table_names
+                .borrow()
+                .contains(&table.name.to_ascii_lowercase())
+            || self.insert_select_target_has_triggers(insert)
+        {
+            return Ok(None);
+        }
+
+        let cte = &with.ctes[0];
+        let cte_name = &cte.name;
+        if cte_self_reference_error(cte).is_some()
+            || cte.query.with.is_some()
+            || !cte.query.order_by.is_empty()
+            || cte.query.body.compounds.is_empty()
+        {
+            return Ok(None);
+        }
+        if !cte
+            .query
+            .body
+            .compounds
+            .iter()
+            .all(|(op, _)| matches!(op, CompoundOp::UnionAll))
+        {
+            return Ok(None);
+        }
+
+        if select_stmt.with.is_some()
+            || !select_stmt.body.compounds.is_empty()
+            || !select_stmt.order_by.is_empty()
+            || select_stmt.limit.is_some()
+        {
+            return Ok(None);
+        }
+        let SelectCore::Select {
+            distinct: Distinctness::All,
+            columns: outer_columns,
+            from: Some(from),
+            where_clause: outer_where_expr,
+            group_by,
+            having: None,
+            windows,
+        } = &select_stmt.body.select
+        else {
+            return Ok(None);
+        };
+        if !group_by.is_empty() || !windows.is_empty() || !from.joins.is_empty() {
+            return Ok(None);
+        }
+        let TableOrSubquery::Table {
+            name: source,
+            alias,
+            ..
+        } = &from.source
+        else {
+            return Ok(None);
+        };
+        if source.schema.is_some()
+            || !source.name.eq_ignore_ascii_case(cte_name)
+            || has_window_functions(select_stmt)
+            || self.has_implicit_aggregation_with_registry(select_stmt)
+            || select_may_observe_change_tracking(select_stmt)
+        {
+            return Ok(None);
+        }
+
+        let col_names = self.recursive_cte_output_column_names(cte);
+        let num_columns = col_names.len();
+        if num_columns == 0 {
+            return Ok(None);
+        }
+
+        let mut recursive_plans: Vec<RecursiveCteDirectEvalPlan> = Vec::new();
+        let mut extra_anchor_selects: Vec<SelectStatement> = Vec::new();
+        for (_, core) in &cte.query.body.compounds {
+            let arm_select = SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: core.clone(),
+                    compounds: Vec::new(),
+                },
+                order_by: Vec::new(),
+                limit: None,
+            };
+            if select_core_references_table(core, cte_name) {
+                let Some(plan) =
+                    self.recursive_cte_direct_eval_plan(cte_name, &col_names, &arm_select)
+                else {
+                    return Ok(None);
+                };
+                if !plan.sync_evaluable || plan.result_exprs.len() != num_columns {
+                    return Ok(None);
+                }
+                recursive_plans.push(plan);
+            } else {
+                extra_anchor_selects.push(arm_select);
+            }
+        }
+        if recursive_plans.is_empty() {
+            return Ok(None);
+        }
+
+        let layout = self.resolve_insert_target_layout(insert)?;
+        let outer_label = alias.as_deref().unwrap_or(&source.name).to_owned();
+        let outer_col_map: Vec<(String, String, bool)> = col_names
+            .iter()
+            .map(|c| (outer_label.clone(), c.clone(), false))
+            .collect();
+
+        let mut compiled_outer_exprs: Vec<CompiledDirectCteExpr<'_>> =
+            Vec::with_capacity(outer_columns.len());
+        for col in outer_columns {
+            match col {
+                ResultColumn::Star => {
+                    for idx in 0..num_columns {
+                        compiled_outer_exprs.push(CompiledDirectCteExpr::Column(idx));
+                    }
+                }
+                ResultColumn::TableStar(tbl) => {
+                    if tbl.schema.is_some() || !tbl.name.eq_ignore_ascii_case(&outer_label) {
+                        return Ok(None);
+                    }
+                    for idx in 0..num_columns {
+                        compiled_outer_exprs.push(CompiledDirectCteExpr::Column(idx));
+                    }
+                }
+                ResultColumn::Expr { expr, .. } => {
+                    let Some(compiled) =
+                        CompiledDirectCteExpr::compile(expr, &outer_col_map, params)?
+                    else {
+                        return Ok(None);
+                    };
+                    compiled_outer_exprs.push(compiled);
+                }
+            }
+        }
+        if compiled_outer_exprs.len() != layout.targets.len() {
+            // Match stock SQLite's compile-time column-count check even when
+            // the CTE anchor yields zero rows.
+            let actual = compiled_outer_exprs.len();
+            let expected = layout.targets.len();
+            let message = if insert.columns.is_empty() && expected == layout.table_column_count {
+                format!(
+                    "table {} has {} columns but {} values were supplied",
+                    insert.table.name, layout.table_column_count, actual
+                )
+            } else {
+                format!("{actual} values for {expected} columns")
+            };
+            return Err(FrankenError::FunctionError(message));
+        }
+        let compiled_outer_where = if let Some(expr) = outer_where_expr.as_deref() {
+            let Some(compiled) = CompiledDirectCteExpr::compile(expr, &outer_col_map, params)?
+            else {
+                return Ok(None);
+            };
+            Some(compiled)
+        } else {
+            None
+        };
+
+        struct CompiledDirectCteArm<'a> {
+            where_expr: Option<CompiledDirectCteExpr<'a>>,
+            results: Vec<CompiledDirectCteExpr<'a>>,
+            col_map: &'a [(String, String, bool)],
+        }
+        let mut compiled_arms: Vec<CompiledDirectCteArm<'_>> =
+            Vec::with_capacity(recursive_plans.len());
+        for plan in &recursive_plans {
+            let compiled_where = if let Some(expr) = plan.where_clause.as_ref() {
+                let Some(compiled) =
+                    CompiledDirectCteExpr::compile(expr, &plan.col_map, params)?
+                else {
+                    return Ok(None);
+                };
+                Some(compiled)
+            } else {
+                None
+            };
+            let mut compiled_results = Vec::with_capacity(plan.result_exprs.len());
+            for expr in &plan.result_exprs {
+                let Some(compiled) =
+                    CompiledDirectCteExpr::compile(expr, &plan.col_map, params)?
+                else {
+                    return Ok(None);
+                };
+                compiled_results.push(compiled);
+            }
+            compiled_arms.push(CompiledDirectCteArm {
+                where_expr: compiled_where,
+                results: compiled_results,
+                col_map: plan.col_map.as_slice(),
+            });
+        }
+
+        // Execute anchor(s) and CTE LIMIT/OFFSET up front before any target mutation.
+        let (cte_limit, cte_offset) = self.recursive_cte_limit_offset(cte, params).await?;
+        let base_select = recursive_cte_anchor_select(&cte.query);
+        let mut frontier: Vec<Vec<SqliteValue>> = self
+            .execute_statement(&Statement::Select(base_select), params)
+            .await?
+            .into_iter()
+            .map(|row| row.values)
+            .collect();
+        for arm_select in extra_anchor_selects {
+            let extra_rows = self
+                .execute_statement(&Statement::Select(arm_select), params)
+                .await?;
+            frontier.extend(extra_rows.into_iter().map(|row| row.values));
+        }
+        if frontier.iter().any(|row| row.len() != num_columns) {
+            return Ok(None);
+        }
+        if frontier.is_empty() || cte_limit == Some(0) {
+            self.reset_statement_change_count();
+            return Ok(Some(Vec::new()));
+        }
+
+        let collation_ctx = Arc::new(JoinEvalCollationContext {
+            declared_json_keys: (0..num_columns).collect(),
+            column_collations: vec![None; num_columns],
+            column_affinities: vec![TypeAffinity::Blob; num_columns],
+            using_column_projections: HashMap::new(),
+            registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
+        });
+
+        let mut stripped = insert.clone();
+        stripped.with = None;
+        let cx = self.op_cx_after_background_status();
+        let out_width = compiled_outer_exprs.len();
+
+        let outcome = self
+            .execute_insert_select_row_stream(&stripped, false, false, async |emitter| {
+                const STREAM_CHUNK_ROWS: usize = 256;
+                let mut frontier = std::mem::take(&mut frontier);
+                let mut next_frontier: Vec<Vec<SqliteValue>> = Vec::new();
+                let mut free_rows: Vec<Vec<SqliteValue>> = Vec::new();
+                let mut pending_out: Vec<Vec<SqliteValue>> = Vec::with_capacity(STREAM_CHUNK_ROWS);
+                let mut free_out: Vec<Vec<SqliteValue>> = Vec::with_capacity(STREAM_CHUNK_ROWS);
+                let mut skipped: usize = 0;
+                let mut emitted_cte_rows: usize = 0;
+                let mut frontier_pos: usize = 0;
+                let mut cte_done = false;
+
+                while !frontier.is_empty() && !cte_done {
+                    cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+                    {
+                        let _collation_guard = JoinEvalCollationContextGuard::push_shared(
+                            Arc::clone(&collation_ctx),
+                        );
+                        let mut steps_in_chunk: usize = 0;
+                        while !frontier.is_empty()
+                            && !cte_done
+                            && pending_out.len() < STREAM_CHUNK_ROWS
+                            && steps_in_chunk < STREAM_CHUNK_ROWS * 4
+                        {
+                            steps_in_chunk += 1;
+                            let input_row = &frontier[frontier_pos];
+                            if skipped < cte_offset {
+                                skipped += 1;
+                            } else if let Some(limit) = cte_limit
+                                && emitted_cte_rows >= limit
+                            {
+                                cte_done = true;
+                                break;
+                            } else {
+                                emitted_cte_rows += 1;
+                                let include = match compiled_outer_where.as_ref() {
+                                    Some(pred) => {
+                                        let v = pred.eval(input_row, &outer_col_map);
+                                        is_sqlite_truthy(&v)
+                                    }
+                                    None => true,
+                                };
+                                if include {
+                                    let mut out = free_out
+                                        .pop()
+                                        .unwrap_or_else(|| Vec::with_capacity(out_width));
+                                    out.clear();
+                                    for expr in &compiled_outer_exprs {
+                                        out.push(expr.eval(input_row, &outer_col_map));
+                                    }
+                                    pending_out.push(out);
+                                }
+                                if let Some(limit) = cte_limit
+                                    && emitted_cte_rows >= limit
+                                {
+                                    cte_done = true;
+                                }
+                            }
+
+                            if !cte_done {
+                                for arm in &compiled_arms {
+                                    if let Some(pred) = arm.where_expr.as_ref() {
+                                        let v = pred.eval(input_row, arm.col_map);
+                                        if !is_sqlite_truthy(&v) {
+                                            continue;
+                                        }
+                                    }
+                                    let mut child = free_rows
+                                        .pop()
+                                        .unwrap_or_else(|| Vec::with_capacity(num_columns));
+                                    child.clear();
+                                    for expr in &arm.results {
+                                        child.push(expr.eval(input_row, arm.col_map));
+                                    }
+                                    next_frontier.push(child);
+                                }
+                            }
+
+                            frontier_pos += 1;
+                            if frontier_pos == frontier.len() {
+                                frontier_pos = 0;
+                                // Recycle consumed frontier Vec slots without re-allocating.
+                                while let Some(mut row) = frontier.pop() {
+                                    row.clear();
+                                    if free_rows.len() < 1024 {
+                                        free_rows.push(row);
+                                    }
+                                }
+                                std::mem::swap(&mut frontier, &mut next_frontier);
+                            }
+                        }
+                    }
+
+                    for row in &pending_out {
+                        emitter.emit_row(row).await?;
+                    }
+                    while let Some(mut row) = pending_out.pop() {
+                        row.clear();
+                        free_out.push(row);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+
+        self.set_statement_change_count(outcome.changes);
+        Ok(Some(outcome.returning_rows))
+    }
+
     /// Materialize CTEs for an INSERT statement, execute the INSERT with the
     /// WITH clause stripped, then clean up the temporary CTE tables.
     async fn execute_insert_with_ctes(
@@ -135896,6 +136316,13 @@ impl Connection {
                     Err(error)
                 }
             };
+        }
+
+        if let Some(streaming_rows) = self
+            .try_execute_streaming_recursive_cte_insert(insert, params)
+            .await?
+        {
+            return Ok(streaming_rows);
         }
 
         let _mem_fallback_guard = self.disable_mem_fallback_rejection_for_internal_scope(
@@ -148520,6 +148947,153 @@ fn is_distinct_select(select: &SelectStatement) -> bool {
     match &select.body.select {
         SelectCore::Select { distinct, .. } => *distinct != Distinctness::All,
         SelectCore::Values(_) => false,
+    }
+}
+
+/// Pre-resolved sync expression tree for streaming `UNION ALL` recursive CTEs
+/// (GH#491). Eliminates per-row `ColumnRef` hashing, TLS lookups, and literal
+/// re-materialization while delegating binary operators to `eval_join_binary_op`
+/// for exact SQLite semantic parity.
+enum CompiledDirectCteExpr<'a> {
+    Column(usize),
+    Literal(SqliteValue),
+    Binary {
+        left: Box<Self>,
+        left_ast: &'a Expr,
+        op: fsqlite_ast::BinaryOp,
+        right: Box<Self>,
+        right_ast: &'a Expr,
+        truth_test: Option<bool>,
+    },
+    Unary {
+        op: fsqlite_ast::UnaryOp,
+        inner: Box<Self>,
+    },
+    IsNull {
+        inner: Box<Self>,
+        not: bool,
+    },
+}
+
+impl<'a> CompiledDirectCteExpr<'a> {
+    fn compile(
+        expr: &'a Expr,
+        col_map: &[(String, String, bool)],
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Option<Self>> {
+        if !recursive_cte_direct_expr_sync_evaluable(expr) {
+            return Ok(None);
+        }
+        match expr {
+            Expr::Column(col_ref, _) => {
+                match find_col_in_map(col_map, col_ref.table.as_deref(), &col_ref.column, None) {
+                    Ok(idx) => Ok(Some(Self::Column(idx))),
+                    Err(_) => Ok(None),
+                }
+            }
+            Expr::Literal(_, _) => Ok(Some(Self::Literal(eval_join_expr(expr, &[], &[])?))),
+            Expr::Placeholder(placeholder, _) => Ok(Some(Self::Literal(
+                eval_numbered_placeholder_param(placeholder, params)?,
+            ))),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => {
+                let truth_test = op.truth_test(right);
+                let Some(compiled_left) = Self::compile(left, col_map, params)? else {
+                    return Ok(None);
+                };
+                let compiled_right = if truth_test.is_some() {
+                    Self::Literal(SqliteValue::Null)
+                } else {
+                    let Some(cr) = Self::compile(right, col_map, params)? else {
+                        return Ok(None);
+                    };
+                    cr
+                };
+                Ok(Some(Self::Binary {
+                    left: Box::new(compiled_left),
+                    left_ast: left,
+                    op: *op,
+                    right: Box::new(compiled_right),
+                    right_ast: right,
+                    truth_test,
+                }))
+            }
+            Expr::UnaryOp { op, expr: inner, .. } => {
+                if let Some(value) = op.fold_literal_negation(inner) {
+                    return Ok(Some(Self::Literal(value)));
+                }
+                let Some(compiled_inner) = Self::compile(inner, col_map, params)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Self::Unary {
+                    op: *op,
+                    inner: Box::new(compiled_inner),
+                }))
+            }
+            Expr::IsNull {
+                expr: inner, not, ..
+            } => {
+                let Some(compiled_inner) = Self::compile(inner, col_map, params)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Self::IsNull {
+                    inner: Box::new(compiled_inner),
+                    not: *not,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[inline]
+    fn eval(&self, row: &[SqliteValue], col_map: &[(String, String, bool)]) -> SqliteValue {
+        match self {
+            Self::Column(idx) => row[*idx].clone(),
+            Self::Literal(val) => val.clone(),
+            Self::Binary {
+                left,
+                left_ast,
+                op,
+                right,
+                right_ast,
+                truth_test,
+            } => {
+                if let Some(expected) = truth_test {
+                    let lv = left.eval(row, col_map);
+                    return sqlite_truth_test_result(&lv, *expected, *op);
+                }
+                let l = left.eval(row, col_map);
+                let r = right.eval(row, col_map);
+                eval_join_binary_op(left_ast, &l, *op, right_ast, &r, col_map)
+            }
+            Self::Unary { op, inner } => {
+                let val = inner.eval(row, col_map);
+                match op {
+                    UnaryOp::Negate => val.sql_negate(),
+                    UnaryOp::Plus => val,
+                    UnaryOp::Not => {
+                        if val.is_null() {
+                            SqliteValue::Null
+                        } else {
+                            SqliteValue::Integer(i64::from(!is_sqlite_truthy(&val)))
+                        }
+                    }
+                    UnaryOp::BitNot => {
+                        if val.is_null() {
+                            SqliteValue::Null
+                        } else {
+                            SqliteValue::Integer(!val.to_integer())
+                        }
+                    }
+                }
+            }
+            Self::IsNull { inner, not } => {
+                let val = inner.eval(row, col_map);
+                let result = if *not { !val.is_null() } else { val.is_null() };
+                SqliteValue::Integer(i64::from(result))
+            }
+        }
     }
 }
 

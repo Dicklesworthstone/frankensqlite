@@ -3246,6 +3246,7 @@ impl Connection {
         // row-by-row-only FK work. Admitted outbound-FK tables keep the morsel
         // path and validate child-side FKs once per distinct parent key.
         if !is_live_vtab
+            && !self.suppress_morsel_insert_dispatch.get()
             && insert.returning.is_empty()
             && !has_before_insert
             && !has_after_insert

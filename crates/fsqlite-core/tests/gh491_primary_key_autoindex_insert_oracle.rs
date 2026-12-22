@@ -287,6 +287,81 @@ async fn run_bulk_and_edge_suite(fconn: &Connection, rconn: &rusqlite::Connectio
         "SELECT a, b FROM nu_nocase WHERE a = 'beta' COLLATE NOCASE ORDER BY b;",
     )
     .await;
+
+    // 6. GH#491 Round 4: streaming UNION ALL recursive CTE -> INSERT shapes
+    //    (outer WHERE, multi-column recursion, CTE LIMIT/OFFSET, LIMIT 0,
+    //    OR IGNORE / OR REPLACE, empty anchor, anchor reading target table,
+    //    and error parity for column-count mismatch & unknown column).
+    exec_both(
+        fconn,
+        rconn,
+        &[
+            "CREATE TABLE fib(n INT PRIMARY KEY, val INT, tag TEXT);",
+            "WITH RECURSIVE f(n, a, b) AS (\
+                SELECT 0, 0, 1 \
+                UNION ALL \
+                SELECT n + 1, b, a + b FROM f WHERE n < 25\
+             ) INSERT INTO fib SELECT n, a, 'f_' || n FROM f WHERE n % 2 = 0;",
+            "CREATE TABLE lim(x INT PRIMARY KEY, s TEXT);",
+            "WITH RECURSIVE c(x) AS (\
+                SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 50 OFFSET 10\
+             ) INSERT INTO lim SELECT x, 'l' || x FROM c WHERE x % 3 != 0;",
+            "CREATE TABLE lim0(x INT);",
+            "WITH RECURSIVE c(x) AS (\
+                SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 0\
+             ) INSERT INTO lim0 SELECT x FROM c;",
+            "CREATE TABLE empty_cte(x INT);",
+            "WITH RECURSIVE c(x) AS (\
+                SELECT 1 WHERE 0 UNION ALL SELECT x + 1 FROM c WHERE x < 10\
+             ) INSERT INTO empty_cte SELECT x FROM c;",
+            "CREATE TABLE conflict_cte(k INT PRIMARY KEY, v TEXT);",
+            "INSERT INTO conflict_cte VALUES (2, 'orig_2'), (4, 'orig_4');",
+            "WITH RECURSIVE c(x) AS (\
+                SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 6\
+             ) INSERT OR IGNORE INTO conflict_cte SELECT x, 'ign_' || x FROM c;",
+            "WITH RECURSIVE c(x) AS (\
+                SELECT 3 UNION ALL SELECT x + 1 FROM c WHERE x < 5\
+             ) INSERT OR REPLACE INTO conflict_cte SELECT x, 'rep_' || x FROM c;",
+            "CREATE TABLE self_seed(id INT PRIMARY KEY);",
+            "INSERT INTO self_seed VALUES (1), (2);",
+            "WITH RECURSIVE c(x) AS (\
+                SELECT id + 10 FROM self_seed UNION ALL SELECT x + 100 FROM c WHERE x < 200\
+             ) INSERT INTO self_seed SELECT x FROM c;",
+        ],
+    )
+    .await;
+    assert_parity(fconn, rconn, "PRAGMA integrity_check;").await;
+    assert_parity(fconn, rconn, "SELECT n, val, tag FROM fib ORDER BY n;").await;
+    assert_parity(fconn, rconn, "SELECT count(*), min(x), max(x) FROM lim;").await;
+    assert_parity(fconn, rconn, "SELECT x, s FROM lim ORDER BY x LIMIT 10;").await;
+    assert_parity(fconn, rconn, "SELECT count(*) FROM lim0;").await;
+    assert_parity(fconn, rconn, "SELECT count(*) FROM empty_cte;").await;
+    assert_parity(fconn, rconn, "SELECT k, v FROM conflict_cte ORDER BY k;").await;
+    assert_parity(fconn, rconn, "SELECT id FROM self_seed ORDER BY id;").await;
+
+    // Error parity on empty-anchor column-count mismatch and unknown column.
+    let col_mismatch_sql =
+        "WITH RECURSIVE c(x) AS (SELECT 1 WHERE 0 UNION ALL SELECT x + 1 FROM c WHERE x < 5) \
+         INSERT INTO fib SELECT x FROM c;";
+    assert!(
+        fconn.execute(col_mismatch_sql).await.is_err(),
+        "empty-anchor column count mismatch must fail"
+    );
+    assert!(
+        rconn.execute(col_mismatch_sql, []).is_err(),
+        "rusqlite empty-anchor column count mismatch must fail"
+    );
+    let unknown_col_sql =
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) \
+         INSERT INTO empty_cte SELECT bogus FROM c;";
+    assert!(
+        fconn.execute(unknown_col_sql).await.is_err(),
+        "unknown column in outer SELECT must fail"
+    );
+    assert!(
+        rconn.execute(unknown_col_sql, []).is_err(),
+        "rusqlite unknown column in outer SELECT must fail"
+    );
 }
 
 #[test]
