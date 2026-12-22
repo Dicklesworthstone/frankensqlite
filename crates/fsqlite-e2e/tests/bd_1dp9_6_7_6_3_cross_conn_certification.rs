@@ -1344,12 +1344,15 @@ fn c2_gh469_instrumented_fairness_startup_errors_persisted_and_sqlite_comparison
     );
     assert!(sqlite_hot_2s.iter().sum::<u64>() > 0);
 
+    // Stock promises no fairness, and its busy_timeout is as long as this
+    // window: on hz4 one of its writers committed 0 rows of 135,458. The arm is
+    // a printed comparison, so it only has to have run.
     let (sqlite_backoff_5s, _sq_jain_5s, _) = run_comparable_stock_sqlite_fairness(
         "sqlite_barrier_backoff_5s",
         Duration::from_secs(5),
         true,
     );
-    assert!(sqlite_backoff_5s.iter().all(|&c| c > 0));
+    assert!(sqlite_backoff_5s.iter().sum::<u64>() > 0);
 }
 
 #[test]
