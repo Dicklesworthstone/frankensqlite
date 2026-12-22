@@ -40605,7 +40605,8 @@ impl Connection {
             }
             let statement = statement_result?;
             self.note_optimize_maybe_reanalyze_for_statement(&statement);
-            let canonical_sql = statement.to_string();
+            // The compiled-cache key, so the alternate form (bd-bsajz).
+            let canonical_sql = format!("{statement:#}");
             let plan_span =
                 tracing::enabled!(target: "fsqlite.plan", tracing::Level::TRACE).then(|| {
                     let span = tracing::span!(
@@ -55446,7 +55447,10 @@ impl Connection {
     }
 
     /// The canonical text of a statement the dispatcher is about to compile,
-    /// with that text's compiled-cache key.
+    /// with that text's compiled-cache key. It is the alternate form, which
+    /// spells the affinity and collation of a value folded or bound into the
+    /// tree: `a = 5` compiles to different comparisons for a 5 read from a
+    /// BLOB column and one from a TEXT column (bd-bsajz).
     ///
     /// With parameters bound, a tree equal to one of the last few of its
     /// kind shares that one's text instead of being rendered again (see
@@ -55463,7 +55467,7 @@ impl Connection {
         T: Clone + PartialEq + std::fmt::Display,
     {
         if params.is_none() {
-            let text = tree.to_string();
+            let text = format!("{tree:#}");
             let key = Self::sql_hash(&text);
             return (DispatchStatementText::Rendered(text), key);
         }
@@ -55501,7 +55505,7 @@ impl Connection {
                 let end = base.saturating_add(std::mem::size_of::<Statement>());
                 (tree_addr >= base && tree_addr < end).then(|| (Arc::clone(arc), tree_addr))
             });
-        let text: Arc<str> = Arc::from(tree.to_string());
+        let text: Arc<str> = Arc::from(format!("{tree:#}"));
         let key = Self::sql_hash(&text);
         seen.truncate(RENDERED_STATEMENTS_PER_KIND - 1);
         seen.insert(
@@ -124909,7 +124913,8 @@ impl Connection {
             directive
         } else {
             let ts = prof.then(Instant::now);
-            let canonical_sql = canonical_select.to_string();
+            // Affinity decides which index an equality can use (bd-bsajz).
+            let canonical_sql = format!("{canonical_select:#}");
             record_hot_path_duration(&FSQLITE_COMPILE_TO_STRING_NS, ts);
             self.planner_select_directive_with_cache(
                 canonical_select,
@@ -170035,17 +170040,14 @@ fn select_contains_any_placeholder(select: &SelectStatement) -> bool {
 /// parameters (a trigger WHEN guard) has the same SQL text for every row, so
 /// the text identifies its program exactly as it does for a prepared
 /// statement. One carrying substituted literal or [`Expr::BoundOuterValue`]
-/// leaves would only churn the cache with single-use programs, or (for the
-/// latter) reuse a program compiled for another donor's affinity and
-/// collation, so it keeps recompiling.
+/// leaves would only churn the cache with single-use programs, so it keeps
+/// recompiling.
 fn nested_exists_reuses_compiled_program(select: &SelectStatement) -> bool {
     select_contains_any_placeholder(select) && !select_contains_bound_outer_value(select)
 }
 
 /// Returns true when any expression position inside the SELECT carries an
-/// outer-row value substituted as [`Expr::BoundOuterValue`]. Its display omits
-/// the donor's affinity and collation, so the SQL text of such a SELECT does
-/// not identify a reusable compiled program.
+/// outer-row value substituted as [`Expr::BoundOuterValue`].
 fn select_contains_bound_outer_value(select: &SelectStatement) -> bool {
     select_contains_expr_leaf(select, ExprLeaf::BoundOuterValue)
 }

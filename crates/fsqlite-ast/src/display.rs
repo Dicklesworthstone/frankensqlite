@@ -3,6 +3,11 @@
 //! Every major AST type implements `Display` to reconstruct valid SQL text.
 //! This enables the round-trip property: `parse(sql).to_string()` should
 //! parse identically to the original.
+//!
+//! The alternate form (`{:#}`) of an expression or a SELECT, INSERT, UPDATE or
+//! DELETE also writes, as a comment, the affinity and collation of every
+//! [`Expr::BoundOuterValue`]. A comparison compiles differently for each, so
+//! only that form identifies a statement's compiled program.
 
 #[allow(clippy::wildcard_imports)]
 use crate::*;
@@ -19,7 +24,8 @@ fn comma_list<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::
         if i > 0 {
             f.write_str(", ")?;
         }
-        write!(f, "{item}")?;
+        // Not `write!`: the item keeps this formatter's `#` flag.
+        item.fmt(f)?;
     }
     Ok(())
 }
@@ -415,7 +421,6 @@ enum ExprWriteTask<'a> {
     Text(&'static str),
     Ident(&'a str),
     Literal(&'a Literal),
-    BoundOuterValue(&'a SqliteValue),
     Column(&'a ColumnRef),
     BinaryOp(&'a BinaryOp),
     CompoundOp(&'a CompoundOp),
@@ -595,7 +600,6 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
             ExprWriteTask::Text(text) => f.write_str(text)?,
             ExprWriteTask::Ident(name) => write_ident(f, name)?,
             ExprWriteTask::Literal(literal) => write!(f, "{literal}")?,
-            ExprWriteTask::BoundOuterValue(value) => write_sqlite_value_literal(f, value)?,
             ExprWriteTask::Column(column) => write!(f, "{column}")?,
             ExprWriteTask::BinaryOp(op) => write!(f, "{op}")?,
             ExprWriteTask::CompoundOp(op) => write!(f, "{op}")?,
@@ -639,8 +643,8 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
                         tasks.push(ExprWriteTask::Text("EXPLAIN "));
                     }
                 }
-                Statement::Insert(insert) => write!(f, "{insert}")?,
-                Statement::Delete(delete) => write!(f, "{delete}")?,
+                Statement::Insert(insert) => fmt::Display::fmt(insert, f)?,
+                Statement::Delete(delete) => fmt::Display::fmt(delete, f)?,
                 Statement::CreateTable(create) => write!(f, "{create}")?,
                 Statement::CreateIndex(create) => write!(f, "{create}")?,
                 Statement::CreateView(create) => write!(f, "{create}")?,
@@ -945,7 +949,8 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
                 }
 
                 if let Some(with) = &update.with {
-                    write!(f, "{with} ")?;
+                    fmt::Display::fmt(with, f)?;
+                    f.write_str(" ")?;
                 }
                 f.write_str("UPDATE")?;
                 if let Some(action) = &update.or_conflict {
@@ -1083,8 +1088,16 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
             },
             ExprWriteTask::Expr(expr) => match expr {
                 Expr::Literal(literal, _) => tasks.push(ExprWriteTask::Literal(literal)),
-                Expr::BoundOuterValue { value, .. } => {
-                    tasks.push(ExprWriteTask::BoundOuterValue(value));
+                Expr::BoundOuterValue {
+                    value,
+                    collation,
+                    affinity,
+                    ..
+                } => {
+                    write_sqlite_value_literal(f, value)?;
+                    if f.alternate() {
+                        write!(f, "/*{affinity:?} {collation:?}*/")?;
+                    }
                 }
                 Expr::Column(column, _) => tasks.push(ExprWriteTask::Column(column)),
                 Expr::BinaryOp {
@@ -1613,7 +1626,7 @@ impl fmt::Display for FrameExclude {
 
 impl fmt::Display for OrderingTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.expr)?;
+        fmt::Display::fmt(&self.expr, f)?;
         if let Some(dir) = self.direction {
             write!(f, " {dir}")?;
         }
@@ -1655,7 +1668,7 @@ impl fmt::Display for ResultColumn {
                 f.write_str(".*")
             }
             Self::Expr { expr, alias } => {
-                write!(f, "{expr}")?;
+                fmt::Display::fmt(expr, f)?;
                 if let Some(a) = alias {
                     f.write_str(" AS ")?;
                     write_ident(f, a)?;
@@ -1702,7 +1715,9 @@ impl fmt::Display for Cte {
         if let Some(mat) = self.materialized {
             write!(f, "{mat} ")?;
         }
-        write!(f, "({})", self.query)
+        f.write_str("(")?;
+        fmt::Display::fmt(&self.query, f)?;
+        f.write_str(")")
     }
 }
 
@@ -1878,7 +1893,8 @@ impl fmt::Display for ConflictAction {
 impl fmt::Display for InsertStatement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(ref with) = self.with {
-            write!(f, "{with} ")?;
+            fmt::Display::fmt(with, f)?;
+            f.write_str(" ")?;
         }
         if self.or_conflict == Some(ConflictAction::Replace) {
             f.write_str("REPLACE")?;
@@ -1898,9 +1914,11 @@ impl fmt::Display for InsertStatement {
             comma_list_fn(f, &self.columns, |col, f| write_ident(f, col))?;
             f.write_str(")")?;
         }
-        write!(f, " {}", self.source)?;
+        f.write_str(" ")?;
+        fmt::Display::fmt(&self.source, f)?;
         for upsert in &self.upsert {
-            write!(f, " {upsert}")?;
+            f.write_str(" ")?;
+            fmt::Display::fmt(upsert, f)?;
         }
         if !self.returning.is_empty() {
             f.write_str(" RETURNING ")?;
@@ -1925,7 +1943,7 @@ impl fmt::Display for InsertSource {
                 }
                 Ok(())
             }
-            Self::Select(q) => write!(f, "{q}"),
+            Self::Select(q) => fmt::Display::fmt(q, f),
             Self::DefaultValues => f.write_str("DEFAULT VALUES"),
         }
     }
@@ -1939,16 +1957,18 @@ impl fmt::Display for UpsertClause {
             comma_list(f, &target.columns)?;
             f.write_str(")")?;
             if let Some(ref w) = target.where_clause {
-                write!(f, " WHERE {w}")?;
+                f.write_str(" WHERE ")?;
+                fmt::Display::fmt(w, f)?;
             }
         }
-        write!(f, " {}", self.action)
+        f.write_str(" ")?;
+        fmt::Display::fmt(&self.action, f)
     }
 }
 
 impl fmt::Display for IndexedColumn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.expr)?;
+        fmt::Display::fmt(&self.expr, f)?;
         if let Some(ref col) = self.collation {
             write!(f, " COLLATE {col}")?;
         }
@@ -1970,7 +1990,8 @@ impl fmt::Display for UpsertAction {
                 f.write_str("DO UPDATE SET ")?;
                 comma_list(f, assignments)?;
                 if let Some(w) = where_clause {
-                    write!(f, " WHERE {w}")?;
+                    f.write_str(" WHERE ")?;
+                    fmt::Display::fmt(w, f)?;
                 }
                 Ok(())
             }
@@ -1980,7 +2001,8 @@ impl fmt::Display for UpsertAction {
 
 impl fmt::Display for Assignment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} = {}", self.target, self.value)
+        write!(f, "{} = ", self.target)?;
+        fmt::Display::fmt(&self.value, f)
     }
 }
 
@@ -2031,11 +2053,13 @@ impl fmt::Display for QualifiedTableRef {
 impl fmt::Display for DeleteStatement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(ref with) = self.with {
-            write!(f, "{with} ")?;
+            fmt::Display::fmt(with, f)?;
+            f.write_str(" ")?;
         }
         write!(f, "DELETE FROM {}", self.table)?;
         if let Some(ref w) = self.where_clause {
-            write!(f, " WHERE {w}")?;
+            f.write_str(" WHERE ")?;
+            fmt::Display::fmt(w, f)?;
         }
         if !self.returning.is_empty() {
             f.write_str(" RETURNING ")?;
@@ -2046,7 +2070,8 @@ impl fmt::Display for DeleteStatement {
             comma_list(f, &self.order_by)?;
         }
         if let Some(ref lim) = self.limit {
-            write!(f, " {lim}")?;
+            f.write_str(" ")?;
+            fmt::Display::fmt(lim, f)?;
         }
         Ok(())
     }
@@ -3382,6 +3407,140 @@ mod expr_display_tests {
         assert_eq!(
             bound(SqliteValue::Blob(vec![0x00, 0xAB].into())).to_string(),
             "X'00AB'"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn alternate_form_tells_bound_values_of_different_affinity_apart() {
+        let bound = |affinity| Expr::BoundOuterValue {
+            value: SqliteValue::Integer(5),
+            collation: BoundCollation::Unspecified,
+            affinity,
+            span: Span::ZERO,
+        };
+        let where_equals = |affinity| Some(binary(column("a"), BinaryOp::Eq, bound(affinity)));
+        let assignments = |affinity| {
+            vec![Assignment {
+                target: AssignmentTarget::Column("a".to_owned()),
+                value: bound(affinity),
+            }]
+        };
+        let table = || QualifiedName::bare("t");
+        let select = |affinity| SelectStatement {
+            with: None,
+            body: SelectBody {
+                select: SelectCore::Select {
+                    distinct: Distinctness::All,
+                    columns: vec![ResultColumn::Star],
+                    from: None,
+                    where_clause: where_equals(affinity).map(Box::new),
+                    group_by: Vec::new(),
+                    having: None,
+                    windows: Vec::new(),
+                },
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
+        };
+        let with = |affinity| {
+            Some(WithClause {
+                recursive: false,
+                ctes: vec![Cte {
+                    name: "c".to_owned(),
+                    columns: Vec::new(),
+                    materialized: None,
+                    query: select(affinity),
+                }],
+            })
+        };
+        let insert = |source, upsert, returning| {
+            Statement::Insert(InsertStatement {
+                with: None,
+                or_conflict: None,
+                table: table(),
+                alias: None,
+                columns: Vec::new(),
+                source,
+                upsert,
+                returning,
+            })
+        };
+        let delete = |with, where_clause, returning| {
+            Statement::Delete(DeleteStatement {
+                with,
+                table: QualifiedTableRef {
+                    name: table(),
+                    alias: None,
+                    index_hint: None,
+                    time_travel: None,
+                },
+                where_clause,
+                returning,
+                order_by: Vec::new(),
+                limit: None,
+            })
+        };
+        let returned = |affinity| {
+            vec![ResultColumn::Expr {
+                expr: bound(affinity),
+                alias: None,
+            }]
+        };
+        // Every place an INSERT or DELETE writes an expression through a
+        // nested `Display`, and a SELECT, each holding one bound value.
+        let placed = |affinity| {
+            [
+                Statement::Select(select(affinity)),
+                insert(
+                    InsertSource::Values(vec![vec![bound(affinity)]]),
+                    vec![],
+                    vec![],
+                ),
+                insert(
+                    InsertSource::Select(Box::new(select(affinity))),
+                    vec![],
+                    vec![],
+                ),
+                insert(
+                    InsertSource::DefaultValues,
+                    vec![UpsertClause {
+                        target: None,
+                        action: UpsertAction::Update {
+                            assignments: assignments(affinity),
+                            where_clause: None,
+                        },
+                    }],
+                    vec![],
+                ),
+                insert(
+                    InsertSource::DefaultValues,
+                    vec![UpsertClause {
+                        target: None,
+                        action: UpsertAction::Update {
+                            assignments: assignments(None),
+                            where_clause: where_equals(affinity).map(Box::new),
+                        },
+                    }],
+                    vec![],
+                ),
+                insert(InsertSource::DefaultValues, vec![], returned(affinity)),
+                delete(None, where_equals(affinity), vec![]),
+                delete(None, None, returned(affinity)),
+                delete(with(affinity), None, vec![]),
+            ]
+        };
+        let text = placed(Some(fsqlite_types::TypeAffinity::Text));
+        let none = placed(None);
+        for (text, none) in text.iter().zip(&none) {
+            assert_eq!(text.to_string(), none.to_string(), "plain SQL");
+            assert_ne!(format!("{text:#}"), format!("{none:#}"), "{text}");
+        }
+        assert_eq!(
+            format!("{:#}", bound(None)),
+            "5/*None Unspecified*/",
+            "the metadata is a comment"
         );
     }
 
