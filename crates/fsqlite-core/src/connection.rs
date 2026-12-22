@@ -140669,11 +140669,11 @@ impl Connection {
                     && right_rows.iter().all(|row| row.len() >= right_width)
                     && let Some((subquery, negated)) = unpack_exists_expr(remaining_conjuncts[0])
                 {
-                    let mut probe_row = Vec::with_capacity(combined_width);
-                    probe_row.extend_from_slice(&left_rows[0]);
-                    probe_row.extend_from_slice(&right_rows[0][..right_width]);
+                    // Only whether the direct probe takes this shape is asked
+                    // here. No row equals NULL, so it answers without a scan.
+                    let null_row = vec![SqliteValue::Null; combined_width];
                     if self
-                        .try_direct_exists_probe(subquery, negated, &probe_row, &col_map)
+                        .try_direct_exists_probe(subquery, negated, &null_row, &col_map)
                         .is_none()
                     {
                         self.resolve_compiled_scan_exists_program(
