@@ -39071,38 +39071,51 @@ where
                         let target_wait_ns = arrival_wait_decision.target_wait_ns();
                         let max_wait_ns = arrival_wait_decision.max_wait_ns();
                         let fsync_boundary = physical_writer_fsync_boundary(flush_syncs);
-                        tracing::warn!(
-                            target: "fsqlite::wal::lane_staging",
-                            trace_id = cx.trace_id(),
-                            run_id = PHYSICAL_WRITER_LANE_RUN_ID,
-                            scenario_id = PARALLEL_WAL_FLUSH_SCENARIO_ID,
-                            batch_id = flush_batch_id,
-                            batch_membership = flush_batch_membership.as_str(),
-                            queue_delay_ns,
-                            target_wait_ns,
-                            actual_wait_ns,
-                            max_wait_ns,
-                            control_epoch = arrival_wait_decision.control_epoch,
-                            queue_age_p95_ns = arrival_wait_decision.queue_age_p95_ns(),
-                            batch_size = batch_count,
-                            fairness_budget_ns = arrival_wait_decision.fairness_budget_ns(),
-                            starvation_prevented = arrival_wait_decision.starvation_prevented,
-                            mode_switch_reason = arrival_wait_decision.mode_switch_reason,
-                            service_policy_mode =
-                                commit_service_mode_name(arrival_wait_decision.mode),
-                            fsync_boundary,
-                            ordering_phase = "flush_error",
-                            rollback_mode_active = physical_writer_rollback_mode_active(
-                                parallel_wal_control.mode,
-                                fallback_reason,
-                            ),
-                            shadow_verdict =
-                                parallel_wal_shadow_verdict_name(shadow_verdict),
-                            fallback_reason =
-                                parallel_wal_fallback_reason_name(fallback_reason),
-                            failure_context = %error,
-                            "physical writer flush failed"
-                        );
+                        if matches!(error, FrankenError::BusySnapshot { .. }) {
+                            // Another transaction committed one of the batch's
+                            // pages first (bd-wnoiz). The committer is told so and
+                            // starts over; no write failed.
+                            tracing::debug!(
+                                target: "fsqlite::wal::group_commit",
+                                trace_id = cx.trace_id(),
+                                batch_id = flush_batch_id,
+                                conflict = %error,
+                                "commit batch refused by a snapshot conflict"
+                            );
+                        } else {
+                            tracing::warn!(
+                                target: "fsqlite::wal::lane_staging",
+                                trace_id = cx.trace_id(),
+                                run_id = PHYSICAL_WRITER_LANE_RUN_ID,
+                                scenario_id = PARALLEL_WAL_FLUSH_SCENARIO_ID,
+                                batch_id = flush_batch_id,
+                                batch_membership = flush_batch_membership.as_str(),
+                                queue_delay_ns,
+                                target_wait_ns,
+                                actual_wait_ns,
+                                max_wait_ns,
+                                control_epoch = arrival_wait_decision.control_epoch,
+                                queue_age_p95_ns = arrival_wait_decision.queue_age_p95_ns(),
+                                batch_size = batch_count,
+                                fairness_budget_ns = arrival_wait_decision.fairness_budget_ns(),
+                                starvation_prevented = arrival_wait_decision.starvation_prevented,
+                                mode_switch_reason = arrival_wait_decision.mode_switch_reason,
+                                service_policy_mode =
+                                    commit_service_mode_name(arrival_wait_decision.mode),
+                                fsync_boundary,
+                                ordering_phase = "flush_error",
+                                rollback_mode_active = physical_writer_rollback_mode_active(
+                                    parallel_wal_control.mode,
+                                    fallback_reason,
+                                ),
+                                shadow_verdict =
+                                    parallel_wal_shadow_verdict_name(shadow_verdict),
+                                fallback_reason =
+                                    parallel_wal_fallback_reason_name(fallback_reason),
+                                failure_context = %error,
+                                "physical writer flush failed"
+                            );
+                        }
                         let abort_result = queue
                             .abort_flushing_epoch_as_failed(flush_epoch, &error)
                             .map(|_| ());
