@@ -5297,6 +5297,10 @@ const CERTIFICATE_READ_RESIZE_RETRIES: u32 = 3;
 /// footer and, for records up to this size (one lane's is 156 or 157 bytes),
 /// the whole record (bd-w4pr1.8).
 const CERTIFICATE_TAIL_READ_BYTES: u64 = 512;
+/// The smallest part of a file that a crash loses or keeps as a whole (README,
+/// "Crash Recovery": torn writes at sectors of 512 bytes or 4 KiB). Every
+/// larger sector is a run of these.
+const CRASH_SECTOR_BYTES: usize = 512;
 
 fn durable_certificate_declared_len(bytes: &[u8]) -> Option<usize> {
     let length_bytes = bytes.get(10..DURABLE_CERTIFICATE_RECORD_HEADER_SIZE)?;
@@ -5409,10 +5413,106 @@ fn decode_durable_certificate_record(
     })
 }
 
-fn validate_incomplete_certificate_suffix(bytes: &[u8], anchored: bool) -> Result<()> {
+/// Whether a whole sector of `bytes`, which start at `offset` in the sidecar,
+/// reads as zeros.
+fn holds_a_lost_sector(bytes: &[u8], offset: u64) -> bool {
+    let sector = u64::try_from(CRASH_SECTOR_BYTES).unwrap_or(u64::MAX);
+    let to_boundary = usize::try_from(offset.next_multiple_of(sector) - offset).unwrap_or(0);
+    bytes.get(to_boundary..).is_some_and(|rest| {
+        rest.as_chunks::<CRASH_SECTOR_BYTES>()
+            .0
+            .iter()
+            .any(|part| part.iter().all(|&byte| byte == 0))
+    })
+}
+
+/// How many of `bytes`, the sidecar from `offset`, where a record starts,
+/// belong to records that a power loss damaged (bd-d4k5d).
+///
+/// Appends are not fsynced (bd-qyekq), so after a crash each sector that they
+/// wrote holds what the last write to reach the disk left there. One that none
+/// reached reads as zeros, because the file was extended past it. Of the bytes
+/// that a record has in a sector, either all or none are there: the bytes
+/// before them are older, and later records only add to the sector.
+///
+/// Judging one record at a time keeps a lost sector from excusing other damage
+/// next to it. A record whose header is lost hides where the later ones start,
+/// so the rest of the bytes count as lost with it.
+fn certificate_bytes_lost_in_a_crash(bytes: &[u8], offset: u64) -> usize {
+    let mut damaged = 0;
+    while let Some(len) = lost_certificate_record(
+        &bytes[damaged..],
+        offset.saturating_add(u64::try_from(damaged).unwrap_or(u64::MAX)),
+    ) {
+        damaged += len;
+    }
+    damaged
+}
+
+/// The length of the record at the start of `bytes`, which lie at `offset` in
+/// the sidecar, if it lost a sector.
+fn lost_certificate_record(bytes: &[u8], offset: u64) -> Option<usize> {
+    let lost = |part: &[u8]| !part.is_empty() && part.iter().all(|&byte| byte == 0);
+    let sector = u64::try_from(CRASH_SECTOR_BYTES).unwrap_or(u64::MAX);
+    let to_boundary = usize::try_from(sector - offset % sector).unwrap_or(CRASH_SECTOR_BYTES);
+    let (first, rest) = bytes.split_at(to_boundary.min(bytes.len()));
+    if lost(first) {
+        return Some(bytes.len());
+    }
+    // A crash loses bytes. It does not write others in their place.
+    if !first
+        .iter()
+        .zip(&PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC)
+        .all(|(byte, magic)| byte == magic)
+    {
+        return None;
+    }
+    if first.len() < DURABLE_CERTIFICATE_RECORD_HEADER_SIZE
+        && lost(&rest[..rest.len().min(CRASH_SECTOR_BYTES)])
+    {
+        return Some(bytes.len());
+    }
+
+    let declared_len = durable_certificate_declared_len(bytes)?;
+    if !(MIN_DURABLE_CERTIFICATE_RECORD_SIZE..=PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
+        .contains(&declared_len)
+    {
+        return None;
+    }
+    let record = &bytes[..declared_len.min(bytes.len())];
+    // The part in the last sector holds the whole length footer, because every
+    // length is a multiple of four, so zeros there are not the record's own. A
+    // whole sector of zero lane counts can be. It counts as lost too, since the
+    // two look the same and an absent certificate is safe for both.
+    record
+        .get(to_boundary..)?
+        .chunks(CRASH_SECTOR_BYTES)
+        .any(lost)
+        .then_some(record.len())
+}
+
+/// Accept the bytes from `offset`, where the last complete record ends, to the
+/// end of the sidecar only if a power loss or an append that never finished
+/// explains them.
+fn validate_incomplete_certificate_suffix(
+    bytes: &[u8],
+    offset: u64,
+    anchored: bool,
+) -> Result<()> {
+    // GH#537: an unsynced append can retain its length while its bytes read
+    // back as zeros after a crash. No record starts with zero, so a wholly
+    // zero-filled suffix cannot hide a certificate.
+    // bd-d4k5d: the same append can lose some of its sectors and keep others.
+    // Any number of appends can be unsynced, so this has no size limit.
+    let lost = certificate_bytes_lost_in_a_crash(bytes, offset);
+    let bytes = &bytes[lost..];
     if bytes.is_empty() {
         return Ok(());
     }
+    let anchored = anchored || lost > 0;
+
+    // What is left is one append that never finished. Reject every other
+    // non-record suffix below, even if it contains zeros.
     if bytes.len() > PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE {
         return Err(FrankenError::WalCorrupt {
             detail: format!(
@@ -5420,14 +5520,6 @@ fn validate_incomplete_certificate_suffix(bytes: &[u8], anchored: bool) -> Resul
                 PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE
             ),
         });
-    }
-
-    // GH#537: an unsynced append can retain its length while its bytes read
-    // back as zeros after a crash. No record starts with zero, so a wholly
-    // zero-filled suffix cannot hide a certificate. Keep the size bound above
-    // and reject every other non-record suffix below, even if it contains zeros.
-    if bytes.iter().all(|&byte| byte == 0) {
-        return Ok(());
     }
 
     if bytes.len() < PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC.len() {
@@ -5502,6 +5594,125 @@ fn validate_incomplete_certificate_suffix(bytes: &[u8], anchored: bool) -> Resul
             "parallel WAL certificate sidecar contains a complete record outside the footer chain"
                 .to_owned(),
     })
+}
+
+/// A stretch of the sidecar that does not end in a complete record, read back
+/// at least to the last one that is complete.
+struct CertificateWindow {
+    /// Where `bytes` starts in the sidecar.
+    offset: u64,
+    bytes: Vec<u8>,
+    /// Where that record lies in `bytes`, and the record itself unless its
+    /// version is a legacy one (GH#372).
+    last: Option<(
+        std::ops::Range<usize>,
+        Option<ParallelWalDurableCertificateRecord>,
+    )>,
+}
+
+impl CertificateWindow {
+    /// The last complete record that ends in `bytes[minimum_end..]`, but not
+    /// at the very end of `bytes`. Only exact footer boundaries are tried.
+    /// Magic is a cheap check once a footer names a boundary. It is never a
+    /// key to scan for.
+    fn new(offset: u64, bytes: Vec<u8>, minimum_end: usize) -> Self {
+        let mut last = None;
+        for end in (minimum_end..bytes.len()).rev() {
+            let Some(&footer) = bytes[..end].last_chunk::<4>() else {
+                break;
+            };
+            let len = usize::try_from(u32::from_le_bytes(footer)).unwrap_or(usize::MAX);
+            if !(MIN_LEGACY_DURABLE_CERTIFICATE_RECORD_SIZE
+                ..=PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
+                .contains(&len)
+                || len > end
+            {
+                continue;
+            }
+            let bounds = end - len..end;
+            let record = &bytes[bounds.clone()];
+            if !record.starts_with(&PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC)
+                || !durable_certificate_declares_len(record, len)
+            {
+                continue;
+            }
+            if durable_certificate_is_legacy_envelope(record) {
+                last = Some((bounds, None));
+                break;
+            }
+            if len >= MIN_DURABLE_CERTIFICATE_RECORD_SIZE
+                && let Ok(record) = ParallelWalDurableCertificateRecord::from_bytes(record)
+            {
+                last = Some((bounds, Some(record)));
+                break;
+            }
+        }
+        Self {
+            offset,
+            bytes,
+            last,
+        }
+    }
+
+    /// Where the byte at `position` in the window lies in the sidecar.
+    fn absolute(&self, position: usize) -> u64 {
+        self.offset
+            .saturating_add(u64::try_from(position).unwrap_or(u64::MAX))
+    }
+
+    /// Whether `candidate`, an offset in the sidecar, lies inside the complete
+    /// records of the window. See [`certificate_chain_covers_offset`].
+    fn covers(&self, candidate: u64) -> bool {
+        let Some((bounds, Some(_))) = &self.last else {
+            return false;
+        };
+        candidate
+            .checked_sub(self.offset)
+            .and_then(|start| usize::try_from(start).ok())
+            .is_some_and(|start| {
+                certificate_chain_covers_offset(&self.bytes, bounds.clone(), start)
+            })
+    }
+
+    /// The bytes after the last complete record and where they start in the
+    /// sidecar. `None` if there is no such record in the window and more of
+    /// the sidecar lies before it.
+    fn suffix(&self) -> Option<(&[u8], u64)> {
+        match &self.last {
+            Some((bounds, _)) => Some((&self.bytes[bounds.end..], self.absolute(bounds.end))),
+            None => (self.offset == 0).then_some((self.bytes.as_slice(), 0)),
+        }
+    }
+
+    /// Accept the suffix only if an append that never finished or a power
+    /// loss explains it.
+    fn validate_suffix(&self) -> Result<()> {
+        let Some((suffix, offset)) = self.suffix() else {
+            return Err(FrankenError::WalCorrupt {
+                detail: format!(
+                    "parallel WAL certificate sidecar has no valid record in the {} bytes from offset {}",
+                    self.bytes.len(),
+                    self.offset
+                ),
+            });
+        };
+        validate_incomplete_certificate_suffix(suffix, offset, self.last.is_some())
+    }
+
+    /// Whether a power loss alone explains the suffix. Unlike an append that
+    /// never finished, it can leave a complete record after the damage.
+    fn suffix_lost_in_a_crash(&self) -> bool {
+        self.suffix().is_some_and(|(suffix, offset)| {
+            certificate_bytes_lost_in_a_crash(suffix, offset) == suffix.len()
+        })
+    }
+
+    /// The last complete record and where it starts in the sidecar. `None` if
+    /// there is none or its version is a legacy one.
+    fn into_record(self) -> Option<(u64, ParallelWalDurableCertificateRecord)> {
+        let start = self.absolute(self.last.as_ref()?.0.start);
+        self.last?.1.map(|record| (start, record))
+    }
 }
 
 fn combine_sidecar_io_results<const N: usize>(
@@ -7775,6 +7986,45 @@ where
         Ok(false)
     }
 
+    /// Read back from `end`, where no complete record ends, to the last one
+    /// that is complete.
+    async fn certificate_window_below(
+        file: &V::File,
+        cx: &Cx,
+        end: u64,
+        location: &str,
+    ) -> Result<CertificateWindow> {
+        // One append that never finished and the record before it.
+        let mut window_len = u64::try_from(PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2);
+        loop {
+            let offset = end.saturating_sub(window_len);
+            let len = usize::try_from(end - offset).map_err(|_| FrankenError::WalCorrupt {
+                detail: format!("parallel WAL certificate {location} window exceeds usize"),
+            })?;
+            let bytes =
+                Self::read_certificate_sidecar_exact(file, cx, offset, len, location).await?;
+            // A record that ends lower could start before the window.
+            let minimum_end = if offset == 0 {
+                0
+            } else {
+                PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE
+            };
+            let window = CertificateWindow::new(offset, bytes, minimum_end);
+            // Without a lost sector there is no reason for so many bytes
+            // without a complete record. With one there may be many more
+            // (bd-d4k5d): nothing limits how much a crash finds unsynced.
+            if offset == 0
+                || window.last.is_some()
+                || !holds_a_lost_sector(&window.bytes, offset)
+            {
+                return Ok(window);
+            }
+            window_len = window_len.saturating_mul(2);
+        }
+    }
+
     async fn read_certificate_record_ending_at(
         file: &V::File,
         cx: &Cx,
@@ -8003,121 +8253,46 @@ where
                             }
                             return Ok(file_size);
                         }
+                        // Its footer outlived one of its sectors (bd-d4k5d).
+                        Err(_)
+                            if certificate_bytes_lost_in_a_crash(&bytes, record_start)
+                                == record_len => {}
                         Err(error) => eof_decode_failure = Some((record_start, error)),
                     }
                 }
             }
         }
 
-        // The EOF footer was not a complete valid record. Locate at most one
-        // complete anchor plus one maximum-sized suffix, using exact footer
-        // boundaries rather than a free-form magic scan.
-        let recovery_window_size =
-            PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE.saturating_mul(2);
-        let recovery_window_size_u64 = u64::try_from(recovery_window_size).unwrap_or(u64::MAX);
-        let tail_offset = file_size.saturating_sub(recovery_window_size_u64);
-        let tail_len =
-            usize::try_from(file_size - tail_offset).map_err(|_| FrankenError::WalCorrupt {
-                detail: "parallel WAL certificate append-repair window exceeds usize".to_owned(),
-            })?;
-        let tail = Self::read_certificate_sidecar_exact(
-            file,
-            cx,
-            tail_offset,
-            tail_len,
-            "append-repair window",
-        )
-        .await?;
-        let minimum_candidate_end = tail
-            .len()
-            .saturating_sub(PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
-            .max(ParallelWalDurableCertificateRecord::LENGTH_FOOTER_SIZE);
-        let mut anchor_end = None;
-        let mut legacy_record_start = None;
-        for candidate_end in (minimum_candidate_end..tail.len()).rev() {
-            let footer_start =
-                candidate_end - ParallelWalDurableCertificateRecord::LENGTH_FOOTER_SIZE;
-            let footer = &tail[footer_start..candidate_end];
-            let record_len = usize::try_from(u32::from_le_bytes([
-                footer[0], footer[1], footer[2], footer[3],
-            ]))
-            .unwrap_or(usize::MAX);
-            if !(MIN_LEGACY_DURABLE_CERTIFICATE_RECORD_SIZE
-                ..=PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
-                .contains(&record_len)
-                || record_len > candidate_end
-            {
-                continue;
-            }
-            let record_start = candidate_end - record_len;
-            let record_bytes = &tail[record_start..candidate_end];
-            if !record_bytes.starts_with(&PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC)
-                || !durable_certificate_declares_len(record_bytes, record_len)
-            {
-                continue;
-            }
-            // GH#372: a legacy envelope at an exact footer boundary means the
-            // whole sidecar predates this build (envelope versions only move
-            // forward in an append-only file) — discard it below.
-            if durable_certificate_is_legacy_envelope(record_bytes) {
-                legacy_record_start = Some(record_start);
-                break;
-            }
-            if record_len >= MIN_DURABLE_CERTIFICATE_RECORD_SIZE
-                && let Ok(record) = ParallelWalDurableCertificateRecord::from_bytes(record_bytes)
-            {
-                anchor_end = Some((record_start, candidate_end, record.wal_generation));
-                break;
-            }
-        }
-        if let Some((candidate_start, error)) = eof_decode_failure {
+        // The EOF footer was not a complete valid record.
+        let window = Self::certificate_window_below(file, cx, file_size, "append-repair").await?;
+        if let Some((candidate_start, error)) = eof_decode_failure
+            && !window.covers(candidate_start)
+        {
             // Never truncate a failed EOF candidate without proving the
             // conflicting boundary belongs to complete records.
-            let relative_start = candidate_start
-                .checked_sub(tail_offset)
-                .and_then(|start| usize::try_from(start).ok());
-            if !anchor_end.as_ref().is_some_and(|(start, end, _)| {
-                relative_start.is_some_and(|candidate| {
-                    certificate_chain_covers_offset(&tail, *start..*end, candidate)
-                })
-            }) {
-                return Err(error);
-            }
+            return Err(error);
         }
-        if let Some(record_start) = legacy_record_start {
+        // GH#372: a legacy envelope at an exact footer boundary means the
+        // whole sidecar predates this build (envelope versions only move
+        // forward in an append-only file): discard it.
+        if let Some((bounds, None)) = &window.last {
             return Self::discard_legacy_certificate_sidecar(
                 file,
                 cx,
                 file_size,
-                &tail[record_start..],
+                &window.bytes[bounds.start..],
             );
         }
 
-        let safe_end = if let Some((_, anchor_end, anchor_generation)) = anchor_end {
-            validate_incomplete_certificate_suffix(&tail[anchor_end..], true)?;
-            if anchor_generation != generation {
+        window.validate_suffix()?;
+        let safe_end = if let Some((bounds, Some(record))) = &window.last {
+            if record.wal_generation != generation {
                 return Self::discard_prior_generation_certificate_sidecar(
                     file, cx, file_size, generation,
                 );
             }
-            tail_offset
-                .checked_add(u64::try_from(anchor_end).unwrap_or(u64::MAX))
-                .ok_or_else(|| FrankenError::WalCorrupt {
-                    detail: "parallel WAL certificate append-repair boundary overflow".to_owned(),
-                })?
+            window.absolute(bounds.end)
         } else {
-            if file_size
-                > u64::try_from(PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
-                    .unwrap_or(u64::MAX)
-            {
-                return Err(FrankenError::WalCorrupt {
-                    detail: format!(
-                        "parallel WAL certificate sidecar has no valid append boundary within its bounded {}-byte recovery suffix",
-                        PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE
-                    ),
-                });
-            }
-            validate_incomplete_certificate_suffix(&tail, false)?;
             0
         };
 
@@ -8150,12 +8325,13 @@ where
     /// The WAL fsync that makes the commit marker durable is the commit's
     /// only durability barrier, as in stock SQLite (bd-qyekq). The record is
     /// a recovery hint, not a precondition for the commit surviving: a
-    /// power loss can drop any unsynced suffix of this sidecar, exactly as
-    /// it already could under `synchronous=NORMAL`, and recovery then reads
-    /// the commits past the newest surviving record as uncertified tail
-    /// commits (one logical commit per marker; see
-    /// `pinned_logical_read_snapshot`) while a prefix-truncated record is the
-    /// one torn suffix `prepare_certificate_sidecar_for_append` repairs. No
+    /// power loss can drop any unsynced suffix of this sidecar, or any of its
+    /// unsynced sectors (bd-d4k5d), exactly as it already could under
+    /// `synchronous=NORMAL`, and recovery then reads the commits past the
+    /// newest surviving record as uncertified tail commits (one logical commit
+    /// per marker; see `pinned_logical_read_snapshot`).
+    /// `prepare_certificate_sidecar_for_append` repairs a truncated record or
+    /// one with a lost sector ([`lost_certificate_record`]). No
     /// process outlives the power loss, so every reopening process derives
     /// the same clock from the same surviving files.
     async fn append_durable_certificate_record_with_completion(
@@ -8995,6 +9171,10 @@ where
                 {
                     match decode_durable_certificate_record(&bytes, "newest record") {
                         Ok(record) => newest = Some((record_start, record)),
+                        // Its footer outlived one of its sectors (bd-d4k5d).
+                        Err(_)
+                            if certificate_bytes_lost_in_a_crash(&bytes, record_start)
+                                == record_len => {}
                         Err(error) => eof_decode_failure = Some((record_start, error)),
                     }
                 }
@@ -9003,115 +9183,28 @@ where
 
         if newest.is_none() {
             // Invalid EOF footer means the last append may have torn.
-            // Search only footer-derived candidates within one maximum
-            // suffix, retaining enough preceding bytes for one maximum
-            // anchor record. Magic is only a cheap validation after a
-            // candidate footer establishes an exact boundary; it is never
-            // used as a free-form scan key.
-            let recovery_window_size =
-                PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE.saturating_mul(2);
-            let recovery_window_size_u64 = u64::try_from(recovery_window_size).unwrap_or(u64::MAX);
-            let tail_offset = file_size.saturating_sub(recovery_window_size_u64);
-            let tail_len =
-                usize::try_from(file_size - tail_offset).map_err(|_| FrankenError::WalCorrupt {
-                    detail: "parallel WAL certificate recovery window exceeds usize".to_owned(),
-                })?;
-            let tail = Self::read_certificate_sidecar_exact(
-                file,
-                cx,
-                tail_offset,
-                tail_len,
-                "recovery window",
-            )
-            .await?;
-            let minimum_candidate_end = tail
-                .len()
-                .saturating_sub(PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
-                .max(ParallelWalDurableCertificateRecord::LENGTH_FOOTER_SIZE);
-            let mut anchor = None;
-            let mut legacy_record_version = None;
-            for candidate_end in (minimum_candidate_end..tail.len()).rev() {
-                let footer_start =
-                    candidate_end - ParallelWalDurableCertificateRecord::LENGTH_FOOTER_SIZE;
-                let footer = &tail[footer_start..candidate_end];
-                let record_len = usize::try_from(u32::from_le_bytes([
-                    footer[0], footer[1], footer[2], footer[3],
-                ]))
-                .unwrap_or(usize::MAX);
-                if !(MIN_LEGACY_DURABLE_CERTIFICATE_RECORD_SIZE
-                    ..=PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
-                    .contains(&record_len)
-                    || record_len > candidate_end
-                {
-                    continue;
-                }
-                let record_start = candidate_end - record_len;
-                let record_bytes = &tail[record_start..candidate_end];
-                if !record_bytes.starts_with(&PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC)
-                    || !durable_certificate_declares_len(record_bytes, record_len)
-                {
-                    continue;
-                }
-                // GH#372: a legacy envelope at an exact footer boundary
-                // means the whole sidecar predates this build — absent.
-                if durable_certificate_is_legacy_envelope(record_bytes) {
-                    legacy_record_version = durable_certificate_declared_version(record_bytes);
-                    break;
-                }
-                if record_len >= MIN_DURABLE_CERTIFICATE_RECORD_SIZE
-                    && let Ok(record) =
-                        ParallelWalDurableCertificateRecord::from_bytes(record_bytes)
-                {
-                    anchor = Some((record_start, candidate_end, record));
-                    break;
-                }
-            }
-
-            if let Some((candidate_start, error)) = eof_decode_failure {
+            let window = Self::certificate_window_below(file, cx, file_size, "recovery").await?;
+            if let Some((candidate_start, error)) = eof_decode_failure
+                && !window.covers(candidate_start)
+            {
                 // Apply the same boundary proof as append repair, including
                 // when a short write imitates a multi-record footer.
-                let relative_start = candidate_start
-                    .checked_sub(tail_offset)
-                    .and_then(|start| usize::try_from(start).ok());
-                if !anchor.as_ref().is_some_and(|(start, end, _)| {
-                    relative_start.is_some_and(|candidate| {
-                        certificate_chain_covers_offset(&tail, *start..*end, candidate)
-                    })
-                }) {
-                    return Err(error);
-                }
+                return Err(error);
             }
-            if let Some(legacy_record_version) = legacy_record_version {
+            // GH#372: a legacy envelope at an exact footer boundary means the
+            // whole sidecar predates this build, so there is no certificate.
+            if let Some((bounds, None)) = &window.last {
                 tracing::debug!(
                     target: "fsqlite::wal::durability_combiner",
-                    legacy_record_version,
+                    legacy_record_version =
+                        durable_certificate_declared_version(&window.bytes[bounds.start..]),
                     "ignored durable certificate sidecar from a legacy record version"
                 );
                 return Ok(None);
             }
-
-            if let Some((record_start, record_end, record)) = anchor {
-                validate_incomplete_certificate_suffix(&tail[record_end..], true)?;
-                let absolute_start = tail_offset
-                    .checked_add(u64::try_from(record_start).unwrap_or(u64::MAX))
-                    .ok_or_else(|| FrankenError::WalCorrupt {
-                        detail: "parallel WAL certificate recovery anchor offset overflow"
-                            .to_owned(),
-                    })?;
-                newest = Some((absolute_start, record));
-            } else {
-                if file_size
-                    > u64::try_from(PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE)
-                        .unwrap_or(u64::MAX)
-                {
-                    return Err(FrankenError::WalCorrupt {
-                        detail: format!(
-                            "parallel WAL certificate sidecar has no valid record within its bounded {}-byte recovery suffix",
-                            PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE
-                        ),
-                    });
-                }
-                validate_incomplete_certificate_suffix(&tail, false)?;
+            window.validate_suffix()?;
+            newest = window.into_record();
+            if newest.is_none() {
                 return Ok(None);
             }
         }
@@ -9258,11 +9351,25 @@ where
             if record_start == 0 {
                 return Ok(None);
             }
+            let previous =
+                match Self::read_certificate_record_ending_at(file, cx, record_start).await {
+                    // bd-d4k5d: a power loss can take a sector of one append
+                    // and leave a later one whole. A lost record authorizes
+                    // nothing, as if the sidecar had ended before it.
+                    Err(error @ FrankenError::WalCorrupt { .. }) => {
+                        let window =
+                            Self::certificate_window_below(file, cx, record_start, "walk-back")
+                                .await?;
+                        if !window.suffix_lost_in_a_crash() {
+                            return Err(error);
+                        }
+                        window.into_record()
+                    }
+                    read => read?,
+                };
             // GH#372: `None` means the record below is a legacy envelope
             // from an older release; nothing older can authorize this WAL.
-            let Some(previous) =
-                Self::read_certificate_record_ending_at(file, cx, record_start).await?
-            else {
+            let Some(previous) = previous else {
                 return Ok(None);
             };
             (record_start, record) = previous;
@@ -13650,6 +13757,11 @@ mod tests {
                 8,
                 orphan_bytes.len(),
                 PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE,
+                // bd-d4k5d: a crash can lose any number of unsynced appends.
+                // About 1,700 records of one lane are longer than the longest
+                // record, and the search for the anchor goes on past them.
+                PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE + 1,
+                5 * PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE,
             ] {
                 let mut sidecar = prefix.to_vec();
                 sidecar.resize(sidecar.len() + zero_len, 0);
@@ -13883,8 +13995,13 @@ mod tests {
                 .position(|window| window == inner.as_slice())
                 .expect("the lane counts contain the complete inner envelope");
             assert!(nested_start > 0);
-            validate_incomplete_certificate_suffix(&bytes[nested_start + inner.len()..], true)
-                .expect("ordinary suffix validation alone would accept the nested candidate");
+            let nested_end = nested_start + inner.len();
+            validate_incomplete_certificate_suffix(
+                &bytes[nested_end..],
+                u64::try_from(nested_end).expect("offset fits u64"),
+                true,
+            )
+            .expect("ordinary suffix validation alone would accept the nested candidate");
             bytes[0] ^= 0x01;
             corrupt_records.push(bytes);
         }
@@ -13930,7 +14047,8 @@ mod tests {
 
         for anchored in [true, false] {
             for suffix in [
-                vec![0; PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE + 1],
+                vec![b'X'; PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE + 1],
+                vec![b'X'; 3 * PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE],
                 b"GARBAGEGARBAGEGARBAGE".to_vec(),
                 vec![b'X', 0, 0, 0, 0, 0, 0, 0],
                 vec![0, 0, 0, 0, b'X', 0, 0, 0],
@@ -13944,7 +14062,7 @@ mod tests {
                     backend
                         .latest_authorized_parallel_wal_commit_certificate(&cx)
                         .wait(),
-                    "zero recovery must not admit garbage, a corrupt record, or an oversized suffix",
+                    "zero recovery must not admit garbage or a corrupt record of any length",
                 );
                 assert_wal_corrupt(
                     backend
@@ -13956,6 +14074,291 @@ mod tests {
                     read_certificate_sidecar(&vfs, &cx),
                     sidecar,
                     "a refused read or append must preserve the sidecar for diagnosis"
+                );
+            }
+        }
+    }
+
+    /// One record per entry of `lanes`, with that many lanes, for frames from
+    /// the second on, which the WAL does not have.
+    fn orphan_certificate_records(
+        generation: WalGenerationIdentity,
+        lanes: &[usize],
+    ) -> Vec<Vec<u8>> {
+        (2_u64..)
+            .zip(lanes)
+            .map(|(frame, &lanes)| {
+                let certificate = sample_certificate(frame, frame, vec![1; lanes]);
+                ParallelWalDurableCertificateRecord::new(
+                    generation,
+                    frame,
+                    frame,
+                    [0_u8; 16],
+                    certificate,
+                )
+                .expect("construct orphan record")
+                .to_bytes()
+            })
+            .collect()
+    }
+
+    /// Every state in which a power loss can leave a sidecar whose first
+    /// `synced` bytes are safe and whose `records` were appended after them.
+    ///
+    /// Each append writes the sectors that it touches. A sector ends up as one
+    /// of these writes left it, or as it was before all of them. The file can
+    /// keep the length that any append or any whole sector gave it.
+    fn sidecars_after_a_power_loss(
+        synced: &[u8],
+        records: &[Vec<u8>],
+    ) -> std::collections::BTreeSet<Vec<u8>> {
+        let mut written = synced.to_vec();
+        let mut lengths = vec![synced.len()];
+        for record in records {
+            written.extend_from_slice(record);
+            lengths.push(written.len());
+        }
+        let first_sector = synced.len() / CRASH_SECTOR_BYTES;
+        let sectors = first_sector..written.len().div_ceil(CRASH_SECTOR_BYTES);
+        let mut states = vec![written.clone()];
+        for sector in sectors.clone() {
+            let end = ((sector + 1) * CRASH_SECTOR_BYTES).min(written.len());
+            let kept = lengths
+                .iter()
+                .map(|&length| length.clamp(sector * CRASH_SECTOR_BYTES, end).max(synced.len()))
+                .collect::<std::collections::BTreeSet<_>>();
+            states = states
+                .iter()
+                .flat_map(|state| {
+                    kept.iter().map(move |&kept| {
+                        let mut state = state.clone();
+                        state[kept..end].fill(0);
+                        state
+                    })
+                })
+                .collect();
+        }
+        lengths.extend(
+            sectors
+                .map(|sector| sector * CRASH_SECTOR_BYTES)
+                .filter(|&length| length > synced.len()),
+        );
+        states
+            .iter()
+            .flat_map(|state| lengths.iter().map(|&length| state[..length].to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn durable_certificate_recovers_from_every_loss_of_unsynced_sectors() {
+        let cx = test_cx();
+        let mut checked = 0;
+        let mut damaged_below_a_complete_record = 0;
+        // The lanes of the synced record move the appends through every
+        // position that a record can have in a sector.
+        for (step, appended) in [(1, [1, 1, 1]), (7, [1, 200, 1]), (7, [200, 1, 1])] {
+            for synced_lanes in (1_u16..=128).step_by(step) {
+                let vfs = MemoryVfs::new();
+                let (mut backend, mut authorized) = make_authorized_certificate_backend(&vfs, &cx);
+                let generation = backend.inner.inner().generation_identity();
+                authorized.lane_count = synced_lanes;
+                authorized.lane_record_counts =
+                    smallvec::smallvec![1; usize::from(synced_lanes)];
+                authorized.certificate_crc32c = authorized.computed_crc32c();
+                let synced = ParallelWalDurableCertificateRecord::new(
+                    generation,
+                    1,
+                    1,
+                    [0_u8; 16],
+                    authorized.clone(),
+                )
+                .expect("construct synced record")
+                .to_bytes();
+                let records = orphan_certificate_records(generation, &appended);
+                let next = sample_certificate(2, 2, vec![1]);
+                let next_bytes = orphan_certificate_records(generation, &[1]).remove(0);
+
+                for sidecar in sidecars_after_a_power_loss(&synced, &records) {
+                    let mut last_complete = synced.len();
+                    let mut damaged = false;
+                    let mut start = synced.len();
+                    for record in &records {
+                        let end = start + record.len();
+                        if sidecar.get(start..end) == Some(record.as_slice()) {
+                            last_complete = end;
+                            damaged_below_a_complete_record += usize::from(damaged);
+                        } else {
+                            damaged = true;
+                        }
+                        start = end;
+                    }
+                    let state = format!(
+                        "lanes {synced_lanes}+{appended:?}, {} bytes, complete to {last_complete}",
+                        sidecar.len()
+                    );
+
+                    replace_certificate_sidecar(&vfs, &cx, &sidecar);
+                    assert_eq!(
+                        backend
+                            .latest_authorized_parallel_wal_commit_certificate(&cx)
+                            .wait()
+                            .unwrap_or_else(|error| panic!("{state}: read: {error}")),
+                        Some(authorized.clone()),
+                        "{state}"
+                    );
+                    assert_eq!(read_certificate_sidecar(&vfs, &cx), sidecar, "{state}");
+
+                    backend
+                        .persist_parallel_wal_commit_certificate(&cx, &next, 2, 2)
+                        .wait()
+                        .unwrap_or_else(|error| panic!("{state}: append: {error}"));
+                    let mut repaired = sidecar[..last_complete].to_vec();
+                    repaired.extend_from_slice(&next_bytes);
+                    assert_eq!(read_certificate_sidecar(&vfs, &cx), repaired, "{state}");
+                    assert_eq!(
+                        backend
+                            .latest_authorized_parallel_wal_commit_certificate(&cx)
+                            .wait()
+                            .unwrap_or_else(|error| panic!("{state}: read again: {error}")),
+                        Some(authorized.clone()),
+                        "{state}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked > 1_000 && damaged_below_a_complete_record > 100,
+            "the model must produce both kinds of damage: {checked} states, \
+             {damaged_below_a_complete_record} with damage below a complete record"
+        );
+    }
+
+    #[test]
+    fn durable_certificate_lost_sector_does_not_excuse_other_damage() {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let (mut backend, _) = make_authorized_certificate_backend(&vfs, &cx);
+        let synced = read_certificate_sidecar(&vfs, &cx);
+        let generation = backend.inner.inner().generation_identity();
+        let next = sample_certificate(2, 2, vec![1]);
+        let records = orphan_certificate_records(generation, &[1, 400, 1]);
+        let [short, long, last] = records.as_slice() else {
+            panic!("three records");
+        };
+        let changed = |record: &[u8]| {
+            let mut record = record.to_vec();
+            let crc = record.len() - ParallelWalDurableCertificateRecord::LENGTH_FOOTER_SIZE - 4;
+            record[crc] ^= 0x80;
+            record
+        };
+        // The second whole sector of `long`, wherever the record starts.
+        let overwritten = |start: usize, from: usize, len: usize, byte: u8| {
+            let sector = (start / CRASH_SECTOR_BYTES + 2) * CRASH_SECTOR_BYTES - start;
+            let mut record = long.clone();
+            assert!(sector + CRASH_SECTOR_BYTES < record.len());
+            record[sector + from..sector + from + len].fill(byte);
+            record
+        };
+        let after_synced = synced.len();
+        let after_short = after_synced + short.len();
+        let lost = |start| overwritten(start, 0, CRASH_SECTOR_BYTES, 0);
+
+        // The control: the same lost sector without any other damage.
+        for (sidecar, complete) in [
+            ([synced.as_slice(), short, &lost(after_short)].concat(), after_short),
+            ([synced.as_slice(), &lost(after_synced)].concat(), after_synced),
+        ] {
+            replace_certificate_sidecar(&vfs, &cx, &sidecar);
+            assert!(
+                backend
+                    .latest_authorized_parallel_wal_commit_certificate(&cx)
+                    .wait()
+                    .expect("a lost sector alone must recover")
+                    .is_some()
+            );
+            backend
+                .persist_parallel_wal_commit_certificate(&cx, &next, 2, 2)
+                .wait()
+                .expect("append repairs a lost sector alone");
+            assert_eq!(
+                read_certificate_sidecar(&vfs, &cx)[..complete],
+                sidecar[..complete]
+            );
+        }
+
+        let mut foreign_start = lost(after_synced);
+        foreign_start[..7].copy_from_slice(b"GARBAGE");
+        for (scenario, damage) in [
+            (
+                "a changed record before a lost sector",
+                [changed(short), lost(after_short)].concat(),
+            ),
+            (
+                "a changed record after a lost sector",
+                [lost(after_synced), changed(last)].concat(),
+            ),
+            (
+                "a sector of other bytes",
+                overwritten(after_synced, 0, CRASH_SECTOR_BYTES, 0xA5),
+            ),
+            (
+                "zeros that miss the first lane count of a sector",
+                overwritten(after_synced, 4, CRASH_SECTOR_BYTES - 4, 0),
+            ),
+            (
+                "as many zeros as a sector has, but across two",
+                overwritten(after_synced, 4, CRASH_SECTOR_BYTES, 0),
+            ),
+            ("foreign bytes before a lost sector", foreign_start),
+        ] {
+            let sidecar = [synced.as_slice(), &damage].concat();
+            replace_certificate_sidecar(&vfs, &cx, &sidecar);
+            assert_wal_corrupt(
+                backend
+                    .latest_authorized_parallel_wal_commit_certificate(&cx)
+                    .wait(),
+                scenario,
+            );
+            assert_wal_corrupt(
+                backend
+                    .persist_parallel_wal_commit_certificate(&cx, &next, 2, 2)
+                    .wait(),
+                scenario,
+            );
+            assert_eq!(read_certificate_sidecar(&vfs, &cx), sidecar, "{scenario}");
+        }
+
+        // Below a complete record a reader walks back into the damage. Only an
+        // append can have been cut short, and the next append repairs that, so
+        // neither of these comes from a crash.
+        for (scenario, damage) in [
+            ("a changed record", changed(short)),
+            ("half a record", short[..short.len() / 2].to_vec()),
+        ] {
+            let sidecar = [synced.as_slice(), &damage, last].concat();
+            replace_certificate_sidecar(&vfs, &cx, &sidecar);
+            assert_wal_corrupt(
+                backend
+                    .latest_authorized_parallel_wal_commit_certificate(&cx)
+                    .wait(),
+                scenario,
+            );
+        }
+
+        // No single changed byte of a complete record looks like a crash, also
+        // when the record crosses a sector boundary.
+        for start in [after_synced, after_synced + 2 * short.len()] {
+            let prefix = [synced.as_slice(), &short.repeat(2)].concat()[..start].to_vec();
+            for position in 0..last.len() {
+                let mut sidecar = [prefix.as_slice(), last].concat();
+                sidecar[start + position] ^= 0x80;
+                replace_certificate_sidecar(&vfs, &cx, &sidecar);
+                assert_wal_corrupt(
+                    backend
+                        .latest_authorized_parallel_wal_commit_certificate(&cx)
+                        .wait(),
+                    &format!("byte {position} of the record at {start}"),
                 );
             }
         }
