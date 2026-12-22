@@ -148371,6 +148371,14 @@ impl Connection {
         if let Statement::Select(select) = stmt {
             self.validate_select_index_hints(select, RowValueSpelling::Expanded)?;
         }
+        if let Statement::Insert(insert) = stmt {
+            // Stock binds both sides of the write while preparing it, whether
+            // or not the source has a row to write.
+            self.validate_trigger_statement_names(stmt)?;
+            if !query_plan && let Some(rows) = self.explain_joined_insert(insert).await? {
+                return Ok(rows);
+            }
+        }
         if query_plan {
             let target = match stmt {
                 Statement::Update(update) => Some(&update.table),
@@ -148387,8 +148395,43 @@ impl Connection {
         }
 
         let program = self.try_compile_statement(stmt).await?;
+        Ok(Self::explain_program_rows(&program))
+    }
 
-        let rows = program
+    /// The programs of an `INSERT ... SELECT` over a join, which the SELECT
+    /// executor reads and a row-stream replay writes: the read's, then the
+    /// write's of one row, each counting from address 0. `None` for any other
+    /// source or a target that is not a stored local table.
+    async fn explain_joined_insert(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+    ) -> Result<Option<Vec<Row>>> {
+        let InsertSource::Select(select) = &insert.source else {
+            return Ok(None);
+        };
+        if !matches!(
+            &select.body.select,
+            SelectCore::Select { from: Some(from), .. } if !from.joins.is_empty()
+        ) || self
+            .local_dml_target_table(&insert.table.name, insert.table.schema.as_deref())
+            .is_none()
+            || self.has_live_vtab_instance(&insert.table.name)
+        {
+            return Ok(None);
+        }
+        let layout = self.resolve_insert_target_layout(insert)?;
+        let source = insert_source_select_for_validation(insert, select);
+        let read = self.compile_table_select(&source).await?;
+        let replay =
+            parse_single_statement(&self.build_insert_select_replay_sql(insert, &layout, 1))?;
+        let write = self.try_compile_statement(&replay).await?;
+        let mut rows = Self::explain_program_rows(&read);
+        rows.extend(Self::explain_program_rows(&write));
+        Ok(Some(rows))
+    }
+
+    fn explain_program_rows(program: &VdbeProgram) -> Vec<Row> {
+        program
             .ops()
             .iter()
             .enumerate()
@@ -148426,9 +148469,7 @@ impl Connection {
                     ],
                 }
             })
-            .collect();
-
-        Ok(rows)
+            .collect()
     }
 
     /// Only report a forced DML index when the rowid collection actually
@@ -148476,21 +148517,24 @@ impl Connection {
                     .await
             }
             Statement::Insert(insert) => {
-                let mut rows = vec![eqp_row(
-                    state.alloc_row_id(),
-                    0,
-                    0,
-                    format!("SCAN {} (INSERT)", insert.table.name),
-                )];
+                // Stock plans the source alone: the write has no row of its own.
+                let mut rows = Vec::new();
                 let mut subqueries = Vec::new();
-                let mut scopes = Vec::new();
                 if let InsertSource::Select(select) = &insert.source {
-                    if let Some(scope) = self.eqp_outer_scope_for_select(select) {
-                        scopes.push(scope);
-                    }
-                    collect_direct_select_subqueries(select, &mut subqueries);
+                    let source = insert_source_select_for_validation(insert, select);
+                    rows = self
+                        .build_select_eqp_rows(&source, &source, 0, &mut state, &[], 0)
+                        .await;
                 }
                 if let InsertSource::Values(value_rows) = &insert.source {
+                    if value_rows.len() > 1 {
+                        rows.push(eqp_row(
+                            state.alloc_row_id(),
+                            0,
+                            0,
+                            format!("SCAN {}-ROW VALUES CLAUSE", value_rows.len()),
+                        ));
+                    }
                     for expr in value_rows.iter().flatten() {
                         collect_direct_expr_subqueries(expr, &mut subqueries);
                     }
@@ -148501,23 +148545,16 @@ impl Connection {
                     }
                 }
                 if !subqueries.is_empty() {
-                    if let Some(scope) = self.eqp_outer_scope_for_table(
-                        &insert.table.name,
-                        insert.alias.as_deref(),
-                    ) {
-                        scopes.push(scope);
-                    }
-                    let fallback = if let InsertSource::Select(select) = &insert.source {
-                        self.select_correlated_subquery_fallback_reason(select)
-                    } else {
-                        None
-                    };
+                    let scopes: Vec<_> = self
+                        .eqp_outer_scope_for_table(&insert.table.name, insert.alias.as_deref())
+                        .into_iter()
+                        .collect();
                     self.append_eqp_subquery_rows(
                         &subqueries,
                         0,
                         &mut state,
                         &scopes,
-                        fallback,
+                        None,
                         0,
                         &mut rows,
                     )
@@ -347265,6 +347302,105 @@ mod pager_routing_tests {
                     "bd-jyyae: EQP claims an access path the program does not \
                      perform for `{sql}`: eqp={eqp:?} has_seek={has_seek}"
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn explain_insert_binds_the_full_source_and_never_changes_the_target() {
+        asupersync::test_utils::run_test(|| async {
+            let setup = "CREATE TABLE p(id INTEGER PRIMARY KEY,v TEXT);
+                         CREATE TABLE c(id INTEGER PRIMARY KEY,pid INTEGER);
+                         CREATE TABLE dst(a,b);";
+            let conn = Connection::open(":memory:").await.unwrap();
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch(setup).await.unwrap();
+            stock.execute_batch(setup).unwrap();
+            for populate in [
+                "",
+                "INSERT INTO p VALUES(1,'yes'); INSERT INTO c VALUES(7,1),(8,NULL),(9,1);",
+            ] {
+                conn.execute_batch(populate).await.unwrap();
+                stock.execute_batch(populate).unwrap();
+                for source in [
+                    "SELECT c.id,p.v FROM c JOIN p ON p.id=c.pid",
+                    "SELECT x.id,y.v FROM c x JOIN p y ON y.id=x.pid",
+                    "SELECT c.id,v FROM c LEFT JOIN p ON c.pid=p.id",
+                    "SELECT c.id,p.v FROM c CROSS JOIN p WHERE p.id=c.pid",
+                    "SELECT c.id,c.pid FROM c JOIN p ON p.id=c.pid",
+                    "SELECT p.id,p.v FROM p JOIN c ON p.id=c.pid",
+                    "SELECT c.id,p.v FROM c JOIN p ON p.id=c.pid ORDER BY c.id",
+                ] {
+                    let sql = format!("INSERT INTO dst {source}");
+                    let actual = explain_opcodes(&conn, &sql).await;
+                    let reference = sqlite_explain_opcodes(&stock, &sql);
+                    // The peephole fuses the append's record and insert.
+                    assert!(
+                        actual.iter().any(|op| op == "Insert" || op == "FusedAppendInsert"),
+                        "{sql}: {actual:?}"
+                    );
+                    assert!(
+                        reference.iter().any(|op| op == "Insert"),
+                        "{sql}: {reference:?}"
+                    );
+                    for ops in [&actual, &reference] {
+                        assert!(
+                            ops.iter().filter(|op| *op == "OpenRead").count() >= 2,
+                            "{sql}: {ops:?}"
+                        );
+                    }
+                    let plans = explain_query_plan_details(&conn, &sql).await;
+                    let select_plans = explain_query_plan_details(&conn, source).await;
+                    assert_eq!(plans, select_plans, "{sql}");
+                    assert!(plans.len() >= 2, "{sql}: {plans:?}");
+                    assert_eq!(
+                        sqlite_explain_query_plan_details(&stock, &sql),
+                        sqlite_explain_query_plan_details(&stock, source)
+                    );
+                }
+                // The write has no plan row of its own.
+                for sql in [
+                    "INSERT INTO dst VALUES(1,2)",
+                    "INSERT INTO dst VALUES(1,2),(3,4)",
+                    "INSERT INTO dst DEFAULT VALUES",
+                    "INSERT INTO dst SELECT id,pid FROM c",
+                    "INSERT INTO dst SELECT a,b FROM dst",
+                ] {
+                    assert_eq!(
+                        explain_query_plan_details(&conn, sql).await,
+                        sqlite_explain_query_plan_details(&stock, sql),
+                        "{sql}"
+                    );
+                }
+                for (statement, failure) in [
+                    ("INSERT INTO dst(a,absent) VALUES(7,11)", "no column named"),
+                    ("INSERT INTO dst VALUES(7)", "values were supplied"),
+                    ("INSERT INTO dst SELECT id,v FROM missing", "no such table"),
+                    ("INSERT INTO dst SELECT c.id,c.absent FROM c", "no such column"),
+                    ("INSERT INTO dst SELECT id FROM c", "values were supplied"),
+                    ("INSERT INTO dst(a) SELECT id,pid FROM c", "values for"),
+                    (
+                        "INSERT INTO dst SELECT c.id,p.bad FROM c JOIN p ON p.id=c.pid",
+                        "no such column",
+                    ),
+                    (
+                        "INSERT INTO dst SELECT c.id,p.v FROM c JOIN p ON p.id=c.bad",
+                        "no such column",
+                    ),
+                    (
+                        "INSERT INTO dst SELECT id,v FROM c JOIN p ON p.id=c.pid",
+                        "ambiguous column",
+                    ),
+                ] {
+                    for mode in ["EXPLAIN", "EXPLAIN QUERY PLAN"] {
+                        let sql = format!("{mode} {statement}");
+                        let expected = stock.prepare(&sql).unwrap_err().to_string();
+                        assert!(expected.contains(failure), "{sql}: {expected}");
+                        let actual = conn.query(&sql).await.unwrap_err().to_string();
+                        assert!(actual.contains(failure), "{sql}: {actual}");
+                    }
+                }
+                assert!(conn.query("SELECT * FROM dst").await.unwrap().is_empty());
             }
         });
     }
