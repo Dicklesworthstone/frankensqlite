@@ -278,7 +278,7 @@ impl Connection {
                 .chain(
                     check_constraints
                         .iter()
-                        .map(|check| format!("NOT ({})", check.expr)),
+                        .map(|check| format!("NOT ({})", check_sql_for_row_scan(&check.expr))),
                 )
                 .collect();
             let sql = format!(

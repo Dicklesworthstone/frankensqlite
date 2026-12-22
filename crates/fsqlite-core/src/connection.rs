@@ -184394,6 +184394,33 @@ fn first_self_table_qualified_column(expr: &mut Expr, old: &str) -> Option<Strin
     found
 }
 
+/// bd-29wxe: a CHECK's text for `integrity_check`'s SELECT over its table.
+/// Stock resolves a CHECK's columns with any schema qualifier ignored, but a
+/// SELECT's with it, so `temp.t.x` in a main table's CHECK reads as `t.x`.
+/// Re-rendered only when a qualifier goes.
+fn check_sql_for_row_scan(check_sql: &str) -> Cow<'_, str> {
+    let Ok(mut expr) = fsqlite_parser::expr::parse_expr(check_sql) else {
+        return Cow::Borrowed(check_sql);
+    };
+    let mut changed = false;
+    walk_expr_mut(
+        &mut expr,
+        UNPLACED_AGGREGATE_WALK_SITE,
+        false,
+        &mut |node, _| {
+            if let Expr::Column(column, _) = node {
+                changed |= column.schema.take().is_some();
+            }
+            true
+        },
+    );
+    if changed {
+        Cow::Owned(expr.to_string())
+    } else {
+        Cow::Borrowed(check_sql)
+    }
+}
+
 fn parse_schema_expr_for_table_rename(expr_sql: &str) -> Result<Expr> {
     fsqlite_parser::expr::parse_expr(expr_sql).map_err(|err| {
         FrankenError::Internal(format!(
