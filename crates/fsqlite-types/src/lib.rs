@@ -900,6 +900,23 @@ pub fn copy_page_image(src: &[u8]) -> Vec<u8> {
     src.to_vec()
 }
 
+/// Take a page-sized `Vec<u8>` from this thread's page-buffer pool (`bd-w37wf`,
+/// GH #525) or allocate a fresh zeroed buffer when empty.
+///
+/// Intended for callers that immediately fill all `page_size` bytes from VFS
+/// and wrap the result in [`PageData::from_fetch_copy`] so the buffer returns
+/// to the pool on drop without per-page allocator churn.
+#[must_use]
+pub fn take_page_image_buf(page_size: usize) -> Vec<u8> {
+    if let Ok(Some(mut buf)) =
+        PAGE_BUFFER_POOL.try_with(|pool| pool.try_borrow_mut().ok()?.take(page_size))
+    {
+        buf.resize(page_size, 0);
+        return buf;
+    }
+    vec![0_u8; page_size]
+}
+
 /// This thread's pool: (buffer size, buffers kept).
 #[cfg(test)]
 fn page_buffer_pool_state() -> (usize, usize) {

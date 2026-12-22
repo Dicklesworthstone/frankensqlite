@@ -34,7 +34,7 @@ use fsqlite_types::{PageData, PageNumber, PageSize};
 use fsqlite_vfs::VfsFile;
 
 use crate::arc_cache::{ArcEvictionModel, CacheLookup};
-use crate::page_buf::{PageBuf, PageBufPool};
+use crate::page_buf::{PageBuf, PageBufPool, PageBufSlotPermit};
 use crate::prefetch_l1_read;
 use crate::s3_fifo::{QueueKind, S3Fifo, S3FifoConfig, S3FifoEvent};
 use crate::thompson_partitioner::ThompsonPartitioner;
@@ -1897,9 +1897,25 @@ fn normalize_page_cache_shard_count(requested: usize) -> usize {
 }
 
 #[derive(Debug)]
+enum CachedPageStorage {
+    /// Compact clean cache image backed by a single `Arc<[u8]>` (`4,128 B` on
+    /// glibc for a `4 KiB` page — zero alignment-padding over-allocation and
+    /// zero duplicate `shared` snapshot, GH #525).
+    Shared {
+        bytes: Arc<[u8]>,
+        permit: Option<PageBufSlotPermit>,
+    },
+    /// Mutable / dirty or externally-inserted `PageBuf` with lazy shared
+    /// snapshot caching.
+    Buffered {
+        buf: PageBuf,
+        shared: Option<Arc<[u8]>>,
+    },
+}
+
+#[derive(Debug)]
 struct CachedPageEntry {
-    buf: PageBuf,
-    shared: Option<Arc<[u8]>>,
+    storage: CachedPageStorage,
     access_count: AtomicU64,
     dirty: AtomicBool,
     mutation_generation: AtomicU64,
@@ -1929,8 +1945,17 @@ impl CachedPageEntry {
     #[inline]
     fn new(buf: PageBuf) -> Self {
         Self {
-            buf,
-            shared: None,
+            storage: CachedPageStorage::Buffered { buf, shared: None },
+            access_count: AtomicU64::new(0),
+            dirty: AtomicBool::new(false),
+            mutation_generation: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn new_shared(bytes: Arc<[u8]>, permit: Option<PageBufSlotPermit>) -> Self {
+        Self {
+            storage: CachedPageStorage::Shared { bytes, permit },
             access_count: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             mutation_generation: AtomicU64::new(0),
@@ -1940,8 +1965,7 @@ impl CachedPageEntry {
     #[inline]
     fn new_dirty(buf: PageBuf) -> Self {
         Self {
-            buf,
-            shared: None,
+            storage: CachedPageStorage::Buffered { buf, shared: None },
             access_count: AtomicU64::new(0),
             dirty: AtomicBool::new(true),
             mutation_generation: AtomicU64::new(1),
@@ -1949,43 +1973,79 @@ impl CachedPageEntry {
     }
 
     #[inline]
+    fn raw_slice(&self) -> &[u8] {
+        match &self.storage {
+            CachedPageStorage::Shared { bytes, .. } => bytes.as_ref(),
+            CachedPageStorage::Buffered { buf, .. } => buf.as_slice(),
+        }
+    }
+
+    #[inline]
     fn as_slice(&self) -> &[u8] {
         self.record_access();
-        self.buf.as_slice()
+        self.raw_slice()
+    }
+
+    fn promote_to_buffered(&mut self) -> &mut PageBuf {
+        if matches!(self.storage, CachedPageStorage::Shared { .. }) {
+            let prev = std::mem::replace(
+                &mut self.storage,
+                CachedPageStorage::Shared {
+                    bytes: Arc::from([]),
+                    permit: None,
+                },
+            );
+            let buf = match prev {
+                CachedPageStorage::Shared { bytes, permit } => match permit {
+                    Some(permit) => permit.into_page_buf_with_bytes(&bytes),
+                    None => {
+                        let ps = PageSize::new(
+                            u32::try_from(bytes.len()).expect("cached page size fits u32"),
+                        )
+                        .expect("cached page size must be valid");
+                        let mut buf = PageBuf::new(ps);
+                        buf.as_mut_slice().copy_from_slice(&bytes);
+                        buf
+                    }
+                },
+                CachedPageStorage::Buffered { .. } => unreachable!(),
+            };
+            self.storage = CachedPageStorage::Buffered { buf, shared: None };
+        }
+        match &mut self.storage {
+            CachedPageStorage::Buffered { buf, .. } => buf,
+            CachedPageStorage::Shared { .. } => unreachable!(),
+        }
     }
 
     #[inline]
     fn as_mut_slice(&mut self) -> &mut [u8] {
         self.record_access();
         self.mark_dirty();
-        self.buf.as_mut_slice()
+        self.promote_to_buffered().as_mut_slice()
     }
 
     #[inline]
     fn shared_bytes(&mut self) -> Arc<[u8]> {
         self.record_access();
-        if let Some(shared) = self.shared.as_ref() {
-            Arc::clone(shared)
-        } else {
-            let shared = Arc::<[u8]>::from(self.buf.as_slice());
-            self.shared = Some(Arc::clone(&shared));
-            shared
+        match &mut self.storage {
+            CachedPageStorage::Shared { bytes, .. } => Arc::clone(bytes),
+            CachedPageStorage::Buffered { buf, shared } => {
+                if let Some(existing) = shared.as_ref() {
+                    Arc::clone(existing)
+                } else {
+                    let created = Arc::<[u8]>::from(buf.as_slice());
+                    *shared = Some(Arc::clone(&created));
+                    created
+                }
+            }
         }
     }
 
     #[inline]
-    fn shared_page(&mut self) -> PageData {
-        PageData::from_shared(self.shared_bytes())
-    }
-
-    #[inline]
     fn page_write_snapshot(&mut self) -> PageWriteSnapshot {
-        let page = self.shared_page();
-        let image_identity = Arc::clone(
-            self.shared
-                .as_ref()
-                .expect("shared_page must publish the cached image identity"),
-        );
+        let image_identity = self.shared_bytes();
+        let page = PageData::from_shared(Arc::clone(&image_identity));
         PageWriteSnapshot {
             page,
             image_identity,
@@ -1995,7 +2055,35 @@ impl CachedPageEntry {
 
     #[inline]
     fn prefetch_hint(&self) {
-        prefetch_l1_read(self.buf.as_slice().as_ptr());
+        prefetch_l1_read(self.raw_slice().as_ptr());
+    }
+
+    #[inline]
+    fn returns_to_pool(&self, pool: &PageBufPool) -> bool {
+        match &self.storage {
+            CachedPageStorage::Shared { permit, .. } => {
+                permit.as_ref().is_some_and(|p| p.returns_to_pool(pool))
+            }
+            CachedPageStorage::Buffered { buf, .. } => buf.returns_to_pool(pool),
+        }
+    }
+
+    fn into_page_buf(self) -> PageBuf {
+        match self.storage {
+            CachedPageStorage::Buffered { buf, .. } => buf,
+            CachedPageStorage::Shared { bytes, permit } => match permit {
+                Some(permit) => permit.into_page_buf_with_bytes(&bytes),
+                None => {
+                    let ps = PageSize::new(
+                        u32::try_from(bytes.len()).expect("cached page size fits u32"),
+                    )
+                    .expect("cached page size must be valid");
+                    let mut buf = PageBuf::new(ps);
+                    buf.as_mut_slice().copy_from_slice(&bytes);
+                    buf
+                }
+            },
+        }
     }
 
     #[inline]
@@ -2019,7 +2107,9 @@ impl CachedPageEntry {
         // Generation comparison alone is insufficient because replacing a
         // page installs a fresh entry whose generation starts at the same
         // value as the old entry (an ABA collision).
-        self.shared = None;
+        if let CachedPageStorage::Buffered { shared, .. } = &mut self.storage {
+            *shared = None;
+        }
         self.mutation_generation.fetch_add(1, Ordering::AcqRel);
         self.dirty.store(true, Ordering::Relaxed);
     }
@@ -2036,18 +2126,27 @@ impl CachedPageEntry {
 
     #[inline]
     fn matches_write_snapshot(&self, snapshot: &PageWriteSnapshot) -> bool {
-        self.mutation_generation() == snapshot.mutation_generation
-            && self
-                .shared
+        if self.mutation_generation() != snapshot.mutation_generation {
+            return false;
+        }
+        match &self.storage {
+            CachedPageStorage::Shared { bytes, .. } => Arc::ptr_eq(bytes, &snapshot.image_identity),
+            CachedPageStorage::Buffered { shared, .. } => shared
                 .as_ref()
-                .is_some_and(|identity| Arc::ptr_eq(identity, &snapshot.image_identity))
+                .is_some_and(|identity| Arc::ptr_eq(identity, &snapshot.image_identity)),
+        }
     }
 
     #[inline]
     fn shared_ref_count(&self) -> u32 {
-        self.shared.as_ref().map_or(0, |shared| {
-            u32::try_from(Arc::strong_count(shared).saturating_sub(1)).unwrap_or(u32::MAX)
-        })
+        match &self.storage {
+            CachedPageStorage::Shared { bytes, .. } => {
+                u32::try_from(Arc::strong_count(bytes).saturating_sub(1)).unwrap_or(u32::MAX)
+            }
+            CachedPageStorage::Buffered { shared, .. } => shared.as_ref().map_or(0, |shared| {
+                u32::try_from(Arc::strong_count(shared).saturating_sub(1)).unwrap_or(u32::MAX)
+            }),
+        }
     }
 }
 
@@ -2441,9 +2540,14 @@ impl FastPageArray {
 
     /// Insert a page buffer.
     fn insert(&mut self, page_no: PageNumber, buf: PageBuf) -> bool {
+        self.insert_entry(page_no, CachedPageEntry::new(buf))
+    }
+
+    /// Insert a pre-constructed cache entry.
+    fn insert_entry(&mut self, page_no: PageNumber, entry: CachedPageEntry) -> bool {
         self.ensure_capacity(page_no);
         let idx = Self::pgno_to_idx(page_no);
-        let is_new = self.pages.put(idx, CachedPageEntry::new(buf));
+        let is_new = self.pages.put(idx, entry);
         if is_new {
             self.note_touched_slot(idx);
             if self.count == 0 {
@@ -2514,11 +2618,11 @@ impl FastPageArray {
     ///
     /// The cursor advances past every successful victim so a saturated
     /// sequential scan does not repeatedly walk the sparse-array prefix.
-    fn take_any_clean_from_pool(
+    fn take_any_clean_entry_from_pool(
         &mut self,
         pool: &PageBufPool,
         eligible: impl Fn(PageNumber) -> bool,
-    ) -> Option<(PageNumber, PageBuf)> {
+    ) -> Option<(PageNumber, CachedPageEntry)> {
         if self.count == 0 || self.pages.is_empty() {
             self.next_eviction_scan_start = 0;
             return None;
@@ -2534,7 +2638,7 @@ impl FastPageArray {
             .chain(pages.occupied_from(0).take_while(|&idx| idx < start))
             .find_map(|idx| {
                 let entry = pages.get(idx)?;
-                if entry.is_dirty() || !entry.buf.returns_to_pool(pool) {
+                if entry.is_dirty() || !entry.returns_to_pool(pool) {
                     return None;
                 }
                 let raw = u32::try_from(idx + 1).expect("resident fast-array index fits u32");
@@ -2553,7 +2657,17 @@ impl FastPageArray {
             idx + 1
         };
         self.evictions = self.evictions.saturating_add(1);
-        Some((page_no, entry.buf))
+        Some((page_no, entry))
+    }
+
+    #[cfg(test)]
+    fn take_any_clean_from_pool(
+        &mut self,
+        pool: &PageBufPool,
+        eligible: impl Fn(PageNumber) -> bool,
+    ) -> Option<(PageNumber, PageBuf)> {
+        self.take_any_clean_entry_from_pool(pool, eligible)
+            .map(|(page_no, entry)| (page_no, entry.into_page_buf()))
     }
 
     /// Clear all pages.
@@ -2904,7 +3018,7 @@ pub mod fast_page_array_ab {
             for idx in (start..len).chain(0..start) {
                 let reclaimable = self.pages[idx]
                     .as_ref()
-                    .is_some_and(|entry| !entry.is_dirty() && entry.buf.returns_to_pool(pool));
+                    .is_some_and(|entry| !entry.is_dirty() && entry.returns_to_pool(pool));
                 if !reclaimable {
                     continue;
                 }
@@ -2923,7 +3037,7 @@ pub mod fast_page_array_ab {
                     .expect("resident fast-array index must fit in a page number");
                 let page_no = PageNumber::new(raw_page_no)
                     .expect("resident fast-array index must be a valid page number");
-                return Some((page_no, entry.buf));
+                return Some((page_no, entry.into_page_buf()));
             }
 
             None
@@ -3499,10 +3613,24 @@ impl FlatPageSlots {
         buf: PageBuf,
         dirty: bool,
     ) -> std::result::Result<bool, PageBuf> {
+        let entry = if dirty {
+            CachedPageEntry::new_dirty(buf)
+        } else {
+            CachedPageEntry::new(buf)
+        };
+        self.try_insert_entry(page_no, entry)
+            .map_err(CachedPageEntry::into_page_buf)
+    }
+
+    fn try_insert_entry(
+        &self,
+        page_no: PageNumber,
+        entry: CachedPageEntry,
+    ) -> std::result::Result<bool, CachedPageEntry> {
         let pgno = page_no.get();
         // u32::MAX is our tombstone sentinel — cannot store it.
         if pgno == SLOT_TOMBSTONE {
-            return Err(buf);
+            return Err(entry);
         }
         for _attempt in 0..MAX_PROBE_LENGTH {
             let start = self.hash_pgno(pgno);
@@ -3525,11 +3653,7 @@ impl FlatPageSlots {
                     if slot.pgno.load(Ordering::Acquire) != pgno {
                         continue;
                     }
-                    *data = Some(if dirty {
-                        CachedPageEntry::new_dirty(buf)
-                    } else {
-                        CachedPageEntry::new(buf)
-                    });
+                    *data = Some(entry);
                     return Ok(false);
                 }
 
@@ -3545,7 +3669,7 @@ impl FlatPageSlots {
             }
 
             let Some((avail_idx, expected)) = first_available else {
-                return Err(buf); // Probe chain exhausted with no available slot.
+                return Err(entry); // Probe chain exhausted with no available slot.
             };
 
             // Hold the payload lock before publishing pgno: readers that
@@ -3557,11 +3681,7 @@ impl FlatPageSlots {
                 .compare_exchange(expected, pgno, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                *data_guard = Some(if dirty {
-                    CachedPageEntry::new_dirty(buf)
-                } else {
-                    CachedPageEntry::new(buf)
-                });
+                *data_guard = Some(entry);
                 self.mark_occupied(avail_idx);
                 self.count.fetch_add(1, Ordering::Relaxed);
                 self.admits.fetch_add(1, Ordering::Relaxed);
@@ -3572,7 +3692,7 @@ impl FlatPageSlots {
             // instead of creating a stale duplicate in the overflow shard.
         }
 
-        Err(buf)
+        Err(entry)
     }
 
     /// Remove a specific page. Returns `true` if evicted.
@@ -3609,7 +3729,11 @@ impl FlatPageSlots {
     /// The payload lock spans the dirty check and the page-number CAS, so a
     /// concurrent mutable cache access cannot dirty the page between the
     /// eligibility decision and eviction.
-    fn take_if_clean_from_pool(&self, page_no: PageNumber, pool: &PageBufPool) -> Option<PageBuf> {
+    fn take_if_clean_from_pool(
+        &self,
+        page_no: PageNumber,
+        pool: &PageBufPool,
+    ) -> Option<CachedPageEntry> {
         let idx = self.find_slot(page_no)?;
         self.take_if_clean_in_slot(idx, page_no, pool)
     }
@@ -3621,7 +3745,7 @@ impl FlatPageSlots {
         idx: usize,
         page_no: PageNumber,
         pool: &PageBufPool,
-    ) -> Option<PageBuf> {
+    ) -> Option<CachedPageEntry> {
         if self
             .get_slot(idx)
             .is_some_and(|slot| slot.pgno.load(Ordering::Acquire) == page_no.get())
@@ -3637,13 +3761,13 @@ impl FlatPageSlots {
         idx: usize,
         page_no: PageNumber,
         pool: &PageBufPool,
-    ) -> Option<PageBuf> {
+    ) -> Option<CachedPageEntry> {
         let slot = self.get_slot(idx)?;
         let pgno = page_no.get();
         let mut data = slot.data.lock();
         let reclaimable = data
             .as_ref()
-            .is_some_and(|entry| !entry.is_dirty() && entry.buf.returns_to_pool(pool));
+            .is_some_and(|entry| !entry.is_dirty() && entry.returns_to_pool(pool));
         if slot.pgno.load(Ordering::Acquire) != pgno || !reclaimable {
             return None;
         }
@@ -3662,7 +3786,7 @@ impl FlatPageSlots {
         self.count.fetch_sub(1, Ordering::Relaxed);
         self.has_tombstones.store(true, Ordering::Release);
         self.evictions.fetch_add(1, Ordering::Relaxed);
-        Some(entry.buf)
+        Some(entry)
     }
 
     /// Remove an arbitrary page (for eviction) and return its page number.
@@ -3866,21 +3990,22 @@ impl PageCacheShard {
     }
 
     fn insert_with_dirty_state(&mut self, page_no: PageNumber, buf: PageBuf, dirty: bool) -> bool {
+        let entry = if dirty {
+            CachedPageEntry::new_dirty(buf)
+        } else {
+            CachedPageEntry::new(buf)
+        };
+        self.insert_entry(page_no, entry)
+    }
+
+    fn insert_entry(&mut self, page_no: PageNumber, new_entry: CachedPageEntry) -> bool {
         let admitted_new = match self.pages.entry(page_no) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.insert(if dirty {
-                    CachedPageEntry::new_dirty(buf)
-                } else {
-                    CachedPageEntry::new(buf)
-                });
+                entry.insert(new_entry);
                 false
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(if dirty {
-                    CachedPageEntry::new_dirty(buf)
-                } else {
-                    CachedPageEntry::new(buf)
-                });
+                entry.insert(new_entry);
                 true
             }
         };
@@ -3915,16 +4040,16 @@ impl PageCacheShard {
     /// shard-to-flat lock order in `ShardedPageCache::insert_tiered`. A
     /// duplicate therefore remains fail-closed instead of exposing a stale
     /// overflow image.
-    fn take_any_clean_from_pool(
+    fn take_any_clean_entry_from_pool(
         &mut self,
         pool: &PageBufPool,
         flat_slots: &FlatPageSlots,
         eligible: impl Fn(PageNumber) -> bool,
-    ) -> Option<(PageNumber, PageBuf)> {
+    ) -> Option<(PageNumber, CachedPageEntry)> {
         let page_no = self.pages.iter().find_map(|(&page_no, entry)| {
             (eligible(page_no)
                 && !entry.is_dirty()
-                && entry.buf.returns_to_pool(pool)
+                && entry.returns_to_pool(pool)
                 && !flat_slots.contains_stable(page_no))
             .then_some(page_no)
         })?;
@@ -3933,7 +4058,7 @@ impl PageCacheShard {
             .remove(&page_no)
             .expect("reclaimable overflow entry must still be present");
         self.evictions = self.evictions.saturating_add(1);
-        Some((page_no, entry.buf))
+        Some((page_no, entry))
     }
 
     /// Clear all pages from this shard.
@@ -4498,7 +4623,7 @@ impl ShardedPageCache {
             // that observe one page over budget should evict only one page.
             let flights = self.in_flight_reads.lock();
             if self.budget_resident_pages() <= self.cache_page_budget()
-                || self.take_clean_buffer_outside_flights(&flights).is_none()
+                || self.take_clean_entry_outside_flights(&flights).is_none()
             {
                 break;
             }
@@ -4770,7 +4895,7 @@ impl ShardedPageCache {
     /// stale miss-fill when the page reappeared.
     ///
     /// Returns `true` if the miss-fill was admitted.
-    fn insert_tiered_if_absent(&self, page_no: PageNumber, buf: PageBuf) -> bool {
+    fn insert_tiered_if_absent_entry(&self, page_no: PageNumber, entry: CachedPageEntry) -> bool {
         if self.use_fast_path.load(Ordering::Acquire)
             && let Some(ref fast) = self.fast_array
         {
@@ -4782,7 +4907,7 @@ impl ShardedPageCache {
             if fast.contains(page_no) {
                 return false;
             }
-            let admitted = fast.insert(page_no, buf);
+            let admitted = fast.insert_entry(page_no, entry);
             // Observe residency under the same lock the admission took, which
             // is what makes the fast-path peak a true maximum rather than a
             // sample taken between admissions.
@@ -4798,13 +4923,13 @@ impl ShardedPageCache {
             // A newer resident image won the race; the stale miss-fill loses.
             return false;
         }
-        match self.flat_slots.try_insert(page_no, buf) {
+        match self.flat_slots.try_insert_entry(page_no, entry) {
             Ok(is_new) => {
                 let duplicate_removed = shard.remove(page_no);
                 is_new && !duplicate_removed
             }
-            Err(buf) => {
-                let admitted = shard.insert_with_dirty_state(page_no, buf, false);
+            Err(entry) => {
+                let admitted = shard.insert_entry(page_no, entry);
                 self.shards_dirty.store(true, Ordering::Release);
                 admitted
             }
@@ -5112,7 +5237,7 @@ impl ShardedPageCache {
                     self.flat_slots.misses.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(page = page_no.get(), "page-cache read dispatch");
                     let page_size = self.page_size();
-                    let mut buf = self.pool.acquire()?;
+                    let mut buf = self.pool.acquire_for_read()?;
                     let offset = page_offset(page_no, page_size);
                     let bytes_read = file.read_page_bytes(cx, buf.as_mut_slice(), offset).await?;
                     if bytes_read < page_size.as_usize() {
@@ -5125,15 +5250,22 @@ impl ShardedPageCache {
                         });
                     }
 
-                    if self.insert_tiered_if_absent(page_no, buf) {
+                    let (shared, permit) = buf.into_shared_with_permit();
+                    if self.insert_tiered_if_absent_entry(
+                        page_no,
+                        CachedPageEntry::new_shared(Arc::clone(&shared), permit),
+                    ) {
                         self.note_page_access_without_metrics(page_no);
                         self.record_eviction_admit(page_no);
+                        let result = callback.take().expect("page callback used once")(&shared);
+                        leader.finish();
+                        return Ok(result);
                     }
                     tracing::debug!(page = page_no.get(), "page-cache read complete");
 
                     // The VFS image can become stale while the async read is
                     // in flight. If a writer installed a newer resident page,
-                    // `insert_tiered_if_absent` deliberately rejected this
+                    // `insert_tiered_if_absent_entry` deliberately rejected this
                     // miss-fill. Resolve the callback from the authoritative
                     // cache image after that race, never from the unadmitted
                     // buffer that just came back from storage.
@@ -5142,6 +5274,68 @@ impl ShardedPageCache {
                     }) {
                         leader.finish();
                         return Ok(result);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read a page from a VFS file (or [`PageFileRead`]) into the cache and
+    /// return its shared immutable `Arc<[u8]>` directly without copying into a
+    /// `Vec<u8>` or allocating a second `Arc<[u8]>` (GH #525).
+    pub async fn read_page_shared(
+        &self,
+        cx: &Cx,
+        file: &impl PageFileRead,
+        page_no: PageNumber,
+    ) -> Result<Arc<[u8]>> {
+        loop {
+            if let Some(shared) = self.get_shared_bytes(page_no) {
+                return Ok(shared);
+            }
+
+            match self.claim_in_flight_read(page_no) {
+                InFlightReadRole::Follower(flight) => {
+                    tracing::debug!(page = page_no.get(), "page-cache read coalesced");
+                    flight.wait().await;
+                }
+                InFlightReadRole::Leader(mut leader) => {
+                    if let Some(shared) = self.get_shared_bytes(page_no) {
+                        leader.finish();
+                        return Ok(shared);
+                    }
+
+                    self.flat_slots.misses.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(page = page_no.get(), "page-cache read dispatch");
+                    let page_size = self.page_size();
+                    let mut buf = self.pool.acquire_for_read()?;
+                    let offset = page_offset(page_no, page_size);
+                    let bytes_read = file.read_page_bytes(cx, buf.as_mut_slice(), offset).await?;
+                    if bytes_read < page_size.as_usize() {
+                        return Err(FrankenError::DatabaseCorrupt {
+                            detail: format!(
+                                "short read fetching page {page}: got {bytes_read} of {page_size}",
+                                page = page_no.get(),
+                                page_size = page_size.as_usize()
+                            ),
+                        });
+                    }
+
+                    let (shared, permit) = buf.into_shared_with_permit();
+                    if self.insert_tiered_if_absent_entry(
+                        page_no,
+                        CachedPageEntry::new_shared(Arc::clone(&shared), permit),
+                    ) {
+                        self.note_page_access_without_metrics(page_no);
+                        self.record_eviction_admit(page_no);
+                        leader.finish();
+                        return Ok(shared);
+                    }
+                    tracing::debug!(page = page_no.get(), "page-cache read complete");
+
+                    if let Some(authoritative) = self.get_shared_bytes(page_no) {
+                        leader.finish();
+                        return Ok(authoritative);
                     }
                 }
             }
@@ -5307,11 +5501,11 @@ impl ShardedPageCache {
     ///
     /// `seen_in_flat_slot` is the flat slot an eviction walk read `page_no`
     /// from; the flat tier then checks that slot before probing for the page.
-    fn take_clean_buffer_at(
+    fn take_clean_entry_at(
         &self,
         page_no: PageNumber,
         seen_in_flat_slot: Option<usize>,
-    ) -> Option<PageBuf> {
+    ) -> Option<CachedPageEntry> {
         if self.use_fast_path.load(Ordering::Relaxed)
             && let Some(ref fast) = self.fast_array
         {
@@ -5320,12 +5514,12 @@ impl ShardedPageCache {
             let clean = fast
                 .pages
                 .get(idx)
-                .is_some_and(|entry| !entry.is_dirty() && entry.buf.returns_to_pool(&self.pool));
+                .is_some_and(|entry| !entry.is_dirty() && entry.returns_to_pool(&self.pool));
             let entry = clean.then(|| fast.take(page_no)).flatten();
             drop(fast);
             if let Some(entry) = entry {
                 self.forget_eviction_page(page_no);
-                return Some(entry.buf);
+                return Some(entry);
             }
             return None;
         }
@@ -5342,7 +5536,7 @@ impl ShardedPageCache {
                 }
 
                 let clean = shard.pages.get(&page_no).is_some_and(|entry| {
-                    !entry.is_dirty() && entry.buf.returns_to_pool(&self.pool)
+                    !entry.is_dirty() && entry.returns_to_pool(&self.pool)
                 });
                 if !clean {
                     return None;
@@ -5354,7 +5548,7 @@ impl ShardedPageCache {
                 shard.evictions = shard.evictions.saturating_add(1);
                 drop(shard);
                 self.forget_eviction_page(page_no);
-                return Some(entry.buf);
+                return Some(entry);
             }
         }
 
@@ -5364,19 +5558,38 @@ impl ShardedPageCache {
                 .take_if_clean_seen_in_slot(idx, page_no, &self.pool),
             None => self.flat_slots.take_if_clean_from_pool(page_no, &self.pool),
         };
-        if let Some(buffer) = taken {
+        if let Some(entry) = taken {
             self.forget_eviction_page(page_no);
-            return Some(buffer);
+            return Some(entry);
         }
         None
     }
 
-    /// Walk the flat tier's occupied slots from its persistent eviction
-    /// cursor and atomically reclaim the first eligible buffer.
+    #[cfg(any(test, feature = "bench-internals"))]
+    fn take_clean_buffer_at(
+        &self,
+        page_no: PageNumber,
+        seen_in_flat_slot: Option<usize>,
+    ) -> Option<PageBuf> {
+        self.take_clean_entry_at(page_no, seen_in_flat_slot)
+            .map(CachedPageEntry::into_page_buf)
+    }
+
+    #[cfg(test)]
     fn take_clean_buffer_from_flat_slots(
         &self,
         eligible: impl Fn(PageNumber) -> bool,
     ) -> Option<(PageNumber, PageBuf)> {
+        self.take_clean_entry_from_flat_slots(eligible)
+            .map(|(page_no, entry)| (page_no, entry.into_page_buf()))
+    }
+
+    /// Walk the flat tier's occupied slots from its persistent eviction
+    /// cursor and atomically reclaim the first eligible clean entry.
+    fn take_clean_entry_from_flat_slots(
+        &self,
+        eligible: impl Fn(PageNumber) -> bool,
+    ) -> Option<(PageNumber, CachedPageEntry)> {
         let start = self
             .flat_slots
             .eviction_cursor
@@ -5386,7 +5599,7 @@ impl ShardedPageCache {
                 if !eligible(page_no) {
                     return None;
                 }
-                let buffer = self.take_clean_buffer_at(page_no, Some(idx))?;
+                let entry = self.take_clean_entry_at(page_no, Some(idx))?;
                 self.flat_slots
                     .eviction_cursor
                     .store(idx.wrapping_add(1), Ordering::Relaxed);
@@ -5399,16 +5612,16 @@ impl ShardedPageCache {
                 if let Some(next) = self.flat_slots.next_occupied_after(idx) {
                     self.flat_slots.prefetch_slot_lines(next);
                 }
-                Some((page_no, buffer))
+                Some((page_no, entry))
             })
     }
 
     /// Probe overflow shards in round-robin order and reclaim the first
-    /// eligible clean buffer without allocating a cache-wide snapshot.
-    fn take_clean_buffer_from_overflow(
+    /// eligible clean entry without allocating a cache-wide snapshot.
+    fn take_clean_entry_from_overflow(
         &self,
         eligible: impl Fn(PageNumber) -> bool,
-    ) -> Option<(PageNumber, PageBuf)> {
+    ) -> Option<(PageNumber, CachedPageEntry)> {
         let start = self
             .overflow_clean_probe_cursor
             .fetch_add(1, Ordering::Relaxed)
@@ -5416,14 +5629,48 @@ impl ShardedPageCache {
         for offset in 0..self.shards.len() {
             let idx = start.wrapping_add(offset) & self.shard_mask;
             let mut shard = self.shards[idx].lock();
-            let reclaimed = shard.take_any_clean_from_pool(&self.pool, &self.flat_slots, &eligible);
+            let reclaimed =
+                shard.take_any_clean_entry_from_pool(&self.pool, &self.flat_slots, &eligible);
             drop(shard);
-            if let Some((page_no, buffer)) = reclaimed {
+            if let Some((page_no, entry)) = reclaimed {
                 self.forget_eviction_page(page_no);
-                return Some((page_no, buffer));
+                return Some((page_no, entry));
             }
         }
         None
+    }
+
+    fn take_clean_entry_outside_flights(
+        &self,
+        flights: &InFlightReads,
+    ) -> Option<(PageNumber, CachedPageEntry)> {
+        if flights.is_empty() {
+            self.take_clean_entry_if(|_| true)
+        } else {
+            self.take_clean_entry_if(|page_no| !flights.contains_key(&page_no))
+        }
+    }
+
+    fn take_clean_entry_if(
+        &self,
+        eligible: impl Fn(PageNumber) -> bool,
+    ) -> Option<(PageNumber, CachedPageEntry)> {
+        if self.use_fast_path.load(Ordering::Relaxed)
+            && let Some(ref fast) = self.fast_array
+        {
+            let reclaimed = fast
+                .lock()
+                .take_any_clean_entry_from_pool(&self.pool, &eligible);
+            if let Some((page_no, entry)) = reclaimed {
+                self.remove_overflow_duplicate(page_no);
+                self.forget_eviction_page(page_no);
+                return Some((page_no, entry));
+            }
+            return None;
+        }
+
+        self.take_clean_entry_from_flat_slots(&eligible)
+            .or_else(|| self.take_clean_entry_from_overflow(eligible))
     }
 
     /// Atomically remove and return one clean buffer from this cache's pool.
@@ -5453,31 +5700,8 @@ impl ShardedPageCache {
         &self,
         flights: &InFlightReads,
     ) -> Option<(PageNumber, PageBuf)> {
-        if flights.is_empty() {
-            self.take_clean_buffer_if(|_| true)
-        } else {
-            self.take_clean_buffer_if(|page_no| !flights.contains_key(&page_no))
-        }
-    }
-
-    fn take_clean_buffer_if(
-        &self,
-        eligible: impl Fn(PageNumber) -> bool,
-    ) -> Option<(PageNumber, PageBuf)> {
-        if self.use_fast_path.load(Ordering::Relaxed)
-            && let Some(ref fast) = self.fast_array
-        {
-            let reclaimed = fast.lock().take_any_clean_from_pool(&self.pool, &eligible);
-            if let Some((page_no, buffer)) = reclaimed {
-                self.remove_overflow_duplicate(page_no);
-                self.forget_eviction_page(page_no);
-                return Some((page_no, buffer));
-            }
-            return None;
-        }
-
-        self.take_clean_buffer_from_flat_slots(&eligible)
-            .or_else(|| self.take_clean_buffer_from_overflow(eligible))
+        self.take_clean_entry_outside_flights(flights)
+            .map(|(page_no, entry)| (page_no, entry.into_page_buf()))
     }
 
     pub(crate) fn take_clean_buffer(&self) -> Option<PageBuf> {
@@ -6222,7 +6446,7 @@ fn percent_ratio_u64(numerator: usize, denominator: usize) -> u64 {
 ///
 /// Pages are 1-indexed, so page 1 starts at offset 0.
 #[inline]
-fn page_offset(page_no: PageNumber, page_size: PageSize) -> u64 {
+pub(crate) fn page_offset(page_no: PageNumber, page_size: PageSize) -> u64 {
     u64::from(page_no.get() - 1) * u64::from(page_size.get())
 }
 

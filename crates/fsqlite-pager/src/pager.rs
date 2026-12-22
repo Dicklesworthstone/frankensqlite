@@ -13501,7 +13501,7 @@ impl<F: VfsFile> PagerInner<F> {
 
     async fn read_page_copy_uncached(&self, cx: &Cx, page_no: PageNumber) -> Result<Vec<u8>> {
         let page_size = self.page_size.as_usize();
-        let mut out = vec![0_u8; page_size];
+        let mut out = fsqlite_types::take_page_image_buf(page_size);
         let db_file = shared_db_file_read(&self.db_file, cx).await?;
         let bytes_read =
             cipher_read_page(cx, &*db_file, &self.page_cipher, page_no.get(), &mut out).await?;
@@ -13514,6 +13514,163 @@ impl<F: VfsFile> PagerInner<F> {
             });
         }
         Ok(out)
+    }
+
+    /// Read a plaintext or encrypted page outside WAL without admitting it into
+    /// [`ShardedPageCache`] (GH #525 streaming scan bypass once the transaction
+    /// read cache has already consumed the connection's `cache_size` budget).
+    async fn read_page_copy_outside_wal_uncached(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        db_reader: Option<&SnapshotDbFileReader>,
+    ) -> Result<Vec<u8>> {
+        if page_no.get() > self.db_size {
+            return Ok(fsqlite_types::take_page_image_buf(self.page_size.as_usize()));
+        }
+
+        if page_no == PageNumber::ONE
+            && self.serves_zero_length_main_file(self.committed_db_file_size_bytes)
+        {
+            return zero_length_main_file_page_one(self.page_size);
+        }
+
+        if !self.page_cipher.is_enabled()
+            && let Some(db_reader) = db_reader
+        {
+            let page_size = self.page_size.as_usize();
+            let mut out = fsqlite_types::take_page_image_buf(page_size);
+            let offset = crate::page_cache::page_offset(page_no, self.page_size);
+            let bytes_read =
+                crate::page_cache::PageFileRead::read_page_bytes(db_reader, cx, &mut out, offset)
+                    .await?;
+            if bytes_read < page_size {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "short read fetching page {page}: got {bytes_read} of {page_size}",
+                        page = page_no.get()
+                    ),
+                });
+            }
+            return Ok(out);
+        }
+
+        self.read_page_copy_uncached(cx, page_no).await
+    }
+
+    /// Read a page through WAL (if present) → cache → disk, returning a
+    /// `PageData` that directly shares [`ShardedPageCache`]'s `Arc<[u8]>` on
+    /// plaintext disk reads instead of copying through `Vec<u8>` + a second
+    /// `Arc<[u8]>` (GH #525).
+    async fn read_page_data(
+        &self,
+        cx: &Cx,
+        cache: &ShardedPageCache,
+        wal_backend: &SharedWalBackend,
+        page_no: PageNumber,
+        bypass_cache_admit: bool,
+    ) -> Result<PageData> {
+        if self.journal_mode == JournalMode::Wal
+            && let Some(data) = read_page_from_wal_backend(wal_backend, cx, page_no).await?
+        {
+            cache.record_external_read();
+            return Ok(PageData::from_fetch_copy(data));
+        }
+
+        if page_no.get() <= self.db_size
+            && !(page_no == PageNumber::ONE
+                && self.serves_zero_length_main_file(self.committed_db_file_size_bytes))
+            && !self.page_cipher.is_enabled()
+            && let Some(shared) = cache.get_shared_bytes(page_no)
+        {
+            return Ok(PageData::from_shared(shared));
+        }
+
+        self.read_page_data_outside_wal_after_cache_miss(
+            cx,
+            cache,
+            page_no,
+            None,
+            bypass_cache_admit,
+        )
+        .await
+    }
+
+    /// Disk-read tail of [`Self::read_page_data`] after a cache miss (GH #525).
+    ///
+    /// When `bypass_cache_admit` is `false`, caches the page as a compact
+    /// `Arc<[u8]>` in `ShardedPageCache` and returns `PageData::from_shared`
+    /// pointing to that exact same `Arc<[u8]>` (zero copy into `txn_read_cache`).
+    /// When `bypass_cache_admit` is `true` (the transaction has already filled
+    /// its `cache_size` read-cache budget), reads directly into a recycled
+    /// thread-local buffer without evicting the pinned cache working set.
+    async fn read_page_data_outside_wal_after_cache_miss(
+        &self,
+        cx: &Cx,
+        cache: &ShardedPageCache,
+        page_no: PageNumber,
+        db_reader: Option<&SnapshotDbFileReader>,
+        bypass_cache_admit: bool,
+    ) -> Result<PageData> {
+        if page_no.get() > self.db_size {
+            return Ok(PageData::from_fetch_copy(
+                fsqlite_types::take_page_image_buf(self.page_size.as_usize()),
+            ));
+        }
+
+        if page_no == PageNumber::ONE
+            && self.serves_zero_length_main_file(self.committed_db_file_size_bytes)
+        {
+            return Ok(PageData::from_fetch_copy(zero_length_main_file_page_one(
+                self.page_size,
+            )?));
+        }
+
+        if self.page_cipher.is_enabled() {
+            return self
+                .read_page_copy_uncached(cx, page_no)
+                .await
+                .map(PageData::from_fetch_copy);
+        }
+
+        if bypass_cache_admit {
+            cache.record_external_read();
+            return self
+                .read_page_copy_outside_wal_uncached(cx, page_no, db_reader)
+                .await
+                .map(PageData::from_fetch_copy);
+        }
+
+        let first_read = if let Some(db_reader) = db_reader {
+            cache.read_page_shared(cx, db_reader, page_no).await
+        } else {
+            let db_file = async_rwlock_read_for_page(&self.db_file, cx, "database-file").await?;
+            cache.read_page_shared(cx, &*db_file, page_no).await
+        };
+        match first_read {
+            Ok(shared) => Ok(PageData::from_shared(shared)),
+            Err(FrankenError::OutOfMemory) => {
+                if cache.evict_clean_any() {
+                    let retry = {
+                        let db_file = shared_db_file_read(&self.db_file, cx).await?;
+                        cache.read_page_shared(cx, &*db_file, page_no).await
+                    };
+                    match retry {
+                        Ok(shared) => Ok(PageData::from_shared(shared)),
+                        Err(FrankenError::OutOfMemory) => self
+                            .read_page_copy_uncached(cx, page_no)
+                            .await
+                            .map(PageData::from_fetch_copy),
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    self.read_page_copy_uncached(cx, page_no)
+                        .await
+                        .map(PageData::from_fetch_copy)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Read a page from the latest committed database state without consulting
@@ -39586,9 +39743,29 @@ where
         db_reader: &SnapshotDbFileReader,
         page_no: PageNumber,
     ) -> Option<PageData> {
-        let read = std::pin::pin!(self.cache.read_page_copy(cx, db_reader, page_no));
+        let bypass_cache_admit = self.txn_read_cache_page_budget > 0
+            && self.txn_read_cache.borrow().len() >= self.txn_read_cache_page_budget;
+        if bypass_cache_admit {
+            let page_size = self.cache.page_size();
+            let mut out = fsqlite_types::take_page_image_buf(page_size.as_usize());
+            let offset = crate::page_cache::page_offset(page_no, page_size);
+            let poll_result = {
+                let read = std::pin::pin!(crate::page_cache::PageFileRead::read_page_bytes(
+                    db_reader, cx, &mut out, offset
+                ));
+                read.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            };
+            return match poll_result {
+                std::task::Poll::Ready(Ok(bytes_read)) if bytes_read >= page_size.as_usize() => {
+                    self.cache.record_external_read();
+                    Some(PageData::from_fetch_copy(out))
+                }
+                _ => None,
+            };
+        }
+        let read = std::pin::pin!(self.cache.read_page_shared(cx, db_reader, page_no));
         match read.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
-            std::task::Poll::Ready(Ok(image)) => Some(PageData::from_fetch_copy(image)),
+            std::task::Poll::Ready(Ok(shared)) => Some(PageData::from_shared(shared)),
             std::task::Poll::Ready(Err(_)) | std::task::Poll::Pending => None,
         }
     }
@@ -41051,7 +41228,9 @@ where
                 self.cache_transaction_read_page(page_no, &page);
                 return Ok(page);
             }
-            let data = if pinned_wal_miss {
+            let bypass_cache_admit = self.txn_read_cache_page_budget > 0
+                && self.txn_read_cache.borrow().len() >= self.txn_read_cache_page_budget;
+            let page = if pinned_wal_miss {
                 // bd-ci4kt lever C2: a page the pinned index lacks is read
                 // through the file's positional reader, without its lock.
                 let db_reader = if index_miss {
@@ -41060,21 +41239,25 @@ where
                     None
                 };
                 inner
-                    .read_page_copy_outside_wal_after_cache_miss(
+                    .read_page_data_outside_wal_after_cache_miss(
                         cx,
                         &self.cache,
                         page_no,
                         db_reader.as_ref(),
+                        bypass_cache_admit,
                     )
                     .await?
             } else {
                 inner
-                    .read_page_copy(cx, &self.cache, &self.wal_backend, page_no)
+                    .read_page_data(
+                        cx,
+                        &self.cache,
+                        &self.wal_backend,
+                        page_no,
+                        bypass_cache_admit,
+                    )
                     .await?
             };
-            // bd-w37wf: this image's buffer is the fetch's own copy, so its
-            // drop hands it back for the next fetch copy on this thread.
-            let page = PageData::from_fetch_copy(data);
             let publish_update = PublishedPagerUpdate {
                 visible_commit_seq: inner.commit_seq,
                 db_size: inner.db_size,
@@ -50586,6 +50769,120 @@ mod tests {
                 );
             }
             reader.commit(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn gh_525_read_cache_shares_arc_and_avoids_disjoint_cache_doubling() {
+        const PAGES: usize = 64;
+        const BUDGET: usize = 8;
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let (pager, _) = test_pager().await;
+            pager.bind_shared_connection_count(Arc::new(AtomicUsize::new(1)));
+            let mut seed = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            let mut pages = Vec::with_capacity(PAGES);
+            for index in 0..PAGES {
+                let marker = u8::try_from((index % 251) + 1).unwrap();
+                let page_no = seed.allocate_page(&cx).await.unwrap();
+                seed.write_page(&cx, page_no, &sample_page(marker))
+                    .await
+                    .unwrap();
+                pages.push((page_no, marker));
+            }
+            seed.commit(&cx).await.unwrap();
+            // Clear the cache and set a tight budget so every page read in the
+            // scan below comes through the miss path.
+            pager.cache.clear();
+            pager.set_cache_page_budget(BUDGET).unwrap();
+
+            let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            for &(page_no, marker) in &pages {
+                let data = reader.get_page(&cx, page_no).await.unwrap();
+                assert_eq!(data.as_bytes()[0], marker);
+            }
+
+            // 1. Both caches stay bounded to BUDGET and share the exact same
+            //    Arc<[u8]> backing pointers (zero duplicate page images!).
+            assert_eq!(reader.txn_read_cache.borrow().len(), BUDGET);
+            assert!(reader.txn_read_cache_incomplete.get());
+            assert!(
+                pager.cache.len() <= BUDGET,
+                "shared cache exceeded budget: {} > {BUDGET}",
+                pager.cache.len()
+            );
+            let mut shared_hits = 0usize;
+            for &(page_no, marker) in &pages[..BUDGET] {
+                let txn_page = reader
+                    .txn_read_cache
+                    .borrow()
+                    .get(&page_no)
+                    .cloned()
+                    .expect("first BUDGET pages must be retained in txn_read_cache");
+                assert_eq!(txn_page.as_bytes()[0], marker);
+                let cache_bytes = pager
+                    .cache
+                    .get_shared_bytes(page_no)
+                    .expect("pinned first BUDGET pages must remain resident in shared cache");
+                assert_eq!(
+                    txn_page.as_bytes().as_ptr(),
+                    cache_bytes.as_ptr(),
+                    "txn_read_cache and ShardedPageCache must share one Arc<[u8]> allocation"
+                );
+                shared_hits += 1;
+            }
+            assert_eq!(shared_hits, BUDGET);
+
+            // 2. Checked-out pool slots on the seeded pager match BUDGET (idle
+            //    buffers from the prior seed writer stay in `available`).
+            let checked_out = pager
+                .pool
+                .total_buffers()
+                .saturating_sub(pager.pool.available());
+            assert!(
+                checked_out <= BUDGET,
+                "checked-out pool slots exceeded budget: {checked_out} > {BUDGET}"
+            );
+            reader.commit(&cx).await.unwrap();
+
+            // 3. On a fresh pager reading the same file (matching a read-only
+            //    connection), scanning all 64 pages allocates at most BUDGET
+            //    pool slots and retains 0 idle aligned PageBuf bytes.
+            let (ro_pager, _) = {
+                let vfs = MemoryVfs::new();
+                let seed_pager =
+                    SimplePager::open(vfs.clone(), Path::new("/gh525_ro_compact.db"), PageSize::DEFAULT)
+                        .await
+                        .unwrap();
+                let mut w = seed_pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+                for index in 0..PAGES {
+                    let marker = u8::try_from((index % 251) + 1).unwrap();
+                    let pno = w.allocate_page(&cx).await.unwrap();
+                    w.write_page(&cx, pno, &sample_page(marker)).await.unwrap();
+                }
+                w.commit(&cx).await.unwrap();
+                let ro = SimplePager::open(vfs, Path::new("/gh525_ro_compact.db"), PageSize::DEFAULT)
+                    .await
+                    .unwrap();
+                (ro, ())
+            };
+            ro_pager.bind_shared_connection_count(Arc::new(AtomicUsize::new(1)));
+            ro_pager.set_cache_page_budget(BUDGET).unwrap();
+            let mut ro_txn = ro_pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            for raw_pno in 1..=u32::try_from(PAGES).unwrap() {
+                let pno = PageNumber::new(raw_pno).unwrap();
+                let _ = ro_txn.get_page(&cx, pno).await.unwrap();
+            }
+            assert_eq!(ro_txn.txn_read_cache.borrow().len(), BUDGET);
+            assert!(ro_pager.cache.len() <= BUDGET);
+            assert!(
+                ro_pager.pool.total_buffers() <= BUDGET,
+                "fresh reader pool slots exceeded budget: {} > {BUDGET}",
+                ro_pager.pool.total_buffers()
+            );
+            assert_eq!(ro_pager.pool.available(), 0);
+            assert_eq!(ro_pager.pool.retained_bytes(), 0);
+            ro_txn.commit(&cx).await.unwrap();
         });
     }
 

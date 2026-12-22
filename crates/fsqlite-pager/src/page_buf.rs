@@ -29,6 +29,10 @@ const GLOBAL_PAGE_BUF_RECYCLE_CAPACITY: usize = 256;
 /// Bound idle backing allocations independently of the active transaction cap.
 /// Includes alignment headroom and spare `Vec` capacity, not allocator metadata.
 const PAGE_BUF_POOL_MAX_IDLE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum scratch aligned I/O buffers kept per pool for compact clean cache
+/// admissions (`Arc<[u8]>` entries, GH #525). Bounded to <= 4 buffers so read
+/// pools do not retain megabytes of over-allocated alignment headroom.
+const PAGE_BUF_POOL_MAX_READ_SCRATCH: usize = 4;
 
 // ---------------------------------------------------------------------------
 // PageBuf
@@ -117,6 +121,96 @@ impl PageBuf {
     #[must_use]
     pub fn as_ptr(&self) -> *const u8 {
         self.as_slice().as_ptr()
+    }
+
+    /// Convert a read `PageBuf` into a compact shared `Arc<[u8]>` plus an
+    /// optional pool-slot permit (GH #525).
+    ///
+    /// Releases the over-allocated alignment-padded backing `Vec<u8>` back to
+    /// the pool's tiny read-scratch cache (up to 4 buffers) while keeping the
+    /// pool's `total_buffers` slot reserved until the returned permit drops.
+    pub(crate) fn into_shared_with_permit(mut self) -> (Arc<[u8]>, Option<PageBufSlotPermit>) {
+        let shared = Arc::<[u8]>::from(self.as_slice());
+        let backing = self.backing.take();
+        let pool = self.pool.take();
+        let page_size = self.page_size;
+        let offset = self.offset;
+        if let Some(pool) = pool {
+            if let Some(backing) = backing {
+                pool.recycle_read_scratch(backing, offset, page_size);
+            }
+            (
+                shared,
+                Some(PageBufSlotPermit {
+                    pool: Some(pool),
+                    page_size,
+                }),
+            )
+        } else {
+            (shared, None)
+        }
+    }
+}
+
+/// Slot reservation in a [`PageBufPool`] backing a compact clean cache image
+/// (`Arc<[u8]>`, GH #525).
+///
+/// Counts against `pool.total_buffers()` and `pool.capacity()` identically to a
+/// checked-out [`PageBuf`] without holding an over-allocated page-aligned
+/// `Vec<u8>` while resident in the read cache.
+pub(crate) struct PageBufSlotPermit {
+    pool: Option<Arc<PageBufPoolInner>>,
+    page_size: usize,
+}
+
+impl PageBufSlotPermit {
+    #[inline]
+    #[must_use]
+    pub(crate) fn returns_to_pool(&self, pool: &PageBufPool) -> bool {
+        self.pool
+            .as_ref()
+            .is_some_and(|origin| Arc::ptr_eq(origin, &pool.inner))
+    }
+
+    /// Materialize a writable [`PageBuf`] carrying `bytes` while preserving
+    /// this permit's existing pool slot atomically (no drop/reacquire race).
+    pub(crate) fn into_page_buf_with_bytes(mut self, bytes: &[u8]) -> PageBuf {
+        let page_size = self.page_size;
+        let pool = self.pool.take();
+        let (mut backing, offset) = pool
+            .as_ref()
+            .and_then(|p| p.take_read_scratch(page_size))
+            .or_else(|| take_global_page_buf(page_size))
+            .unwrap_or_else(|| allocate_aligned(page_size));
+        let copy_len = page_size.min(bytes.len());
+        backing[offset..offset + copy_len].copy_from_slice(&bytes[..copy_len]);
+        if copy_len < page_size {
+            backing[offset + copy_len..offset + page_size].fill(0);
+        }
+        PageBuf {
+            backing: Some(backing),
+            offset,
+            page_size,
+            pool,
+        }
+    }
+}
+
+impl Drop for PageBufSlotPermit {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let previous = pool.total_buffers.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(previous > 0, "slot permit must own an allocated slot");
+        }
+    }
+}
+
+impl fmt::Debug for PageBufSlotPermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageBufSlotPermit")
+            .field("page_size", &self.page_size)
+            .field("pooled", &self.pool.is_some())
+            .finish()
     }
 }
 
@@ -212,6 +306,10 @@ fn allocate_aligned(page_size: usize) -> (Vec<u8>, usize) {
 struct PageBufPoolInner {
     page_size: AtomicUsize,
     free: Mutex<IdlePageBufs>,
+    /// Tiny scratch recycler (<= `PAGE_BUF_POOL_MAX_READ_SCRATCH`) used by
+    /// `acquire_for_read` / `into_shared_with_permit` so clean read misses do
+    /// not allocate a fresh aligned `Vec<u8>` per page or hoard 8 MiB idle.
+    read_scratch: Mutex<Vec<(Vec<u8>, usize)>>,
     max_buffers: usize,
     total_buffers: AtomicUsize,
     acquire_hits: AtomicUsize,
@@ -263,6 +361,35 @@ fn recycle_global_page_buf(page_size: usize, backing: Vec<u8>, offset: usize) {
 }
 
 impl PageBufPoolInner {
+    fn take_read_scratch(&self, page_size: usize) -> Option<(Vec<u8>, usize)> {
+        if self.page_size.load(Ordering::Acquire) != page_size {
+            return None;
+        }
+        let mut scratch = self.read_scratch.lock();
+        if self.page_size.load(Ordering::Acquire) != page_size {
+            scratch.clear();
+            return None;
+        }
+        let (backing, offset) = scratch.pop()?;
+        if offset.checked_add(page_size).is_some_and(|end| end <= backing.len()) {
+            Some((backing, offset))
+        } else {
+            None
+        }
+    }
+
+    fn recycle_read_scratch(&self, backing: Vec<u8>, offset: usize, buf_page_size: usize) {
+        if self.page_size.load(Ordering::Acquire) != buf_page_size {
+            return;
+        }
+        let mut scratch = self.read_scratch.lock();
+        if self.page_size.load(Ordering::Acquire) == buf_page_size
+            && scratch.len() < PAGE_BUF_POOL_MAX_READ_SCRATCH
+        {
+            scratch.push((backing, offset));
+        }
+    }
+
     /// Retain only a bounded idle working set after a large transaction.
     fn return_buf(&self, backing: Vec<u8>, offset: usize, buf_page_size: usize) {
         let mut free = self.free.lock();
@@ -355,6 +482,7 @@ impl PageBufPool {
                     buffers: Vec::with_capacity(free_list_capacity),
                     retained_bytes: 0,
                 }),
+                read_scratch: Mutex::new(Vec::with_capacity(PAGE_BUF_POOL_MAX_READ_SCRATCH)),
                 max_buffers,
                 total_buffers: AtomicUsize::new(0),
                 acquire_hits: AtomicUsize::new(0),
@@ -376,6 +504,7 @@ impl PageBufPool {
         if old_size == new_size {
             return;
         }
+        self.inner.read_scratch.lock().clear();
         while let Some((backing, offset)) = free.buffers.pop() {
             free.retained_bytes -= backing.capacity();
             let previous = self.inner.total_buffers.fetch_sub(1, Ordering::AcqRel);
@@ -431,6 +560,65 @@ impl PageBufPool {
         FSQLITE_PAGE_BUFFER_POOL_MISSES_TOTAL.fetch_add(1, Ordering::Relaxed);
         let (backing, offset) =
             take_global_page_buf(page_size).unwrap_or_else(|| allocate_aligned(page_size));
+        Ok(PageBuf {
+            backing: Some(backing),
+            offset,
+            page_size,
+            pool: Some(Arc::clone(&self.inner)),
+        })
+    }
+
+    /// Acquire a page-aligned scratch buffer for a cache-miss VFS read that
+    /// will immediately convert into a compact `Arc<[u8]>` + [`PageBufSlotPermit`]
+    /// via [`PageBuf::into_shared_with_permit`] (GH #525).
+    ///
+    /// Honors the same `max_buffers` / `total_buffers` capacity bound and hit/miss
+    /// metrics as [`Self::acquire`], while reusing the pool's tiny `read_scratch`
+    /// cache before allocating a new alignment-padded `Vec<u8>`.
+    pub(crate) fn acquire_for_read(&self) -> Result<PageBuf> {
+        let (page_size, recycled) = {
+            let mut free = self.inner.free.lock();
+            let page_size = self.inner.page_size.load(Ordering::Acquire);
+            let recycled = free.buffers.pop();
+            if let Some((backing, _)) = &recycled {
+                free.retained_bytes -= backing.capacity();
+            }
+            (page_size, recycled)
+        };
+
+        if let Some((backing, offset)) = recycled {
+            self.inner.acquire_hits.fetch_add(1, Ordering::Relaxed);
+            FSQLITE_PAGE_BUFFER_POOL_HITS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return Ok(PageBuf {
+                backing: Some(backing),
+                offset,
+                page_size,
+                pool: Some(Arc::clone(&self.inner)),
+            });
+        }
+
+        loop {
+            let current = self.inner.total_buffers.load(Ordering::Acquire);
+            if current >= self.inner.max_buffers {
+                return Err(FrankenError::OutOfMemory);
+            }
+            if self
+                .inner
+                .total_buffers
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+
+        self.inner.acquire_misses.fetch_add(1, Ordering::Relaxed);
+        FSQLITE_PAGE_BUFFER_POOL_MISSES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let (backing, offset) = self
+            .inner
+            .take_read_scratch(page_size)
+            .or_else(|| take_global_page_buf(page_size))
+            .unwrap_or_else(|| allocate_aligned(page_size));
         Ok(PageBuf {
             backing: Some(backing),
             offset,
