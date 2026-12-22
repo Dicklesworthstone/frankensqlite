@@ -104,7 +104,7 @@ Compatibility with existing SQLite databases is a core goal of the current runti
 
 ### 5. Serializable Snapshot Isolation (SSI) by Default
 
-`BEGIN CONCURRENT` targets SERIALIZABLE isolation rather than merely Snapshot Isolation. The conservative Cahill/Fekete rule applied at page granularity ("Page-SSI") rejects a transaction that would become a dangerous rw-antidependency pivot. PostgreSQL's SSI results are useful prior art, but they do not establish FrankenSQLite's overhead; that cost remains part of this project's release benchmark matrix. `PRAGMA fsqlite.serializable = OFF` explicitly downgrades to plain SI for benchmarking or applications that tolerate write skew: the setting is snapped at `BEGIN CONCURRENT` and routes that transaction's commit through first-committer-wins validation only, skipping SSI edge validation (GH#390). When two writers touch the same page, FCW detects base drift and the current live path makes the loser retry with `SQLITE_BUSY_SNAPSHOT`; the safe merge ladder remains dormant. Page-lock acquisition waits up to the connection's busy budget for the holder to finish; waiters publish wait-for edges, and a detected cycle fails its youngest member with `SQLITE_BUSY` (see Deadlock Handling below).
+`BEGIN CONCURRENT` targets SERIALIZABLE isolation rather than merely Snapshot Isolation. The conservative Cahill/Fekete rule applied at page granularity ("Page-SSI") rejects a transaction that would become a dangerous rw-antidependency pivot. PostgreSQL's SSI results are useful prior art, but they do not establish FrankenSQLite's overhead; that cost remains part of this project's release benchmark matrix. `PRAGMA fsqlite.serializable = OFF` explicitly downgrades to plain SI for benchmarking or applications that tolerate write skew: the setting is snapped at `BEGIN CONCURRENT` and routes that transaction's commit through first-committer-wins validation only, skipping SSI edge validation (GH#390). When two writers touch the same page, FCW detects base drift: the loser's commit merges the two versions when their changes fall on different rows of an ordinary table leaf page (see Safe Write Merging below), and otherwise fails with `SQLITE_BUSY_SNAPSHOT` for a retry. Page-lock acquisition waits up to the connection's busy budget for the holder to finish; waiters publish wait-for edges, and a detected cycle fails its youngest member with `SQLITE_BUSY` (see Deadlock Handling below).
 
 **Keep transactions that depend on SSI in one process.** In v0.6.0 three
 CLI processes could all commit a cycle with `fsqlite.serializable = ON`.
@@ -600,30 +600,30 @@ enum IntentOp {
 
 ### Safe Write Merging and Intent Logs
 
-> **Status:** this section is design plus dormant implementation — see
-> "Current Implementation Status" above. Today's live commit path aborts and
-> retries every same-page conflict; the ladder is not yet wired in.
+> **Status:** structured page merging is live and on by default for ordinary
+> table leaf pages. Intent-log replay is implemented but not connected to the
+> commit path — see "Current Implementation Status" above.
 
-Standard page-level MVCC produces false conflicts when two transactions modify different rows that happen to live on the same B-tree leaf page. The dormant safe write-merge ladder (§5.10 in the spec) is designed to reduce aborts from commuting same-page conflicts without introducing row-level MVCC metadata.
+Standard page-level MVCC produces false conflicts when two transactions modify different rows that happen to live on the same B-tree leaf page. The safe write-merge ladder (§5.10 in the spec) reduces aborts from such commuting conflicts without introducing row-level MVCC metadata.
 
-The dormant design would record a semantic intent log (`Vec<IntentOp>`) for
-each writing transaction. If a transaction reached commit after its base page
-changed, a **deterministic rebase** would replay that log against the current
-committed state:
+When a `BEGIN CONCURRENT` transaction reaches commit after another transaction
+committed a page it also wrote:
 
-1. **Detect base drift:** the page's latest committed version differs from what the transaction read.
-2. **Attempt rebase:** replay the intent log against the current snapshot.
-3. **Replay succeeds** (B-tree invariants hold, no constraint violations) → commit with rebased deltas.
-4. **Replay fails** (true conflict or constraint violation) → abort/retry.
+1. **Detect base drift:** the page's latest committed version differs from the one in the transaction's snapshot.
+2. **Merge by cell:** if both changed different rows of the same table leaf page, build the page that holds both changes.
+3. **Validate:** full SSI validation still runs, and the merged page is written only if the committed version is still the one it was merged with.
+4. **Otherwise refuse** with `SQLITE_BUSY_SNAPSHOT`: the same row, an index or interior page, a page split, a changed overflow cell, a merged page that no longer fits, or a schema change.
 
-The proposed strict safety ladder would govern merge-strategy selection at
-commit time:
+Index pages are not merged, so two writers whose rows share an index leaf still
+conflict on it even when their table rows merge.
 
-| Priority | Strategy | When Used |
-|----------|----------|-----------|
-| 1 | Deterministic rebase replay | Intent logs commute at B-tree level (preferred) |
-| 2 | Structured page patch merge | Cell-disjoint modifications on same page |
-| 3 | Abort/retry | True conflict; no safe merge possible |
+The full ladder, with its first rung still to be connected:
+
+| Priority | Strategy | When Used | Status |
+|----------|----------|-----------|--------|
+| 1 | Deterministic rebase replay | Intent logs commute at B-tree level | Implemented, not connected |
+| 2 | Structured page patch merge | Cell-disjoint modifications on the same table leaf | Live by default |
+| 3 | Abort/retry | True conflict; no safe merge possible | Live |
 
 The accepted policy values are `PRAGMA fsqlite.write_merge = OFF | SAFE | LAB_UNSAFE`
 (with `PRAGMA fsqlite.write_merge_max_intents` and `PRAGMA fsqlite.write_merge_stats`
@@ -1248,7 +1248,8 @@ pager write (`txn.commit`), and `CommitIndex` publication
 race in which a peer could claim an EOF page after its physical write but
 before its allocation became visible in the commit index. Statement execution
 and private page mutation can overlap before this coordinated commit section.
-The safe merge ladder is dormant.
+The safe merge ladder prepares its merged pages outside the guard and
+rechecks them under it.
 
 The region-owned `ensure_write_coordinator_service_started` task currently
 waits for a shutdown signal; its existence is lifecycle infrastructure, not a
@@ -2356,10 +2357,11 @@ the decoder alone.
 ### Safe Write Merge Ladder (Intent + Structured Patches)
 
 When two transactions modify the same physical page, strict page-level FCW
-aborts one on the current live path. The dormant design could sometimes do
-better: if the *intent* operations commute (for example, inserts into distinct
-keys), the loser could be rebased onto the latest committed snapshot and still
-produce a correct state.
+would abort one. The live commit path does better when their changes commute at
+the level of cells (for example, inserts of distinct keys into one table leaf):
+the second committer writes a page holding both changes. Replaying a
+transaction's *intent* operations on the latest snapshot would cover more
+shapes; that rung is implemented but not connected.
 
 While XOR-deltas compose linearly as byte vectors, **byte-disjointness is not a
 safe merge rule for SQLite structured pages** (B-tree pages, overflow pages,
@@ -2614,11 +2616,9 @@ commit_seq C_w and created versions {V_1, ..., V_k}:
 **Theorem 3: First-Committer-Wins**
 
 ```
-Claim: Under the live strict-FCW path, writers with conflicting page P changes
-cannot both commit from snapshots excluding the other's publication.
-The dormant SAFE-ladder design would permit
-both only if a semantic resolution (intent replay / structured patch) produced
-a state equivalent to some serial ordering.
+Claim: Writers with conflicting page P changes cannot both commit from
+snapshots excluding the other's publication, unless the SAFE ladder merges P
+from cell-disjoint changes into a state equivalent to some serial ordering.
 
 Proof (two cases):
     Case A — Concurrent lock contention:
@@ -2629,14 +2629,14 @@ Proof (two cases):
 
     Case B — Sequential (T1 commits and releases before T2 acquires):
         T2 acquires lock on P and writes it.
-        If T1 committed after T2's snapshot, validation makes T2 abort/retry.
+        If T1 committed after T2's snapshot, T2 commits P only as a merge of
+        cell-disjoint changes that passes SSI validation; otherwise validation
+        makes T2 abort/retry.
         If T2's snapshot already includes T1, both may commit in serial order.
-        A future activation of the SAFE
-        ladder could instead commit rebased/merged deltas after validation.
 
     In all cases, the final committed page version follows validated serial
-    order or conflict rejection. The dormant design additionally requires any
-    future merged page to incorporate both writers in a serializable way. QED ∎
+    order, a merge that incorporates both writers in a serializable way, or
+    conflict rejection. QED ∎
 ```
 
 **Theorem 4: GC Safety (no premature version reclamation)**
@@ -3117,7 +3117,7 @@ Every ambitious project has risks. Here they are, along with the mitigations tha
 
 | Risk | Severity | Mitigation |
 |------|----------|-----------|
-| **R1: SSI abort rate too high** (Page-SSI is conservative, may false-positive) | High | Measure the current page-granular rate on the release matrix; refine SIREAD keys to page ranges if needed; evaluate the dormant intent-replay ladder only with repository benchmark evidence. PostgreSQL's row-granular results are prior art, not an estimate for this engine. |
+| **R1: SSI abort rate too high** (Page-SSI is conservative, may false-positive) | High | Measure the current page-granular rate on the release matrix; refine SIREAD keys to page ranges if needed; connect the ladder's intent-replay rung only with repository benchmark evidence. PostgreSQL's row-granular results are prior art, not an estimate for this engine. |
 | **R2: RaptorQ overhead dominates CPU** | Medium | Symbol sizing policy per object type; cache decoded objects aggressively via ARC; profile/tune encoder/decoder hot paths |
 | **R3: Append-only storage grows without bound** | Medium | Checkpoint/compaction and enforced admission/retention budgets are required. Prune using protected snapshot.high in CommitSeq order; the horizon alone does not bound memory or storage growth. |
 | **R4: Bootstrap chicken-and-egg** (need index to find symbols, need symbols to build index) | Low | Self-describing symbols and a root pointer permit scan recovery only with sufficient supported, authenticated records. Missing rank, metadata, keys or an unsupported layout must fail explicitly; full durable native bootstrap remains in progress. |
@@ -3351,9 +3351,10 @@ still serves as an authoritative reference.
   stay in memory. Page-level persistence on each SQL commit remains planned.
 - **MVCC adds memory overhead.** Multiple page versions consume more RAM than single-version SQLite. Cache eviction and GC mitigate this but introduce background work.
 - **No row-level locking.** Two transactions modifying different rows on the
-  same page can still conflict at the page level. The safe write-merge ladder is
-  dormant in the live commit path, so current conflicts abort/retry. This is a
-  deliberate tradeoff for file format compatibility.
+  same page can still conflict at the page level. The safe write-merge ladder
+  resolves such conflicts on ordinary table leaf pages at commit; conflicts on
+  index pages, splits and overflow cells abort/retry. This is a deliberate
+  tradeoff for file format compatibility.
 - **Rolled-back work can leave gaps in implicit rowids.** Writers draw
   implicit rowids from one allocator that every connection to the database
   shares, so a rowid, once handed out, is not given back while another writer
@@ -3441,9 +3442,10 @@ A: In the current compatibility runtime, WAL is the durability mechanism while M
 A: If the page lock is held, the second writer waits for the holder within its
 busy budget; a lock-wait cycle fails one member with `SQLITE_BUSY` (see
 Deadlock Handling). If both reach commit on the same page, FCW detects
-base drift and the loser aborts/retries with `SQLITE_BUSY_SNAPSHOT`. The safe
-write-merge ladder exists as dormant implementation and is not wired into the
-live commit path.
+base drift. When their changes are on different rows of an ordinary table leaf,
+the second commit merges them; otherwise it fails with `SQLITE_BUSY_SNAPSHOT`
+and the application retries, unless FrankenSQLite can replay a plain `BEGIN`
+itself.
 
 **Q: Why not use `unsafe` for performance-critical paths?**
 A: The engine is intentionally written in safe Rust. The workspace-level lint is `unsafe_code = "forbid"`. Two crates override this locally: `fsqlite-vfs` (mmap and shared-memory regions require raw pointers) and the optional `fsqlite-c-api` shim (FFI boundary code). If you use the Rust API or CLI, you can ignore `fsqlite-c-api` entirely. This keeps the highest-risk surface small while still leaving plenty of room for performance work through data structures, layout, and algorithmic tuning.
