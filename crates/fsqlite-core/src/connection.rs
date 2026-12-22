@@ -59134,8 +59134,11 @@ impl Connection {
                 // interpreted SELECT path and rewrite to `rowid IN (...)` so the
                 // UPDATE executes by rowid. Live virtual tables and already-
                 // materialized joined UPDATE ... ORDER BY/LIMIT scopes are
-                // skipped here. (bd-t7m7y)
+                // skipped here. (bd-t7m7y) So is an UPDATE ... FROM, whose WHERE
+                // can name the FROM's items: its SELECT path reads the whole
+                // join (update_from_needs_select_path, bd-4j8b4).
                 let corr_in_rewrite = if precomputed_from_limit_replay.is_some()
+                    || effective_update.from.is_some()
                     || self.has_live_vtab_instance(&effective_update.table.name.name)
                 {
                     None
@@ -68657,6 +68660,9 @@ impl Connection {
         let may_observe_change_tracking = self.statement_may_observe_change_tracking(statement);
         let registry = Some(Arc::clone(&*self.func_registry.borrow()));
         let function_registry_generation = self.function_registry_generation();
+        if let Statement::Update(update) = statement {
+            self.validate_update_from_select_names(update)?;
+        }
         // Preparation folds a DML statement's subqueries into literals (with no
         // parameters bound), and a program compiled from that fold would keep
         // those values for every execution: a prepared `UPDATE t SET b =
@@ -70086,9 +70092,13 @@ impl Connection {
     /// and cross joins with ON predicates. Other FROM shapes use the existing
     /// SELECT-backed replay, which resolves views and virtual-table sources,
     /// preserves USING/NATURAL coalescing, and performs outer null extension.
+    /// bd-4j8b4: so does an ON term or WHERE holding a correlated subquery the
+    /// compiled join cannot answer; the SELECT reads it for each joined row.
     /// Keep this decision shared by preparation and execution: preparing must
     /// not compile a source that execution will materialize through SELECT.
     fn update_from_needs_select_path(&self, update: &fsqlite_ast::UpdateStatement) -> bool {
+        let filter_needs_select =
+            |filter: &Expr| dml_expr_has_uncompiled_correlated_subquery(filter, self);
         let source_needs_select = |source: &TableOrSubquery| match source {
             TableOrSubquery::Table { name, .. } => {
                 self.table_name_is_virtual(&name.name)
@@ -70108,7 +70118,28 @@ impl Connection {
                             join.join_type.kind,
                             JoinKind::Left | JoinKind::Right | JoinKind::Full
                         )
+                        || matches!(
+                            &join.constraint,
+                            Some(JoinConstraint::On(on)) if filter_needs_select(on)
+                        )
                 })
+                || update.where_clause.as_ref().is_some_and(filter_needs_select)
+        })
+    }
+
+    /// bd-4j8b4: preparing an `UPDATE ... FROM` whose join runs through SELECT
+    /// ([`Self::update_from_needs_select_path`]) compiles nothing that would
+    /// find an unknown or ambiguous name, which stock refuses at prepare. So
+    /// check that SELECT, as running the statement would.
+    fn validate_update_from_select_names(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+    ) -> Result<()> {
+        if !self.update_from_needs_select_path(update) {
+            return Ok(());
+        }
+        self.with_fallback_function_registry(|| {
+            self.validate_update_from_aggregate_window_semantics(update)
         })
     }
 
