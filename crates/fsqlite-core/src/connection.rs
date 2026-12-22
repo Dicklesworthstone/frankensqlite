@@ -19802,9 +19802,9 @@ pub struct Connection {
     scalar_subquery_row_value_context: Cell<bool>,
     /// bd-384q6: true while `prepare_parsed` runs the subquery rewrite for a
     /// statement that will be compiled once and executed with whatever binds
-    /// each execution brings. There `params = None` means "not bound yet", so
-    /// a placeholder-bearing subquery must survive unfolded
-    /// (frankensim-kl17o). Everywhere else `params = None` is an execution
+    /// and data each execution finds. There `params = None` means "not bound
+    /// yet", and every subquery must survive unfolded (frankensim-kl17o; see
+    /// `subqueries_wait_for_execution`). Everywhere else it is an execution
     /// with no bind list (`query(sql)`), where every slot reads NULL, and the
     /// subquery is folded like any other.
     prepare_subquery_rewrite: Cell<bool>,
@@ -40577,8 +40577,8 @@ impl Connection {
                         &self.defer_grouped_ordered_distinct_in_rewrite,
                         true,
                     );
-                    // bd-384q6: binds are not known yet; keep placeholder-
-                    // bearing subqueries unfolded for each execution.
+                    // bd-384q6: subqueries stay as written for each execution
+                    // (see `subqueries_wait_for_execution`).
                     let _prepare_rewrite =
                         BoolCellRestoreGuard::new(&self.prepare_subquery_rewrite, true);
                     self.rewrite_subquery_statement(statement_snapshot.as_ref(), None)
@@ -78854,12 +78854,14 @@ impl Connection {
             .is_some_and(|target| subquery_final_from_names_table(select, target))
     }
 
-    /// bd-384q6: whether the subquery rewrite running now has no binds to
-    /// read yet: `params` is `None` while `prepare_parsed` rewrites a
-    /// statement for later executions. An execution with no bind list
-    /// (`query(sql)`) also passes `None`, but its slots read NULL, so its
-    /// subqueries can be evaluated.
-    fn subquery_binds_unknown(&self, params: Option<&[SqliteValue]>) -> bool {
+    /// Whether the subquery rewrite running now is a prepare's, so it leaves
+    /// every subquery as written for each execution to run. Its binds are not
+    /// known yet (frankensim-kl17o, bd-384q6), and a value read now would
+    /// outlive a change to the data: `SELECT a FROM t WHERE a = (SELECT
+    /// max(a) FROM t)`, prepared once, must see a row inserted later.
+    /// An execution with no bind list (`query(sql)`) also passes `None`, but
+    /// its slots read NULL, so its subqueries are evaluated.
+    fn subqueries_wait_for_execution(&self, params: Option<&[SqliteValue]>) -> bool {
         params.is_none() && self.prepare_subquery_rewrite.get()
     }
 
@@ -170309,12 +170311,14 @@ fn select_contains_prepared_dispatch_subquery(select: &SelectStatement, conn: &C
             .order_by
             .iter()
             .any(|term| expr_requires_prepared_select_dispatch(&term.expr, conn))
+        // Codegen gives LIMIT and OFFSET no table to read, so any subquery there
+        // is folded by the dispatch of each execution.
         || select.limit.as_ref().is_some_and(|limit| {
-            expr_requires_prepared_select_dispatch(&limit.limit, conn)
+            expr_has_subquery_or_in_table(&limit.limit)
                 || limit
                     .offset
                     .as_ref()
-                    .is_some_and(|expr| expr_requires_prepared_select_dispatch(expr, conn))
+                    .is_some_and(expr_has_subquery_or_in_table)
         })
 }
 

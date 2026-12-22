@@ -2887,8 +2887,6 @@ struct SubqueryRewriteHints {
     /// Ancestor already proved this subtree has no external column refs and
     /// no enclosing FROM clause inside that uncorrelated subtree.
     proven_uncorrelated_fromless: bool,
-    /// Ancestor already proved this subtree contains no placeholders.
-    proven_no_placeholders: bool,
     /// Ancestor already proved this subtree contains no DML state functions
     /// (`changes()`, `total_changes()`, `last_insert_rowid()`).
     proven_no_dml_state_fn: bool,
@@ -3524,7 +3522,6 @@ async fn rewrite_bottom_up(
         rewrite_in_subqueries,
         nested_subquery_depth: 0,
         proven_uncorrelated_fromless: false,
-        proven_no_placeholders: false,
         proven_no_dml_state_fn: false,
     };
     let mut tasks: Vec<Task> = vec![match root {
@@ -3552,7 +3549,6 @@ async fn rewrite_bottom_up(
                     rewrite_in_subqueries: false,
                     nested_subquery_depth: hints.nested_subquery_depth.saturating_add(1),
                     proven_uncorrelated_fromless: sub_fromless,
-                    proven_no_placeholders: hints.proven_no_placeholders || params.is_none(),
                     proven_no_dml_state_fn: true,
                 };
                 let prev_ctx = conn.scalar_subquery_row_value_context.get();
@@ -3710,13 +3706,7 @@ async fn rewrite_bottom_up(
                                     && grouped_ordered_distinct_safe;
                                 let spares = !hints.proven_no_dml_state_fn
                                     && conn.returning_fold_spares(&sub);
-                                // frankensim-kl17o: a subquery naming a
-                                // parameter is not materialized before the
-                                // binds are known. An execution with no bind
-                                // list folds it with NULLs (bd-384q6).
-                                let has_placeholders = !hints.proven_no_placeholders
-                                    && conn.subquery_binds_unknown(params)
-                                    && select_contains_any_placeholder(&sub);
+                                let waits = conn.subqueries_wait_for_execution(params);
                                 let has_ordered_distinct_hazard =
                                     in_subquery_has_ordered_distinct_function_fallback_hazard(&sub);
                                 let force_deep_eager = hints.nested_subquery_depth >= 4
@@ -3729,7 +3719,7 @@ async fn rewrite_bottom_up(
                                         || force_deep_eager
                                         || (hints.rewrite_in_subqueries
                                             && !conn.skip_statement_memdb_refresh.get()))
-                                    && !has_placeholders
+                                    && !waits
                                     && !defer_grouped_ordered_distinct;
                                 let preserve_native_scalar_operand = vdbe_supported
                                     && !should_eager_rewrite
@@ -3757,8 +3747,6 @@ async fn rewrite_bottom_up(
                                         .nested_subquery_depth
                                         .saturating_add(1),
                                     proven_uncorrelated_fromless: !is_correlated && sub_fromless,
-                                    proven_no_placeholders: hints.proven_no_placeholders
-                                        || (params.is_none() && !has_placeholders),
                                     proven_no_dml_state_fn: hints.proven_no_dml_state_fn || !spares,
                                 };
 
@@ -3780,7 +3768,7 @@ async fn rewrite_bottom_up(
                                     let can_prefold_kept = !is_correlated
                                         && !lhs_is_vector_subquery
                                         && !spares
-                                        && !has_placeholders
+                                        && !waits
                                         && !defer_grouped_ordered_distinct
                                         && can_fold_inner_select_bottom_up(&sub);
                                     if can_prefold_kept {
@@ -3834,18 +3822,7 @@ async fn rewrite_bottom_up(
                             && rewrite_probe_is_correlated(conn, &subquery);
                         let spares = !hints.proven_no_dml_state_fn
                             && conn.returning_fold_spares(&subquery);
-                        if is_correlated || spares {
-                            out_exprs.push(Expr::Exists {
-                                subquery,
-                                not,
-                                span,
-                            });
-                            continue;
-                        }
-                        let has_placeholders = !hints.proven_no_placeholders
-                            && conn.subquery_binds_unknown(params)
-                            && select_contains_any_placeholder(&subquery);
-                        if has_placeholders {
+                        if is_correlated || spares || conn.subqueries_wait_for_execution(params) {
                             out_exprs.push(Expr::Exists {
                                 subquery,
                                 not,
@@ -3866,8 +3843,6 @@ async fn rewrite_bottom_up(
                             rewrite_in_subqueries: false,
                             nested_subquery_depth: hints.nested_subquery_depth.saturating_add(1),
                             proven_uncorrelated_fromless: sub_fromless,
-                            proven_no_placeholders: hints.proven_no_placeholders
-                                || params.is_none(),
                             proven_no_dml_state_fn: true,
                         };
                         tasks.push(Task::FinishExists { not, span });
@@ -3887,13 +3862,6 @@ async fn rewrite_bottom_up(
                             out_exprs.push(Expr::Subquery(sub, span));
                             continue;
                         }
-                        let has_placeholders = !hints.proven_no_placeholders
-                            && conn.subquery_binds_unknown(params)
-                            && select_contains_any_placeholder(&sub);
-                        if has_placeholders {
-                            out_exprs.push(Expr::Subquery(sub, span));
-                            continue;
-                        }
                         let column_count =
                             conn.select_result_column_count(&sub, &[], &mut Vec::new());
                         if column_count != 1 {
@@ -3905,6 +3873,10 @@ async fn rewrite_bottom_up(
                                 "sub-select returns {column_count} columns - expected 1"
                             )));
                         }
+                        if conn.subqueries_wait_for_execution(params) {
+                            out_exprs.push(Expr::Subquery(sub, span));
+                            continue;
+                        }
                         let mut probe = *sub;
                         conn.limit_probe_to_its_first_row(&mut probe);
                         let sub_fromless = matches!(
@@ -3915,8 +3887,6 @@ async fn rewrite_bottom_up(
                             rewrite_in_subqueries: false,
                             nested_subquery_depth: hints.nested_subquery_depth.saturating_add(1),
                             proven_uncorrelated_fromless: sub_fromless,
-                            proven_no_placeholders: hints.proven_no_placeholders
-                                || params.is_none(),
                             proven_no_dml_state_fn: true,
                         };
                         let prev_ctx = conn.scalar_subquery_row_value_context.get();

@@ -274,6 +274,57 @@ fn unbound_placeholder_subqueries_read_null() {
     });
 }
 
+/// Statements whose uncorrelated subquery reads a table and names no
+/// parameter.
+const REREAD: &[&str] = &[
+    "SELECT a FROM t WHERE a = (SELECT max(a) FROM t)",
+    "SELECT (SELECT max(a) FROM t)",
+    "SELECT a, (SELECT count(*) FROM t) FROM t ORDER BY a DESC LIMIT 1",
+    "SELECT a FROM t WHERE a IN (SELECT b FROM u) ORDER BY a",
+    "SELECT a FROM t WHERE a > 4 AND EXISTS (SELECT 1 FROM u WHERE b = 2) ORDER BY a",
+    "SELECT count(*) FROM t HAVING count(*) = (SELECT count(*) FROM u) + 1",
+    "SELECT a FROM t ORDER BY a LIMIT (SELECT count(*) FROM u)",
+];
+
+/// A statement prepared once reads its subqueries again on every run: a value
+/// folded while preparing would outlive the change to the table it came from.
+#[test]
+fn prepared_subqueries_read_each_execution_data() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reread.db").to_string_lossy().into_owned();
+        for path in [":memory:".to_owned(), path] {
+            let stock = stock_connection();
+            let conn = fsqlite_connection(&path).await;
+            let mut prepared = Vec::new();
+            for sql in REREAD {
+                prepared.push((sql, conn.prepare(sql).await.unwrap()));
+            }
+            let mut last = vec![String::new(); REREAD.len()];
+            for write in ["", "INSERT INTO t VALUES (5)", "INSERT INTO u VALUES (2)"] {
+                if !write.is_empty() {
+                    stock.execute_batch(write).unwrap();
+                    conn.execute(write).await.unwrap();
+                }
+                for ((sql, statement), last) in prepared.iter().zip(&mut last) {
+                    let expected = stock_outcome(&stock, sql, &[]);
+                    assert_eq!(
+                        render_outcome(statement.query().await),
+                        expected,
+                        "{path} prepared `{sql}` after `{write}`"
+                    );
+                    *last = expected;
+                }
+            }
+            // Every answer moved, so none of them could be the first one kept.
+            let fresh = stock_connection();
+            for (sql, last) in REREAD.iter().zip(&last) {
+                assert_ne!(&stock_outcome(&fresh, sql, &[]), last, "`{sql}`");
+            }
+        }
+    });
+}
+
 #[test]
 fn bound_placeholder_subqueries_read_each_execution_binds() {
     asupersync::test_utils::run_test(|| async {
