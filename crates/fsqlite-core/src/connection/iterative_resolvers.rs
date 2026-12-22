@@ -4117,29 +4117,33 @@ impl<'a> SelectStructureResolver<'a> {
                                 op, left, right, ..
                             } => {
                                 let operand_width =
-                                    |operand: &Expr| self.compared_operand_width(operand);
-                                if !self.view_definition_mode
-                                    && matches!(
-                                        op,
-                                        BinaryOp::Eq
-                                            | BinaryOp::Ne
-                                            | BinaryOp::Lt
-                                            | BinaryOp::Le
-                                            | BinaryOp::Gt
-                                            | BinaryOp::Ge
-                                            | BinaryOp::Is
-                                            | BinaryOp::IsNot
-                                    )
-                                {
+                                    |operand: &Expr| self.operand_vector_width(operand);
+                                let compares_written_sizes = self.compares_written_sizes();
+                                let is_comparison = matches!(
+                                    op,
+                                    BinaryOp::Eq
+                                        | BinaryOp::Ne
+                                        | BinaryOp::Lt
+                                        | BinaryOp::Le
+                                        | BinaryOp::Gt
+                                        | BinaryOp::Ge
+                                        | BinaryOp::Is
+                                        | BinaryOp::IsNot
+                                );
+                                if !self.view_definition_mode && is_comparison {
                                     let left_multicol_sub =
                                         matches!(left.as_ref(), Expr::Subquery(_, _))
                                             && operand_width(left) > 1;
                                     let right_multicol_sub =
                                         matches!(right.as_ref(), Expr::Subquery(_, _))
                                             && operand_width(right) > 1;
-                                    if (left_multicol_sub && operand_width(right) == 1)
-                                        || (right_multicol_sub && operand_width(left) == 1)
-                                    {
+                                    let misused = if compares_written_sizes {
+                                        self.expanded_sizes_are_misused(left, &[right])
+                                    } else {
+                                        (left_multicol_sub && operand_width(right) == 1)
+                                            || (right_multicol_sub && operand_width(left) == 1)
+                                    };
+                                    if misused {
                                         return Err(FrankenError::FunctionError(
                                             "row value misused".to_owned(),
                                         ));
@@ -4156,12 +4160,15 @@ impl<'a> SelectStructureResolver<'a> {
                                         continue;
                                     }
                                 }
-                                let left_faces_row_value =
-                                    matches!(left.as_ref(), Expr::Subquery(_, _))
-                                        && operand_width(right) > 1;
-                                let right_faces_row_value =
-                                    matches!(right.as_ref(), Expr::Subquery(_, _))
-                                        && operand_width(left) > 1;
+                                // A `*` hides its width from the written sizes, so
+                                // arithmetic over one still reads a scalar.
+                                let reads_row_values = !compares_written_sizes || is_comparison;
+                                let left_faces_row_value = reads_row_values
+                                    && matches!(left.as_ref(), Expr::Subquery(_, _))
+                                    && operand_width(right) > 1;
+                                let right_faces_row_value = reads_row_values
+                                    && matches!(right.as_ref(), Expr::Subquery(_, _))
+                                    && operand_width(left) > 1;
                                 stack.push(StructTask::ExprWithRowValueCtx {
                                     expr: right,
                                     named_windows,
@@ -4203,20 +4210,28 @@ impl<'a> SelectStructureResolver<'a> {
                                 // by two, so sizes that differ are misuse, and
                                 // a subquery beside row values keeps its width.
                                 let operands: [&Expr; 3] = [expr, low, high];
-                                let widths = operands
-                                    .map(|operand| self.compared_operand_width(operand));
+                                let widths =
+                                    operands.map(|operand| self.operand_vector_width(operand));
                                 let is_subquery =
                                     |operand: &Expr| matches!(operand, Expr::Subquery(..));
-                                if !self.view_definition_mode
-                                    && operands.into_iter().any(is_subquery)
-                                    && !widths.contains(&0)
-                                    && widths.iter().any(|width| *width != widths[0])
-                                {
+                                let compares_written_sizes = self.compares_written_sizes();
+                                let misused = if compares_written_sizes {
+                                    self.expanded_sizes_are_misused(expr, &[low, high])
+                                } else {
+                                    operands.into_iter().any(is_subquery)
+                                        && !widths.contains(&0)
+                                        && widths.iter().any(|width| *width != widths[0])
+                                };
+                                if !self.view_definition_mode && misused {
                                     return Err(FrankenError::FunctionError(
                                         "row value misused".to_owned(),
                                     ));
                                 }
-                                let compares_row_values = widths.iter().any(|width| *width > 1);
+                                let compares_row_values = if compares_written_sizes {
+                                    widths[0] > 1
+                                } else {
+                                    widths.iter().any(|width| *width > 1)
+                                };
                                 for operand in operands.into_iter().rev() {
                                     stack.push(StructTask::ExprWithRowValueCtx {
                                         expr: operand,

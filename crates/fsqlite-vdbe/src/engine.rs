@@ -59325,7 +59325,7 @@ mod tests {
                 32767, 32768, 8_388_608, two47 - 1, two47, i64::MAX,
             ] {
                 let integer = Integer(n);
-                engine.set_reg(1, Text("λ\0".into()).sql_concat(&integer));
+                engine.set_reg(1, Text("λ\0".into()).sql_concat(&integer).unwrap());
                 engine.set_reg(2, integer.clone());
                 engine.set_reg(3, integer.sql_mul(&Float(1.0)));
                 engine.set_reg(4, integer);

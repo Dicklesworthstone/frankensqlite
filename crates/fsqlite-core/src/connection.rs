@@ -207258,12 +207258,40 @@ fn single_expansion_span(expr: &Expr) -> Option<Span> {
     collect(expr, &mut span).then_some(span).flatten()
 }
 
+/// An INSERT's SELECT source with the INSERT's own WITH in scope. A source
+/// that has a WITH of its own keeps it as the inner scope, below the INSERT's
+/// (bd-qijn3): `WITH c AS (...) INSERT INTO v WITH d AS (SELECT * FROM c) ...`.
 fn insert_source_select_for_validation<'a>(
     insert: &'a fsqlite_ast::InsertStatement,
     select: &'a SelectStatement,
 ) -> std::borrow::Cow<'a, SelectStatement> {
-    if select.with.is_some() || insert.with.is_none() {
+    if insert.with.is_none() {
         return std::borrow::Cow::Borrowed(select);
+    }
+    if select.with.is_some() {
+        return std::borrow::Cow::Owned(SelectStatement {
+            with: insert.with.clone(),
+            body: SelectBody {
+                select: SelectCore::Select {
+                    distinct: Distinctness::All,
+                    columns: vec![ResultColumn::Star],
+                    from: Some(FromClause {
+                        source: TableOrSubquery::Subquery {
+                            query: Box::new(select.clone()),
+                            alias: None,
+                        },
+                        joins: Vec::new(),
+                    }),
+                    where_clause: None,
+                    group_by: Vec::new(),
+                    having: None,
+                    windows: Vec::new(),
+                },
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
+        });
     }
     let mut scoped = select.clone();
     scoped.with.clone_from(&insert.with);
@@ -209406,15 +209434,26 @@ impl<'a> SelectStructureResolver<'a> {
         }
     }
 
-    /// The size a comparison or BETWEEN tests `operand` by. A DML expression
-    /// itself stands at depth 1; every SELECT below it is deeper and has its
-    /// `*` expanded.
-    fn compared_operand_width(&self, operand: &Expr) -> usize {
-        if self.semantic_depth == 1 && self.dml_operand_sizes == DmlOperandSizes::AsWritten {
-            fsqlite_ast::row_value::written_vector_size(operand)
-        } else {
-            self.operand_vector_width(operand)
-        }
+    /// Whether a comparison or BETWEEN here had its operand sizes tested as
+    /// written ([`DmlOperandSizes::check`]) before their names resolved. A
+    /// DML expression itself stands at depth 1; every SELECT below it is
+    /// deeper and has its `*` expanded first.
+    fn compares_written_sizes(&self) -> bool {
+        self.semantic_depth == 1 && self.dml_operand_sizes == DmlOperandSizes::AsWritten
+    }
+
+    /// bd-sxsf7: whether operands whose written sizes agree misuse a row value
+    /// once every `*` is expanded: `left` is a row value and one of `others`
+    /// has another width. A scalar `left` reads a wider subquery as a scalar,
+    /// and so does a column compared with one, which is "sub-select returns N
+    /// columns - expected 1" instead.
+    fn expanded_sizes_are_misused(&self, left: &Expr, others: &[&Expr]) -> bool {
+        let width = self.operand_vector_width(left);
+        width > 1
+            && others.iter().any(|other| {
+                let other_width = self.operand_vector_width(other);
+                other_width != width && other_width != 0 && !matches!(other, Expr::Column(..))
+            })
     }
 
     fn visible_cte(&self, name: &QualifiedName) -> Option<(usize, &'a fsqlite_ast::Cte)> {
@@ -268268,11 +268307,11 @@ mod tests {
         fn core_of(sql: &str) -> (Vec<ResultColumn>, Vec<Expr>) {
             let SelectCore::Select {
                 columns, group_by, ..
-            } = select_of(sql).body.select
+            } = &select_of(sql).body.select
             else {
                 panic!("`{sql}` has no SELECT core");
             };
-            (columns, group_by)
+            (columns.clone(), group_by.clone())
         }
 
         for (term, expected) in [
