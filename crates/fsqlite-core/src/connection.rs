@@ -157734,10 +157734,46 @@ fn union_all_source_accepts_offset(conn: &Connection, query: &SelectStatement) -
             .all(|(_, core)| core_accepts_offset(core))
 }
 
+/// The only source of a SELECT that just projects its source's columns, so no
+/// row of the source is removed, duplicated, reordered or combined.
+fn sole_projected_source(select: &SelectStatement) -> Option<&TableOrSubquery> {
+    if !select.body.compounds.is_empty() || !select.order_by.is_empty() {
+        return None;
+    }
+    let SelectCore::Select {
+        distinct: Distinctness::All,
+        columns,
+        from: Some(from),
+        where_clause: None,
+        group_by,
+        having: None,
+        windows,
+    } = &select.body.select
+    else {
+        return None;
+    };
+    let only_projects = from.joins.is_empty()
+        && group_by.is_empty()
+        && windows.is_empty()
+        && columns.iter().all(|column| {
+            matches!(
+                column,
+                ResultColumn::Star
+                    | ResultColumn::TableStar(_)
+                    | ResultColumn::Expr {
+                        expr: Expr::Column(..),
+                        ..
+                    }
+            )
+        });
+    only_projects.then_some(&from.source)
+}
+
 /// Bound a sole UNION ALL source when its consumer only projects columns.
 /// No row can be removed, duplicated, reordered, or observed by another
 /// consumer. Keep all names intact; the source's literal cap lets
-/// `execute_compound_select` stop before evaluating a later arm.
+/// `execute_compound_select` stop before evaluating a later arm. Subqueries
+/// between the two that only project columns themselves change nothing.
 /// When a positive OFFSET is present, push both LIMIT and OFFSET only when
 /// every UNION ALL arm is an ungrouped, non-DISTINCT, non-window SELECT with
 /// a FROM clause. Other arms keep coroutine semantics where rows skipped by
@@ -157750,39 +157786,10 @@ fn push_down_union_all_source_limit(
     let Some(limit) = select.limit.as_ref() else {
         return Ok(None);
     };
-    if !select.body.compounds.is_empty() || !select.order_by.is_empty() {
-        return Ok(None);
-    }
-    let SelectCore::Select {
-        distinct: Distinctness::All,
-        columns,
-        from: Some(from),
-        where_clause: None,
-        group_by,
-        having: None,
-        windows,
-    } = &select.body.select
-    else {
+    let Some(source) = sole_projected_source(select) else {
         return Ok(None);
     };
-    if !from.joins.is_empty()
-        || !group_by.is_empty()
-        || !windows.is_empty()
-        || columns.iter().any(|column| {
-            !matches!(
-                column,
-                ResultColumn::Star
-                    | ResultColumn::TableStar(_)
-                    | ResultColumn::Expr {
-                        expr: Expr::Column(..),
-                        ..
-                    }
-            )
-        })
-    {
-        return Ok(None);
-    }
-    let source_query = match &from.source {
+    let mut source_query = match source {
         TableOrSubquery::Subquery { query, .. } if select.with.is_none() => query.as_ref(),
         TableOrSubquery::Table {
             name,
@@ -157807,6 +157814,14 @@ fn push_down_union_all_source_limit(
         }
         _ => return Ok(None),
     };
+    let mut projections_between = 0_usize;
+    while source_query.with.is_none()
+        && source_query.limit.is_none()
+        && let Some(TableOrSubquery::Subquery { query, .. }) = sole_projected_source(source_query)
+    {
+        source_query = query;
+        projections_between += 1;
+    }
     if !union_all_source_accepts_limit(source_query) {
         return Ok(None);
     }
@@ -157847,7 +157862,7 @@ fn push_down_union_all_source_limit(
     if positive_offset.is_some() {
         limited.limit = None;
     }
-    let source = if let Some(with) = limited.with.as_mut() {
+    let mut source = if let Some(with) = limited.with.as_mut() {
         &mut with.ctes[0].query
     } else if let SelectCore::Select {
         from: Some(from), ..
@@ -157858,6 +157873,18 @@ fn push_down_union_all_source_limit(
     } else {
         return Ok(None);
     };
+    for _ in 0..projections_between {
+        let SelectCore::Select {
+            from: Some(from), ..
+        } = &mut source.body.select
+        else {
+            return Ok(None);
+        };
+        let TableOrSubquery::Subquery { query, .. } = &mut from.source else {
+            return Ok(None);
+        };
+        source = query.as_mut();
+    }
     source.limit = Some(fsqlite_ast::LimitClause {
         limit: Expr::Literal(Literal::Integer(rows), Span::ZERO),
         offset: positive_offset
