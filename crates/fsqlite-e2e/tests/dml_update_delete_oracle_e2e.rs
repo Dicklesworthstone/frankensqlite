@@ -726,7 +726,6 @@ const UF_CASES: &[UfCase] = &[
 ];
 
 /// How a bd-hy0ga statement ended on fsqlite.
-#[derive(Debug)]
 enum UfOutcome {
     Ran,
     /// Refused by `execute`, or by `prepare` on the prepared path.
@@ -827,8 +826,15 @@ fn update_from_naming_the_target_again_is_refused_like_stock_bd_hy0ga() {
                     _ => false,
                 };
                 if !outcome_ok {
+                    let frank = match outcome {
+                        UfOutcome::Ran => "ran it".to_owned(),
+                        UfOutcome::Refused(error) => format!("refused it: {error}"),
+                        UfOutcome::RefusedAfterPrepare(error) => {
+                            format!("prepared it, then refused it when executed: {error}")
+                        }
+                    };
                     failures.push(format!(
-                        "{mode} `{}`: frank {outcome:?}, stock {stock:?}",
+                        "{mode} `{}`: frank {frank}, stock {stock:?}",
                         case.sql
                     ));
                 }
