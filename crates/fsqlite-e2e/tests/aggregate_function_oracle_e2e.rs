@@ -292,3 +292,63 @@ fn agg_total_overflow_stays_real() {
         .await;
     });
 }
+
+/// bd-ne64h: stock's grammar is `idj LP distinct exprlist RP` with
+/// `distinct ::= DISTINCT | ALL | <empty>`. ALL is the default quantifier, so
+/// it changes nothing on scalar, aggregate and window calls, and it may stand
+/// alone (`count(ALL)` is `count()`). A view and an index defined with it must
+/// be creatable. Every query here must succeed in both engines (no Err/Err
+/// pass), and the shapes stock rejects must fail in both.
+#[test]
+fn agg_all_quantifier_matches_stock_bd_ne64h() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.expect("open frank");
+        let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        for s in [
+            "CREATE TABLE q (id INTEGER PRIMARY KEY, a, b)",
+            "INSERT INTO q VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, NULL)",
+            "CREATE VIEW qv AS SELECT count(ALL a) AS c, total(ALL a) AS s FROM q",
+            "CREATE INDEX qa ON q(abs(ALL a))",
+        ] {
+            r.execute_batch(s)
+                .unwrap_or_else(|e| panic!("csql `{s}`: {e}"));
+            f.execute(s)
+                .await
+                .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+        }
+        let mut mismatches = Vec::new();
+        for q in [
+            "SELECT abs(ALL -5), max(ALL 1, 2), typeof(random(ALL))",
+            // ALL keeps duplicates; reading it as DISTINCT gives 2|2|3|'1-2'.
+            "SELECT count(ALL a), max(ALL a), sum(ALL a), group_concat(ALL a, '-') FROM q",
+            "SELECT count(ALL) FROM q",
+            "SELECT sum(ALL a) OVER (), row_number(ALL) OVER (ORDER BY id) FROM q ORDER BY id",
+            "SELECT group_concat(ALL b ORDER BY id DESC) FROM q",
+            "SELECT count(ALL a) FILTER (WHERE a > 1) FROM q",
+            "SELECT a FROM q GROUP BY a HAVING count(ALL b) = 2",
+            "SELECT * FROM qv",
+            "SELECT count(*) FROM q WHERE abs(ALL a) = 1",
+            "SELECT coalesce(ALL NULL, 3), json_array(ALL 1, 2)",
+        ] {
+            match (frank_rows(&f, q).await, sqlite_rows(&r, q)) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (a, b) => mismatches.push(format!("{q}\n  frank: {a:?}\n  csql:  {b:?}")),
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+        // `count(*)` is its own grammar rule, and the quantifiers do not combine.
+        for q in [
+            "SELECT count(ALL *) FROM q",
+            "SELECT max(ALL DISTINCT a) FROM q",
+            "SELECT count(DISTINCT ALL a) FROM q",
+        ] {
+            assert!(sqlite_rows(&r, q).is_err(), "csql must reject `{q}`");
+            assert!(frank_rows(&f, q).await.is_err(), "frank must reject `{q}`");
+        }
+    });
+}
