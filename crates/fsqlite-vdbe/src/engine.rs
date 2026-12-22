@@ -14226,10 +14226,74 @@ impl Ord for CollatedDistinctKey {
     }
 }
 
+#[inline]
+fn distinct_single_integer(val: &SqliteValue) -> Option<i64> {
+    match val {
+        SqliteValue::Integer(i) => Some(*i),
+        SqliteValue::Float(f)
+            if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(f) =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let i = *f as i64;
+            #[allow(clippy::cast_precision_loss)]
+            ((i as f64) == *f).then_some(i)
+        }
+        _ => None,
+    }
+}
+
+/// Fast hash set for DISTINCT aggregate deduplication (`GH#504`): keeps
+/// single-argument NULL and exact-integer/whole-float values in a dedicated
+/// inline `hashbrown::HashTable<i64>` (avoiding 72-byte `SmallVec` encoding and
+/// SipHash per row) and uses `hashbrown::HashSet<DistinctKeyBuf>` (foldhash)
+/// lazily for TEXT, BLOB, fractional REAL, and multi-argument keys.
+struct DistinctHashedSet {
+    seen_null: bool,
+    int_seed: u64,
+    ints: hashbrown::HashTable<i64>,
+    other: Option<hashbrown::HashSet<DistinctKeyBuf>>,
+}
+
+impl DistinctHashedSet {
+    #[inline]
+    fn new(int_seed: u64) -> Self {
+        Self {
+            seen_null: false,
+            int_seed,
+            ints: hashbrown::HashTable::new(),
+            other: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, args: &[SqliteValue], collation: Option<&str>) -> bool {
+        if let [single] = args {
+            if matches!(single, SqliteValue::Null) {
+                let was = self.seen_null;
+                self.seen_null = true;
+                return !was;
+            }
+            if let Some(n) = distinct_single_integer(single) {
+                let hash = hash_group_integer_hash(self.int_seed, n);
+                if self.ints.find(hash, |&existing| existing == n).is_some() {
+                    return false;
+                }
+                let seed = self.int_seed;
+                self.ints
+                    .insert_unique(hash, n, |&existing| hash_group_integer_hash(seed, existing));
+                return true;
+            }
+        }
+        self.other
+            .get_or_insert_with(hashbrown::HashSet::new)
+            .insert(distinct_key_collated(args, collation))
+    }
+}
+
 enum DistinctSeen {
     /// Fast O(1) hash path when the effective collation resolves to a built-in
     /// implementation (`BINARY`, `NOCASE`, `RTRIM`).
-    Hashed(std::collections::HashSet<DistinctKeyBuf>),
+    Hashed(DistinctHashedSet),
     /// Comparator-backed set when a custom collation or an overridden built-in
     /// collation governs TEXT equality.
     Collated {
@@ -14418,6 +14482,19 @@ fn hash_group_bytes(keys: &[SqliteValue], aggregate_count: usize) -> usize {
     size
 }
 
+/// Dispatch mode for a [`HashAggregate`] step inside [`HashGroupTable`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HashAggStepMode {
+    /// Non-DISTINCT built-in aggregate with no collation or min/max tracking.
+    Plain,
+    /// Built-in DISTINCT aggregate with a built-in collation and no min/max
+    /// tracking: deduplicates directly through `DistinctHashedSet` and steps
+    /// `typed_step` without per-row `AggStepCall` overhead.
+    PlainDistinct,
+    /// General aggregate path (min/max, custom collation, etc.).
+    General,
+}
+
 /// One aggregate of a [`HashGroupTable`], which each group steps in place.
 struct HashAggregate {
     func: Arc<ErasedAggregateFunction>,
@@ -14431,10 +14508,7 @@ struct HashAggregate {
     arg_reg: i32,
     arg_count: usize,
     distinct: bool,
-    /// A bare call of the function on its arguments, as an `AggStep` that
-    /// resolves plain makes it ([`ResolvedAggregate::plain_step`]), with the
-    /// function's typed step when it has one.
-    plain: bool,
+    step_mode: HashAggStepMode,
     typed_step: Option<TypedAggregateStep>,
 }
 
@@ -14576,7 +14650,7 @@ impl HashGroupTable {
                         collation: Arc::clone(collation),
                         seen: BTreeSet::new(),
                     },
-                    None => DistinctSeen::Hashed(std::collections::HashSet::new()),
+                    None => DistinctSeen::Hashed(DistinctHashedSet::new(self.seed)),
                 })
             } else {
                 None
@@ -14633,35 +14707,58 @@ impl HashGroupTable {
                     "HashAggStep argument registers outside the register file",
                 ));
             };
-            if aggregate.plain {
-                let typed = aggregate
-                    .typed_step
-                    .is_some_and(|typed| typed.step(&mut *context.state, args));
-                if !typed {
-                    context.func.step_with_arg_subtypes(
-                        &mut context.state,
-                        args,
-                        &NO_ARG_SUBTYPES[..aggregate.arg_count],
+            match aggregate.step_mode {
+                HashAggStepMode::Plain => {
+                    let typed = aggregate
+                        .typed_step
+                        .is_some_and(|typed| typed.step(&mut *context.state, args));
+                    if !typed {
+                        context.func.step_with_arg_subtypes(
+                            &mut context.state,
+                            args,
+                            &NO_ARG_SUBTYPES[..aggregate.arg_count],
+                        )?;
+                    }
+                }
+                HashAggStepMode::PlainDistinct => {
+                    let should_step = match context.distinct_seen.as_mut() {
+                        Some(DistinctSeen::Hashed(seen)) => {
+                            seen.insert(args, aggregate.collation.as_deref())
+                        }
+                        _ => true,
+                    };
+                    if should_step {
+                        let typed = aggregate
+                            .typed_step
+                            .is_some_and(|typed| typed.step(&mut *context.state, args));
+                        if !typed {
+                            context.func.step_with_arg_subtypes(
+                                &mut context.state,
+                                args,
+                                &NO_ARG_SUBTYPES[..aggregate.arg_count],
+                            )?;
+                        }
+                    }
+                }
+                HashAggStepMode::General => {
+                    VdbeEngine::step_aggregate_context(
+                        context,
+                        &AggStepCall {
+                            accum_reg: self.accum_base,
+                            is_distinct: aggregate.distinct,
+                            func: &aggregate.func,
+                            func_name: &aggregate.name,
+                            agg_collation: aggregate.collation.as_deref(),
+                            collation_registry,
+                            execution_cx,
+                            args,
+                            arg_subtypes: &NO_ARG_SUBTYPES[..aggregate.arg_count],
+                            text_encoding,
+                            track_minmax_skip: false,
+                        },
+                        aggregate.is_min_max,
                     )?;
                 }
-            } else {
-                VdbeEngine::step_aggregate_context(
-                    context,
-                    &AggStepCall {
-                        accum_reg: self.accum_base,
-                        is_distinct: aggregate.distinct,
-                        func: &aggregate.func,
-                        func_name: &aggregate.name,
-                        agg_collation: aggregate.collation.as_deref(),
-                        collation_registry,
-                        execution_cx,
-                        args,
-                        arg_subtypes: &NO_ARG_SUBTYPES[..aggregate.arg_count],
-                        text_encoding,
-                        track_minmax_skip: false,
-                    },
-                    aggregate.is_min_max,
-                )?;
             }
         }
         Ok(())
@@ -27717,13 +27814,33 @@ impl VdbeEngine {
             } else {
                 None
             };
-            let plain = !distinct
+            let step_mode = if !distinct
                 && collation.is_none()
                 && !is_min_max
                 && !name.eq_ignore_ascii_case("min")
                 && !name.eq_ignore_ascii_case("max")
-                && arg_count <= NO_ARG_SUBTYPES.len();
-            let typed_step = if plain { func.typed_step() } else { None };
+                && arg_count <= NO_ARG_SUBTYPES.len()
+            {
+                HashAggStepMode::Plain
+            } else if distinct
+                && custom_collation.is_none()
+                && !is_min_max
+                && !name.eq_ignore_ascii_case("min")
+                && !name.eq_ignore_ascii_case("max")
+                && arg_count <= NO_ARG_SUBTYPES.len()
+            {
+                HashAggStepMode::PlainDistinct
+            } else {
+                HashAggStepMode::General
+            };
+            let typed_step = if matches!(
+                step_mode,
+                HashAggStepMode::Plain | HashAggStepMode::PlainDistinct
+            ) {
+                func.typed_step()
+            } else {
+                None
+            };
             aggregates.push(HashAggregate {
                 func,
                 name: name.to_owned(),
@@ -27733,7 +27850,7 @@ impl VdbeEngine {
                 arg_reg,
                 arg_count,
                 distinct,
-                plain,
+                step_mode,
                 typed_step,
             });
         }
@@ -31783,7 +31900,9 @@ impl VdbeEngine {
                                 collation: Arc::clone(collation),
                                 seen: BTreeSet::new(),
                             },
-                            None => DistinctSeen::Hashed(std::collections::HashSet::new()),
+                            None => DistinctSeen::Hashed(DistinctHashedSet::new(
+                                0x9E37_79B9_7F4A_7C15,
+                            )),
                         })
                     } else {
                         None
@@ -31831,9 +31950,7 @@ impl VdbeEngine {
         // NULLs. Whether to ignore the first NULL belongs to the aggregate:
         // count/sum ignore it, while application functions and JSON may not.
         let should_step = match ctx.distinct_seen.as_mut() {
-            Some(DistinctSeen::Hashed(seen)) => {
-                seen.insert(distinct_key_collated(step.args, step.agg_collation))
-            }
+            Some(DistinctSeen::Hashed(seen)) => seen.insert(step.args, step.agg_collation),
             Some(DistinctSeen::Collated { collation, seen }) => seen.insert(CollatedDistinctKey {
                 values: step.args.iter().cloned().collect(),
                 collation: Arc::clone(collation),

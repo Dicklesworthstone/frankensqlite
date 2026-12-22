@@ -35312,7 +35312,6 @@ fn codegen_select_group_by_aggregate(
         && input_index.is_none()
         && having.is_none()
         && num_nongrouped == 0
-        && !agg_columns.is_empty()
         && agg_columns.iter().all(admits_hash_grouping)
         && !key_spelling_tracked
         && !effective_order_by
@@ -35331,7 +35330,11 @@ fn codegen_select_group_by_aggregate(
     let hash_registers = hash_groups.then(|| {
         (
             b.alloc_regs(total_sorter_cols as i32),
-            b.alloc_regs(num_aggs as i32),
+            if num_aggs > 0 {
+                b.alloc_regs(num_aggs as i32)
+            } else {
+                0
+            },
             b.alloc_regs(num_group_keys as i32),
         )
     });

@@ -119475,6 +119475,17 @@ impl Connection {
             }
         }
 
+        // Pure aggregate-free `GROUP BY` deduplication (e.g.
+        // `SELECT a, b FROM t GROUP BY a, b`) streams directly from the pager
+        // through VDBE `HashAggOpen` with O(groups) RAM and zero input-row
+        // materialization (GH#504).
+        if !result_descriptors
+            .iter()
+            .any(|col| matches!(col, GroupByColumn::Agg { .. }))
+        {
+            return Ok(None);
+        }
+
         let Some((group_cols, outputs, trailing_key_count)) = try_plan_vectorized_group_by(
             &group_by_rewritten,
             &group_collations,

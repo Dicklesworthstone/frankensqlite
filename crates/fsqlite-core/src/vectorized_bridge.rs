@@ -12,7 +12,7 @@ use std::collections::BinaryHeap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 
 use fsqlite_ast::{JoinKind, NullsOrder};
@@ -980,29 +980,46 @@ fn execute_spilled_vectorized_hash_join(
     let total_bytes = estimate_rows_bytes(left).saturating_add(estimate_rows_bytes(right));
     let partitions = (total_bytes / memory_limit.max(1024)).clamp(4, 32);
 
-    let mut left_files: Vec<std::fs::File> = Vec::with_capacity(partitions);
-    let mut right_files: Vec<std::fs::File> = Vec::with_capacity(partitions);
+    let mut left_writers: Vec<BufWriter<std::fs::File>> = Vec::with_capacity(partitions);
+    let mut right_writers: Vec<BufWriter<std::fs::File>> = Vec::with_capacity(partitions);
     for _ in 0..partitions {
-        left_files.push(
+        left_writers.push(BufWriter::with_capacity(
+            64 * 1024,
             tempfile::tempfile()
                 .map_err(|e| FrankenError::Internal(format!("join spill temp file: {e}")))?,
-        );
-        right_files.push(
+        ));
+        right_writers.push(BufWriter::with_capacity(
+            64 * 1024,
             tempfile::tempfile()
                 .map_err(|e| FrankenError::Internal(format!("join spill temp file: {e}")))?,
-        );
+        ));
     }
 
     let mut spilled_bytes = 0u64;
     for row in left {
         check_cancelled(cx)?;
         let p = hash_join_partition_key(row, probe_keys, partitions);
-        spilled_bytes += write_spilled_row(&mut left_files[p], &row[..left_width])?;
+        spilled_bytes += write_spilled_row(&mut left_writers[p], &row[..left_width])?;
     }
     for row in right {
         check_cancelled(cx)?;
         let p = hash_join_partition_key(row, build_keys, partitions);
-        spilled_bytes += write_spilled_row(&mut right_files[p], &row[..right_width])?;
+        spilled_bytes += write_spilled_row(&mut right_writers[p], &row[..right_width])?;
+    }
+
+    let mut left_files: Vec<std::fs::File> = Vec::with_capacity(partitions);
+    for w in left_writers {
+        left_files.push(
+            w.into_inner()
+                .map_err(|e| FrankenError::Internal(format!("join spill flush: {e}")))?,
+        );
+    }
+    let mut right_files: Vec<std::fs::File> = Vec::with_capacity(partitions);
+    for w in right_writers {
+        right_files.push(
+            w.into_inner()
+                .map_err(|e| FrankenError::Internal(format!("join spill flush: {e}")))?,
+        );
     }
 
     let mut combined = Vec::new();
@@ -1019,15 +1036,17 @@ fn execute_spilled_vectorized_hash_join(
             .seek(SeekFrom::Start(0))
             .map_err(|e| FrankenError::Internal(format!("join spill seek: {e}")))?;
 
+        let mut left_reader = BufReader::with_capacity(64 * 1024, &mut left_files[p]);
         let mut p_left = Vec::new();
-        while let Some(r) = read_spilled_row(&mut left_files[p])? {
+        while let Some(r) = read_spilled_row(&mut left_reader)? {
             p_left.push(r);
         }
         if p_left.is_empty() {
             continue;
         }
+        let mut right_reader = BufReader::with_capacity(64 * 1024, &mut right_files[p]);
         let mut p_right = Vec::new();
-        while let Some(r) = read_spilled_row(&mut right_files[p])? {
+        while let Some(r) = read_spilled_row(&mut right_reader)? {
             p_right.push(r);
         }
         let p_bytes = (estimate_rows_bytes(&p_left) + estimate_rows_bytes(&p_right)) as u64;
@@ -1305,7 +1324,7 @@ fn execute_spilled_vectorized_sort(
         .clamp(1, MAX_SINGLE_BATCH_ROWS)
         .min((rows.len() / 2).max(1));
 
-    let mut run_files: Vec<std::fs::File> = Vec::new();
+    let mut run_readers: Vec<BufReader<std::fs::File>> = Vec::new();
     let mut spilled_bytes = 0u64;
     let mut total_conv_ns = 0u64;
     let mut total_exec_ns = 0u64;
@@ -1333,22 +1352,28 @@ fn execute_spilled_vectorized_sort(
         total_conv_ns =
             total_conv_ns.saturating_add(u64::try_from(c1.elapsed().as_nanos()).unwrap_or(u64::MAX));
 
-        let mut file = tempfile::tempfile()
-            .map_err(|e| FrankenError::Internal(format!("sort spill temp file: {e}")))?;
+        let mut writer = BufWriter::with_capacity(
+            64 * 1024,
+            tempfile::tempfile()
+                .map_err(|e| FrankenError::Internal(format!("sort spill temp file: {e}")))?,
+        );
         for r in &sorted_rows {
-            spilled_bytes += write_spilled_row(&mut file, &r[..width])?;
+            spilled_bytes += write_spilled_row(&mut writer, &r[..width])?;
         }
+        let mut file = writer
+            .into_inner()
+            .map_err(|e| FrankenError::Internal(format!("sort spill flush: {e}")))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| FrankenError::Internal(format!("sort spill seek: {e}")))?;
-        run_files.push(file);
+        run_readers.push(BufReader::with_capacity(64 * 1024, file));
     }
 
     // K-way merge from temp spill runs back into `rows`.
     let merge_start = Instant::now();
     let mut heap: BinaryHeap<Reverse<SpillMergeEntry<'_>>> =
-        BinaryHeap::with_capacity(run_files.len());
-    for (run_idx, file) in run_files.iter_mut().enumerate() {
-        if let Some(row) = read_spilled_row(file)? {
+        BinaryHeap::with_capacity(run_readers.len());
+    for (run_idx, reader) in run_readers.iter_mut().enumerate() {
+        if let Some(row) = read_spilled_row(reader)? {
             heap.push(Reverse(SpillMergeEntry {
                 row,
                 run_idx,
@@ -1364,7 +1389,7 @@ fn execute_spilled_vectorized_sort(
             rows[out_idx] = Row::from_values(entry.row);
             out_idx += 1;
         }
-        if let Some(next_row) = read_spilled_row(&mut run_files[entry.run_idx])? {
+        if let Some(next_row) = read_spilled_row(&mut run_readers[entry.run_idx])? {
             heap.push(Reverse(SpillMergeEntry {
                 row: next_row,
                 run_idx: entry.run_idx,
@@ -1381,7 +1406,7 @@ fn execute_spilled_vectorized_sort(
         total_conv_ns,
         total_exec_ns,
         peak_run_bytes,
-        run_files.len() as u64,
+        run_readers.len() as u64,
         spilled_bytes,
     );
     Ok(VectorizedOutcome::Executed(()))
@@ -1527,15 +1552,12 @@ pub fn try_vectorized_hash_aggregate(
     let working_bytes = estimate_rows_bytes(&projected).saturating_add(projected.len() * 32);
     let conversion_ns_pre = u64::try_from(c0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
-    let needs_spill = (policy.operator_memory_limit_bytes > 0
-        && working_bytes > policy.operator_memory_limit_bytes)
-        || projected.len() > MAX_SINGLE_BATCH_ROWS;
+    let exceeds_memory_limit =
+        policy.operator_memory_limit_bytes > 0 && working_bytes > policy.operator_memory_limit_bytes;
+    let exceeds_single_batch = projected.len() > MAX_SINGLE_BATCH_ROWS;
 
-    if needs_spill {
-        if policy.operator_memory_limit_bytes > 0
-            && working_bytes > policy.operator_memory_limit_bytes
-            && !policy.operator_spill_enabled
-        {
+    if exceeds_memory_limit {
+        if !policy.operator_spill_enabled {
             return Err(FrankenError::OutOfMemory);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1551,6 +1573,15 @@ pub fn try_vectorized_hash_aggregate(
                 conversion_ns_pre,
             );
         }
+        record_route_fallback("scalar_aggregate", "aggregate_exceeds_memory_limit");
+        return Ok(VectorizedOutcome::Fallback(
+            "aggregate_exceeds_memory_limit",
+        ));
+    }
+
+    if exceeds_single_batch {
+        // Do not force a disk spill when no operator memory limit was exceeded;
+        // fall back cleanly to VDBE HashAggOpen / streaming aggregation.
         record_route_fallback("scalar_aggregate", "aggregate_exceeds_single_batch");
         return Ok(VectorizedOutcome::Fallback("aggregate_exceeds_single_batch"));
     }
@@ -1625,19 +1656,28 @@ fn execute_spilled_vectorized_hash_aggregate(
 ) -> Result<VectorizedOutcome<Vec<Row>>> {
     let total_bytes = estimate_rows_bytes(projected);
     let partitions = (total_bytes / memory_limit.max(1024)).clamp(4, 32);
-    let mut part_files: Vec<std::fs::File> = Vec::with_capacity(partitions);
+    let mut part_writers: Vec<BufWriter<std::fs::File>> = Vec::with_capacity(partitions);
     for _ in 0..partitions {
-        part_files.push(
+        part_writers.push(BufWriter::with_capacity(
+            64 * 1024,
             tempfile::tempfile()
                 .map_err(|e| FrankenError::Internal(format!("agg spill temp file: {e}")))?,
-        );
+        ));
     }
 
     let mut spilled_bytes = 0u64;
     for row in projected {
         check_cancelled(cx)?;
         let p = hash_join_partition_key(row, group_batch_cols, partitions);
-        spilled_bytes += write_spilled_row(&mut part_files[p], row)?;
+        spilled_bytes += write_spilled_row(&mut part_writers[p], row)?;
+    }
+
+    let mut part_files: Vec<std::fs::File> = Vec::with_capacity(partitions);
+    for w in part_writers {
+        part_files.push(
+            w.into_inner()
+                .map_err(|e| FrankenError::Internal(format!("agg spill flush: {e}")))?,
+        );
     }
 
     let mut all_out = Vec::new();
@@ -1649,8 +1689,9 @@ fn execute_spilled_vectorized_hash_aggregate(
         check_cancelled(cx)?;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| FrankenError::Internal(format!("agg spill seek: {e}")))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut p_rows = Vec::new();
-        while let Some(r) = read_spilled_row(file)? {
+        while let Some(r) = read_spilled_row(&mut reader)? {
             p_rows.push(r);
         }
         if p_rows.is_empty() {
