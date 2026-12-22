@@ -34831,9 +34831,16 @@ impl Connection {
     /// grouped evaluator sorts groups ascending by key whatever the index.
     /// Every other `:memory:` GROUP BY keeps the mirror scan, which is cheaper.
     fn group_by_substrate_follows_memory_index_order(&self, select: &SelectStatement) -> bool {
-        if self.path != ":memory:" || self.time_travel_active.get() {
-            return false;
-        }
+        self.path == ":memory:"
+            && !self.time_travel_active.get()
+            && self.group_by_index_orders_groups_otherwise(select)
+    }
+
+    /// Whether an index of `select`'s table holds its plain-column GROUP BY keys
+    /// in an order other than ascending key order, or can stream its LIMIT.
+    /// Such a grouping belongs to the storage substrate, which walks the index;
+    /// an evaluator that sorts its groups by key would return another order.
+    fn group_by_index_orders_groups_otherwise(&self, select: &SelectStatement) -> bool {
         let SelectCore::Select {
             from: Some(from),
             group_by,
@@ -123649,6 +123656,11 @@ impl Connection {
         if self.has_live_vtab_instance(&table_schema.name) {
             return Ok(None);
         }
+        // This path sorts its groups ascending by key; stock walks the index.
+        if self.group_by_index_orders_groups_otherwise(select) {
+            record_route_fallback("scalar_aggregate", "index_group_order");
+            return Ok(None);
+        }
 
         let effective_label = alias.as_deref().unwrap_or(&name.name);
         let col_map: Vec<(String, String, bool)> = table_schema
@@ -123851,21 +123863,12 @@ impl Connection {
             })
             .collect();
 
-        if select.order_by.is_empty() && !group_cols.is_empty() {
-            // Deterministic SQLite GROUP BY key order via vectorized_sort.
-            let key_sort_terms: Vec<(usize, bool, NullsOrder, Option<String>)> = (0..group_cols.len())
-                .map(|g_pos| {
-                    let out_idx = outputs
-                        .iter()
-                        .position(|o| matches!(o, VectorizedAggOutput::GroupKey(p) if *p == g_pos))
-                        .expect("group key present in vectorized output");
-                    (out_idx, false, NullsOrder::First, None)
-                })
-                .collect();
-            sort_rows_by_resolved_order_terms(
+        if !order_by_names_every_group_key(&select.order_by, &group_by_rewritten) {
+            sort_vectorized_groups_by_key(
                 agg_cx.as_ref().or(Some(&self.root_cx)),
                 &mut result,
-                &key_sort_terms,
+                group_cols.len(),
+                &outputs,
                 policy,
                 self.collation_registry.as_ref(),
             )?;
@@ -126793,22 +126796,12 @@ impl Connection {
                 &outputs,
                 policy,
             )? {
-                if select.order_by.is_empty() && !group_cols.is_empty() {
-                    let key_sort_terms: Vec<(usize, bool, NullsOrder, Option<String>)> = (0..group_cols.len())
-                        .map(|g_pos| {
-                            let out_idx = outputs
-                                .iter()
-                                .position(
-                                    |o| matches!(o, VectorizedAggOutput::GroupKey(p) if *p == g_pos),
-                                )
-                                .expect("group key present in vectorized output");
-                            (out_idx, false, NullsOrder::First, None)
-                        })
-                        .collect();
-                    sort_rows_by_resolved_order_terms(
+                if !order_by_names_every_group_key(&select.order_by, &group_by_exprs) {
+                    sort_vectorized_groups_by_key(
                         Some(cx),
                         &mut vec_result,
-                        &key_sort_terms,
+                        group_cols.len(),
+                        &outputs,
                         policy,
                         self.collation_registry.as_ref(),
                     )?;
@@ -195935,6 +195928,36 @@ fn sort_rows_by_resolved_order_terms(
     });
 
     Ok(())
+}
+
+/// Whether ORDER BY names every GROUP BY key, so that no two groups tie in it.
+fn order_by_names_every_group_key(order_by: &[OrderingTerm], group_by: &[Expr]) -> bool {
+    group_by
+        .iter()
+        .all(|key| order_by.iter().any(|term| &term.expr == key))
+}
+
+/// Put the groups of a vectorized GROUP BY, which come in first-seen order, in
+/// ascending key order: the order SQLite returns them in, and the order in
+/// which groups that tie in a later (stable) ORDER BY sort must stay.
+fn sort_vectorized_groups_by_key(
+    cx: Option<&Cx>,
+    rows: &mut [Row],
+    group_key_count: usize,
+    outputs: &[VectorizedAggOutput],
+    policy: ExecutionRoutePolicy,
+    collation_registry: &Mutex<CollationRegistry>,
+) -> Result<()> {
+    let terms: Vec<(usize, bool, NullsOrder, Option<String>)> = (0..group_key_count)
+        .map(|key| {
+            let column = outputs
+                .iter()
+                .position(|output| matches!(output, VectorizedAggOutput::GroupKey(at) if *at == key))
+                .expect("group key present in vectorized output");
+            (column, false, NullsOrder::First, None)
+        })
+        .collect();
+    sort_rows_by_resolved_order_terms(cx, rows, &terms, policy, collation_registry)
 }
 
 /// Classify a parsed SQL [`Statement`] into its coarse execution-route label.

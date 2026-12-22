@@ -79,8 +79,9 @@ pub fn sort_batch(batch: &Batch, sort_keys: &[SortKeySpec]) -> Result<Batch, Str
         row_keys.push((encoded, row));
     }
 
-    // Sort by encoded keys.
-    row_keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    // Sort by encoded keys, then by row: rows with equal keys keep their input
+    // order, as in SQLite's sorter.
+    row_keys.sort_unstable();
 
     // Build sorted indices.
     let sorted_indices: Vec<usize> = row_keys.iter().map(|(_, idx)| *idx).collect();
@@ -722,6 +723,30 @@ mod tests {
             vals,
             vec![Some(10), Some(10), Some(20), Some(20), Some(30)],
             "bead_id={BEAD_SORT} case=duplicate_keys"
+        );
+    }
+
+    #[test]
+    fn sort_keeps_input_order_among_equal_keys() {
+        // Long enough that an unstable sort reorders equal keys.
+        let rows: Vec<(i64, i64)> = (0..500).map(|row| (row * 7 % 5, row)).collect();
+        let result = sort_batch(
+            &int_batch_two_cols(&rows),
+            &[SortKeySpec {
+                column_idx: 0,
+                direction: SortDirection::Desc,
+                null_ordering: NullOrdering::NullsLast,
+            }],
+        )
+        .unwrap();
+
+        let mut expected = rows;
+        expected.sort_by_key(|&(key, _)| std::cmp::Reverse(key));
+        let expected: Vec<Option<i64>> = expected.iter().map(|&(_, row)| Some(row)).collect();
+        assert_eq!(
+            get_int64_values(&result, 1),
+            expected,
+            "bead_id={BEAD_SORT} case=equal_keys_keep_input_order"
         );
     }
 

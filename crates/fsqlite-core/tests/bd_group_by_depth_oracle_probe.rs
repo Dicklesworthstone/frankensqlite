@@ -279,12 +279,24 @@ fn group_by_depth_match_rusqlite_oracle() {
               (1,'a',30,'a-hi'),(2,'a',10,'a-lo'),(3,'a',20,'a-mid'),\
               (4,'b',50,'b-hi'),(5,'b',40,'b-mid'),\
               (6,'c',NULL,'c-null'),(7,'c',5,'c-lo')",
+            // 60 groups of two rows, first seen in another order than by key
+            "CREATE TABLE ties(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<120) \
+             INSERT INTO ties SELECT i, (i*37)%60, i%7 FROM c",
         ] {
             f.execute(s).await.unwrap();
             r.execute(s, []).unwrap();
         }
 
         let queries = [
+            // groups that tie in ORDER BY stay in group-key order
+            "SELECT g, count(*) FROM ties GROUP BY g ORDER BY count(*)",
+            "SELECT g, count(*) FROM ties GROUP BY g ORDER BY count(*) LIMIT 5",
+            "SELECT g, sum(v) FROM ties GROUP BY g ORDER BY sum(v)",
+            "SELECT count(*) FROM ties GROUP BY g, v ORDER BY 1",
+            "SELECT v, g, count(*) FROM ties GROUP BY v, g ORDER BY v DESC",
+            "SELECT a.g, count(*) FROM ties a JOIN ties b ON a.id=b.id GROUP BY a.g ORDER BY count(*)",
+            "SELECT a.g, max(b.v) FROM ties a JOIN ties b ON a.id=b.id GROUP BY a.g ORDER BY max(b.v)",
             // min/max bare-column rule: `tag` and `id` come from the max(v) row per group
             "SELECT g, max(v), id, tag FROM t GROUP BY g ORDER BY g",
             "SELECT g, min(v), id, tag FROM t GROUP BY g ORDER BY g",

@@ -444,3 +444,121 @@ fn more_rows_than_one_batch_match_sqlite() {
             assert!(failures.is_empty(), "{}", failures.join("\n"));
         });
 }
+
+/// What the vectorized route must have done with a statement, so that the
+/// comparison is about that route and not about the scalar one behind it.
+enum Route {
+    /// This vectorized operator ran.
+    Ran(&'static str),
+    /// It handed the statement to the scalar route for this reason.
+    Declined(&'static str),
+}
+
+/// Groups that tie in the ORDER BY stay in key order, an index with a DESC
+/// column gives the groups its own order (bd-gazf2), and a SUM that overflows
+/// in a group past the LIMIT does not fail the statement (bd-7td98).
+#[test]
+fn group_order_and_late_overflows_match_sqlite() {
+    const SETUP: [&str; 7] = [
+        // 60 groups of two rows, first seen in another order than by key.
+        "CREATE TABLE ties(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)",
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 120) \
+         INSERT INTO ties SELECT i, (i * 37) % 60, i % 7 FROM c",
+        "CREATE TABLE ix(k INTEGER, suffix TEXT)",
+        "CREATE INDEX ix_desc ON ix(k, suffix DESC)",
+        "INSERT INTO ix VALUES (1, 'a'), (1, 'z'), (1, NULL), (2, 'b'), (2, 'c')",
+        "CREATE TABLE big(k INTEGER, n INTEGER)",
+        "INSERT INTO big VALUES (3, 4611686018427387904), (1, 10), (3, 4611686018427387904), \
+         (2, 20), (1, 11)",
+    ];
+    const AGGREGATE: Route = Route::Ran("vectorized_hash_aggregate");
+    const OVERFLOW: Route = Route::Declined("sum_overflow");
+    // (query, its route, whether SQLite refuses it)
+    const QUERIES: [(&str, Route, bool); 9] = [
+        (
+            "SELECT g, count(*) FROM ties GROUP BY g ORDER BY count(*)",
+            AGGREGATE,
+            false,
+        ),
+        (
+            "SELECT g, count(*) FROM ties GROUP BY g ORDER BY count(*) LIMIT 5",
+            AGGREGATE,
+            false,
+        ),
+        (
+            "SELECT g, sum(v) FROM ties GROUP BY g ORDER BY sum(v)",
+            AGGREGATE,
+            false,
+        ),
+        (
+            "SELECT a.g, count(*) FROM ties a JOIN ties b ON a.id = b.id GROUP BY a.g \
+             ORDER BY count(*)",
+            AGGREGATE,
+            false,
+        ),
+        (
+            "SELECT a.v, a.id FROM ties a JOIN ties b ON a.id = b.id ORDER BY a.v",
+            Route::Ran("vectorized_sort"),
+            false,
+        ),
+        (
+            "SELECT k, suffix, count(*) FROM ix GROUP BY k, suffix",
+            Route::Declined("index_group_order"),
+            false,
+        ),
+        (
+            "SELECT k, sum(n) FROM big GROUP BY k LIMIT 2",
+            OVERFLOW,
+            false,
+        ),
+        (
+            "SELECT k, sum(n) FROM big GROUP BY k LIMIT 3",
+            OVERFLOW,
+            true,
+        ),
+        ("SELECT k, sum(n) FROM big GROUP BY k", OVERFLOW, true),
+    ];
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let oracle = rusqlite::Connection::open_in_memory().unwrap();
+            let conn = Connection::open(":memory:").await.unwrap();
+            for sql in SETUP {
+                oracle.execute_batch(sql).unwrap();
+                conn.execute(sql).await.unwrap();
+            }
+            let mut failures = Vec::new();
+            for (sql, route, refused) in QUERIES {
+                let want = stock(&oracle, sql);
+                assert_eq!(want.is_err(), refused, "{sql}: {want:?}");
+                for vectorized in [true, false] {
+                    conn.set_vectorized_execution(vectorized);
+                    let got = ours(&conn, sql, false).await;
+                    if !same(&got, &want) {
+                        failures.push(format!(
+                            "vectorized={vectorized}: {sql}\n   stock: {want:?}\n   ours:  {got:?}"
+                        ));
+                    }
+                    if !vectorized {
+                        continue;
+                    }
+                    let report = conn.last_execution_route().expect("route report");
+                    let taken = match route {
+                        Route::Ran(operator) => report
+                            .vectorized_operators
+                            .iter()
+                            .any(|ran| ran == operator),
+                        Route::Declined(reason) => {
+                            report.fallback_reason.as_deref() == Some(reason)
+                        }
+                    };
+                    if !taken {
+                        failures.push(format!("{sql}: another route ran: {report:?}"));
+                    }
+                }
+            }
+            conn.close().await.unwrap();
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        });
+}
