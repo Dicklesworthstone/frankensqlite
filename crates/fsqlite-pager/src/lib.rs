@@ -127,7 +127,7 @@ pub use page_cache::{
     PageCacheQueueKind, ShardedPageCache, resolve_page_buffer_max,
 };
 pub use pager::{
-    ConnectionPagerOpenMode, HOLE_MARKER_SUFFIX, PAGER_METADATA_PUBLICATION_CONTRACTS, PagerCommitProfileSnapshot,
+    CheckpointDrain, ConnectionPagerOpenMode, HOLE_MARKER_SUFFIX, PAGER_METADATA_PUBLICATION_CONTRACTS, PagerCommitProfileSnapshot,
     PagerMetadataPublicationClass, PagerMetadataPublicationContract, PagerPublishedSnapshot,
     ParallelWalPublicationIntent, ReconfigureEmptyPageSizeOutcome, RollbackCleanup, SimplePager,
     SimplePagerCheckpointWriter, SimpleTransaction, SyncBeginSnapshot, WalCommitSyncPolicy,

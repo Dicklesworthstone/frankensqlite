@@ -5473,6 +5473,23 @@ impl PagerBackend {
         }
     }
 
+    /// Whether the WAL has grown enough beside open transactions to hold new
+    /// ones back for a checkpoint (`SimplePager::checkpoint_drain_is_due`).
+    fn checkpoint_drain_is_due(&self, frames: u64, interval: u64) -> bool {
+        match self {
+            Self::Memory(p) => p.checkpoint_drain_is_due(frames, interval),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.checkpoint_drain_is_due(frames, interval),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.checkpoint_drain_is_due(frames, interval),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.checkpoint_drain_is_due(frames, interval),
+            Self::Custom(p) => p.checkpoint_drain_is_due(frames, interval),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => false,
+        }
+    }
+
     /// Fast non-blocking advisory probe of the WAL frame count (`bd-ih8ak`).
     #[must_use]
     pub fn try_wal_frame_count_fast(&self) -> Option<usize> {
@@ -7117,6 +7134,27 @@ impl PagerBackend {
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
             Self::Native(_) => false,
         })
+    }
+
+    /// Hold this process's new transactions on the file back for a checkpoint
+    /// (`SimplePager::drain_for_checkpoint`, bd-qwg5c).
+    async fn drain_for_checkpoint(
+        &self,
+        cx: &Cx,
+        grown_to: Option<u64>,
+    ) -> Option<fsqlite_pager::CheckpointDrain> {
+        match self {
+            Self::Memory(p) => p.drain_for_checkpoint(cx, grown_to).await,
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.drain_for_checkpoint(cx, grown_to).await,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.drain_for_checkpoint(cx, grown_to).await,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.drain_for_checkpoint(cx, grown_to).await,
+            Self::Custom(p) => p.drain_for_checkpoint(cx, grown_to).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => None,
+        }
     }
 
     /// Run a WAL checkpoint.
@@ -84047,6 +84085,21 @@ impl Connection {
         self.active_concurrent_txn_count() > 0
     }
 
+    /// bd-qwg5c: whether the WAL has grown by twice its autocheckpoint size
+    /// beside other open transactions, so that this commit should hold new ones
+    /// back for a checkpoint. A moment without open transactions checkpoints it
+    /// earlier, at no cost to them.
+    fn wal_is_due_for_checkpoint_drain(&self) -> bool {
+        let interval = match u64::try_from(self.pragma_state.borrow().wal_autocheckpoint) {
+            Ok(pages) if pages > 0 => pages,
+            _ => return false,
+        };
+        self.pager.try_wal_frame_count_fast().is_some_and(|frames| {
+            self.pager
+                .checkpoint_drain_is_due(frames as u64, interval.saturating_mul(2))
+        })
+    }
+
     #[cfg(feature = "diagnostic-pragmas")]
     fn checkpoint_schedule_set_override_mode(
         &self,
@@ -84673,11 +84726,11 @@ impl Connection {
         if cfg!(feature = "bench-internals") {
             return false;
         }
-        if self.pager.journal_mode() != JournalMode::Wal
-            || self.path == ":memory:"
-            || self.wal_checkpoint_blocked_by_active_concurrent_txns()
-        {
+        if self.pager.journal_mode() != JournalMode::Wal || self.path == ":memory:" {
             return true;
+        }
+        if self.wal_checkpoint_blocked_by_active_concurrent_txns() {
+            return !self.wal_is_due_for_checkpoint_drain();
         }
         let raw = self.pragma_state.borrow().wal_autocheckpoint;
         if raw <= 0 {
@@ -84780,7 +84833,11 @@ impl Connection {
             }
             return;
         }
-        if self.wal_checkpoint_blocked_by_active_concurrent_txns() {
+        // bd-qwg5c: a checkpoint needs a moment without open transactions, and
+        // writers that commit without a pause never leave one. Once their WAL
+        // is due, the checkpoint below holds new transactions back.
+        let beside_open_txns = self.wal_checkpoint_blocked_by_active_concurrent_txns();
+        if beside_open_txns && !self.wal_is_due_for_checkpoint_drain() {
             tracing::debug!(
                 trace_id = next_trace_id(),
                 run_id = "auto-checkpoint",
@@ -84861,7 +84918,8 @@ impl Connection {
         // the whole WAL on every commit: that per-commit pass was the cliff past
         // the urgent threshold (~10 ms per autocommit at 4,000 frames).
         let urgent_retry_pending = Self::checkpoint_retry_pending(&snapshot);
-        if backfill_below_target
+        if !beside_open_txns
+            && backfill_below_target
             && (snapshot.wal_frames_estimate < snapshot.urgent_wal_frames_threshold.max(1)
                 || urgent_retry_pending)
         {
@@ -84882,7 +84940,9 @@ impl Connection {
             self.pager.page_size(),
             self.pragma_state.borrow().journal_size_limit,
         );
-        if Self::checkpoint_should_delay_for_write_pressure(&snapshot, journal_size_limit_exceeded) {
+        if !beside_open_txns
+            && Self::checkpoint_should_delay_for_write_pressure(&snapshot, journal_size_limit_exceeded)
+        {
             tracing::debug!(
                 trace_id = next_trace_id(),
                 run_id = "auto-checkpoint",
@@ -84937,8 +84997,34 @@ impl Connection {
             override_mode
         } else if peer_attached {
             CheckpointMode::Passive
+        } else if beside_open_txns {
+            CheckpointMode::Restart
         } else {
             Self::checkpoint_pick_auto_mode(&snapshot)
+        };
+        // A checkpoint needs the file to itself. Under the drain a transaction
+        // that begins during it waits; without one it would be refused as busy.
+        // A later commit retries.
+        let Some(drain) = self
+            .pager
+            .drain_for_checkpoint(
+                &cx,
+                beside_open_txns.then_some(snapshot.wal_frames_estimate),
+            )
+            .await
+        else {
+            tracing::debug!(
+                trace_id = next_trace_id(),
+                run_id = "auto-checkpoint",
+                scenario_id = "checkpoint_schedule",
+                wal_frames_estimate = snapshot.wal_frames_estimate,
+                "auto-checkpoint deferred: another transaction or checkpoint is open"
+            );
+            #[cfg(feature = "bench-internals")]
+            if let Some(record) = autocheckpoint_record {
+                record.finish(AutocheckpointTerminal::ActiveConcurrent);
+            }
+            return;
         };
         let checkpoint_metrics_before = fsqlite_wal::GLOBAL_WAL_METRICS.snapshot();
         #[cfg(feature = "bench-internals")]
@@ -85023,6 +85109,10 @@ impl Connection {
                 }
             }
         }
+        if result.wal_was_reset {
+            drain.wal_was_reset();
+        }
+        drop(drain);
         #[cfg(feature = "bench-internals")]
         if let Some(record) = autocheckpoint_record.as_mut() {
             record.returned_from_pager(if result.completed {

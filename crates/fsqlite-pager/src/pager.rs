@@ -9094,6 +9094,49 @@ impl Drop for WalIndexRebuildDrain {
     }
 }
 
+/// How long a checkpoint of a grown WAL first waits for the open transactions.
+/// Each wait in a row that one of them outlasts doubles the next wait and the
+/// WAL growth before it, so a transaction that stays open costs its peers a
+/// constant few milliseconds per checkpoint interval.
+const CHECKPOINT_DRAIN_BUDGET: Duration = Duration::from_millis(5);
+const CHECKPOINT_DRAIN_MAX_DOUBLINGS: u32 = 4;
+
+/// How long a new transaction or opener waits for a drained checkpoint before
+/// it takes the gate's own answer.
+const CHECKPOINT_DRAIN_ADMISSION_WAIT: Duration = Duration::from_secs(1);
+
+/// First and longest pause between two looks at a draining gate.
+const CHECKPOINT_DRAIN_FIRST_PAUSE: Duration = Duration::from_micros(50);
+const CHECKPOINT_DRAIN_LONGEST_PAUSE: Duration = Duration::from_millis(1);
+
+/// Holds new same-process transactions and openers of one database back while
+/// an autocheckpoint runs (bd-qwg5c). They wait; they are not refused.
+///
+/// Writers that commit without a pause never leave a moment without an open
+/// transaction, and a checkpoint needs one, so the WAL grew for as long as they
+/// ran.
+#[derive(Debug)]
+pub struct CheckpointDrain {
+    gate: Arc<PagerMaintenanceGate>,
+}
+
+impl CheckpointDrain {
+    /// The checkpoint reset the WAL: its growth is measured from zero again.
+    pub fn wal_was_reset(&self) {
+        self.gate
+            .last_drain_frames
+            .store(0, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Drop for CheckpointDrain {
+    fn drop(&mut self) {
+        self.gate
+            .checkpoint_drain_epoch
+            .fetch_add(1, AtomicOrdering::AcqRel);
+    }
+}
+
 #[derive(Debug, Default)]
 struct PagerMaintenanceGate {
     state: Mutex<PagerMaintenanceState>,
@@ -9104,6 +9147,14 @@ struct PagerMaintenanceGate {
     /// pagers share this atomic, and only the holder of the matching monotonic
     /// owner id may transition or clear the recovery barrier.
     rollback_recovery_pending: Arc<AtomicUsize>,
+    /// Odd while a [`CheckpointDrain`] lives; each one advances it by two.
+    checkpoint_drain_epoch: AtomicU64,
+    /// WAL frames when the last drain of a grown WAL ran, `0` once a checkpoint
+    /// under one reset it.
+    last_drain_frames: AtomicU64,
+    /// Drains in a row that an open transaction outlasted, at most
+    /// [`CHECKPOINT_DRAIN_MAX_DOUBLINGS`].
+    outlasted_drains: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -9168,6 +9219,131 @@ impl Drop for JournalModeMaintenanceUpgrade<'_> {
 }
 
 impl PagerMaintenanceGate {
+    fn checkpoint_drain_epoch(&self) -> u64 {
+        self.checkpoint_drain_epoch.load(AtomicOrdering::Acquire)
+    }
+
+    /// Whether a WAL of `frames` frames has grown enough since the last drain
+    /// to hold new transactions back for another.
+    fn checkpoint_drain_is_due(&self, frames: u64, interval: u64) -> bool {
+        let last = self.last_drain_frames.load(AtomicOrdering::Relaxed);
+        // Fewer frames than then: another checkpoint reset the WAL.
+        let Some(grown) = frames.checked_sub(last) else {
+            return frames >= interval;
+        };
+        let outlasted = self.outlasted_drains.load(AtomicOrdering::Relaxed);
+        grown >= interval.saturating_mul(1 << outlasted.min(CHECKPOINT_DRAIN_MAX_DOUBLINGS))
+    }
+
+    /// Hold new transactions and openers back until the returned drain is
+    /// dropped, once no transaction or opener is left. `grown_to` is the frame
+    /// count of a WAL that is due for this and allows a short wait for them;
+    /// without it, one open transaction is enough to answer `None`.
+    async fn drain_for_checkpoint(
+        self: &Arc<Self>,
+        cx: &Cx,
+        grown_to: Option<u64>,
+    ) -> Option<CheckpointDrain> {
+        let epoch = self.checkpoint_drain_epoch();
+        if epoch % 2 == 1
+            || self
+                .checkpoint_drain_epoch
+                .compare_exchange(
+                    epoch,
+                    epoch + 1,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                )
+                .is_err()
+        {
+            return None;
+        }
+        let drain = CheckpointDrain {
+            gate: Arc::clone(self),
+        };
+        let outlasted = self.outlasted_drains.load(AtomicOrdering::Relaxed);
+        let budget = grown_to.map_or(Duration::ZERO, |_| {
+            CHECKPOINT_DRAIN_BUDGET * (1 << outlasted.min(CHECKPOINT_DRAIN_MAX_DOUBLINGS))
+        });
+        let deadline = Instant::now() + budget;
+        let mut pause = CHECKPOINT_DRAIN_FIRST_PAUSE;
+        let drained = loop {
+            {
+                let state = self.state.lock().ok()?;
+                if state.active_openers == 0 && state.active_transactions == 0 {
+                    break true;
+                }
+            }
+            if Instant::now() >= deadline
+                || await_pager_admission(
+                    cx,
+                    None,
+                    asupersync::time::sleep(asupersync::time::wall_now(), pause),
+                )
+                .await
+                .is_err()
+            {
+                break false;
+            }
+            pause = pause.saturating_mul(2).min(CHECKPOINT_DRAIN_LONGEST_PAUSE);
+        };
+        if let Some(frames) = grown_to {
+            self.last_drain_frames
+                .store(frames, AtomicOrdering::Relaxed);
+            let outlasted = if drained {
+                0
+            } else {
+                (outlasted + 1).min(CHECKPOINT_DRAIN_MAX_DOUBLINGS)
+            };
+            self.outlasted_drains
+                .store(outlasted, AtomicOrdering::Relaxed);
+        }
+        drained.then_some(drain)
+    }
+
+    /// Wait while a [`CheckpointDrain`] holds new admissions back, and return
+    /// the epoch the caller goes on in.
+    async fn wait_out_checkpoint_drain(&self, cx: &Cx) -> Result<u64> {
+        let mut epoch = self.checkpoint_drain_epoch();
+        if epoch.is_multiple_of(2) {
+            return Ok(epoch);
+        }
+        let deadline = Instant::now() + CHECKPOINT_DRAIN_ADMISSION_WAIT;
+        let mut pause = CHECKPOINT_DRAIN_FIRST_PAUSE;
+        while epoch % 2 == 1 && Instant::now() < deadline {
+            await_pager_admission(
+                cx,
+                None,
+                asupersync::time::sleep(asupersync::time::wall_now(), pause),
+            )
+            .await?;
+            pause = pause.saturating_mul(2).min(CHECKPOINT_DRAIN_LONGEST_PAUSE);
+            epoch = self.checkpoint_drain_epoch();
+        }
+        Ok(epoch)
+    }
+
+    /// Whether `result` is a refusal that a checkpoint drain can explain: one
+    /// has started or ended since `epoch`. The admission is then tried again.
+    fn refused_by_checkpoint_drain<T>(&self, result: &Result<T>, epoch: u64) -> bool {
+        matches!(result, Err(FrankenError::Busy)) && self.checkpoint_drain_epoch() != epoch
+    }
+
+    /// Run `admit` outside any checkpoint drain.
+    async fn admit_outside_checkpoint_drain<T>(
+        &self,
+        cx: &Cx,
+        mut admit: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        loop {
+            let epoch = self.wait_out_checkpoint_drain(cx).await?;
+            let admission = admit();
+            if !self.refused_by_checkpoint_drain(&admission, epoch) {
+                return admission;
+            }
+        }
+    }
+
     fn rollback_recovery_owner(&self) -> Option<RollbackRecoveryOwnerId> {
         RollbackRecoveryOwnerId::new(self.rollback_recovery_pending.load(AtomicOrdering::Acquire))
     }
@@ -22234,6 +22410,11 @@ where
         {
             return None;
         }
+        // bd-qwg5c: the asynchronous begin waits for a checkpoint drain.
+        let drain_epoch = self.maintenance_gate.checkpoint_drain_epoch();
+        if drain_epoch % 2 == 1 {
+            return None;
+        }
         #[cfg(feature = "native")]
         if cx.mask_depth() == 0
             && (cx.is_cancel_requested()
@@ -22325,10 +22506,16 @@ where
             return None;
         }
         let wal_identity = Some(prev_sig.wal_identity);
-        let mut maintenance_lease = match self
+        let admission = self
             .maintenance_gate
-            .enter_transaction_with_recovery_owner(None)
+            .enter_transaction_with_recovery_owner(None);
+        if self
+            .maintenance_gate
+            .refused_by_checkpoint_drain(&admission, drain_epoch)
         {
+            return None;
+        }
+        let mut maintenance_lease = match admission {
             Ok(lease) => lease,
             Err(err) => return Some(Err(err)),
         };
@@ -22733,8 +22920,18 @@ where
         mode: TransactionMode,
         recycled: &mut Option<Box<SimpleTransaction<V>>>,
     ) -> Result<Box<SimpleTransaction<V>>> {
-        self.begin_boxed_reusing_impl(cx, mode, recycled, false)
-            .await
+        loop {
+            let epoch = self.maintenance_gate.wait_out_checkpoint_drain(cx).await?;
+            let begun = self
+                .begin_boxed_reusing_impl(cx, mode, recycled, false)
+                .await;
+            if !self
+                .maintenance_gate
+                .refused_by_checkpoint_drain(&begun, epoch)
+            {
+                return begun;
+            }
+        }
     }
 
     /// Begin the initial open-time read-only reload transaction while borrowing
@@ -28833,8 +29030,11 @@ where
             settle_process_root_finalizations_for_path(&db_path).await?;
         }
         let path_maintenance_gate = maintenance_gate_for_canonical_backend(&*vfs, &db_path);
-        let (path_maintenance_lease, path_orphaned_recovery_claim) =
-            path_maintenance_gate.enter_readwrite_open_for_orphan_recovery()?;
+        let (path_maintenance_lease, path_orphaned_recovery_claim) = path_maintenance_gate
+            .admit_outside_checkpoint_drain(cx, || {
+                path_maintenance_gate.enter_readwrite_open_for_orphan_recovery()
+            })
+            .await?;
         #[cfg(all(feature = "native", any(unix, windows)))]
         let (pending_namespace, replace_quiescent_namespace_record) =
             if !vfs.uses_host_filesystem() {
@@ -28954,8 +29154,11 @@ where
             if Arc::ptr_eq(&maintenance_gate, &path_maintenance_gate) {
                 (path_maintenance_lease, path_orphaned_recovery_claim)
             } else {
-                let (identity_lease, identity_claim) =
-                    maintenance_gate.enter_readwrite_open_for_orphan_recovery()?;
+                let (identity_lease, identity_claim) = maintenance_gate
+                    .admit_outside_checkpoint_drain(cx, || {
+                        maintenance_gate.enter_readwrite_open_for_orphan_recovery()
+                    })
+                    .await?;
                 drop(path_orphaned_recovery_claim);
                 drop(path_maintenance_lease);
                 (identity_lease, identity_claim)
@@ -29846,7 +30049,9 @@ where
             settle_process_root_finalizations_for_path(&db_path).await?;
         }
         let path_maintenance_gate = maintenance_gate_for_canonical_backend(&*vfs, &db_path);
-        let path_maintenance_lease = path_maintenance_gate.enter_open()?;
+        let path_maintenance_lease = path_maintenance_gate
+            .admit_outside_checkpoint_drain(cx, || path_maintenance_gate.enter_open())
+            .await?;
         // bd-j2dtf: an immutable open reads no sidecar and takes no lock,
         // the namespace gate's included.
         #[cfg(all(feature = "native", any(unix, windows)))]
@@ -29943,7 +30148,9 @@ where
         let maintenance_open_lease = if Arc::ptr_eq(&maintenance_gate, &path_maintenance_gate) {
             path_maintenance_lease
         } else {
-            let identity_lease = maintenance_gate.enter_open()?;
+            let identity_lease = maintenance_gate
+                .admit_outside_checkpoint_drain(cx, || maintenance_gate.enter_open())
+                .await?;
             drop(path_maintenance_lease);
             identity_lease
         };
@@ -47082,6 +47289,28 @@ where
         self.checkpoint_inner(cx, mode, true).await
     }
 
+    /// Whether a WAL of `frames` frames, checkpointed every `interval`, has
+    /// grown enough beside open transactions for [`Self::drain_for_checkpoint`]
+    /// to wait for them (bd-qwg5c).
+    #[must_use]
+    pub fn checkpoint_drain_is_due(&self, frames: u64, interval: u64) -> bool {
+        self.maintenance_gate
+            .checkpoint_drain_is_due(frames, interval)
+    }
+
+    /// Hold new transactions and openers of this process back for a
+    /// checkpoint. `None` when one is still open, after a wait of a few
+    /// milliseconds if the WAL has `grown_to` a size that is due (bd-qwg5c).
+    pub async fn drain_for_checkpoint(
+        &self,
+        cx: &Cx,
+        grown_to: Option<u64>,
+    ) -> Option<CheckpointDrain> {
+        self.maintenance_gate
+            .drain_for_checkpoint(cx, grown_to)
+            .await
+    }
+
     #[allow(clippy::await_holding_lock, clippy::too_many_lines)]
     async fn checkpoint_inner(
         &self,
@@ -47144,12 +47373,25 @@ where
                     Err(error) => return Err(error),
                 };
                 if needs_recovery {
-                    let mut reader = self.begin(cx, TransactionMode::ReadOnly).await?;
+                    // Not `begin`: that waits for the checkpoint drain this
+                    // checkpoint may be running under.
+                    let mut reader = self
+                        .begin_boxed_reusing_impl(
+                            cx,
+                            TransactionMode::ReadOnly,
+                            &mut None,
+                            false,
+                        )
+                        .await?;
                     reader.rollback(cx).await?;
                     settle_pending_group_commit_finalization(&self.group_commit_queue).await?;
                 }
             }
         }
+        // bd-qwg5c: whoever asked for this checkpoint (a close, a PRAGMA, VACUUM),
+        // a transaction or opener that comes in during it waits instead of being
+        // refused. `None` under the caller's own drain, or with one still open.
+        let _drain = self.maintenance_gate.drain_for_checkpoint(cx, None).await;
         let maintenance_lease = self.maintenance_gate.enter_exclusive_maintenance()?;
         self.validate_namespace_binding()?;
         let cleanup_cx = cleanup_child_cx(cx);
