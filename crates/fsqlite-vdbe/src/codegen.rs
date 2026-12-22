@@ -36596,6 +36596,7 @@ pub fn codegen_insert(
                     0,
                 );
             }
+            emit_not_null_constraints(b, table, col_regs, stmt_level, None);
             emit_check_constraints(
                 b,
                 table,
@@ -36603,7 +36604,6 @@ pub fn codegen_insert(
                 stmt_level,
                 None,
             );
-            emit_not_null_constraints(b, table, col_regs, stmt_level, None);
             let pk_oe = effective_oe(
                 stmt_level,
                 table
@@ -37119,6 +37119,7 @@ fn emit_upsert_do_update_apply(
     // bd-nn29x: stock codes the DO UPDATE as an UPDATE under ABORT
     // (`sqlite3UpsertDoUpdate` passes OE_Abort), so its constraint failures
     // undo the whole statement whatever the outer `OR` clause says.
+    emit_not_null_constraints(b, table, existing_regs, Some(ConflictAction::Abort), None);
     emit_check_constraints(
         b,
         table,
@@ -37126,7 +37127,6 @@ fn emit_upsert_do_update_apply(
         Some(ConflictAction::Abort),
         None,
     );
-    emit_not_null_constraints(b, table, existing_regs, Some(ConflictAction::Abort), None);
     emit_index_deletes_for_update(b, table, cursor, None);
     b.emit_op(Opcode::Delete, cursor, 0, 0, P4::None, OPFLAG_ISUPDATE);
 
@@ -37526,6 +37526,7 @@ fn codegen_insert_values(
         } else {
             None
         };
+        emit_not_null_constraints(b, table, val_regs, stmt_level, ignore_skip);
         emit_check_constraints(
             b,
             table,
@@ -37533,7 +37534,6 @@ fn codegen_insert_values(
             stmt_level,
             check_ignore,
         );
-        emit_not_null_constraints(b, table, val_regs, stmt_level, ignore_skip);
 
         // Apply column type affinities again before packing the record only
         // when constraints between the two passes can mutate a column register.
@@ -38657,6 +38657,7 @@ fn codegen_insert_select(
     } else {
         None
     };
+    emit_not_null_constraints(b, target_table, final_regs, stmt_level, ignore_target);
     emit_check_constraints(
         b,
         target_table,
@@ -38664,7 +38665,6 @@ fn codegen_insert_select(
         stmt_level,
         check_ignore,
     );
-    emit_not_null_constraints(b, target_table, final_regs, stmt_level, ignore_target);
     let pk_oe = effective_rowid_oe(target_table, stmt_level);
 
     let aff_str = target_table.affinity_string();
@@ -38957,6 +38957,7 @@ fn codegen_insert_select_without_from(
         P4::Affinity(target_table.affinity_string()),
         0,
     );
+    emit_not_null_constraints(b, target_table, final_regs, stmt_level, ignore_target);
     emit_check_constraints(
         b,
         target_table,
@@ -38964,7 +38965,6 @@ fn codegen_insert_select_without_from(
         stmt_level,
         check_ignore,
     );
-    emit_not_null_constraints(b, target_table, final_regs, stmt_level, ignore_target);
 
     // Apply column type affinities before packing the record, again only when
     // the constraints could have changed a register (bd-w4pr1.13.21, lever A).
@@ -39736,6 +39736,7 @@ pub fn codegen_update(
             .or_else(|| table.columns.iter().position(|col| col.is_ipk))
             .map_or(matched_rowid_reg, |ipk_idx| col_regs + ipk_idx as i32)
     });
+    emit_not_null_constraints(b, table, col_regs, stmt.or_conflict, not_null_ignore_label);
     emit_check_constraints(
         b,
         table,
@@ -39743,7 +39744,6 @@ pub fn codegen_update(
         stmt.or_conflict,
         constraint_ignore_label,
     );
-    emit_not_null_constraints(b, table, col_regs, stmt.or_conflict, not_null_ignore_label);
 
     // Constraints passed: now perform the destructive delete+insert rewrite.
     // Index maintenance (bd-2f9t): Delete OLD index entries. The indexed key
@@ -40896,6 +40896,7 @@ fn codegen_update_from(
             .or_else(|| target.columns.iter().position(|col| col.is_ipk))
             .map_or(old_rowid_reg, |ipk_idx| col_regs + ipk_idx as i32)
     });
+    emit_not_null_constraints(b, target, col_regs, stmt.or_conflict, not_null_ignore_label);
     emit_check_constraints(
         b,
         target,
@@ -40903,7 +40904,6 @@ fn codegen_update_from(
         stmt.or_conflict,
         constraint_ignore_label,
     );
-    emit_not_null_constraints(b, target, col_regs, stmt.or_conflict, not_null_ignore_label);
 
     // Constraints passed: NOW perform the destructive rewrite. Old index
     // entries are read from the cursor (re-seeked onto the unchanged old row)
@@ -43507,6 +43507,7 @@ fn emit_without_rowid_upsert_do_update_apply(
     // bd-nn29x: the DO UPDATE runs under ABORT whatever the outer `OR` clause
     // says (stock `sqlite3UpsertDoUpdate` passes OE_Abort), for its CHECK, NOT
     // NULL and UNIQUE checks alike.
+    emit_not_null_constraints(b, table, existing_regs, Some(ConflictAction::Abort), None);
     emit_check_constraints(
         b,
         table,
@@ -43514,7 +43515,6 @@ fn emit_without_rowid_upsert_do_update_apply(
         Some(ConflictAction::Abort),
         None,
     );
-    emit_not_null_constraints(b, table, existing_regs, Some(ConflictAction::Abort), None);
 
     // Remove the OLD secondary-index entries (read from the cursor's old row)
     // and the OLD table row, then insert the rewritten row + new index entries.
@@ -44447,6 +44447,7 @@ fn codegen_update_without_rowid(
             })
             .then_some(row_done)
     });
+    emit_not_null_constraints(b, table, col_regs, stmt.or_conflict, not_null_ignore_skip);
     emit_check_constraints(
         b,
         table,
@@ -44454,7 +44455,6 @@ fn codegen_update_without_rowid(
         stmt.or_conflict,
         ignore_skip,
     );
-    emit_not_null_constraints(b, table, col_regs, stmt.or_conflict, not_null_ignore_skip);
 
     // Apply column affinities before the primary-key probe so the comparison
     // and the stored record agree on representation.
@@ -45533,7 +45533,12 @@ fn emit_check_constraints(
 /// Emit NOT NULL constraint validation for INSERT/UPDATE.
 ///
 /// For each column with `not_null == true` (and not an IPK, which can't be NULL),
-/// emits `HaltIfNull` to abort with SQLITE_CONSTRAINT if the value is NULL.
+/// emits a check that aborts with SQLITE_CONSTRAINT if the value is NULL.
+///
+/// Comes before the CHECK constraints, as in stock's
+/// `sqlite3GenerateConstraintChecks`: REPLACE stores a column's DEFAULT instead
+/// of the NULL, and the generated columns, their own NOT NULL and every CHECK
+/// judge the row with that value (bd-nndef).
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_not_null_constraints(
     b: &mut ProgramBuilder,
@@ -45553,8 +45558,32 @@ fn emit_not_null_constraints(
         Vec::new()
     };
 
-    for (col_idx, col) in table.columns.iter().enumerate() {
-        if (col.notnull || wr_pk.contains(&col_idx)) && !col.is_ipk {
+    let is_generated = |col: &ColumnInfo| col.generated_expr.is_some();
+    let mut default_stored = false;
+    // Generated columns go last: a DEFAULT can change their values.
+    let (generated, given): (Vec<_>, Vec<_>) = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(col_idx, col)| (col.notnull || wr_pk.contains(col_idx)) && !col.is_ipk)
+        .partition(|(_, col)| is_generated(col));
+    for (columns, last) in [(given, false), (generated, true)] {
+        if last && default_stored && table.columns.iter().any(is_generated) {
+            let emit_affinity = |b: &mut ProgramBuilder| {
+                b.emit_op(
+                    Opcode::Affinity,
+                    val_regs,
+                    table.columns.len() as i32,
+                    0,
+                    P4::Affinity(table.affinity_string()),
+                    0,
+                );
+            };
+            emit_affinity(b);
+            emit_stored_generated_columns(b, table, val_regs);
+            emit_affinity(b);
+        }
+        for (col_idx, col) in columns {
             let reg = if let Some(expr) = virtual_generated_column_expr(col, table) {
                 // A VIRTUAL column's register holds NULL (the record leaves
                 // it out). Evaluate its value in scratch storage for the
@@ -45584,10 +45613,11 @@ fn emit_not_null_constraints(
             // every other action (incl. the default ABORT) errors.
             let oe = effective_oe(stmt_level, col.conflict_action);
             if oe == OE_REPLACE
-                && col.generated_expr.is_none()
+                && !is_generated(col)
                 && col.default_value.is_some()
                 && emit_default_value(b, col, reg).is_ok()
             {
+                default_stored = true;
                 b.emit_jump_to_label(Opcode::NotNull, reg, 0, ok_label, P4::None, 0);
             }
             match (oe == OE_IGNORE, ignore_label) {

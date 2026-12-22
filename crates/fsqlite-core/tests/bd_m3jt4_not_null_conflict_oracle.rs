@@ -8,6 +8,10 @@
 //! statement runs on a fresh database, with its parameters bound both through
 //! `execute_with_params` and a prepared statement; compared with stock
 //! (rusqlite, bundled): the outcome (changed rows or the error), then the table.
+//!
+//! bd-nndef: that DEFAULT is the row's value for the rest of the row too. The
+//! generated columns kept what they computed from the NULL, and a CHECK was
+//! judged before the DEFAULT was there, so a row that breaks it was stored.
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
@@ -42,6 +46,43 @@ const TEXT_DEFAULT: &[&str] = &[
     "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL DEFAULT 'dflt', c INT)",
     "INSERT INTO t VALUES (1, 'x', 1)",
 ];
+const GENERATED: &[&str] = &[
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL NOT NULL DEFAULT 5, c TEXT NOT NULL DEFAULT 7, \
+     s AS (b * 2 || c) STORED, v AS (s || typeof(c)), u INTEGER AS (b + 1) STORED UNIQUE)",
+    "CREATE INDEX t_v ON t(v)",
+    "INSERT INTO t(a, b, c) VALUES (1, 7.5, 'x')",
+];
+const GENERATED_WITHOUT_ROWID: &[&str] = &[
+    "CREATE TABLE t(a INTEGER NOT NULL DEFAULT 1, b NOT NULL DEFAULT 5, s AS (a + b) STORED, \
+     v AS (a * b), PRIMARY KEY (b, a)) WITHOUT ROWID",
+    "INSERT INTO t(a, b) VALUES (1, 7)",
+];
+const GENERATED_TEMP: &[&str] = &[
+    "CREATE TEMP TABLE t(a INTEGER PRIMARY KEY, b NOT NULL DEFAULT 5, s AS (b * 2) STORED UNIQUE, \
+     v AS (b * 3) UNIQUE)",
+    "INSERT INTO t(a, b) VALUES (1, 7)",
+];
+const GENERATED_NOT_NULL: &[&str] = &[
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, s NOT NULL AS (nullif(b, 3)) STORED, \
+     v NOT NULL AS (nullif(b, 4)), b NOT NULL DEFAULT 5, c NOT NULL DEFAULT 3)",
+    "INSERT INTO t(a, b) VALUES (1, 7)",
+];
+const DEFAULT_BREAKS_CHECK: &[&str] = &[
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL DEFAULT 5 CHECK (b <> 5))",
+    "INSERT INTO t VALUES (1, 7)",
+];
+const DEFAULT_BREAKS_GENERATED_CHECK: &[&str] = &[
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL DEFAULT 5, s AS (b * 2) STORED CHECK (s < 10))",
+    "INSERT INTO t(a, b) VALUES (1, 4)",
+];
+const IGNORE_BEFORE_CHECK: &[&str] = &[
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL ON CONFLICT IGNORE, c CHECK (c > 0))",
+    "INSERT INTO t VALUES (1, 7, 1)",
+];
+const NOT_NULL_AND_CHECK: &[&str] = &[
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL CHECK (b IS NOT NULL))",
+    "INSERT INTO t VALUES (1, 7)",
+];
 
 const CASES: &[Case] = &[
     // The reported shapes.
@@ -69,6 +110,38 @@ const CASES: &[Case] = &[
     // The default ABORT still errors.
     Case { setup: NO_DEFAULT, statement: "INSERT INTO t VALUES (?1, ?2)", params: &[Some(2), None] },
     Case { setup: WITH_DEFAULT, statement: "UPDATE t SET b = NULL", params: &[] },
+    // Generated columns follow the DEFAULT (bd-nndef).
+    Case { setup: GENERATED, statement: "INSERT OR REPLACE INTO t(a, b, c) VALUES (2, NULL, NULL)", params: &[] },
+    Case { setup: GENERATED, statement: "INSERT OR REPLACE INTO t(a, b) VALUES (?1, ?2)", params: &[Some(2), None] },
+    Case { setup: GENERATED, statement: "INSERT OR REPLACE INTO t(a, b, c) VALUES (2, 7, NULL), (3, NULL, 1), (4, NULL, NULL)", params: &[] },
+    Case { setup: GENERATED, statement: "INSERT OR REPLACE INTO t(a, b, c) SELECT a + 1, NULL, NULL FROM t", params: &[] },
+    Case { setup: GENERATED, statement: "INSERT OR REPLACE INTO t(a, b, c) SELECT 2, NULL, 'y'", params: &[] },
+    Case { setup: GENERATED, statement: "UPDATE OR REPLACE t SET b = NULL", params: &[] },
+    Case { setup: GENERATED, statement: "UPDATE OR REPLACE t SET b = ?1, c = ?1 WHERE a = ?2", params: &[None, Some(1)] },
+    Case { setup: GENERATED, statement: "UPDATE OR REPLACE t SET c = q.n FROM (SELECT NULL AS n) AS q", params: &[] },
+    Case { setup: GENERATED_WITHOUT_ROWID, statement: "INSERT OR REPLACE INTO t(a, b) VALUES (NULL, 7), (2, NULL)", params: &[] },
+    Case { setup: GENERATED_WITHOUT_ROWID, statement: "UPDATE OR REPLACE t SET b = NULL", params: &[] },
+    Case { setup: GENERATED_WITHOUT_ROWID, statement: "UPDATE OR REPLACE t SET b = q.n FROM (SELECT NULL AS n) AS q", params: &[] },
+    Case { setup: GENERATED_TEMP, statement: "INSERT OR REPLACE INTO t(a, b) VALUES (2, NULL), (3, NULL)", params: &[] },
+    Case { setup: GENERATED_TEMP, statement: "UPDATE OR REPLACE t SET b = ?1", params: &[None] },
+    // A generated column's own NOT NULL judges the value computed from it.
+    Case { setup: GENERATED_NOT_NULL, statement: "INSERT OR REPLACE INTO t(a, b, c) VALUES (2, NULL, NULL)", params: &[] },
+    Case { setup: GENERATED_NOT_NULL, statement: "INSERT OR REPLACE INTO t(a, b) VALUES (2, 3)", params: &[] },
+    Case { setup: GENERATED_NOT_NULL, statement: "INSERT OR REPLACE INTO t(a, b) VALUES (2, 4)", params: &[] },
+    Case { setup: GENERATED_NOT_NULL, statement: "INSERT INTO t(a, b, c) VALUES (2, 3, NULL)", params: &[] },
+    Case { setup: GENERATED_NOT_NULL, statement: "UPDATE OR REPLACE t SET b = NULL", params: &[] },
+    // CHECK comes after NOT NULL and sees the DEFAULT.
+    Case { setup: DEFAULT_BREAKS_CHECK, statement: "INSERT OR REPLACE INTO t VALUES (2, NULL)", params: &[] },
+    Case { setup: DEFAULT_BREAKS_CHECK, statement: "INSERT OR REPLACE INTO t VALUES (?1, ?2)", params: &[Some(2), None] },
+    Case { setup: DEFAULT_BREAKS_CHECK, statement: "UPDATE OR REPLACE t SET b = NULL", params: &[] },
+    Case { setup: DEFAULT_BREAKS_CHECK, statement: "UPDATE OR REPLACE t SET b = q.n FROM (SELECT NULL AS n) AS q", params: &[] },
+    Case { setup: DEFAULT_BREAKS_GENERATED_CHECK, statement: "INSERT OR REPLACE INTO t(a, b) VALUES (2, NULL)", params: &[] },
+    Case { setup: DEFAULT_BREAKS_GENERATED_CHECK, statement: "UPDATE OR REPLACE t SET b = NULL", params: &[] },
+    Case { setup: IGNORE_BEFORE_CHECK, statement: "INSERT INTO t VALUES (2, NULL, -1), (3, 1, 1)", params: &[] },
+    Case { setup: IGNORE_BEFORE_CHECK, statement: "UPDATE t SET b = NULL, c = -1", params: &[] },
+    Case { setup: NOT_NULL_AND_CHECK, statement: "INSERT INTO t VALUES (2, NULL)", params: &[] },
+    Case { setup: NOT_NULL_AND_CHECK, statement: "UPDATE t SET b = NULL", params: &[] },
+    Case { setup: NOT_NULL_AND_CHECK, statement: "INSERT INTO t VALUES (1, 2) ON CONFLICT(a) DO UPDATE SET b = NULL", params: &[] },
 ];
 
 const STATE: &str = "SELECT * FROM t ORDER BY a";
