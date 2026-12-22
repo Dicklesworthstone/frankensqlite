@@ -3990,6 +3990,7 @@ pub fn codegen_select(
                     idx.supports_direct_column_lookup()
                         && idx.key_term_count() == 1
                         && !idx.key_term_descending(0)
+                        && index_key_is_binary(idx, 0)
                         && idx
                             .columns
                             .first()
@@ -4011,7 +4012,7 @@ pub fn codegen_select(
                 {
                     return None;
                 }
-                if !index_range_fast_path_is_safe(table, table_alias, schema, &col_name, &range) {
+                if !index_range_fast_path_is_safe(table, table_alias, schema, idx, 0, &range) {
                     return None;
                 }
                 Some((col_name, idx, range))
@@ -4052,8 +4053,7 @@ pub fn codegen_select(
                     {
                         return None;
                     }
-                    if !index_range_fast_path_is_safe(table, table_alias, schema, &col_name, &range)
-                    {
+                    if !index_range_fast_path_is_safe(table, table_alias, schema, idx, 0, &range) {
                         return None;
                     }
                     Some((col_name, idx, range))
@@ -4622,6 +4622,7 @@ pub fn codegen_select(
                     idx.supports_direct_column_lookup()
                         && idx.key_term_count() == 1
                         && !idx.key_term_descending(0)
+                        && index_key_is_binary(idx, 0)
                         && idx
                             .columns
                             .first()
@@ -4637,7 +4638,7 @@ pub fn codegen_select(
                 ) {
                     return None;
                 }
-                if !index_range_fast_path_is_safe(table, table_alias, schema, &col_name, &range) {
+                if !index_range_fast_path_is_safe(table, table_alias, schema, idx, 0, &range) {
                     return None;
                 }
                 Some((idx, range))
@@ -10273,19 +10274,43 @@ fn index_range_bound_is_seek_safe(
     }
 }
 
+/// Whether `index` keeps its key column `key_pos` in BINARY order. An index can
+/// sort a column under another collation than the column's own, by which
+/// comparisons with the column go: `CREATE INDEX i ON t(c COLLATE NOCASE)`.
+fn index_key_is_binary(index: &IndexSchema, key_pos: usize) -> bool {
+    index
+        .key_term_collation(key_pos)
+        .is_none_or(|collation| collation.eq_ignore_ascii_case("BINARY"))
+}
+
+/// Whether the entries of `index` between the bounds of `range` on its key
+/// column `key_pos` are the rows the range matches: the comparison must be
+/// BINARY ([`index_range_bound_is_seek_safe`]) and so must the key's order
+/// (bd-ixcol).
 fn index_range_fast_path_is_safe(
     table: &TableSchema,
     table_alias: Option<&str>,
     schema: &[TableSchema],
-    column_name: &str,
+    index: &IndexSchema,
+    key_pos: usize,
     range: &ColumnRangeTarget<'_>,
 ) -> bool {
-    [range.lower.as_ref(), range.upper.as_ref()]
-        .into_iter()
-        .flatten()
-        .all(|bound| {
-            index_range_bound_is_seek_safe(table, table_alias, schema, column_name, bound.expr())
-        })
+    let Some(column_name) = index.columns.get(key_pos) else {
+        return false;
+    };
+    index_key_is_binary(index, key_pos)
+        && [range.lower.as_ref(), range.upper.as_ref()]
+            .into_iter()
+            .flatten()
+            .all(|bound| {
+                index_range_bound_is_seek_safe(
+                    table,
+                    table_alias,
+                    schema,
+                    column_name,
+                    bound.expr(),
+                )
+            })
 }
 
 fn rowid_range_fast_path_is_safe(range: RowidRangeTarget<'_>) -> bool {
@@ -25306,17 +25331,14 @@ fn lone_minmax_plan<'t, 'e>(
                     let x_range = x_col_name.and_then(|col_name| {
                         let where_expr = where_clause?;
                         let range = extract_named_column_range(where_expr, table, table_alias, col_name)?;
-                        let binary_key = index
-                            .key_term_collation(prefix_len)
-                            .is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
-                        (binary_key
-                            && index_range_fast_path_is_safe(
-                                table,
-                                table_alias,
-                                schema,
-                                col_name,
-                                &range,
-                            ))
+                        index_range_fast_path_is_safe(
+                            table,
+                            table_alias,
+                            schema,
+                            index,
+                            prefix_len,
+                            &range,
+                        )
                         .then_some(range)
                     });
                     let has_residual = lone_minmax_where_has_residual(
@@ -27488,7 +27510,14 @@ fn resolve_ordered_in_probe_plan<'t, 'a>(
                 let column = &index.columns[range_pos];
                 extract_named_column_range(where_expr, table, table_alias, column)
                     .filter(|bounds| {
-                        index_range_fast_path_is_safe(table, table_alias, schema, column, bounds)
+                        index_range_fast_path_is_safe(
+                            table,
+                            table_alias,
+                            schema,
+                            index,
+                            range_pos,
+                            bounds,
+                        )
                     })
                     .map(|bounds| {
                         consumed.extend(conjuncts.iter().enumerate().filter_map(
@@ -27979,7 +28008,14 @@ fn index_const_in_list_composite_target<'t, 'a>(
                 let column = &index.columns[range_pos];
                 extract_named_column_range(where_expr, table, table_alias, column)
                     .filter(|bounds| {
-                        index_range_fast_path_is_safe(table, table_alias, schema, column, bounds)
+                        index_range_fast_path_is_safe(
+                            table,
+                            table_alias,
+                            schema,
+                            index,
+                            range_pos,
+                            bounds,
+                        )
                     })
                     .map(|bounds| {
                         consumed.extend(conjuncts.iter().enumerate().filter_map(
@@ -28609,12 +28645,13 @@ fn aggregate_index_range_seek_target<'t, 'e>(
                 && idx.supports_direct_column_lookup()
                 && idx.key_term_count() == 1
                 && !idx.key_term_descending(0)
+                && index_key_is_binary(idx, 0)
                 && idx
                     .columns
                     .first()
                     .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
         }) {
-            return index_range_fast_path_is_safe(table, table_alias, schema, &col_name, &range)
+            return index_range_fast_path_is_safe(table, table_alias, schema, idx, 0, &range)
                 .then_some((idx, range, false));
         }
     }
@@ -41096,28 +41133,30 @@ fn index_eq_seek_target<'a, 't>(
     let col_idx = table.column_index(&col_name)?;
     // INTEGER ('D'), NUMERIC ('C'), REAL ('E'), or BINARY-TEXT ('B') affinity: the collect coerces the
     // probe to this affinity so a runtime-typed bound seeks like the affinity-applying full-scan filter.
-    let affinity = table.columns.get(col_idx)?.affinity;
+    let column = table.columns.get(col_idx)?;
+    let affinity = column.affinity;
     if !matches!(affinity, 'D' | 'C' | 'E' | 'B') {
+        return None;
+    }
+    // The seek and its end test compare BINARY. That is this comparison only on a BINARY column, and
+    // finds its rows only in an index with BINARY keys (bd-ixcol). A numeric column can hold text too.
+    if column
+        .collation
+        .as_deref()
+        .is_some_and(|c| !c.eq_ignore_ascii_case("BINARY"))
+    {
         return None;
     }
     let idx = table.indexes.iter().find(|idx| {
         idx.supports_direct_column_lookup()
             && idx.key_term_count() == 1
             && !idx.key_term_descending(0)
+            && index_key_is_binary(idx, 0)
             && idx
                 .columns
                 .first()
                 .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
     })?;
-    // A TEXT column's seek comparison depends on collation; only BINARY agrees with the coerced probe and
-    // the full-scan filter, so a NOCASE/RTRIM index declines (a numeric column has no collation concern).
-    if affinity == 'B'
-        && !idx
-            .key_term_collation(0)
-            .is_none_or(|c| c.eq_ignore_ascii_case("BINARY"))
-    {
-        return None;
-    }
     Some((idx, target_expr, affinity))
 }
 
@@ -41158,7 +41197,7 @@ type IndexEqSeekTarget<'a, 't> = (&'t IndexSchema, Vec<(&'a Expr, char)>, bool);
 ///
 /// Only the full key qualifies: the probe `(v1, ..., vn, i64::MIN)` then
 /// compares its trailing field with the rowid. After a partial prefix it
-/// would compare with the next key column, where NULLs sort first. TEXT key
+/// would compare with the next key column, where NULLs sort first. Key
 /// columns must compare BINARY in both the index and the column, as for
 /// the single-column seek.
 fn index_key_eq_residual_seek_target<'a, 't>(
@@ -41213,12 +41252,11 @@ fn index_key_eq_residual_seek_target<'a, 't>(
                 if !matches!(affinity, 'D' | 'C' | 'E' | 'B') {
                     return None;
                 }
-                let binary = |collation: Option<&str>| {
-                    collation.is_none_or(|c| c.eq_ignore_ascii_case("BINARY"))
-                };
-                if affinity == 'B'
-                    && !(binary(idx.key_term_collation(term)) && binary(column.collation.as_deref()))
-                {
+                let column_is_binary = column
+                    .collation
+                    .as_deref()
+                    .is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
+                if !(column_is_binary && index_key_is_binary(idx, term)) {
                     return None;
                 }
                 targets.push((*target, affinity));
@@ -52579,6 +52617,7 @@ fn composite_index_prefix_range_target<'a>(
                 other.supports_direct_column_lookup()
                     && other.key_term_count() == 1
                     && !other.key_term_descending(0)
+                    && index_key_is_binary(other, 0)
                     && other
                         .columns
                         .first()
@@ -52605,15 +52644,16 @@ fn composite_index_prefix_range_target<'a>(
         {
             continue;
         }
-        let range_column = &index.columns[range_pos];
-        if !index_range_fast_path_is_safe(table, table_alias, schema, range_column, &range) {
+        if !index_range_fast_path_is_safe(table, table_alias, schema, index, range_pos, &range) {
             continue;
         }
         let prefix_ok = index.columns[..range_pos]
             .iter()
             .zip(prefix_exprs.iter())
-            .all(|(col, expr)| {
-                index_range_bound_is_seek_safe(table, table_alias, schema, col, expr)
+            .enumerate()
+            .all(|(key_pos, (col, expr))| {
+                index_key_is_binary(index, key_pos)
+                    && index_range_bound_is_seek_safe(table, table_alias, schema, col, expr)
             });
         if !prefix_ok {
             continue;

@@ -1067,3 +1067,140 @@ fn index_range_seek_desc_matches_sqlite() {
         );
     });
 }
+
+/// Runs `setup`, then compares the answers to `queries` in any order, and after
+/// each of `writes` the rows it leaves. Returns fsqlite's connection.
+async fn compare_with_sqlite(
+    setup: &[String],
+    queries: &[String],
+    writes: &[String],
+) -> Connection {
+    let f = Connection::open(":memory:").await.unwrap();
+    let r = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in setup {
+        f.execute(sql).await.unwrap();
+        r.execute_batch(sql).unwrap();
+    }
+    let mut found = Vec::new();
+    for sql in queries {
+        let mut ours = frank_rows(&f, sql).await.unwrap();
+        let mut stock = sqlite_rows(&r, sql).unwrap();
+        if !sql.contains("ORDER BY") {
+            ours.sort();
+            stock.sort();
+        }
+        if ours != stock {
+            found.push(format!(
+                "`{sql}`\n  fsqlite: {ours:?}\n  sqlite:  {stock:?}"
+            ));
+        }
+    }
+    let state = "SELECT id, k FROM t ORDER BY id";
+    for sql in writes {
+        for step in ["SAVEPOINT s", sql] {
+            f.execute(step).await.unwrap();
+            r.execute_batch(step).unwrap();
+        }
+        let (ours, stock) = (frank_rows(&f, state).await, sqlite_rows(&r, state));
+        if ours != stock {
+            found.push(format!(
+                "`{sql}`\n  fsqlite: {ours:?}\n  sqlite:  {stock:?}"
+            ));
+        }
+        for step in ["ROLLBACK TO s", "RELEASE s"] {
+            f.execute(step).await.unwrap();
+            r.execute_batch(step).unwrap();
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "after {setup:?}: {} statements differ from SQLite; first ones:\n{}",
+        found.len(),
+        found[..found.len().min(12)].join("\n")
+    );
+    f
+}
+
+/// bd-ixcol: an index may sort a column under another collation than the
+/// column's own. A comparison goes by the column's, so such an index holds the
+/// matching rows in the wrong places: ranges, counts, MIN/MAX, UPDATE and DELETE
+/// used to search it all the same.
+#[test]
+fn index_with_another_collation_is_not_searched() {
+    asupersync::test_utils::run_test(|| async {
+        const COLLATIONS: [&str; 3] = ["BINARY", "NOCASE", "RTRIM"];
+        let filters = [
+            "c >= 'a' AND c < 'b'",
+            "c > 'a'",
+            "c <= 'ab'",
+            "c BETWEEN 'A' AND 'a'",
+            "c = 'ab'",
+            "c IN ('a', 'B')",
+            "c GLOB 'a*'",
+            "c = 'ab' COLLATE NOCASE",
+            "c COLLATE BINARY < 'b'",
+            "k = 1 AND c = 'ab'",
+            "k = 1 AND c > 'a'",
+            "k = 0 AND c BETWEEN 'A' AND 'a'",
+        ];
+        for column in COLLATIONS {
+            for index in COLLATIONS {
+                for shape in [
+                    "c COLLATE #",
+                    "c COLLATE # DESC",
+                    "k, c COLLATE #",
+                    "c COLLATE #, k",
+                ] {
+                    let mut setup = vec![format!(
+                        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, c TEXT COLLATE {column})"
+                    )];
+                    for (i, value) in [
+                        "'a'", "'A'", "'a '", "'ab'", "'AB'", "'Ab'", "'b'", "'B'", "'ab '",
+                        "NULL", "1", "'c'", "'aB '", "''", "' '",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        setup.push(format!(
+                            "INSERT INTO t VALUES ({}, {}, {value})",
+                            i + 1,
+                            i % 2
+                        ));
+                    }
+                    setup.push(format!(
+                        "CREATE INDEX i ON t({})",
+                        shape.replace('#', index)
+                    ));
+                    let mut queries = Vec::new();
+                    let mut writes = Vec::new();
+                    for filter in filters {
+                        queries.extend([
+                            format!("SELECT id FROM t WHERE {filter}"),
+                            format!("SELECT count(*) FROM t WHERE {filter}"),
+                            format!("SELECT count(*), sum(id) FROM t WHERE {filter}"),
+                            format!("SELECT id, c FROM t WHERE {filter} ORDER BY c, id"),
+                            format!(
+                                "SELECT id FROM t WHERE {filter} ORDER BY c DESC, id DESC LIMIT 5"
+                            ),
+                        ]);
+                        if column == "BINARY" {
+                            // Elsewhere two equal texts can be the smallest.
+                            queries.push(format!("SELECT max(c), min(c) FROM t WHERE {filter}"));
+                        }
+                        writes.push(format!("UPDATE t SET k = 9 WHERE {filter}"));
+                        writes.push(format!("DELETE FROM t WHERE {filter}"));
+                    }
+                    let f = compare_with_sqlite(&setup, &queries, &writes).await;
+                    if column == "BINARY" && shape == "c COLLATE #" {
+                        let ops = opcodes(&f, "SELECT id FROM t WHERE c >= 'a' AND c < 'b'").await;
+                        assert_eq!(
+                            takes_range_seek(&ops),
+                            index == "BINARY",
+                            "{index}: {ops:?}"
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
