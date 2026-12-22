@@ -55,6 +55,10 @@ enum AckRecord {
     },
 }
 
+/// What one writer thread reports: commits, failures, retries, the latency
+/// of each commit, and the rows it was told are committed.
+type WriterTally = (usize, usize, usize, Vec<u64>, Vec<AckRecord>);
+
 #[derive(Debug, Clone)]
 struct RoundMetrics {
     wall_ms: f64,
@@ -139,7 +143,10 @@ fn rusqlite_is_retryable(err: &rusqlite::Error) -> bool {
 fn backoff_duration(attempt: usize, tid: usize) -> Duration {
     let shift = (attempt / 8).min(5);
     let base_us = 200u64.saturating_mul(1u64 << shift).min(10_000);
-    let jitter_us = ((tid as u64).wrapping_mul(137).wrapping_add(attempt as u64 * 53)) % 300;
+    let jitter_us = ((tid as u64)
+        .wrapping_mul(137)
+        .wrapping_add(attempt as u64 * 53))
+        % 300;
     Duration::from_micros(base_us + jitter_us)
 }
 
@@ -199,9 +206,9 @@ fn setup_schema_fsqlite(
                 "CREATE TABLE hot (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, last_tid INTEGER NOT NULL);",
             ))
             .map_err(|e| format!("fsqlite create hot: {e}"))?;
-            fsqlite_block_on(async_conn.execute(
-                "INSERT INTO hot (id, val, last_tid) VALUES (1, 0, -1);",
-            ))
+            fsqlite_block_on(
+                async_conn.execute("INSERT INTO hot (id, val, last_tid) VALUES (1, 0, -1);"),
+            )
             .map_err(|e| format!("fsqlite seed hot: {e}"))?;
         }
     }
@@ -394,7 +401,8 @@ fn run_fsqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics,
     let db_path = dir.path().join("fsqlite.db");
     let db_str = db_path.to_str().expect("utf8 path").to_owned();
 
-    let setup = FsqliteBlockingConn::open(&db_str).map_err(|e| format!("fsqlite setup open: {e}"))?;
+    let setup =
+        FsqliteBlockingConn::open(&db_str).map_err(|e| format!("fsqlite setup open: {e}"))?;
     configure_fsqlite(&setup)?;
     setup_schema_fsqlite(&setup, workload, threads)?;
 
@@ -405,28 +413,44 @@ fn run_fsqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics,
     for tid in 0..threads {
         let path = db_str.clone();
         let barrier = Arc::clone(&start_barrier);
-        handles.push(thread::spawn(move || -> Result<(usize, usize, usize, Vec<u64>, Vec<AckRecord>), String> {
-            let bconn = FsqliteBlockingConn::open(&path).map_err(|e| format!("[f t{tid}] open: {e}"))?;
+        handles.push(thread::spawn(move || -> Result<WriterTally, String> {
+            let bconn =
+                FsqliteBlockingConn::open(&path).map_err(|e| format!("[f t{tid}] open: {e}"))?;
             configure_fsqlite(&bconn)?;
             let conn = bconn.as_async();
 
             let insert_sql = match workload {
-                Workload::Disjoint => format!("INSERT INTO t_{tid} (id, tid, seq, payload) VALUES (?1, ?2, ?3, ?4);"),
-                Workload::SamePage => "INSERT INTO shared (id, tid, seq, payload) VALUES (?1, ?2, ?3, ?4);".to_owned(),
+                Workload::Disjoint => {
+                    format!("INSERT INTO t_{tid} (id, tid, seq, payload) VALUES (?1, ?2, ?3, ?4);")
+                }
+                Workload::SamePage => {
+                    "INSERT INTO shared (id, tid, seq, payload) VALUES (?1, ?2, ?3, ?4);".to_owned()
+                }
                 Workload::HotKey => String::new(),
             };
             let insert_stmt = if workload != Workload::HotKey {
-                Some(fsqlite_block_on(conn.prepare(&insert_sql)).map_err(|e| format!("[f t{tid}] prepare insert: {e}"))?)
+                Some(
+                    fsqlite_block_on(conn.prepare(&insert_sql))
+                        .map_err(|e| format!("[f t{tid}] prepare insert: {e}"))?,
+                )
             } else {
                 None
             };
             let hot_select = if workload == Workload::HotKey {
-                Some(fsqlite_block_on(conn.prepare("SELECT val FROM hot WHERE id = 1;")).map_err(|e| format!("[f t{tid}] prepare sel: {e}"))?)
+                Some(
+                    fsqlite_block_on(conn.prepare("SELECT val FROM hot WHERE id = 1;"))
+                        .map_err(|e| format!("[f t{tid}] prepare sel: {e}"))?,
+                )
             } else {
                 None
             };
             let hot_update = if workload == Workload::HotKey {
-                Some(fsqlite_block_on(conn.prepare("UPDATE hot SET val = ?1, last_tid = ?2 WHERE id = 1;")).map_err(|e| format!("[f t{tid}] prepare upd: {e}"))?)
+                Some(
+                    fsqlite_block_on(
+                        conn.prepare("UPDATE hot SET val = ?1, last_tid = ?2 WHERE id = 1;"),
+                    )
+                    .map_err(|e| format!("[f t{tid}] prepare upd: {e}"))?,
+                )
             } else {
                 None
             };
@@ -456,7 +480,9 @@ fn run_fsqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics,
                                     SqliteValue::Integer(seq as i64),
                                     SqliteValue::Text(payload.clone().into()),
                                 ];
-                                fsqlite_block_on(insert_stmt.as_ref().unwrap().execute_with_params(&params))?;
+                                fsqlite_block_on(
+                                    insert_stmt.as_ref().unwrap().execute_with_params(&params),
+                                )?;
                                 AckRecord::Row {
                                     table_idx: tid,
                                     id,
@@ -475,7 +501,9 @@ fn run_fsqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics,
                                     SqliteValue::Integer(seq as i64),
                                     SqliteValue::Text(payload.clone().into()),
                                 ];
-                                fsqlite_block_on(insert_stmt.as_ref().unwrap().execute_with_params(&params))?;
+                                fsqlite_block_on(
+                                    insert_stmt.as_ref().unwrap().execute_with_params(&params),
+                                )?;
                                 AckRecord::Row {
                                     table_idx: 0,
                                     id,
@@ -499,7 +527,9 @@ fn run_fsqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics,
                                     SqliteValue::Integer(after),
                                     SqliteValue::Integer(tid as i64),
                                 ];
-                                fsqlite_block_on(hot_update.as_ref().unwrap().execute_with_params(&params))?;
+                                fsqlite_block_on(
+                                    hot_update.as_ref().unwrap().execute_with_params(&params),
+                                )?;
                                 AckRecord::HotTransition { before, after }
                             }
                         };
@@ -596,27 +626,41 @@ fn run_sqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics, 
     for tid in 0..threads {
         let path = db_path.clone();
         let barrier = Arc::clone(&start_barrier);
-        handles.push(thread::spawn(move || -> Result<(usize, usize, usize, Vec<u64>, Vec<AckRecord>), String> {
-            let conn = rusqlite::Connection::open(&path).map_err(|e| format!("[s t{tid}] open: {e}"))?;
+        handles.push(thread::spawn(move || -> Result<WriterTally, String> {
+            let conn =
+                rusqlite::Connection::open(&path).map_err(|e| format!("[s t{tid}] open: {e}"))?;
             configure_rusqlite(&conn)?;
 
             let insert_sql = match workload {
-                Workload::Disjoint => format!("INSERT INTO t_{tid} (id, tid, seq, payload) VALUES (?1, ?2, ?3, ?4);"),
-                Workload::SamePage => "INSERT INTO shared (id, tid, seq, payload) VALUES (?1, ?2, ?3, ?4);".to_owned(),
+                Workload::Disjoint => {
+                    format!("INSERT INTO t_{tid} (id, tid, seq, payload) VALUES (?1, ?2, ?3, ?4);")
+                }
+                Workload::SamePage => {
+                    "INSERT INTO shared (id, tid, seq, payload) VALUES (?1, ?2, ?3, ?4);".to_owned()
+                }
                 Workload::HotKey => String::new(),
             };
             let mut insert_stmt = if workload != Workload::HotKey {
-                Some(conn.prepare(&insert_sql).map_err(|e| format!("[s t{tid}] prep ins: {e}"))?)
+                Some(
+                    conn.prepare(&insert_sql)
+                        .map_err(|e| format!("[s t{tid}] prep ins: {e}"))?,
+                )
             } else {
                 None
             };
             let mut hot_select = if workload == Workload::HotKey {
-                Some(conn.prepare("SELECT val FROM hot WHERE id = 1;").map_err(|e| format!("[s t{tid}] prep sel: {e}"))?)
+                Some(
+                    conn.prepare("SELECT val FROM hot WHERE id = 1;")
+                        .map_err(|e| format!("[s t{tid}] prep sel: {e}"))?,
+                )
             } else {
                 None
             };
             let mut hot_update = if workload == Workload::HotKey {
-                Some(conn.prepare("UPDATE hot SET val = ?1, last_tid = ?2 WHERE id = 1;").map_err(|e| format!("[s t{tid}] prep upd: {e}"))?)
+                Some(
+                    conn.prepare("UPDATE hot SET val = ?1, last_tid = ?2 WHERE id = 1;")
+                        .map_err(|e| format!("[s t{tid}] prep upd: {e}"))?,
+                )
             } else {
                 None
             };
@@ -640,10 +684,9 @@ fn run_sqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics, 
                             Workload::Disjoint => {
                                 let id = (tid as i64) * 1_000_000 + (seq as i64) + 1;
                                 let payload = format!("s_d_t{tid}_s{seq}");
-                                insert_stmt
-                                    .as_mut()
-                                    .unwrap()
-                                    .execute(rusqlite::params![id, tid as i64, seq as i64, &payload])?;
+                                insert_stmt.as_mut().unwrap().execute(rusqlite::params![
+                                    id, tid as i64, seq as i64, &payload
+                                ])?;
                                 AckRecord::Row {
                                     table_idx: tid,
                                     id,
@@ -655,10 +698,9 @@ fn run_sqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics, 
                             Workload::SamePage => {
                                 let id = (seq as i64) * 16 + (tid as i64) + 1;
                                 let payload = format!("s_s_t{tid}_s{seq}");
-                                insert_stmt
-                                    .as_mut()
-                                    .unwrap()
-                                    .execute(rusqlite::params![id, tid as i64, seq as i64, &payload])?;
+                                insert_stmt.as_mut().unwrap().execute(rusqlite::params![
+                                    id, tid as i64, seq as i64, &payload
+                                ])?;
                                 AckRecord::Row {
                                     table_idx: 0,
                                     id,
@@ -668,10 +710,8 @@ fn run_sqlite_round(workload: Workload, threads: usize) -> Result<RoundMetrics, 
                                 }
                             }
                             Workload::HotKey => {
-                                let before: i64 = hot_select
-                                    .as_mut()
-                                    .unwrap()
-                                    .query_row([], |r| r.get(0))?;
+                                let before: i64 =
+                                    hot_select.as_mut().unwrap().query_row([], |r| r.get(0))?;
                                 let after = before + 1;
                                 hot_update
                                     .as_mut()
@@ -774,7 +814,7 @@ fn median_f64(vals: &[f64]) -> f64 {
     } else if s.len() % 2 == 1 {
         s[s.len() / 2]
     } else {
-        0.5 * (s[s.len() / 2 - 1] + s[s.len() / 2])
+        f64::midpoint(s[s.len() / 2 - 1], s[s.len() / 2])
     }
 }
 
@@ -804,8 +844,8 @@ fn paired_ratio_ci95(ratios: &[f64]) -> (f64, f64, f64) {
         9 => 2.262,
         _ => 2.131,
     };
-    let lo = (mean - t * se).exp();
-    let hi = (mean + t * se).exp();
+    let lo = f64::mul_add(t, -se, mean).exp();
+    let hi = f64::mul_add(t, se, mean).exp();
     (med, lo, hi)
 }
 
@@ -823,7 +863,9 @@ fn main() {
         "elf_sha256={} rounds={} cpus={} arch={} pragma=[WAL,synchronous=NORMAL,busy_timeout={}ms,cache_size=-64000,wal_autocheckpoint=1000]",
         self_exe_sha256(),
         rounds,
-        thread::available_parallelism().map(usize::from).unwrap_or(1),
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1),
         std::env::consts::ARCH,
         BUSY_TIMEOUT_MS
     );
@@ -864,8 +906,14 @@ fn main() {
             let s_tps: Vec<f64> = s_rounds.iter().map(RoundMetrics::tps).collect();
             let (ratio_med, ci_lo, ci_hi) = paired_ratio_ci95(&ratios);
 
-            let mut f_lats: Vec<u64> = f_rounds.iter().flat_map(|r| r.txn_lat_us.iter().copied()).collect();
-            let mut s_lats: Vec<u64> = s_rounds.iter().flat_map(|r| r.txn_lat_us.iter().copied()).collect();
+            let mut f_lats: Vec<u64> = f_rounds
+                .iter()
+                .flat_map(|r| r.txn_lat_us.iter().copied())
+                .collect();
+            let mut s_lats: Vec<u64> = s_rounds
+                .iter()
+                .flat_map(|r| r.txn_lat_us.iter().copied())
+                .collect();
             f_lats.sort_unstable();
             s_lats.sort_unstable();
 

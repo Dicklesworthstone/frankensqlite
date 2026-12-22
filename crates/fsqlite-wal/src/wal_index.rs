@@ -2384,7 +2384,8 @@ pub fn lookup_shared_wal_index_frame(
                 region: region_index,
                 entry,
             };
-            let entry_page = region.atomic_load_u32_ne(location.page_offset(), Ordering::Acquire)?;
+            let entry_page =
+                region.atomic_load_u32_ne(location.page_offset(), Ordering::Acquire)?;
             if entry_page == page_number {
                 let frame = u32::try_from(frame)
                     .map_err(|_| FrankenError::internal("published WAL frame exceeds u32"))?;

@@ -5646,8 +5646,11 @@ struct InProcessAuthorizedCertificate {
     /// `(salts, one_based_frame, page_number)` for unencrypted databases
     /// (GH#549). Entries are only ever consulted after live `-shm` resolves
     /// `(salts, one_based_frame)` and re-verifies `salts` remain unchanged.
-    latest_wal_pages: std::sync::Mutex<VecDeque<([u32; 2], u32, u32, Arc<[u8]>)>>,
+    latest_wal_pages: std::sync::Mutex<VecDeque<CachedWalPage>>,
 }
+
+/// `(salts, one_based_frame, page_number, page bytes)`.
+type CachedWalPage = ([u32; 2], u32, u32, Arc<[u8]>);
 
 const IN_PROCESS_LATEST_WAL_PAGES_CAP: usize = 64;
 
@@ -7137,8 +7140,7 @@ where
         }
         // Re-verify the WAL generation salts did not rotate while reading the
         // frame so a concurrent checkpoint+reset cannot hand us overwritten data.
-        if !read_shared_wal_index_header(&region_zero)?.is_some_and(|h2| h2.a_salt == hdr1.a_salt)
-        {
+        if read_shared_wal_index_header(&region_zero)?.is_none_or(|h2| h2.a_salt != hdr1.a_salt) {
             return Ok(None);
         }
 

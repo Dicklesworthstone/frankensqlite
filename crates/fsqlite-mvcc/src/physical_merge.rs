@@ -1093,11 +1093,11 @@ pub enum LeafTableFastMergeOutcome {
 /// Parse non-page-1 `LeafTable` (`0x0D`) cells in cell-pointer order without
 /// hashing. Returns `Ok(None)` if the page is not a valid non-page-1 `0x0D`
 /// page or if cell rowids are not strictly ascending.
-fn parse_raw_leaf_table_cells<'a>(
-    page: &'a [u8],
+fn parse_raw_leaf_table_cells(
+    page: &[u8],
     page_size: PageSize,
     reserved_per_page: u8,
-) -> Result<Option<Vec<RawLeafTableCell<'a>>>, MergeError> {
+) -> Result<Option<Vec<RawLeafTableCell<'_>>>, MergeError> {
     let size = page_size.as_usize();
     if page.len() != size || page.first() != Some(&0x0D) {
         return Ok(None);
@@ -1118,8 +1118,7 @@ fn parse_raw_leaf_table_cells<'a>(
 
     for i in 0..cell_count {
         let ptr_offset = 8 + i * 2;
-        let cell_offset =
-            usize::from(u16::from_be_bytes([page[ptr_offset], page[ptr_offset + 1]]));
+        let cell_offset = usize::from(u16::from_be_bytes([page[ptr_offset], page[ptr_offset + 1]]));
         if cell_offset >= usable || cell_offset < ptr_array_end {
             return Err(MergeError::PageParseError(format!(
                 "cell pointer {i} out of bounds: {cell_offset}"
@@ -2512,7 +2511,14 @@ mod tests {
         let committed = build_leaf_table_page(&[(1, b"a"), (5, b"b2"), (15, b"e"), (20, b"d")], ps);
         // Txn inserts row 2, updates row 20, inserts row 30.
         let txn = build_leaf_table_page(
-            &[(1, b"a"), (2, b"x"), (5, b"b"), (10, b"c"), (20, b"d2"), (30, b"z")],
+            &[
+                (1, b"a"),
+                (2, b"x"),
+                (5, b"b"),
+                (10, b"c"),
+                (20, b"d2"),
+                (30, b"z"),
+            ],
             ps,
         );
 
@@ -2549,7 +2555,10 @@ mod tests {
         else {
             panic!("expected fast merged outcome, got {fast:?}");
         };
-        assert_eq!(fast_bytes, ref_bytes, "fast merge must be byte-identical to evaluate_merge_ladder");
+        assert_eq!(
+            fast_bytes, ref_bytes,
+            "fast merge must be byte-identical to evaluate_merge_ladder"
+        );
         assert_eq!(txn_changed_rowids, vec![2, 20, 30]);
 
         let diff_only = diff_leaf_table_changed_rowids_no_overflow(&base, &txn, ps, 0)
@@ -2561,13 +2570,14 @@ mod tests {
         let budget_exceeded =
             merge_leaf_table_pages_safe(&base, &committed, &txn, ps, 0, btree_ref, 2)
                 .expect("budget check");
-        assert_eq!(budget_exceeded, LeafTableFastMergeOutcome::IntentBudgetExceeded);
+        assert_eq!(
+            budget_exceeded,
+            LeafTableFastMergeOutcome::IntentBudgetExceeded
+        );
 
         // Cell overlap must fail closed with CellOverlap and matching digest
-        let overlap_txn = build_leaf_table_page(
-            &[(1, b"a"), (5, b"b_conflict"), (10, b"c"), (20, b"d")],
-            ps,
-        );
+        let overlap_txn =
+            build_leaf_table_page(&[(1, b"a"), (5, b"b_conflict"), (10, b"c"), (20, b"d")], ps);
         let overlap_err =
             merge_leaf_table_pages_safe(&base, &committed, &overlap_txn, ps, 0, btree_ref, 16)
                 .expect_err("overlap must return CellOverlap");
