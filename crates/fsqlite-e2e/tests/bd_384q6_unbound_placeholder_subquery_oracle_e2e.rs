@@ -30,6 +30,7 @@ const SETUP: &[&str] = &[
     "INSERT INTO t VALUES (1), (2)",
     "CREATE TABLE u(b INTEGER)",
     "INSERT INTO u VALUES (5)",
+    "CREATE VIEW v AS SELECT b FROM u",
 ];
 
 /// Queries naming parameters no caller binds.
@@ -284,6 +285,18 @@ const REREAD: &[&str] = &[
     "SELECT a FROM t WHERE a > 4 AND EXISTS (SELECT 1 FROM u WHERE b = 2) ORDER BY a",
     "SELECT count(*) FROM t HAVING count(*) = (SELECT count(*) FROM u) + 1",
     "SELECT a FROM t ORDER BY a LIMIT (SELECT count(*) FROM u)",
+    // A subquery holding one the compiled program cannot answer: a view, a
+    // grouped EXISTS, one that reads the subquery around it.
+    "SELECT count(*) FROM t WHERE a IN (SELECT a FROM t WHERE a IN (SELECT b FROM v))",
+    "SELECT count(*) FILTER (WHERE a IN (SELECT a FROM t WHERE a IN (SELECT b FROM v))) FROM t",
+    "SELECT a FROM t WHERE EXISTS \
+     (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM t GROUP BY a HAVING a > 4)) ORDER BY a",
+    "SELECT a FROM t WHERE EXISTS \
+     (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM t AS t2 WHERE t2.a = u.b AND t2.a <> 1)) \
+     ORDER BY a",
+    "SELECT a FROM t WHERE a IN \
+     (SELECT a FROM t AS t2 WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t2.a AND u.b <> 1)) \
+     ORDER BY a",
 ];
 
 /// A statement prepared once reads its subqueries again on every run: a value

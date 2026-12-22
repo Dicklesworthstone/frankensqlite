@@ -3707,7 +3707,7 @@ async fn rewrite_bottom_up(
                                     && grouped_ordered_distinct_safe;
                                 let spares = !hints.proven_no_dml_state_fn
                                     && conn.returning_fold_spares(&sub);
-                                let waits = conn.subqueries_wait_for_execution(params);
+                                let waits = conn.subquery_waits_for_execution(&sub, params);
                                 let has_ordered_distinct_hazard =
                                     in_subquery_has_ordered_distinct_function_fallback_hazard(&sub);
                                 let force_deep_eager = hints.nested_subquery_depth >= 4
@@ -3766,10 +3766,13 @@ async fn rewrite_bottom_up(
                                         out_selects.push(*sub);
                                     }
                                 } else {
+                                    // A subquery that waits for execution may
+                                    // hold one that reads only sqlite_schema,
+                                    // which is folded now.
                                     let can_prefold_kept = !is_correlated
                                         && !lhs_is_vector_subquery
                                         && !spares
-                                        && !waits
+                                        && (!waits || subquery_references_sqlite_schema(&sub, conn))
                                         && !defer_grouped_ordered_distinct
                                         && can_fold_inner_select_bottom_up(&sub);
                                     if can_prefold_kept {
@@ -3823,7 +3826,10 @@ async fn rewrite_bottom_up(
                             && rewrite_probe_is_correlated(conn, &subquery);
                         let spares = !hints.proven_no_dml_state_fn
                             && conn.returning_fold_spares(&subquery);
-                        if is_correlated || spares || conn.subqueries_wait_for_execution(params) {
+                        if is_correlated
+                            || spares
+                            || conn.subquery_waits_for_execution(&subquery, params)
+                        {
                             out_exprs.push(Expr::Exists {
                                 subquery,
                                 not,
@@ -3874,7 +3880,7 @@ async fn rewrite_bottom_up(
                                 "sub-select returns {column_count} columns - expected 1"
                             )));
                         }
-                        if conn.subqueries_wait_for_execution(params) {
+                        if conn.subquery_waits_for_execution(&sub, params) {
                             out_exprs.push(Expr::Subquery(sub, span));
                             continue;
                         }

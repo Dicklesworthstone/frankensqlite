@@ -19814,8 +19814,8 @@ pub struct Connection {
     /// bd-384q6: true while `prepare_parsed` runs the subquery rewrite for a
     /// statement that will be compiled once and executed with whatever binds
     /// and data each execution finds. There `params = None` means "not bound
-    /// yet", and every subquery must survive unfolded (frankensim-kl17o; see
-    /// `subqueries_wait_for_execution`). Everywhere else it is an execution
+    /// yet", and a subquery must survive unfolded (frankensim-kl17o; see
+    /// `subquery_waits_for_execution`). Everywhere else it is an execution
     /// with no bind list (`query(sql)`), where every slot reads NULL, and the
     /// subquery is folded like any other.
     prepare_subquery_rewrite: Cell<bool>,
@@ -40601,7 +40601,7 @@ impl Connection {
                         true,
                     );
                     // bd-384q6: subqueries stay as written for each execution
-                    // (see `subqueries_wait_for_execution`).
+                    // (see `subquery_waits_for_execution`).
                     let _prepare_rewrite =
                         BoolCellRestoreGuard::new(&self.prepare_subquery_rewrite, true);
                     self.rewrite_subquery_statement(statement_snapshot.as_ref(), None)
@@ -78990,14 +78990,45 @@ impl Connection {
     }
 
     /// Whether the subquery rewrite running now is a prepare's, so it leaves
-    /// every subquery as written for each execution to run. Its binds are not
-    /// known yet (frankensim-kl17o, bd-384q6), and a value read now would
-    /// outlive a change to the data: `SELECT a FROM t WHERE a = (SELECT
-    /// max(a) FROM t)`, prepared once, must see a row inserted later.
+    /// `sub` as written for each execution to run. Its binds are not known yet
+    /// (frankensim-kl17o, bd-384q6), and a value read now would outlive a
+    /// change to the data: `SELECT a FROM t WHERE a = (SELECT max(a) FROM t)`,
+    /// prepared once, must see a row inserted later. The one exception is
+    /// [`Self::subquery_is_fixed_by_the_schema`].
     /// An execution with no bind list (`query(sql)`) also passes `None`, but
     /// its slots read NULL, so its subqueries are evaluated.
-    fn subqueries_wait_for_execution(&self, params: Option<&[SqliteValue]>) -> bool {
-        params.is_none() && self.prepare_subquery_rewrite.get()
+    fn subquery_waits_for_execution(
+        &self,
+        sub: &SelectStatement,
+        params: Option<&[SqliteValue]>,
+    ) -> bool {
+        params.is_none()
+            && self.prepare_subquery_rewrite.get()
+            && !self.subquery_is_fixed_by_the_schema(sub)
+    }
+
+    /// Whether `sub` reads only this database's `sqlite_schema`, so its rows
+    /// stay the same until the schema changes, which prepares the statement
+    /// again. A parameter or a function call can change between executions, and
+    /// `PRAGMA writable_schema` lets the rows change without a schema change.
+    fn subquery_is_fixed_by_the_schema(&self, sub: &SelectStatement) -> bool {
+        let mut reads_schema = false;
+        let mut reads_other = false;
+        let _ = visit_select_qualified_names(sub, &mut |name| {
+            if qualified_relation_name(name).is_some_and(is_sqlite_schema_name)
+                && !name.schema.as_deref().is_some_and(|schema| schema.eq_ignore_ascii_case("temp"))
+            {
+                reads_schema = true;
+            } else {
+                reads_other = true;
+            }
+            Ok(())
+        });
+        reads_schema
+            && !reads_other
+            && !self.pragma_state.borrow().writable_schema
+            && !select_contains_any_placeholder(sub)
+            && !any_function_call_in_select(sub, &mut |_, _| true)
     }
 
     /// An UPDATE's SET list flattened to (target column, value) pairs in order;
@@ -174183,9 +174214,13 @@ fn expr_has_in_subquery_operand_requiring_semantic_fallback(
     }
 }
 
+/// Whether a prepared SELECT holding `expr` must be dispatched on every
+/// execution, because a subquery in it is one the compiled program cannot
+/// answer. Nested subqueries count: prepare leaves them as written (bd-384q6),
+/// so the code generator meets each of them.
 fn expr_requires_prepared_select_dispatch(expr: &Expr, conn: &Connection) -> bool {
     expr_has_in_subquery_operand_requiring_semantic_fallback(expr, conn)
-        || expr_contains_subquery_match(expr, &mut |subquery| match subquery {
+        || expr_contains_subquery_matching_deep(expr, conn, &|subquery, conn| match subquery {
             SubqueryExprRef::Scalar(subquery) => {
                 !scalar_subquery_supported_by_vdbe(subquery, conn, None)
             }
@@ -235827,7 +235862,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepared_statement_nested_uncorrelated_aggregate_exists_is_rewritten_before_compile() {
+    fn test_prepared_statement_nested_uncorrelated_aggregate_exists_is_read_at_each_execution() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
             let reference = rusqlite::Connection::open_in_memory().unwrap();
@@ -235874,10 +235909,22 @@ mod tests {
                 rows.is_empty(),
                 "prepared execution must match C SQLite for nested aggregate EXISTS"
             );
-            assert!(
-                stmt.deferred_query_statement.is_none(),
-                "the uncorrelated nested EXISTS should be folded correctly before compilation"
-            );
+            // bd-384q6: the statement prepared before this row sees it, as in
+            // stock; a value folded at prepare would keep the empty answer.
+            let write = "INSERT INTO inner_rows VALUES (1);";
+            conn.execute(write).await.unwrap();
+            reference.execute_batch(write).unwrap();
+            let reference_rows = reference
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(reference_rows, [1]);
+            let rows = stmt.query().await.unwrap();
+            assert_eq!(rows.len(), 1, "the prepared statement must see the new row");
+            assert_eq!(rows[0].values(), [SqliteValue::Integer(1)]);
         });
     }
 
@@ -237894,7 +237941,7 @@ mod tests {
     }
 
     #[test]
-    fn test_nested_view_in_probe_subquery_rewrites_before_prepare_compile() {
+    fn test_nested_view_in_probe_subquery_is_read_at_each_execution() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
             conn.execute(
@@ -237937,12 +237984,16 @@ mod tests {
             assert_eq!(row.values()[0], SqliteValue::Integer(3));
 
             let stmt = conn.prepare(sql).await.unwrap();
-            assert!(
-                stmt.deferred_query_statement.is_none(),
-                "nested view probes should rewrite to literals and stay on the compiled path"
-            );
             let row = stmt.query_row().await.unwrap();
             assert_eq!(row.values()[0], SqliteValue::Integer(3));
+
+            // bd-384q6: the view is read again by the statement prepared
+            // before this change, as in stock.
+            conn.execute("UPDATE categories SET active = 1 WHERE name = 'misc';")
+                .await
+                .unwrap();
+            let row = stmt.query_row().await.unwrap();
+            assert_eq!(row.values()[0], SqliteValue::Integer(4));
         });
     }
 
@@ -238107,12 +238158,16 @@ mod tests {
             assert_eq!(row.values()[0], SqliteValue::Integer(3));
 
             let stmt = conn.prepare(sql).await.unwrap();
-            assert!(
-                stmt.deferred_query_statement.is_none(),
-                "aggregate FILTER probes should rewrite nested views before prepare-time dispatch"
-            );
             let row = stmt.query_row().await.unwrap();
             assert_eq!(row.values()[0], SqliteValue::Integer(3));
+
+            // bd-384q6: the view is read again by the statement prepared
+            // before this change, as in stock.
+            conn.execute("UPDATE categories SET active = 1 WHERE name = 'misc';")
+                .await
+                .unwrap();
+            let row = stmt.query_row().await.unwrap();
+            assert_eq!(row.values()[0], SqliteValue::Integer(4));
         });
     }
 
