@@ -2056,3 +2056,205 @@ fn bd_cf0be_readonly_shm_rollback_switched_to_wal_matches_stock() {
         );
     });
 }
+
+/// GH#557: when a power cut leaves committed WAL frames (gen=9) beside a
+/// well-formed stale `-shm` from an earlier generation (gen=3, same WAL salt,
+/// valid equal header copies whose `mx_frame` trails the committed WAL tail):
+/// 1. `AsyncConnection::open_sync` (first writable attacher) rebuilds from the
+///    WAL, allows an immediate write without a prior read, preserves gen=1..=9
+///    plus the new commit, and passes `PRAGMA quick_check(16)`.
+/// 2. `AsyncConnection::open_schema_only_sync` (read-only first attacher on a
+///    writable `-shm`) rebuilds the WAL index like stock SQLite, observes all
+///    9 generations without touching main db or `-wal`, and rejects writes.
+/// 3. `AsyncConnection::open_schema_only_with_env_sync` with
+///    `env.set_readonly_shm(true)` observes all 9 generations through a private
+///    in-memory WAL index while leaving main db, `-wal`, and `-shm`
+///    byte-for-byte unchanged.
+#[cfg(feature = "async-api")]
+#[test]
+fn gh557_async_connection_stale_shm_open_write_and_schema_only() {
+    use fsqlite::{AsyncConnection, ConnectionEnv, FrankenError};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seed = dir.path().join("authority.fsqlite");
+    let seed_str = seed.to_str().expect("utf-8").to_owned();
+
+    let mut writer = AsyncConnection::open_sync(&seed_str).expect("open seed writer");
+    writer
+        .execute_sync("PRAGMA journal_mode=WAL")
+        .expect("enable WAL");
+    writer
+        .execute_sync("PRAGMA wal_autocheckpoint=0")
+        .expect("disable autocheckpoint");
+    writer
+        .execute_sync("CREATE TABLE t(id INTEGER PRIMARY KEY, gen TEXT NOT NULL)")
+        .expect("create table");
+    for generation in 1..=3_i64 {
+        writer
+            .execute_sync(&format!(
+                "INSERT INTO t VALUES ({generation}, 'gen-{generation}')"
+            ))
+            .expect("commit pre-push generation");
+    }
+    let stale_shm = std::fs::read(sidecar(&seed, "-shm")).expect("snapshot stale gen=3 -shm");
+    let (stale_hdr, _) = parse_shm_header(&stale_shm)
+        .expect("parse stale -shm")
+        .expect("stale -shm must be well-formed");
+    assert!(stale_hdr.mx_frame > 0, "stale -shm must index gen=1..=3");
+
+    for generation in 4..=9_i64 {
+        writer
+            .execute_sync(&format!(
+                "INSERT INTO t VALUES ({generation}, 'gen-{generation}')"
+            ))
+            .expect("commit post-push generation");
+    }
+    let current_shm = std::fs::read(sidecar(&seed, "-shm")).expect("read gen=9 -shm");
+    let (current_hdr, _) = parse_shm_header(&current_shm)
+        .expect("parse current -shm")
+        .expect("current -shm must be well-formed");
+    assert_eq!(
+        stale_hdr.a_salt, current_hdr.a_salt,
+        "stale and current -shm must share the same WAL salt"
+    );
+    assert!(
+        current_hdr.mx_frame > stale_hdr.mx_frame,
+        "post-push WAL must contain committed frames past stale mx_frame"
+    );
+    writer
+        .close_without_checkpoint_sync()
+        .expect("close seed without checkpoint");
+
+    let expected_9: Vec<(i64, String)> = (1..=9).map(|id| (id, format!("gen-{id}"))).collect();
+    let read_async_rows = |conn: &AsyncConnection, label: &str| -> Vec<(i64, String)> {
+        conn.query_sync("SELECT id, gen FROM t ORDER BY id")
+            .unwrap_or_else(|err| panic!("{label}: query failed: {err}"))
+            .iter()
+            .map(|row| match row.values() {
+                [SqliteValue::Integer(id), SqliteValue::Text(g)] => (*id, g.to_string()),
+                other => panic!("{label}: unexpected row {other:?}"),
+            })
+            .collect()
+    };
+    let assert_quick_check_ok = |conn: &AsyncConnection, label: &str| {
+        let rows = conn
+            .query_sync("PRAGMA quick_check(16)")
+            .unwrap_or_else(|err| panic!("{label}: quick_check failed: {err}"));
+        assert_eq!(rows.len(), 1, "{label}: quick_check row count");
+        assert_eq!(
+            rows[0].get(0),
+            Some(&SqliteValue::Text("ok".into())),
+            "{label}: quick_check must be ok"
+        );
+    };
+
+    let stage_stale_copy = |name: &str| -> PathBuf {
+        let dst = copy_family(&seed, &dir.path().join(name));
+        std::fs::write(sidecar(&dst, "-shm"), &stale_shm).expect("install stale -shm");
+        dst
+    };
+
+    // Arm 1: AsyncConnection::open_sync + immediate write WITHOUT a prior read.
+    {
+        let db = stage_stale_copy("arm1-writable-immediate-write");
+        let mut conn = AsyncConnection::open_sync(db.to_str().expect("utf-8"))
+            .expect("arm1: writable open must succeed over stale -shm");
+        conn.execute_sync("INSERT INTO t VALUES (10, 'gen-10')")
+            .expect("arm1: immediate write without prior read must succeed");
+        let mut expected_10 = expected_9.clone();
+        expected_10.push((10, "gen-10".to_owned()));
+        assert_eq!(read_async_rows(&conn, "arm1"), expected_10);
+        assert_quick_check_ok(&conn, "arm1");
+        conn.close_without_checkpoint_sync()
+            .expect("arm1: close without checkpoint");
+
+        let stock =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("arm1: stock open");
+        let stock_rows: Vec<(i64, String)> = stock
+            .prepare("SELECT id, gen FROM t ORDER BY id")
+            .expect("arm1: stock prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("arm1: stock query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("arm1: stock collect");
+        assert_eq!(
+            stock_rows, expected_10,
+            "arm1: stock must observe all 10 rows"
+        );
+    }
+
+    // Arm 2: AsyncConnection::open_schema_only_sync (first attacher rebuilds -shm).
+    {
+        let db = stage_stale_copy("arm2-schema-only-sync");
+        let main_before = std::fs::read(&db).expect("arm2: read main before");
+        let wal_before = std::fs::read(sidecar(&db, "-wal")).expect("arm2: read wal before");
+        let mut conn = AsyncConnection::open_schema_only_sync(db.to_str().expect("utf-8"))
+            .expect("arm2: open_schema_only_sync must succeed");
+        assert_eq!(
+            read_async_rows(&conn, "arm2"),
+            expected_9,
+            "arm2: open_schema_only_sync must not hide committed WAL pushes"
+        );
+        assert_quick_check_ok(&conn, "arm2");
+        assert!(
+            matches!(
+                conn.execute_sync("INSERT INTO t VALUES (99, 'denied')"),
+                Err(FrankenError::ReadOnly)
+            ),
+            "arm2: writes must be refused on open_schema_only_sync"
+        );
+        conn.close_without_checkpoint_sync()
+            .expect("arm2: close without checkpoint");
+        assert_eq!(
+            std::fs::read(&db).expect("arm2: read main after"),
+            main_before,
+            "arm2: main db must be untouched"
+        );
+        assert_eq!(
+            std::fs::read(sidecar(&db, "-wal")).expect("arm2: read wal after"),
+            wal_before,
+            "arm2: wal must be untouched"
+        );
+        let rebuilt_shm = std::fs::read(sidecar(&db, "-shm")).expect("arm2: read rebuilt -shm");
+        let (rebuilt_hdr, _) = parse_shm_header(&rebuilt_shm)
+            .expect("arm2: parse rebuilt -shm")
+            .expect("arm2: rebuilt -shm must be well-formed");
+        assert_eq!(
+            rebuilt_hdr.mx_frame, current_hdr.mx_frame,
+            "arm2: rebuilt -shm must advertise all committed WAL frames"
+        );
+    }
+
+    // Arm 3: AsyncConnection::open_schema_only_with_env_sync(readonly_shm=true)
+    // observes all 9 generations with strictly zero disk mutation.
+    {
+        let db = stage_stale_copy("arm3-readonly-shm");
+        let before = family(&db);
+        let mut env = ConnectionEnv::default();
+        env.set_readonly_shm(true);
+        let mut conn =
+            AsyncConnection::open_schema_only_with_env_sync(db.to_str().expect("utf-8"), env)
+                .expect("arm3: readonly_shm open must succeed");
+        assert_eq!(
+            read_async_rows(&conn, "arm3"),
+            expected_9,
+            "arm3: readonly_shm must observe all 9 committed generations"
+        );
+        assert_quick_check_ok(&conn, "arm3");
+        assert!(
+            matches!(
+                conn.execute_sync("INSERT INTO t VALUES (99, 'denied')"),
+                Err(FrankenError::ReadOnly)
+            ),
+            "arm3: writes must be refused under readonly_shm"
+        );
+        conn.close_without_checkpoint_sync()
+            .expect("arm3: close without checkpoint");
+        assert_eq!(
+            family(&db),
+            before,
+            "arm3: readonly_shm must leave main db, -wal, and -shm byte-for-byte identical"
+        );
+    }
+}
