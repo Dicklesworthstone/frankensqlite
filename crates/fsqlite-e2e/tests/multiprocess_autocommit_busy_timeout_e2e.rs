@@ -39,7 +39,12 @@ static PARENT_TESTS: Mutex<()> = Mutex::new(());
 fn one_parent_test_at_a_time() -> MutexGuard<'static, ()> {
     // Children launch with --exact and never enter a parent test. An
     // inherited marker used to let every parent return without doing work.
-    for marker in [CHILD_ENV, IMMEDIATE_CHILD_ENV, HOLDER_CHILD_ENV] {
+    for marker in [
+        CHILD_ENV,
+        IMMEDIATE_CHILD_ENV,
+        HOLDER_CHILD_ENV,
+        EXCLUSION_CHILD_ENV,
+    ] {
         assert!(
             std::env::var_os(marker).is_none(),
             "unexpected child marker {marker} in the parent test process"
@@ -1975,4 +1980,287 @@ fn a_refused_write_behind_a_stock_writer_spends_busy_timeout_once() {
         );
         frank.close().await.expect("close");
     });
+}
+
+const EXCLUSION_CHILD_ENV: &str = "FSQLITE_MP_EXCLUSION_CHILD";
+const EXCLUSION_BUSY: Duration = Duration::from_millis(300);
+
+/// One engine's connection in an exclusion child.
+enum Peer {
+    Stock(rusqlite::Connection),
+    Frank(Box<Connection>),
+}
+
+impl Peer {
+    async fn open(backend: &str, db: &str) -> Self {
+        if backend.starts_with("stock") {
+            Self::Stock(rusqlite::Connection::open(db).expect("stock open"))
+        } else {
+            Self::Frank(Box::new(Connection::open(db).await.expect("fsqlite open")))
+        }
+    }
+
+    async fn run(&self, sql: &str) -> std::result::Result<(), String> {
+        match self {
+            Self::Stock(conn) => conn.execute_batch(sql).map_err(|error| error.to_string()),
+            Self::Frank(conn) => conn
+                .execute(sql)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string()),
+        }
+    }
+}
+
+/// bd-fyo7n child. Role `holder` runs `begin` and one INSERT, and commits when
+/// the parent creates `release`. Role `waiter`, started while the holder is
+/// open, runs `begin` at `EXCLUSION_BUSY`, then one autocommit INSERT with a
+/// budget that outlasts the holder.
+#[test]
+fn mp_exclusion_child() {
+    let Ok(spec) = std::env::var(EXCLUSION_CHILD_ENV) else {
+        return;
+    };
+    let fields: Vec<&str> = spec.split('|').collect();
+    let [backend, role, begin, db, dir] = fields[..] else {
+        panic!("malformed child spec {spec}");
+    };
+    let mark = |name: &str| std::fs::write(Path::new(dir).join(name), b"").expect("mark");
+    let await_mark = |name: &str| {
+        assert!(
+            wait_for(&Path::new(dir).join(name), Duration::from_secs(120)),
+            "no {name}"
+        );
+    };
+    let report = |step: &str, started: Instant, outcome: std::result::Result<(), String>| {
+        println!(
+            "event=mp_exclusion_child step={step} ok={} elapsed_ms={} error={:?}",
+            u8::from(outcome.is_ok()),
+            started.elapsed().as_millis(),
+            outcome.err()
+        );
+    };
+    asupersync::test_utils::run_test(|| async {
+        let peer = Peer::open(backend, db).await;
+        mark(&format!("ready-{role}"));
+        await_mark(&format!("go-{role}"));
+        if role == "holder" {
+            peer.run(begin).await.expect("holder BEGIN");
+            peer.run(&explicit_insert_sql(backend, 0, 0))
+                .await
+                .expect("holder INSERT");
+            mark("held");
+            await_mark("release");
+            let started = Instant::now();
+            report("commit", started, peer.run("COMMIT").await);
+        } else {
+            peer.run(&format!(
+                "PRAGMA busy_timeout={}",
+                EXCLUSION_BUSY.as_millis()
+            ))
+            .await
+            .expect("waiter busy_timeout");
+            let started = Instant::now();
+            let begun = peer.run(begin).await;
+            let admitted = begun.is_ok();
+            report("begin", started, begun);
+            if admitted {
+                peer.run("ROLLBACK").await.expect("waiter ROLLBACK");
+            }
+            peer.run("PRAGMA busy_timeout=60000")
+                .await
+                .expect("waiter busy_timeout");
+            mark("waiting");
+            let started = Instant::now();
+            let inserted = peer.run(&explicit_insert_sql(backend, 1, 0)).await;
+            mark("landed");
+            report("insert", started, inserted);
+        }
+        if let Peer::Frank(conn) = peer {
+            conn.close().await.expect("fsqlite close");
+        }
+    });
+}
+
+/// `(ok, elapsed, line)` of one step an exclusion child reported.
+type ExclusionStep = (bool, Duration, String);
+
+#[derive(Debug)]
+struct Exclusion {
+    /// The holder's COMMIT, and the waiter's `begin` and INSERT.
+    commit: ExclusionStep,
+    begin: ExclusionStep,
+    insert: ExclusionStep,
+    /// The waiter's INSERT returned while the holder's transaction was open.
+    landed_beside_holder: bool,
+    /// The writers of the durable rows, in rowid order for a shared table.
+    rows: Vec<i64>,
+}
+
+/// Runs `holder` and `waiter` once; `watch` is how long the parent looks for
+/// the waiter's INSERT before it lets the holder commit.
+fn run_exclusion(holder: &str, waiter: &str, begin: &str, watch: Duration) -> Exclusion {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let dir = scratch.path();
+    let db = dir.join("excl.db");
+    seed(&db, holder, 2);
+    let mark = |name: &str| std::fs::write(dir.join(name), b"").expect("mark");
+    let await_mark = |name: &str| {
+        assert!(
+            wait_for(&dir.join(name), Duration::from_secs(120)),
+            "{holder} holds, {waiter} waits, {begin}: no {name}"
+        );
+    };
+    let children = [(holder, "holder"), (waiter, "waiter")].map(|(backend, role)| {
+        let child = Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "--exact",
+                "mp_exclusion_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                EXCLUSION_CHILD_ENV,
+                format!(
+                    "{backend}|{role}|{begin}|{}|{}",
+                    db.display(),
+                    dir.display()
+                ),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn role");
+        std::thread::spawn(move || child.wait_with_output())
+    });
+    await_mark("ready-holder");
+    await_mark("ready-waiter");
+    mark("go-holder");
+    await_mark("held");
+    mark("go-waiter");
+    await_mark("waiting");
+    let landed_beside_holder = wait_for(&dir.join("landed"), watch);
+    mark("release");
+    let [holder_out, waiter_out] = children.map(|reaper| {
+        let output = reaper.join().expect("role reaper").expect("role output");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "{holder} holds, {waiter} waits, {begin}: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+    });
+    let step = |stdout: &str, name: &str| -> ExclusionStep {
+        let marker = format!("event=mp_exclusion_child step={name} ");
+        let line = events(stdout, &marker).next().expect("step report");
+        let field = |name: &str| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix(name))
+                .expect("step field")
+        };
+        (
+            field("ok=") == "1",
+            Duration::from_millis(field("elapsed_ms=").parse().expect("elapsed_ms")),
+            line.to_owned(),
+        )
+    };
+    let stock = rusqlite::Connection::open(&db).expect("verify open");
+    let order = if own_tables(holder) { "worker" } else { "id" };
+    let rows = stock
+        .prepare(&format!("SELECT worker FROM t ORDER BY {order}"))
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<rusqlite::Result<_>>()
+        .expect("rows");
+    let integrity: String = stock
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity_check");
+    assert_eq!(integrity, "ok", "{holder} holds, {waiter} waits, {begin}");
+    let outcome = Exclusion {
+        commit: step(&holder_out, "commit"),
+        begin: step(&waiter_out, "begin"),
+        insert: step(&waiter_out, "insert"),
+        landed_beside_holder,
+        rows,
+    };
+    eprintln!("event=mp_exclusion holder={holder} waiter={waiter} begin={begin:?} {outcome:?}");
+    outcome
+}
+
+/// bd-fyo7n: `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` hold the write lock stock
+/// takes, from BEGIN to the end of the transaction, between fsqlite and stock
+/// in both directions. The other side's own `begin` waits out its
+/// `busy_timeout` and is refused; its INSERT into the same leaf page lands
+/// only after the holder's COMMIT, which succeeds. fsqlite used to take the
+/// lock at COMMIT only, so stock wrote inside its IMMEDIATE transactions and
+/// their COMMIT could fail.
+#[test]
+fn an_immediate_or_exclusive_transaction_excludes_the_other_engine_as_stock_does() {
+    let _one_at_a_time = one_parent_test_at_a_time();
+    for begin in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+        let mut stock_refusal = Duration::ZERO;
+        for (holder, waiter) in [
+            ("stock", "stock"),
+            ("fsqlite", "stock"),
+            ("stock", "fsqlite"),
+            ("fsqlite", "fsqlite"),
+        ] {
+            let label = format!("{holder} holds, {waiter} waits, {begin}");
+            let run = run_exclusion(holder, waiter, begin, Duration::from_millis(500));
+            let (admitted, waited, line) = &run.begin;
+            assert!(
+                !admitted && (line.contains("busy") || line.contains("locked")),
+                "{label}: the second BEGIN must be refused as busy: {line}"
+            );
+            assert!(
+                *waited >= EXCLUSION_BUSY,
+                "{label}: refused before its busy_timeout: {line}"
+            );
+            if (holder, waiter) == ("stock", "stock") {
+                stock_refusal = *waited;
+            }
+            // Host stalls inflate every arm; the bound follows stock's.
+            assert!(
+                *waited <= stock_refusal + Duration::from_secs(1),
+                "{label}: refused long after stock's {stock_refusal:?}: {line}"
+            );
+            assert!(
+                !run.landed_beside_holder,
+                "{label}: a write landed inside the transaction: {run:?}"
+            );
+            assert!(run.commit.0, "{label}: the holder's COMMIT: {run:?}");
+            assert!(run.insert.0, "{label}: the waiting INSERT: {run:?}");
+            assert_eq!(run.rows, [0, 1], "{label}: the waiter's row lands second");
+        }
+    }
+}
+
+/// The negative of bd-fyo7n: a plain `BEGIN` takes no write lock, so a writer
+/// on another table commits beside the open transaction, and both commit. The
+/// same schedule under stock, whose plain `BEGIN` takes the lock with its
+/// first INSERT, shows that a held lock would keep the second writer out.
+#[test]
+fn a_plain_begin_does_not_exclude_a_writer_on_another_table() {
+    let _one_at_a_time = one_parent_test_at_a_time();
+    let stock = run_exclusion(
+        "stock-own",
+        "stock-own",
+        "BEGIN",
+        Duration::from_millis(500),
+    );
+    assert!(!stock.landed_beside_holder, "stock control: {stock:?}");
+    let frank = run_exclusion(
+        "fsqlite-own",
+        "fsqlite-own",
+        "BEGIN",
+        Duration::from_secs(30),
+    );
+    assert!(frank.landed_beside_holder, "no overlap: {frank:?}");
+    for run in [&stock, &frank] {
+        assert!(run.commit.0 && run.insert.0, "both commit: {run:?}");
+        assert_eq!(run.rows, [0, 1]);
+    }
 }
