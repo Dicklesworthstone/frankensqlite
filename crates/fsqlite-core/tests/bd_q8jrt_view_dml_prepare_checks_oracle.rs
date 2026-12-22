@@ -75,7 +75,12 @@ fn stock(conn: &rusqlite::Connection, sql: &str) -> Outcome {
         }
         Ok(out)
     };
-    let mut rows = run().map_err(|error| error.to_string())?;
+    let mut rows = run().map_err(|error| match error {
+        // The message alone: rusqlite's text adds the SQL and the offset.
+        rusqlite::Error::SqliteFailure(_, Some(message))
+        | rusqlite::Error::SqlInputError { msg: message, .. } => message,
+        other => other.to_string(),
+    })?;
     rows.sort();
     Ok(rows)
 }
