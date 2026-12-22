@@ -71,6 +71,20 @@ const QUERIES: &[&str] = &[
     "SELECT a.id, b.id FROM a JOIN b ON b.an = a.id ORDER BY id",
     "SELECT a.id, b.id FROM a LEFT JOIN b ON b.an = a.id ORDER BY id DESC",
     "SELECT a.id AS id, b.id FROM a JOIN b ON b.an = a.id ORDER BY id, b.id",
+    // An integer names a result column. A subquery whose value is an integer is
+    // a constant (bd-y7vua).
+    "SELECT id, n FROM a ORDER BY 2 DESC, 1",
+    "SELECT id, n FROM a ORDER BY (SELECT 2), id DESC",
+    "SELECT id, n FROM a ORDER BY (SELECT count(*) FROM b), id DESC",
+    "SELECT id, n FROM a ORDER BY EXISTS (SELECT 1 FROM b) DESC, id DESC",
+    "SELECT id, n FROM a ORDER BY 11 IN (SELECT id FROM b), id DESC",
+    "SELECT id, n FROM a ORDER BY -(SELECT 2), id DESC",
+    "SELECT DISTINCT n, id FROM a ORDER BY (SELECT 1), id DESC",
+    "SELECT a.id, a.n FROM a JOIN b ON b.an = a.id ORDER BY (SELECT 2), a.id DESC, b.id",
+    "WITH q AS (SELECT id, n FROM a) SELECT id, n FROM q ORDER BY (SELECT 2), id DESC",
+    "SELECT count(*), max(n) FROM a GROUP BY (SELECT 2)",
+    "SELECT count(*), n FROM a GROUP BY (SELECT 9)",
+    "SELECT n, id FROM a GROUP BY (SELECT 1), id ORDER BY (SELECT 1), id DESC",
 ];
 
 fn rows_r(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {

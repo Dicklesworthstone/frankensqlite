@@ -163157,7 +163157,7 @@ async fn rewrite_in_select_core(
             }
         }
         for expr in group_by.iter_mut() {
-            rewrite_in_expr(expr, conn, rewrite_in, params).await?;
+            rewrite_in_sort_term(expr, conn, rewrite_in, params).await?;
         }
         if let Some(hv) = having.as_mut() {
             // bd-815xj: a HAVING over a scan (FROM present) is planner
@@ -173578,7 +173578,26 @@ async fn rewrite_in_ordering_terms(
     params: Option<&[SqliteValue]>,
 ) -> Result<()> {
     for term in order_by {
-        rewrite_in_expr(&mut term.expr, conn, rewrite_in_subqueries, params).await?;
+        rewrite_in_sort_term(&mut term.expr, conn, rewrite_in_subqueries, params).await?;
+    }
+    Ok(())
+}
+
+/// Fold the subqueries of one ORDER BY or GROUP BY term. An integer written
+/// there names a result column, but a subquery whose value is an integer is
+/// only a constant. Fold it to a number that names no column (bd-y7vua).
+async fn rewrite_in_sort_term(
+    expr: &mut Expr,
+    conn: &Connection,
+    rewrite_in_subqueries: bool,
+    params: Option<&[SqliteValue]>,
+) -> Result<()> {
+    let names_column = connection_order_by_integer_ordinal(expr).is_some();
+    rewrite_in_expr(expr, conn, rewrite_in_subqueries, params).await?;
+    if !names_column && let Some(value) = connection_order_by_integer_ordinal(expr) {
+        #[allow(clippy::cast_precision_loss)]
+        let constant = value as f64;
+        *expr = Expr::Literal(Literal::Float(constant), expr.span());
     }
     Ok(())
 }
