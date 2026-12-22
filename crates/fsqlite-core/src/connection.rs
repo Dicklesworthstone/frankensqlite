@@ -45365,7 +45365,10 @@ impl Connection {
         }
         stmt.db.is_some()
             && self.memdb_rows_loaded.get()
-            && (self.pager.is_memory() || allow_file_backed_memdb)
+            // The row mirror has no page provenance. An explicit concurrent
+            // reader must seek through its pager to contribute SSI witnesses,
+            // including for a missing key or the boundary of a range.
+            && (self.pager.is_memory() || (allow_file_backed_memdb && !self.concurrent_txn.get()))
     }
 
     fn prepared_memdb_query_fast_path_ready(&self, stmt: &PreparedStatement<'_>) -> bool {
@@ -231179,6 +231182,120 @@ mod tests {
                 profile.direct_rowid_lookup_query_hits, 0,
                 "non-rowid predicate must not report the rowid-lookup lane: {profile:?}"
             );
+        });
+    }
+
+    #[test]
+    fn prepared_reads_from_a_warm_file_still_prevent_write_skew() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prepared-skew.db");
+            let db = path.to_str().unwrap();
+            let first = Connection::open(db).await.unwrap();
+            first
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER);
+                     CREATE TABLE b(id INTEGER PRIMARY KEY, v INTEGER);
+                     INSERT INTO a VALUES(1,10);
+                     INSERT INTO b VALUES(1,20);",
+                )
+                .await
+                .unwrap();
+            let second = Connection::open(db).await.unwrap();
+            let read_b = first.prepare("SELECT v FROM b WHERE id=?1").await.unwrap();
+            let read_a = second.prepare("SELECT v FROM a WHERE id=?1").await.unwrap();
+            let params = [SqliteValue::Integer(1)];
+            for (conn, stmt, expected) in [(&first, &read_b, 20), (&second, &read_a, 10)] {
+                let rows = stmt.query_with_params(&params).await.unwrap();
+                assert_eq!(rows[0].values(), &[SqliteValue::Integer(expected)]);
+                assert!(conn.memdb_rows_loaded.get());
+                assert!(conn.prepared_memdb_query_fast_path_ready(stmt));
+            }
+
+            first.execute("BEGIN").await.unwrap();
+            second.execute("BEGIN").await.unwrap();
+            assert!(first.concurrent_txn.get() && second.concurrent_txn.get());
+            assert!(first.memdb_rows_loaded.get() && second.memdb_rows_loaded.get());
+            let b = read_b.query_row_with_params(&params).await.unwrap();
+            let a = read_a.query_with_params(&params).await.unwrap();
+            assert_eq!(b.values(), &[SqliteValue::Integer(20)]);
+            assert_eq!(a[0].values(), &[SqliteValue::Integer(10)]);
+            let reads = |conn: &Connection| {
+                let cached = conn.cached_concurrent_handle.borrow();
+                let (_, handle) = cached.as_ref().unwrap();
+                handle.lock().read_witness_keys()
+            };
+            let witnesses = (reads(&first), reads(&second));
+            first.execute("UPDATE a SET v=11 WHERE id=1").await.unwrap();
+            second.execute("UPDATE b SET v=21 WHERE id=1").await.unwrap();
+            let outcome = first.execute("COMMIT").await;
+            assert!(
+                matches!(outcome, Err(FrankenError::BusySnapshot { .. })),
+                "write skew pivot {outcome:?}, read witnesses {witnesses:?}"
+            );
+            assert!(!first.in_transaction());
+            assert!(!witnesses.0.is_empty() && !witnesses.1.is_empty());
+            second.execute("COMMIT").await.unwrap();
+            drop(read_a);
+            drop(read_b);
+            second.close().await.unwrap();
+            first.close().await.unwrap();
+            let stock = rusqlite::Connection::open(path).unwrap();
+            let observed: (i64, i64) = stock
+                .query_row("SELECT a.v,b.v FROM a,b", [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            assert_eq!(observed, (10, 21));
+        });
+    }
+
+    #[test]
+    fn warm_prepared_reads_track_file_pages_for_misses_ranges_and_indexes() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prepared-witnesses.db");
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+                 CREATE INDEX tv ON t(v);
+                 INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'b');",
+            )
+            .await
+            .unwrap();
+            for (sql, params, expected) in [
+                (
+                    "SELECT v FROM t WHERE id=?1",
+                    vec![SqliteValue::Integer(55)],
+                    0,
+                ),
+                (
+                    "SELECT COUNT(*) FROM t WHERE id>=?1 AND id<?2",
+                    vec![SqliteValue::Integer(1), SqliteValue::Integer(3)],
+                    1,
+                ),
+                (
+                    "SELECT id FROM t WHERE v=?1",
+                    vec![SqliteValue::Text("b".into())],
+                    2,
+                ),
+            ] {
+                let stmt = conn.prepare(sql).await.unwrap();
+                let rows = stmt.query_with_params(&params).await.unwrap();
+                assert_eq!(rows.len(), expected, "{sql}");
+                assert!(conn.prepared_memdb_query_fast_path_ready(&stmt), "{sql}");
+                conn.execute("BEGIN CONCURRENT").await.unwrap();
+                let read_pages = || {
+                    let cached = conn.cached_concurrent_handle.borrow();
+                    let (_, handle) = cached.as_ref().unwrap();
+                    handle.lock().read_set_len()
+                };
+                let pages = read_pages();
+                let actual = stmt.query_with_params(&params).await.unwrap();
+                assert_eq!(actual, rows, "{sql}");
+                assert!(read_pages() > pages, "missing read dependency for {sql}");
+                conn.execute("ROLLBACK").await.unwrap();
+            }
         });
     }
 
