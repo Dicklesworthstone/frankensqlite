@@ -11662,81 +11662,9 @@ fn codegen_select_count_star_indexed_in_scan(
             );
 
             let build_done = b.emit_label();
-            let source_rowid_range = extract_safe_probe_source_rowid_range(&probe_source);
-            let source_upper_reg = source_rowid_range.and_then(|range| {
-                range.upper.map(|bound| {
-                    let reg = b.alloc_reg();
-                    emit_expr(b, bound.expr, reg, None);
-                    b.emit_jump_to_label(Opcode::IsNull, reg, 0, build_done, P4::None, 0);
-                    reg
-                })
-            });
-            let source_upper_comparison = source_rowid_range.and_then(|range| {
-                range.upper.map(|bound| {
-                    resolved_rowid_range_comparison(
-                        probe_source.table,
-                        probe_source.table_alias,
-                        schema,
-                        bound,
-                    )
-                })
-            });
-            let build_start = b.current_addr();
-            if let Some(range) = source_rowid_range {
-                if let Some(bound) = range.lower {
-                    let lower_reg = b.alloc_reg();
-                    emit_expr(b, bound.expr, lower_reg, None);
-                    b.emit_jump_to_label(Opcode::IsNull, lower_reg, 0, build_done, P4::None, 0);
-                    let seek_opcode = if bound.inclusive {
-                        Opcode::SeekGE
-                    } else {
-                        Opcode::SeekGT
-                    };
-                    b.emit_jump_to_label(
-                        seek_opcode,
-                        source_cursor,
-                        lower_reg,
-                        build_done,
-                        P4::None,
-                        0,
-                    );
-                } else {
-                    b.emit_jump_to_label(Opcode::Rewind, source_cursor, 0, build_done, P4::None, 0);
-                }
-            } else {
-                b.emit_jump_to_label(Opcode::Rewind, source_cursor, 0, build_done, P4::None, 0);
-            }
+            let build_loop_body =
+                emit_probe_source_walk_start(b, source_cursor, &probe_source, schema, build_done);
             let skip_row = probe_source.where_clause.map(|_| b.emit_label());
-            if let Some(range) = source_rowid_range
-                && let Some(bound) = range.upper
-            {
-                let current_rowid_reg = b.alloc_reg();
-                let stop_opcode = if bound.inclusive {
-                    Opcode::Gt
-                } else {
-                    Opcode::Ge
-                };
-                b.emit_op(
-                    Opcode::Rowid,
-                    source_cursor,
-                    current_rowid_reg,
-                    0,
-                    P4::None,
-                    0,
-                );
-                b.emit_jump_to_label(
-                    stop_opcode,
-                    source_upper_reg.expect("upper bound register should exist"),
-                    current_rowid_reg,
-                    build_done,
-                    source_upper_comparison
-                        .as_ref()
-                        .map_or(P4::None, |comparison| comparison.collation_p4.clone()),
-                    source_upper_comparison
-                        .as_ref()
-                        .map_or(0, |comparison| comparison.cmp_p5),
-                );
-            }
             if let (Some(where_expr), Some(skip_label)) = (probe_source.where_clause, skip_row) {
                 emit_where_filter(
                     b,
@@ -11771,8 +11699,6 @@ fn codegen_select_count_star_indexed_in_scan(
             if let Some(skip_label) = skip_row {
                 b.resolve_label(skip_label);
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let build_loop_body = (build_start + 1) as i32;
             b.emit_op(Opcode::Next, source_cursor, build_loop_body, 0, P4::None, 0);
             b.resolve_label(build_done);
             b.emit_op(Opcode::Close, source_cursor, 0, 0, P4::None, 0);

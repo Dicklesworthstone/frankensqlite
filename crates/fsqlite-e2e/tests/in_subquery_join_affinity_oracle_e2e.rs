@@ -207,6 +207,9 @@ fn in_subquery_through_an_index_converts_like_a_scan() {
                 sets.extend([
                     format!("(SELECT {right} FROM c)"),
                     format!("(SELECT {right} FROM c WHERE id > 4)"),
+                    // bd-cntlp: count(*) went back to the bound after each row.
+                    format!("(SELECT {right} FROM c WHERE id >= 3 AND id < 9)"),
+                    format!("(SELECT id FROM c WHERE id > 4 AND {right} IS NOT NULL)"),
                     format!("(SELECT {right} || '' FROM c)"),
                     format!("(SELECT {right} + 0 FROM c)"),
                     format!("(SELECT CAST({right} AS TEXT) FROM c)"),
