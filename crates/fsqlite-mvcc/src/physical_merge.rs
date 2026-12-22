@@ -1055,6 +1055,373 @@ pub fn evaluate_merge_ladder(
 }
 
 // ---------------------------------------------------------------------------
+// Fast sorted-rowid LeafTable (0x0D) diff and 3-way safe merge (GH#549)
+// ---------------------------------------------------------------------------
+
+/// Lightweight cell slice parsed from a non-page-1 `LeafTable` (`0x0D`) page
+/// without cryptographic hashing or heap copies.
+#[derive(Debug, Clone, Copy)]
+struct RawLeafTableCell<'a> {
+    rowid: i64,
+    cell_bytes: &'a [u8],
+    has_overflow: bool,
+}
+
+/// Outcome of [`merge_leaf_table_pages_safe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeafTableFastMergeOutcome {
+    /// Base page equals committed page — no peer drift occurred.
+    NoConflict {
+        /// Exact rowids inserted, modified, or deleted by this transaction.
+        txn_changed_rowids: Vec<i64>,
+    },
+    /// Cell-disjoint 3-way merge succeeded with a canonical repacked `0x0D` page.
+    Merged {
+        /// Canonical repacked `LeafTable` page bytes (byte-identical to [`repack_btree_page`]).
+        merged_page: Vec<u8>,
+        /// Exact rowids inserted, modified, or deleted by this transaction.
+        txn_changed_rowids: Vec<i64>,
+    },
+    /// A mutated cell (committed or txn) spans an overflow page chain; fail closed.
+    OverflowCell,
+    /// Transaction cell mutations exceeded `max_txn_cell_ops`; fail closed.
+    IntentBudgetExceeded,
+    /// Non-`0x0D` page or non-strictly-monotonic rowid order; fail closed.
+    UnsupportedLayout,
+}
+
+/// Parse non-page-1 `LeafTable` (`0x0D`) cells in cell-pointer order without
+/// hashing. Returns `Ok(None)` if the page is not a valid non-page-1 `0x0D`
+/// page or if cell rowids are not strictly ascending.
+fn parse_raw_leaf_table_cells<'a>(
+    page: &'a [u8],
+    page_size: PageSize,
+    reserved_per_page: u8,
+) -> Result<Option<Vec<RawLeafTableCell<'a>>>, MergeError> {
+    let size = page_size.as_usize();
+    if page.len() != size || page.first() != Some(&0x0D) {
+        return Ok(None);
+    }
+    let usable = page_size.usable(reserved_per_page) as usize;
+    if usable > size || usable < 8 {
+        return Ok(None);
+    }
+    let cell_count = usize::from(u16::from_be_bytes([page[3], page[4]]));
+    let ptr_array_end = 8usize.saturating_add(cell_count.saturating_mul(2));
+    if ptr_array_end > usable {
+        return Err(MergeError::InvalidPageBuffer);
+    }
+
+    let mut cells = Vec::with_capacity(cell_count);
+    let mut prev_rowid: Option<i64> = None;
+    let usable_u32 = u32::try_from(usable).unwrap_or(u32::MAX);
+
+    for i in 0..cell_count {
+        let ptr_offset = 8 + i * 2;
+        let cell_offset =
+            usize::from(u16::from_be_bytes([page[ptr_offset], page[ptr_offset + 1]]));
+        if cell_offset >= usable || cell_offset < ptr_array_end {
+            return Err(MergeError::PageParseError(format!(
+                "cell pointer {i} out of bounds: {cell_offset}"
+            )));
+        }
+        let data = &page[cell_offset..usable];
+        let (payload_size, n1) =
+            fsqlite_types::serial_type::read_varint(data).ok_or(MergeError::InvalidPageBuffer)?;
+        let (rowid_u64, n2) = fsqlite_types::serial_type::read_varint(&data[n1..])
+            .ok_or(MergeError::InvalidPageBuffer)?;
+        #[allow(clippy::cast_possible_wrap)]
+        let rowid = rowid_u64 as i64;
+        if let Some(prev) = prev_rowid
+            && rowid <= prev
+        {
+            return Ok(None);
+        }
+        prev_rowid = Some(rowid);
+
+        let local_payload = compute_local_payload_size(payload_size, usable_u32, true);
+        let has_overflow = payload_size > u64::from(local_payload);
+        let total_cell_size = n1 + n2 + local_payload as usize + if has_overflow { 4 } else { 0 };
+        if total_cell_size > data.len() {
+            return Err(MergeError::InvalidPageBuffer);
+        }
+
+        cells.push(RawLeafTableCell {
+            rowid,
+            cell_bytes: &data[..total_cell_size],
+            has_overflow,
+        });
+    }
+
+    Ok(Some(cells))
+}
+
+/// Canonical repacker for sorted `LeafTable` (`0x0D`) cell slices, matching
+/// [`repack_btree_page`] byte-for-byte without intermediate `ParsedCell` structs.
+fn repack_leaf_table_slices_canonical(
+    cells: &[&[u8]],
+    page_size: PageSize,
+    reserved_per_page: u8,
+) -> Result<Vec<u8>, MergeError> {
+    let size = page_size.as_usize();
+    let usable = page_size.usable(reserved_per_page) as usize;
+    let ptr_array_start = 8usize;
+    let cell_count = cells.len();
+    let ptr_array_end = ptr_array_start + cell_count * 2;
+    let total_cell_bytes: usize = cells.iter().map(|c| c.len()).sum();
+    let cell_content_start = usable.saturating_sub(total_cell_bytes);
+    if cell_content_start < ptr_array_end {
+        return Err(MergeError::PageOverflow {
+            required_bytes: total_cell_bytes + ptr_array_end,
+            available_bytes: usable,
+        });
+    }
+
+    let mut page = vec![0u8; size];
+    page[0] = BTreePageType::LeafTable as u8;
+    let cc = u16::try_from(cell_count).map_err(|_| MergeError::PageOverflow {
+        required_bytes: cell_count,
+        available_bytes: 65535,
+    })?;
+    let cc_bytes = cc.to_be_bytes();
+    page[3] = cc_bytes[0];
+    page[4] = cc_bytes[1];
+
+    let ccs_raw = if cell_content_start == 65536 {
+        0u16
+    } else {
+        u16::try_from(cell_content_start).unwrap_or(0)
+    };
+    let ccs_be = ccs_raw.to_be_bytes();
+    page[5] = ccs_be[0];
+    page[6] = ccs_be[1];
+
+    let mut write_offset = usable;
+    for (i, cell_bytes) in cells.iter().enumerate() {
+        let cell_len = cell_bytes.len();
+        write_offset -= cell_len;
+        page[write_offset..write_offset + cell_len].copy_from_slice(cell_bytes);
+        #[allow(clippy::cast_possible_truncation)]
+        let ptr_bytes = (write_offset as u16).to_be_bytes();
+        let ptr_offset = ptr_array_start + i * 2;
+        page[ptr_offset] = ptr_bytes[0];
+        page[ptr_offset + 1] = ptr_bytes[1];
+    }
+
+    Ok(page)
+}
+
+/// Diff two non-page-1 `LeafTable` (`0x0D`) pages in a single O(N) sorted-rowid
+/// pass without BLAKE3 hashing or hash maps (GH#549).
+///
+/// Returns `Ok(Some(changed_rowids))` when both pages are valid non-page-1
+/// `0x0D` pages with strictly ascending rowids and no mutated cell uses an
+/// overflow chain; returns `Ok(None)` to fail closed on any unsupported layout
+/// or overflow mutation.
+pub fn diff_leaf_table_changed_rowids_no_overflow(
+    base_page: &[u8],
+    txn_page: &[u8],
+    page_size: PageSize,
+    reserved_per_page: u8,
+) -> Result<Option<Vec<i64>>, MergeError> {
+    if base_page == txn_page {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(base_cells) = parse_raw_leaf_table_cells(base_page, page_size, reserved_per_page)?
+    else {
+        return Ok(None);
+    };
+    let Some(txn_cells) = parse_raw_leaf_table_cells(txn_page, page_size, reserved_per_page)?
+    else {
+        return Ok(None);
+    };
+
+    let mut changed = Vec::new();
+    let mut bi = 0usize;
+    let mut ti = 0usize;
+    while bi < base_cells.len() || ti < txn_cells.len() {
+        match (base_cells.get(bi), txn_cells.get(ti)) {
+            (Some(bc), Some(tc)) => match bc.rowid.cmp(&tc.rowid) {
+                std::cmp::Ordering::Equal => {
+                    if bc.cell_bytes != tc.cell_bytes {
+                        if bc.has_overflow || tc.has_overflow {
+                            return Ok(None);
+                        }
+                        changed.push(bc.rowid);
+                    }
+                    bi += 1;
+                    ti += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    if bc.has_overflow {
+                        return Ok(None);
+                    }
+                    changed.push(bc.rowid);
+                    bi += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    if tc.has_overflow {
+                        return Ok(None);
+                    }
+                    changed.push(tc.rowid);
+                    ti += 1;
+                }
+            },
+            (Some(bc), None) => {
+                if bc.has_overflow {
+                    return Ok(None);
+                }
+                changed.push(bc.rowid);
+                bi += 1;
+            }
+            (None, Some(tc)) => {
+                if tc.has_overflow {
+                    return Ok(None);
+                }
+                changed.push(tc.rowid);
+                ti += 1;
+            }
+            (None, None) => break,
+        }
+    }
+
+    Ok(Some(changed))
+}
+
+/// Perform a single-pass sorted-rowid 3-way safe merge of non-page-1 `LeafTable`
+/// (`0x0D`) pages without BLAKE3 hashing, hash maps, or redundant parses (GH#549).
+///
+/// Produces canonical repacked page bytes identical to [`evaluate_merge_ladder`]
+/// under [`WriteMergePolicy::Safe`] while also enforcing `max_txn_cell_ops` and
+/// refusing overflow-cell mutations and overlapping cell writes.
+///
+/// # Errors
+///
+/// Returns [`MergeError::CellOverlap`] if both `committed_page` and `txn_page`
+/// modified the same rowid, [`MergeError::PageOverflow`] if the merged cells
+/// exceed usable page capacity, or parse errors on corrupt page buffers.
+#[allow(clippy::too_many_lines)]
+pub fn merge_leaf_table_pages_safe(
+    base_page: &[u8],
+    committed_page: &[u8],
+    txn_page: &[u8],
+    page_size: PageSize,
+    reserved_per_page: u8,
+    btree_ref: BtreeRef,
+    max_txn_cell_ops: usize,
+) -> Result<LeafTableFastMergeOutcome, MergeError> {
+    if base_page == committed_page {
+        let Some(changed) = diff_leaf_table_changed_rowids_no_overflow(
+            base_page,
+            txn_page,
+            page_size,
+            reserved_per_page,
+        )?
+        else {
+            return Ok(LeafTableFastMergeOutcome::OverflowCell);
+        };
+        if changed.len() > max_txn_cell_ops {
+            return Ok(LeafTableFastMergeOutcome::IntentBudgetExceeded);
+        }
+        return Ok(LeafTableFastMergeOutcome::NoConflict {
+            txn_changed_rowids: changed,
+        });
+    }
+
+    let Some(base_cells) = parse_raw_leaf_table_cells(base_page, page_size, reserved_per_page)?
+    else {
+        return Ok(LeafTableFastMergeOutcome::UnsupportedLayout);
+    };
+    let Some(committed_cells) =
+        parse_raw_leaf_table_cells(committed_page, page_size, reserved_per_page)?
+    else {
+        return Ok(LeafTableFastMergeOutcome::UnsupportedLayout);
+    };
+    let Some(txn_cells) = parse_raw_leaf_table_cells(txn_page, page_size, reserved_per_page)?
+    else {
+        return Ok(LeafTableFastMergeOutcome::UnsupportedLayout);
+    };
+
+    let mut merged_cells: Vec<&[u8]> =
+        Vec::with_capacity(committed_cells.len().max(txn_cells.len()) + 4);
+    let mut txn_changed_rowids = Vec::new();
+    let mut bi = 0usize;
+    let mut ci = 0usize;
+    let mut ti = 0usize;
+
+    while bi < base_cells.len() || ci < committed_cells.len() || ti < txn_cells.len() {
+        let min_rowid = [
+            base_cells.get(bi).map(|c| c.rowid),
+            committed_cells.get(ci).map(|c| c.rowid),
+            txn_cells.get(ti).map(|c| c.rowid),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .expect("at least one cursor is in bounds");
+
+        let b = base_cells.get(bi).filter(|c| c.rowid == min_rowid).copied();
+        if b.is_some() {
+            bi += 1;
+        }
+        let c = committed_cells
+            .get(ci)
+            .filter(|c| c.rowid == min_rowid)
+            .copied();
+        if c.is_some() {
+            ci += 1;
+        }
+        let t = txn_cells.get(ti).filter(|c| c.rowid == min_rowid).copied();
+        if t.is_some() {
+            ti += 1;
+        }
+
+        let committed_changed = match (b, c) {
+            (Some(bc), Some(cc)) => bc.cell_bytes != cc.cell_bytes,
+            (None, None) => false,
+            _ => true,
+        };
+        let txn_changed = match (b, t) {
+            (Some(bc), Some(tc)) => bc.cell_bytes != tc.cell_bytes,
+            (None, None) => false,
+            _ => true,
+        };
+
+        if txn_changed {
+            txn_changed_rowids.push(min_rowid);
+            if txn_changed_rowids.len() > max_txn_cell_ops {
+                return Ok(LeafTableFastMergeOutcome::IntentBudgetExceeded);
+            }
+            if b.is_some_and(|bc| bc.has_overflow) || t.is_some_and(|tc| tc.has_overflow) {
+                return Ok(LeafTableFastMergeOutcome::OverflowCell);
+            }
+        }
+        if committed_changed
+            && (b.is_some_and(|bc| bc.has_overflow) || c.is_some_and(|cc| cc.has_overflow))
+        {
+            return Ok(LeafTableFastMergeOutcome::OverflowCell);
+        }
+        if committed_changed && txn_changed {
+            return Err(MergeError::CellOverlap {
+                cell_key_digest: table_rowid_digest(btree_ref, min_rowid),
+            });
+        }
+
+        let winner = if txn_changed { t } else { c };
+        if let Some(cell) = winner {
+            merged_cells.push(cell.cell_bytes);
+        }
+    }
+
+    let merged_page =
+        repack_leaf_table_slices_canonical(&merged_cells, page_size, reserved_per_page)?;
+    Ok(LeafTableFastMergeOutcome::Merged {
+        merged_page,
+        txn_changed_rowids,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -2132,5 +2499,93 @@ mod tests {
                 "bead_id=bd-3dv4 case=e2e_multi expected StructuredMergeSucceeded, got {other:?}"
             ),
         }
+    }
+
+    #[test]
+    fn test_fast_leaf_table_merge_matches_evaluate_merge_ladder_byte_for_byte() {
+        let ps = PageSize::DEFAULT;
+        let tid = TableId::new(9);
+        let btree_ref = BtreeRef::Table(tid);
+
+        let base = build_leaf_table_page(&[(1, b"a"), (5, b"b"), (10, b"c"), (20, b"d")], ps);
+        // Committed updates row 5, deletes row 10, inserts row 15.
+        let committed = build_leaf_table_page(&[(1, b"a"), (5, b"b2"), (15, b"e"), (20, b"d")], ps);
+        // Txn inserts row 2, updates row 20, inserts row 30.
+        let txn = build_leaf_table_page(
+            &[(1, b"a"), (2, b"x"), (5, b"b"), (10, b"c"), (20, b"d2"), (30, b"z")],
+            ps,
+        );
+
+        let reference = evaluate_merge_ladder(
+            WriteMergePolicy::Safe,
+            &base,
+            &committed,
+            &txn,
+            ps,
+            0,
+            false,
+            MergePageKind::BtreeLeafTable,
+            btree_ref,
+            1,
+            1,
+            None,
+            None,
+            None,
+        )
+        .expect("reference merge");
+        let MergeLadderResult::StructuredMergeSucceeded {
+            merged_page: ref_bytes,
+        } = reference
+        else {
+            panic!("expected reference structured merge");
+        };
+
+        let fast = merge_leaf_table_pages_safe(&base, &committed, &txn, ps, 0, btree_ref, 16)
+            .expect("fast merge");
+        let LeafTableFastMergeOutcome::Merged {
+            merged_page: fast_bytes,
+            txn_changed_rowids,
+        } = fast
+        else {
+            panic!("expected fast merged outcome, got {fast:?}");
+        };
+        assert_eq!(fast_bytes, ref_bytes, "fast merge must be byte-identical to evaluate_merge_ladder");
+        assert_eq!(txn_changed_rowids, vec![2, 20, 30]);
+
+        let diff_only = diff_leaf_table_changed_rowids_no_overflow(&base, &txn, ps, 0)
+            .expect("diff ok")
+            .expect("valid leaf diff");
+        assert_eq!(diff_only, vec![2, 20, 30]);
+
+        // Intent budget enforcement
+        let budget_exceeded =
+            merge_leaf_table_pages_safe(&base, &committed, &txn, ps, 0, btree_ref, 2)
+                .expect("budget check");
+        assert_eq!(budget_exceeded, LeafTableFastMergeOutcome::IntentBudgetExceeded);
+
+        // Cell overlap must fail closed with CellOverlap and matching digest
+        let overlap_txn = build_leaf_table_page(
+            &[(1, b"a"), (5, b"b_conflict"), (10, b"c"), (20, b"d")],
+            ps,
+        );
+        let overlap_err =
+            merge_leaf_table_pages_safe(&base, &committed, &overlap_txn, ps, 0, btree_ref, 16)
+                .expect_err("overlap must return CellOverlap");
+        assert_eq!(
+            overlap_err,
+            MergeError::CellOverlap {
+                cell_key_digest: table_rowid_digest(btree_ref, 5)
+            }
+        );
+
+        // NoConflict when base == committed
+        let no_conflict = merge_leaf_table_pages_safe(&base, &base, &txn, ps, 0, btree_ref, 16)
+            .expect("no conflict");
+        assert_eq!(
+            no_conflict,
+            LeafTableFastMergeOutcome::NoConflict {
+                txn_changed_rowids: vec![2, 20, 30]
+            }
+        );
     }
 }

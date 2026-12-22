@@ -3766,6 +3766,9 @@ struct PreparedSafeMerge {
     latest_seq: CommitSeq,
     merged_page: Vec<u8>,
     committed_page: Vec<u8>,
+    /// Exact changed rowids between `base_page` and `txn_page` computed during
+    /// the fast leaf merge so SSI witness refinement avoids re-diffing the page.
+    txn_changed_rowids: Vec<i64>,
 }
 
 /// Cancel-safe checkout of `Connection::active_txn` across an `.await` point.
@@ -3791,54 +3794,6 @@ impl Drop for ActiveTxnRestoreGuard<'_> {
             *self.slot.borrow_mut() = Some(txn);
         }
     }
-}
-
-fn leaf_table_cell_has_overflow(cell_bytes: &[u8], usable_size: u32) -> bool {
-    let Some((payload_size, _)) = fsqlite_types::serial_type::read_varint(cell_bytes) else {
-        return true;
-    };
-    let max_local = u64::from(usable_size.saturating_sub(35));
-    payload_size > max_local
-}
-
-fn patch_touches_overflow_cell(
-    base_parsed: &fsqlite_mvcc::ParsedPage<'_>,
-    patch: &fsqlite_mvcc::StructuredPagePatch,
-    usable_size: u32,
-) -> bool {
-    for op in &patch.cell_ops {
-        match &op.kind {
-            fsqlite_mvcc::CellOpKind::Insert { cell_bytes } => {
-                if leaf_table_cell_has_overflow(cell_bytes, usable_size) {
-                    return true;
-                }
-            }
-            fsqlite_mvcc::CellOpKind::Replace { new_cell_bytes } => {
-                if leaf_table_cell_has_overflow(new_cell_bytes, usable_size) {
-                    return true;
-                }
-                if base_parsed
-                    .cells
-                    .iter()
-                    .find(|cell| cell.cell_key_digest == op.cell_key_digest)
-                    .is_some_and(|cell| leaf_table_cell_has_overflow(cell.cell_bytes, usable_size))
-                {
-                    return true;
-                }
-            }
-            fsqlite_mvcc::CellOpKind::Delete => {
-                if base_parsed
-                    .cells
-                    .iter()
-                    .find(|cell| cell.cell_key_digest == op.cell_key_digest)
-                    .is_some_and(|cell| leaf_table_cell_has_overflow(cell.cell_bytes, usable_size))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Configuration for the process-global runtime context.
@@ -41041,6 +40996,8 @@ impl Connection {
         }
 
         let want_commit_metrics = !fsqlite_observability::metrics::metrics_disabled();
+        let precomputed_leaf_refinements =
+            self.precompute_concurrent_leaf_write_refinements(&txn, &freed_pending_pages, false);
         let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
         let (commit_started_at, publication_lease, unlocked_write) = {
             let mut registry = lock_registry_for_commit(&self.concurrent_registry);
@@ -41056,16 +41013,15 @@ impl Connection {
                 });
             }
             let started = registry.acquired_at();
-            self.refine_concurrent_leaf_write_witnesses(
+            Self::apply_precomputed_leaf_write_refinements(
                 &mut registry,
                 session_id,
-                &txn,
-                &freed_pending_pages,
-                false,
+                &precomputed_leaf_refinements,
             );
             let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
                 None,
+                &[],
                 &pending_conflict_pages,
                 &freed_pending_pages,
                 false,
@@ -41622,6 +41578,8 @@ impl Connection {
         }
 
         let want_commit_metrics = !fsqlite_observability::metrics::metrics_disabled();
+        let precomputed_leaf_refinements =
+            self.precompute_concurrent_leaf_write_refinements(&txn, &freed_pending_pages, false);
         let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
         let (
             commit_metrics_started,
@@ -41639,16 +41597,15 @@ impl Connection {
             }
             let started = want_commit_metrics.then(|| registry.acquired_at());
             let begin_seq = registry.get(session_id).map(|handle| handle.snapshot().high);
-            self.refine_concurrent_leaf_write_witnesses(
+            Self::apply_precomputed_leaf_write_refinements(
                 &mut registry,
                 session_id,
-                &txn,
-                &freed_pending_pages,
-                false,
+                &precomputed_leaf_refinements,
             );
             let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
                 None,
+                &[],
                 &pending_conflict_pages,
                 &freed_pending_pages,
                 false,
@@ -87183,6 +87140,7 @@ impl Connection {
                             match self.plan_concurrent_commit_with_registry(
                                 registry,
                                 Some(&mut txn),
+                                &prepared_safe_merges,
                                 &pending_conflict_pages,
                                 &freed_pending_pages,
                                 schema_change_boundary,
@@ -107673,99 +107631,60 @@ impl Connection {
                 abort_bucket = Some("non_leaf");
                 break;
             }
+            if snapshot_schema_epoch != current_schema_epoch {
+                abort_bucket = Some("other");
+                break;
+            }
 
             let btree_ref = fsqlite_types::BtreeRef::Table(fsqlite_types::TableId::new(page.get()));
-            let Ok(base_parsed) = fsqlite_mvcc::parse_btree_page(
-                &base_page,
-                page_size,
-                reserved_per_page,
-                false,
-                btree_ref,
-            ) else {
-                abort_bucket = Some("other");
-                break;
-            };
-            let Ok(committed_parsed) = fsqlite_mvcc::parse_btree_page(
-                &committed_page,
-                page_size,
-                reserved_per_page,
-                false,
-                btree_ref,
-            ) else {
-                abort_bucket = Some("other");
-                break;
-            };
-            let Ok(txn_parsed) = fsqlite_mvcc::parse_btree_page(
-                &txn_page,
-                page_size,
-                reserved_per_page,
-                false,
-                btree_ref,
-            ) else {
-                abort_bucket = Some("other");
-                break;
-            };
-            let Ok(patch_committed) =
-                fsqlite_mvcc::diff_parsed_pages(&base_parsed, &committed_parsed)
-            else {
-                abort_bucket = Some("other");
-                break;
-            };
-            let Ok(patch_txn) = fsqlite_mvcc::diff_parsed_pages(&base_parsed, &txn_parsed) else {
-                abort_bucket = Some("other");
-                break;
-            };
-
-            total_txn_cell_ops = total_txn_cell_ops.saturating_add(patch_txn.cell_ops.len());
-            if total_txn_cell_ops > intent_budget {
-                abort_bucket = Some("intent_budget");
-                break;
-            }
-            if patch_touches_overflow_cell(&base_parsed, &patch_txn, usable_size)
-                || patch_touches_overflow_cell(&base_parsed, &patch_committed, usable_size)
-            {
-                abort_bucket = Some("non_leaf");
-                break;
-            }
-
-            match fsqlite_mvcc::evaluate_merge_ladder(
-                fsqlite_mvcc::lifecycle::WriteMergePolicy::Safe,
+            let remaining_budget = intent_budget.saturating_sub(total_txn_cell_ops);
+            match fsqlite_mvcc::merge_leaf_table_pages_safe(
                 &base_page,
                 &committed_page,
                 &txn_page,
                 page_size,
                 reserved_per_page,
-                false,
-                fsqlite_types::MergePageKind::BtreeLeafTable,
                 btree_ref,
-                snapshot_schema_epoch,
-                current_schema_epoch,
-                None,
-                None,
-                None,
+                remaining_budget,
             ) {
-                Ok(fsqlite_mvcc::MergeLadderResult::StructuredMergeSucceeded { merged_page }) => {
+                Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::Merged {
+                    merged_page,
+                    txn_changed_rowids,
+                }) => {
+                    total_txn_cell_ops = total_txn_cell_ops.saturating_add(txn_changed_rowids.len());
                     prepared.push(PreparedSafeMerge {
                         page,
                         latest_seq,
                         merged_page,
                         committed_page,
+                        txn_changed_rowids,
                     });
                 }
-                Ok(fsqlite_mvcc::MergeLadderResult::NoConflict) => {
+                Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::NoConflict {
+                    txn_changed_rowids,
+                }) => {
+                    total_txn_cell_ops = total_txn_cell_ops.saturating_add(txn_changed_rowids.len());
                     prepared.push(PreparedSafeMerge {
                         page,
                         latest_seq,
                         merged_page: txn_page,
                         committed_page,
+                        txn_changed_rowids,
                     });
                 }
-                Ok(fsqlite_mvcc::MergeLadderResult::RebaseSucceeded { .. }) => {
+                Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::IntentBudgetExceeded) => {
+                    abort_bucket = Some("intent_budget");
+                    break;
+                }
+                Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::OverflowCell) => {
+                    abort_bucket = Some("non_leaf");
+                    break;
+                }
+                Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::UnsupportedLayout) => {
                     abort_bucket = Some("other");
                     break;
                 }
-                Ok(fsqlite_mvcc::MergeLadderResult::AbortBusySnapshot)
-                | Err(fsqlite_mvcc::MergeError::CellOverlap { .. }) => {
+                Err(fsqlite_mvcc::MergeError::CellOverlap { .. }) => {
                     abort_bucket = Some("cell_overlap");
                     break;
                 }
@@ -107835,10 +107754,104 @@ impl Connection {
         Ok(prepared)
     }
 
+    /// Precompute exact modified cell tags (`u64` rowid tags) for pure
+    /// non-overflow `LeafTable` (`0x0D`) mutations outside the shared
+    /// `concurrent_registry` lock using a single O(N) sorted-rowid pass
+    /// without BLAKE3 hashing or hash maps (GH#549).
+    fn precompute_concurrent_leaf_write_refinements(
+        &self,
+        txn: &TransactionKind,
+        freed_pending_pages: &[PageNumber],
+        schema_change_boundary: bool,
+    ) -> SmallVec<[(PageNumber, Vec<u64>); 4]> {
+        let mut out = SmallVec::new();
+        if schema_change_boundary
+            || !freed_pending_pages.is_empty()
+            || txn.has_allocated_or_freed_pages()
+        {
+            return out;
+        }
+        let page_size = self.pager.page_size();
+        let reserved_per_page = txn
+            .snapshot_base_page_bytes(PageNumber::ONE)
+            .and_then(|bytes| parse_database_header_checked(&bytes).ok())
+            .map_or(0u8, |header| header.reserved_per_page);
+
+        for page in txn.write_set_page_numbers() {
+            if page == PageNumber::ONE {
+                continue;
+            }
+            let (Some(base_page), Some(txn_page)) = (
+                txn.snapshot_base_page_bytes(page),
+                txn.staged_write_page_bytes(page),
+            ) else {
+                continue;
+            };
+            if base_page.first() != Some(&0x0D) || txn_page.first() != Some(&0x0D) {
+                continue;
+            }
+            let Ok(Some(changed_rowids)) = fsqlite_mvcc::diff_leaf_table_changed_rowids_no_overflow(
+                &base_page,
+                &txn_page,
+                page_size,
+                reserved_per_page,
+            ) else {
+                continue;
+            };
+            if changed_rowids.is_empty() {
+                continue;
+            }
+            let tags: Vec<u64> = changed_rowids
+                .into_iter()
+                .map(|rowid| u64::from_ne_bytes(rowid.to_ne_bytes()))
+                .collect();
+            out.push((page, tags));
+        }
+        out
+    }
+
+    fn apply_precomputed_leaf_write_refinements(
+        registry: &mut ConcurrentRegistry,
+        session_id: u64,
+        precomputed: &[(PageNumber, Vec<u64>)],
+    ) {
+        if precomputed.is_empty() {
+            return;
+        }
+        let mut refinements: SmallVec<[(PageNumber, PageNumber, &[u64]); 4]> = SmallVec::new();
+        {
+            let Some(handle) = registry.get(session_id) else {
+                return;
+            };
+            for (page, tags) in precomputed {
+                if tags.is_empty() {
+                    continue;
+                }
+                let Some(btree_root) = handle.cell_read_root_for_leaf(*page).or_else(|| {
+                    let only_this_non_header_page = handle
+                        .read_set()
+                        .iter()
+                        .all(|&rp| rp == PageNumber::ONE || rp == *page);
+                    only_this_non_header_page.then_some(*page)
+                }) else {
+                    continue;
+                };
+                refinements.push((*page, btree_root, tags.as_slice()));
+            }
+        }
+        if !refinements.is_empty()
+            && let Some(mut handle) = registry.get_mut(session_id)
+        {
+            for (leaf_page, btree_root, tags) in refinements {
+                handle.refine_leaf_table_write_witnesses(leaf_page, btree_root, tags);
+            }
+        }
+    }
+
     /// Refine coarse page-level write witnesses on pure non-overflow `LeafTable`
     /// (`0x0D`) mutations to exact `WitnessKey::Cell` witnesses derived by
     /// diffing the transaction's staged leaf image against its snapshot base
-    /// image (GH#548).
+    /// image (GH#548, fast zero-BLAKE3 path GH#549).
     ///
     /// Runs synchronously BEFORE SSI validation for both first-committer and
     /// merged transactions so disjoint same-leaf updates do not suffer false
@@ -107849,6 +107862,7 @@ impl Connection {
         registry: &mut ConcurrentRegistry,
         session_id: u64,
         txn: &TransactionKind,
+        prepared_safe_merges: &[PreparedSafeMerge],
         freed_pending_pages: &[PageNumber],
         schema_change_boundary: bool,
     ) {
@@ -107863,70 +107877,14 @@ impl Connection {
             .snapshot_base_page_bytes(PageNumber::ONE)
             .and_then(|bytes| parse_database_header_checked(&bytes).ok())
             .map_or(0u8, |header| header.reserved_per_page);
-        let usable_size = page_size.usable(reserved_per_page);
 
-        let mut refinements: Vec<(PageNumber, PageNumber, Vec<u64>)> = Vec::new();
+        let mut refinements: SmallVec<[(PageNumber, PageNumber, Vec<u64>); 4]> = SmallVec::new();
         {
             let Some(handle) = registry.get(session_id) else {
                 return;
             };
             for page in txn.write_set_page_numbers() {
                 if page == PageNumber::ONE {
-                    continue;
-                }
-                let (Some(base_page), Some(txn_page)) = (
-                    txn.snapshot_base_page_bytes(page),
-                    txn.staged_write_page_bytes(page),
-                ) else {
-                    continue;
-                };
-                if base_page.first() != Some(&0x0D) || txn_page.first() != Some(&0x0D) {
-                    continue;
-                }
-                let btree_ref =
-                    fsqlite_types::BtreeRef::Table(fsqlite_types::TableId::new(page.get()));
-                let (Ok(base_parsed), Ok(txn_parsed)) = (
-                    fsqlite_mvcc::parse_btree_page(
-                        &base_page,
-                        page_size,
-                        reserved_per_page,
-                        false,
-                        btree_ref,
-                    ),
-                    fsqlite_mvcc::parse_btree_page(
-                        &txn_page,
-                        page_size,
-                        reserved_per_page,
-                        false,
-                        btree_ref,
-                    ),
-                ) else {
-                    continue;
-                };
-                let Ok(patch) = fsqlite_mvcc::diff_parsed_pages(&base_parsed, &txn_parsed) else {
-                    continue;
-                };
-                if patch.cell_ops.is_empty()
-                    || patch_touches_overflow_cell(&base_parsed, &patch, usable_size)
-                {
-                    continue;
-                }
-                let mut tags = Vec::with_capacity(patch.cell_ops.len());
-                let mut all_rowids_known = true;
-                for op in &patch.cell_ops {
-                    let rowid = txn_parsed
-                        .cells
-                        .iter()
-                        .chain(base_parsed.cells.iter())
-                        .find(|cell| cell.cell_key_digest == op.cell_key_digest)
-                        .and_then(|cell| cell.rowid);
-                    let Some(rowid) = rowid else {
-                        all_rowids_known = false;
-                        break;
-                    };
-                    tags.push(u64::from_ne_bytes(rowid.to_ne_bytes()));
-                }
-                if !all_rowids_known || tags.is_empty() {
                     continue;
                 }
                 let Some(btree_root) = handle.cell_read_root_for_leaf(page).or_else(|| {
@@ -107938,6 +107896,43 @@ impl Connection {
                 }) else {
                     continue;
                 };
+                if let Some(merge) = prepared_safe_merges.iter().find(|m| m.page == page) {
+                    if !merge.txn_changed_rowids.is_empty() {
+                        let tags: Vec<u64> = merge
+                            .txn_changed_rowids
+                            .iter()
+                            .map(|&rowid| u64::from_ne_bytes(rowid.to_ne_bytes()))
+                            .collect();
+                        refinements.push((page, btree_root, tags));
+                    }
+                    continue;
+                }
+                let (Some(base_page), Some(txn_page)) = (
+                    txn.snapshot_base_page_bytes(page),
+                    txn.staged_write_page_bytes(page),
+                ) else {
+                    continue;
+                };
+                if base_page.first() != Some(&0x0D) || txn_page.first() != Some(&0x0D) {
+                    continue;
+                }
+                let Ok(Some(changed_rowids)) =
+                    fsqlite_mvcc::diff_leaf_table_changed_rowids_no_overflow(
+                        &base_page,
+                        &txn_page,
+                        page_size,
+                        reserved_per_page,
+                    )
+                else {
+                    continue;
+                };
+                if changed_rowids.is_empty() {
+                    continue;
+                }
+                let tags: Vec<u64> = changed_rowids
+                    .into_iter()
+                    .map(|rowid| u64::from_ne_bytes(rowid.to_ne_bytes()))
+                    .collect();
                 refinements.push((page, btree_root, tags));
             }
         }
@@ -107955,6 +107950,7 @@ impl Connection {
         &self,
         registry: &mut ConcurrentRegistry,
         mut wal_txn: Option<&mut TransactionKind>,
+        prepared_safe_merges: &[PreparedSafeMerge],
         pending_conflict_pages: &[PageNumber],
         freed_pending_pages: &[PageNumber],
         schema_change_boundary: bool,
@@ -108080,6 +108076,7 @@ impl Connection {
                 registry,
                 session_id,
                 txn,
+                prepared_safe_merges,
                 freed_pending_pages,
                 schema_change_boundary,
             );
@@ -108790,6 +108787,7 @@ impl Connection {
                     let plan_ref = match self.plan_concurrent_commit_with_registry(
                         registry,
                         active_txn_guard.as_mut(),
+                        &prepared_safe_merges,
                         &pending_conflict_pages,
                         &freed_pending_pages,
                         schema_cookie_to_publish.is_some(),
@@ -108814,16 +108812,15 @@ impl Connection {
                     registry.mark_validate_done();
                 }
             }
-            // bd-i0tn6 S3: a validated concurrent commit that does not change
-            // the schema runs its physical write without the registry guard
-            // and re-acquires it only to publish. Its page locks (held until
-            // publication) keep peers off its pages, and its publication-
-            // pending mark holds back any validator it could share an SSI
-            // edge with. A schema change or safe-merged commit keeps the guard
-            // across its write.
+            // bd-i0tn6 S3 + GH#549: a validated concurrent commit that does not
+            // change the schema runs its physical write without the registry
+            // guard and re-acquires it only to publish, matching the autocommit
+            // path. Its page locks (held until publication), publication-pending
+            // mark, and byte-exact WAL CAS protect both first-committer and
+            // safe-merged writes.
+            let _ = did_safe_merge;
             let write_unlocked = concurrent_commit_plan.is_some()
                 && !validation_is_schema_change
-                && !did_safe_merge
                 && !self.pager.is_memory();
             let mut unlocked_write = if write_unlocked
                 && let Some(registry) = commit_registry_guard.take()
@@ -108945,6 +108942,7 @@ impl Connection {
                                     let plan_ref = match self.plan_concurrent_commit_with_registry(
                                         registry,
                                         active_txn_guard.as_mut(),
+                                        &prepared_safe_merges,
                                         &pending_conflict_pages,
                                         &freed_pending_pages,
                                         schema_cookie_to_publish.is_some(),
@@ -108986,10 +108984,8 @@ impl Connection {
                                 // This re-acquired guard has its own phase clock, so
                                 // mark validation again after the retry re-plan.
                                 registry.mark_validate_done();
-                                if write_unlocked
-                                    && !retry_did_safe_merge
-                                    && concurrent_commit_plan.is_some()
-                                {
+                                let _ = retry_did_safe_merge;
+                                if write_unlocked && concurrent_commit_plan.is_some() {
                                     unlocked_write = Some(registry.release_after_validation());
                                 } else {
                                     unlocked_write = None;

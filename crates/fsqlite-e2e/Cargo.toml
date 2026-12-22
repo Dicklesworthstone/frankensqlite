@@ -180,3 +180,7 @@ path = "src/bin/mt_oltp_bench.rs"
 [[bin]]
 name = "prepared-dml-probe"
 path = "src/bin/prepared_dml_probe.rs"
+
+[[bin]]
+name = "audit549-multiwriter-bench"
+path = "src/bin/audit549_multiwriter_bench.rs"

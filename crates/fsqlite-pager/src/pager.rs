@@ -6622,6 +6622,18 @@ impl<F: VfsFile> WalIndexShmSource<F> {
         )
     }
 
+    /// Map a 32 KiB WAL-index region via the attached zero-syscall cache when
+    /// the handle retains its WAL/SHM lifetime claims (GH#549).
+    pub async fn map_region_attached(
+        &self,
+        cx: &Cx,
+        region: u32,
+    ) -> Result<fsqlite_vfs::ShmRegion> {
+        shared_db_file_write(&self.db_file, cx)
+            .await?
+            .shm_map_attached(cx, region, fsqlite_vfs::shm::SHM_SEGMENT_SIZE)
+    }
+
     /// bd-ot56g: whether the attachment's won first-attach claim found an empty `-shm`.
     ///
     /// Then every WAL-index region still reads zero (see

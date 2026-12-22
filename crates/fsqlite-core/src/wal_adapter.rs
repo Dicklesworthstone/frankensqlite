@@ -37,10 +37,11 @@ use fsqlite_wal::checksum::{
 use fsqlite_wal::wal::WalAppendFrameRef;
 use fsqlite_wal::wal_index::{
     SharedWalIndexAppendPlan, SharedWalIndexResetPlan, WalIndexFrameLocation, WalIndexHdr,
-    publish_shared_wal_index_backfill, publish_shared_wal_index_backfill_same_generation,
-    read_shared_wal_index_backfill, read_shared_wal_index_backfill_same_generation,
-    read_shared_wal_index_header, validate_shared_wal_index_wal_binding,
-    validate_shared_wal_index_wal_binding_prevalidated, wal_append_left_in_flight,
+    lookup_shared_wal_index_frame, publish_shared_wal_index_backfill,
+    publish_shared_wal_index_backfill_same_generation, read_shared_wal_index_backfill,
+    read_shared_wal_index_backfill_same_generation, read_shared_wal_index_header,
+    validate_shared_wal_index_wal_binding, validate_shared_wal_index_wal_binding_prevalidated,
+    wal_append_left_in_flight,
 };
 use fsqlite_wal::{
     CheckpointMode as WalCheckpointMode, CheckpointState, CheckpointTarget,
@@ -4159,6 +4160,22 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         if self.pending_checkpoint_reset.is_some() {
             return Err(FrankenError::BusyRecovery);
         }
+        let last_commit = self.wal.last_commit_frame(cx)?;
+        if self.published_snapshot.generation == self.wal.generation_identity()
+            && !self.published_snapshot.index_is_partial
+            && self.published_snapshot.last_commit_frame == last_commit
+        {
+            let snapshot = self.published_snapshot.clone();
+            let Some(&frame_index) = snapshot.page_index.get(&page_number) else {
+                return Ok(None);
+            };
+            if snapshot.last_commit_frame.is_some_and(|lc| frame_index <= lc) {
+                return self
+                    .read_resolved_frame_page(cx, &snapshot, frame_index, page_number)
+                    .await
+                    .map(Some);
+            }
+        }
         let cipher = self.page_cipher.get();
         Self::scan_latest_committed_page_in_wal(cx, &mut self.wal, cipher, page_number).await
     }
@@ -5625,7 +5642,14 @@ struct InProcessAuthorizedCertificate {
     uncertified: std::sync::Mutex<VecDeque<(WalGenerationIdentity, u64, u64)>>,
     newest_append: std::sync::Mutex<Option<(WalGenerationIdentity, Vec<u8>, u64)>>,
     frames: fsqlite_wal::InProcessFrameChain,
+    /// Bounded cache of immutable committed WAL frame page bytes keyed by
+    /// `(salts, one_based_frame, page_number)` for unencrypted databases
+    /// (GH#549). Entries are only ever consulted after live `-shm` resolves
+    /// `(salts, one_based_frame)` and re-verifies `salts` remain unchanged.
+    latest_wal_pages: std::sync::Mutex<VecDeque<([u32; 2], u32, u32, Arc<[u8]>)>>,
 }
+
+const IN_PROCESS_LATEST_WAL_PAGES_CAP: usize = 64;
 
 /// bd-r919y: commit markers counted after one sidecar record
 /// ([`PathRefreshingWalBackend::logical_tail_memo`]).
@@ -5806,6 +5830,46 @@ impl InProcessAuthorizedCertificate {
             return None;
         }
         Some((bytes.clone(), *end_offset))
+    }
+
+    fn cached_latest_wal_page(
+        &self,
+        salts: [u32; 2],
+        frame_1based: u32,
+        page_number: u32,
+    ) -> Option<Arc<[u8]>> {
+        let pages = self
+            .latest_wal_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pages
+            .iter()
+            .rev()
+            .find(|(s, f, p, _)| *s == salts && *f == frame_1based && *p == page_number)
+            .map(|(_, _, _, bytes)| Arc::clone(bytes))
+    }
+
+    fn store_latest_wal_page(
+        &self,
+        salts: [u32; 2],
+        frame_1based: u32,
+        page_number: u32,
+        bytes: Arc<[u8]>,
+    ) {
+        let mut pages = self
+            .latest_wal_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pages
+            .iter()
+            .any(|(s, f, p, _)| *s == salts && *f == frame_1based && *p == page_number)
+        {
+            return;
+        }
+        if pages.len() == IN_PROCESS_LATEST_WAL_PAGES_CAP {
+            pages.pop_front();
+        }
+        pages.push_back((salts, frame_1based, page_number, bytes));
     }
 }
 
@@ -6948,6 +7012,149 @@ where
         Ok(source
             .read_shared_wal_index_header_cached(region_zero)?
             .map(|header| header.a_salt))
+    }
+
+    /// Pin-preserving O(1) lookup of the latest committed WAL image for
+    /// `page_number` via the live shared WAL-index (`-shm`) and a single-frame
+    /// `pread` (or immutable in-process cache hit), avoiding the O(N_WAL_FRAMES)
+    /// full-WAL open+checksum scan during pre-commit safe-merge evaluation
+    /// (GH#549).
+    ///
+    /// Returns `Ok(Some(result))` when the live SHM header and WAL generation
+    /// decisively answer the lookup; returns `Ok(None)` on any generation
+    /// rotation, torn header, missing SHM, or verification mismatch so the
+    /// caller falls back cleanly to the fresh-open WAL scan.
+    async fn try_read_latest_committed_page_via_shm(
+        &self,
+        cx: &Cx,
+        page_number: u32,
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        if page_number == 0 || self.inner.wal.is_headerless() {
+            return Ok(None);
+        }
+        let Some(source) = self.inner.wal_index_shm_source.as_ref() else {
+            return Ok(None);
+        };
+        let Ok(region_zero) = source.map_region_attached(cx, 0).await else {
+            return Ok(None);
+        };
+        let Some(hdr1) = read_shared_wal_index_header(&region_zero)? else {
+            return Ok(None);
+        };
+        if hdr1.is_unindexed_empty() || hdr1.mx_frame == 0 {
+            return Ok(None);
+        }
+        let wal_page_size = self.inner.wal.page_size();
+        let Ok(hdr_page_size) = hdr1.page_size() else {
+            return Ok(None);
+        };
+        if usize::try_from(hdr_page_size).ok() != Some(wal_page_size) {
+            return Ok(None);
+        }
+        let wal_salts = self.inner.wal.header().salts;
+        if hdr1.a_salt != [wal_salts.salt1, wal_salts.salt2] {
+            return Ok(None);
+        }
+        if hdr1.n_page > 0 && page_number > hdr1.n_page {
+            let hdr2 = read_shared_wal_index_header(&region_zero)?;
+            return if hdr2 == Some(hdr1) {
+                Ok(Some(None))
+            } else {
+                Ok(None)
+            };
+        }
+
+        let Ok(max_loc) = WalIndexFrameLocation::new(hdr1.mx_frame) else {
+            return Ok(None);
+        };
+        let mut found_frame_1based: Option<u32> = None;
+        for region_idx in (0..=max_loc.region).rev() {
+            let found = if region_idx == 0 {
+                match lookup_shared_wal_index_frame(&region_zero, 0, page_number, hdr1.mx_frame) {
+                    Ok(frame) => frame,
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                let Ok(region) = source.map_region_attached(cx, region_idx).await else {
+                    return Ok(None);
+                };
+                match lookup_shared_wal_index_frame(&region, region_idx, page_number, hdr1.mx_frame)
+                {
+                    Ok(frame) => frame,
+                    Err(_) => return Ok(None),
+                }
+            };
+            if let Some(frame) = found {
+                found_frame_1based = Some(frame);
+                break;
+            }
+        }
+
+        let Some(frame_1based) = found_frame_1based else {
+            let hdr2 = read_shared_wal_index_header(&region_zero)?;
+            return if hdr2
+                .is_some_and(|h| h.a_salt == hdr1.a_salt && h.mx_frame == hdr1.mx_frame)
+            {
+                Ok(Some(None))
+            } else {
+                Ok(None)
+            };
+        };
+
+        let cipher = self.inner.page_cipher.get();
+        if cipher.is_none()
+            && let Some(cached) = self.in_process_authorized_certificate.cached_latest_wal_page(
+                hdr1.a_salt,
+                frame_1based,
+                page_number,
+            )
+            && read_shared_wal_index_header(&region_zero)?
+                .is_some_and(|h2| h2.a_salt == hdr1.a_salt)
+        {
+            return Ok(Some(Some(cached.to_vec())));
+        }
+
+        let frame_size = self.inner.wal.frame_size();
+        let frame_idx0 = u64::from(frame_1based - 1);
+        let offset = u64::try_from(WAL_HEADER_SIZE)
+            .unwrap_or(32)
+            .saturating_add(frame_idx0.saturating_mul(u64::try_from(frame_size).unwrap_or(0)));
+        let mut frame_buf = vec![0u8; frame_size];
+        let bytes_read = self
+            .inner
+            .wal
+            .file()
+            .read_fully(cx, &mut frame_buf, offset)
+            .await?;
+        if bytes_read < frame_size {
+            return Ok(None);
+        }
+        let Ok(frame_hdr) = WalFrameHeader::from_bytes(&frame_buf[..WAL_FRAME_HEADER_SIZE]) else {
+            return Ok(None);
+        };
+        if frame_hdr.page_number != page_number || frame_hdr.salts != wal_salts {
+            return Ok(None);
+        }
+        // Re-verify the WAL generation salts did not rotate while reading the
+        // frame so a concurrent checkpoint+reset cannot hand us overwritten data.
+        if !read_shared_wal_index_header(&region_zero)?.is_some_and(|h2| h2.a_salt == hdr1.a_salt)
+        {
+            return Ok(None);
+        }
+
+        frame_buf.copy_within(WAL_FRAME_HEADER_SIZE.., 0);
+        frame_buf.truncate(wal_page_size);
+        if let Some(active) = cipher {
+            decrypt_page_after_read(&active, page_number, &mut frame_buf)?;
+        } else {
+            self.in_process_authorized_certificate.store_latest_wal_page(
+                hdr1.a_salt,
+                frame_1based,
+                page_number,
+                Arc::from(frame_buf.as_slice()),
+            );
+        }
+        Ok(Some(Some(frame_buf)))
     }
 
     /// Whether the database binding's identity is still the GH#416
@@ -10548,11 +10755,17 @@ where
                     .read_latest_committed_page_from_loaded_wal(cx, page_number)
                     .await;
             }
-            // Outside the append gate (for example during GH#548 pre-commit
-            // safe merge evaluation while the connection still holds a pinned
-            // read snapshot), inspect the on-disk WAL via an independent
-            // read-only handle so we never mutate or invalidate the caller's
-            // pinned `native_read_binding` or `read_snapshot`.
+            // Fast O(1) pin-preserving path via the live shared WAL-index (-shm)
+            // + single-frame pread / immutable frame cache (GH#549). Never
+            // mutates `self.inner.wal`, `read_snapshot`, or `native_read_binding`.
+            if let Some(resolved) = self
+                .try_read_latest_committed_page_via_shm(cx, page_number)
+                .await?
+            {
+                return Ok(resolved);
+            }
+            // Fallback: inspect the on-disk WAL via an independent handle when
+            // SHM is unavailable, uninitialized, or the WAL generation changed.
             if !self.vfs.access(cx, &self.wal_path, AccessFlags::EXISTS)? {
                 return Ok(None);
             }

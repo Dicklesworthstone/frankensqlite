@@ -2328,6 +2328,76 @@ pub fn lookup_native_wal_index_frame(
     })
 }
 
+/// Find the latest mapping at or before `mx_frame` directly in a live
+/// [`ShmRegion`] without copying the 32 KiB segment (GH#549).
+///
+/// Mirrors [`lookup_native_wal_index_frame`] using atomic native-endian word
+/// loads so callers inspecting the latest committed WAL frame outside a
+/// pinned snapshot avoid O(N_WAL_FRAMES) full-WAL scans and avoid copying an
+/// entire 32 KiB SHM region per lookup. Callers must re-verify the SHM header
+/// salts / horizon after reading the resolved frame to guard against
+/// concurrent WAL resets.
+pub fn lookup_shared_wal_index_frame(
+    region: &ShmRegion,
+    region_index: u32,
+    page_number: u32,
+    mx_frame: u32,
+) -> Result<Option<u32>> {
+    validate_shared_segment(region)?;
+    if page_number == 0 {
+        return Err(FrankenError::WalCorrupt {
+            detail: "zero lookup page in shared WAL-index".to_owned(),
+        });
+    }
+    let base = native_region_base(region_index)?;
+    if base >= u64::from(mx_frame) {
+        return Ok(None);
+    }
+    let capacity = if region_index == 0 {
+        WAL_SHM_FIRST_USABLE_PAGE_ENTRIES
+    } else {
+        WAL_INDEX_PAGE_ARRAY_ENTRIES
+    };
+    let mut found = None;
+    let mut slot = usize::try_from(wal_index_hash_slot(page_number))
+        .map_err(|_| FrankenError::internal("WAL-index hash slot exceeds usize"))?;
+    for _ in 0..WAL_INDEX_HASH_SLOTS {
+        let offset = WAL_SHM_PAGE_ARRAY_BYTES + slot * 2;
+        let word = region.atomic_load_u32_ne(offset & !3, Ordering::Acquire)?;
+        let word_bytes = word.to_ne_bytes();
+        let entry = if (offset & 2) == 0 {
+            u16::from_ne_bytes([word_bytes[0], word_bytes[1]])
+        } else {
+            u16::from_ne_bytes([word_bytes[2], word_bytes[3]])
+        };
+        if entry == 0 {
+            return Ok(found);
+        }
+        let frame = base + u64::from(entry);
+        if frame <= u64::from(mx_frame) {
+            if usize::from(entry) > capacity {
+                return Err(FrankenError::WalCorrupt {
+                    detail: "published WAL-index entry exceeds segment capacity".to_owned(),
+                });
+            }
+            let location = WalIndexFrameLocation {
+                region: region_index,
+                entry,
+            };
+            let entry_page = region.atomic_load_u32_ne(location.page_offset(), Ordering::Acquire)?;
+            if entry_page == page_number {
+                let frame = u32::try_from(frame)
+                    .map_err(|_| FrankenError::internal("published WAL frame exceeds u32"))?;
+                found = Some(found.map_or(frame, |previous: u32| previous.max(frame)));
+            }
+        }
+        slot = (slot + 1) % WAL_INDEX_HASH_SLOTS;
+    }
+    Err(FrankenError::WalCorrupt {
+        detail: "WAL-index lookup encountered a full hash table".to_owned(),
+    })
+}
+
 /// Lookup result for a page number in the hash table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalHashLookup {
@@ -3894,6 +3964,34 @@ mod tests {
             Some(3)
         );
         assert!(lookup_native_wal_index_frame(&bytes, 0, 7, u32::MAX).is_err());
+
+        // Verify zero-copy live ShmRegion lookup matches lookup_native_wal_index_frame identically.
+        let region0 = ShmRegion::new(WAL_SHM_SEGMENT_BYTES);
+        region0.lock().copy_from_slice(&bytes);
+        for (pgno, mx) in [(7, 1), (7, 2), (7, 3), (8199, 3), (16391, 3), (999, 3)] {
+            assert_eq!(
+                lookup_shared_wal_index_frame(&region0, 0, pgno, mx).expect("shared lookup"),
+                lookup_native_wal_index_frame(&bytes, 0, pgno, mx).expect("native lookup"),
+                "shared and native WAL-index lookup must agree for pgno={pgno}, mx={mx}"
+            );
+        }
+        assert!(lookup_shared_wal_index_frame(&region0, 0, 0, 3).is_err());
+        assert!(lookup_shared_wal_index_frame(&region0, 0, 7, u32::MAX).is_err());
+
+        // Also test region 1 (frames >= 4063, odd/even hash slots).
+        let mut r1_bytes = vec![0; WAL_SHM_SEGMENT_BYTES];
+        append_native_wal_index_entry(&mut r1_bytes, 4063, 12).expect("r1 f1");
+        append_native_wal_index_entry(&mut r1_bytes, 4064, 8204).expect("r1 collision");
+        append_native_wal_index_entry(&mut r1_bytes, 4065, 12).expect("r1 f3");
+        let region1 = ShmRegion::new(WAL_SHM_SEGMENT_BYTES);
+        region1.lock().copy_from_slice(&r1_bytes);
+        for (pgno, mx) in [(12, 4062), (12, 4063), (12, 4065), (8204, 4065), (7, 4065)] {
+            assert_eq!(
+                lookup_shared_wal_index_frame(&region1, 1, pgno, mx).expect("r1 shared"),
+                lookup_native_wal_index_frame(&r1_bytes, 1, pgno, mx).expect("r1 native"),
+                "region 1 shared and native lookup must agree for pgno={pgno}, mx={mx}"
+            );
+        }
     }
 
     #[test]

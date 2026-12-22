@@ -188,8 +188,8 @@ pub use wal_index::{
     WAL_SHM_HASH_BYTES, WAL_SHM_PAGE_ARRAY_BYTES, WAL_SHM_SEGMENT_BYTES,
     WAL_SHM_SUBSEQUENT_USABLE_PAGE_ENTRIES, WAL_WRITE_LOCK, WalCkptInfo, WalHashLookup,
     WalIndexHashSegment, WalIndexHdr, WalIndexSegmentKind, decode_native_u32, encode_native_u32,
-    parse_shm_header, simple_modulo_slot, usable_page_entries, wal_index_hash_slot,
-    wal_index_hdr_copies_match, write_shm_header,
+    lookup_shared_wal_index_frame, parse_shm_header, simple_modulo_slot, usable_page_entries,
+    wal_index_hash_slot, wal_index_hdr_copies_match, write_shm_header,
 };
 
 #[cfg(target_arch = "wasm32")]

@@ -549,9 +549,10 @@ pub use observability::{
     ssi_metrics_snapshot,
 };
 pub use physical_merge::{
-    CellOp, CellOpKind, FreeSpaceOp, HeaderOp, MergeError, MergeLadderResult, ParsedCell,
-    ParsedPage, RangeXorPatch, StructuredPagePatch, apply_patch, diff_parsed_pages,
-    evaluate_merge_ladder, merge_structured_patches, parse_btree_page, repack_btree_page,
+    CellOp, CellOpKind, FreeSpaceOp, HeaderOp, LeafTableFastMergeOutcome, MergeError,
+    MergeLadderResult, ParsedCell, ParsedPage, RangeXorPatch, StructuredPagePatch, apply_patch,
+    diff_leaf_table_changed_rowids_no_overflow, diff_parsed_pages, evaluate_merge_ladder,
+    merge_leaf_table_pages_safe, merge_structured_patches, parse_btree_page, repack_btree_page,
 };
 pub use provenance::{
     ProvenanceAnnotation, ProvenanceMetrics, ProvenanceMode, ProvenanceReport, ProvenanceToken,
