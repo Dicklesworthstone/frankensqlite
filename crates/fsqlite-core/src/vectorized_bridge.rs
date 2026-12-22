@@ -37,6 +37,8 @@ const MAX_SINGLE_BATCH_ROWS: usize = 32_768;
 pub struct ExecutionRoutePolicy {
     /// Whether eligible joins, sorts, and aggregates route through
     /// `fsqlite-vdbe::vectorized_*` operators (`PRAGMA fsqlite.vectorized_execution`).
+    /// Off by default: up to 20,000 rows, grouping and joins measured up to 2.6
+    /// times slower than the scalar route (docs/progress/perf-negative-results.md).
     pub vectorized_enabled: bool,
     /// Optional operator memory budget in bytes (`0` = unbounded).
     /// (`PRAGMA fsqlite.operator_memory_limit_bytes`).
@@ -50,7 +52,7 @@ pub struct ExecutionRoutePolicy {
 impl Default for ExecutionRoutePolicy {
     fn default() -> Self {
         Self {
-            vectorized_enabled: true,
+            vectorized_enabled: false,
             operator_memory_limit_bytes: 0,
             operator_spill_enabled: true,
         }

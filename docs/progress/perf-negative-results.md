@@ -94,6 +94,27 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-21 - REJECTED AS A DEFAULT (#551 vectorized join/aggregate/sort route: 1.04x to 2.6x slower than the scalar route at 1,000 and 20,000 rows, 13x to 50x slower for grouping and joins at 200,000; now opt-in)
+
+- Target: eligible equi-joins, GROUP BY and ORDER BY through the public `Connection`, on `:memory:` and file databases.
+- Change measured: 1667e7be1 tried the `fsqlite-vdbe` batch kernels first (`ExecutionRoutePolicy::vectorized_enabled` =
+  true). It now starts false; `PRAGMA fsqlite.vectorized_execution = ON` opts in.
+- Evidence: one process, the two routes alternating, median of 10 rounds after 2 warm-up rounds, release build with
+  `lto=false`. Milliseconds, vectorized / scalar:
+
+  | query | memory 1k | file 1k | memory 20k | file 20k | memory 200k | file 200k |
+  |---|---|---|---|---|---|---|
+  | `GROUP BY` integer, `SUM` | 1.008 / 0.487 | 0.688 / 0.568 | 11.4 / 5.1 | 11.8 / 8.8 | 2275 / 67 | 2849 / 100 |
+  | `GROUP BY` text, `COUNT`, `AVG` | 1.329 / 1.094 | 0.936 / 0.481 | 13.4 / 11.5 | 13.7 / 5.4 | 2981 / 114 | 2938 / 59 |
+  | join on equal keys, `ORDER BY` | 1.197 / 0.638 | 1.566 / 1.007 | 29.1 / 16.9 | 30.1 / 18.6 | 3026 / 168 | 3137 / 239 |
+  | `ORDER BY` text | - | - | - | - | 315 / 316 | 368 / 371 |
+
+  1k and 20k on hz3; a second run there was slower in 12 of 12 again. 200k on hz4. Hosts were shared. Stock was not timed.
+- Reason: below 32,768 rows the rows are converted to columns and back around the kernel. Above it, sort, aggregate and
+  join build spilled every row to unbuffered temporary files even with no memory limit. The cap is gone: a larger input
+  now takes the scalar route, and only an exceeded `operator_memory_limit_bytes` spills.
+- Retry when the scan produces column batches directly, so nothing is converted, and the same table shows a win.
+
 ## 2026-12-21 - REJECTED (bd-3wop3.10 G1: record-less group flushes, one WAL commit marker per logical commit; mechanism works, throughput flat: 4 writers +1.1% [-0.5, +2.6], 8 writers -0.1% [-3.2, +4.3], against a predicted +4..+10% and +6..+14%)
 
 - Target: the group-commit flush at 4 and 8 in-process writers (`mt-mvcc-bench --one-row-per-transaction

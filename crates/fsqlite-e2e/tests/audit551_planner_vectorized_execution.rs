@@ -144,6 +144,8 @@ fn acceptance_1_joins_ctes_windows_aggregates_insert_select_route_disable_and_re
         let fsql = Connection::open(db_str)
             .await
             .expect("open file-backed fsqlite");
+        assert!(!fsql.vectorized_execution(), "the slower route is opt-in");
+        fsql.set_vectorized_execution(true);
         let rsql = rusqlite::Connection::open_in_memory().expect("open rusqlite");
         setup_fixture_schema(&fsql, &rsql).await;
 
@@ -381,6 +383,7 @@ fn acceptance_1_joins_ctes_windows_aggregates_insert_select_route_disable_and_re
         let reopened = Connection::open(db_str)
             .await
             .expect("reopen file-backed db");
+        reopened.set_vectorized_execution(true);
         let after_reopen = rows_to_vecs(
             reopened
                 .query(post_ddl_sql)
@@ -402,6 +405,7 @@ fn acceptance_2_collations_nulls_errors_txns_spill_oom_and_cancellation() {
         let fsql = Connection::open(":memory:")
             .await
             .expect("open mem fsqlite");
+        fsql.set_vectorized_execution(true);
         let rsql = rusqlite::Connection::open_in_memory().expect("open mem rusqlite");
         setup_fixture_schema(&fsql, &rsql).await;
 
