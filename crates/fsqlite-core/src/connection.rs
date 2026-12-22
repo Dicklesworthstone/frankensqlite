@@ -314569,15 +314569,24 @@ mod pager_routing_tests {
                 "CREATE TABLE fv (id INTEGER PRIMARY KEY, v INTEGER);",
                 "CREATE TABLE words (id INTEGER PRIMARY KEY, w TEXT);",
                 "INSERT INTO words(w) VALUES ('Apple');",
+                "CREATE TABLE next (id INTEGER PRIMARY KEY, v TEXT);",
+                "INSERT INTO next(v) VALUES (NULL);",
             ] {
                 conn.execute(sql).await.unwrap();
             }
-            // INSERT ... SELECT, not a one-row VALUES: that shape takes the
-            // literal parameterizer (bd-5310l) and the prepared direct-insert
-            // lane (bd-w4pr1.23), which compile no program, so the cache
-            // these steps exercise would never see it (bd-mbnvi). The direct
-            // lane declines any source but one VALUES row.
-            let insert = |v: &str| format!("INSERT INTO t(v) SELECT '{v}';");
+            // INSERT ... SELECT from a table, not a one-row VALUES: that shape
+            // takes the literal parameterizer (bd-5310l) and the prepared
+            // direct-insert lane (bd-w4pr1.23), which compile no program, so
+            // the cache these steps exercise would never see it (bd-mbnvi).
+            // Neither does a SELECT without a FROM, whose rows are replayed as
+            // VALUES since GH#491. This one runs as one program (bd-i3csr.1),
+            // and its text is the same for every value.
+            let insert = async |v: &str| {
+                conn.execute(&format!("UPDATE next SET v = '{v}';"))
+                    .await
+                    .unwrap();
+                "INSERT INTO t(v) SELECT v FROM next;"
+            };
             let text = |v: &str| [SqliteValue::Text(v.into())];
             let first = |rows: Vec<Row>| rows[0].values()[0].clone();
             let in_txn = async |sql: &str| -> Result<()> {
@@ -314593,9 +314602,10 @@ mod pager_routing_tests {
 
             // Control: the second transaction's INSERT reuses the program
             // compiled in the first, across that transaction's write COMMIT.
-            in_txn(&insert("a")).await.unwrap();
+            in_txn(insert("a").await).await.unwrap();
+            let again = insert("b").await;
             reset_hot_path_profile();
-            in_txn(&insert("b")).await.unwrap();
+            in_txn(again).await.unwrap();
             let profile = hot_path_profile_snapshot();
             assert!(
                 profile.parser.compiled_cache_hits >= 1
@@ -314633,7 +314643,7 @@ mod pager_routing_tests {
             .await
             .unwrap();
             assert!(conn.lookup_compiled_cache(stats_key, stats_sql).is_some());
-            in_txn(&insert("s")).await.unwrap();
+            in_txn(insert("s").await).await.unwrap();
             assert!(
                 conn.lookup_compiled_cache(stats_key, stats_sql).is_none(),
                 "a statistics-planned program expires at the write COMMIT"
@@ -314646,12 +314656,13 @@ mod pager_routing_tests {
             conn.execute("COMMIT;").await.unwrap();
 
             // A peer's CREATE UNIQUE INDEX between two transactions.
+            let again = insert("a").await;
             let peer = Connection::open(path).await.unwrap();
             peer.execute("CREATE UNIQUE INDEX t_v ON t(v);")
                 .await
                 .unwrap();
             reset_hot_path_profile();
-            let duplicate = in_txn(&insert("a")).await;
+            let duplicate = in_txn(again).await;
             let profile = hot_path_profile_snapshot();
             assert!(
                 duplicate
@@ -314664,7 +314675,7 @@ mod pager_routing_tests {
                     && profile.parser.compiled_cache_misses >= 1,
                 "the peer's schema change makes the INSERT recompile: {profile:?}"
             );
-            in_txn(&insert("c")).await.unwrap();
+            in_txn(insert("c").await).await.unwrap();
             assert_eq!(
                 first(conn.query("PRAGMA integrity_check;").await.unwrap()),
                 SqliteValue::Text("ok".into())
@@ -314679,8 +314690,8 @@ mod pager_routing_tests {
             );
 
             // An autocommit INSERT of the same text between two transactions.
-            conn.query(&insert("d")).await.unwrap();
-            in_txn(&insert("e")).await.unwrap();
+            conn.query(insert("d").await).await.unwrap();
+            in_txn(insert("e").await).await.unwrap();
             assert_eq!(
                 first(
                     conn.query("SELECT count(*) FROM t WHERE v IN ('d', 'e');")
@@ -314694,7 +314705,7 @@ mod pager_routing_tests {
             conn.execute("CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
                 .await
                 .unwrap();
-            in_txn(&insert("f")).await.unwrap();
+            in_txn(insert("f").await).await.unwrap();
             assert_eq!(
                 first(conn.query("SELECT count(*) FROM temp.t;").await.unwrap()),
                 SqliteValue::Integer(1)
@@ -314773,13 +314784,13 @@ mod pager_routing_tests {
             conn.execute(&format!("ATTACH DATABASE '{}' AS aux;", aux_path.display()))
                 .await
                 .unwrap();
-            in_txn(&insert("g")).await.unwrap();
+            in_txn(insert("g").await).await.unwrap();
             assert_eq!(
                 first(conn.query("SELECT count(*) FROM aux.t;").await.unwrap()),
                 SqliteValue::Integer(0)
             );
             conn.execute("DETACH DATABASE aux;").await.unwrap();
-            in_txn(&insert("h")).await.unwrap();
+            in_txn(insert("h").await).await.unwrap();
             assert_eq!(
                 first(
                     conn.query("SELECT count(*) FROM main.t WHERE v IN ('g', 'h');")
