@@ -30808,11 +30808,17 @@ impl Connection {
     /// Plan a scan against a live virtual-table instance by consulting
     /// `best_index` and splitting the WHERE clause into consumed constraints
     /// (passed as filter args) and a residual predicate (evaluated post-scan).
+    ///
+    /// `source_slots` are the columns of `src` in the join's `col_map`. When a
+    /// RIGHT or FULL join can NULL-extend `src`, the residual keeps the
+    /// comparisons the scan consumes, for the rows the join adds after it.
     fn plan_live_vtab_scan(
         &self,
         src: &JoinTableSource,
         where_clause: Option<&Expr>,
         col_map: &[(String, String, bool)],
+        source_slots: &std::ops::Range<usize>,
+        null_extendable: bool,
     ) -> Result<LiveVtabScanPlan> {
         // Flatten the WHERE clause into individual AND-terms and attempt to
         // map each to a vtab constraint candidate.
@@ -30827,9 +30833,12 @@ impl Connection {
             flatten_and_terms(where_expr, &mut terms);
             for (index, term) in terms.into_iter().enumerate() {
                 residual_terms.push(Some(term));
-                if let Some(candidate) =
-                    extract_live_vtab_constraint_candidate(term, col_map, &src.table_name)
-                {
+                if let Some(candidate) = extract_live_vtab_constraint_candidate(
+                    term,
+                    col_map,
+                    source_slots,
+                    &src.table_name,
+                ) {
                     candidates.push((index, candidate));
                 }
             }
@@ -30893,7 +30902,10 @@ impl Connection {
                     _ => candidate.value.clone(),
                 };
                 indexed_args.push((usage.argv_index, arg));
-                if usage.omit {
+                // Only the module can evaluate a MATCH, so it leaves either way.
+                if usage.omit
+                    && (!null_extendable || candidate.constraint.op == ConstraintOp::Match)
+                {
                     residual_terms[*index] = None;
                 }
             }
@@ -144039,8 +144051,20 @@ impl Connection {
         )?;
 
         let primary_width = table_sources[0].scan_width();
+        // bd-41syy(A): the primary (left) table is null-extendable when any join
+        // is RIGHT/FULL, so a WHERE predicate over its columns (e.g.
+        // `l.id IS NULL`) must NOT be pushed into its scan — doing so drops the
+        // real left rows and makes the predicate spuriously true for every
+        // right-side row instead of only the orphan rows.
+        let primary_null_extendable = from
+            .joins
+            .iter()
+            .any(|j| matches!(j.join_type.kind, JoinKind::Right | JoinKind::Full));
         let mut live_vtab_scan_plans = Vec::with_capacity(table_sources.len());
-        for src in &table_sources {
+        let mut next_slot = 0;
+        for (src_idx, src) in table_sources.iter().enumerate() {
+            let source_slots = next_slot..next_slot + src.scan_width();
+            next_slot = source_slots.end;
             if !limit_is_zero
                 && src.local_table_binding().is_some()
                 && self.has_live_vtab_instance(&src.table_name)
@@ -144049,6 +144073,8 @@ impl Connection {
                     src,
                     resolved_where_clause,
                     &col_map,
+                    &source_slots,
+                    src_idx == 0 && primary_null_extendable,
                 )?));
             } else {
                 live_vtab_scan_plans.push(None);
@@ -144197,15 +144223,6 @@ impl Connection {
                 Fts5AuxContext::default()
             }
         };
-        // bd-41syy(A): the primary (left) table is null-extendable when any join
-        // is RIGHT/FULL, so a WHERE predicate over its columns (e.g.
-        // `l.id IS NULL`) must NOT be pushed into its scan — doing so drops the
-        // real left rows and makes the predicate spuriously true for every
-        // right-side row instead of only the orphan rows.
-        let primary_null_extendable = from
-            .joins
-            .iter()
-            .any(|j| matches!(j.join_type.kind, JoinKind::Right | JoinKind::Full));
         let primary_where_pushdown = if primary_null_extendable
             || self.scalar_function_overridden.get()
             || limit_is_zero
@@ -144297,7 +144314,11 @@ impl Connection {
                     (!fts5_aux_context.is_empty()).then_some(&fts5_aux_context),
                     primary_filter_limit,
                 )?);
-            } else if let Some(cached) = scanned_cache.get(&src.scan_cache_key) {
+            } else if let Some(cached) = scanned_cache.get(&src.scan_cache_key).filter(|_| {
+                live_vtab_scan_plans[i]
+                    .as_ref()
+                    .is_none_or(|plan| plan.args.is_empty())
+            }) {
                 // Same table referenced again (e.g. CTE self-join): clone cached rows.
                 table_rows.push(maybe_filter_primary_join_rows(
                     cached.clone(),
@@ -144320,7 +144341,11 @@ impl Connection {
                         )
                     })
                     .await?;
-                    scanned_cache.insert(src.scan_cache_key.clone(), row_data.clone());
+                    // A scan narrowed by its own terms holds only this alias's
+                    // rows: `r a JOIN r b ... WHERE a.x0 = 5` reads all of `b`.
+                    if plan.args.is_empty() {
+                        scanned_cache.insert(src.scan_cache_key.clone(), row_data.clone());
+                    }
                     table_rows.push(maybe_filter_primary_join_rows(
                         row_data,
                         i,
@@ -222090,22 +222115,30 @@ fn is_vtab_table_match_operand(expr: &Expr, table_name: &str) -> bool {
     )
 }
 
+/// The column of a virtual table that `col_ref` names, -1 for its rowid. The
+/// table is one source of a join whose columns are `col_map`, at
+/// `source_slots`; a column of another source is no constraint on it.
 fn column_ref_to_vtab_constraint_column(
     col_ref: &ColumnRef,
     col_map: &[(String, String, bool)],
+    source_slots: &std::ops::Range<usize>,
 ) -> Option<i32> {
     let idx = find_col_in_map(col_map, col_ref.table.as_deref(), &col_ref.column, None).ok()?;
+    if !source_slots.contains(&idx) {
+        return None;
+    }
     let (_, _, hidden) = col_map.get(idx)?;
     if *hidden {
         Some(-1)
     } else {
-        i32::try_from(idx).ok()
+        i32::try_from(idx - source_slots.start).ok()
     }
 }
 
 fn extract_live_vtab_constraint_candidate(
     expr: &Expr,
     col_map: &[(String, String, bool)],
+    source_slots: &std::ops::Range<usize>,
     table_name: &str,
 ) -> Option<LiveVtabConstraintCandidate> {
     match expr {
@@ -222114,7 +222147,8 @@ fn extract_live_vtab_constraint_candidate(
         } => {
             if let Expr::Column(col_ref, _) = left.as_ref()
                 && let Some(value) = eval_live_vtab_constant_expr(right)
-                && let Some(column) = column_ref_to_vtab_constraint_column(col_ref, col_map)
+                && let Some(column) =
+                    column_ref_to_vtab_constraint_column(col_ref, col_map, source_slots)
                 && let Some(constraint_op) = direct_vtab_constraint_op(*op)
             {
                 return Some(LiveVtabConstraintCandidate {
@@ -222129,7 +222163,8 @@ fn extract_live_vtab_constraint_candidate(
             }
             if let Expr::Column(col_ref, _) = right.as_ref()
                 && let Some(value) = eval_live_vtab_constant_expr(left)
-                && let Some(column) = column_ref_to_vtab_constraint_column(col_ref, col_map)
+                && let Some(column) =
+                    column_ref_to_vtab_constraint_column(col_ref, col_map, source_slots)
                 && let Some(constraint_op) = reverse_vtab_constraint_op(*op)
             {
                 return Some(LiveVtabConstraintCandidate {
@@ -222161,7 +222196,7 @@ fn extract_live_vtab_constraint_candidate(
                 (0, None)
             } else if let Expr::Column(col_ref, _) = inner.as_ref() {
                 (
-                    column_ref_to_vtab_constraint_column(col_ref, col_map)?,
+                    column_ref_to_vtab_constraint_column(col_ref, col_map, source_slots)?,
                     Some(col_ref.column.to_string()),
                 )
             } else {

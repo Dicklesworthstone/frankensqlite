@@ -132,6 +132,30 @@ const CASES: &[(&str, &str)] = &[
         "SELECT t.k, f.rowid FROM t JOIN f ON f.rowid <= t.k",
         "int:2",
     ),
+    // A WHERE term on the other table's column is not the virtual table's
+    // constraint, wherever that table stands in the join.
+    (
+        "SELECT t.k, r.id FROM t JOIN r ON r.id <= t.k WHERE t.lo = 25",
+        "int:2",
+    ),
+    (
+        "SELECT t.k, r.id FROM r JOIN t ON r.id <= t.k WHERE t.lo = 25 AND r.x0 = 5",
+        "int:2",
+    ),
+    (
+        "SELECT a.id, b.id FROM r a JOIN r b ON b.id > a.id WHERE a.x0 = 5",
+        "int:3",
+    ),
+    // A RIGHT or FULL join gives the first table NULL rows, which a WHERE term
+    // on it removes after the join.
+    (
+        "SELECT r.id, t.k FROM r RIGHT JOIN t ON r.id = t.k WHERE r.x0 = 5",
+        "int:2",
+    ),
+    (
+        "SELECT r.id, t.k FROM r FULL JOIN t ON r.id = t.k WHERE r.x0 >= 5",
+        "NULL",
+    ),
     // Aggregates and GROUP BY over such a join.
     ("SELECT count(*) FROM t JOIN r ON r.x0 <= t.hi", "int:5"),
     (
