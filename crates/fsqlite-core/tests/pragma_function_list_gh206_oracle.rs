@@ -58,8 +58,7 @@ fn sqlite_function_names() -> BTreeSet<String> {
     let names = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .unwrap()
-        .map(Result::unwrap)
-        .map(|n| n.to_ascii_lowercase())
+        .map(|name| name.unwrap().to_ascii_lowercase())
         .collect();
     names
 }
@@ -192,42 +191,6 @@ const STOCK_ONLY: [&str; 5] = [
     "sqlite_log",
 ];
 
-/// The math functions, which the bundled SQLite compiles out
-/// (no `SQLITE_ENABLE_MATH_FUNCTIONS`). `(name, narg)` as the SQLite 3.54.1
-/// shell built with them lists them: all scalar, `utf8`, deterministic.
-const MATH_ROWS: [(&str, i64); 30] = [
-    ("acos", 1),
-    ("acosh", 1),
-    ("asin", 1),
-    ("asinh", 1),
-    ("atan", 1),
-    ("atan2", 2),
-    ("atanh", 1),
-    ("ceil", 1),
-    ("ceiling", 1),
-    ("cos", 1),
-    ("cosh", 1),
-    ("degrees", 1),
-    ("exp", 1),
-    ("floor", 1),
-    ("ln", 1),
-    ("log", 1),
-    ("log", 2),
-    ("log10", 1),
-    ("log2", 1),
-    ("mod", 2),
-    ("pi", 0),
-    ("pow", 2),
-    ("power", 2),
-    ("radians", 1),
-    ("sin", 1),
-    ("sinh", 1),
-    ("sqrt", 1),
-    ("tan", 1),
-    ("tanh", 1),
-    ("trunc", 1),
-];
-
 /// fsqlite's built-in percentile aggregates; SQLite has them only in the
 /// optional `percentile` extension, which the bundled build leaves out.
 const FSQLITE_ONLY_AGGREGATES: [&str; 4] =
@@ -308,8 +271,7 @@ fn shapes_by_name<'a>(
 /// lists its own. Every name stock reports with `builtin = 1` must have the
 /// same `(type, enc, narg)` rows in frank, and the same `flags` wherever stock
 /// sets no flag fsqlite does not model. Frank lists no built-in stock lacks,
-/// save the math functions (checked against the math-enabled shell's rows) and
-/// the percentile aggregates. The JSON functions are built-ins, as in SQLite;
+/// save the percentile aggregates. The JSON functions are built-ins, as in SQLite;
 /// before bd-8baag frank listed none of them, and `json_valid` and friends were
 /// one variadic row where stock has a one- and a two-argument row.
 #[test]
@@ -321,7 +283,10 @@ fn function_list_matches_stock_builtin_rows_bd_8baag() {
         let frank_builtin = shapes_by_name(frank.iter().filter(|row| row.1 == 1));
         let stock_builtin = shapes_by_name(stock.iter().filter(|row| row.1 == 1));
         assert!(
-            stock_builtin.len() > 100 && stock_builtin.contains_key("json_extract"),
+            stock_builtin.len() > 100
+                && ["json_extract", "acos"]
+                    .iter()
+                    .all(|name| stock_builtin.contains_key(*name)),
             "oracle drift: stock lists {} built-in names",
             stock_builtin.len()
         );
@@ -336,11 +301,7 @@ fn function_list_matches_stock_builtin_rows_bd_8baag() {
                 "frank lists `{name}`, which it does not register"
             );
         }
-        for name in MATH_ROWS
-            .iter()
-            .map(|(name, _)| *name)
-            .chain(FSQLITE_ONLY_AGGREGATES)
-        {
+        for name in FSQLITE_ONLY_AGGREGATES {
             assert!(
                 !stock_builtin.contains_key(name),
                 "oracle drift: the bundled SQLite now lists `{name}`"
@@ -380,25 +341,9 @@ fn function_list_matches_stock_builtin_rows_bd_8baag() {
             {
                 continue;
             }
-            let math_rows: BTreeMap<RowShape, i64> = MATH_ROWS
-                .iter()
-                .filter(|(math_name, _)| *math_name == name.as_str())
-                .map(|(_, narg)| {
-                    (
-                        ("s".to_owned(), "utf8".to_owned(), *narg),
-                        FLAGS_DETERMINISTIC,
-                    )
-                })
-                .collect();
-            if math_rows.is_empty() {
-                diffs.push(format!(
-                    "{name}: frank lists a built-in SQLite does not have: {frank_rows:?}"
-                ));
-            } else if *frank_rows != math_rows {
-                diffs.push(format!(
-                    "{name}: frank rows {frank_rows:?}, math-enabled SQLite rows {math_rows:?}"
-                ));
-            }
+            diffs.push(format!(
+                "{name}: frank lists a built-in SQLite does not have: {frank_rows:?}"
+            ));
         }
         assert!(
             diffs.is_empty(),
