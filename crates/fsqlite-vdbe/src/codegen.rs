@@ -46406,7 +46406,6 @@ fn emit_returning(
 /// expressions are evaluated directly against the in-register row image via
 /// `ScanCtx::register_base`. Used for INSERT (inserted image), UPDATE (new
 /// image), and DELETE (deleted image).
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_returning_from_regs(
     b: &mut ProgramBuilder,
     table: &TableSchema,
@@ -46422,38 +46421,7 @@ fn emit_returning_from_regs(
     validate_single_table_result_columns(returning, table, None, None)?;
     let ret_count = result_column_count(returning, table);
     let ret_regs = b.alloc_regs(ret_count);
-    let mut reg = ret_regs;
-    for col in returning {
-        match col {
-            ResultColumn::Star => {
-                for i in 0..table.columns.len() {
-                    b.emit_op(Opcode::Copy, col_regs + i as i32, reg, 0, P4::None, 0);
-                    reg += 1;
-                }
-            }
-            ResultColumn::TableStar(qualifier) => {
-                if !matches_table_or_alias(&qualifier.name, table, None) {
-                    return Err(CodegenError::TableNotFound(qualifier.to_string()));
-                }
-                for i in 0..table.columns.len() {
-                    b.emit_op(Opcode::Copy, col_regs + i as i32, reg, 0, P4::None, 0);
-                    reg += 1;
-                }
-            }
-            ResultColumn::Expr { expr, .. } => {
-                let scan = ScanCtx {
-                    cursor: 0,
-                    table,
-                    table_alias: None,
-                    schema: Some(schema),
-                    register_base: Some(RegisterRow::columns(col_regs)),
-                    secondaries: &[],
-                };
-                emit_expr(b, expr, reg, Some(&scan));
-                reg += 1;
-            }
-        }
-    }
+    emit_projection_from_register_row(b, returning, table, None, schema, col_regs, ret_regs)?;
     b.emit_op(Opcode::ResultRow, ret_regs, ret_count, 0, P4::None, 0);
     Ok(())
 }

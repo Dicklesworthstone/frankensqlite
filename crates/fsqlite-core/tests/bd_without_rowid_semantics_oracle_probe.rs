@@ -340,3 +340,37 @@ fn updates_read_each_row_when_its_turn_comes() {
         );
     });
 }
+
+/// bd-wrret: `RETURNING *` gives a VIRTUAL column its value, as naming the
+/// column does. The row's registers hold NULL for it.
+#[test]
+fn returning_star_computes_virtual_columns() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE t(id INT PRIMARY KEY, b, v AS (lower(b)) VIRTUAL, \
+             s AS (id * 2) STORED, w AS (v || s) VIRTUAL, c REAL) WITHOUT ROWID",
+            "CREATE INDEX tv ON t(v)",
+        ] {
+            f.execute(sql).await.unwrap();
+            r.execute_batch(sql).unwrap();
+        }
+        for sql in [
+            "INSERT INTO t(id, b, c) VALUES (1, 'AB', 1), (2, 2.5, '3'), (3, NULL, NULL) RETURNING *",
+            "INSERT INTO t(id, b) VALUES (1, 'Cd') ON CONFLICT(id) DO UPDATE SET b = excluded.b \
+             RETURNING *, v",
+            "INSERT OR REPLACE INTO t(id, b) VALUES (2, 'EF') RETURNING *",
+            "INSERT INTO t(id, b) SELECT id + 10, b || 'X' FROM t RETURNING *, w || '!'",
+            "UPDATE t SET b = 'GH', c = 4 WHERE id < 3 RETURNING *",
+            "UPDATE t SET id = id + 100 WHERE id > 11 RETURNING *",
+            "DELETE FROM t WHERE id <> 1 RETURNING *",
+            "SELECT * FROM t",
+        ] {
+            let (got, expected) = (fq(&f, sql).await, rq(&r, sql));
+            assert_eq!(got, expected, "{sql}");
+            assert!(!expected.is_empty(), "{sql}");
+            assert_ne!(expected, [["ERR"]], "{sql}");
+        }
+    });
+}
