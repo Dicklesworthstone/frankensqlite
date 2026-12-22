@@ -55951,7 +55951,7 @@ impl Connection {
         // must drop the transaction-scoped FK parent-validation cache. The
         // prepared UPDATE/DELETE fast lanes bypass this dispatcher and clear
         // the cache at their own entry point.
-        if Self::statement_may_invalidate_fk_parent_cache(statement) {
+        if self.statement_may_invalidate_fk_parent_cache(statement) {
             self.clear_fk_parent_validation_cache();
         }
         let is_txn_control = matches!(
@@ -61444,6 +61444,7 @@ struct InsertSelectReplayEmitter<'conn> {
     previous_total_changes: usize,
 }
 
+#[derive(Clone)]
 enum BatchedFkColSource {
     SourceIdx(usize),
     Constant(SqliteValue),
@@ -61451,13 +61452,15 @@ enum BatchedFkColSource {
 
 struct BatchedFkSpec {
     fk_index: usize,
-    sources: SmallVec<[(BatchedFkColSource, TypeAffinity); 2]>,
+    sources: SmallVec<[(BatchedFkColSource, TypeAffinity, Option<SqliteValue>); 2]>,
     /// Fast single-value deduplication for 1-column FKs: avoids allocating a
     /// HashSet when every row in the statement shares one constant parent key.
     single_first: Option<SqliteValue>,
     single_set: Option<HashSet<SqliteValueHashable>>,
     /// Distinct composite keys for multi-column FKs.
     multi_set: HashSet<Vec<SqliteValueHashable>>,
+    /// Whether any row bypassed this FK via a NULL child column.
+    saw_null: bool,
 }
 
 struct BatchedInsertFkCollector {
@@ -61465,6 +61468,17 @@ struct BatchedInsertFkCollector {
     specs: Vec<BatchedFkSpec>,
     capture_deferred_rows: bool,
     deferred_source_rows: Vec<Vec<SqliteValue>>,
+    /// GH#496: true when `OR REPLACE` (or schema-level `ON CONFLICT REPLACE`)
+    /// may overwrite an earlier row in the same multi-row statement.
+    is_replace: bool,
+    /// PK/UNIQUE key column groups used ONLY on the rare `OR REPLACE` missing-key
+    /// path to filter out earlier rows shadowed by later rows in the same statement.
+    replace_key_groups: Vec<Vec<(BatchedFkColSource, TypeAffinity, Option<SqliteValue>)>>,
+    /// Retained source rows for `OR REPLACE` replay streams (empty on the
+    /// single-program `enforce_fk_on_insert` path, which re-evaluates only on
+    /// the rare missing-key path).
+    capture_replace_rows: bool,
+    replace_source_rows: Vec<Vec<SqliteValue>>,
     layout: InsertTargetLayout,
 }
 
@@ -61493,13 +61507,17 @@ impl BatchedFkSpec {
 
     fn extract_key_for_row(&self, source_row: &[SqliteValue]) -> Option<Vec<SqliteValue>> {
         let mut key = Vec::with_capacity(self.sources.len());
-        for (source, affinity) in &self.sources {
-            let raw = match source {
+        for (source, affinity, replace_null_default) in &self.sources {
+            let mut raw = match source {
                 BatchedFkColSource::SourceIdx(idx) => source_row.get(*idx)?,
                 BatchedFkColSource::Constant(val) => val,
             };
             if raw.is_null() {
-                return None;
+                if let Some(default_val) = replace_null_default {
+                    raw = default_val;
+                } else {
+                    return None;
+                }
             }
             key.push(coerce_child_fk_value_cow(raw, *affinity).into_owned());
         }
@@ -61511,11 +61529,13 @@ impl BatchedInsertFkCollector {
     fn observe_row(&mut self, source_row: &[SqliteValue]) {
         if self.capture_deferred_rows {
             self.deferred_source_rows.push(source_row.to_vec());
+        } else if self.capture_replace_rows {
+            self.replace_source_rows.push(source_row.to_vec());
         }
         for spec in &mut self.specs {
             if spec.sources.len() == 1 {
-                let (source, affinity) = &spec.sources[0];
-                let raw = match source {
+                let (source, affinity, replace_null_default) = &spec.sources[0];
+                let mut raw = match source {
                     BatchedFkColSource::SourceIdx(idx) => {
                         let Some(v) = source_row.get(*idx) else {
                             continue;
@@ -61525,7 +61545,12 @@ impl BatchedInsertFkCollector {
                     BatchedFkColSource::Constant(val) => val,
                 };
                 if raw.is_null() {
-                    continue;
+                    if let Some(default_val) = replace_null_default {
+                        raw = default_val;
+                    } else {
+                        spec.saw_null = true;
+                        continue;
+                    }
                 }
                 let coerced = coerce_child_fk_value_cow(raw, *affinity);
                 BatchedFkSpec::observe_single_into(
@@ -61536,8 +61561,8 @@ impl BatchedInsertFkCollector {
             } else {
                 let mut key = Vec::with_capacity(spec.sources.len());
                 let mut has_null = false;
-                for (source, affinity) in &spec.sources {
-                    let raw = match source {
+                for (source, affinity, replace_null_default) in &spec.sources {
+                    let mut raw = match source {
                         BatchedFkColSource::SourceIdx(idx) => {
                             let Some(v) = source_row.get(*idx) else {
                                 has_null = true;
@@ -61548,32 +61573,176 @@ impl BatchedInsertFkCollector {
                         BatchedFkColSource::Constant(val) => val,
                     };
                     if raw.is_null() {
-                        has_null = true;
-                        break;
+                        if let Some(default_val) = replace_null_default {
+                            raw = default_val;
+                        } else {
+                            has_null = true;
+                            break;
+                        }
                     }
                     key.push(SqliteValueHashable(
                         coerce_child_fk_value_cow(raw, *affinity).into_owned(),
                     ));
                 }
-                if !has_null {
+                if has_null {
+                    spec.saw_null = true;
+                } else {
                     spec.multi_set.insert(key);
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Filter `rows` (in statement order) down to the rows that survive
+    /// intra-statement `OR REPLACE` overwrites on any PK/UNIQUE constraint.
+    fn filter_surviving_replace_rows<'a>(
+        &self,
+        rows: &'a [Vec<SqliteValue>],
+    ) -> Vec<&'a [SqliteValue]> {
+        if self.replace_key_groups.is_empty() || rows.len() <= 1 {
+            return rows.iter().map(Vec::as_slice).collect();
+        }
+        let mut seen_per_group: Vec<HashSet<Vec<SqliteValueHashable>>> = self
+            .replace_key_groups
+            .iter()
+            .map(|_| HashSet::new())
+            .collect();
+        let mut keep = vec![true; rows.len()];
+        for (row_idx, source_row) in rows.iter().enumerate().rev() {
+            let mut extracted: SmallVec<[Option<Vec<SqliteValueHashable>>; 4]> =
+                SmallVec::with_capacity(self.replace_key_groups.len());
+            let mut shadowed = false;
+            for (group_idx, group) in self.replace_key_groups.iter().enumerate() {
+                let mut tuple = Vec::with_capacity(group.len());
+                let mut has_null = false;
+                for (source, affinity, replace_null_default) in group {
+                    let mut raw = match source {
+                        BatchedFkColSource::SourceIdx(idx) => {
+                            let Some(v) = source_row.get(*idx) else {
+                                has_null = true;
+                                break;
+                            };
+                            v
+                        }
+                        BatchedFkColSource::Constant(val) => val,
+                    };
+                    if raw.is_null() {
+                        if let Some(default_val) = replace_null_default {
+                            raw = default_val;
+                        } else {
+                            has_null = true;
+                            break;
+                        }
+                    }
+                    tuple.push(SqliteValueHashable(
+                        coerce_child_fk_value_cow(raw, *affinity).into_owned(),
+                    ));
+                }
+                if has_null {
+                    extracted.push(None);
+                } else {
+                    if seen_per_group[group_idx].contains(&tuple) {
+                        shadowed = true;
+                    }
+                    extracted.push(Some(tuple));
+                }
+            }
+            if shadowed {
+                keep[row_idx] = false;
+            } else {
+                for (group_idx, maybe_tuple) in extracted.into_iter().enumerate() {
+                    if let Some(tuple) = maybe_tuple {
+                        seen_per_group[group_idx].insert(tuple);
+                    }
+                }
+            }
+        }
+        rows.iter()
+            .enumerate()
+            .filter_map(|(idx, row)| keep[idx].then_some(row.as_slice()))
+            .collect()
+    }
+
+    fn build_surviving_collector(&self, surviving: &[&[SqliteValue]]) -> Self {
+        let specs = self
+            .specs
+            .iter()
+            .map(|spec| BatchedFkSpec {
+                fk_index: spec.fk_index,
+                sources: spec.sources.clone(),
+                single_first: None,
+                single_set: None,
+                multi_set: HashSet::new(),
+                saw_null: false,
+            })
+            .collect();
+        let mut next = Self {
+            table_name: self.table_name.clone(),
+            specs,
+            capture_deferred_rows: self.capture_deferred_rows,
+            deferred_source_rows: Vec::new(),
+            is_replace: false,
+            replace_key_groups: Vec::new(),
+            capture_replace_rows: false,
+            replace_source_rows: Vec::new(),
+            layout: self.layout.clone(),
+        };
+        for row in surviving {
+            next.observe_row(row);
+        }
+        next
+    }
+
+    fn needs_replace_recheck_for_spec(&self, spec: &BatchedFkSpec) -> bool {
+        if !self.is_replace || self.replace_key_groups.is_empty() {
+            return false;
+        }
+        if self.capture_deferred_rows {
+            return true;
+        }
+        // If every single row in the statement shared one non-NULL FK value,
+        // even an intra-statement overwrite keeps that same missing parent key.
+        if spec.sources.len() == 1 && spec.single_set.is_none() && !spec.saw_null {
+            return false;
+        }
+        true
+    }
+
     async fn validate(&self, conn: &Connection) -> Result<()> {
+        let outcome = self.validate_inner(conn).await?;
+        if !outcome {
+            // Only reached on the rare `OR REPLACE` missing-key path where an
+            // earlier bad-FK row may have been overwritten by a later row in the
+            // same statement. Re-validate strictly over surviving rows.
+            let rows = if self.capture_deferred_rows {
+                &self.deferred_source_rows
+            } else {
+                &self.replace_source_rows
+            };
+            let surviving = self.filter_surviving_replace_rows(rows);
+            let reduced = self.build_surviving_collector(&surviving);
+            let ok = reduced.validate_inner(conn).await?;
+            debug_assert!(ok);
+        }
+        Ok(())
+    }
+
+    /// Returns `Ok(true)` if validation completed; returns `Ok(false)` ONLY
+    /// when `self.is_replace` hit a missing parent key on mixed FK values and
+    /// needs surviving-row filtering to distinguish genuine FK violations from
+    /// intra-statement `OR REPLACE` overwrites (GH#496).
+    #[allow(clippy::too_many_lines)]
+    async fn validate_inner(&self, conn: &Connection) -> Result<bool> {
         let fk_defs = {
             let schema = conn.schema.borrow();
             let Some(table) = schema
                 .iter()
                 .find(|t| t.name.eq_ignore_ascii_case(&self.table_name))
             else {
-                return Ok(());
+                return Ok(true);
             };
             if table.foreign_keys.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             table.foreign_keys.clone()
         };
@@ -61599,6 +61768,9 @@ impl BatchedInsertFkCollector {
                             .await?
                             == FkParentKeyPresence::Missing
                         {
+                            if self.needs_replace_recheck_for_spec(spec) {
+                                return Ok(false);
+                            }
                             if is_deferred_in_txn {
                                 missing_keys
                                     .get_or_insert_with(HashSet::new)
@@ -61618,6 +61790,9 @@ impl BatchedInsertFkCollector {
                         .await?
                         == FkParentKeyPresence::Missing
                     {
+                        if self.needs_replace_recheck_for_spec(spec) {
+                            return Ok(false);
+                        }
                         if is_deferred_in_txn {
                             missing_keys
                                 .get_or_insert_with(HashSet::new)
@@ -61638,6 +61813,9 @@ impl BatchedInsertFkCollector {
                         .await?
                         == FkParentKeyPresence::Missing
                     {
+                        if self.needs_replace_recheck_for_spec(spec) {
+                            return Ok(false);
+                        }
                         if is_deferred_in_txn {
                             missing_keys
                                 .get_or_insert_with(HashSet::new)
@@ -61694,7 +61872,7 @@ impl BatchedInsertFkCollector {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -64225,11 +64403,25 @@ impl Connection {
                 } else {
                     0
                 };
-                let batched_fk = if prepared.is_some()
+                let batched_fk = if (prepared.is_some()
+                    || returning_statement.is_some()
+                    || compiled_insert.is_some())
                     && self.insert_has_outbound_fk(insert)
                     && self.insert_supports_batched_fk_replay(insert)
                 {
-                    self.build_batched_insert_fk_collector(&insert.table.name, &layout)
+                    let is_replace = matches!(
+                        insert.or_conflict,
+                        Some(fsqlite_ast::ConflictAction::Replace)
+                    ) || self.table_declares_replace_conflict(
+                        &insert.table.name,
+                        insert.table.schema.as_deref(),
+                    );
+                    self.build_batched_insert_fk_collector(
+                        &insert.table.name,
+                        &layout,
+                        is_replace,
+                        is_replace,
+                    )
                 } else {
                     None
                 };
@@ -67396,8 +67588,10 @@ impl Connection {
                                 direct_simple_insert,
                                 prepared_insert_fk_plan: self
                                     .build_prepared_insert_fk_plan(insert),
-                                insert_may_invalidate_fk_parent_cache: insert.or_conflict
+                                insert_may_invalidate_fk_parent_cache: (insert.or_conflict
                                     == Some(fsqlite_ast::ConflictAction::Replace)
+                                    && (self.table_is_foreign_key_parent(&insert.table.name)
+                                        || self.table_has_delete_triggers(&insert.table.name)))
                                     || !insert.upsert.is_empty(),
                                 preserve_last_insert_rowid_on_immediate_fk_failure: self
                                     .insert_immediate_fk_preserves_last_insert_rowid(insert),
@@ -99571,7 +99765,15 @@ impl Connection {
             && self.insert_supports_batched_fk_replay(insert)
         {
             let layout = self.resolve_insert_target_layout(insert)?;
-            if let Some(mut collector) = self.build_batched_insert_fk_collector(table_name, &layout)
+            let is_replace = matches!(
+                insert.or_conflict,
+                Some(fsqlite_ast::ConflictAction::Replace)
+            ) || self.table_declares_replace_conflict(
+                table_name,
+                insert.table.schema.as_deref(),
+            );
+            if let Some(mut collector) =
+                self.build_batched_insert_fk_collector(table_name, &layout, is_replace, false)
             {
                 let mut bind_state = BindParamState::default();
                 for row_exprs in rows {
@@ -99587,7 +99789,29 @@ impl Connection {
                 let needs_cache_scope = self.fk_parent_validation_cache.borrow().is_none();
                 let _cache_scope = needs_cache_scope
                     .then(|| self.enter_fk_parent_validation_cache_scope(table_name));
-                return collector.validate(self).await;
+                if collector.validate_inner(self).await? {
+                    return Ok(());
+                }
+                // Rare `OR REPLACE` path: a missing parent key occurred in a
+                // statement with mixed FK values. Re-evaluate rows once to
+                // exclude rows overwritten by a later row in the same statement.
+                let mut evaluated_rows = Vec::with_capacity(rows.len());
+                let mut rebind_state = BindParamState::default();
+                for row_exprs in rows {
+                    let mut canonical_exprs = row_exprs.clone();
+                    for expr in &mut canonical_exprs {
+                        canonicalize_expr_placeholders(expr, &mut rebind_state)?;
+                    }
+                    evaluated_rows.push(
+                        self.evaluate_insert_source_row(&canonical_exprs, params)
+                            .await?,
+                    );
+                }
+                let surviving = collector.filter_surviving_replace_rows(&evaluated_rows);
+                let reduced = collector.build_surviving_collector(&surviving);
+                let ok = reduced.validate_inner(self).await?;
+                debug_assert!(ok);
+                return Ok(());
             }
         }
         for (row_values, _explicit_rowid) in
@@ -99651,15 +99875,18 @@ impl Connection {
 
     /// bd-5ofes (GH#496): strict positive admission rule for batched/morsel
     /// multi-row `INSERT` with statement-end distinct-parent-key child-FK
-    /// validation.
+    /// validation. Admits plain, `OR ABORT`, and leaf-child `OR REPLACE`
+    /// (with or without `RETURNING`) whenever the target table cannot delete
+    /// a referenced FK parent or fire recursive DELETE triggers.
     fn insert_supports_batched_fk_replay(&self, insert: &fsqlite_ast::InsertStatement) -> bool {
         let table_ref = &insert.table;
         let event = fsqlite_ast::TriggerEvent::Insert;
-        if !insert.returning.is_empty()
-            || !insert.upsert.is_empty()
+        if !insert.upsert.is_empty()
             || !matches!(
                 insert.or_conflict,
-                None | Some(fsqlite_ast::ConflictAction::Abort)
+                None | Some(
+                    fsqlite_ast::ConflictAction::Abort | fsqlite_ast::ConflictAction::Replace
+                )
             )
             || self.insert_may_delete_fk_parent_victim(insert)
             || table_ref
@@ -99701,23 +99928,126 @@ impl Connection {
         if table.foreign_keys.is_empty() {
             return false;
         }
-        // Any column/index with a non-ABORT per-constraint conflict action
-        // (IGNORE/REPLACE/FAIL/ROLLBACK) can skip or partially commit rows.
+        // Any column/index with a row-skipping or partial-commit conflict action
+        // (IGNORE/FAIL/ROLLBACK) must keep per-row replay. ABORT and REPLACE
+        // (already guarded against parent-victim callbacks above) insert every row.
         if !matches!(
             table.without_rowid_pk_conflict,
-            None | Some(fsqlite_ast::ConflictAction::Abort)
+            None | Some(fsqlite_ast::ConflictAction::Abort | fsqlite_ast::ConflictAction::Replace)
         ) || !table.columns.iter().all(|c| {
             matches!(
                 c.conflict_action,
-                None | Some(fsqlite_ast::ConflictAction::Abort)
+                None | Some(
+                    fsqlite_ast::ConflictAction::Abort | fsqlite_ast::ConflictAction::Replace
+                )
             )
         }) || !table.indexes.iter().all(|i| {
             matches!(
                 i.conflict_action,
-                None | Some(fsqlite_ast::ConflictAction::Abort)
+                None | Some(
+                    fsqlite_ast::ConflictAction::Abort | fsqlite_ast::ConflictAction::Replace
+                )
             )
         }) {
             return false;
+        }
+        let is_replace = matches!(
+            insert.or_conflict,
+            Some(fsqlite_ast::ConflictAction::Replace)
+        ) || table.without_rowid_pk_conflict
+            == Some(fsqlite_ast::ConflictAction::Replace)
+            || table
+                .columns
+                .iter()
+                .any(|c| c.conflict_action == Some(fsqlite_ast::ConflictAction::Replace))
+            || table
+                .indexes
+                .iter()
+                .any(|i| i.conflict_action == Some(fsqlite_ast::ConflictAction::Replace));
+        if is_replace {
+            // Intra-statement overwrite filtering requires exact column-key
+            // matching with standard BINARY collation (no expression/partial
+            // UNIQUE indexes or generated/non-constant-default unique columns).
+            let is_binary = |coll: Option<&str>| {
+                coll.is_none_or(|c| c.eq_ignore_ascii_case("BINARY"))
+            };
+            for index in &table.indexes {
+                if !index.is_unique {
+                    continue;
+                }
+                if index.columns.is_empty()
+                    || index.where_clause.is_some()
+                    || !index
+                        .key_collations
+                        .iter()
+                        .all(|c| is_binary(c.as_deref()))
+                {
+                    return false;
+                }
+                for col_name in &index.columns {
+                    let Some((col_idx, col)) = table
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name.eq_ignore_ascii_case(col_name))
+                    else {
+                        return false;
+                    };
+                    if col.generated_expr.is_some() || !is_binary(col.collation.as_deref()) {
+                        return false;
+                    }
+                    let supplied = layout.targets.contains(&InsertTarget::Column(col_idx));
+                    if !supplied
+                        && col.default_value.is_some()
+                        && Self::eval_constant_default_sql(col.default_value.as_deref()).is_none()
+                    {
+                        return false;
+                    }
+                    if supplied
+                        && col.notnull
+                        && col.default_value.is_some()
+                        && Self::eval_constant_default_sql(col.default_value.as_deref()).is_none()
+                    {
+                        return false;
+                    }
+                }
+            }
+            for col in &table.columns {
+                if (col.unique || col.is_ipk)
+                    && (col.generated_expr.is_some() || !is_binary(col.collation.as_deref()))
+                {
+                    return false;
+                }
+            }
+            for pk_group in &table.primary_key_constraints {
+                for col_name in pk_group {
+                    let Some((col_idx, col)) = table
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name.eq_ignore_ascii_case(col_name))
+                    else {
+                        return false;
+                    };
+                    if col.generated_expr.is_some() || !is_binary(col.collation.as_deref()) {
+                        return false;
+                    }
+                    let supplied = layout.targets.contains(&InsertTarget::Column(col_idx));
+                    if !supplied
+                        && col.default_value.is_some()
+                        && Self::eval_constant_default_sql(col.default_value.as_deref()).is_none()
+                    {
+                        return false;
+                    }
+                    if supplied
+                        && col.notnull
+                        && col.default_value.is_some()
+                        && Self::eval_constant_default_sql(col.default_value.as_deref()).is_none()
+                    {
+                        return false;
+                    }
+                }
+            }
         }
         for fk in &table.foreign_keys {
             for &col_idx in &fk.child_columns {
@@ -99733,6 +100063,16 @@ impl Connection {
                 {
                     return false;
                 }
+                // Under OR REPLACE, supplying NULL to a NOT NULL column with a
+                // DEFAULT substitutes that DEFAULT value instead of failing.
+                if is_replace
+                    && supplied
+                    && col.notnull
+                    && col.default_value.is_some()
+                    && Self::eval_constant_default_sql(col.default_value.as_deref()).is_none()
+                {
+                    return false;
+                }
             }
         }
         true
@@ -99742,6 +100082,8 @@ impl Connection {
         &self,
         table_name: &str,
         layout: &InsertTargetLayout,
+        is_replace: bool,
+        capture_replace_rows: bool,
     ) -> Option<BatchedInsertFkCollector> {
         let idx = self.schema_index_of(table_name)?;
         let schema = self.schema.borrow();
@@ -99749,6 +100091,30 @@ impl Connection {
         if table.foreign_keys.is_empty() {
             return None;
         }
+        let resolve_col = |col_idx: usize| -> Option<(BatchedFkColSource, TypeAffinity, Option<SqliteValue>)> {
+            let col = table.columns.get(col_idx)?;
+            let affinity = affinity_char_to_type(col.affinity);
+            let replace_null_default = if is_replace && col.notnull && col.default_value.is_some() {
+                let def = Self::eval_constant_default_sql(col.default_value.as_deref())?;
+                (!def.is_null()).then_some(def)
+            } else {
+                None
+            };
+            if let Some(src_idx) = layout
+                .targets
+                .iter()
+                .position(|target| *target == InsertTarget::Column(col_idx))
+            {
+                Some((
+                    BatchedFkColSource::SourceIdx(src_idx),
+                    affinity,
+                    replace_null_default,
+                ))
+            } else {
+                let constant = Self::eval_constant_default_sql(col.default_value.as_deref())?;
+                Some((BatchedFkColSource::Constant(constant), affinity, None))
+            }
+        };
         let mut specs = Vec::with_capacity(table.foreign_keys.len());
         let mut capture_deferred_rows = false;
         for (fk_index, fk) in table.foreign_keys.iter().enumerate() {
@@ -99761,17 +100127,7 @@ impl Connection {
                 if col.is_ipk || col.generated_expr.is_some() {
                     return None;
                 }
-                let affinity = affinity_char_to_type(col.affinity);
-                if let Some(src_idx) = layout
-                    .targets
-                    .iter()
-                    .position(|target| *target == InsertTarget::Column(col_idx))
-                {
-                    sources.push((BatchedFkColSource::SourceIdx(src_idx), affinity));
-                } else {
-                    let constant = Self::eval_constant_default_sql(col.default_value.as_deref())?;
-                    sources.push((BatchedFkColSource::Constant(constant), affinity));
-                }
+                sources.push(resolve_col(col_idx)?);
             }
             specs.push(BatchedFkSpec {
                 fk_index,
@@ -99779,13 +100135,73 @@ impl Connection {
                 single_first: None,
                 single_set: None,
                 multi_set: HashSet::new(),
+                saw_null: false,
             });
+        }
+        let mut replace_key_groups = Vec::new();
+        if is_replace {
+            if let Some(src_idx) = layout.explicit_rowid_source {
+                replace_key_groups.push(vec![(
+                    BatchedFkColSource::SourceIdx(src_idx),
+                    TypeAffinity::Integer,
+                    None,
+                )]);
+            } else if let Some(ipk_idx) = layout.rowid_alias_col_idx
+                && let Some(src_idx) = layout
+                    .targets
+                    .iter()
+                    .position(|target| *target == InsertTarget::Column(ipk_idx))
+            {
+                replace_key_groups.push(vec![(
+                    BatchedFkColSource::SourceIdx(src_idx),
+                    TypeAffinity::Integer,
+                    None,
+                )]);
+            }
+            for pk_group in &table.primary_key_constraints {
+                let mut group = Vec::with_capacity(pk_group.len());
+                for col_name in pk_group {
+                    let col_idx = table
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(col_name))?;
+                    group.push(resolve_col(col_idx)?);
+                }
+                if !group.is_empty() {
+                    replace_key_groups.push(group);
+                }
+            }
+            for index in &table.indexes {
+                if !index.is_unique {
+                    continue;
+                }
+                let mut group = Vec::with_capacity(index.columns.len());
+                for col_name in &index.columns {
+                    let col_idx = table
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(col_name))?;
+                    group.push(resolve_col(col_idx)?);
+                }
+                if !group.is_empty() {
+                    replace_key_groups.push(group);
+                }
+            }
+            for (col_idx, col) in table.columns.iter().enumerate() {
+                if col.unique {
+                    replace_key_groups.push(vec![resolve_col(col_idx)?]);
+                }
+            }
         }
         Some(BatchedInsertFkCollector {
             table_name: table.name.clone(),
             specs,
             capture_deferred_rows,
             deferred_source_rows: Vec::new(),
+            is_replace,
+            replace_key_groups,
+            capture_replace_rows,
+            replace_source_rows: Vec::new(),
             layout: layout.clone(),
         })
     }
@@ -100633,7 +101049,7 @@ impl Connection {
     /// every cached positive and returns `false`. `INSERT OR REPLACE` and
     /// upsert (`ON CONFLICT`) can delete or update an existing row, so they
     /// return `true`.
-    fn statement_may_invalidate_fk_parent_cache(statement: &Statement) -> bool {
+    fn statement_may_invalidate_fk_parent_cache(&self, statement: &Statement) -> bool {
         match statement {
             Statement::Update(_)
             | Statement::Delete(_)
@@ -100647,10 +101063,12 @@ impl Connection {
             | Statement::Reindex(_)
             | Statement::Vacuum(_) => true,
             Statement::Insert(insert) => {
-                matches!(
+                (matches!(
                     insert.or_conflict,
                     Some(fsqlite_ast::ConflictAction::Replace)
-                ) || !insert.upsert.is_empty()
+                ) && (self.table_is_foreign_key_parent(&insert.table.name)
+                    || self.table_has_delete_triggers(&insert.table.name)))
+                    || !insert.upsert.is_empty()
             }
             _ => false,
         }

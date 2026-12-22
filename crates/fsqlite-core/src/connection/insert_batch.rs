@@ -752,7 +752,7 @@ impl Connection {
         self.sync_change_tracking_context();
         let _depth = self.enter_statement_exec();
         let _conflict = DmlConflictClauseGuard::new(&self.dml_conflict_clause, insert.or_conflict);
-        if Self::statement_may_invalidate_fk_parent_cache(&plan.statement) {
+        if self.statement_may_invalidate_fk_parent_cache(&plan.statement) {
             self.clear_fk_parent_validation_cache();
         }
         self.clear_prepared_direct_insert_append_hint();
@@ -1898,7 +1898,7 @@ impl Connection {
             return Err(FrankenError::ReadOnly);
         }
         self.guard_mutation_encoding_supported(&plan.statement)?;
-        if Self::statement_may_invalidate_fk_parent_cache(&plan.statement) {
+        if self.statement_may_invalidate_fk_parent_cache(&plan.statement) {
             self.clear_fk_parent_validation_cache();
         }
         // A previous row's trigger may leave direct writes buffered. The
@@ -2326,7 +2326,7 @@ impl Connection {
             && self.retained_autocommit_txn.borrow().is_none()
             && !self.memdb_rows_owed.get()
         {
-            if Self::statement_may_invalidate_fk_parent_cache(statement) {
+            if self.statement_may_invalidate_fk_parent_cache(statement) {
                 self.clear_fk_parent_validation_cache();
             }
             if self.pragma_state.borrow().query_only {
@@ -3194,7 +3194,7 @@ impl Connection {
                 || returning_projection.is_some()
                 || insert_needs_row_by_row_fk
                 || (insert_supports_batched_fk
-                    && rows.len() < MORSEL_INSERT_THRESHOLD
+                    && (!insert.returning.is_empty() || rows.len() < MORSEL_INSERT_THRESHOLD)
                     && !Self::values_exprs_are_pure_for_post_fk(rows)))
         {
             self.log_mem_execution_fallback(

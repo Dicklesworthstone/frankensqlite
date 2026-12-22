@@ -1768,3 +1768,356 @@ fn bd_5ofes_deferred_multiplicity_volatile_and_toggle_after_prepare() {
         f.close().await.unwrap();
     });
 }
+
+#[test]
+fn gh496_insert_or_replace_returning_batched_fk_parity_oracle() {
+    asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // 1. Exact GH#496 13-column replay-log schema with 100-row
+            //    INSERT OR REPLACE ... VALUES (...) RETURNING 1 (fresh, overwrite,
+            //    and bad-last-row rollback) vs live rusqlite.
+            let f = Connection::open(":memory:").await.unwrap();
+            let r = rusqlite::Connection::open_in_memory().unwrap();
+            let setup = "
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE runs (run_id INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO runs VALUES (1, 'r1'), (2, 'r2');
+                CREATE TABLE events (
+                    run_id INTEGER NOT NULL REFERENCES runs(run_id),
+                    island INTEGER NOT NULL,
+                    tick INTEGER NOT NULL,
+                    seq INTEGER NOT NULL,
+                    c5 INTEGER, c6 INTEGER, c7 INTEGER, c8 INTEGER,
+                    c9 TEXT, c10 TEXT, c11 REAL, c12 BLOB, c13 INTEGER,
+                    PRIMARY KEY (run_id, island, tick, seq)
+                );
+                CREATE INDEX idx_events_tick ON events(run_id, tick);
+            ";
+            f.execute(setup).await.unwrap();
+            r.execute_batch(setup).unwrap();
+
+            let build_100 = |offset: i64, bad_last: bool| -> String {
+                let rows = (0..100i64)
+                    .map(|i| {
+                        let rid = if bad_last && i == 99 { 999 } else { 1 };
+                        format!(
+                            "({rid}, 0, {}, {i}, 5, 6, 7, 8, 'a', 'b', 1.5, X'0102', 13)",
+                            offset + i
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("INSERT OR REPLACE INTO events VALUES {rows} RETURNING 1;")
+            };
+
+            let sql_fresh = build_100(0, false);
+            let f_rows = f.query(&sql_fresh).await.unwrap();
+            let r_rows = rusqlite_table_dump(&r, &sql_fresh, 1);
+            assert_eq!(f_rows.len(), 100);
+            assert_eq!(f_rows.len(), r_rows.len());
+
+            // Overwrite all 100 existing rows via OR REPLACE ... RETURNING 1.
+            let f_rows2 = f.query(&sql_fresh).await.unwrap();
+            let r_rows2 = rusqlite_table_dump(&r, &sql_fresh, 1);
+            assert_eq!(f_rows2.len(), 100);
+            assert_eq!(f_rows2.len(), r_rows2.len());
+            assert_eq!(
+                franken_table_dump(&f, "SELECT count(*) FROM events;").await,
+                rusqlite_table_dump(&r, "SELECT count(*) FROM events;", 1)
+            );
+
+            // Bad last row must fail with ForeignKeyViolation, return no rows,
+            // and roll back all 100 rows from the failing statement.
+            let sql_bad = build_100(1000, true);
+            assert_eq!(
+                classify_franken(f.query(&sql_bad).await.map(|v| v.len())),
+                classify_rusqlite(
+                    r.prepare(&sql_bad)
+                        .and_then(|mut s| s.query_map([], |_| Ok(())).and_then(|it| it.collect::<rusqlite::Result<Vec<_>>>()))
+                        .map(|v| v.len())
+                )
+            );
+            assert_eq!(
+                franken_table_dump(&f, "SELECT count(*) FROM events;").await,
+                rusqlite_table_dump(&r, "SELECT count(*) FROM events;", 1)
+            );
+            f.close().await.unwrap();
+
+            // 2. Intra-statement OR REPLACE overwrite of bad FK by later good FK,
+            //    non-overwritten bad FK rollback, and NOT NULL DEFAULT substitution.
+            let (f, r) = setup_pair(
+                "CREATE TABLE child (
+                    id INTEGER PRIMARY KEY,
+                    pid INTEGER NOT NULL DEFAULT 1 REFERENCES parent(id)
+                );",
+            )
+            .await;
+            let seed = "
+                INSERT INTO parent VALUES (1);
+                CREATE TABLE child_bad_def (
+                    id INTEGER PRIMARY KEY,
+                    pid INTEGER NOT NULL DEFAULT 999 REFERENCES parent(id)
+                );
+            ";
+            f.execute(seed).await.unwrap();
+            r.execute_batch(seed).unwrap();
+
+            // Case 1: row 1 bad FK (999) overwritten by row 2 good FK (1) on PK 10 -> succeeds!
+            let overwrite_ok =
+                "INSERT OR REPLACE INTO child VALUES (10, 999), (10, 1) RETURNING id, pid;";
+            let fo_ok: Vec<Vec<SqliteValue>> = f
+                .query(overwrite_ok)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.values().to_vec())
+                .collect();
+            let ro_ok = rusqlite_table_dump(&r, overwrite_ok, 2);
+            assert_eq!(fo_ok, ro_ok, "intra-statement OR REPLACE overwrite RETURNING diverged");
+            assert_eq!(
+                franken_table_dump(&f, "SELECT id, pid FROM child ORDER BY id;").await,
+                rusqlite_table_dump(&r, "SELECT id, pid FROM child ORDER BY id;", 2)
+            );
+
+            // Case 1b: non-overwritten bad FK (PK 20 vs PK 21) -> fails and rolls back PK 21!
+            let overwrite_fail =
+                "INSERT OR REPLACE INTO child VALUES (20, 999), (21, 1) RETURNING id, pid;";
+            assert_eq!(
+                classify_franken(f.query(overwrite_fail).await.map(|v| v.len())),
+                Outcome::FkViolation
+            );
+            assert_eq!(
+                classify_rusqlite(
+                    r.prepare(overwrite_fail)
+                        .and_then(|mut s| s.query_map([], |_| Ok(())).and_then(|it| it.collect::<rusqlite::Result<Vec<_>>>()))
+                        .map(|v| v.len())
+                ),
+                Outcome::FkViolation
+            );
+            assert_eq!(
+                franken_table_dump(&f, "SELECT id, pid FROM child ORDER BY id;").await,
+                rusqlite_table_dump(&r, "SELECT id, pid FROM child ORDER BY id;", 2)
+            );
+
+            // Case 2: OR REPLACE NULL into NOT NULL DEFAULT 1 -> substitutes 1, succeeds!
+            let def_ok =
+                "INSERT OR REPLACE INTO child VALUES (30, NULL), (31, 1) RETURNING id, pid;";
+            let f_def: Vec<Vec<SqliteValue>> = f
+                .query(def_ok)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.values().to_vec())
+                .collect();
+            assert_eq!(f_def, rusqlite_table_dump(&r, def_ok, 2));
+
+            // Case 3: OR REPLACE NULL into NOT NULL DEFAULT 999 -> substitutes 999, FK violation!
+            let def_bad =
+                "INSERT OR REPLACE INTO child_bad_def VALUES (30, NULL), (31, 1) RETURNING id, pid;";
+            assert_eq!(
+                classify_franken(f.query(def_bad).await.map(|v| v.len())),
+                Outcome::FkViolation
+            );
+            assert_eq!(
+                classify_rusqlite(
+                    r.prepare(def_bad)
+                        .and_then(|mut s| s.query_map([], |_| Ok(())).and_then(|it| it.collect::<rusqlite::Result<Vec<_>>>()))
+                        .map(|v| v.len())
+                ),
+                Outcome::FkViolation
+            );
+            f.close().await.unwrap();
+
+            // 3. Parent-victim negative guard: OR REPLACE on an FK parent table
+            //    (with ON DELETE RESTRICT) must still reject deleting a referenced parent!
+            let f = Connection::open(":memory:").await.unwrap();
+            let r = rusqlite::Connection::open_in_memory().unwrap();
+            let parent_ddl = "
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE root (id INTEGER PRIMARY KEY);
+                INSERT INTO root VALUES (1);
+                CREATE TABLE mid (id INTEGER PRIMARY KEY, rid INTEGER REFERENCES root(id));
+                CREATE TABLE leaf (id INTEGER PRIMARY KEY, mid_id INTEGER REFERENCES mid(id) ON DELETE RESTRICT);
+                INSERT INTO mid VALUES (10, 1);
+                INSERT INTO leaf VALUES (100, 10);
+            ";
+            f.execute(parent_ddl).await.unwrap();
+            r.execute_batch(parent_ddl).unwrap();
+            let replace_parent =
+                "INSERT OR REPLACE INTO mid VALUES (10, 1), (11, 1) RETURNING id;";
+            let f_parent_res = f.query(replace_parent).await;
+            let f_parent_dbg = format!("{f_parent_res:?}");
+            assert_eq!(
+                classify_franken(f_parent_res.map(|v| v.len())),
+                Outcome::FkViolation,
+                "parent-victim OR REPLACE returned unexpected result: {f_parent_dbg}"
+            );
+            let r_parent_err = r
+                .prepare(replace_parent)
+                .and_then(|mut s| {
+                    s.query_map([], |_| Ok(()))
+                        .and_then(|it| it.collect::<rusqlite::Result<Vec<_>>>())
+                })
+                .expect_err("stock SQLite must reject OR REPLACE on RESTRICT-referenced parent");
+            assert!(
+                r_parent_err.to_string().contains("FOREIGN KEY constraint failed"),
+                "unexpected stock error for RESTRICT parent replace: {r_parent_err}"
+            );
+            assert_eq!(
+                franken_table_dump(&f, "SELECT id, rid FROM mid ORDER BY id;").await,
+                rusqlite_table_dump(&r, "SELECT id, rid FROM mid ORDER BY id;", 2),
+                "post-RESTRICT rollback mid rows diverged"
+            );
+            f.close().await.unwrap();
+
+            // 4. Deferred FK with OR REPLACE ... RETURNING:
+            //    intra-statement overwrite commits; surviving bad row fails at COMMIT.
+            let (f, r) = setup_pair(
+                "CREATE TABLE child (
+                    id INTEGER PRIMARY KEY,
+                    pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+                );",
+            )
+            .await;
+            f.execute("INSERT INTO parent VALUES (1); BEGIN;").await.unwrap();
+            r.execute_batch("INSERT INTO parent VALUES (1); BEGIN;").unwrap();
+            let def_overwrite =
+                "INSERT OR REPLACE INTO child VALUES (10, 999), (10, 1) RETURNING id, pid;";
+            let _ = f.query(def_overwrite).await.unwrap();
+            let _ = rusqlite_table_dump(&r, def_overwrite, 2);
+            assert_eq!(
+                classify_franken(f.execute("COMMIT;").await),
+                classify_rusqlite(r.execute("COMMIT;", []))
+            );
+            f.execute("BEGIN;").await.unwrap();
+            r.execute("BEGIN;", []).unwrap();
+            let def_bad =
+                "INSERT OR REPLACE INTO child VALUES (20, 999), (21, 1) RETURNING id, pid;";
+            let _ = f.query(def_bad).await.unwrap();
+            let _ = rusqlite_table_dump(&r, def_bad, 2);
+            assert_eq!(
+                classify_franken(f.execute("COMMIT;").await),
+                classify_rusqlite(r.execute("COMMIT;", []))
+            );
+            f.execute("ROLLBACK;").await.unwrap();
+            r.execute("ROLLBACK;", []).unwrap();
+            f.close().await.unwrap();
+
+            // 5. Volatile VALUES on >= 64 rows with RETURNING must evaluate once per row.
+            let (f, _) = setup_pair(
+                "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id), rnd INTEGER);",
+            )
+            .await;
+            f.execute("INSERT INTO parent VALUES (1);").await.unwrap();
+            let vol_sql = format!(
+                "INSERT OR REPLACE INTO child VALUES {} RETURNING id, rnd;",
+                (1..=70)
+                    .map(|i| format!("({i}, 1, abs(random()))"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let ret: Vec<Vec<SqliteValue>> = f
+                .query(&vol_sql)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.values().to_vec())
+                .collect();
+            let stored = franken_table_dump(&f, "SELECT id, rnd FROM child ORDER BY id;").await;
+            assert_eq!(ret, stored, "volatile VALUES with RETURNING evaluated inconsistently");
+            f.close().await.unwrap();
+        });
+}
+
+#[test]
+#[ignore = "live release-perf A/B benchmark for GH#496 OR REPLACE RETURNING"]
+fn gh496_insert_or_replace_returning_fk_ab_live() {
+    use std::time::Instant;
+    asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = "
+                CREATE TABLE runs (run_id INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO runs VALUES (1, 'r1');
+                CREATE TABLE events (
+                    run_id INTEGER NOT NULL REFERENCES runs(run_id),
+                    island INTEGER NOT NULL,
+                    tick INTEGER NOT NULL,
+                    seq INTEGER NOT NULL,
+                    c5 INTEGER, c6 INTEGER, c7 INTEGER, c8 INTEGER,
+                    c9 TEXT, c10 TEXT, c11 REAL, c12 BLOB, c13 INTEGER,
+                    PRIMARY KEY (run_id, island, tick, seq)
+                );
+                CREATE INDEX idx_events_tick ON events(run_id, tick);
+            ";
+
+            for (label, use_replace_ret) in [
+                ("plain_INSERT_100r", false),
+                ("OR_REPLACE_RETURNING_100r", true),
+            ] {
+                let mut on_us = Vec::new();
+                let mut off_us = Vec::new();
+                for round in 0..5usize {
+                    let order = if round % 2 == 0 {
+                        [true, false]
+                    } else {
+                        [false, true]
+                    };
+                    for fk_on in order {
+                        let path = dir.path().join(format!("{label}_{round}_{fk_on}.db"));
+                        let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+                        conn.execute(setup).await.unwrap();
+                        conn.execute(if fk_on {
+                            "PRAGMA foreign_keys = ON;"
+                        } else {
+                            "PRAGMA foreign_keys = OFF;"
+                        })
+                        .await
+                        .unwrap();
+                        let t0 = Instant::now();
+                        for txn in 0..30i64 {
+                            let rows = (0..100i64)
+                                .map(|i| {
+                                    format!(
+                                        "(1, 0, {}, {i}, 5, 6, 7, 8, 'alpha', 'beta', 1.25, X'01020304', 13)",
+                                        txn * 100 + i
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            if use_replace_ret {
+                                let sql = format!(
+                                    "INSERT OR REPLACE INTO events VALUES {rows} RETURNING 1;"
+                                );
+                                let ret = conn.query(&sql).await.unwrap();
+                                assert_eq!(ret.len(), 100);
+                            } else {
+                                let sql = format!("INSERT INTO events VALUES {rows};");
+                                let n = conn.execute(&sql).await.unwrap();
+                                assert_eq!(n, 100);
+                            }
+                        }
+                        let us_per_row = t0.elapsed().as_secs_f64() * 1e6 / 3000.0;
+                        conn.close().await.unwrap();
+                        if fk_on {
+                            on_us.push(us_per_row);
+                        } else {
+                            off_us.push(us_per_row);
+                        }
+                    }
+                }
+                on_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                off_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let on_med = on_us[on_us.len() / 2];
+                let off_med = off_us[off_us.len() / 2];
+                println!(
+                    "GH496_AB {label:26} | fk_on_p50={on_med:6.2} us/row (all={on_us:.2?}) | fk_off_p50={off_med:6.2} us/row (all={off_us:.2?}) | on/off={:.3}x",
+                    on_med / off_med
+                );
+            }
+        });
+}
