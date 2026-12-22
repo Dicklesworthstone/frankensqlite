@@ -16,6 +16,7 @@
 //!    successes, retries, abort buckets, and lost updates separately.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -1112,4 +1113,320 @@ fn acceptance_3_concurrent_writer_corpus_safe_vs_off() {
         off_summary.stats.aborts_policy_off > 0,
         "OFF mode must report policy-off aborts under same-leaf contention: {off_summary:?}"
     );
+}
+
+/// Two transactions each delete one of the last two rows of a leaf. Either
+/// alone leaves a row on the page; the two merged leave none, and stock SQLite
+/// calls an empty leaf below the root corruption. The merge must refuse that.
+#[test]
+fn a_merge_that_would_empty_a_leaf_is_refused() {
+    block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Two rows fill a 4 KiB leaf. Every neighbouring pair is tried, since
+        // only some of them share one.
+        let pad = "x".repeat(1_800);
+        let mut refused = 0;
+        for first in 1..=5_i64 {
+            let path = dir.path().join(format!("empty_leaf_{first}.db"));
+            let setup = open_wal_concurrent(&path, "SAFE").await;
+            setup
+                .execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT NOT NULL);")
+                .await
+                .unwrap();
+            for id in 1..=8 {
+                setup
+                    .execute(&format!("INSERT INTO kv (id, v) VALUES ({id}, '{pad}');"))
+                    .await
+                    .unwrap();
+            }
+            setup.close().await.unwrap();
+
+            let a = open_wal_concurrent(&path, "SAFE").await;
+            let b = open_wal_concurrent(&path, "SAFE").await;
+            a.execute("BEGIN CONCURRENT;").await.unwrap();
+            b.execute("BEGIN CONCURRENT;").await.unwrap();
+            a.execute(&format!("DELETE FROM kv WHERE id = {first};"))
+                .await
+                .unwrap();
+            a.execute("COMMIT;").await.unwrap();
+            let second = match b
+                .execute(&format!("DELETE FROM kv WHERE id = {};", first + 1))
+                .await
+            {
+                Ok(_) => b.execute("COMMIT;").await.map(drop),
+                Err(err) => Err(err),
+            };
+            let mut expected: Vec<i64> = (1..=8).filter(|&id| id != first).collect();
+            match second {
+                Ok(()) => expected.retain(|&id| id != first + 1),
+                Err(err) => {
+                    assert!(
+                        matches!(err, FrankenError::BusySnapshot { .. }),
+                        "a refused delete must return BusySnapshot, got: {err:?}"
+                    );
+                    refused += 1;
+                    if b.in_transaction() {
+                        b.execute("ROLLBACK;").await.unwrap();
+                    }
+                }
+            }
+            eprintln!(
+                "empty leaf {first}+{}: rows left {expected:?} {:?}",
+                first + 1,
+                b.write_merge_stats()
+            );
+            a.close().await.unwrap();
+            b.close().await.unwrap();
+            let rows = stock_check_and_read_kv(&path, "kv");
+            assert_eq!(rows.into_keys().collect::<Vec<_>>(), expected);
+        }
+        assert!(refused >= 1, "no pair of rows shared a leaf");
+    });
+}
+
+/// Two overlapping transactions change neighbouring rows of a leaf that is not
+/// the table's root: both commit, the second by merging. If they change the
+/// same row, the second is refused.
+#[test]
+fn two_writers_of_one_leaf_below_the_root_both_commit() {
+    block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (second_row, merges) in [(2, true), (1, false)] {
+            let path = dir.path().join(format!("below_root_{second_row}.db"));
+            let a = open_wal_concurrent(&path, "SAFE").await;
+            let mut seed_sql =
+                "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT NOT NULL); BEGIN;".to_owned();
+            let mut expected = BTreeMap::new();
+            for id in 1..=100_i64 {
+                let v = "s".repeat(200);
+                write!(seed_sql, "INSERT INTO kv (id, v) VALUES ({id}, '{v}');").unwrap();
+                expected.insert(id, v);
+            }
+            seed_sql.push_str("COMMIT;");
+            a.execute_batch(&seed_sql).await.expect("seed the table");
+            let b = open_wal_concurrent(&path, "SAFE").await;
+
+            a.execute("BEGIN CONCURRENT;").await.unwrap();
+            b.execute("BEGIN CONCURRENT;").await.unwrap();
+            a.execute("UPDATE kv SET v = 'first' WHERE id = 1;")
+                .await
+                .unwrap();
+            a.execute("COMMIT;").await.expect("the first commit");
+            expected.insert(1, "first".to_owned());
+            let second = match b
+                .execute(&format!(
+                    "UPDATE kv SET v = 'second' WHERE id = {second_row};"
+                ))
+                .await
+            {
+                Ok(_) => b.execute("COMMIT;").await.map(drop),
+                Err(err) => Err(err),
+            };
+            let stats = b.write_merge_stats();
+            if merges {
+                second.unwrap_or_else(|err| panic!("the second commit: {err:?}, {stats:?}"));
+                assert_eq!(stats.structured_merges, 1, "{stats:?}");
+                expected.insert(second_row, "second".to_owned());
+            } else {
+                assert!(
+                    matches!(second, Err(FrankenError::BusySnapshot { .. })),
+                    "one row written twice: {second:?}, {stats:?}"
+                );
+                if b.in_transaction() {
+                    b.execute("ROLLBACK;").await.unwrap();
+                }
+            }
+            for conn in [&a, &b] {
+                assert!(query_kv_rows(conn, "kv").await == expected, "{stats:?}");
+            }
+            a.close().await.unwrap();
+            b.close().await.unwrap();
+            assert_eq!(stock_check_and_read_kv(&path, "kv"), expected);
+        }
+    });
+}
+
+/// SplitMix64: the schedules below replay from their seed alone.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        usize::try_from(self.next() % bound as u64).expect("below a usize bound")
+    }
+
+    fn text(&mut self) -> String {
+        let letter = char::from(b'a' + u8::try_from(self.below(26)).expect("a letter"));
+        letter.to_string().repeat(10 + self.below(400))
+    }
+}
+
+/// One transaction's writes: a few rows anywhere, or a burst of inserts or
+/// deletes in one place, which splits or empties the leaves there. Rows are
+/// named by key alone and no key is written twice, so if both transactions
+/// commit, every serial order gives the same table. New rows take keys ending
+/// in `digits`, which differ between the two transactions.
+fn random_writes(
+    rng: &mut Seeded,
+    seeded_ids: &mut Vec<i64>,
+    digits: std::ops::Range<i64>,
+    model: &mut BTreeMap<i64, String>,
+) -> Vec<String> {
+    let burst = rng.below(3);
+    let count = if burst == 0 {
+        1 + rng.below(4)
+    } else {
+        12 + rng.below(20)
+    };
+    let start = rng.below(seeded_ids.len());
+    let mut writes = Vec::new();
+    for step in 0..count {
+        let at = if burst == 0 {
+            rng.below(seeded_ids.len())
+        } else {
+            (start + step / 4) % seeded_ids.len()
+        };
+        let kind = if burst == 0 { rng.below(3) } else { burst };
+        if kind == 1 {
+            let span = usize::try_from(digits.end - digits.start).expect("a small range");
+            let digit = digits.start + i64::try_from(rng.below(span)).expect("a digit");
+            let id = seeded_ids[at] + digit;
+            if model.contains_key(&id) {
+                continue;
+            }
+            let v = rng.text();
+            writes.push(format!("INSERT INTO kv (id, v) VALUES ({id}, '{v}');"));
+            model.insert(id, v);
+        } else {
+            let id = seeded_ids.remove(at % seeded_ids.len());
+            if kind == 2 {
+                writes.push(format!("DELETE FROM kv WHERE id = {id};"));
+                model.remove(&id);
+            } else {
+                let v = rng.text();
+                writes.push(format!("UPDATE kv SET v = '{v}' WHERE id = {id};"));
+                model.insert(id, v);
+            }
+        }
+    }
+    writes
+}
+
+/// Random overlapping transactions over a table of several leaves, so that
+/// merges meet peers that split, emptied or rebalanced the leaf. Whatever
+/// commits must read back, in stock SQLite, as a serial run left it, and pass
+/// its integrity check.
+#[test]
+fn random_overlapping_commits_match_a_serial_run() {
+    block_on(async {
+        let (mut both, mut merged, mut refused) = (0, 0, 0);
+        let mut refusals = BTreeMap::<String, usize>::new();
+        for seed in 0..300_u64 {
+            let mut rng = Seeded(seed);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("random.db");
+            let mut ids: Vec<i64> = (1..=180).map(|n| n * 10).collect();
+            let mut model = BTreeMap::new();
+            let mut setup_sql =
+                "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT NOT NULL); BEGIN;".to_owned();
+            for &id in &ids {
+                let v = rng.text();
+                write!(setup_sql, "INSERT INTO kv (id, v) VALUES ({id}, '{v}');").unwrap();
+                model.insert(id, v);
+            }
+            // Room in every leaf, or each insert would split one.
+            setup_sql.push_str("DELETE FROM kv WHERE id % 30 = 0; COMMIT;");
+            ids.retain(|id| id % 30 != 0);
+            model.retain(|id, _| id % 30 != 0);
+            let a = open_wal_concurrent(&path, "SAFE").await;
+            a.execute_batch(&setup_sql).await.expect("seed the table");
+            let b = open_wal_concurrent(&path, "SAFE").await;
+
+            a.execute("BEGIN CONCURRENT;").await.unwrap();
+            b.execute("BEGIN CONCURRENT;").await.unwrap();
+            let writes_a = random_writes(&mut rng, &mut ids, 1..5, &mut model);
+            for sql in &writes_a {
+                a.execute(sql).await.expect("a's write");
+            }
+            a.execute("COMMIT;").await.expect("the first commit");
+            let mut after_b = model.clone();
+            let writes_b = random_writes(&mut rng, &mut ids, 5..10, &mut after_b);
+            let mut second = Ok(());
+            let mut refused_at = "";
+            for sql in writes_b.iter().map(String::as_str).chain(["COMMIT;"]) {
+                if let Err(err) = b.execute(sql).await {
+                    refused_at = &sql[..6];
+                    second = Err(err);
+                    break;
+                }
+            }
+            let stats = b.write_merge_stats();
+            match second {
+                Ok(()) => {
+                    both += 1;
+                    merged += usize::from(stats.structured_merges > 0);
+                    model = after_b;
+                }
+                Err(err) => {
+                    assert!(
+                        matches!(err, FrankenError::BusySnapshot { .. }),
+                        "seed {seed}: refused for another reason: {err:?}"
+                    );
+                    refused += 1;
+                    *refusals
+                        .entry(format!("{refused_at}: {err}, {stats:?}"))
+                        .or_default() += 1;
+                    if b.in_transaction() {
+                        b.execute("ROLLBACK;").await.unwrap();
+                    }
+                }
+            }
+            let brief = |writes: &[String]| -> Vec<String> {
+                let ends = |sql: &String| format!("{}..{}", &sql[..36], &sql[sql.len() - 16..]);
+                writes
+                    .iter()
+                    .map(|sql| {
+                        if sql.len() > 60 {
+                            ends(sql)
+                        } else {
+                            sql.clone()
+                        }
+                    })
+                    .collect()
+            };
+            let case = format!(
+                "seed {seed}: {stats:?}\nfirst {:?}\nsecond {:?}",
+                brief(&writes_a),
+                brief(&writes_b)
+            );
+            assert!(query_kv_rows(&a, "kv").await == model, "wrong rows, {case}");
+            a.close().await.unwrap();
+            b.close().await.unwrap();
+            let stock = rusqlite::Connection::open(&path).expect("stock open");
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .expect("stock integrity_check");
+            assert_eq!(integrity, "ok", "{case}");
+            drop(stock);
+            assert!(
+                stock_check_and_read_kv(&path, "kv") == model,
+                "stock reads other rows, {case}"
+            );
+        }
+        eprintln!(
+            "random schedules: both committed {both}, by merging {merged}, refused {refused}"
+        );
+        for (reason, times) in &refusals {
+            eprintln!("random schedules: refused {times} times at {reason}");
+        }
+        assert!(merged >= 10, "too few merges to prove anything: {merged}");
+        assert!(refused >= 10, "too few refusals: {refused}");
+    });
 }

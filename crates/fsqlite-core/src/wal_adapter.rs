@@ -4161,6 +4161,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             return Err(FrankenError::BusyRecovery);
         }
         let last_commit = self.wal.last_commit_frame(cx)?;
+        // Beside a pinned snapshot, the frames of later commits wait outside
+        // the page index, which would still name the page's older frame.
+        self.materialize_published_page_index();
         if self.published_snapshot.generation == self.wal.generation_identity()
             && !self.published_snapshot.index_is_partial
             && self.published_snapshot.last_commit_frame == last_commit
