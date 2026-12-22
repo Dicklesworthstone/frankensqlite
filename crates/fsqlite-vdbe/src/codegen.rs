@@ -56709,7 +56709,11 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                 // SQLite, so its RHS may supply an explicit/declared collation.
                 // Longer or row-dependent lists, and a singleton that is itself
                 // a COLLATE (3.54), use only the LHS collation.
-                let in_collation = if singleton_in_compares_as_equality(values) {
+                // A materialized subquery's rows bring their column's metadata.
+                let donor = materialized_in_list_donor(values);
+                let in_collation = if let Some(donor) = donor {
+                    comparison_collation_ctx(operand, donor, ctx)
+                } else if singleton_in_compares_as_equality(values) {
                     comparison_collation_ctx(operand, &values[0], ctx)
                 } else {
                     extract_collation(operand)
@@ -56720,7 +56724,10 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                 // Apply the operand's comparison affinity to each list value, so
                 // `INTEGER_col IN ('1','5')` coerces the text literals to numbers
                 // exactly like a plain `=`/BETWEEN comparison (bd-cfmf6/bd-56aj2).
-                let in_aff = in_operand_affinity_p5(operand, ctx);
+                let in_aff = donor.map_or_else(
+                    || in_operand_affinity_p5(operand, ctx),
+                    |donor| comparison_affinity_p5(operand, donor, ctx),
+                );
                 let null_label = b.emit_label();
                 let true_label = b.emit_label();
                 let done_label = b.emit_label();
@@ -60424,17 +60431,26 @@ fn emit_expr_with_fallback(
                 } else {
                     let r_op = b.alloc_temp();
                     emit_expr_with_fallback(b, operand, r_op, inner_ctx, outer_ctx);
+                    // A materialized subquery's rows bring their column's metadata.
+                    let donor = materialized_in_list_donor(values);
                     // Apply the operand's affinity to each list value (bd-cfmf6/bd-56aj2).
-                    let in_aff = combine_comparison_affinity(
-                        fallback_expr_affinity(operand, inner_ctx, outer_ctx),
-                        b'A',
+                    let in_aff = donor.map_or_else(
+                        || {
+                            combine_comparison_affinity(
+                                fallback_expr_affinity(operand, inner_ctx, outer_ctx),
+                                b'A',
+                            )
+                        },
+                        |donor| fallback_comparison_affinity_p5(operand, donor, inner_ctx, outer_ctx),
                     );
                     let found_label = b.emit_label();
                     let done_label = b.emit_label();
                     let null_label = b.emit_label();
                     b.emit_jump_to_label(Opcode::IsNull, r_op, 0, null_label, P4::None, 0);
                     let in_collation =
-                        if singleton_in_compares_as_equality(values) {
+                        if let Some(donor) = donor {
+                            fallback_comparison_collation(operand, donor, inner_ctx, outer_ctx)
+                        } else if singleton_in_compares_as_equality(values) {
                             fallback_comparison_collation(operand, &values[0], inner_ctx, outer_ctx)
                         } else {
                             fallback_effective_collation(operand, inner_ctx, outer_ctx)
@@ -62112,7 +62128,29 @@ fn comparison_affinity_p5(left: &Expr, right: &Expr, ctx: Option<&ScanCtx<'_>>) 
     )
 }
 
-/// Affinity that SQLite applies to every element of a value-list / subquery
+/// The element that gives an `IN` list its right-hand affinity and collation:
+/// the first row of a materialized `IN (SELECT ...)`, whose rows all carry
+/// their result column's metadata. SQLite compares with that column's affinity
+/// and collation as well as the left side's (`exprINAffinity`), but gives a
+/// written list none.
+///
+/// The connection builds those rows as `BoundOuterValue`s with an empty span
+/// (under the column's explicit COLLATE, if any). An outer column substituted
+/// into a written list keeps its own span, so it is not mistaken for one.
+fn materialized_in_list_donor(values: &[Expr]) -> Option<&Expr> {
+    let is_materialized = |value: &Expr| {
+        let row = match value {
+            Expr::Collate { expr, .. } => expr.as_ref(),
+            other => other,
+        };
+        matches!(row, Expr::BoundOuterValue { span, .. } if *span == Span::ZERO)
+    };
+    values
+        .first()
+        .filter(|_| values.iter().all(is_materialized))
+}
+
+/// Affinity that SQLite applies to every element of a written value list in an
 /// `IN` comparison: the affinity of the left-hand operand applied uniformly
 /// (datatype3 §4.2 — IN uses `sqlite3ExprAffinity(LHS)` against the RHS set).
 /// Returns a `p5` affinity code (`0`, `b'B'`, or `b'C'`).

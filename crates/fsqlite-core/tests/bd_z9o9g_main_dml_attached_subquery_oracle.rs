@@ -326,6 +326,12 @@ const CASES: &[(&str, &[i64], Target, &str)] = &[
         Target::Main,
         "1:1 2:2 3:3 7:7",
     ),
+    (
+        "DELETE FROM t WHERE x + 0 NOT IN (SELECT s FROM aux.u)",
+        &[],
+        Target::Main,
+        "4:4 5:5 6:6",
+    ),
     // The subquery reading the target sees it before any row changes.
     (
         "UPDATE t SET x = (SELECT max(x) FROM t) + (SELECT max(y) FROM aux.u)",
