@@ -28861,10 +28861,13 @@ impl VdbeEngine {
     }
 
     /// A plain `IdxInsert` (P5 = 0) without waiting. A staged build or a
-    /// membership set takes the key as before. A B-tree index takes it when
-    /// the b-tree puts it into a resident leaf with room (bd-9oroq); the
-    /// statement then does what the interpreter's arm does after a plain
-    /// insert. `false` leaves the opcode to the interpreter, nothing changed.
+    /// membership set takes the key as before. For a B-tree index, a proven
+    /// rightmost two-integer key `(col0, col1)` appends in place onto a
+    /// resident rightmost leaf without a root-to-leaf seek (GH#491 Round 3),
+    /// preserving rightmost tracking on a full leaf so the interpreter runs
+    /// `balance_quick_index_rightmost`. Otherwise, the b-tree puts the key
+    /// into a resident leaf with room (bd-9oroq). `false` leaves the opcode
+    /// to the interpreter, nothing changed.
     #[inline]
     #[allow(clippy::cast_sign_loss)]
     fn execute_idx_insert_hot(&mut self, op: &VdbeOp) -> Result<bool> {
@@ -28875,6 +28878,7 @@ impl VdbeEngine {
         }
         let cursor_id = op.p1;
         let key_reg = op.p2;
+        let builtin_overridden = self.builtin_collations_overridden();
         let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(false);
         };
@@ -28896,7 +28900,56 @@ impl VdbeEngine {
         if let Some(set) = sc.membership_set.as_deref_mut() {
             return Ok(matches!(set.try_insert_record(key_bytes), Some(true)));
         }
-        if !sc.writable || !sc.cursor.try_index_insert_resident_sync(&sc.cx, key_bytes)? {
+        if !sc.writable {
+            return Ok(false);
+        }
+        if let (
+            Some([SqliteValue::Integer(last_a), SqliteValue::Integer(last_b)]),
+            Some(last_pos),
+        ) = (
+            sc.last_rightmost_unique_index_prefix.as_deref(),
+            sc.last_rightmost_unique_index_position,
+        ) && sc.cursor.position_stamp() == Some(last_pos)
+            && sc.cursor.index_desc_flags().first().copied() != Some(true)
+            && sc.cursor.index_desc_flags().get(1).copied() != Some(true)
+            && sc.cursor.index_collations().iter().all(|collation| {
+                collation
+                    .as_deref()
+                    .is_none_or(|name| !builtin_overridden && name.eq_ignore_ascii_case("BINARY"))
+            })
+            && let Some((new_a, new_b)) = decode_exact_two_record_integers(key_bytes)
+            && (new_a > *last_a || (new_a == *last_a && new_b > *last_b))
+        {
+            if !sc
+                .cursor
+                .try_index_append_rightmost_resident_sync(&sc.cx, key_bytes)?
+            {
+                // Preserve rightmost tracking so the interpreter runs
+                // `index_append_after_current_rightmost_position` ->
+                // `balance_quick_index_rightmost` on leaf splits.
+                return Ok(false);
+            }
+            if let Some([slot_a, slot_b]) = sc.last_rightmost_unique_index_prefix.as_deref_mut() {
+                *slot_a = SqliteValue::Integer(new_a);
+                *slot_b = SqliteValue::Integer(new_b);
+            }
+            sc.last_rightmost_unique_index_position = sc.cursor.position_stamp();
+            invalidate_storage_cursor_row_cache_with_reason(
+                sc,
+                self.collect_vdbe_metrics,
+                DecodeCacheInvalidationReason::WriteMutation,
+            );
+            let pending_key = smallvec::SmallVec::from_slice(key_bytes);
+            self.push_pending_idx_entry_smallvec(cursor_id, pending_key);
+            if sideband_active {
+                self.make_record_lookaside.clear_buf_and_disarm();
+            }
+            if self.storage_cursor_memdb_count_shortcuts_safe {
+                self.mark_storage_table_dirty(cursor_id);
+            }
+            return Ok(true);
+        }
+        if !sc.cursor.try_index_insert_resident_sync(&sc.cx, key_bytes)? {
             return Ok(false);
         }
         // The interpreter's arm takes the rightmost-append tracking on every
@@ -36508,6 +36561,48 @@ fn parse_non_null_index_prefix(key_bytes: &[u8], key_columns: usize) -> Option<V
 
 /// Zero-allocation decoder for the leading integer column of a SQLite record.
 ///
+#[inline]
+fn decode_record_integer_with_len(serial_type: u64, body: &[u8]) -> Option<(i64, usize)> {
+    match serial_type {
+        8 => Some((0, 0)),
+        9 => Some((1, 0)),
+        1 => body
+            .first()
+            .map(|&b| (i64::from(i8::from_be_bytes([b])), 1)),
+        2 => {
+            let bytes: [u8; 2] = body.get(..2)?.try_into().ok()?;
+            Some((i64::from(i16::from_be_bytes(bytes)), 2))
+        }
+        3 => {
+            let bytes: [u8; 3] = body.get(..3)?.try_into().ok()?;
+            let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+            Some((
+                i64::from(i32::from_be_bytes([sign, bytes[0], bytes[1], bytes[2]])),
+                3,
+            ))
+        }
+        4 => {
+            let bytes: [u8; 4] = body.get(..4)?.try_into().ok()?;
+            Some((i64::from(i32::from_be_bytes(bytes)), 4))
+        }
+        5 => {
+            let bytes: [u8; 6] = body.get(..6)?.try_into().ok()?;
+            let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+            Some((
+                i64::from_be_bytes([
+                    sign, sign, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                ]),
+                6,
+            ))
+        }
+        6 => {
+            let bytes: [u8; 8] = body.get(..8)?.try_into().ok()?;
+            Some((i64::from_be_bytes(bytes), 8))
+        }
+        _ => None,
+    }
+}
+
 /// Returns `Some(v)` strictly when column 0 has an integer serial type
 /// (`1..=6`, `8`, or `9`) and its payload bytes are in bounds. NULL, REAL,
 /// TEXT, BLOB, empty, or truncated records return `None`.
@@ -36519,39 +36614,31 @@ fn decode_first_record_integer(record: &[u8]) -> Option<i64> {
         return None;
     }
     let (serial_type, _) = read_varint(&record[hdr_len..header_size])?;
-    let body = &record[header_size..];
-    match serial_type {
-        8 => Some(0),
-        9 => Some(1),
-        1 => body.first().map(|&b| i64::from(i8::from_be_bytes([b]))),
-        2 => {
-            let bytes: [u8; 2] = body.get(..2)?.try_into().ok()?;
-            Some(i64::from(i16::from_be_bytes(bytes)))
-        }
-        3 => {
-            let bytes: [u8; 3] = body.get(..3)?.try_into().ok()?;
-            let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
-            Some(i64::from(i32::from_be_bytes([
-                sign, bytes[0], bytes[1], bytes[2],
-            ])))
-        }
-        4 => {
-            let bytes: [u8; 4] = body.get(..4)?.try_into().ok()?;
-            Some(i64::from(i32::from_be_bytes(bytes)))
-        }
-        5 => {
-            let bytes: [u8; 6] = body.get(..6)?.try_into().ok()?;
-            let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
-            Some(i64::from_be_bytes([
-                sign, sign, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
-            ]))
-        }
-        6 => {
-            let bytes: [u8; 8] = body.get(..8)?.try_into().ok()?;
-            Some(i64::from_be_bytes(bytes))
-        }
-        _ => None,
+    decode_record_integer_with_len(serial_type, &record[header_size..]).map(|(v, _)| v)
+}
+
+/// Returns `Some((c0, c1))` strictly when `record` has **exactly two** fields,
+/// both with integer serial types (`1..=6`, `8`, or `9`), and exact body length.
+#[inline]
+fn decode_exact_two_record_integers(record: &[u8]) -> Option<(i64, i64)> {
+    let (header_size_u64, hdr_len) = read_varint(record)?;
+    let header_size = usize::try_from(header_size_u64).ok()?;
+    if header_size <= hdr_len || header_size > record.len() {
+        return None;
     }
+    let header = &record[hdr_len..header_size];
+    let (st0, len0) = read_varint(header)?;
+    let (st1, len1) = read_varint(&header[len0..])?;
+    if len0 + len1 != header.len() {
+        return None;
+    }
+    let body = &record[header_size..];
+    let (v0, used0) = decode_record_integer_with_len(st0, body)?;
+    let (v1, used1) = decode_record_integer_with_len(st1, &body[used0..])?;
+    if used0 + used1 != body.len() {
+        return None;
+    }
+    Some((v0, v1))
 }
 
 /// Every field of an index record, when none is NULL.

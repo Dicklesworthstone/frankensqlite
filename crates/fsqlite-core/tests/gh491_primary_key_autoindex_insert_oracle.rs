@@ -225,6 +225,68 @@ async fn run_bulk_and_edge_suite(fconn: &Connection, rconn: &rusqlite::Connectio
     assert_parity(fconn, rconn, "PRAGMA integrity_check;").await;
     assert_parity(fconn, rconn, "SELECT a, b FROM desc_pk ORDER BY a DESC;").await;
     assert_parity(fconn, rconn, "SELECT a, b FROM nocase_u ORDER BY b;").await;
+
+    // 5. GH#491 Round 3: non-UNIQUE secondary CREATE INDEX rightmost append,
+    //    duplicate-key monotonic rowid tie-breaks, out-of-order/NULL/REAL
+    //    interleaving, DESC index, and COLLATE NOCASE non-UNIQUE index.
+    exec_both(
+        fconn,
+        rconn,
+        &[
+            "CREATE TABLE nu(a INT, b VARCHAR);",
+            "CREATE INDEX idx_nu_a ON nu(a);",
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 25000) \
+             INSERT INTO nu SELECT x, 'nu'||x FROM cnt;",
+            // Duplicate-key monotonic inserts (same `a`, strictly increasing rowid)
+            // plus interleaved out-of-order, negative, NULL, and REAL values.
+            "INSERT INTO nu VALUES \
+                (25000, 'dup_1'), (25000, 'dup_2'), (25000, 'dup_3'), \
+                (25001, 'after_dup'), (25001, 'after_dup_2'), \
+                (12345, 'mid_dup'), (NULL, 'null_1'), (NULL, 'null_2'), \
+                (-5, 'neg_5'), (25001.5, 'float_mid'), (25002, 'after_float'), \
+                (25002, 'after_float_dup'), (25003, 'final');",
+            "CREATE TABLE nu_desc(a INT, b TEXT);",
+            "CREATE INDEX idx_nu_desc ON nu_desc(a DESC);",
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 1000) \
+             INSERT INTO nu_desc SELECT x, 'd'||x FROM cnt;",
+            "CREATE TABLE nu_nocase(a TEXT, b INT);",
+            "CREATE INDEX idx_nu_nocase ON nu_nocase(a COLLATE NOCASE);",
+            "INSERT INTO nu_nocase VALUES ('alpha', 1), ('BETA', 2), ('beta', 3), ('Gamma', 4), ('Alpha', 5);",
+        ],
+    )
+    .await;
+    assert_parity(fconn, rconn, "PRAGMA integrity_check;").await;
+    assert_parity(fconn, rconn, "SELECT count(*), min(a), max(a) FROM nu;").await;
+    assert_parity(
+        fconn,
+        rconn,
+        "SELECT rowid, a, b FROM nu WHERE a IS NULL OR a IN (-5, 1, 12345, 25000, 25001, 25001.5, 25002, 25003) ORDER BY a, rowid;",
+    )
+    .await;
+    assert_parity(
+        fconn,
+        rconn,
+        "SELECT rowid, a, b FROM nu ORDER BY a DESC, rowid DESC LIMIT 10;",
+    )
+    .await;
+    assert_parity(
+        fconn,
+        rconn,
+        "SELECT count(*), min(a), max(a) FROM nu_desc;",
+    )
+    .await;
+    assert_parity(
+        fconn,
+        rconn,
+        "SELECT a, b FROM nu_desc ORDER BY a DESC LIMIT 5;",
+    )
+    .await;
+    assert_parity(
+        fconn,
+        rconn,
+        "SELECT a, b FROM nu_nocase WHERE a = 'beta' COLLATE NOCASE ORDER BY b;",
+    )
+    .await;
 }
 
 #[test]
