@@ -126291,6 +126291,19 @@ impl Connection {
             Some(&using_skip_indices)
         };
 
+        // bd-2d3lm: without GROUP BY the aggregates step over the scan, and a
+        // json_each / json_tree container `value` stays JSON; GROUP BY reads
+        // it back from stock's sorter, which drops the subtype.
+        let grouped = matches!(
+            &select.body.select,
+            SelectCore::Select { group_by, .. } if !group_by.is_empty()
+        );
+        let json_value_type_columns = if grouped {
+            Vec::new()
+        } else {
+            self.select_json_value_type_columns(select, &col_map)
+        };
+
         // Step 1: Execute the JOIN (SELECT * without GROUP BY/HAVING).
         let mut join_select = select.clone();
         if let SelectCore::Select {
@@ -126304,7 +126317,7 @@ impl Connection {
             *distinct = Distinctness::All;
             *group_by = Vec::new();
             *having = None;
-            *columns = join_raw_projection(select, &col_map);
+            *columns = join_raw_projection(select, &col_map, &json_value_type_columns);
         }
         join_select.limit = None;
         join_select.order_by = Vec::new();
@@ -126358,18 +126371,6 @@ impl Connection {
                 &column_collations,
                 &column_affinities,
             );
-        // bd-2d3lm: without GROUP BY the aggregates step over the scan, and a
-        // json_each / json_tree container `value` stays JSON; GROUP BY reads
-        // it back from stock's sorter, which drops the subtype.
-        let grouped = matches!(
-            &select.body.select,
-            SelectCore::Select { group_by, .. } if !group_by.is_empty()
-        );
-        let json_value_type_columns = if grouped {
-            Vec::new()
-        } else {
-            self.select_json_value_type_columns(select, &col_map)
-        };
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: self.build_join_declared_blob_columns(select),
@@ -136220,7 +136221,8 @@ impl Connection {
         let mut raw_select = build_raw_scan_select(select);
         if let SelectCore::Select { columns, .. } = &mut raw_select.body.select {
             *columns = if has_join {
-                join_raw_projection(select, &col_map)
+                // A window query's json_each `value` has no subtype to look up.
+                join_raw_projection(select, &col_map, &[])
             } else {
                 col_map
                     .iter()
@@ -144069,7 +144071,7 @@ impl Connection {
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: declared_blob_columns,
-                json_value_type_columns,
+                json_value_type_columns: json_value_type_columns.clone(),
                 column_collations: col_collations,
                 column_affinities: col_affinities,
                 using_column_projections,
@@ -144348,7 +144350,12 @@ impl Connection {
                     .and_then(|(_, rowid_alias)| rowid_alias)
             })
             .collect();
-        let keep_masks = join_source_keep_masks(select, &table_sources, &rowid_aliases);
+        let keep_masks = join_source_keep_masks(
+            select,
+            &table_sources,
+            &rowid_aliases,
+            &json_value_type_columns,
+        );
         let primary_filter_limit = (from.joins.is_empty()
             && select.order_by.is_empty()
             && !is_distinct)
@@ -218470,21 +218477,27 @@ fn join_column_is_named(sql: &str, column: &str) -> bool {
 /// by the join, only when the statement cannot name it
 /// ([`join_column_is_named`]). A table's rowid alias (`rowid_aliases`, its
 /// INTEGER PRIMARY KEY column index) is always kept, so a `rowid` reference
-/// stays answerable. Masks depend only on a source's column names, so two
-/// references to one table get the same mask and may share scanned rows.
-/// `None` keeps every column.
+/// stays answerable. So is a json_each / json_tree `type`, which every read of
+/// that row's `value` consults (`json_value_type_columns`, the pairs of
+/// `JoinEvalCollationContext`, bd-2d3lm). Masks of table sources depend only on
+/// the source's column names, so two references to one table get the same mask
+/// and may share scanned rows. `None` keeps every column.
 fn join_source_keep_masks(
     select: &SelectStatement,
     table_sources: &[JoinTableSource],
     rowid_aliases: &[Option<usize>],
+    json_value_type_columns: &[(usize, usize)],
 ) -> Vec<Option<Vec<bool>>> {
     let Some(sql) = join_statement_column_text(select) else {
         return vec![None; table_sources.len()];
     };
+    let mut next_slot = 0;
     table_sources
         .iter()
         .zip(rowid_aliases)
         .map(|(source, rowid_alias)| {
+            let first_slot = next_slot;
+            next_slot += source.scan_width();
             if source.paren_join_meta.is_some() {
                 return None;
             }
@@ -218493,7 +218506,9 @@ fn join_source_keep_masks(
                 .iter()
                 .enumerate()
                 .map(|(index, name)| {
-                    *rowid_alias == Some(index) || join_column_is_named(&sql, name)
+                    *rowid_alias == Some(index)
+                        || join_column_is_named(&sql, name)
+                        || is_json_type_slot(json_value_type_columns, first_slot + index)
                 })
                 .collect();
             mask.contains(&false).then_some(mask)
@@ -218501,22 +218516,34 @@ fn join_source_keep_masks(
         .collect()
 }
 
+/// Whether `slot` of a joined row is the `type` of one of the json_each /
+/// json_tree `(value, type)` pairs, which a read of `value` consults without
+/// the statement naming it (bd-2d3lm).
+fn is_json_type_slot(json_value_type_columns: &[(usize, usize)], slot: usize) -> bool {
+    json_value_type_columns
+        .iter()
+        .any(|&(_, type_slot)| type_slot == slot)
+}
+
 /// GH#527: the raw projection an aggregate or window join reads, one entry
 /// per `col_map` column of the original statement. A visible column the
 /// statement never names is projected as NULL, so neither the compiled join
 /// nor the generic fallback decodes or holds it; hidden rowids, which order
-/// grouped rows, are always read.
+/// grouped rows, are always read, and so is the `type` of each
+/// `json_value_type_columns` pair (see [`join_source_keep_masks`]).
 fn join_raw_projection(
     original: &SelectStatement,
     col_map: &[(String, String, bool)],
+    json_value_type_columns: &[(usize, usize)],
 ) -> Vec<ResultColumn> {
     let sql = join_statement_column_text(original);
     col_map
         .iter()
         .enumerate()
         .map(|(idx, (table, column, hidden))| {
-            let named =
-                *hidden || sql.as_deref().is_none_or(|sql| join_column_is_named(sql, column));
+            let named = *hidden
+                || sql.as_deref().is_none_or(|sql| join_column_is_named(sql, column))
+                || is_json_type_slot(json_value_type_columns, idx);
             ResultColumn::Expr {
                 expr: if named {
                     // Synthetic `bUsingTerm` slots from nested `ParenJoin`
