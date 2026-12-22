@@ -40098,6 +40098,7 @@ where
                 || !self.allocated_from_freelist.is_empty()
                 || !self.allocated_from_eof.is_empty()
                 || !self.page_lease.is_empty()
+                || !self.savepoint_quarantined_allocations.is_empty()
                 || !self.reclaimed_abandoned_reservations.is_empty()
                 || self.whole_image_replace
                 || self.truncated_db_size().is_some()

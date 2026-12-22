@@ -576,3 +576,70 @@ fn churn_vacuum_into_many_autoindexes() {
         assert_oracle_invariant(&tgt, "churn_vacuum_into_many_autoindexes").await;
     });
 }
+
+/// bd-spgap: the pages that an undone savepoint or a failed statement had
+/// allocated belong to nothing when the transaction commits. If that commit did
+/// not grow the file they were forgotten, and the next growth went past them:
+/// stock then found them "never used".
+#[test]
+fn pages_of_an_undone_statement_are_used_again() {
+    const ROWS: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 12)";
+    asupersync::test_utils::run_test(|| async {
+        let undone = [
+            (
+                "ROLLBACK TO",
+                vec![
+                    ("SAVEPOINT s".to_owned(), true),
+                    (format!("INSERT INTO t(b) {ROWS} SELECT hex(zeroblob(700)) FROM c"), true),
+                    ("ROLLBACK TO s".to_owned(), true),
+                    ("RELEASE s".to_owned(), true),
+                ],
+            ),
+            (
+                "a failed statement",
+                vec![(
+                    format!(
+                        "INSERT INTO t(a, b) {ROWS} \
+                         SELECT iif(x < 12, 100 + x, 1), hex(zeroblob(700)) FROM c"
+                    ),
+                    false,
+                )],
+            ),
+        ];
+        for journal in ["wal", "delete"] {
+            for (what, steps) in &undone {
+                for reopen in [false, true] {
+                    let label = format!("{what}, journal_mode={journal}, reopen={reopen}");
+                    let dir = tmp();
+                    let db = dir.path().join("gap.db");
+                    let path = db.to_str().expect("UTF-8 path");
+                    let mut conn = Connection::open(path).await.expect("open");
+                    for sql in [
+                        format!("PRAGMA journal_mode={journal}"),
+                        "CREATE TABLE t(a INTEGER PRIMARY KEY, b)".to_owned(),
+                        "CREATE TABLE u(a INTEGER PRIMARY KEY, b)".to_owned(),
+                        format!("INSERT INTO t(b) {ROWS} SELECT hex(zeroblob(700)) FROM c"),
+                        "BEGIN".to_owned(),
+                        // Fits on a page that is there already.
+                        "INSERT INTO t(b) VALUES (1)".to_owned(),
+                    ] {
+                        conn.execute(&sql).await.expect(&sql);
+                    }
+                    for (sql, succeeds) in steps {
+                        assert_eq!(conn.execute(sql).await.is_ok(), *succeeds, "{label}: {sql}");
+                    }
+                    conn.execute("COMMIT").await.expect("COMMIT");
+                    if reopen {
+                        conn.close().await.expect("close");
+                        conn = Connection::open(path).await.expect("reopen");
+                    }
+                    let grow = format!("INSERT INTO u(b) {ROWS} SELECT hex(zeroblob(700)) FROM c");
+                    conn.execute(&grow).await.expect(&grow);
+                    assert_eq!(fsqlite_integrity(&conn).await, ["ok"], "{label}");
+                    conn.close().await.expect("close");
+                    assert_eq!(stock_integrity(&db), "ok", "{label}");
+                }
+            }
+        }
+    });
+}
