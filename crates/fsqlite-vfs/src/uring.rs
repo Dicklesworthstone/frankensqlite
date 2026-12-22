@@ -593,6 +593,8 @@ struct IoUringRuntime {
     #[cfg(test)]
     first_cancel_queued_at: OnceLock<Instant>,
     #[cfg(test)]
+    first_cancel_woken_at: OnceLock<Instant>,
+    #[cfg(test)]
     first_cancel_submitted_at: OnceLock<Instant>,
     #[cfg(feature = "linux-asupersync-uring")]
     largest_submission_batch: AtomicU64,
@@ -686,6 +688,8 @@ impl IoUringRuntime {
                 submitted_cancellations: AtomicU64::new(0),
                 #[cfg(test)]
                 first_cancel_queued_at: OnceLock::new(),
+                #[cfg(test)]
+                first_cancel_woken_at: OnceLock::new(),
                 #[cfg(test)]
                 first_cancel_submitted_at: OnceLock::new(),
                 largest_submission_batch: AtomicU64::new(0),
@@ -1044,7 +1048,7 @@ impl IoUringRuntime {
     }
 
     #[cfg(feature = "linux-asupersync-uring")]
-    fn wait_for_driver_work(&self, ring: &IoUring) -> io::Result<()> {
+    fn wait_for_driver_work(&self, ring: &IoUring) -> io::Result<bool> {
         let wakeup = self
             .backend()
             .wakeup
@@ -1056,7 +1060,7 @@ impl IoUringRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !queue.pending.is_empty() || !queue.cancellations.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             // Publish before polling while holding the same lock as producers.
             // An eventfd notification persists if it arrives before poll enters.
@@ -1077,10 +1081,10 @@ impl IoUringRuntime {
             &mut fds,
             PollTimeout::try_from(wait).expect("bounded driver timeout"),
         );
-        self.queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .waiting = false;
+        #[cfg(test)]
+        if self.first_cancel_queued_at.get().is_some() {
+            let _ = self.first_cancel_woken_at.set(Instant::now());
+        }
         match result {
             Ok(_) | Err(nix::errno::Errno::EINTR) => {}
             Err(error) => return Err(io::Error::from(error)),
@@ -1092,15 +1096,24 @@ impl IoUringRuntime {
         }) {
             return Err(io::Error::other("io_uring driver poll descriptor failed"));
         }
-        // A single eventfd read consumes all coalesced queue notifications.
-        // Producers that race this read are still visible on the next queue pass.
-        loop {
-            match wakeup.read() {
-                Ok(_) | Err(nix::errno::Errno::EAGAIN) => return Ok(()),
-                Err(nix::errno::Errno::EINTR) => {}
-                Err(error) => return Err(io::Error::from(error)),
+        let ring_ready = fds[0]
+            .revents()
+            .is_some_and(|events| events.contains(PollFlags::POLLIN));
+        let wakeup_ready = fds[1]
+            .revents()
+            .is_some_and(|events| events.contains(PollFlags::POLLIN));
+        // A single eventfd read consumes all coalesced queue notifications when
+        // the wakeup fd was signaled; skip the syscall when woken solely by ring_fd.
+        if wakeup_ready {
+            loop {
+                match wakeup.read() {
+                    Ok(_) | Err(nix::errno::Errno::EAGAIN) => break,
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(error) => return Err(io::Error::from(error)),
+                }
             }
         }
+        Ok(ring_ready)
     }
 
     #[cfg(feature = "linux-asupersync-uring")]
@@ -1132,6 +1145,7 @@ impl IoUringRuntime {
                     .queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue.waiting = false;
                 let request_limit = usize::try_from(IO_URING_QUEUE_ENTRIES / 2)
                     .expect("io_uring queue size must fit usize");
                 let requests = (0..request_limit)
@@ -1285,15 +1299,20 @@ impl IoUringRuntime {
                 return;
             }
 
-            if let Err(error) = self.wait_for_driver_work(&ring) {
-                self.fail_driver(Some(&mut ring), &mut inflight, &error);
-                return;
+            let ring_ready = match self.wait_for_driver_work(&ring) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    self.fail_driver(Some(&mut ring), &mut inflight, &error);
+                    return;
+                }
+            };
+            if ring_ready {
+                let completed = ring
+                    .completion()
+                    .map(|entry| (entry.user_data(), entry.result()))
+                    .collect::<Vec<_>>();
+                self.finish_completions(&mut inflight, completed);
             }
-            let completed = ring
-                .completion()
-                .map(|entry| (entry.user_data(), entry.result()))
-                .collect::<Vec<_>>();
-            self.finish_completions(&mut inflight, completed);
         }
     }
 
@@ -1474,6 +1493,7 @@ impl IoUringRuntime {
                 .queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.waiting = false;
             let queued = queue.pending.drain(..).collect::<Vec<_>>();
             for request in &queued {
                 queue.live.remove(&request.id);
@@ -4159,10 +4179,15 @@ mod tests {
                 submission_elapsed < Duration::from_millis(5),
                 "queue notification did not wake the one-second driver wait within 5ms: \
                  submitted_after={submission_elapsed:?} observed_after={:?} \
-                 queue_recorded_after={:?} kernel_submission_recorded_after={:?}",
+                 queue_recorded_after={:?} driver_woken_after={:?} \
+                 kernel_submission_recorded_after={:?}",
                 started.elapsed(),
                 runtime
                     .first_cancel_queued_at
+                    .get()
+                    .map(|instant| instant.duration_since(started)),
+                runtime
+                    .first_cancel_woken_at
                     .get()
                     .map(|instant| instant.duration_since(started)),
                 runtime
@@ -4171,8 +4196,17 @@ mod tests {
                     .map(|instant| instant.duration_since(started))
             );
             eprintln!(
-                "long-poll cancellation timing: kernel_submitted={submission_elapsed:?} \
+                "long-poll cancellation timing: queue_recorded_after={:?} \
+                 driver_woken_after={:?} kernel_submitted={submission_elapsed:?} \
                  observed_after={:?}",
+                runtime
+                    .first_cancel_queued_at
+                    .get()
+                    .map(|instant| instant.duration_since(started)),
+                runtime
+                    .first_cancel_woken_at
+                    .get()
+                    .map(|instant| instant.duration_since(started)),
                 started.elapsed()
             );
             let completion_deadline = Instant::now() + Duration::from_secs(1);
@@ -4186,6 +4220,107 @@ mod tests {
             assert!(
                 runtime.is_available(),
                 "normal cancellation must not disable the backend"
+            );
+        });
+        test_runtime().block_on(proof);
+    }
+
+    #[cfg(feature = "linux-asupersync-uring")]
+    #[test]
+    fn test_gh459_cancellation_wakeup_separates_queue_wake_submit_and_observe_stages() {
+        let _guard = io_uring_test_guard();
+        let proof = test_runtime().handle().spawn(async {
+            let driver_cx = NativeCx::current().expect("runtime task should install Cx");
+            let mut max_driver_to_submit = Duration::ZERO;
+            let mut max_submit = Duration::ZERO;
+            for iteration in 0..10_u32 {
+                let native_cx = NativeCx::for_testing();
+                let cx = Cx::new();
+                cx.set_native_cx(native_cx.clone());
+                let mut runtime = IoUringRuntime::new();
+                assert!(
+                    runtime.is_available(),
+                    "iteration {iteration}: strict wakeup proof requires io_uring: {}",
+                    runtime.status()
+                );
+                runtime.driver_wait = Duration::from_secs(1);
+                let runtime = Arc::new(runtime);
+                let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe should open");
+                let (request_id, mut receiver) = runtime
+                    .enqueue_read(&cx, &native_cx, Arc::new(File::from(read_fd)), 1, 0)
+                    .expect("pipe read should enqueue");
+                let cancel_guard = RequestCancellationGuard::new(Arc::clone(&runtime), request_id);
+                runtime
+                    .ensure_driver(&driver_cx)
+                    .expect("driver should start");
+                let wait_deadline = Instant::now() + Duration::from_secs(1);
+                while !runtime.queue.lock().unwrap().waiting {
+                    assert!(
+                        Instant::now() < wait_deadline,
+                        "iteration {iteration}: driver did not enter its long wait"
+                    );
+                    asupersync::runtime::yield_now().await;
+                }
+                let started = Instant::now();
+                cx.cancel();
+                assert_eq!(
+                    receiver
+                        .recv(&native_cx)
+                        .await
+                        .expect_err("caller cancellation must interrupt receive"),
+                    oneshot::RecvError::Cancelled
+                );
+                drop(cancel_guard);
+                let observation_deadline = started + Duration::from_secs(2);
+                while runtime.submitted_cancellations.load(Ordering::Acquire) == 0 {
+                    assert!(
+                        Instant::now() < observation_deadline,
+                        "iteration {iteration}: cancellation was not submitted within 2s"
+                    );
+                    asupersync::runtime::yield_now().await;
+                }
+                let observed = started.elapsed();
+                let queued = *runtime
+                    .first_cancel_queued_at
+                    .get()
+                    .expect("queue timestamp must be recorded");
+                let woken = *runtime
+                    .first_cancel_woken_at
+                    .get()
+                    .expect("poll wakeup timestamp must be recorded");
+                let submitted = *runtime
+                    .first_cancel_submitted_at
+                    .get()
+                    .expect("kernel submission timestamp must be recorded");
+                assert!(
+                    queued >= started && woken >= queued && submitted >= woken,
+                    "iteration {iteration}: non-monotonic cancellation stage timestamps"
+                );
+                let submit_elapsed = submitted.duration_since(started);
+                let driver_to_submit = submitted.duration_since(woken);
+                assert!(
+                    driver_to_submit < Duration::from_millis(5),
+                    "iteration {iteration}: post-wakeup kernel submission exceeded 5ms: \
+                     driver_to_submit={driver_to_submit:?} total_submit={submit_elapsed:?} \
+                     observed={observed:?}"
+                );
+                assert!(
+                    submit_elapsed < Duration::from_millis(500),
+                    "iteration {iteration}: cancellation waited for the 1s long-poll timeout: \
+                     submit={submit_elapsed:?}"
+                );
+                max_driver_to_submit = max_driver_to_submit.max(driver_to_submit);
+                max_submit = max_submit.max(submit_elapsed);
+                let completion_deadline = Instant::now() + Duration::from_secs(1);
+                while runtime.queue.lock().unwrap().live.contains(&request_id) {
+                    assert!(Instant::now() < completion_deadline);
+                    asupersync::runtime::yield_now().await;
+                }
+                assert!(runtime.is_available());
+            }
+            eprintln!(
+                "gh459 10-iteration cancellation wakeup summary: max_total_submit={max_submit:?} \
+                 max_driver_to_submit={max_driver_to_submit:?}"
             );
         });
         test_runtime().block_on(proof);
