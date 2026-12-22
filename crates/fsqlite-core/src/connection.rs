@@ -60606,9 +60606,18 @@ impl Connection {
                 } else if keeps_row_value_operand(&rewritten, self)? {
                     return Ok(Cow::Owned(rewritten));
                 }
-                if fsqlite_ast::row_value::check_statement_row_values(&rewritten)
-                    .map_err(|misused| FrankenError::FunctionError(misused.to_string()))?
-                {
+                // Each execution of a prepared write that reads a subquery
+                // starts from the statement as written (`compile_and_wrap`), so
+                // the prepare keeps it. The checks from here on size a write's
+                // `*` by its text, and would compare one column with two in a
+                // split `((SELECT * FROM p), 1) = ((a, n), 1)`; the statement
+                // as written passed them above.
+                if self.prepare_subquery_rewrite.get() && prepared_dml_reads_subquery(statement) {
+                    return Ok(Cow::Borrowed(statement));
+                }
+                let row_values = fsqlite_ast::row_value::check_statement_row_values(&rewritten)
+                    .map_err(|misused| FrankenError::FunctionError(misused.to_string()))?;
+                if row_values {
                     fsqlite_ast::row_value::lower_row_values_in_statement(&mut rewritten);
                 }
                 return Ok(Cow::Owned(rewritten));
