@@ -108577,6 +108577,10 @@ impl Connection {
                     abort_bucket = Some("non_leaf");
                     break;
                 }
+                Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::TreeShape) => {
+                    abort_bucket = Some("structural");
+                    break;
+                }
                 Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::UnsupportedLayout) => {
                     abort_bucket = Some("other");
                     break;

@@ -1088,6 +1088,13 @@ pub enum LeafTableFastMergeOutcome {
     IntentBudgetExceeded,
     /// Non-`0x0D` page or non-strictly-monotonic rowid order; fail closed.
     UnsupportedLayout,
+    /// The cells are disjoint, but the merged leaf could break the tree around
+    /// it; fail closed. Either it would hold no cell, which stock SQLite reads
+    /// as corruption below the root, or this transaction added a row before the
+    /// first row of the committed page. A peer that rebalanced the leaf may
+    /// have moved that range to the left neighbour, and the pager's route
+    /// check follows only a page's largest key.
+    TreeShape,
 }
 
 /// Parse non-page-1 `LeafTable` (`0x0D`) cells in cell-pointer order without
@@ -1405,11 +1412,22 @@ pub fn merge_leaf_table_pages_safe(
                 cell_key_digest: table_rowid_digest(btree_ref, min_rowid),
             });
         }
+        if txn_changed
+            && b.is_none()
+            && committed_cells
+                .first()
+                .is_none_or(|first| min_rowid < first.rowid)
+        {
+            return Ok(LeafTableFastMergeOutcome::TreeShape);
+        }
 
         let winner = if txn_changed { t } else { c };
         if let Some(cell) = winner {
             merged_cells.push(cell.cell_bytes);
         }
+    }
+    if merged_cells.is_empty() {
+        return Ok(LeafTableFastMergeOutcome::TreeShape);
     }
 
     let merged_page =
@@ -2597,5 +2615,47 @@ mod tests {
                 txn_changed_rowids: vec![2, 20, 30]
             }
         );
+    }
+
+    #[test]
+    fn a_leaf_merge_refuses_what_could_break_the_tree_around_the_leaf() {
+        let ps = PageSize::new(4096).unwrap();
+        let btree_ref = BtreeRef::Table(TableId::new(2));
+        let leaf = |rows: &[(i64, &[u8])]| build_leaf_table_page(rows, ps);
+        let merge = |committed: &[u8], txn: &[u8]| {
+            let base = leaf(&[(10, b"a"), (20, b"b")]);
+            merge_leaf_table_pages_safe(&base, committed, txn, ps, 0, btree_ref, 16)
+                .expect("disjoint cells")
+        };
+
+        // Each side deleted one of the two rows.
+        assert_eq!(
+            merge(&leaf(&[(20, b"b")]), &leaf(&[(10, b"a")])),
+            LeafTableFastMergeOutcome::TreeShape
+        );
+        // The peer's page starts at 20 now; 5 and 15 may belong to its neighbour.
+        for added in [5, 15] {
+            let mut rows: Vec<(i64, &[u8])> = vec![(10, b"a"), (20, b"b"), (added, b"new")];
+            rows.sort_by_key(|row| row.0);
+            assert_eq!(
+                merge(&leaf(&[(20, b"b"), (30, b"c")]), &leaf(&rows)),
+                LeafTableFastMergeOutcome::TreeShape,
+                "adding {added}"
+            );
+        }
+        // Rows between and after the peer's still merge, and so does a delete
+        // that leaves the page a row.
+        for (txn, changed) in [
+            (leaf(&[(10, b"a"), (15, b"new"), (20, b"b")]), 15),
+            (leaf(&[(10, b"a"), (20, b"b"), (25, b"new")]), 25),
+            (leaf(&[(20, b"b")]), 10),
+        ] {
+            let outcome = merge(&leaf(&[(10, b"a"), (20, b"b"), (30, b"c")]), &txn);
+            assert!(
+                matches!(&outcome, LeafTableFastMergeOutcome::Merged { txn_changed_rowids, .. }
+                    if *txn_changed_rowids == [changed]),
+                "changing {changed}: {outcome:?}"
+            );
+        }
     }
 }
