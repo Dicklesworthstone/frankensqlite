@@ -106449,11 +106449,39 @@ impl Connection {
         Ok(())
     }
 
+    /// bd-5seqn: `trigger` with every parenless table-valued function its
+    /// WHEN and body name (`FROM json_each WHERE json = ...`) in call form, as
+    /// each statement has it when it runs, so that the checks of the
+    /// relations it names do not take one for a missing table.
+    fn trigger_with_table_function_calls<'a>(
+        &self,
+        trigger: &'a TriggerDef,
+    ) -> Cow<'a, TriggerDef> {
+        let mut rewritten = Cow::Borrowed(trigger);
+        if let Some(when) = &trigger.when_clause
+            && expr_may_need_pragma_tvf_rewrite(when)
+        {
+            let mut when = when.clone();
+            self.rewrite_bare_pragma_in_expr(&mut when, &[]);
+            rewritten.to_mut().when_clause = Some(when);
+        }
+        for (index, statement) in trigger.body.iter().enumerate() {
+            if let Cow::Owned(statement) =
+                self.rewrite_statement_bare_pragma_table_functions(statement)
+            {
+                rewritten.to_mut().body[index] = statement;
+            }
+        }
+        rewritten
+    }
+
     fn validate_single_trigger_for_alter_rename(
         &self,
         trigger: &TriggerDef,
         owner_label: Option<&str>,
     ) -> Result<()> {
+        let trigger = self.trigger_with_table_function_calls(trigger);
+        let trigger = trigger.as_ref();
         let mut resolver = match owner_label {
             Some(owner) => SelectRelationResolver::for_persistent_owner(
                 self,
@@ -106512,6 +106540,8 @@ impl Connection {
         recursive_triggers: bool,
         compiled: &mut TriggerProgramsCompiled,
     ) -> Result<()> {
+        let trigger = self.trigger_with_table_function_calls(trigger);
+        let trigger = trigger.as_ref();
         let mut resolver = if trigger.temporary {
             SelectRelationResolver::new(self)
         } else {
