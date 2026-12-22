@@ -85,6 +85,11 @@ directed that the useful work in them be harmonized into `main` and the worktree
   repository under `refs/branch-rationalization-backup/`: `branch/<name>` (local branches), `stash/<n>` (restore
   with `git stash store`), `wt/<id>` (each worktree's HEAD) and `wt-dirty/<id>` (its tracked uncommitted changes,
   parent 1 = that HEAD). Do not delete these refs.
+- A plain clone strands work just as a worktree does. On 2026-12-21, 11 days after that cleanup, over 100 finished
+  fixes sat only in side clones, stashes and orphaned worktree directories. bd-ceooi landed them; the performance
+  experiments that never got a benchmark verdict are listed in bd-3xzez. The clones' own commits are kept under
+  `refs/branch-rationalization-backup/clone/<name>/` and `.../ts1-clear-20261221/<n>/`. Do not delete those refs
+  either. Before you end a session, check every clone you made with `git log origin/main..HEAD` and `git status`.
 
 ---
 
