@@ -34892,11 +34892,159 @@ impl Connection {
         }
         if self.can_execute_join_select_on_real_backend(select) {
             if self.execution_route_policy.get().vectorized_enabled {
-                return true;
+                if self.file_backed_join_keys_are_vectorized_compatible(select) {
+                    return true;
+                }
+                record_route_fallback("scalar_vdbe_join", "join_key_affinity_requires_vdbe");
+                return false;
             }
             record_route_fallback("scalar_vdbe_join", "vectorized_disabled");
         }
         false
+    }
+
+    /// Whether a file-backed single-join SELECT has equi-join keys whose
+    /// declared column affinities and collations match without cross-type
+    /// coercion, so the vectorized hash-join lane can execute it directly
+    /// instead of displacing VDBE's indexed/affinity lookup or numeric-text
+    /// join map (`bd-k8ebx`, `bd-kr6hf`).
+    fn file_backed_join_keys_are_vectorized_compatible(&self, select: &SelectStatement) -> bool {
+        use fsqlite_ast::{BinaryOp, Expr, JoinConstraint, TableOrSubquery};
+
+        let SelectCore::Select {
+            from: Some(from), ..
+        } = &select.body.select
+        else {
+            return false;
+        };
+        if from.joins.len() != 1 {
+            return false;
+        }
+        let TableOrSubquery::Table {
+            name: left_name,
+            alias: left_alias,
+            ..
+        } = &from.source
+        else {
+            return false;
+        };
+        let join = &from.joins[0];
+        let TableOrSubquery::Table {
+            name: right_name,
+            alias: right_alias,
+            ..
+        } = &join.table
+        else {
+            return false;
+        };
+        let schema = self.schema.borrow();
+        let Some(left_schema) = schema
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&left_name.name))
+        else {
+            return false;
+        };
+        let Some(right_schema) = schema
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&right_name.name))
+        else {
+            return false;
+        };
+        let left_label = left_alias.as_deref().unwrap_or(&left_name.name);
+        let right_label = right_alias.as_deref().unwrap_or(&right_name.name);
+
+        let resolve_col = |table_ref: Option<&str>, col_name: &str| -> Option<(bool, TypeAffinity, bool)> {
+            let lookup_in = |tbl: &TableSchema| -> Option<(TypeAffinity, bool)> {
+                if let Some(col) = tbl
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                {
+                    let is_binary = col
+                        .collation
+                        .as_deref()
+                        .is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
+                    return Some((affinity_char_to_type(col.affinity), is_binary));
+                }
+                if !tbl.without_rowid
+                    && (col_name.eq_ignore_ascii_case("rowid")
+                        || col_name.eq_ignore_ascii_case("_rowid_")
+                        || col_name.eq_ignore_ascii_case("oid"))
+                {
+                    return Some((TypeAffinity::Integer, true));
+                }
+                None
+            };
+            match table_ref {
+                Some(q) if q.eq_ignore_ascii_case(left_label) && !q.eq_ignore_ascii_case(right_label) => {
+                    lookup_in(left_schema).map(|(aff, bin)| (false, aff, bin))
+                }
+                Some(q) if q.eq_ignore_ascii_case(right_label) && !q.eq_ignore_ascii_case(left_label) => {
+                    lookup_in(right_schema).map(|(aff, bin)| (true, aff, bin))
+                }
+                Some(_) => None,
+                None => match (lookup_in(left_schema), lookup_in(right_schema)) {
+                    (Some((aff, bin)), None) => Some((false, aff, bin)),
+                    (None, Some((aff, bin))) => Some((true, aff, bin)),
+                    _ => None,
+                },
+            }
+        };
+
+        let mut pair_count = 0usize;
+        match join.constraint.as_ref() {
+            Some(JoinConstraint::Using(cols)) => {
+                for col in cols {
+                    let Some((_, l_aff, l_bin)) = resolve_col(Some(left_label), col) else {
+                        return false;
+                    };
+                    let Some((_, r_aff, r_bin)) = resolve_col(Some(right_label), col) else {
+                        return false;
+                    };
+                    if !l_bin || !r_bin || l_aff != r_aff || l_aff == TypeAffinity::Blob {
+                        return false;
+                    }
+                    pair_count += 1;
+                }
+            }
+            Some(JoinConstraint::On(expr)) => {
+                let mut stack = vec![expr];
+                while let Some(cur) = stack.pop() {
+                    if let Expr::BinaryOp {
+                        left,
+                        op: BinaryOp::And,
+                        right,
+                        ..
+                    } = cur
+                    {
+                        stack.push(left);
+                        stack.push(right);
+                        continue;
+                    }
+                    if let Expr::BinaryOp {
+                        left,
+                        op: BinaryOp::Eq,
+                        right,
+                        ..
+                    } = cur
+                        && let (Expr::Column(lc, _), Expr::Column(rc, _)) =
+                            (left.as_ref(), right.as_ref())
+                        && let (Some((l_side, l_aff, l_bin)), Some((r_side, r_aff, r_bin))) = (
+                            resolve_col(lc.table.as_deref(), &lc.column),
+                            resolve_col(rc.table.as_deref(), &rc.column),
+                        )
+                        && l_side != r_side
+                    {
+                        if !l_bin || !r_bin || l_aff != r_aff || l_aff == TypeAffinity::Blob {
+                            return false;
+                        }
+                        pair_count += 1;
+                    }
+                }
+            }
+            None => return false,
+        }
+        pair_count > 0
     }
 
     /// A join lookup can be type-compatible and still require xFilter.
@@ -34944,7 +35092,11 @@ impl Connection {
         }
         if self.can_execute_join_select_on_real_backend(select) {
             if self.execution_route_policy.get().vectorized_enabled {
-                return true;
+                if self.file_backed_join_keys_are_vectorized_compatible(select) {
+                    return true;
+                }
+                record_route_fallback("scalar_vdbe_join", "join_key_affinity_requires_vdbe");
+                return false;
             }
             record_route_fallback("scalar_vdbe_join", "vectorized_disabled");
         }
@@ -212414,6 +212566,10 @@ fn execute_single_join(
             && effective_row_limit.is_none()
             && join_hash_pairs_are_binary(&plan.equi_pairs, left_width)
         {
+            let pair_is_numeric_affinity: Vec<bool> = hash_pairs
+                .iter()
+                .map(|pair| matches!(pair.mode, HashJoinKeyMode::NumericCandidate))
+                .collect();
             if let VectorizedOutcome::Executed(rows) = try_vectorized_hash_join(
                 current_route_cx().as_ref(),
                 left,
@@ -212422,6 +212578,7 @@ fn execute_single_join(
                 right_width,
                 kind,
                 &plan.equi_pairs,
+                &pair_is_numeric_affinity,
                 current_route_policy(),
             )? {
                 return Ok(rows);

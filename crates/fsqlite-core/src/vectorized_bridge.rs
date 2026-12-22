@@ -646,6 +646,7 @@ pub fn try_vectorized_hash_join(
     right_width: usize,
     kind: JoinKind,
     equi_pairs: &[(usize, usize)],
+    pair_is_numeric_affinity: &[bool],
     policy: ExecutionRoutePolicy,
 ) -> Result<VectorizedOutcome<Vec<Vec<SqliteValue>>>> {
     if !policy.vectorized_enabled {
@@ -698,6 +699,37 @@ pub fn try_vectorized_hash_join(
             return Ok(VectorizedOutcome::Fallback(reason));
         }
     };
+
+    // Vectorized HashJoinProbe compares raw column vectors without SQLite
+    // cross-type comparison affinity (e.g. INTEGER vs TEXT `'1' = 1`, INTEGER
+    // vs REAL `2 = 2.0`, or TEXT under NUMERIC affinity `'01' = '1'`). Fall
+    // back to the affinity-aware scalar hash join whenever any equi-join key
+    // pair has mismatched runtime storage classes or requires NUMERIC coercion
+    // on TEXT keys.
+    for (pair_idx, &(l_idx, r_idx)) in equi_pairs.iter().enumerate() {
+        let lt = left_types[l_idx];
+        let rt = right_types[r_idx];
+        let types_compatible = lt == rt
+            || matches!(
+                (lt, rt),
+                (InferredColumnType::AllNull, InferredColumnType::Int64)
+                    | (InferredColumnType::Int64, InferredColumnType::AllNull)
+            );
+        if !types_compatible {
+            record_route_fallback("scalar_hash_join", "mismatched_join_key_storage_class");
+            return Ok(VectorizedOutcome::Fallback(
+                "mismatched_join_key_storage_class",
+            ));
+        }
+        if pair_is_numeric_affinity.get(pair_idx).copied().unwrap_or(false)
+            && lt == InferredColumnType::Text
+        {
+            record_route_fallback("scalar_hash_join", "numeric_affinity_text_join_key");
+            return Ok(VectorizedOutcome::Fallback(
+                "numeric_affinity_text_join_key",
+            ));
+        }
+    }
 
     // Fast path for empty probe side (still records vectorized route so empty
     // relations don't silently trigger fallback).
