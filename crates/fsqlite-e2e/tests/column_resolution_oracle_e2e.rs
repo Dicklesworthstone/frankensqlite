@@ -872,6 +872,53 @@ const G4J_CASES: &[R35Case] = &[
         "UPDATE ab SET id = w FROM b JOIN (SELECT 1 AS q) AS s ON s.q = 1",
         refused("ambiguous column name: w"),
     ),
+    // Names in a statement whose prepare compiles nothing: a derived table, a
+    // CTE or an outer join in the FROM, or a subquery elsewhere.
+    g4x(
+        "UPDATE ab SET id = zz FROM (SELECT 1 AS q) AS s",
+        refused("no such column: zz"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM (SELECT 1 AS q) AS s WHERE zz = 1",
+        refused("no such column: zz"),
+    ),
+    g4x(
+        "WITH k(q) AS (SELECT 1) UPDATE ab SET id = zz FROM k",
+        refused("no such column: zz"),
+    ),
+    g4x(
+        "WITH k(w) AS (SELECT 1) UPDATE ab SET id = w FROM k",
+        refused("ambiguous column name: w"),
+    ),
+    g4x(
+        "WITH k(q) AS (SELECT zz) UPDATE ab SET id = q FROM k",
+        refused("no such column: zz"),
+    ),
+    g4x(
+        "UPDATE ab SET id = zz FROM b LEFT JOIN t ON t.x = 1",
+        refused("no such column: zz"),
+    ),
+    g4x(
+        "UPDATE ab SET id = zz FROM b WHERE b.w IN (SELECT 7)",
+        refused("no such column: zz"),
+    ),
+    g4x(
+        "UPDATE ab SET id = (SELECT 1) FROM b WHERE w = 3",
+        refused("ambiguous column name: w"),
+    ),
+    // The same shapes answer when every name is known.
+    g4x(
+        "UPDATE ab SET id = q + ab.rowid FROM (SELECT 1 AS q) AS s WHERE ab.w = 3",
+        ANSWERS,
+    ),
+    g4x(
+        "WITH k(q) AS (SELECT 5) UPDATE ab SET id = k.q FROM k WHERE ab.w = 3",
+        ANSWERS,
+    ),
+    g4x(
+        "UPDATE ab SET id = b.w FROM b WHERE b.w IN (SELECT 7) AND ab.w = 3",
+        ANSWERS,
+    ),
     g4x(
         "UPDATE ab SET id = 9 FROM b JOIN t ON t.x = 1 WHERE w = 3",
         refused("ambiguous column name: w"),

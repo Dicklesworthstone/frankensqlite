@@ -68692,9 +68692,7 @@ impl Connection {
         let may_observe_change_tracking = self.statement_may_observe_change_tracking(statement);
         let registry = Some(Arc::clone(&*self.func_registry.borrow()));
         let function_registry_generation = self.function_registry_generation();
-        if let Statement::Update(update) = statement {
-            self.validate_update_from_select_names(update)?;
-        }
+        self.validate_update_from_select_names(original_statement)?;
         // Preparation folds a DML statement's subqueries into literals (with no
         // parameters bound), and a program compiled from that fold would keep
         // those values for every execution: a prepared `UPDATE t SET b =
@@ -70159,15 +70157,32 @@ impl Connection {
         })
     }
 
-    /// bd-4j8b4: preparing an `UPDATE ... FROM` whose join runs through SELECT
-    /// ([`Self::update_from_needs_select_path`]) compiles nothing that would
-    /// find an unknown or ambiguous name, which stock refuses at prepare. So
-    /// check that SELECT, as running the statement would.
-    fn validate_update_from_select_names(
-        &self,
-        update: &fsqlite_ast::UpdateStatement,
-    ) -> Result<()> {
-        if !self.update_from_needs_select_path(update) {
+    /// bd-4j8b4: preparing an `UPDATE ... FROM` that runs through SELECT
+    /// ([`Self::update_from_needs_select_path`]), has a WITH clause or reads a
+    /// subquery compiles nothing that would find an unknown or ambiguous name,
+    /// which stock refuses at prepare. So check the statement's SELECT here.
+    ///
+    /// `statement` is the statement as written: prepare's rewrite turns a FROM
+    /// subquery into a CTE, which the FROM then names like a table. A statement
+    /// that names an attached database is left to its execution, because the
+    /// check looks the target up in this connection's own schema.
+    fn validate_update_from_select_names(&self, statement: &Statement) -> Result<()> {
+        let Statement::Update(update) = statement else {
+            return Ok(());
+        };
+        if update.from.is_none()
+            || !(update.with.is_some()
+                || self.update_from_needs_select_path(update)
+                || prepared_dml_reads_subquery(statement))
+        {
+            return Ok(());
+        }
+        // An unknown schema is reported where the statement is routed.
+        let names_attached = attached_dml_usage_requires_dispatch(
+            determine_attached_update_schema(update, &self.attached_schemas.borrow()),
+        )
+        .unwrap_or(true);
+        if names_attached {
             return Ok(());
         }
         self.with_fallback_function_registry(|| {
