@@ -616,6 +616,16 @@ impl<V: Vfs> Vfs for FaultInjectingVfs<V> {
     fn is_memory(&self) -> bool {
         self.inner.is_memory()
     }
+
+    // Both default to `false`. Not forwarding them would run every fault over
+    // real files on the caller-provided-VFS path instead of the native one.
+    fn uses_host_filesystem(&self) -> bool {
+        self.inner.uses_host_filesystem()
+    }
+
+    fn supports_native_wal_shm(&self) -> bool {
+        self.inner.supports_native_wal_shm()
+    }
 }
 
 // ---------------------------------------------------------------------------

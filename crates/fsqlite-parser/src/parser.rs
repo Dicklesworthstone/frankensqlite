@@ -5345,11 +5345,11 @@ mod tests {
             };
             let SelectCore::Select {
                 from: Some(from), ..
-            } = select.body.select
+            } = &select.body.select
             else {
                 unreachable!("expected SELECT with FROM: {sql}");
             };
-            from
+            from.clone()
         }
         // Stock's one-source reduction: the source keeps its name, schema,
         // subquery, function arguments and index hint, and takes the outer

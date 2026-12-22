@@ -1107,10 +1107,9 @@ impl NativeEcsBackend {
 
         // If the manifest existed before the genesis page-1 commit finished
         // (committed_tip == 0), initialize Page 1 now.
-        let mut bootstrapped_empty = false;
-        if pager.committed_tip()? == CommitSeq::ZERO {
+        let bootstrapped_empty = pager.committed_tip()? == CommitSeq::ZERO;
+        if bootstrapped_empty {
             bootstrap_genesis_page_one(cx, &pager, page_size).await?;
-            bootstrapped_empty = true;
         }
 
         let pager_counters = pager.counters_handle();

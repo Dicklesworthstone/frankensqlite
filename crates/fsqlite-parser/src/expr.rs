@@ -6943,10 +6943,10 @@ mod tests {
     fn test_exists_subquery_supports_qualified_table_with_alias() {
         let expr = parse("EXISTS (SELECT 1 FROM main.users AS u WHERE u.id = 1)");
         match expr {
-            Expr::Exists { subquery, .. } => match subquery.body.select {
+            Expr::Exists { subquery, .. } => match &subquery.body.select {
                 SelectCore::Select {
                     from: Some(from), ..
-                } => match from.source {
+                } => match &from.source {
                     TableOrSubquery::Table { name, alias, .. } => {
                         assert_eq!(name.schema.as_deref(), Some("main"));
                         assert_eq!(name.name, "users");
@@ -7163,7 +7163,7 @@ mod tests {
             Expr::In {
                 set: InSet::Subquery(stmt),
                 ..
-            } => match stmt.body.select {
+            } => match &stmt.body.select {
                 SelectCore::Select {
                     group_by, having, ..
                 } => {

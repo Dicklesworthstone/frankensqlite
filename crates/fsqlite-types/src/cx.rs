@@ -1808,11 +1808,12 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
         self.attach_native_cx(native_cx, true, is_infinite);
     }
 
-    /// Attach an owned runtime-root native I/O context minted by a short-lived
-    /// mint-and-exit task (`capture_ambient_io_native_cx`, bd-ih8ak Lever 4 v2).
+    /// Attach a native I/O context that this `Cx` and its descendants own
+    /// (bd-ih8ak Lever 4 v2).
     ///
-    /// Unlike [`Self::set_shared_unbounded_native_cx`], cancelling this `Cx`
-    /// still cancels the owned native context (`shared = false`); when its
+    /// Unlike [`Self::set_shared_unbounded_native_cx`], cancelling this `Cx` or
+    /// any child cancels the native context (`shared = false`), so it is wrong
+    /// for a context whose siblings must outlive one cancelled child. When its
     /// budget is [`NativeBudget::INFINITE`], hot checkpoints consult the
     /// lock-free `OnceLock` slot without locking `attached_native_cx`.
     #[cfg(feature = "native")]

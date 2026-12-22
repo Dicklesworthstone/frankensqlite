@@ -64,7 +64,12 @@ mod qualified_column_binding;
 mod select_nesting_stack;
 mod txn_replay;
 
-use iterative_resolvers::*;
+use iterative_resolvers::{
+    first_explicit_collation_name_iter, lookup_warmed_cte_column_names,
+    lookup_warmed_select_column_names, lookup_warmed_view_column_names,
+    validate_expr_collation_boundary_cached_iter, validate_expr_collation_consumers_cached_iter,
+    validate_select_collation_consumers_cached_iter,
+};
 
 use txn_replay::{ReplayCallKind, ReplayLeave, TxnReplayState};
 pub use txn_replay::{TxnReplayCounts, txn_replay_counts};
@@ -4138,7 +4143,11 @@ async fn capture_ambient_io_native_cx(root_cx: &Cx) -> Option<asupersync::runtim
         })
         .ok()?;
     let io_cx = rx.recv(&ambient).await.ok()?;
-    root_cx.set_owned_unbounded_native_cx(io_cx);
+    // Every context derived from this root carries the same io Cx, so none of
+    // them may cancel it: as an owned handle, cancelling one child of
+    // `root_cx()` cancelled the connection's I/O for good, and even `close()`
+    // then failed with `Abort`.
+    root_cx.set_shared_unbounded_native_cx(io_cx);
     Some(handle)
 }
 
@@ -10915,6 +10924,7 @@ enum PreparedQueryFastPath {
         right_index_root_page: Option<i32>,
         right_join_column_index: Option<usize>,
         right_join_rowid_alias_column_index: Option<usize>,
+        join_key_mode: HashJoinKeyMode,
         sum_source: Option<PreparedMemValueSource>,
         right_sum_rowid_alias_column_index: Option<usize>,
         having_count_filter: Option<PreparedCountHavingFilter>,
@@ -15909,6 +15919,47 @@ fn memdb_row_value_with_source(
             memdb_row_value_with_rowid_alias(rowid, values, column_index, rowid_alias_column_index)
         }
     }
+}
+
+/// The declared column a prepared-path source reads; `None` for the rowid.
+fn prepared_source_column(
+    table: &TableSchema,
+    source: PreparedMemValueSource,
+) -> Option<&ColumnInfo> {
+    match source {
+        PreparedMemValueSource::Rowid => None,
+        PreparedMemValueSource::Column(index) => table.columns.get(index),
+    }
+}
+
+/// Whether a prepared-path source compares by a collation other than BINARY.
+fn prepared_source_is_collated(table: &TableSchema, source: PreparedMemValueSource) -> bool {
+    prepared_source_column(table, source)
+        .and_then(|column| column.collation.as_deref())
+        .is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
+}
+
+/// How SQLite compares two joined columns, for a prepared path that matches
+/// them by value. `None` if the comparison takes a collation.
+fn prepared_join_key_mode(
+    left: (&TableSchema, PreparedMemValueSource),
+    right: (&TableSchema, PreparedMemValueSource),
+) -> Option<HashJoinKeyMode> {
+    if prepared_source_is_collated(left.0, left.1) || prepared_source_is_collated(right.0, right.1)
+    {
+        return None;
+    }
+    let is_numeric = |(table, source): (&TableSchema, PreparedMemValueSource)| {
+        prepared_source_column(table, source)
+            .is_none_or(|column| matches!(column.affinity.to_ascii_uppercase(), 'C' | 'D' | 'E'))
+    };
+    // Only a numeric column facing a non-numeric one converts the other side.
+    // TEXT against a typeless column compares unconverted (GH#428).
+    Some(if is_numeric(left) == is_numeric(right) {
+        HashJoinKeyMode::Raw
+    } else {
+        HashJoinKeyMode::NumericCandidate
+    })
 }
 
 fn sqlite_value_exact_integer_join_key(value: &SqliteValue) -> Option<i64> {
@@ -35940,7 +35991,7 @@ impl Connection {
 
     pub(super) fn checkpoint_bounded_work(&self, step: &mut usize) -> Result<()> {
         *step = step.wrapping_add(1);
-        if (*step & 63) == 0 {
+        if step.is_multiple_of(64) {
             self.check_operation_cancellation()?;
         }
         Ok(())
@@ -41166,7 +41217,7 @@ impl Connection {
             }
             let started = registry.acquired_at();
             Self::apply_precomputed_leaf_write_refinements(
-                &mut registry,
+                &registry,
                 session_id,
                 &precomputed_leaf_refinements,
             );
@@ -41750,7 +41801,7 @@ impl Connection {
             let started = want_commit_metrics.then(|| registry.acquired_at());
             let begin_seq = registry.get(session_id).map(|handle| handle.snapshot().high);
             Self::apply_precomputed_leaf_write_refinements(
-                &mut registry,
+                &registry,
                 session_id,
                 &precomputed_leaf_refinements,
             );
@@ -47113,7 +47164,7 @@ impl Connection {
                 return Ok(None);
             }
             let mut groups: Vec<PreparedJoinCountGroupState> = Vec::new();
-            let mut group_key_to_index: HashMap<HashableJoinKey, usize> = HashMap::new();
+            let mut group_key_to_index: HashMap<CanonicalHashJoinKey, usize> = HashMap::new();
             let mut rowid_to_group_index: HashMap<i64, usize> =
                 HashMap::with_capacity(left_table.row_count());
 
@@ -47124,7 +47175,7 @@ impl Connection {
                     left_group_source,
                     left_group_rowid_alias_column_index,
                 );
-                let group_hash = HashableJoinKey(smallvec::smallvec![group_key.clone()]);
+                let group_hash = CanonicalHashJoinKey(smallvec::smallvec![group_key.clone()]);
                 let group_idx = if let Some(existing) = group_key_to_index.get(&group_hash) {
                     *existing
                 } else {
@@ -47218,7 +47269,8 @@ impl Connection {
                         return Ok(None);
                     }
                     let mut groups: Vec<PreparedJoinGroupState> = Vec::new();
-                    let mut group_key_to_index: HashMap<HashableJoinKey, usize> = HashMap::new();
+                    let mut group_key_to_index: HashMap<CanonicalHashJoinKey, usize> =
+                        HashMap::new();
 
                     for (left_rowid, left_values) in left_table.iter_rows() {
                         let group_key = memdb_row_value_with_source(
@@ -47227,7 +47279,8 @@ impl Connection {
                             left_group_source,
                             left_group_rowid_alias_column_index,
                         );
-                        let group_hash = HashableJoinKey(smallvec::smallvec![group_key.clone()]);
+                        let group_hash =
+                            CanonicalHashJoinKey(smallvec::smallvec![group_key.clone()]);
                         let group_idx = if let Some(existing) = group_key_to_index.get(&group_hash)
                         {
                             *existing
@@ -47322,6 +47375,7 @@ impl Connection {
         right_index_root_page: Option<i32>,
         right_join_column_index: Option<usize>,
         right_join_rowid_alias_column_index: Option<usize>,
+        join_key_mode: HashJoinKeyMode,
         sum_source: Option<PreparedMemValueSource>,
         right_sum_rowid_alias_column_index: Option<usize>,
         having_count_filter: Option<&PreparedCountHavingFilter>,
@@ -47341,8 +47395,10 @@ impl Connection {
             return Ok(Some(rows));
         }
 
-        if let (Some(right_index_root_page), Some(right_join_column_index)) =
-            (right_index_root_page, right_join_column_index)
+        // The index lookup matches stored values as they are.
+        if matches!(join_key_mode, HashJoinKeyMode::Raw)
+            && let (Some(right_index_root_page), Some(right_join_column_index)) =
+                (right_index_root_page, right_join_column_index)
             && let Some(rows) = self.prepared_inner_join_grouped_indexed_aggregate_rows(
                 left_root_page,
                 left_join_source,
@@ -47376,8 +47432,8 @@ impl Connection {
                 return Ok(None);
             };
             let mut groups: Vec<PreparedJoinGroupState> = Vec::new();
-            let mut group_key_to_index: HashMap<HashableJoinKey, usize> = HashMap::new();
-            let mut join_key_to_group_indices: HashMap<HashableJoinKey, Vec<usize>> =
+            let mut group_key_to_index: HashMap<CanonicalHashJoinKey, usize> = HashMap::new();
+            let mut join_key_to_group_indices: HashMap<CanonicalHashJoinKey, Vec<usize>> =
                 HashMap::new();
 
             for (rowid, row_values) in left_table.iter_rows() {
@@ -47387,7 +47443,7 @@ impl Connection {
                     left_group_source,
                     left_group_rowid_alias_column_index,
                 );
-                let group_hash = HashableJoinKey(smallvec::smallvec![group_key.clone()]);
+                let group_hash = CanonicalHashJoinKey(smallvec::smallvec![group_key.clone()]);
                 let group_idx = if let Some(existing) = group_key_to_index.get(&group_hash) {
                     *existing
                 } else {
@@ -47409,7 +47465,9 @@ impl Connection {
                 );
                 if !join_key.is_null() {
                     join_key_to_group_indices
-                        .entry(HashableJoinKey(smallvec::smallvec![join_key]))
+                        .entry(CanonicalHashJoinKey(smallvec::smallvec![
+                            canonical_hash_join_value(&join_key, join_key_mode)
+                        ]))
                         .or_default()
                         .push(group_idx);
                 }
@@ -47425,9 +47483,10 @@ impl Connection {
                 if join_key.is_null() {
                     continue;
                 }
-                let Some(group_indices) =
-                    join_key_to_group_indices.get(&HashableJoinKey(smallvec::smallvec![join_key]))
-                else {
+                let join_key = CanonicalHashJoinKey(smallvec::smallvec![
+                    canonical_hash_join_value(&join_key, join_key_mode)
+                ]);
+                let Some(group_indices) = join_key_to_group_indices.get(&join_key) else {
                     continue;
                 };
                 let sum_value = sum_source.map(|source| {
@@ -47720,6 +47779,7 @@ impl Connection {
                 right_index_root_page,
                 right_join_column_index,
                 right_join_rowid_alias_column_index,
+                join_key_mode,
                 sum_source,
                 right_sum_rowid_alias_column_index,
                 having_count_filter,
@@ -47734,6 +47794,7 @@ impl Connection {
                 right_index_root_page,
                 right_join_column_index,
                 right_join_rowid_alias_column_index,
+                join_key_mode,
                 sum_source,
                 right_sum_rowid_alias_column_index,
                 having_count_filter.as_ref(),
@@ -56965,6 +57026,10 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_lines)]
+    // The lint adds up the locals of every statement kind's arm, of which one
+    // runs. `blocking_api_fits_default_thread_stack` bounds the real use: it
+    // runs these statements on a 2 MiB and a 256 KiB thread.
+    #[allow(clippy::large_stack_frames)]
     async fn execute_statement_dispatch_impl(
         &self,
         cx: &Cx,
@@ -71309,6 +71374,14 @@ impl Connection {
         {
             return None;
         }
+        let join_key_mode = prepared_join_key_mode(
+            (left_table, left_join_source),
+            (right_table, right_join_source),
+        )?;
+        // The groups are formed by exact value.
+        if prepared_source_is_collated(left_table, left_group_source) {
+            return None;
+        }
 
         let ResultColumn::Expr {
             expr: count_expr,
@@ -71399,6 +71472,7 @@ impl Connection {
             right_index_root_page: indexed_right_join.map(|(root_page, _)| root_page),
             right_join_column_index: indexed_right_join.map(|(_, column_index)| column_index),
             right_join_rowid_alias_column_index: right_rowid_alias_column_index,
+            join_key_mode,
             sum_source,
             right_sum_rowid_alias_column_index: right_rowid_alias_column_index,
             having_count_filter,
@@ -71619,6 +71693,16 @@ impl Connection {
         let PreparedMemValueSource::Column(right_join_column_index) = right_join_source else {
             return None;
         };
+        // The rows are matched by stored value, with no conversion.
+        if !matches!(
+            prepared_join_key_mode(
+                (left_table, left_join_source),
+                (right_table, right_join_source),
+            ),
+            Some(HashJoinKeyMode::Raw)
+        ) {
+            return None;
+        }
         let right_join_column = right_table.columns.get(right_join_column_index)?;
         let right_index_root_page = right_table
             .indexes
@@ -87707,7 +87791,7 @@ impl Connection {
                     .try_safe_merge_for_commit(
                         cx,
                         &mut commit_registry_guard,
-                        &mut txn,
+                        &txn,
                         session_id,
                         &freed_pending_pages,
                     )
@@ -108331,7 +108415,7 @@ impl Connection {
         &'a self,
         cx: &Cx,
         commit_registry_guard: &mut Option<TimedRegistryCommitGuard<'a>>,
-        txn: &mut TransactionKind,
+        txn: &TransactionKind,
         session_id: Option<u64>,
         freed_pending_pages: &[PageNumber],
     ) -> Result<Vec<PreparedSafeMerge>> {
@@ -108624,7 +108708,7 @@ impl Connection {
     }
 
     fn apply_precomputed_leaf_write_refinements(
-        registry: &mut ConcurrentRegistry,
+        registry: &ConcurrentRegistry,
         session_id: u64,
         precomputed: &[(PageNumber, Vec<u64>)],
     ) {
@@ -108672,7 +108756,7 @@ impl Connection {
     /// scans still trigger full Cahill/Fekete SSI aborts.
     fn refine_concurrent_leaf_write_witnesses(
         &self,
-        registry: &mut ConcurrentRegistry,
+        registry: &ConcurrentRegistry,
         session_id: u64,
         txn: &TransactionKind,
         prepared_safe_merges: &[PreparedSafeMerge],
@@ -115508,9 +115592,10 @@ impl Connection {
                         self.pending_adopted_header_encoding
                             .get()
                             .unwrap_or_else(|| {
-                                header
-                                    .as_ref()
-                                    .map_or(self.db_text_encoding.get(), |hdr| hdr.text_encoding)
+                                header.as_ref().map_or_else(
+                                    || self.db_text_encoding.get(),
+                                    |hdr| hdr.text_encoding,
+                                )
                             })
                     };
                     let encoding = match effective {
@@ -119539,11 +119624,12 @@ impl Connection {
                     (out_idx, false, NullsOrder::First, None)
                 })
                 .collect();
-            let _ = try_vectorized_sort_rows(
+            sort_rows_by_resolved_order_terms(
                 agg_cx.as_ref().or(Some(&self.root_cx)),
                 &mut result,
                 &key_sort_terms,
                 policy,
+                self.collation_registry.as_ref(),
             )?;
         }
         if trailing_key_count > 0 {
@@ -122382,11 +122468,12 @@ impl Connection {
                             (out_idx, false, NullsOrder::First, None)
                         })
                         .collect();
-                    let _ = try_vectorized_sort_rows(
+                    sort_rows_by_resolved_order_terms(
                         Some(cx),
                         &mut vec_result,
                         &key_sort_terms,
                         policy,
+                        self.collation_registry.as_ref(),
                     )?;
                 }
                 if trailing_key_count > 0 {
@@ -122435,7 +122522,7 @@ impl Connection {
                 join_rows.into_iter().map(|row| row.values).collect(),
             ));
         } else if group_keys_support_hash_grouping(&group_collations) {
-            let mut group_index: HashMap<HashableJoinKey, usize> = HashMap::new();
+            let mut group_index: HashMap<CanonicalHashJoinKey, usize> = HashMap::new();
             for row in join_rows {
                 let row_values = row.values;
                 let mut key = Vec::with_capacity(group_by_exprs.len());
@@ -122451,7 +122538,7 @@ impl Connection {
                         )?
                     });
                 }
-                let key_hash = HashableJoinKey(
+                let key_hash = CanonicalHashJoinKey(
                     key.iter()
                         .cloned()
                         .collect::<smallvec::SmallVec<[SqliteValue; 2]>>(),
@@ -187651,6 +187738,24 @@ fn sort_rows_by_order_terms_with_table(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    sort_rows_by_resolved_order_terms(
+        current_route_cx().as_ref(),
+        rows,
+        &resolved,
+        current_route_policy(),
+        collation_registry,
+    )
+}
+
+/// Sort by resolved terms, with the scalar sort when the vectorized one
+/// declines.
+fn sort_rows_by_resolved_order_terms(
+    cx: Option<&Cx>,
+    rows: &mut [Row],
+    resolved: &[(usize, bool, NullsOrder, Option<String>)],
+    policy: ExecutionRoutePolicy,
+    collation_registry: &Mutex<CollationRegistry>,
+) -> Result<()> {
     // Snapshot collation registry once before the sort to avoid locking the
     // mutex on every comparison (§14.9 seqlock-inspired optimization).
     // Under O(N log N) sorting, this eliminates N×log(N) mutex acquisitions.
@@ -187658,12 +187763,7 @@ fn sort_rows_by_order_terms_with_table(
 
     if coll_snapshot.uses_builtin_implementation("BINARY")
         && matches!(
-            try_vectorized_sort_rows(
-                current_route_cx().as_ref(),
-                rows,
-                &resolved,
-                current_route_policy(),
-            )?,
+            try_vectorized_sort_rows(cx, rows, resolved, policy)?,
             VectorizedOutcome::Executed(())
         )
     {
@@ -187671,7 +187771,7 @@ fn sort_rows_by_order_terms_with_table(
     }
 
     rows.sort_by(|a, b| {
-        compare_rows_by_resolved_order_terms(a.values(), b.values(), &resolved, &coll_snapshot)
+        compare_rows_by_resolved_order_terms(a.values(), b.values(), resolved, &coll_snapshot)
     });
 
     Ok(())
@@ -206415,10 +206515,41 @@ fn bind_trigger_columns_in_result_columns(
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) {
+    name_and_expand_trigger_result_columns(
+        columns,
+        frame,
+        prefix_only,
+        trigger_table_name_shadowed,
+    );
+    for column in columns {
+        if let ResultColumn::Expr { expr, .. } = column {
+            if prefix_only {
+                bind_trigger_prefixed_only_in_expr(expr, frame);
+            } else {
+                bind_trigger_columns_in_expr_inner(
+                    expr,
+                    frame,
+                    false,
+                    trigger_table_name_shadowed,
+                );
+            }
+        }
+    }
+}
+
+/// Expand `NEW.*` / `OLD.*` and give every bare pseudo-column its implied
+/// output name. This must run before the result expressions are bound: a bound
+/// reference is a plain value, with neither a star nor a column name.
+fn name_and_expand_trigger_result_columns(
+    columns: &mut Vec<ResultColumn>,
+    frame: &TriggerFrame<'_>,
+    prefix_only: bool,
+    trigger_table_name_shadowed: bool,
+) {
     let mut rewritten = Vec::with_capacity(columns.len());
     for column in std::mem::take(columns) {
         match column {
-            ResultColumn::Expr { mut expr, alias } => {
+            ResultColumn::Expr { expr, alias } => {
                 // A bare `NEW.col` / `OLD.col` (or unqualified pseudo-column) in
                 // a SELECT result position projects a column whose output name
                 // is the column identifier (`SELECT NEW.x` -> a column named
@@ -206436,16 +206567,6 @@ fn bind_trigger_columns_in_result_columns(
                         trigger_table_name_shadowed,
                     )
                 });
-                if prefix_only {
-                    bind_trigger_prefixed_only_in_expr(&mut expr, frame);
-                } else {
-                    bind_trigger_columns_in_expr_inner(
-                        &mut expr,
-                        frame,
-                        false,
-                        trigger_table_name_shadowed,
-                    );
-                }
                 rewritten.push(ResultColumn::Expr { expr, alias });
             }
             ResultColumn::TableStar(name) => {
@@ -211617,13 +211738,6 @@ struct InsertTargetLayout {
     explicit_rowid_source: Option<usize>,
 }
 
-/// Hashable wrapper for SqliteValue join keys with SQLite type-affinity
-/// coercion.  TEXT values that represent valid numbers are normalized to
-/// their numeric form so that `Integer(10)` and `Text("10")` hash and
-/// compare equally — matching SQLite's comparison semantics in JOIN ON.
-#[derive(Clone)]
-struct HashableJoinKey(smallvec::SmallVec<[SqliteValue; 2]>);
-
 /// Normalize a `SqliteValue` for hash-join comparison: coerce TEXT that
 /// is a valid number to its numeric form (matching `cmp_values` behavior).
 fn normalize_join_key_value(val: &SqliteValue) -> std::borrow::Cow<'_, SqliteValue> {
@@ -211689,31 +211803,7 @@ fn hash_normalized_value<H: std::hash::Hasher>(val: &SqliteValue, state: &mut H)
     }
 }
 
-impl PartialEq for HashableJoinKey {
-    fn eq(&self, other: &Self) -> bool {
-        if self.0.len() != other.0.len() {
-            return false;
-        }
-        self.0.iter().zip(other.0.iter()).all(|(a, b)| {
-            cmp_values(&normalize_join_key_value(a), &normalize_join_key_value(b))
-                == std::cmp::Ordering::Equal
-        })
-    }
-}
-
-impl Eq for HashableJoinKey {}
-
-impl std::hash::Hash for HashableJoinKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.len().hash(state);
-        for val in &self.0 {
-            let normalized = normalize_join_key_value(val);
-            hash_normalized_value(&normalized, state);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HashJoinKeyMode {
     Raw,
     Text,
@@ -220249,6 +220339,21 @@ mod tests {
                 conn1.current_global_commit_seq() > conn1_seq_before,
                 "conn1 must observe conn2's commits through the shared clock"
             );
+
+            // Cancelling one operation derived from the connection's root ends
+            // that operation only. The connection keeps working and closes.
+            let operation = conn2.root_cx().create_child();
+            operation.cancel();
+            assert!(operation.checkpoint().is_err());
+            conn2
+                .execute("INSERT INTO t(b) VALUES ('after cancel');")
+                .await
+                .expect("insert after a cancelled sibling operation");
+            conn2
+                .close()
+                .await
+                .expect("close after a cancelled sibling operation");
+            conn1.close().await.expect("close conn1");
         });
     }
 
@@ -246957,8 +247062,9 @@ mod tests {
         //    AND is 0 if any operand is false, else NULL if any operand is
         //    NULL, else 1; OR dually. NULL cells MUST stay NULL — collapsing
         //    them to 0 would corrupt every three-valued query in the engine.
-        //    Evaluation is EAGER (stock materializes both operands of a
-        //    result-column And/Or), so an erroring operand always errors.
+        //    SQLite 3.54 skips a subquery operand that can no longer change
+        //    the value, so an erroring operand errors only where stock
+        //    evaluates it. The bundled SQLite supplies the expected outcome.
         //
         // 2. WHEN-truthiness (trigger WHEN): only taken-vs-not-taken is
         //    observable, so the walk may additionally stop on NULL in an AND
@@ -246975,6 +247081,7 @@ mod tests {
             conn.execute("CREATE TABLE t (id INTEGER);").await.unwrap();
             conn.execute("CREATE TABLE log (msg TEXT);").await.unwrap();
             conn.execute("INSERT INTO t VALUES (1);").await.unwrap();
+            let oracle = rusqlite::Connection::open_in_memory().unwrap();
             // T / F / N are plain truth operands; E errors if evaluated.
             let operand_sql = |name: char| match name {
                 'T' => "(SELECT 1)",
@@ -246996,25 +247103,20 @@ mod tests {
                             .collect::<Vec<_>>()
                             .join(&format!(" {op} "));
 
-                        // Expected VALUE-consumer outcome: eager, so any E
-                        // in the chain errors; otherwise plain 3VL.
-                        let value_expected: Option<SqliteValue> = if chain.contains(&'E') {
-                            None // error
-                        } else if is_and {
-                            if chain.contains(&'F') {
-                                Some(SqliteValue::Integer(0))
-                            } else if chain.contains(&'N') {
-                                Some(SqliteValue::Null)
-                            } else {
-                                Some(SqliteValue::Integer(1))
-                            }
-                        } else if chain.contains(&'T') {
-                            Some(SqliteValue::Integer(1))
-                        } else if chain.contains(&'N') {
-                            Some(SqliteValue::Null)
-                        } else {
-                            Some(SqliteValue::Integer(0))
-                        };
+                        // Expected VALUE-consumer outcome: what stock does.
+                        let value_sql = format!("SELECT {sql_chain};");
+                        let value_expected: Option<SqliteValue> =
+                            match oracle
+                                .query_row(&value_sql, [], |row| row.get::<_, Option<i64>>(0))
+                            {
+                                Ok(value) => {
+                                    Some(value.map_or(SqliteValue::Null, SqliteValue::Integer))
+                                }
+                                Err(error) => {
+                                    assert!(error.to_string().contains("malformed JSON"), "{error}");
+                                    None
+                                }
+                            };
 
                         // Expected WHEN-consumer outcome via the left-to-right
                         // seeking-TRUE walk: AND stops on F or N (chain can
@@ -247044,7 +247146,6 @@ mod tests {
 
                         // 1. VALUE consumer.
                         let label: String = chain.iter().collect();
-                        let value_sql = format!("SELECT {sql_chain};");
                         match (conn.query(&value_sql).await, &value_expected) {
                             (Ok(rows), Some(expected)) => assert_eq!(
                                 &row_values(&rows[0])[0],
@@ -247054,9 +247155,9 @@ mod tests {
                             (Err(error), Some(expected)) => panic!(
                                 "value {op} {label}: expected {expected:?}, got error {error}"
                             ),
-                            (Ok(_), None) => panic!(
-                                "value {op} {label}: eager evaluation must surface the error"
-                            ),
+                            (Ok(_), None) => {
+                                panic!("value {op} {label}: stock raises the error here")
+                            }
                             (Err(_), None) => {}
                         }
 
@@ -275087,6 +275188,14 @@ mod tests {
                 false
             }
 
+            fn uses_host_filesystem(&self) -> bool {
+                self.inner.uses_host_filesystem()
+            }
+
+            fn supports_native_wal_shm(&self) -> bool {
+                self.inner.supports_native_wal_shm()
+            }
+
             fn open(
                 &self,
                 cx: &Cx,
@@ -299601,7 +299710,9 @@ mod pager_routing_tests {
             );
 
             conn_a.execute("COMMIT;").await.unwrap();
-            conn_c.execute("BEGIN;").await.unwrap();
+            // Explicit CONCURRENT: the COMMIT of a plain BEGIN would replay the
+            // UPDATE on the newest snapshot (bd-q4o7z) instead of refusing it.
+            conn_c.execute("BEGIN CONCURRENT;").await.unwrap();
             let intermediate_snapshot = conn_c.current_concurrent_snapshot_seq().unwrap();
             assert!(
                 intermediate_snapshot > shared_begin,
@@ -299661,6 +299772,101 @@ mod pager_routing_tests {
                 Some(&SqliteValue::Integer(1001)),
                 "writer B's committed row must survive the rejected stale writer"
             );
+        });
+    }
+
+    /// Once a transaction has read anything, a peer's later commit must stay
+    /// invisible to it, including on pages it had not touched yet, and its
+    /// write must not undo that commit. The commit-time merge treats a page as
+    /// clean when its base is the latest committed image, so a base fetched
+    /// past the pinned snapshot would let the stale write through.
+    #[test]
+    fn test_file_backed_first_read_pins_pages_not_read_yet() {
+        asupersync::test_utils::run_test(|| async {
+            let _serial = super::fsqlite_core_test_serializer();
+            // The row is re-read before the write, or written blind. Only a
+            // blind write under a plain BEGIN may commit: replayed after the
+            // peer (bd-q4o7z), it changes nothing the transaction has seen.
+            for (begin, reread_before_write) in [
+                ("BEGIN CONCURRENT;", true),
+                ("BEGIN CONCURRENT;", false),
+                ("BEGIN;", true),
+                ("BEGIN;", false),
+            ] {
+                let case = format!("{begin} reread={reread_before_write}");
+                let dir = tempfile::tempdir().unwrap();
+                let db_path = dir.path().join("first_read_pins_snapshot.db");
+                let db = db_path.to_string_lossy().to_string();
+
+                let peer = Connection::open(&db).await.unwrap();
+                peer.execute(
+                    "CREATE TABLE accounts (\
+                         id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, payload TEXT NOT NULL\
+                     );",
+                )
+                .await
+                .unwrap();
+                let payload = "x".repeat(512);
+                for id in 0_i64..100 {
+                    peer.execute(&format!(
+                        "INSERT INTO accounts VALUES ({id}, 1000, '{payload}');"
+                    ))
+                    .await
+                    .unwrap();
+                }
+
+                let pinned = Connection::open(&db).await.unwrap();
+                pinned.execute("PRAGMA busy_timeout=5000;").await.unwrap();
+                pinned.execute(begin).await.unwrap();
+                let first = pinned
+                    .query_row("SELECT balance FROM accounts WHERE id = 1;")
+                    .await
+                    .unwrap();
+                assert_eq!(first.get(0), Some(&SqliteValue::Integer(1000)));
+
+                // Row 50 is on a leaf the pinned transaction has not read.
+                peer.execute("UPDATE accounts SET balance = 2000 WHERE id = 50;")
+                    .await
+                    .unwrap();
+
+                if reread_before_write {
+                    let seen = pinned
+                        .query_row("SELECT balance FROM accounts WHERE id = 50;")
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        seen.get(0),
+                        Some(&SqliteValue::Integer(1000)),
+                        "{case}: a pinned transaction must not see a later commit"
+                    );
+                }
+
+                let write = pinned
+                    .execute("UPDATE accounts SET balance = balance + 1 WHERE id = 50;")
+                    .await;
+                let outcome = match write {
+                    Ok(_) => pinned.execute("COMMIT;").await.map(|_| ()),
+                    Err(error) => Err(error),
+                };
+                let after = peer
+                    .query_row("SELECT balance FROM accounts WHERE id = 50;")
+                    .await
+                    .unwrap();
+                let balance = match outcome {
+                    Ok(()) => {
+                        assert!(
+                            begin == "BEGIN;" && !reread_before_write,
+                            "{case}: the stale write committed; row 50 is {after:?}"
+                        );
+                        2001
+                    }
+                    Err(error) => {
+                        assert!(error.is_transient(), "{case}: not a retryable conflict: {error}");
+                        2000
+                    }
+                };
+                assert_eq!(after.get(0), Some(&SqliteValue::Integer(balance)), "{case}");
+            }
         });
     }
 

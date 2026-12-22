@@ -1438,7 +1438,7 @@ fn canonicalize_placeholders_walk(
             MutAstTask::Select(sel) => {
                 if let Some(limit_clause) = &mut sel.limit {
                     let mut exprs: SmallVec<[&mut Expr; 2]> =
-                        limit_clause.expressions_in_sql_order_mut().into_iter().collect();
+                        limit_clause.expressions_in_sql_order_mut().collect();
                     while let Some(expr) = exprs.pop() {
                         stack.push(MutAstTask::Expr(expr));
                     }
@@ -1805,7 +1805,7 @@ fn bind_placeholders_walk(
             MutAstTask::Select(sel) => {
                 if let Some(limit_clause) = &mut sel.limit {
                     let mut exprs: SmallVec<[&mut Expr; 2]> =
-                        limit_clause.expressions_in_sql_order_mut().into_iter().collect();
+                        limit_clause.expressions_in_sql_order_mut().collect();
                     while let Some(expr) = exprs.pop() {
                         stack.push(MutAstTask::Expr(expr));
                     }
@@ -2280,20 +2280,20 @@ impl Connection {
                         having,
                         ..
                     } => {
-                        if let Some(h) = having {
-                            if !has_guarded_subquery_iter(h) {
-                                stack.push(ViewRewriteTask::Expr(h));
-                            }
+                        if let Some(h) = having
+                            && !has_guarded_subquery_iter(h)
+                        {
+                            stack.push(ViewRewriteTask::Expr(h));
                         }
                         for expr in group_by.iter_mut().rev() {
                             if !has_guarded_subquery_iter(expr) {
                                 stack.push(ViewRewriteTask::Expr(expr));
                             }
                         }
-                        if let Some(w) = where_clause {
-                            if !has_guarded_subquery_iter(w) {
-                                stack.push(ViewRewriteTask::Expr(w));
-                            }
+                        if let Some(w) = where_clause
+                            && !has_guarded_subquery_iter(w)
+                        {
+                            stack.push(ViewRewriteTask::Expr(w));
                         }
                         for column in columns.iter_mut().rev() {
                             if let ResultColumn::Expr { expr, .. } = column
@@ -3007,12 +3007,12 @@ pub(super) async fn rewrite_expr_bottom_up(
                 && let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) =
                     frame.end.as_mut()
             {
-                *e = Box::new(out_exprs.pop().expect("window end expr"));
+                **e = out_exprs.pop().expect("window end expr");
             }
             if shell.has_start_expr
                 && let FrameBound::Preceding(e) | FrameBound::Following(e) = &mut frame.start
             {
-                *e = Box::new(out_exprs.pop().expect("window start expr"));
+                **e = out_exprs.pop().expect("window start expr");
             }
         }
         for i in (0..shell.order_count).rev() {
@@ -3098,13 +3098,9 @@ pub(super) async fn rewrite_expr_bottom_up(
                         match set {
                             InSet::Subquery(sub) => {
                                 let vdbe_supported = in_subquery_supported_by_vdbe(&sub, conn);
-                                let is_correlated = if hints.proven_uncorrelated_fromless {
-                                    false
-                                } else if !select_contains_any_column_ref_iter(&sub) {
-                                    false
-                                } else {
-                                    rewrite_probe_is_correlated(conn, &sub)
-                                };
+                                let is_correlated = !hints.proven_uncorrelated_fromless
+                                    && select_contains_any_column_ref_iter(&sub)
+                                    && rewrite_probe_is_correlated(conn, &sub);
                                 let lhs_is_vector_subquery =
                                     matches!(inner.as_ref(), Expr::Subquery(_, _))
                                         && conn.in_lhs_column_count(&inner) > 1;
@@ -3233,13 +3229,9 @@ pub(super) async fn rewrite_expr_bottom_up(
                         not,
                         span,
                     } => {
-                        let is_correlated = if hints.proven_uncorrelated_fromless {
-                            false
-                        } else if !select_contains_any_column_ref_iter(&subquery) {
-                            false
-                        } else {
-                            rewrite_probe_is_correlated(conn, &subquery)
-                        };
+                        let is_correlated = !hints.proven_uncorrelated_fromless
+                            && select_contains_any_column_ref_iter(&subquery)
+                            && rewrite_probe_is_correlated(conn, &subquery);
                         let spares = !hints.proven_no_dml_state_fn
                             && conn.returning_fold_spares(&subquery);
                         if is_correlated || spares {
@@ -3286,13 +3278,9 @@ pub(super) async fn rewrite_expr_bottom_up(
                         }
                     }
                     Expr::Subquery(sub, span) => {
-                        let is_correlated = if hints.proven_uncorrelated_fromless {
-                            false
-                        } else if !select_contains_any_column_ref_iter(&sub) {
-                            false
-                        } else {
-                            rewrite_probe_is_correlated(conn, &sub)
-                        };
+                        let is_correlated = !hints.proven_uncorrelated_fromless
+                            && select_contains_any_column_ref_iter(&sub)
+                            && rewrite_probe_is_correlated(conn, &sub);
                         let spares =
                             !hints.proven_no_dml_state_fn && conn.returning_fold_spares(&sub);
                         if is_correlated || spares {
@@ -4449,14 +4437,16 @@ enum ExtColTask<'a> {
     PopCtx,
 }
 
+/// Tables in scope, and output names that count as local.
+type ExtColCtx = (Rc<Vec<String>>, Rc<HashSet<String>>);
+
 fn first_external_column_ref_walk<'a>(
     root: ExtColTask<'a>,
     initial_tables: Rc<Vec<String>>,
     initial_locals: Rc<HashSet<String>>,
 ) -> Option<&'a ColumnRef> {
     let empty_locals: Rc<HashSet<String>> = Rc::new(HashSet::new());
-    let mut ctx_stack: Vec<(Rc<Vec<String>>, Rc<HashSet<String>>)> =
-        vec![(initial_tables, initial_locals)];
+    let mut ctx_stack: Vec<ExtColCtx> = vec![(initial_tables, initial_locals)];
     let mut stack: Vec<ExtColTask<'a>> = vec![root];
 
     while let Some(task) = stack.pop() {
@@ -4793,8 +4783,8 @@ enum SubOuterTask<'a> {
     PopCtx,
 }
 
-fn substitute_outer_refs_walk<'a>(
-    root: SubOuterTask<'a>,
+fn substitute_outer_refs_walk(
+    root: SubOuterTask<'_>,
     lookup: &OuterReferenceLookup<'_>,
     initial_ctx: Rc<SubOuterCtx>,
 ) {
@@ -5303,6 +5293,7 @@ fn bind_trigger_columns_walk(root: TrigBindTask<'_>, frame: &TriggerFrame<'_>) {
                             shadowed,
                         });
                     }
+                    name_and_expand_trigger_result_columns(columns, frame, prefix_only, shadowed);
                     for col in columns.iter_mut().rev() {
                         if let ResultColumn::Expr { expr, .. } = col {
                             stack.push(TrigBindTask::Expr {

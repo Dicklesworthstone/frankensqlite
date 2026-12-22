@@ -100,6 +100,8 @@ struct PendingRelView {
     entry_cte_depth: usize,
 }
 
+// One value per pass, moved out at once; never stored in bulk.
+#[allow(clippy::large_enum_variant)]
 enum RelPassOutcome {
     Done,
     NeedView(PendingRelView),
@@ -115,7 +117,7 @@ struct RelViewFrame {
     max_descendant_depth: usize,
 }
 
-impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
+impl<'select> SelectRelationResolver<'_, 'select> {
     pub(super) fn validate_select_iter(&mut self, select: &'select SelectStatement) -> Result<()> {
         self.run_rel_with_view_trampoline(|_| vec![RelTask::Select(select)])
     }
@@ -909,7 +911,7 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
     }
 
     fn resolve_catalog_relation_step(
-        &mut self,
+        &self,
         name: &QualifiedName,
         local_cte_depth: usize,
         max_descendant_depth: &mut usize,
@@ -1036,7 +1038,7 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
     }
 
     fn resolve_local_catalog_relation_step(
-        &mut self,
+        &self,
         relation_name: &str,
         scope: PragmaSchemaScope,
         main_label: &str,
@@ -1172,6 +1174,8 @@ struct PendingMetaView {
     entry_cte_depth: usize,
 }
 
+// One value per pass, moved out at once; never stored in bulk.
+#[allow(clippy::large_enum_variant)]
 enum MetaPassOutcome {
     Done,
     NeedView(PendingMetaView),
@@ -1303,6 +1307,8 @@ struct PendingColValView {
     entry_cte_depth: usize,
 }
 
+// One value per pass, moved out at once; never stored in bulk.
+#[allow(clippy::large_enum_variant)]
 enum ColValPassOutcome {
     Done,
     NeedView(PendingColValView),
@@ -1316,7 +1322,7 @@ struct ColValViewFrame {
     max_descendant_depth: usize,
 }
 
-impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
+impl<'select> SelectColumnReferenceResolver<'_, 'select> {
     pub(super) fn validate_select_iter(&mut self, select: &'select SelectStatement) -> Result<()> {
         self.run_col_val_with_view_trampoline(|| {
             vec![ColValTask::Select {
@@ -1462,13 +1468,13 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         let saved_cte_scopes = self.cte_scopes.clone();
         let saved_active_ctes = self.metadata_active_ctes.clone();
         loop {
-            self.cte_scopes = saved_cte_scopes.clone();
-            self.metadata_active_ctes = saved_active_ctes.clone();
+            self.cte_scopes.clone_from(&saved_cte_scopes);
+            self.metadata_active_ctes.clone_from(&saved_active_ctes);
             let tasks = build_root_tasks();
             let mut dummy_desc = 0_usize;
             let outcome = self.run_meta_tasks_single_pass(tasks, &mut dummy_desc);
-            self.cte_scopes = saved_cte_scopes.clone();
-            self.metadata_active_ctes = saved_active_ctes.clone();
+            self.cte_scopes.clone_from(&saved_cte_scopes);
+            self.metadata_active_ctes.clone_from(&saved_active_ctes);
             match outcome? {
                 MetaPassOutcome::Done => return Ok(()),
                 MetaPassOutcome::NeedView(pending) => {
@@ -2016,17 +2022,17 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         let saved_active_ctes = self.active_ctes.clone();
         loop {
             self.outer_scopes.truncate(initial_outer_len);
-            self.cte_scopes = saved_cte_scopes.clone();
+            self.cte_scopes.clone_from(&saved_cte_scopes);
             self.named_window_scopes.truncate(initial_win_len);
-            self.active_ctes = saved_active_ctes.clone();
+            self.active_ctes.clone_from(&saved_active_ctes);
             self.deferred_function_error = None;
             let tasks = build_root_tasks();
             let mut dummy_desc = 0_usize;
             let outcome = self.run_col_val_tasks_single_pass(tasks, &mut dummy_desc);
             self.outer_scopes.truncate(initial_outer_len);
-            self.cte_scopes = saved_cte_scopes.clone();
+            self.cte_scopes.clone_from(&saved_cte_scopes);
             self.named_window_scopes.truncate(initial_win_len);
-            self.active_ctes = saved_active_ctes.clone();
+            self.active_ctes.clone_from(&saved_active_ctes);
             match outcome {
                 Ok(ColValPassOutcome::Done) => return Ok(()),
                 Ok(ColValPassOutcome::NeedView(pending)) => {
@@ -6540,8 +6546,10 @@ impl<'a> CteResultMetadataResolver<'a> {
                 SelectCore::Select { columns, from, .. } => {
                     // If `from` is present, resolve `from_lookup` (warming views/CTEs first).
                     let next_from_idx = if let Some(from_clause) = from {
-                        let effective_outer = next_outer_idx
-                            .map_or(from_lookup.or(outer_lookup), |idx| owned_lookups.get(idx));
+                        let effective_outer = next_outer_idx.map_or_else(
+                            || from_lookup.or(outer_lookup),
+                            |idx| owned_lookups.get(idx),
+                        );
                         // Only warm if no outer_lookup dependency.
                         if effective_outer.is_none() {
                             self.warm_cte_meta_with_trampoline(select_to_step);
@@ -6567,8 +6575,10 @@ impl<'a> CteResultMetadataResolver<'a> {
                             break expanded.columns.first().and_then(|c| c.affinity);
                         }
                         Some(ResultColumn::TableStar(table_name)) => {
-                            let effective_outer = next_outer_idx
-                                .map_or(from_lookup.or(outer_lookup), |idx| owned_lookups.get(idx));
+                            let effective_outer = next_outer_idx.map_or_else(
+                                || from_lookup.or(outer_lookup),
+                                |idx| owned_lookups.get(idx),
+                            );
                             let expanded = from
                                 .as_ref()
                                 .and_then(|fc| find_named_source(fc, table_name))
@@ -6592,7 +6602,9 @@ impl<'a> CteResultMetadataResolver<'a> {
         from_lookup: Option<&CteFromMetadataLookup>,
         outer_lookup: Option<&CteFromMetadataLookup>,
     ) -> u8 {
-        let mut stack: SmallVec<[(&'a Expr, Option<Option<TypeAffinity>>); 16]> = SmallVec::new();
+        // An expression, and its affinity when the caller already resolved it.
+        type PendingExpr<'e> = (&'e Expr, Option<Option<TypeAffinity>>);
+        let mut stack: SmallVec<[PendingExpr<'a>; 16]> = SmallVec::new();
         stack.push((root_expr, Some(root_affinity)));
         let mut acc: u8 = 0;
 

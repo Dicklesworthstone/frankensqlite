@@ -482,7 +482,7 @@ impl Connection {
                 &mut most,
             )?;
             if most <= MAX_FLATTENED_FROM_TERMS {
-                let mut limits = JoinTermLimits::new(self, None, &mut view_cache, most);
+                let mut limits = JoinTermLimits::new(self, None, &view_cache, most);
                 limits.eval_select(select, false)?;
                 most = limits.most;
             }
@@ -847,6 +847,8 @@ fn collect_unshadowed_catalog_refs(select: &SelectStatement) -> Vec<QualifiedNam
 
 /// Resolve a catalog reference on `conn` to either a local view `(view_key, view, next_owner)`
 /// or an attached schema name whose local views need warming.
+// One value per lookup, matched at once; never stored in bulk.
+#[allow(clippy::large_enum_variant)]
 enum ResolvedCatalogView {
     Local {
         view_key: String,

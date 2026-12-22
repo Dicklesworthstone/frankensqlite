@@ -1,8 +1,9 @@
-//! Live bridge connecting `fsqlite-core` statement execution to the real
-//! vectorized operators in `fsqlite-vdbe` (`vectorized_hash_join`,
-//! `vectorized_agg`, `vectorized_sort`), with inspectable execution-route
+//! Live bridge from statement execution to the vectorized operators (#551).
+//!
+//! It connects `fsqlite-core` to `vectorized_hash_join`, `vectorized_agg` and
+//! `vectorized_sort` in `fsqlite-vdbe`, with inspectable execution-route
 //! reporting, explicit fallback reasons, cancellation checks, bounded-memory
-//! spill, and memory-exhaustion handling (#551).
+//! spill, and memory-exhaustion handling.
 
 #![forbid(unsafe_code)]
 
@@ -113,9 +114,10 @@ thread_local! {
     static ACTIVE_ROUTE_STACK: RefCell<Vec<ActiveRouteFrame>> = const { RefCell::new(Vec::new()) };
 }
 
-/// RAII scope tracking execution-route telemetry across a single top-level or
-/// nested SQL statement. Nested scopes merge their operator, planner, timing,
-/// spill, and peak-memory evidence into their parent upon drop.
+/// RAII scope tracking execution-route telemetry across one SQL statement.
+///
+/// Nested scopes merge their operator, planner, timing, spill, and peak-memory
+/// evidence into their parent upon drop.
 pub struct ExecutionRouteScope {
     active: bool,
 }
@@ -207,10 +209,16 @@ fn pop_and_merge_route_frame() -> ExecutionRouteReport {
             if parent.report.physical_operator == "unclassified"
                 && frame.report.physical_operator != "unclassified"
             {
-                parent.report.physical_operator = frame.report.physical_operator.clone();
+                parent
+                    .report
+                    .physical_operator
+                    .clone_from(&frame.report.physical_operator);
             }
             if parent.report.fallback_reason.is_none() && frame.report.fallback_reason.is_some() {
-                parent.report.fallback_reason = frame.report.fallback_reason.clone();
+                parent
+                    .report
+                    .fallback_reason
+                    .clone_from(&frame.report.fallback_reason);
             }
         }
         frame.report
@@ -260,7 +268,7 @@ pub fn record_physical_operator(op: &str) {
                 || frame.report.physical_operator == "vdbe_table_program"
                 || op.starts_with("vectorized_")
             {
-                frame.report.physical_operator = op.to_owned();
+                op.clone_into(&mut frame.report.physical_operator);
             }
         }
     });
@@ -304,7 +312,7 @@ pub fn record_route_fallback(operator_label: &str, reason: &str) {
     ACTIVE_ROUTE_STACK.with(|stack| {
         if let Some(frame) = stack.borrow_mut().last_mut() {
             if frame.report.physical_operator == "unclassified" {
-                frame.report.physical_operator = operator_label.to_owned();
+                operator_label.clone_into(&mut frame.report.physical_operator);
             }
             if frame.report.fallback_reason.is_none() {
                 frame.report.fallback_reason = Some(reason.to_owned());
@@ -405,8 +413,7 @@ fn infer_row_struct_column_types(
 }
 
 fn estimate_row_bytes(values: &[SqliteValue]) -> usize {
-    let mut bytes = std::mem::size_of::<Vec<SqliteValue>>()
-        + values.len() * std::mem::size_of::<SqliteValue>();
+    let mut bytes = std::mem::size_of::<Vec<SqliteValue>>() + std::mem::size_of_val(values);
     for val in values {
         match val {
             SqliteValue::Text(s) => bytes += s.len(),
@@ -635,10 +642,11 @@ fn check_cancelled(cx: Option<&Cx>) -> Result<()> {
 
 // ── 1. Vectorized Hash Join Bridge ─────────────────────────────────────────
 
-/// Execute an eligible binary equi-join (`INNER` or `LEFT`) through the real
-/// `fsqlite_vdbe::vectorized_hash_join::{hash_join_build, HashJoinProbe}`
-/// operator, with cancellation, memory-limit enforcement, and optional
-/// hash-partitioned temp-file spill.
+/// Execute an eligible binary equi-join (`INNER` or `LEFT`) vectorized.
+///
+/// Runs `fsqlite_vdbe::vectorized_hash_join::{hash_join_build, HashJoinProbe}`
+/// with cancellation, memory-limit enforcement, and optional hash-partitioned
+/// temp-file spill.
 #[allow(clippy::too_many_arguments)]
 pub fn try_vectorized_hash_join(
     cx: Option<&Cx>,
@@ -773,29 +781,11 @@ pub fn try_vectorized_hash_join(
         }
     }
 
-    // If build side exceeds MAX_SINGLE_BATCH_ROWS, partition into chunks transparently.
+    // Spilling only to split an oversized build side is far slower than the
+    // scalar join.
     if right.len() > MAX_SINGLE_BATCH_ROWS {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            return execute_spilled_vectorized_hash_join(
-                cx,
-                left,
-                right,
-                left_width,
-                right_width,
-                &left_types,
-                &right_types,
-                join_type,
-                &probe_keys,
-                &build_keys,
-                working_bytes / 4,
-            );
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            record_route_fallback("scalar_hash_join", "build_side_exceeds_batch_limit");
-            return Ok(VectorizedOutcome::Fallback("build_side_exceeds_batch_limit"));
-        }
+        record_route_fallback("scalar_hash_join", "build_side_exceeds_batch_limit");
+        return Ok(VectorizedOutcome::Fallback("build_side_exceeds_batch_limit"));
     }
 
     let (rows, conv_ns, exec_ns) = run_in_memory_vectorized_hash_join(
@@ -1051,6 +1041,11 @@ fn execute_spilled_vectorized_hash_join(
         while let Some(r) = read_spilled_row(&mut right_reader)? {
             p_right.push(r);
         }
+        // One key's rows all share a partition, however many partitions there are.
+        if p_right.len() > MAX_SINGLE_BATCH_ROWS {
+            record_route_fallback("scalar_hash_join", "partition_exceeds_batch_limit");
+            return Ok(VectorizedOutcome::Fallback("partition_exceeds_batch_limit"));
+        }
         let p_bytes = (estimate_rows_bytes(&p_left) + estimate_rows_bytes(&p_right)) as u64;
         peak_partition_bytes = peak_partition_bytes.max(p_bytes);
 
@@ -1085,8 +1080,9 @@ fn execute_spilled_vectorized_hash_join(
 
 // ── 2. Vectorized Sort Bridge (With External Merge-Sort Spill) ─────────────
 
-/// Execute an eligible binary-collated `ORDER BY` sort through the real
-/// `fsqlite_vdbe::vectorized_sort::sort_batch` operator, with cancellation,
+/// Execute an eligible binary-collated `ORDER BY` sort vectorized.
+///
+/// Runs `fsqlite_vdbe::vectorized_sort::sort_batch` with cancellation,
 /// memory-limit enforcement, and optional bounded-memory external merge-sort
 /// spill.
 pub fn try_vectorized_sort_rows(
@@ -1148,38 +1144,32 @@ pub fn try_vectorized_sort_rows(
         .collect();
 
     let total_bytes = estimate_row_structs_bytes(rows);
-    let needs_spill = (policy.operator_memory_limit_bytes > 0
-        && total_bytes > policy.operator_memory_limit_bytes)
-        || rows.len() > MAX_SINGLE_BATCH_ROWS;
-
-    if needs_spill {
-        if policy.operator_memory_limit_bytes > 0
-            && total_bytes > policy.operator_memory_limit_bytes
-            && !policy.operator_spill_enabled
-        {
+    if policy.operator_memory_limit_bytes > 0 && total_bytes > policy.operator_memory_limit_bytes {
+        if !policy.operator_spill_enabled {
             return Err(FrankenError::OutOfMemory);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let run_budget = if policy.operator_memory_limit_bytes > 0 {
-                policy.operator_memory_limit_bytes
-            } else {
-                total_bytes / 2
-            };
             return execute_spilled_vectorized_sort(
-                cx, rows, width, &col_types, &sort_keys, resolved, run_budget,
+                cx,
+                rows,
+                width,
+                &col_types,
+                &sort_keys,
+                resolved,
+                policy.operator_memory_limit_bytes,
             );
         }
         #[cfg(target_arch = "wasm32")]
         {
-            if policy.operator_memory_limit_bytes > 0
-                && total_bytes > policy.operator_memory_limit_bytes
-            {
-                return Err(FrankenError::OutOfMemory);
-            }
-            record_route_fallback("scalar_sort", "rows_exceed_batch_limit");
-            return Ok(VectorizedOutcome::Fallback("rows_exceed_batch_limit"));
+            return Err(FrankenError::OutOfMemory);
         }
+    }
+    // Spilling only to split an oversized batch is far slower than the scalar
+    // sort.
+    if rows.len() > MAX_SINGLE_BATCH_ROWS {
+        record_route_fallback("scalar_sort", "rows_exceed_batch_limit");
+        return Ok(VectorizedOutcome::Fallback("rows_exceed_batch_limit"));
     }
 
     let c0 = Instant::now();
@@ -1230,7 +1220,6 @@ fn compare_binary_sqlite_values(a: &SqliteValue, b: &SqliteValue) -> Ordering {
         return ra.cmp(&rb);
     }
     match (a, b) {
-        (SqliteValue::Null, SqliteValue::Null) => Ordering::Equal,
         (SqliteValue::Integer(x), SqliteValue::Integer(y)) => x.cmp(y),
         (SqliteValue::Float(x), SqliteValue::Float(y)) => {
             let xn = if *x == 0.0 { 0.0 } else { *x };
@@ -1429,8 +1418,9 @@ pub enum VectorizedAggOutput {
     },
 }
 
-/// Execute an eligible `GROUP BY` / aggregate query through the real
-/// `fsqlite_vdbe::vectorized_agg::aggregate_batch_hash` operator, with
+/// Execute an eligible `GROUP BY` / aggregate query vectorized.
+///
+/// Runs `fsqlite_vdbe::vectorized_agg::aggregate_batch_hash` with
 /// cancellation, integer-overflow parity, memory-limit enforcement, and
 /// optional hash-partitioned temp-file spill.
 pub fn try_vectorized_hash_aggregate(
@@ -1598,9 +1588,7 @@ pub fn try_vectorized_hash_aggregate(
     let e0 = Instant::now();
     let agg_batch = match aggregate_batch_hash(&batch, &group_batch_cols, &agg_specs) {
         Ok(b) => b,
-        Err(msg) if msg == "integer overflow" => {
-            return Err(FrankenError::Internal("integer overflow".to_owned()));
-        }
+        Err(msg) if msg == "integer overflow" => return Err(FrankenError::IntegerOverflow),
         Err(msg) => {
             return Err(FrankenError::Internal(format!(
                 "vectorized aggregate_batch_hash: {msg}"
@@ -1699,6 +1687,11 @@ fn execute_spilled_vectorized_hash_aggregate(
         if p_rows.is_empty() {
             continue;
         }
+        // One key's rows all share a partition, however many partitions there are.
+        if p_rows.len() > MAX_SINGLE_BATCH_ROWS {
+            record_route_fallback("scalar_aggregate", "partition_exceeds_batch_limit");
+            return Ok(VectorizedOutcome::Fallback("partition_exceeds_batch_limit"));
+        }
         peak_part_bytes = peak_part_bytes.max(estimate_rows_bytes(&p_rows) as u64);
 
         let c1 = Instant::now();
@@ -1710,9 +1703,7 @@ fn execute_spilled_vectorized_hash_aggregate(
         let e0 = Instant::now();
         let agg_batch = match aggregate_batch_hash(&batch, group_batch_cols, agg_specs) {
             Ok(b) => b,
-            Err(msg) if msg == "integer overflow" => {
-                return Err(FrankenError::Internal("integer overflow".to_owned()));
-            }
+            Err(msg) if msg == "integer overflow" => return Err(FrankenError::IntegerOverflow),
             Err(msg) => {
                 return Err(FrankenError::Internal(format!(
                     "vectorized spill aggregate_batch_hash: {msg}"

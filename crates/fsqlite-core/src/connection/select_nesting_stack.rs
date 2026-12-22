@@ -56,19 +56,6 @@ pub(super) const SHALLOW_SELECT_NESTING: usize = 16;
 /// whose frames are larger.
 pub(super) const STACK_PER_NESTED_SELECT_BYTES: usize = 8 * 1024;
 
-/// The red zone and segment size to poll `select` with: `(base_red_zone,
-/// base_segment)` unless it nests more than [`SHALLOW_SELECT_NESTING`]
-/// SELECTs. Then the red zone grows by [`STACK_PER_NESTED_SELECT_BYTES`] per
-/// level, and the segment holds that red zone plus `base_segment`, so a
-/// level that moves to a new segment always finds its red zone there.
-pub(super) fn select_stack_reserve(
-    select: &SelectStatement,
-    base_red_zone: usize,
-    base_segment: usize,
-) -> (usize, usize) {
-    reserve_for_depth(select_nesting_depth(select), base_red_zone, base_segment)
-}
-
 /// The sized reserve for `statement`, of any kind, when it nests more than
 /// [`SHALLOW_SELECT_NESTING`] SELECTs, counting the bodies of the stored
 /// views it reads (`views`, see [`statement_nesting_depth`]). `None` for a

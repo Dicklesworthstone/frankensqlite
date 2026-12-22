@@ -26,12 +26,14 @@ use fsqlite_ast::{RaiseAction, TypeName};
 /// Either a borrowed AST node (at outer depth 0, preserving exact pointer keys
 /// for `in_subquery_memo` and `precomputed_in_sets`) or an owned AST node moved
 /// out of a nested expression-only `SelectStatement` with zero cloning.
+/// Boxing `Owned` would add an allocation per evaluated node.
+#[allow(clippy::large_enum_variant)]
 enum ExprNode<'a> {
     Borrowed(&'a Expr),
     Owned(Expr),
 }
 
-impl<'a> ExprNode<'a> {
+impl ExprNode<'_> {
     fn as_expr(&self) -> &Expr {
         match self {
             Self::Borrowed(expr) => expr,
@@ -528,10 +530,10 @@ enum EvalCont<'a> {
 }
 
 /// Collects a same-operator `AND`/`OR` binary chain without cloning owned nodes.
-fn collect_same_binary_op_nodes<'a>(
-    node: ExprNode<'a>,
+fn collect_same_binary_op_nodes(
+    node: ExprNode<'_>,
     target_op: BinaryOp,
-) -> VecDeque<ExprNode<'a>> {
+) -> VecDeque<ExprNode<'_>> {
     let mut work = vec![node];
     let mut out = VecDeque::new();
     while let Some(current) = work.pop() {
@@ -555,11 +557,12 @@ fn collect_same_binary_op_nodes<'a>(
 }
 
 /// Splits a same-op `BinaryOp` node into its `(left, right)` children without
-/// cloning when owned.
-fn split_same_binary_op<'a>(
-    node: ExprNode<'a>,
+/// cloning when owned. `Err` hands any other node back unchanged.
+#[allow(clippy::result_large_err)]
+fn split_same_binary_op(
+    node: ExprNode<'_>,
     target_op: BinaryOp,
-) -> std::result::Result<(ExprNode<'a>, ExprNode<'a>), ExprNode<'a>> {
+) -> std::result::Result<(ExprNode<'_>, ExprNode<'_>), ExprNode<'_>> {
     match node {
         ExprNode::Borrowed(Expr::BinaryOp {
             left, op, right, ..

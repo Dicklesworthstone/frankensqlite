@@ -600,8 +600,14 @@ fn build_agg_result_column(
     agg_idx: usize,
     num_groups: usize,
 ) -> Result<Column, String> {
-    let needs_float = matches!(spec.op, AggregateOp::Avg | AggregateOp::Total)
-        || all_accumulators.iter().any(|accs| accs[agg_idx].is_float);
+    let needs_float = match spec.op {
+        // A count is an integer whatever it counts.
+        AggregateOp::Count | AggregateOp::CountStar => false,
+        AggregateOp::Avg | AggregateOp::Total => true,
+        AggregateOp::Sum | AggregateOp::Min | AggregateOp::Max => {
+            all_accumulators.iter().any(|accs| accs[agg_idx].is_float)
+        }
+    };
 
     if needs_float {
         build_float_agg_column(spec, all_accumulators, agg_idx, num_groups)

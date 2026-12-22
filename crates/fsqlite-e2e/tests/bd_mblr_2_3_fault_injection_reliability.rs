@@ -266,6 +266,14 @@ impl<V: Vfs> Vfs for TargetedFaultVfs<V> {
     fn is_memory(&self) -> bool {
         self.inner.is_memory()
     }
+
+    fn uses_host_filesystem(&self) -> bool {
+        self.inner.uses_host_filesystem()
+    }
+
+    fn supports_native_wal_shm(&self) -> bool {
+        self.inner.supports_native_wal_shm()
+    }
 }
 
 impl<F: VfsFile> VfsFile for TargetedFaultFile<F> {
@@ -1123,6 +1131,14 @@ impl<V: Vfs> Vfs for VacuumFaultVfs<V> {
 
     fn is_memory(&self) -> bool {
         self.inner.is_memory()
+    }
+
+    fn uses_host_filesystem(&self) -> bool {
+        self.inner.uses_host_filesystem()
+    }
+
+    fn supports_native_wal_shm(&self) -> bool {
+        self.inner.supports_native_wal_shm()
     }
 }
 
