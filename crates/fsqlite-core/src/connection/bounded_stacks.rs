@@ -3447,7 +3447,8 @@ async fn rewrite_bottom_up(
             shell: SelectStatement,
             col_slots: Vec<usize>,
             has_where: bool,
-            group_by_count: usize,
+            /// Whether each GROUP BY term was an ordinal before its rewrite.
+            group_by_ordinals: Vec<bool>,
             has_having: bool,
             window_shells: Vec<WindowShell>,
             join_on_slots: Vec<usize>,
@@ -4078,7 +4079,7 @@ async fn rewrite_bottom_up(
                 // fold bottom-up before `probe` executes at depth 1.
                 let mut col_slots = Vec::new();
                 let mut has_where = false;
-                let mut group_by_count = 0_usize;
+                let mut group_by_ordinals = Vec::new();
                 let mut has_having = false;
                 let mut window_shells = Vec::new();
                 let mut join_on_slots = Vec::new();
@@ -4154,7 +4155,11 @@ async fn rewrite_bottom_up(
                             ));
                         }
                     }
-                    group_by_count = group_by.len();
+                    group_by_ordinals.extend(
+                        group_by
+                            .iter()
+                            .map(|expr| connection_order_by_integer_ordinal(expr).is_some()),
+                    );
                     for expr in group_by.iter_mut().rev() {
                         child_tasks.push(Task::EvalExpr(
                             std::mem::replace(expr, dummy_null_expr()),
@@ -4189,7 +4194,7 @@ async fn rewrite_bottom_up(
                     shell: probe,
                     col_slots,
                     has_where,
-                    group_by_count,
+                    group_by_ordinals,
                     has_having,
                     window_shells,
                     join_on_slots,
@@ -4202,7 +4207,7 @@ async fn rewrite_bottom_up(
                 mut shell,
                 col_slots,
                 has_where,
-                group_by_count,
+                group_by_ordinals,
                 has_having,
                 window_shells,
                 join_on_slots,
@@ -4244,8 +4249,9 @@ async fn rewrite_bottom_up(
                     if has_having {
                         *having = Some(Box::new(out_exprs.pop().expect("probe having")));
                     }
-                    for i in (0..group_by_count).rev() {
-                        group_by[i] = out_exprs.pop().expect("probe group_by");
+                    for (expr, was_ordinal) in group_by.iter_mut().zip(group_by_ordinals).rev() {
+                        *expr = out_exprs.pop().expect("probe group_by");
+                        keep_substituted_term_constant(expr, was_ordinal);
                     }
                     if has_where {
                         *where_clause = Some(Box::new(out_exprs.pop().expect("probe where")));

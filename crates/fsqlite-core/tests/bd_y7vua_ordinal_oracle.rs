@@ -317,6 +317,34 @@ const PARAMETER_CASES: &[Case] = &[
         &[1],
         "2|'z';2|'y';1|'x'",
     ),
+    // Nor is a subquery, whose value is folded in before the term is read.
+    rows("SELECT count(*) FROM t GROUP BY (SELECT 1)", "3"),
+    rows(
+        "SELECT a, count(*) FROM t GROUP BY (SELECT 1), a",
+        "1|1;2|2",
+    ),
+    rows("SELECT (SELECT count(*) FROM t GROUP BY (SELECT 1))", "3"),
+    ordered(
+        "SELECT b, a FROM t ORDER BY (SELECT 2), b DESC",
+        "'z'|2;'y'|2;'x'|1",
+    ),
+    ordered(
+        "SELECT b FROM t ORDER BY +(SELECT 9) COLLATE nocase, b DESC",
+        "'z';'y';'x'",
+    ),
+    ordered(
+        "SELECT b FROM t WHERE a IN (SELECT count(*) FROM t GROUP BY (SELECT 1), a) ORDER BY b",
+        "'x';'y';'z'",
+    ),
+    ordered(
+        "SELECT a FROM t UNION SELECT 5 ORDER BY (SELECT 1)",
+        "ERR 1st ORDER BY term does not match any column in the result set",
+    ),
+    // A LIMIT and an OFFSET read from subqueries.
+    ordered(
+        "SELECT b FROM t ORDER BY b DESC LIMIT (SELECT 2) OFFSET (SELECT 1)",
+        "'y';'x'",
+    ),
 ];
 
 /// TEXT by its exact bytes: quoted when UTF-8, else the byte list.

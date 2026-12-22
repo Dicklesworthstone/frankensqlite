@@ -168105,7 +168105,7 @@ async fn rewrite_in_select_core(
             }
         }
         for expr in group_by.iter_mut() {
-            rewrite_in_sort_term(expr, conn, rewrite_in, params).await?;
+            rewrite_in_term(expr, conn, rewrite_in, params).await?;
         }
         if let Some(hv) = having.as_mut() {
             // bd-815xj: a HAVING over a scan (FROM present) is planner
@@ -179134,27 +179134,23 @@ async fn rewrite_in_ordering_terms(
     params: Option<&[SqliteValue]>,
 ) -> Result<()> {
     for term in order_by {
-        rewrite_in_sort_term(&mut term.expr, conn, rewrite_in_subqueries, params).await?;
+        rewrite_in_term(&mut term.expr, conn, rewrite_in_subqueries, params).await?;
     }
     Ok(())
 }
 
-/// Fold the subqueries of one ORDER BY or GROUP BY term. An integer written
-/// there names a result column, but a subquery whose value is an integer is
-/// only a constant. Fold it to a number that names no column (bd-y7vua).
-async fn rewrite_in_sort_term(
-    expr: &mut Expr,
+/// [`rewrite_in_expr`] on an ORDER BY or GROUP BY term. The value a subquery is
+/// replaced by stays a constant: `ORDER BY (SELECT 2)` does not sort by the
+/// second column (stock reads ordinals from the statement as written).
+async fn rewrite_in_term(
+    term: &mut Expr,
     conn: &Connection,
     rewrite_in_subqueries: bool,
     params: Option<&[SqliteValue]>,
 ) -> Result<()> {
-    let names_column = connection_order_by_integer_ordinal(expr).is_some();
-    rewrite_in_expr(expr, conn, rewrite_in_subqueries, params).await?;
-    if !names_column && let Some(value) = connection_order_by_integer_ordinal(expr) {
-        #[allow(clippy::cast_precision_loss)]
-        let constant = value as f64;
-        *expr = Expr::Literal(Literal::Float(constant), expr.span());
-    }
+    let was_ordinal = connection_order_by_integer_ordinal(term).is_some();
+    rewrite_in_expr(term, conn, rewrite_in_subqueries, params).await?;
+    keep_substituted_term_constant(term, was_ordinal);
     Ok(())
 }
 
@@ -214565,11 +214561,11 @@ fn bind_placeholders_in_select_statement(
 }
 
 /// SQLite resolves ORDER BY and GROUP BY ordinals from the original syntax, so
-/// substituting a bound parameter or a trigger's NEW / OLD value into a term
-/// must not turn it into an ordinal, including through unary signs or COLLATE
-/// wrappers: such a term becomes `0 + <term>`, the same constant. A term that
-/// was an ordinal (`was_ordinal`) stays unchanged so zero, negative and
-/// out-of-range ones still receive their normal errors.
+/// substituting a bound parameter, a trigger's NEW / OLD value or a folded
+/// subquery's into a term must not turn it into an ordinal, including through
+/// unary signs or COLLATE wrappers: such a term becomes `0 + <term>`, the same
+/// constant. A term that was an ordinal (`was_ordinal`) stays unchanged so
+/// zero, negative and out-of-range ones still receive their normal errors.
 fn keep_substituted_term_constant(expr: &mut Expr, was_ordinal: bool) {
     if !was_ordinal && connection_order_by_integer_ordinal(expr).is_some() {
         let span = expr.span();
