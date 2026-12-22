@@ -427,7 +427,7 @@ pub struct ColumnInfo {
     /// Column name.
     pub name: String,
     /// Type affinity character: 'D'/'d' (integer), 'E'/'e' (real), 'B' (text),
-    /// 'C' (numeric), 'A' or other (blob/none).
+    /// 'C' (numeric), 'A' or other (blob), or [`Self::NO_AFFINITY`].
     pub affinity: char,
     /// True if this column is the INTEGER PRIMARY KEY (rowid alias).
     /// Column reads for IPK columns must emit `Rowid` instead of `Column`
@@ -459,6 +459,19 @@ pub struct ColumnInfo {
 }
 
 impl ColumnInfo {
+    /// The affinity of a computed column of a materialized view, CTE or
+    /// subquery (SQLite's `SQLITE_AFF_NONE`). It converts no stored value, like
+    /// the BLOB affinity of a typeless column. In a comparison the other
+    /// operand's TEXT affinity applies to it, which BLOB affinity prevents
+    /// (bd-noaff).
+    pub const NO_AFFINITY: char = '@';
+
+    /// Whether the column brings an affinity of its own to a comparison.
+    #[must_use]
+    pub fn has_affinity(&self) -> bool {
+        self.is_ipk || self.affinity != Self::NO_AFFINITY
+    }
+
     /// Create a basic `ColumnInfo` without type/notnull/default metadata.
     #[must_use]
     pub fn basic(name: impl Into<String>, affinity: char, is_ipk: bool) -> Self {
@@ -16216,7 +16229,8 @@ fn index_key_affinity(affinity: char) -> char {
 enum JoinLookupProbe {
     /// Seek with the raw probe value.
     Raw,
-    /// Apply this affinity (the index key's, NUMERIC) to the probe, then seek.
+    /// Apply this affinity (the index key's, NUMERIC or TEXT) to the probe,
+    /// then seek.
     Coerce(char),
     /// Seek with the raw probe, then, when the probe is a number, also match
     /// the index's TEXT keys that equal it under NUMERIC affinity.
@@ -16234,6 +16248,8 @@ enum JoinLookupProbe {
 ///   numeric ones): raw values compare.
 /// - Numeric comparison affinity needs a numeric index column, and the probe
 ///   gets NUMERIC affinity (SQLite's index affinity for INTEGER and REAL).
+/// - TEXT comparison affinity: the probe is a column without affinity, which
+///   gets TEXT affinity (bd-noaff).
 /// - A numeric probe into a TEXT index cannot be served (a raw probe never
 ///   matches text keys); the general join compares those pairs.
 /// - A numeric probe into a typeless index seeks with the raw probe, which
@@ -16276,6 +16292,7 @@ fn join_lookup_column_pair_probe(
             Some(JoinLookupProbe::Coerce('C'))
         }
         b'C' if lookup_affinity == b'A' => Some(JoinLookupProbe::RawThenNumericText),
+        b'B' if lookup_affinity == b'B' => Some(JoinLookupProbe::Coerce('B')),
         _ => None,
     }
 }
@@ -22592,6 +22609,7 @@ fn codegen_select_minmax_rowid_seek(
     b: &mut ProgramBuilder,
     cursor: i32,
     table: &TableSchema,
+    schema: &[TableSchema],
     agg_columns: &[AggColumn],
     seek_end: RowidSeekEnd,
     out_regs: i32,
@@ -22646,7 +22664,7 @@ fn codegen_select_minmax_rowid_seek(
 
     // Apply any scalar wrapper (e.g. COALESCE(..., 0)) exactly as the slow path.
     if let Some(wrapper) = &agg.wrapper_expr {
-        emit_agg_wrapper(b, wrapper, out_regs);
+        emit_agg_wrapper(b, wrapper, out_regs, cursor, schema);
     }
 
     b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
@@ -22670,6 +22688,7 @@ fn codegen_select_minmax_rowid_seek(
 fn codegen_select_minmax_index_seek(
     b: &mut ProgramBuilder,
     idx_cursor: i32,
+    schema: &[TableSchema],
     agg_columns: &[AggColumn],
     seek: &MinMaxIndexSeek,
     out_regs: i32,
@@ -22746,7 +22765,7 @@ fn codegen_select_minmax_index_seek(
         b.emit_op(Opcode::Copy, accum_reg, out_regs, 0, P4::None, 0);
     }
     if let Some(wrapper) = &agg.wrapper_expr {
-        emit_agg_wrapper(b, wrapper, out_regs);
+        emit_agg_wrapper(b, wrapper, out_regs, idx_cursor, schema);
     }
     b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
 
@@ -24157,6 +24176,7 @@ fn codegen_select_minmax_pair_seek(
 fn codegen_select_minmax_range_seek(
     b: &mut ProgramBuilder,
     idx_cursor: i32,
+    schema: &[TableSchema],
     agg_columns: &[AggColumn],
     seek: &MinMaxRangeSeek,
     out_regs: i32,
@@ -24218,7 +24238,7 @@ fn codegen_select_minmax_range_seek(
         b.emit_op(Opcode::Copy, accum_reg, out_regs, 0, P4::None, 0);
     }
     if let Some(wrapper) = &agg.wrapper_expr {
-        emit_agg_wrapper(b, wrapper, out_regs);
+        emit_agg_wrapper(b, wrapper, out_regs, idx_cursor, schema);
     }
     b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
 
@@ -24240,6 +24260,7 @@ fn codegen_select_minmax_rowid_range_seek(
     b: &mut ProgramBuilder,
     cursor: i32,
     table: &TableSchema,
+    schema: &[TableSchema],
     agg_columns: &[AggColumn],
     seek_op: Opcode,
     bound: i64,
@@ -24291,7 +24312,7 @@ fn codegen_select_minmax_rowid_range_seek(
         b.emit_op(Opcode::Copy, accum_reg, out_regs, 0, P4::None, 0);
     }
     if let Some(wrapper) = &agg.wrapper_expr {
-        emit_agg_wrapper(b, wrapper, out_regs);
+        emit_agg_wrapper(b, wrapper, out_regs, cursor, schema);
     }
     b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
 
@@ -24319,6 +24340,7 @@ fn codegen_select_minmax_rowid_range_seek(
 fn codegen_select_minmax_prefix_seek(
     b: &mut ProgramBuilder,
     idx_cursor: i32,
+    schema: &[TableSchema],
     agg_columns: &[AggColumn],
     seek: &MinMaxPrefixSeek,
     out_regs: i32,
@@ -24462,7 +24484,7 @@ fn codegen_select_minmax_prefix_seek(
         b.emit_op(Opcode::Copy, accum_reg, out_regs, 0, P4::None, 0);
     }
     if let Some(wrapper) = &agg.wrapper_expr {
-        emit_agg_wrapper(b, wrapper, out_regs);
+        emit_agg_wrapper(b, wrapper, out_regs, idx_cursor, schema);
     }
     b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
 
@@ -30491,6 +30513,7 @@ fn codegen_select_aggregate(
             b,
             cursor,
             table,
+            schema,
             &agg_columns,
             seek,
             out_regs,
@@ -30518,6 +30541,7 @@ fn codegen_select_aggregate(
         return codegen_select_minmax_index_seek(
             b,
             cursor,
+            schema,
             &agg_columns,
             &seek,
             out_regs,
@@ -30582,6 +30606,7 @@ fn codegen_select_aggregate(
         return codegen_select_minmax_prefix_seek(
             b,
             cursor,
+            schema,
             &agg_columns,
             &seek,
             out_regs,
@@ -30602,6 +30627,7 @@ fn codegen_select_aggregate(
         return codegen_select_minmax_range_seek(
             b,
             cursor,
+            schema,
             &agg_columns,
             &seek,
             out_regs,
@@ -30623,6 +30649,7 @@ fn codegen_select_aggregate(
             b,
             cursor,
             table,
+            schema,
             &agg_columns,
             seek_op,
             bound,
@@ -32792,7 +32819,7 @@ fn codegen_select_aggregate(
                 let result_reg = out_regs + out_col_index;
                 if agg.multi_agg_indices.is_empty() {
                     // Single-aggregate wrapper (existing path).
-                    emit_agg_wrapper(b, wrapper, result_reg);
+                    emit_agg_wrapper(b, wrapper, result_reg, cursor, schema);
                 } else {
                     // Multi-aggregate wrapper: build fake table with columns
                     // for each referenced accumulator.
@@ -32802,6 +32829,8 @@ fn codegen_select_aggregate(
                         result_reg,
                         accum_base,
                         &agg.multi_agg_indices,
+                        cursor,
+                        Some(schema),
                     );
                 }
             }
@@ -33082,13 +33111,37 @@ fn parse_aggregate_columns(
 ///
 /// Handles COALESCE/IFNULL patterns: if the aggregate result in `result_reg`
 /// is NULL, substitute the first non-NULL fallback literal.
-fn emit_agg_wrapper(b: &mut ProgramBuilder, wrapper: &Expr, result_reg: i32) {
-    let fake_table = TableSchema {
-        name: "".to_owned(),
-        root_page: 0,
-        columns: vec![ColumnInfo {
-            name: "__agg_result__".to_owned(),
-            affinity: 'A',
+fn emit_agg_wrapper(
+    b: &mut ProgramBuilder,
+    wrapper: &Expr,
+    result_reg: i32,
+    cursor: i32,
+    schema: &[TableSchema],
+) {
+    let names = vec!["__agg_result__".to_owned()];
+    emit_agg_placeholder_expr(b, wrapper, result_reg, names, result_reg, cursor, Some(schema));
+}
+
+/// Evaluate an expression over finished aggregates, whose values it reads as
+/// columns: the column `names[i]` is register `values + i`.
+///
+/// `schema` lets the expression hold a subquery over tables
+/// (`count(*) IN (SELECT ...)`), which scans on cursors numbered from
+/// `cursor`, that of the aggregate's own scan.
+fn emit_agg_placeholder_expr(
+    b: &mut ProgramBuilder,
+    expr: &Expr,
+    result_reg: i32,
+    names: Vec<String>,
+    values: i32,
+    cursor: i32,
+    schema: Option<&[TableSchema]>,
+) {
+    let columns = names
+        .into_iter()
+        .map(|name| ColumnInfo {
+            name,
+            affinity: ColumnInfo::NO_AFFINITY,
             is_ipk: false,
             type_name: Some("ANY".to_owned()),
             notnull: false,
@@ -33099,7 +33152,12 @@ fn emit_agg_wrapper(b: &mut ProgramBuilder, wrapper: &Expr, result_reg: i32) {
             generated_stored: None,
             collation: None,
             conflict_action: None,
-        }],
+        })
+        .collect();
+    let placeholders = TableSchema {
+        name: String::new(),
+        root_page: 0,
+        columns,
         indexes: vec![],
         strict: false,
         without_rowid: false,
@@ -33110,15 +33168,15 @@ fn emit_agg_wrapper(b: &mut ProgramBuilder, wrapper: &Expr, result_reg: i32) {
         check_constraints: Vec::new(),
     };
     let scan = ScanCtx {
-        cursor: 0,
-        table: &fake_table,
+        cursor,
+        table: &placeholders,
         table_alias: None,
-        schema: None,
-        register_base: Some(RegisterRow::columns(result_reg)),
+        schema,
+        register_base: Some(RegisterRow::columns(values)),
         secondaries: &[],
     };
     let temp = b.alloc_temp();
-    emit_expr(b, wrapper, temp, Some(&scan));
+    emit_expr(b, expr, temp, Some(&scan));
     b.emit_op(Opcode::Copy, temp, result_reg, 0, P4::None, 0);
     b.free_temp(temp);
 }
@@ -33135,45 +33193,8 @@ fn emit_simple_agg_wrapper(
     result_reg: i32,
     accum_reg: i32,
 ) {
-    let columns = vec![ColumnInfo {
-        name: "__agg_result__".to_owned(),
-        affinity: 'A',
-        is_ipk: false,
-        type_name: Some("ANY".to_owned()),
-        notnull: false,
-        unique: false,
-        default_value: None,
-        strict_type: None,
-        generated_expr: None,
-        generated_stored: None,
-        collation: None,
-        conflict_action: None,
-    }];
-    let fake_table = TableSchema {
-        name: String::new(),
-        root_page: 0,
-        columns,
-        indexes: vec![],
-        strict: false,
-        without_rowid: false,
-        without_rowid_pk_conflict: None,
-        without_rowid_pk_terms: Vec::new(),
-        primary_key_constraints: Vec::new(),
-        foreign_keys: Vec::new(),
-        check_constraints: Vec::new(),
-    };
-    let scan = ScanCtx {
-        cursor: 0,
-        table: &fake_table,
-        table_alias: None,
-        schema: None,
-        register_base: Some(RegisterRow::columns(accum_reg)),
-        secondaries: &[],
-    };
-    let temp = b.alloc_temp();
-    emit_expr(b, wrapper, temp, Some(&scan));
-    b.emit_op(Opcode::Copy, temp, result_reg, 0, P4::None, 0);
-    b.free_temp(temp);
+    let names = vec!["__agg_result__".to_owned()];
+    emit_agg_placeholder_expr(b, wrapper, result_reg, names, accum_reg, 0, None);
 }
 
 /// Handles patterns like `MAX(x) - MIN(x)` where the wrapper contains
@@ -33185,38 +33206,9 @@ fn emit_multi_agg_wrapper(
     result_reg: i32,
     accum_base: i32,
     multi_agg_indices: &[usize],
+    cursor: i32,
+    schema: Option<&[TableSchema]>,
 ) {
-    // Build a fake table with N columns named `__agg_0__`, `__agg_1__`, …
-    let columns: Vec<ColumnInfo> = (0..multi_agg_indices.len())
-        .map(|i| ColumnInfo {
-            name: format!("__agg_{i}__"),
-            affinity: 'A',
-            is_ipk: false,
-            type_name: Some("ANY".to_owned()),
-            notnull: false,
-            unique: false,
-            default_value: None,
-            strict_type: None,
-            generated_expr: None,
-            generated_stored: None,
-            collation: None,
-            conflict_action: None,
-        })
-        .collect();
-    let fake_table = TableSchema {
-        name: String::new(),
-        root_page: 0,
-        columns,
-        indexes: vec![],
-        strict: false,
-        without_rowid: false,
-        without_rowid_pk_conflict: None,
-        without_rowid_pk_terms: Vec::new(),
-        primary_key_constraints: Vec::new(),
-        foreign_keys: Vec::new(),
-        check_constraints: Vec::new(),
-    };
-
     // Copy accumulators into a contiguous register block so the fake scan
     // context can address them via register_base + column_index.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -33228,18 +33220,10 @@ fn emit_multi_agg_wrapper(
         b.emit_op(Opcode::Copy, src, dst, 0, P4::None, 0);
     }
 
-    let scan = ScanCtx {
-        cursor: 0,
-        table: &fake_table,
-        table_alias: None,
-        schema: None,
-        register_base: Some(RegisterRow::columns(fake_base)),
-        secondaries: &[],
-    };
-    let temp = b.alloc_temp();
-    emit_expr(b, wrapper, temp, Some(&scan));
-    b.emit_op(Opcode::Copy, temp, result_reg, 0, P4::None, 0);
-    b.free_temp(temp);
+    let names = (0..multi_agg_indices.len())
+        .map(|i| format!("__agg_{i}__"))
+        .collect();
+    emit_agg_placeholder_expr(b, wrapper, result_reg, names, fake_base, cursor, schema);
 }
 
 /// Extract the single aggregate function call from a wrapper expression.
@@ -48424,12 +48408,17 @@ fn resolved_expr_affinity(expr: &Expr, resolved: Option<&SortKeySource>, scan: &
     }
 }
 
+/// The affinity code of a column without affinity ([`ColumnInfo::NO_AFFINITY`]).
+const NO_AFFINITY_CODE: u8 = b'@';
+
 /// Core comparison-affinity rule (SQLite datatype3 §4.2) shared by every
 /// comparison emit path: given the affinity codes (`A`=BLOB, `B`=TEXT,
 /// `C`=NUMERIC, `D`=INTEGER, `E`=REAL) of the two operands, return the `p5`
 /// affinity to apply — `0` for none, `b'B'` for TEXT, `b'C'` for NUMERIC.
 fn combine_comparison_affinity(l_aff: u8, r_aff: u8) -> u16 {
     let is_numeric = |a: u8| matches!(a, b'C' | b'D' | b'E');
+    let [l_aff, r_aff] =
+        [l_aff, r_aff].map(|aff| if aff == NO_AFFINITY_CODE { b'A' } else { aff });
 
     // One side numeric (C/D/E), the other TEXT (B) or BLOB (A) → coerce the
     // text/blob side to a number (NUMERIC affinity).
@@ -48453,7 +48442,8 @@ fn combine_comparison_affinity(l_aff: u8, r_aff: u8) -> u16 {
 /// carry an affinity and neither is numeric, the comparison uses BLOB affinity
 /// and converts nothing, so a TEXT column never coerces a typeless column's
 /// integer to text (GH#428: `k.t = oc.x` with `oc.x` = 1 and `k.t` = '1' is
-/// false). Only a side with no affinity lets the other side's TEXT apply.
+/// false). Only a side with no affinity lets the other side's TEXT apply: an
+/// undeclared one, or a column whose own code says so (bd-noaff).
 fn combine_declared_comparison_affinity(
     l_aff: u8,
     l_declared: bool,
@@ -48461,6 +48451,8 @@ fn combine_declared_comparison_affinity(
     r_declared: bool,
 ) -> u16 {
     let is_numeric = |a: u8| matches!(a, b'C' | b'D' | b'E');
+    let l_declared = l_declared && l_aff != NO_AFFINITY_CODE;
+    let r_declared = r_declared && r_aff != NO_AFFINITY_CODE;
     if l_declared && r_declared && !is_numeric(l_aff) && !is_numeric(r_aff) {
         return 0;
     }
@@ -58865,7 +58857,15 @@ fn emit_scalar_aggregate_subquery(
                 // expression with __agg_result__ mapped to accum_reg.
                 emit_simple_agg_wrapper(b, wrapper, reg, accum_reg);
             } else {
-                emit_multi_agg_wrapper(b, wrapper, reg, accum_base, &entry.multi_agg_indices);
+                emit_multi_agg_wrapper(
+                    b,
+                    wrapper,
+                    reg,
+                    accum_base,
+                    &entry.multi_agg_indices,
+                    0,
+                    None,
+                );
             }
         } else {
             b.emit_op(Opcode::Copy, accum_base, reg, 0, P4::None, 0);
@@ -60506,6 +60506,7 @@ fn schema_column_expr_affinity(column: &ColumnInfo) -> u8 {
             'C' => b'C',
             'D' => b'D',
             'E' => b'E',
+            ColumnInfo::NO_AFFINITY => NO_AFFINITY_CODE,
             _ => b'A',
         }
     }
