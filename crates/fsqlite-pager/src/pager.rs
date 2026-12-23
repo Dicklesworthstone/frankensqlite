@@ -42794,6 +42794,12 @@ where
             self.freed_pages.push(page_no);
             self.freed_pages_index.insert(page_no);
             self.note_freed_page_bound(page_no);
+            if self.secure_delete_mode.scrubs_freed_pages() {
+                // The commit may rebuild a freelist trunk from the page's
+                // durable image instead of the one staged above (bd-yh9gm),
+                // which would bring the deleted bytes back.
+                self.note_freed_page_zeroed(page_no);
+            }
             self.bump_write_epoch();
             if !self.secure_delete_mode.scrubs_freed_pages()
                 && self.write_set.remove(&page_no).is_some()
