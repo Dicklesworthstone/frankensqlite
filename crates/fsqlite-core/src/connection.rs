@@ -58190,9 +58190,21 @@ impl Connection {
                         // (+Inf and -Inf inputs), as stock does, and AggFinal
                         // already finalizes an empty one to 0.0 (bd-44403).
                         let row = &mut rows[0];
-                        let col_map = self.build_join_col_map(select);
-                        let hidden_columns = self.build_join_hidden_column_indices(select);
-                        let using_skip_indices = self.build_join_using_skip_indices(select);
+                        // Only `*` and `t.*` need the join layout for their width, and
+                        // building it copies every table's schema: a `count(*)` with
+                        // no star column skips it (bd-wideq).
+                        let has_star_column = columns
+                            .iter()
+                            .any(|col| !matches!(col, ResultColumn::Expr { .. }));
+                        let (col_map, hidden_columns, using_skip_indices) = if has_star_column {
+                            (
+                                self.build_join_col_map(select),
+                                self.build_join_hidden_column_indices(select),
+                                self.build_join_using_skip_indices(select),
+                            )
+                        } else {
+                            (Vec::new(), HashSet::new(), HashSet::new())
+                        };
                         let join_sources: Vec<&TableOrSubquery> = if let SelectCore::Select {
                             from: Some(from_clause),
                             ..
