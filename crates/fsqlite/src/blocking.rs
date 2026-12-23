@@ -5073,6 +5073,31 @@ mod tests {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )));
             trace.push(format!("calls {}", calls.load(Ordering::SeqCst)));
+            // A table made of a query, whose functions are checked at prepare.
+            trace.push(show(
+                conn.execute(
+                    "CREATE TABLE made AS SELECT shout(name) AS n, nargs(name, 1) AS k FROM t",
+                    [],
+                )
+                .map(|_| ()),
+            ));
+            trace.push(show(
+                conn.prepare("CREATE TABLE IF NOT EXISTS made AS SELECT checked(1) AS c")
+                    .and_then(|mut stmt| stmt.execute([]))
+                    .map(|_| ()),
+            ));
+            trace.push(value("SELECT group_concat(n || k) FROM made"));
+            trace.push(fails(conn.execute(
+                "CREATE TABLE other AS SELECT nosuch(name) AS n FROM t",
+                [],
+            )));
+            trace.push(fails(conn.execute(
+                "CREATE TABLE other AS SELECT checked(name, 1) AS n FROM t",
+                [],
+            )));
+            trace.push(value(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'other'",
+            ));
             // Replacing a built-in, and the arguments SQLite refuses.
             conn.create_scalar_function("upper", 1, pure, |_ctx| Ok("replaced"))
                 .unwrap();
@@ -5504,6 +5529,16 @@ mod tests {
             assert_eq!(
                 grouped,
                 [("a".to_owned(), Some(5)), ("b".to_owned(), Some(3))]
+            );
+            conn.execute(
+                "CREATE TABLE made AS SELECT grp, custom_sum(value) AS s \
+                 FROM aggregate_data GROUP BY grp",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                value(&conn, "SELECT max(s) * 10 + min(s) FROM made"),
+                Some(53)
             );
             let mut held = conn
                 .prepare("SELECT custom_sum(value * ?1) FROM aggregate_data WHERE value >= ?2")

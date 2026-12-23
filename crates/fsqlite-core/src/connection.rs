@@ -68404,10 +68404,12 @@ impl Connection {
                                 create.temporary,
                                 create.if_not_exists,
                             )? {
-                                self.validate_statement_select_structure(
-                                    statement,
-                                    RowValueSpelling::AsWritten,
-                                )?;
+                                self.with_fallback_function_registry(|| {
+                                    self.validate_statement_select_structure(
+                                        statement,
+                                        RowValueSpelling::AsWritten,
+                                    )
+                                })?;
                                 // A simple SELECT's names are otherwise
                                 // resolved only when it is compiled.
                                 self.validate_select_column_references(select)?;
