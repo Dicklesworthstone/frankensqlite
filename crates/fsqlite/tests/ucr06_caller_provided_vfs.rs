@@ -1690,3 +1690,122 @@ fn ucr06_ac3_reproducible_consumer_report() {
         assert_eq!(passed, 4);
     });
 }
+
+/// bd-xxz26: a power loss takes one sector of the WAL and keeps the frames
+/// after it. A caller that repeats the lost transaction byte for byte must not
+/// get back the later ones, whose old frames fit the checksum chain again.
+/// This VFS has no shared memory, so no index says where the WAL ends.
+/// `bd_xxz26_lost_tail_stays_lost` in `fsqlite-core` has the native VFS, with
+/// stock SQLite as the control.
+#[test]
+fn bd_xxz26_a_repeated_transaction_brings_back_none_that_the_crash_took() {
+    const ROWS: usize = 8;
+    const LOST: usize = 4;
+    const SECTOR: usize = 512;
+    // Rows fill a page from its end. They are long, so that those up to the lost
+    // one reach into the sector that the crash takes.
+    let long = "x".repeat(300);
+    let insert =
+        |id: usize, text: &str| format!("INSERT INTO items VALUES ({id}, '{text}-{id}-{long}');");
+    let labels = |count: usize, last: &str| -> Vec<(i64, String)> {
+        let label = |id: usize| match id {
+            _ if id == count => format!("{last}-{id}-{long}"),
+            _ => format!("row-{id}-{long}"),
+        };
+        (1..=count)
+            .map(|id| (i64::try_from(id).expect("small"), label(id)))
+            .collect()
+    };
+    asupersync::test_utils::run_test(|| async {
+        let vfs = Arc::new(RecordingVirtualVfs::new("lost_tail"));
+        let path = vfs.db_path("tail.db");
+        let wal = vfs.root().join("tail.db-wal");
+        let files =
+            |vfs: &RecordingVirtualVfs| vfs.state.lock().expect("vfs state lock").files.clone();
+        let conn = Connection::open_with_vfs(&path, Arc::clone(&vfs))
+            .await
+            .expect("open the database");
+        for sql in [
+            "PRAGMA journal_mode = WAL;",
+            "PRAGMA synchronous = NORMAL;",
+            "PRAGMA wal_autocheckpoint = 0;",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+        ] {
+            conn.execute(sql).await.expect(sql);
+        }
+        let mut ends = Vec::new();
+        for id in 0..=ROWS {
+            if id > 0 {
+                conn.execute(&insert(id, "row")).await.expect("insert");
+            }
+            ends.push(files(&vfs)[&wal].len());
+        }
+
+        let before = files(&vfs)[&wal].clone();
+        let mut crashed = files(&vfs);
+        // The last sector that is wholly in the page of the lost commit.
+        let end = ends[LOST] / SECTOR * SECTOR;
+        let sector = &mut crashed.get_mut(&wal).expect("a WAL")[end - SECTOR..end];
+        assert!(sector.iter().any(|&byte| byte != 0), "nothing to lose");
+        sector.fill(0);
+
+        let left = Arc::new(RecordingVirtualVfs::from_snapshot("lost_tail", crashed));
+        let reopened = Connection::open_with_vfs(&path, Arc::clone(&left))
+            .await
+            .expect("open the crash image");
+        reopened
+            .execute("PRAGMA wal_autocheckpoint = 0;")
+            .await
+            .expect("no checkpoint");
+        let read = "SELECT id, label FROM items ORDER BY id;";
+        let rows = reopened.query(read).await.expect("read after the crash");
+        assert_eq!(
+            collect_rows_id_text(&rows),
+            labels(LOST - 1, "row"),
+            "after the crash"
+        );
+        reopened
+            .execute(&insert(LOST, "row"))
+            .await
+            .expect("repeat the lost transaction");
+        let same = ends[LOST - 1]..ends[LOST];
+        assert!(
+            files(&left)[&wal].get(same.clone()) == before.get(same),
+            "the repeated frames differ from the lost ones, so this tests nothing"
+        );
+        for (last, text) in [(LOST, "row"), (LOST + 1, "new")] {
+            if last > LOST {
+                reopened
+                    .execute(&insert(last, text))
+                    .await
+                    .expect("a transaction with other content");
+            }
+            let rows = reopened.query(read).await.expect("read again");
+            assert_eq!(
+                collect_rows_id_text(&rows),
+                labels(last, text),
+                "after row {last}"
+            );
+        }
+        reopened
+            .close_without_checkpoint()
+            .await
+            .expect("close and leave the WAL");
+        let again = Arc::new(RecordingVirtualVfs::from_snapshot(
+            "lost_tail",
+            files(&left),
+        ));
+        let last = Connection::open_with_vfs(&path, Arc::clone(&again))
+            .await
+            .expect("open what is left");
+        let rows = last.query(read).await.expect("read once more");
+        assert_eq!(
+            collect_rows_id_text(&rows),
+            labels(LOST + 1, "new"),
+            "after another open"
+        );
+        last.close().await.expect("close");
+        conn.close().await.expect("close the live database");
+        left.assert_zero_host_escape();
+    });
+}

@@ -602,6 +602,11 @@ pub struct WalFile<F: VfsFile> {
     /// Boundary where the last full WAL scan (`open` or `rebuild_state_from_file`)
     /// stopped before the end of the file (bd-1hi.11). `None` for a clean WAL.
     last_scan_stop: Option<WalScanStopKind>,
+    /// The file held whole frames past the last commit when this handle was
+    /// opened, and nobody has looked yet whether they are this generation's
+    /// (bd-xxz26, see [`Self::cut_lost_tail`]). Only an open can find such
+    /// frames: they are left by a power loss, which no handle survives.
+    tail_unproven: bool,
 }
 
 /// Reason a full WAL scan (`open` or `rebuild_state_from_file`) stopped before
@@ -1320,6 +1325,7 @@ impl<F: VfsFile> WalFile<F> {
         self.frame_headers.clear();
         self.stale_tail = None;
         self.last_scan_stop = None;
+        self.tail_unproven = false;
         self.frame_count = 0;
         self.last_commit = None;
         self.headerless_observation = Some(next_headerless_observation());
@@ -1343,6 +1349,7 @@ impl<F: VfsFile> WalFile<F> {
         self.last_scan_stop = None;
 
         if self.headerless_observation.is_some() && observed_file_size == Some(0) {
+            self.tail_unproven = false;
             self.frame_count = 0;
             self.last_commit = None;
             self.headerless_observation = Some(next_headerless_observation());
@@ -1362,6 +1369,7 @@ impl<F: VfsFile> WalFile<F> {
         else {
             // Shorter than a header: no frames, as stock SQLite reads it
             // (bd-yxqs9). The previous view's frames are gone with it.
+            self.tail_unproven = false;
             self.frame_count = 0;
             self.last_commit = None;
             self.headerless_observation = Some(next_headerless_observation());
@@ -1369,6 +1377,11 @@ impl<F: VfsFile> WalFile<F> {
             return Ok(());
         };
         self.headerless_observation = None;
+        if header.salts != self.header.salts {
+            // A generation that began while this handle was open has not been
+            // through a power loss (bd-xxz26).
+            self.tail_unproven = false;
+        }
         let page_size = usize::try_from(header.page_size).expect("WAL header page size fits usize");
         let big_endian_checksum = header.big_endian_checksum();
 
@@ -1647,6 +1660,7 @@ impl<F: VfsFile> WalFile<F> {
             headerless_observation: Some(next_headerless_observation()),
             stale_tail: None,
             last_scan_stop: None,
+            tail_unproven: false,
         }
     }
 
@@ -1802,6 +1816,7 @@ impl<F: VfsFile> WalFile<F> {
             headerless_observation: None,
             stale_tail: None,
             last_scan_stop: None,
+            tail_unproven: false,
         })
     }
 
@@ -2195,6 +2210,7 @@ impl<F: VfsFile> WalFile<F> {
             headerless_observation: None,
             stale_tail,
             last_scan_stop,
+            tail_unproven: last_commit_frames < max_frames,
         })
     }
 
@@ -3662,7 +3678,6 @@ impl<F: VfsFile> WalFile<F> {
         start: usize,
         end: usize,
     ) -> Result<Vec<WalFrameHeader>> {
-        const MAX_READ_BYTES: usize = 64 * 1024;
         if start > end || end > self.frame_count {
             return Err(FrankenError::WalCorrupt {
                 detail: format!(
@@ -3671,6 +3686,18 @@ impl<F: VfsFile> WalFile<F> {
                 ),
             });
         }
+        self.read_frame_headers_in_file(cx, start, end).await
+    }
+
+    /// [`Self::read_frame_headers`] for any frames the file holds, also past
+    /// this handle's prefix. `start` must not be past `end`.
+    async fn read_frame_headers_in_file(
+        &self,
+        cx: &Cx,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<WalFrameHeader>> {
+        const MAX_READ_BYTES: usize = 64 * 1024;
         let frame_size = self.frame_size();
         let frames_per_read = (MAX_READ_BYTES / frame_size).max(1);
         let mut headers = Vec::with_capacity(end - start);
@@ -3781,6 +3808,65 @@ impl<F: VfsFile> WalFile<F> {
             self.file.truncate(cx, committed_size)?;
         }
         Ok(())
+    }
+
+    /// Whether frames that this handle's open found past the last commit still
+    /// have to be looked at before anything is appended (bd-xxz26).
+    #[must_use]
+    pub const fn tail_unproven(&self) -> bool {
+        self.tail_unproven
+    }
+
+    /// Cut the frames that a power loss took out of the committed prefix but
+    /// left in the file (bd-xxz26). Returns whether there were any.
+    ///
+    /// A power loss can take one sector of commit K and keep the frames of
+    /// K+1. Recovery ends before K, as it must. If the application then
+    /// repeats K, its frames are the same bytes as before, the checksum chain
+    /// runs on into the old K+1, and the next refresh or recovery reads a
+    /// transaction that nobody made since. So the first append looks for
+    /// frames of this generation past the prefix, and none may stay. Frames of
+    /// an older generation do: their salts keep them out, and the space is
+    /// written over.
+    ///
+    /// The cut is synced before anything is appended. Otherwise a second power
+    /// loss could keep the repeated frames and forget the cut.
+    ///
+    /// Callers hold the external writer gate and have refreshed this handle
+    /// under it. A handle whose open found nothing past the last commit pays
+    /// one comparison; another one reads the headers once.
+    pub async fn cut_lost_tail(&mut self, cx: &Cx) -> Result<bool> {
+        if !self.tail_unproven {
+            return Ok(false);
+        }
+        let lost = self.own_frame_past_prefix(cx).await?;
+        if lost {
+            self.repair_uncommitted_tail(cx)?;
+            self.sync(cx, SyncFlags::NORMAL)?;
+            self.stale_tail = None;
+            self.last_scan_stop = None;
+        }
+        self.tail_unproven = false;
+        Ok(lost)
+    }
+
+    /// Whether the file holds a frame of this generation past the prefix.
+    async fn own_frame_past_prefix(&self, cx: &Cx) -> Result<bool> {
+        const FRAMES_PER_LOOK: usize = 256;
+        let header_bytes = u64::try_from(WAL_HEADER_SIZE).unwrap_or(u64::MAX);
+        let frame_bytes = u64::try_from(self.frame_size()).unwrap_or(u64::MAX);
+        let frames = self.file.file_size(cx)?.saturating_sub(header_bytes) / frame_bytes;
+        let end = usize::try_from(frames).unwrap_or(usize::MAX);
+        let mut start = self.frame_count;
+        while start < end {
+            let stop = end.min(start.saturating_add(FRAMES_PER_LOOK));
+            let headers = self.read_frame_headers_in_file(cx, start, stop).await?;
+            if headers.iter().any(|found| found.salts == self.header.salts) {
+                return Ok(true);
+            }
+            start = stop;
+        }
+        Ok(false)
     }
 
     /// Durability-intent sync: makes all appended frames durable and records
@@ -4087,6 +4173,7 @@ impl<F: VfsFile> WalFile<F> {
         self.unsynced_after_failed_sync = None;
         self.headerless_observation = None;
         self.last_scan_stop = None;
+        self.tail_unproven = false;
         self.frame_scratch.clear();
         crate::metrics::GLOBAL_WAL_METRICS.set_wal_frames_current(0);
 
@@ -7828,6 +7915,197 @@ mod tests {
             reader.last_commit_frame(&cx).expect("reader commit"),
             Some(1)
         );
+    }
+
+    /// Five commits of one frame each, the third damaged on disk by `lost`
+    /// written `at` bytes into its frame, as a power loss leaves it.
+    fn wal_that_lost_its_third_commit(cx: &Cx, at: u64, lost: &[u8]) -> MemoryVfs {
+        let vfs = MemoryVfs::new();
+        let mut writer = WalFile::create(cx, open_wal_file(&vfs, cx), PAGE_SIZE, 0, test_salts())
+            .expect("create");
+        for page in 1..=5_u8 {
+            writer
+                .append_frame(cx, u32::from(page), &sample_page(page), u32::from(page))
+                .expect("append");
+        }
+        open_wal_file(&vfs, cx)
+            .write(cx, lost, test_frame_offset(2) + at)
+            .expect("lose the bytes");
+        vfs
+    }
+
+    #[test]
+    fn bd_xxz26_a_repeated_commit_revives_the_lost_tail_unless_it_is_cut() {
+        let cx = test_cx();
+        let mut older = [0_u8; 8];
+        older[..4].copy_from_slice(&0x1111_1111_u32.to_be_bytes());
+        older[4..].copy_from_slice(&0x2222_2222_u32.to_be_bytes());
+        let data = u64::try_from(WAL_FRAME_HEADER_SIZE).expect("header size fits u64") + 1000;
+        let shapes: [(&str, u64, &[u8], WalScanStopKind); 4] = [
+            (
+                "a sector of the page",
+                data,
+                &[0; 512],
+                WalScanStopKind::FrameDamage { frame_no: 3 },
+            ),
+            (
+                "the whole frame header",
+                0,
+                &[0; WAL_FRAME_HEADER_SIZE],
+                WalScanStopKind::FrameDamage { frame_no: 3 },
+            ),
+            (
+                "the frame header from its salts on",
+                8,
+                &[0; 16],
+                WalScanStopKind::SaltMismatch { frame_no: 3 },
+            ),
+            (
+                "the salts, which keep an older generation's bytes",
+                8,
+                &older,
+                WalScanStopKind::SaltMismatch { frame_no: 3 },
+            ),
+        ];
+        for (shape, at, lost, stop) in shapes {
+            for cut in [false, true] {
+                let vfs = wal_that_lost_its_third_commit(&cx, at, lost);
+                let mut writer =
+                    WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("open after the loss");
+                assert_eq!(writer.frame_count(), 2, "{shape}");
+                assert_eq!(writer.last_scan_stop(), Some(stop), "{shape}");
+                assert!(writer.tail_unproven(), "{shape}");
+                if cut {
+                    assert!(writer.cut_lost_tail(&cx).expect("cut"), "{shape}");
+                    assert!(!writer.tail_unproven(), "{shape}");
+                    assert_eq!(writer.last_scan_stop(), None, "{shape}");
+                    assert_eq!(
+                        writer.file.file_size(&cx).expect("size"),
+                        test_frame_offset(2),
+                        "{shape}: the file ends at the last commit"
+                    );
+                }
+                // The application repeats the transaction it lost.
+                writer
+                    .append_frame(&cx, 3, &sample_page(3), 3)
+                    .expect("repeat the third commit");
+                writer.refresh(&cx).expect("refresh");
+                let mut fresh = WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("reopen");
+                // Without the cut the old fourth and fifth commit are back:
+                // that is the fault, and what makes this test able to fail.
+                let commits = if cut { 3 } else { 5 };
+                assert_eq!(writer.frame_count(), commits, "{shape}, cut: {cut}");
+                assert_eq!(fresh.frame_count(), commits, "{shape}, cut: {cut}");
+                assert_eq!(
+                    fresh.last_commit_frame(&cx).expect("last commit"),
+                    Some(commits - 1),
+                    "{shape}, cut: {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bd_xxz26_the_cut_leaves_a_peers_commits_and_an_older_generation() {
+        let cx = test_cx();
+
+        // Two handles open the same damaged log. The first cuts and commits;
+        // the second must not take those commits for the lost tail.
+        let vfs = wal_that_lost_its_third_commit(&cx, 0, &[0; WAL_FRAME_HEADER_SIZE]);
+        let mut first = WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("open first");
+        let mut second = WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("open second");
+        assert!(first.cut_lost_tail(&cx).expect("first cut"));
+        for page in 6..=8_u8 {
+            first
+                .append_frame(&cx, u32::from(page), &sample_page(page), 8)
+                .expect("append");
+        }
+        assert!(second.tail_unproven());
+        second.refresh(&cx).expect("refresh second");
+        assert!(!second.cut_lost_tail(&cx).expect("second look"));
+        assert_eq!(second.frame_count(), 5);
+        assert_eq!(
+            second.file.file_size(&cx).expect("size"),
+            test_frame_offset(5)
+        );
+
+        // A restarted log keeps its old frames, and is looked at once.
+        let vfs = MemoryVfs::new();
+        let mut writer = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+            .expect("create");
+        for page in 1..=20_u8 {
+            writer
+                .append_frame(&cx, u32::from(page), &sample_page(page), 20)
+                .expect("append");
+        }
+        let clean = WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("open clean");
+        assert!(!clean.tail_unproven(), "nothing lies past the last commit");
+        let new_salts = WalSalts {
+            salt1: 0x1234_5678,
+            salt2: 0x9ABC_DEF0,
+        };
+        writer.reset(&cx, 1, new_salts, false).expect("reset");
+        assert!(!writer.tail_unproven(), "this handle began the generation");
+        writer
+            .append_frame(&cx, 3, &sample_page(30), 3)
+            .expect("first new-generation commit");
+        let mut late = WalFile::open(&cx, AppendProbeFile::new(&vfs, &cx)).expect("open late");
+        assert_eq!(late.frame_count(), 1);
+        assert!(late.tail_unproven());
+        assert!(!late.cut_lost_tail(&cx).expect("look at the old frames"));
+        assert_eq!(
+            late.file.file_size(&cx).expect("size"),
+            test_frame_offset(20)
+        );
+        late.file.reads.lock().unwrap().clear();
+        assert!(!late.cut_lost_tail(&cx).expect("nothing left to look at"));
+        assert!(
+            late.file.reads.lock().unwrap().is_empty(),
+            "a second look must read nothing"
+        );
+    }
+
+    #[test]
+    fn bd_xxz26_the_look_reaches_the_end_of_a_long_tail() {
+        // The only frame of this generation past the prefix is the last one
+        // of a tail longer than one look reads.
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut writer = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+            .expect("create");
+        let page = sample_page(9);
+        for _ in 0..600 {
+            writer.append_frame(&cx, 9, &page, 9).expect("append");
+        }
+        let new_salts = WalSalts {
+            salt1: 0x1234_5678,
+            salt2: 0x9ABC_DEF0,
+        };
+        writer.reset(&cx, 1, new_salts, false).expect("reset");
+        writer.append_frame(&cx, 9, &page, 9).expect("commit");
+        let mut salts = [0_u8; 8];
+        salts[..4].copy_from_slice(&new_salts.salt1.to_be_bytes());
+        salts[4..].copy_from_slice(&new_salts.salt2.to_be_bytes());
+        for index in [1, 599] {
+            let mut open = WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("open");
+            assert!(!open.cut_lost_tail(&cx).expect("only old frames"));
+            open_wal_file(&vfs, &cx)
+                .write(&cx, &salts, test_frame_offset(index) + 8)
+                .expect("write the salts");
+            let mut open = WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("open");
+            assert_eq!(open.frame_count(), 1);
+            assert!(open.own_frame_past_prefix(&cx).expect("look"), "{index}");
+            // Put the old generation's bytes back for the next index.
+            let old = test_salts();
+            salts[..4].copy_from_slice(&old.salt1.to_be_bytes());
+            salts[4..].copy_from_slice(&old.salt2.to_be_bytes());
+            open_wal_file(&vfs, &cx)
+                .write(&cx, &salts, test_frame_offset(index) + 8)
+                .expect("restore the salts");
+            salts[..4].copy_from_slice(&new_salts.salt1.to_be_bytes());
+            salts[4..].copy_from_slice(&new_salts.salt2.to_be_bytes());
+            assert!(!open.cut_lost_tail(&cx).expect("restored"), "{index}");
+        }
     }
 
     #[test]

@@ -9380,7 +9380,8 @@ where
         if !self.inner.native_reader_required() {
             self.inner.assert_no_pending_append_attempt()?;
             self.ensure_current_wal_path(cx).await?;
-            return self.inner.refresh_published_snapshot(cx).await.map(|_| ());
+            self.inner.refresh_published_snapshot(cx).await?;
+            return self.cut_lost_tail_under_gate(cx).await;
         }
         if self.inner.has_pending_publication() || self.inner.native_recovery_requested.is_some() {
             return Err(FrankenError::BusyRecovery);
@@ -9400,11 +9401,26 @@ where
             }
         }
         self.inner.preflight_native_append_inner(cx).await?;
+        // The baseline above has just shown that the prefix ends where the
+        // shared index does, so what lies past it was never published.
+        self.cut_lost_tail_under_gate(cx).await?;
         if let Some(proof) = &mut self.append_gate_proof {
             proof.baseline = true;
             // The inner adapter's own preflights (its conflict check makes
             // one) would repeat this one against an unchanged WAL.
             self.inner.append_baseline_proven_under_gate = true;
+        }
+        Ok(())
+    }
+
+    /// Cut what a power loss left past the committed prefix before the first
+    /// append of this handle, so that no repeated transaction can bring it
+    /// back (bd-xxz26, see [`WalFile::cut_lost_tail`]). The caller has
+    /// refreshed the handle. A preflight outside the append gate (the advisory
+    /// `db_size` floor) cuts nothing: a peer may be appending there.
+    async fn cut_lost_tail_under_gate(&mut self, cx: &Cx) -> Result<()> {
+        if self.append_gate_proof.is_some() {
+            self.inner.wal.cut_lost_tail(cx).await?;
         }
         Ok(())
     }
@@ -9482,7 +9498,11 @@ where
             return Some(Ok(()));
         }
         let proof = self.append_gate_proof?;
-        if self.db_file_identity.is_none() || self.inner.wal.is_headerless() {
+        if self.db_file_identity.is_none()
+            || self.inner.wal.is_headerless()
+            // The async path looks at the tail, once for this handle.
+            || self.inner.wal.tail_unproven()
+        {
             return None;
         }
         let source = self.inner.wal_index_shm_source.as_ref()?;
@@ -12961,6 +12981,65 @@ mod tests {
             corrupted,
             "nothing is written over the corrupt suffix"
         );
+    }
+
+    /// bd-xxz26: a power loss took commit 2 of 4 and left commits 3 and 4 in
+    /// the file. A preflight outside the append gate must leave the file
+    /// alone, because a peer may be appending there; the first one under the
+    /// gate cuts it, before the repeated commit 2 can make the old commits 3
+    /// and 4 fit again.
+    #[test]
+    fn bd_xxz26_only_a_preflight_under_the_append_gate_cuts_the_lost_tail() {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut writer = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+            .expect("create WAL");
+        for page in 1..=4_u8 {
+            writer
+                .append_frame(&cx, u32::from(page), &sample_page(page), u32::from(page))
+                .expect("append a commit");
+        }
+        let frame_size = u64::try_from(writer.frame_size()).expect("frame size fits u64");
+        let one_commit = u64::try_from(WAL_HEADER_SIZE).expect("header size fits u64") + frame_size;
+        open_wal_file(&vfs, &cx)
+            .write(&cx, &[0; 512], one_commit)
+            .expect("lose the first sector of commit 2");
+
+        let wal = WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("open after the loss");
+        let mut backend = PathRefreshingWalBackend::new(
+            vfs.clone(),
+            std::path::Path::new("test.db"),
+            std::path::Path::new("test.db-wal"),
+            PAGE_SIZE,
+            wal,
+            true,
+            #[cfg(all(feature = "native", any(unix, windows)))]
+            None,
+        );
+        let size = |backend: &PathRefreshingWalBackend<MemoryVfs>| {
+            backend.inner.wal.file().file_size(&cx).expect("WAL size")
+        };
+        let before = size(&backend);
+        assert_eq!(before, one_commit + 3 * frame_size);
+
+        backend
+            .preflight_native_append(&cx)
+            .expect("preflight outside the gate");
+        assert_eq!(size(&backend), before, "nothing is cut outside the gate");
+
+        backend.note_append_gate_held(true);
+        backend
+            .preflight_native_append(&cx)
+            .expect("preflight under the gate");
+        assert_eq!(size(&backend), one_commit, "the lost tail is cut");
+        backend
+            .append_frame(&cx, 2, &sample_page(2), 2)
+            .expect("repeat commit 2");
+        backend.sync(&cx).expect("publish it");
+        backend.note_append_gate_held(false);
+
+        let fresh = WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("reopen");
+        assert_eq!(fresh.frame_count(), 2, "commits 3 and 4 stay lost");
     }
 
     /// bd-w4pr1.13.20 lever D: the pager appends a commit's certificate
