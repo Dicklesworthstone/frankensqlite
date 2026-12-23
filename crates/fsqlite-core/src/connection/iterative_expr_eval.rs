@@ -55,6 +55,8 @@ impl ExprNode<'_> {
 /// `UnaryOp::Plus`, `Column`, `BoundOuterValue`) of an expression so comparison
 /// affinity/collation helpers work identically after moving the expression's
 /// children into the heap evaluation stack — without ever cloning deep subtrees.
+/// Any other operand keeps the explicit collation SQLite finds inside it, such
+/// as a `COLLATE` in a CASE branch or a function argument (bd-k5isc).
 fn shallow_expr_meta(expr: &Expr) -> Expr {
     enum Wrapper {
         Collate(String, Span),
@@ -104,7 +106,17 @@ fn shallow_expr_meta(expr: &Expr) -> Expr {
                     span: *span,
                 };
             }
-            _ => break Expr::Literal(Literal::Null, Span::ZERO),
+            other => {
+                let value = Expr::Literal(Literal::Null, Span::ZERO);
+                break match first_explicit_collation_name(other) {
+                    Some(collation) => Expr::Collate {
+                        expr: Box::new(value),
+                        collation: collation.to_owned(),
+                        span: Span::ZERO,
+                    },
+                    None => value,
+                };
+            }
         }
     };
 

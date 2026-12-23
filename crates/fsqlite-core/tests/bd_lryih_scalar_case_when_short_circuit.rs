@@ -504,6 +504,107 @@ fn bd_k5isc_fromless_simple_case_preserves_subquery_donor_metadata() {
     });
 }
 
+#[test]
+fn bd_k5isc_collation_inside_an_operand_beside_a_subquery_matches_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let frank = Connection::open(":memory:").await.expect("open fsqlite");
+        let oracle = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        let setup = "CREATE TABLE c(a TEXT COLLATE NOCASE, b TEXT); \
+                     INSERT INTO c VALUES('alpha', 'beta');";
+        frank.execute_batch(setup).await.expect("seed fsqlite");
+        oracle.execute_batch(setup).expect("seed oracle");
+        // An explicit COLLATE inside a CASE branch, a function argument or a
+        // `||` operand decides the comparison, with or without a subquery
+        // beside it; the stock answer of each statement is pinned.
+        for (sql, stock) in [
+            (
+                "SELECT (CASE WHEN 1 THEN 'alpha' ELSE (SELECT 'x') COLLATE NOCASE END) = 'ALPHA'",
+                "1",
+            ),
+            (
+                "SELECT (CASE WHEN 0 THEN 'alpha' ELSE (SELECT 'x') COLLATE NOCASE END) = 'X'",
+                "1",
+            ),
+            (
+                "SELECT 'ALPHA' = (CASE WHEN 1 THEN 'alpha' ELSE (SELECT 'x') COLLATE NOCASE END)",
+                "1",
+            ),
+            (
+                "SELECT (CASE WHEN 1 THEN 'alpha' COLLATE NOCASE ELSE (SELECT 'x') END) = 'ALPHA'",
+                "1",
+            ),
+            (
+                "SELECT (CASE 1 WHEN 1 THEN 'alpha' ELSE (SELECT 'x') COLLATE NOCASE END) = 'ALPHA'",
+                "1",
+            ),
+            (
+                "SELECT (CASE WHEN 1 THEN 'alpha' ELSE EXISTS (SELECT 1) COLLATE NOCASE END) \
+                 = 'ALPHA'",
+                "1",
+            ),
+            ("SELECT coalesce(NULL, (SELECT 'x') COLLATE NOCASE) = 'X'", "1"),
+            ("SELECT iif(1, 'alpha', (SELECT 'x') COLLATE NOCASE) = 'ALPHA'", "1"),
+            ("SELECT coalesce((SELECT 'x'), 'y' COLLATE NOCASE) = 'X'", "1"),
+            ("SELECT ('a' || (SELECT 'x') COLLATE NOCASE) = 'AX'", "1"),
+            (
+                "SELECT (CASE WHEN 1 THEN 'b' ELSE (SELECT 'x') COLLATE NOCASE END) \
+                 BETWEEN 'A' AND 'C'",
+                "1",
+            ),
+            ("SELECT iif((SELECT 1), 'alpha', 'z' COLLATE NOCASE) < 'B'", "1"),
+            (
+                "SELECT (CASE WHEN 1 THEN 'alpha' ELSE (SELECT 'x') COLLATE NOCASE END) <> 'ALPHA'",
+                "0",
+            ),
+            (
+                "SELECT (CASE WHEN 1 THEN 'alpha' ELSE (SELECT 'x') COLLATE NOCASE END) > 'ALPHA'",
+                "0",
+            ),
+            (
+                "SELECT (CASE WHEN 1 THEN 'alpha' ELSE (SELECT 'x') COLLATE rtrim END) = 'alpha  '",
+                "1",
+            ),
+            ("SELECT ((SELECT 'x') COLLATE NOCASE || 'y') = 'XY'", "1"),
+            // A COLLATE inside the subquery stays there, the leftmost or an
+            // outer COLLATE wins, and a column's declared collation does not
+            // pass through CASE or coalesce.
+            ("SELECT (SELECT 'x' COLLATE NOCASE) = 'X'", "0"),
+            (
+                "SELECT (CASE WHEN 1 THEN 'alpha' COLLATE BINARY \
+                 ELSE (SELECT 'x') COLLATE NOCASE END) = 'ALPHA'",
+                "0",
+            ),
+            (
+                "SELECT (CASE WHEN 1 THEN 'alpha' ELSE (SELECT 'x') COLLATE NOCASE END) \
+                 COLLATE BINARY = 'ALPHA'",
+                "0",
+            ),
+            (
+                "SELECT 'ALPHA' COLLATE BINARY \
+                 = (CASE WHEN 1 THEN 'alpha' ELSE (SELECT 'x') COLLATE NOCASE END)",
+                "0",
+            ),
+            (
+                "SELECT (CASE WHEN 1 THEN a ELSE (SELECT 'x') END) = 'ALPHA' FROM c",
+                "0",
+            ),
+            ("SELECT coalesce(a, (SELECT 'x')) = 'ALPHA' FROM c", "0"),
+        ] {
+            let expected =
+                sqlite_rows(&oracle, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(expected, vec![vec![stock.to_owned()]], "stock control: {sql}");
+            assert_eq!(
+                frank_rows(&frank, sql)
+                    .await
+                    .unwrap_or_else(|error| panic!("{sql}: {error}")),
+                expected,
+                "{sql}"
+            );
+        }
+        frank.close().await.expect("close fsqlite");
+    });
+}
+
 struct CountingCaseIdentity {
     name: &'static str,
     calls: Arc<AtomicUsize>,
