@@ -160,8 +160,12 @@ fn data_version_matches_stock_on_all_four_cases() {
 enum Who {
     Own,
     Peer,
+    /// An own TRUNCATE checkpoint and then the peer, with no read between.
+    OwnTruncateThenPeer,
 }
-use Who::{Own, Peer};
+use Who::{Own, OwnTruncateThenPeer, Peer};
+
+const TRUNCATE: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
 
 type Step = (Who, &'static str);
 
@@ -194,14 +198,18 @@ const OWN_MAINTENANCE: &[Step] = &[
     (Own, "INSERT INTO t VALUES (1)"),
     (Own, "PRAGMA wal_checkpoint(PASSIVE)"),
     (Own, "INSERT INTO t VALUES (2)"),
-    (Own, "PRAGMA wal_checkpoint(TRUNCATE)"),
+    (Own, TRUNCATE),
     (Own, "INSERT INTO t VALUES (3)"),
     (Own, "VACUUM"),
     (Own, "INSERT INTO t VALUES (4)"),
     (Peer, "INSERT INTO t VALUES (5)"),
-    (Own, "PRAGMA wal_checkpoint(TRUNCATE)"),
+    (Own, TRUNCATE),
     (Peer, "INSERT INTO t VALUES (6)"),
     (Own, "INSERT INTO t VALUES (7)"),
+    // The checkpoint must not hide what the peer did behind it.
+    (OwnTruncateThenPeer, "SELECT count(*) FROM t"),
+    (Own, "INSERT INTO t VALUES (8)"),
+    (OwnTruncateThenPeer, "INSERT INTO t VALUES (9)"),
 ];
 
 const CHILD_TEST: &str = "data_version_peer_child";
@@ -279,9 +287,12 @@ fn stock_moves(steps: &[Step], journal_mode: &str) -> Vec<bool> {
         .iter()
         .map(|(who, sql)| {
             let before = stock_dv(&conn);
+            if *who == OwnTruncateThenPeer {
+                stock_run(&conn, TRUNCATE);
+            }
             match who {
                 Own => stock_run(&conn, sql),
-                Peer => run_in_child("stock", &db, sql),
+                Peer | OwnTruncateThenPeer => run_in_child("stock", &db, sql),
             }
             stock_dv(&conn) != before
         })
@@ -304,10 +315,13 @@ fn frank_moves(steps: &'static [Step], journal_mode: &str, peer: &'static str) -
         for (who, sql) in steps {
             let before = frank_dv(&conn).await;
             assert!(before > 0, "0 reads as \"never read\" to a caller");
+            if *who == OwnTruncateThenPeer {
+                frank_run(&conn, TRUNCATE).await;
+            }
             match (who, &local) {
                 (Own, _) => frank_run(&conn, sql).await,
-                (Peer, Some(local)) => frank_run(local, sql).await,
-                (Peer, None) => run_in_child(peer, &db, sql),
+                (_, Some(local)) => frank_run(local, sql).await,
+                (_, None) => run_in_child(peer, &db, sql),
             }
             let after = frank_dv(&conn).await;
             assert_eq!(after, frank_dv(&conn).await, "two reads in a row after {sql}");
@@ -332,7 +346,11 @@ fn assert_moves_with_stock(steps: &'static [Step], journal_mode: &str) {
             .zip(stock.iter().zip(&frank))
             .filter(|(_, (stock, frank))| stock != frank)
             .map(|((who, sql), (stock, _))| {
-                let who = if *who == Own { "own" } else { "peer" };
+                let who = match who {
+                    Own => "own",
+                    Peer => "peer",
+                    OwnTruncateThenPeer => "own TRUNCATE, then peer",
+                };
                 format!("{who} {sql}: stock moved = {stock}")
             })
             .collect();

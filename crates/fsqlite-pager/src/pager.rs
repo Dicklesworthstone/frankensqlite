@@ -11562,6 +11562,10 @@ pub(crate) struct PagerInner<F: VfsFile> {
     /// another connection or another process; see
     /// [`SimplePager::peer_change_epoch`].
     peer_change_epoch: u64,
+    /// The empty WAL this pager's last checkpoint left behind, if it reset
+    /// one: the next refresh finds another WAL generation, but no commit of
+    /// anyone's behind it.
+    own_wal_reset: Option<OwnWalReset>,
     /// Identity-wide image generation this handle last adopted.
     image_generation: u64,
     /// GH#410: the durable page-1 freelist metadata names more entries than
@@ -11968,6 +11972,25 @@ struct VisibleCommitProbe {
     /// read and the WAL has no visible frames, read page 1 once here and reuse
     /// its first 100 bytes as the base header (`bd-w4pr1.13.10`).
     preloaded_page1: Option<Vec<u8>>,
+}
+
+/// What a WAL reset of this pager's own left, read before the checkpoint
+/// fence was released. A commit adds a frame to that generation, another
+/// reset replaces it, and a VACUUM that writes the database file moves its
+/// change counter, so a probe that finds all of it unchanged proves that
+/// nobody has committed since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OwnWalReset {
+    generation: WalGenerationIdentity,
+    db_change_counter: u64,
+}
+
+impl OwnWalReset {
+    fn is_all_that(self, probe: &VisibleCommitProbe) -> bool {
+        probe.wal_visible_commit_count == 0
+            && probe.wal_generation == Some(self.generation)
+            && probe.db_change_counter == self.db_change_counter
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13959,6 +13982,18 @@ impl<F: VfsFile> PagerInner<F> {
         Ok(out)
     }
 
+    /// The change counter in the main database file's header, whatever the WAL
+    /// holds.
+    async fn read_database_change_counter(&self, cx: &Cx) -> Result<u64> {
+        let file_size = shared_db_file_read(&self.db_file, cx)
+            .await?
+            .file_size(cx)?;
+        let header = self.read_database_file_header_bytes(cx, file_size).await?;
+        Ok(u64::from(u32::from_be_bytes([
+            header[24], header[25], header[26], header[27],
+        ])))
+    }
+
     /// Probe the latest visible commit sequence using only durable header/WAL
     /// metadata.
     ///
@@ -14433,6 +14468,9 @@ impl<F: VfsFile> PagerInner<F> {
         let wal_generation_changed = self.journal_mode == JournalMode::Wal
             && self.committed_wal_generation.is_some()
             && self.committed_wal_generation != probe.wal_generation;
+        let only_own_wal_reset = self
+            .own_wal_reset
+            .is_some_and(|reset| reset.is_all_that(&probe));
         // bd-iay3d: an own commit that jumped `commit_seq` past peer commits
         // left the rest of the committed state behind them; only a full
         // refresh brings it up to date.
@@ -14667,7 +14705,10 @@ impl<F: VfsFile> PagerInner<F> {
             image_replaced || probe.visible_commit_seq != self.commit_seq || probe.durable_identity_changed;
         if page_cache_invalidated {
             cache.clear();
-            self.peer_change_epoch = self.peer_change_epoch.wrapping_add(1);
+            // An own checkpoint that reset the WAL is not a peer's commit.
+            if image_replaced || !only_own_wal_reset {
+                self.peer_change_epoch = self.peer_change_epoch.wrapping_add(1);
+            }
         }
         // Cache the freshly-verified committed page 1 so the immediately
         // following open/schema reload serves page 1 from the buffer pool
@@ -29850,6 +29891,7 @@ where
                 committed_metadata_needs_refresh: defer_wal_freelist,
                 own_commit_jumped_peers: false,
                 peer_change_epoch: 0,
+                own_wal_reset: None,
                 freelist,
                 abandoned_eof_reservations: Vec::new(),
                 // GH#410: the durable chain named entries this load could not
@@ -30428,6 +30470,7 @@ where
                 committed_metadata_needs_refresh: false,
                 own_commit_jumped_peers: false,
                 peer_change_epoch: 0,
+                own_wal_reset: None,
                 freelist,
                 abandoned_eof_reservations: Vec::new(),
                 freelist_repair_pending: false,
@@ -48048,6 +48091,7 @@ where
         let checkpoint_result = wal
             .checkpoint(cx, effective_mode, &mut writer, 0, oldest_reader_frame)
             .await;
+        let generation_after = wal.published_snapshot().map(|snapshot| snapshot.generation);
         drop(wal);
         // The exact external maintenance owner retains backfill/reset reader
         // gates until backend reset publication is reconciled. Its composite
@@ -48113,6 +48157,24 @@ where
         );
         if result.wal_was_reset {
             invalidate_disowned_ledger_generation(&pager_group_commit_queue(self));
+            // Under the fence still, so nothing can have been committed after
+            // the reset. The checkpoint itself is done: a failed read here
+            // only costs one reload that looks like a peer's change.
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.own_wal_reset = match generation_after {
+                Some(generation) => inner
+                    .read_database_change_counter(cx)
+                    .await
+                    .ok()
+                    .map(|db_change_counter| OwnWalReset {
+                        generation,
+                        db_change_counter,
+                    }),
+                None => None,
+            };
         }
         guard
             .external_lock
