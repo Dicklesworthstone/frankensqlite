@@ -10,9 +10,11 @@
 //! These crash images copy the live files of a database after FULL commits
 //! (the WAL, as fsynced, plus the main file), then cut the sidecar the way
 //! an unsynced suffix can be lost: removed, emptied, truncated to an earlier
-//! record boundary, or truncated mid-record. Every acknowledged row must
-//! survive the reopen, the database must keep accepting writes, and stock
-//! SQLite must read the same rows from the result.
+//! record boundary, or truncated mid-record. A crash can also keep the length
+//! of the file and lose any of its sectors, which then read as zeros
+//! (bd-d4k5d). Every acknowledged row must survive the reopen, the database
+//! must keep accepting writes, and stock SQLite must read the same rows from
+//! the result.
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +53,23 @@ fn certificate_record_ends(bytes: &[u8]) -> Vec<usize> {
     ends
 }
 
+/// The part of the file that a crash loses or keeps as a whole.
+const SECTOR: usize = 512;
+
+/// The length of the sidecar after the append of its newest record that
+/// crosses a sector boundary. A crash can keep one part of that record and
+/// lose the other.
+fn length_ending_across_sectors(bytes: &[u8]) -> usize {
+    let ends = certificate_record_ends(bytes);
+    let starts = std::iter::once(0).chain(ends.iter().copied());
+    starts
+        .zip(&ends)
+        .filter(|&(start, &end)| start / SECTOR != (end - 1) / SECTOR)
+        .map(|(_, &end)| end)
+        .last()
+        .expect("one of the records crosses a sector boundary")
+}
+
 #[derive(Debug, Clone, Copy)]
 enum SidecarLoss {
     Intact,
@@ -60,6 +79,9 @@ enum SidecarLoss {
     RecordPrefix,
     /// Keep the first half of the records plus a torn piece of the next.
     TornRecord,
+    /// Keep the length up to a record that crosses a sector boundary, but none
+    /// of the sectors whose bit is set.
+    Sectors(u32),
 }
 
 fn crash_image(source_dir: &Path, image_dir: &Path, loss: SidecarLoss) -> PathBuf {
@@ -71,7 +93,8 @@ fn crash_image(source_dir: &Path, image_dir: &Path, loss: SidecarLoss) -> PathBu
                 .expect("copy live file into crash image");
         }
     }
-    let sidecar = std::fs::read(source_dir.join("live.db-wal-cert")).expect("read live sidecar");
+    let mut sidecar =
+        std::fs::read(source_dir.join("live.db-wal-cert")).expect("read live sidecar");
     let ends = certificate_record_ends(&sidecar);
     // The CREATE TABLE and every growing INSERT append a record; bd-r919y:
     // the one-row INSERTs after it append none, so the WAL ends in commits
@@ -90,6 +113,15 @@ fn crash_image(source_dir: &Path, image_dir: &Path, loss: SidecarLoss) -> PathBu
         SidecarLoss::Emptied => Some(&[]),
         SidecarLoss::RecordPrefix => Some(&sidecar[..half]),
         SidecarLoss::TornRecord => Some(&sidecar[..half + 7]),
+        SidecarLoss::Sectors(lost) => {
+            sidecar.truncate(length_ending_across_sectors(&sidecar));
+            for (index, sector) in sidecar.chunks_mut(SECTOR).enumerate() {
+                if lost & (1 << index) != 0 {
+                    sector.fill(0);
+                }
+            }
+            Some(&sidecar)
+        }
     };
     if let Some(kept) = kept {
         std::fs::write(image_dir.join("live.db-wal-cert"), kept).expect("write cut sidecar");
@@ -125,13 +157,19 @@ fn full_commits_survive_every_loss_of_the_unsynced_certificate_suffix() {
         }
         assert_eq!(scalar(&conn, "SELECT count(*) FROM t;").await, ROWS);
 
+        let sidecar = std::fs::read(live.join("live.db-wal-cert")).expect("read live sidecar");
+        let sectors = length_ending_across_sectors(&sidecar).div_ceil(SECTOR);
+        assert!((2..=5).contains(&sectors), "{sectors} sectors");
         for loss in [
             SidecarLoss::Intact,
             SidecarLoss::Removed,
             SidecarLoss::Emptied,
             SidecarLoss::RecordPrefix,
             SidecarLoss::TornRecord,
-        ] {
+        ]
+        .into_iter()
+        .chain((0..1 << sectors).map(SidecarLoss::Sectors))
+        {
             let image = crash_image(&live, &dir.path().join(format!("{loss:?}")), loss);
             let reopened = Connection::open(image.to_str().expect("utf-8 path"))
                 .await
