@@ -190,13 +190,23 @@ fn gh290_contentless_fts5_registration_appends_stay_bounded() {
             );
         }
 
-        // Appending an already-persisted rowid must be rejected without
-        // hydrating or corrupting anything.
-        assert!(
-            conn.execute("INSERT INTO messages_fts(rowid, body) VALUES (7, 'duplicate');")
-                .await
-                .is_err(),
-            "lazy append must reject an existing persisted rowid"
+        // A contentless table owns no rowid key, so stock takes an INSERT of a
+        // persisted rowid on top of the old row (bd-qxdk4): the new text
+        // matches, and so do the old row's other terms.
+        conn.execute("INSERT INTO messages_fts(rowid, body) VALUES (7, 'duplicate');")
+            .await
+            .expect("a contentless table accepts a persisted rowid, as stock does");
+        let duplicate = conn
+            .query("SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'duplicate';")
+            .await
+            .unwrap();
+        assert_eq!(
+            duplicate
+                .iter()
+                .map(|row| row.values()[0].to_integer())
+                .collect::<Vec<_>>(),
+            vec![7],
+            "the row laid over a persisted rowid must be MATCH-visible"
         );
 
         // MATCH must see both historical and appended postings.
@@ -244,6 +254,17 @@ fn gh290_contentless_fts5_registration_appends_stay_bounded() {
             .query_row("SELECT count(*) FROM messages_fts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(stock_total, SEED_ROWS + APPEND_BATCHES * APPEND_BATCH_ROWS);
+        let stock_duplicate: i64 = sqlite
+            .query_row(
+                "SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'duplicate'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stock_duplicate, 7,
+            "stock SQLite must find the row laid over a persisted rowid"
+        );
         let leaked_probe: i64 = sqlite
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE name = 'repair_probe_ids'",
