@@ -6748,8 +6748,10 @@ mod tests {
         assert_eq!(rows, 1, "the uncommitted row must not survive the drop");
     }
 
-    // An idle connection and a retained snapshot have different consequences
-    // for sole-writer commits. Cover both plus the single-handle case.
+    // An idle connection and retained snapshots have different consequences
+    // for sole-writer commits: one open sibling leaves a commit on the
+    // synchronous path (bd-mh7cs), two send it to the group path. Neither
+    // moves a sibling's snapshot. Cover them plus the single-handle case.
     #[test]
     fn blocking_wal_sole_writer_yields_to_a_peer_snapshot()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -6807,7 +6809,7 @@ mod tests {
             write(33)?;
             assert_eq!(count()?, 32);
             #[cfg(debug_assertions)]
-            assert_eq!(conn.sync_explicit_commit_completed_count(), hits.1);
+            assert_eq!(conn.sync_explicit_commit_completed_count(), hits.1 + 1);
             peer.execute_batch("ROLLBACK")?;
             assert_eq!(count()?, 33);
             let mut insert = writer.prepare("INSERT INTO t VALUES(?1, ?2)")?;
@@ -6850,10 +6852,22 @@ mod tests {
             }
             peer.execute_batch("BEGIN")?;
             assert_eq!(count()?, 68);
+            let second = Connection::open(&path)?;
+            second.execute_batch(settings)?;
+            let second_count =
+                || second.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0));
+            second.execute_batch("BEGIN")?;
+            assert_eq!(second_count()?, 68);
+            #[cfg(debug_assertions)]
+            let before_second = conn.sync_explicit_commit_completed_count();
             block_on(conn.execute("BEGIN CONCURRENT"))?;
             assert_eq!(insert.execute([69, 69 * 7])?, 1);
             block_on(conn.execute("COMMIT"))?;
-            assert_eq!(count()?, 68);
+            #[cfg(debug_assertions)]
+            assert_eq!(conn.sync_explicit_commit_completed_count(), before_second);
+            assert_eq!((count()?, second_count()?), (68, 68));
+            second.execute_batch("ROLLBACK")?;
+            assert_eq!(second_count()?, 69);
             peer.execute_batch("ROLLBACK")?;
             assert_eq!(count()?, 69);
             #[cfg(debug_assertions)]
