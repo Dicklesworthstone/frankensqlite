@@ -57,53 +57,54 @@ impl fsqlite_func::collation::CollationFunction for AsciiCaseFoldBinary {
     }
 }
 
+/// An application may replace BINARY. An index column that names the collation
+/// follows the replacement; one with no COLLATE clause is compared bytewise all
+/// the same (bd-vtvdt, bd-mahb8). Stock runs with the same replacement here.
 #[test]
 fn wr_unique_point_probe_honors_overridden_binary() {
     asupersync::test_utils::run_test(|| async {
-        let f = Connection::open(":memory:").await.unwrap();
-        let r = rusqlite::Connection::open_in_memory().unwrap();
-        for setup in [
-            "CREATE TABLE t(id INTEGER PRIMARY KEY,a TEXT,b INTEGER,UNIQUE(a,b)) WITHOUT ROWID",
-            "INSERT INTO t VALUES(1,'stored',7)",
-        ] {
-            f.execute(setup).await.unwrap();
-            r.execute_batch(setup).unwrap();
-        }
-        let sql = "SELECT id FROM t WHERE a='STORED' AND b=7";
-        let prepared = f.prepare(sql).await.unwrap();
-        assert!(prepared.query().await.unwrap().is_empty());
-        f.register_collation_function(AsciiCaseFoldBinary);
-        // FrankenSQLite permits overriding BINARY. Match that declared ASCII
-        // comparison against explicit stock NOCASE, not SQLite's built-in
-        // BINARY override behavior (which differs on some SQLite versions).
-        let expected = stock_rows(
-            &r,
-            "SELECT id FROM t WHERE a='STORED' COLLATE NOCASE AND b=7",
-        )
-        .unwrap();
-        assert!(matches!(
-            prepared.query().await.unwrap_err(),
-            fsqlite_error::FrankenError::SchemaChanged
-        ));
-        for rows in [
-            f.prepare(sql).await.unwrap().query().await.unwrap(),
-            f.query(sql).await.unwrap(),
-        ] {
-            let actual: Vec<Vec<String>> = rows
-                .iter()
-                .map(|row| row.values().iter().map(render).collect())
-                .collect();
-            assert_eq!(
-                actual, expected,
-                "overridden BINARY must govern the index probe"
+        for (clause, expected) in [("", &[][..]), (" COLLATE BINARY", &[vec!["1".to_owned()]][..])] {
+            let f = Connection::open(":memory:").await.unwrap();
+            let r = rusqlite::Connection::open_in_memory().unwrap();
+            for setup in [
+                format!(
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY,a TEXT{clause},b INTEGER,UNIQUE(a,b)) WITHOUT ROWID"
+                ),
+                "INSERT INTO t VALUES(1,'stored',7)".to_owned(),
+            ] {
+                f.execute(&setup).await.unwrap();
+                r.execute_batch(&setup).unwrap();
+            }
+            let sql = "SELECT id FROM t WHERE a='STORED' AND b=7";
+            let prepared = f.prepare(sql).await.unwrap();
+            assert!(prepared.query().await.unwrap().is_empty());
+            f.register_collation_function(AsciiCaseFoldBinary);
+            r.create_collation("BINARY", |left, right| {
+                left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase())
+            })
+            .unwrap();
+            assert_eq!(stock_rows(&r, sql).unwrap(), expected, "stock, a TEXT{clause}");
+            assert!(matches!(
+                prepared.query().await.unwrap_err(),
+                fsqlite_error::FrankenError::SchemaChanged
+            ));
+            for rows in [
+                f.prepare(sql).await.unwrap().query().await.unwrap(),
+                f.query(sql).await.unwrap(),
+            ] {
+                let actual: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|row| row.values().iter().map(render).collect())
+                    .collect();
+                assert_eq!(actual, expected, "a TEXT{clause}");
+            }
+            assert!(
+                f.query("SELECT id FROM t WHERE a='STORED' AND b=8")
+                    .await
+                    .unwrap()
+                    .is_empty()
             );
         }
-        assert!(
-            f.query("SELECT id FROM t WHERE a='STORED' AND b=8")
-                .await
-                .unwrap()
-                .is_empty()
-        );
     });
 }
 

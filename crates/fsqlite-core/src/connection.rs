@@ -77617,6 +77617,21 @@ impl Connection {
             })
     }
 
+    /// Whether the module behind the table function `name` is one the
+    /// application registered, under a name of its own or a built-in's.
+    fn serves_application_module(&self, name: &str) -> bool {
+        if !self.custom_vtab_module_registered.get() {
+            return false;
+        }
+        let key = name.to_ascii_uppercase();
+        let modules = self.vtab_modules.borrow();
+        modules.get(&key).is_some_and(|factory| {
+            shared_default_vtab_module_registry()
+                .get(&key)
+                .is_none_or(|builtin| !Arc::ptr_eq(factory, builtin))
+        })
+    }
+
     /// Resolve declared columns and their visibility from one live factory
     /// snapshot. Hidden declarations keep their xColumn indices; unlike the
     /// synthetic rowid slot, they remain ordinary bindable column names.
@@ -178671,7 +178686,7 @@ fn collect_known_source_columns(
                 return Some(());
             }
             // An eponymous TVF can be named without arguments.
-            collect_table_function_columns(&name.name, names, out)
+            collect_table_function_columns(&name.name, lookup.connection, names, out)
         }
         TableOrSubquery::ParenJoin(from) => {
             collect_known_source_columns(&from.source, lookup, cte_scopes, names, out)?;
@@ -178684,20 +178699,37 @@ fn collect_known_source_columns(
             collect_derived_table_columns(query, lookup, cte_scopes, out)
         }
         TableOrSubquery::TableFunction { name, .. } => {
-            collect_table_function_columns(name, names, out)
+            collect_table_function_columns(name, lookup.connection, names, out)
         }
     }
 }
 
 /// bd-kj6tg: a built-in table-valued function declares a fixed set of
 /// columns, so a bare name outside it resolves outward as stock does. Its
-/// HIDDEN columns and rowid are in its scope but not in its `*`. Any other
-/// function stays opaque (`None`).
+/// HIDDEN columns and rowid are in its scope but not in its `*`. Under the
+/// name of a module the application registered, the columns are that module's
+/// (bd-ys76f). A function whose columns are unknown stays opaque (`None`).
 fn collect_table_function_columns(
     name: &str,
+    connection: Option<&Connection>,
     names: SourceNames,
     out: &mut HashSet<String>,
 ) -> Option<()> {
+    if let Some(connection) = connection
+        && connection.serves_application_module(name)
+    {
+        let (declared, hidden) = connection.table_function_column_metadata(name)?;
+        out.extend(
+            declared
+                .into_iter()
+                .map(|column| column.to_ascii_lowercase())
+                .filter(|column| names == SourceNames::Scope || !hidden.contains(column)),
+        );
+        if names == SourceNames::Scope {
+            out.extend(["rowid", "_rowid_", "oid"].map(str::to_owned));
+        }
+        return Some(());
+    }
     let declared = table_function_column_names(name)?;
     let hidden = table_function_hidden_columns(name);
     match names {
