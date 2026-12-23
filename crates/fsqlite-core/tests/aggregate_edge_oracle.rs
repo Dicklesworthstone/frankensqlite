@@ -374,3 +374,44 @@ fn values_of_the_row_beside_an_aggregate() {
         );
     });
 }
+
+/// bd-aggin: a subquery with ORDER BY, LIMIT, OFFSET or `*` reads only its own
+/// table, so an IN over it beside an aggregate waits for the aggregate. It was
+/// taken for a value of the scanned row and read count(*) before there was one,
+/// giving NULL, where main stopped with an internal error. A correlated one
+/// still runs for its row.
+#[test]
+fn subqueries_with_order_by_limit_or_star_beside_an_aggregate() {
+    const SETUP: &[&str] = &[
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER, w TEXT, k INT)",
+        "INSERT INTO p VALUES (1,10,'10',1),(2,20,'20',1),(3,30,'30',2)",
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, p INTEGER, t INTEGER)",
+        "INSERT INTO c VALUES (100,1,1),(101,1,1),(102,2,3)",
+        "CREATE TABLE one(a)",
+        "INSERT INTO one VALUES (3)",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        for sql in [
+            "SELECT count(*) IN (SELECT t FROM c ORDER BY t DESC LIMIT 1) FROM p",
+            "SELECT count(*) IN (SELECT t FROM c ORDER BY t) FROM p",
+            "SELECT count(*) + 0 IN (SELECT t FROM c LIMIT 1 OFFSET 2) FROM p",
+            "SELECT sum(v) IN (SELECT 60 FROM c LIMIT 1), count(*) FROM p",
+            "SELECT count(*) IN one, count(*) IN (SELECT * FROM one), \
+             max(v) IN (SELECT one.* FROM one) FROM p",
+            "SELECT count(*) NOT IN (SELECT t FROM c ORDER BY 1 LIMIT 2) FROM p",
+            "SELECT count(*) IN (SELECT p FROM c ORDER BY p LIMIT 1) FROM p",
+            // Grouped, in HAVING, and a scalar subquery beside the aggregate.
+            "SELECT k, count(*) IN (SELECT t FROM c ORDER BY t DESC LIMIT 1) FROM p GROUP BY k",
+            "SELECT k FROM p GROUP BY k \
+             HAVING count(*) IN (SELECT t FROM c ORDER BY t LIMIT 1)",
+            "SELECT (SELECT t FROM c ORDER BY t DESC LIMIT 1) + count(*) FROM p",
+            // A correlated one reads its row each time.
+            "SELECT id, (SELECT t FROM c WHERE c.p = p.id ORDER BY t DESC LIMIT 1) FROM p",
+            "SELECT max(v), (SELECT t FROM c WHERE c.p = p.id ORDER BY t LIMIT 1) FROM p",
+            "SELECT count(*), (SELECT t FROM c WHERE c.p = p.id ORDER BY t DESC LIMIT 1) FROM p",
+            "SELECT count(*) IN (SELECT t FROM c WHERE c.p = p.id ORDER BY t LIMIT 1) FROM p",
+        ] {
+            agree(SETUP, sql, "a subquery with ORDER BY, LIMIT or * beside an aggregate").await;
+        }
+    });
+}

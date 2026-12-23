@@ -58151,7 +58151,9 @@ fn emit_scalar_subquery_result_value(
 
 /// Prove that a simple scalar probe reads only its own row. Unknown column
 /// owners and nested scopes keep per-row evaluation. In particular a probe
-/// without a FROM clause can still reference an enclosing scan.
+/// without a FROM clause can still reference an enclosing scan. `*` reads the
+/// row of the table in FROM, and so does ORDER BY; LIMIT and OFFSET cannot
+/// read that row, so a column there belongs to an enclosing scan (bd-aggin).
 fn scalar_probe_is_independent(subquery: &SelectStatement, schema: &[TableSchema]) -> bool {
     fn local(expr: &Expr, source: Option<(&TableSchema, Option<&str>)>) -> bool {
         match expr {
@@ -58183,8 +58185,6 @@ fn scalar_probe_is_independent(subquery: &SelectStatement, schema: &[TableSchema
     };
     if subquery.with.is_some()
         || !subquery.body.compounds.is_empty()
-        || !subquery.order_by.is_empty()
-        || subquery.limit.is_some()
         || !group_by.is_empty()
         || having.is_some()
         || !windows.is_empty()
@@ -58205,8 +58205,27 @@ fn scalar_probe_is_independent(subquery: &SelectStatement, schema: &[TableSchema
     } else {
         None
     };
-    matches!(columns.as_slice(), [ResultColumn::Expr { expr, .. }] if local(expr, source))
+    let column_is_local = match columns.as_slice() {
+        [ResultColumn::Expr { expr, .. }] => local(expr, source),
+        [ResultColumn::Star] => source.is_some(),
+        [ResultColumn::TableStar(name)] => source.is_some_and(|(table, alias)| {
+            name.schema.is_none()
+                && name
+                    .name
+                    .eq_ignore_ascii_case(alias.unwrap_or(table.name.as_str()))
+        }),
+        _ => false,
+    };
+    column_is_local
         && where_clause.as_ref().is_none_or(|expr| local(expr, source))
+        && subquery.order_by.iter().all(|term| local(&term.expr, source))
+        && subquery.limit.as_ref().is_none_or(|clause| {
+            local(&clause.limit, None)
+                && clause
+                    .offset
+                    .as_ref()
+                    .is_none_or(|offset| local(offset, None))
+        })
 }
 
 /// Emit bytecode for a scalar subquery expression `(SELECT expr FROM ...)`.
