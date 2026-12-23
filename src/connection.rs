@@ -64116,7 +64116,7 @@ impl Connection {
         // `failed_commit_rollback`: Some(rollback succeeded) when a transaction
         // with pending writes was rolled back instead of committed.
         let (txn_result, committed_write, failed_commit_rollback) = if ok {
-            let concurrent_plan = if let Some(registry) = commit_registry_guard.as_mut() {
+            let mut concurrent_plan = if let Some(registry) = commit_registry_guard.as_mut() {
                 let planned = if is_concurrent_txn {
                     self.plan_concurrent_commit_with_registry(
                         registry,
@@ -64404,14 +64404,69 @@ impl Connection {
             }
 
             let commit_txn_roundtrip_start = hot_path_profile_enabled().then(Instant::now);
+            // Schema changes keep the guard for the whole wait: re-running
+            // their validation after a peer's commit can only refuse them.
+            let guarded_cx = (commit_registry_guard.is_some() && !schema_change_boundary)
+                .then(|| guarded_commit_cx(cx));
+            let attempt_cx = guarded_cx.as_ref().unwrap_or(cx);
             #[cfg(test)]
-            let commit_result = if self.fail_autocommit_commit_once.replace(false) {
+            let mut commit_result = if self.fail_autocommit_commit_once.replace(false) {
                 Err(FrankenError::Busy)
             } else {
-                txn.commit(cx).await
+                txn.commit(attempt_cx).await
             };
             #[cfg(not(test))]
-            let commit_result = txn.commit(cx).await;
+            let mut commit_result = txn.commit(attempt_cx).await;
+            // Wait for a busy writer WITHOUT the registry guard, as explicit
+            // COMMIT does (bd-39dla): the connection that owns the write lock
+            // needs the guard for its own COMMIT. Nothing was written while
+            // the attempt is `NotCommitted`, so re-validating under a fresh
+            // guard restores the Issue #115 protection.
+            if guarded_cx.is_some()
+                && matches!(
+                    commit_result,
+                    Err(FrankenError::Busy | FrankenError::BusyRecovery)
+                )
+            {
+                let budget = self.busy_retry_budget(cx);
+                let deadline = budget.timeout();
+                let started = budget.start();
+                let mut handoff = BeginBusyRetryHandoff::default();
+                while txn.pager_commit_state() == PagerCommitState::NotCommitted
+                    && self
+                        .conformal_retry_budget
+                        .borrow()
+                        .retry_allowed(started.elapsed())
+                    && let Some(wait) = handoff.next_wait(started, deadline)
+                {
+                    drop(commit_registry_guard.take());
+                    if let Err(error) = perform_begin_busy_retry_handoff(cx, wait).await {
+                        commit_result = Err(error);
+                        break;
+                    }
+                    let mut registry = lock_registry_for_commit(&self.concurrent_registry);
+                    match self.plan_concurrent_commit_with_registry(
+                        &mut registry,
+                        &pending_conflict_pages,
+                        false,
+                    ) {
+                        Ok(plan) => concurrent_plan = plan,
+                        Err(error) => {
+                            commit_result = Err(error);
+                            break;
+                        }
+                    }
+                    registry.mark_validate_done();
+                    commit_registry_guard = Some(registry);
+                    commit_result = txn.commit(attempt_cx).await;
+                    if !matches!(
+                        commit_result,
+                        Err(FrankenError::Busy | FrankenError::BusyRecovery)
+                    ) {
+                        break;
+                    }
+                }
+            }
             // bd-no6zz: an in-doubt attempt is settled, not rolled back.
             let commit_result = match commit_result {
                 Err(error) if txn.pager_commit_state().retains_commit_obligation() => {
@@ -77944,17 +77999,27 @@ impl Connection {
             // that successful commits feed the latency ring buffer even
             // when hot-path profiling is off.
             let conformal_commit_start = Instant::now();
+            // The retry loop below waits without the guard, so an attempt made
+            // under it must not wait inside the pager. A schema change keeps
+            // the guard for its whole first wait, as before.
+            let guarded_cx = (commit_registry_guard.is_some()
+                && schema_cookie_to_publish.is_none())
+            .then(|| guarded_commit_cx(cx));
+            let attempt_cx = guarded_cx.as_ref().unwrap_or(cx);
             let mut commit_res = {
                 let mut txn_guard = self.active_txn.borrow_mut();
                 if let Some(txn) = txn_guard.as_mut() {
-                    txn.commit(cx).await
+                    txn.commit(attempt_cx).await
                 } else {
                     Ok(())
                 }
             };
 
             // Busy-retry loop for commit-path lock escalation.
-            if matches!(commit_res, Err(FrankenError::Busy)) {
+            if matches!(
+                commit_res,
+                Err(FrankenError::Busy | FrankenError::BusyRecovery)
+            ) {
                 let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
                 if busy_timeout_ms > 0 {
                     let budget = self.busy_retry_budget(cx);
@@ -78033,21 +78098,25 @@ impl Connection {
                         commit_res = {
                             let mut txn_guard = self.active_txn.borrow_mut();
                             if let Some(txn) = txn_guard.as_mut() {
-                                txn.commit(cx).await
+                                txn.commit(attempt_cx).await
                             } else {
                                 Ok(())
                             }
                         };
-                        if !matches!(commit_res, Err(FrankenError::Busy)) {
+                        if !matches!(
+                            commit_res,
+                            Err(FrankenError::Busy | FrankenError::BusyRecovery)
+                        ) {
                             break;
                         }
                     }
                 }
-                if matches!(commit_res, Err(FrankenError::Busy))
-                    && self.active_txn.borrow().as_ref().is_some_and(|txn| {
-                        txn.pager_commit_state() == PagerCommitState::NotCommitted
-                    })
-                    && cx.checkpoint().is_err()
+                if matches!(
+                    commit_res,
+                    Err(FrankenError::Busy | FrankenError::BusyRecovery)
+                ) && self.active_txn.borrow().as_ref().is_some_and(|txn| {
+                    txn.pager_commit_state() == PagerCommitState::NotCommitted
+                }) && cx.checkpoint().is_err()
                 {
                     commit_res = Err(FrankenError::Abort);
                 }
@@ -124362,6 +124431,23 @@ impl Drop for TimedRegistryCommitGuard<'_> {
             record_registry_commit_lock_hold_decomposed(validate_ns, io_ns, publish_ns);
         }
     }
+}
+
+/// The context of a physical commit made while the commit registry guard is
+/// held: one attempt that does not wait.
+///
+/// Given the caller's whole budget, the pager waits for the write lock itself,
+/// for up to `busy_timeout`, and the guard stays held all that time. The
+/// connection that owns the lock needs the guard for its own COMMIT, so
+/// neither moves until the budget ends, and every other committer queues
+/// behind them. The clock is shared, so the caller's own retry loop counts
+/// from the first contention.
+fn guarded_commit_cx(cx: &Cx) -> Cx {
+    let no_wait = cx.busy_wait_budget().map_or_else(
+        || BusyWaitBudget::new(Duration::ZERO),
+        |budget| budget.with_timeout(Duration::ZERO),
+    );
+    cx.clone().with_busy_wait_budget(no_wait)
 }
 
 fn lock_registry_for_commit(registry: &Mutex<ConcurrentRegistry>) -> TimedRegistryCommitGuard<'_> {

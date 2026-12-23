@@ -671,3 +671,122 @@ fn bd_11sz4_stress_parallel_harness() {
         count("OTHER")
     );
 }
+
+/// A writer that waits for the write lock at commit must not hold up the
+/// COMMIT of the connection that owns the lock.
+///
+/// The waiter used to keep the shared commit registry while the pager waited
+/// out its whole `busy_timeout`. The owner needs that registry to commit, so
+/// both stood still until the waiter gave up, and then the waiter was refused.
+#[test]
+fn a_waiting_commit_does_not_block_the_lock_owners_commit() {
+    const HOLD: Duration = Duration::from_millis(400);
+    const PROMPT: Duration = Duration::from_millis(BUSY_TIMEOUT_MS / 2);
+
+    for waiter_sql in [
+        &["INSERT INTO b(v) VALUES ('waiter')"][..],
+        &[
+            "BEGIN CONCURRENT",
+            "INSERT INTO b(v) VALUES ('waiter')",
+            "COMMIT",
+        ][..],
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lock_owner_commit.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+        asupersync::test_utils::run_test(|| async {
+            let seed = Connection::open(&path).await.expect("open seed");
+            seed.execute_batch(
+                "PRAGMA journal_mode=WAL; \
+                 CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT); \
+                 CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT); \
+                 INSERT INTO a(v) VALUES ('seed'); INSERT INTO b(v) VALUES ('seed');",
+            )
+            .await
+            .expect("seed");
+            seed.close().await.expect("close seed");
+        });
+
+        let owns_lock = Arc::new(std::sync::Barrier::new(2));
+        let waited = Arc::new(Mutex::new(None));
+        let waiter = {
+            let (path, owns_lock, waited) =
+                (path.clone(), Arc::clone(&owns_lock), Arc::clone(&waited));
+            std::thread::spawn(move || {
+                asupersync::test_utils::run_test(move || async move {
+                    let conn = Connection::open(&path).await.expect("open waiter");
+                    conn.execute(&format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MS}"))
+                        .await
+                        .expect("busy_timeout");
+                    conn.query("SELECT count(*) FROM b").await.expect("warm");
+                    owns_lock.wait();
+                    let started = Instant::now();
+                    let mut outcome = Ok(());
+                    for sql in waiter_sql {
+                        outcome = conn.execute(sql).await.map(|_| ());
+                        if outcome.is_err() {
+                            break;
+                        }
+                    }
+                    *waited.lock().expect("waited") = Some((
+                        outcome.map_err(|error| error.to_string()),
+                        started.elapsed(),
+                    ));
+                    conn.close().await.expect("close waiter");
+                });
+            })
+        };
+
+        let owner = Arc::new(Mutex::new(None));
+        {
+            let (path, owner) = (path.clone(), Arc::clone(&owner));
+            asupersync::test_utils::run_test(move || async move {
+                let conn = Connection::open(&path).await.expect("open owner");
+                conn.execute(&format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MS}"))
+                    .await
+                    .expect("busy_timeout");
+                conn.execute("BEGIN IMMEDIATE").await.expect("begin owner");
+                conn.execute("INSERT INTO a(v) VALUES ('owner')")
+                    .await
+                    .expect("owner insert");
+                owns_lock.wait();
+                std::thread::sleep(HOLD);
+                let started = Instant::now();
+                let outcome = conn.execute("COMMIT").await.map(|_| ());
+                *owner.lock().expect("owner") = Some((
+                    outcome.map_err(|error| error.to_string()),
+                    started.elapsed(),
+                ));
+                conn.close().await.expect("close owner");
+            });
+        }
+        waiter.join().expect("waiter thread");
+
+        let (outcome, elapsed) = owner.lock().expect("owner").take().expect("owner ran");
+        println!("PROBE {waiter_sql:?}: owner {outcome:?} in {elapsed:?}");
+        let (waiter_outcome, waiter_elapsed) =
+            waited.lock().expect("waited").take().expect("waiter ran");
+        println!("PROBE {waiter_sql:?}: waiter {waiter_outcome:?} in {waiter_elapsed:?}");
+        assert_eq!(outcome, Ok(()), "{waiter_sql:?}: the owner commits");
+        assert!(elapsed < PROMPT, "{waiter_sql:?}: owner took {elapsed:?}");
+        assert_eq!(waiter_outcome, Ok(()), "{waiter_sql:?}: the waiter commits");
+        assert!(
+            waiter_elapsed >= HOLD,
+            "{waiter_sql:?}: the waiter must have met the held lock ({waiter_elapsed:?})"
+        );
+
+        let stock = rusqlite::Connection::open(&path).expect("open stock");
+        for table in ["a", "b"] {
+            let rows: i64 = stock
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(rows, 2, "{waiter_sql:?}: table {table}");
+        }
+        let integrity: String = stock
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity_check");
+        assert_eq!(integrity, "ok");
+    }
+}
