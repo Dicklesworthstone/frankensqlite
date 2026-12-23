@@ -94,6 +94,41 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-22 - KEPT (bd-f333j: builtin window functions keep one running state per partition instead of recomputing each row's frame; seven bounded-frame shapes go from quadratic to linear, 0.2-1.9 s to under 10 ms at 5,000 rows; still 1.2x to 1.7x stock 3.54.1's instructions at 200,000 rows)
+
+- Target: `SELECT max(s), min(s), total(s), count(*) FROM (SELECT <call> OVER (<frame>) AS s FROM t)` over
+  `t(k INTEGER PRIMARY KEY, x INTEGER)`, `:memory:`, through the release-perf CLI. This is one statement shape, not a
+  whole job, and no scoreboard row covers it.
+- Change: `crates/fsqlite-core/src/connection.rs`. Builtins share the step / inverse evaluator that application window
+  functions already used; peer groups and RANGE bounds come from cursors built once per partition.
+- Arms: base is the commit before the change, port the change, both built on rch worker hz4 (ELF SHA-256 561cff1d..,
+  5ae5e53e..), and stock is the 3.54.1 shell. thinkstation1 (Threadripper PRO 5975WX), governor `performance`, shared
+  host, load average about 120-140. Every arm's answer equals stock's on every shape.
+- 5,000 rows, seconds net of the load, median of 3, the three arms interleaved in one run:
+
+  | frame | base | port | stock |
+  |---|---|---|---|
+  | `sum` ROWS UNBOUNDED PRECEDING..CURRENT ROW | 0.592 | < 0.01 | < 0.01 |
+  | `sum` ROWS CURRENT ROW..UNBOUNDED FOLLOWING | 0.618 | < 0.01 | < 0.01 |
+  | `sum` ROWS 1000 PRECEDING..CURRENT ROW | 0.216 | < 0.01 | < 0.01 |
+  | `sum` RANGE 1000 PRECEDING..CURRENT ROW | 1.585 | < 0.01 | < 0.01 |
+  | `sum` RANGE UNBOUNDED PRECEDING..5 FOLLOWING | 1.870 | < 0.01 | < 0.01 |
+  | `count(*)` ROWS CURRENT ROW..UNBOUNDED FOLLOWING | 0.340 | < 0.01 | < 0.01 |
+  | `avg` in two partitions, ROWS UNBOUNDED PRECEDING..CURRENT ROW | 0.271 | < 0.01 | < 0.01 |
+
+- 200,000 rows, user instructions of the whole run in millions, table load included, port / stock: 2976 / 1745,
+  3049 / 2190, 3052 / 2411, 3476 / 3003, 3405 / 2228, 2880 / 2016, 3278 / 2419 in the order above. The base was not run
+  at this size. Seconds are not quoted: the port against a copy of itself read 0.82x to 1.27x on this host.
+- Default-frame controls at 200,000 rows, same counter, base to port: `sum`, `rank`, `dense_rank`, `row_number`, `lag`
+  and `max` within 0.2%; `ntile` +2.2%, `first_value` +1.4%, `last_value` +1.1%. Not profiled; the change evaluates a
+  builtin's arguments once per row, as stock does, where `first_value(random())` drew a new number for every frame.
+- Keeper: `bd_f333j_window_frame_evaluation_oracle`. The base CLI gives 14 of its 41 queries an answer that is not
+  stock's (peers under the default frame, REAL running sums, volatile arguments); the port CLI gives none.
+- Not fixed: a sliding `min` / `max` still builds a fresh state per row (100 PRECEDING, 200,000 rows: 16433 against
+  stock's 2473). bd-d6x0w has it.
+- Retry condition for the rest of the gap to stock: a profile of a window statement in which the evaluator, not the
+  load or the outer aggregate, holds more than 30% of the instructions.
+
 ## 2026-12-21 - REJECTED AS A DEFAULT (#551 vectorized join/aggregate/sort route: 1.04x to 2.6x slower than the scalar route at 1,000 and 20,000 rows, 13x to 50x slower for grouping and joins at 200,000; now opt-in)
 
 - Target: eligible equi-joins, GROUP BY and ORDER BY through the public `Connection`, on `:memory:` and file databases.
