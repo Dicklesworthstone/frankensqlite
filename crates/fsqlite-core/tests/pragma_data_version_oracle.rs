@@ -8,10 +8,15 @@
 //! connection. FrankenSQLite previously approximated it with the schema cookie,
 //! which both missed peer DML (schema cookie does not move on ordinary
 //! INSERT/UPDATE/DELETE) and false-positived on own DDL (schema cookie moves on
-//! own CREATE/DROP). The fix binds it to the shared MVCC commit clock
-//! (`stable_commit_seq`) minus this connection's own finalized write commits.
+//! own CREATE/DROP), and then with a count kept in this process, which missed
+//! every commit of another process. The pager now counts the commits of others
+//! as it takes them in, wherever they were made.
 //!
-//! This test drives the identical four-case scenario against a file-backed
+//! `data_version_moves_with_stock_step_by_step` runs one list of steps on both
+//! engines, with the peer in this process, in another fsqlite process and in a
+//! stock process.
+//!
+//! The first test drives the identical four-case scenario against a file-backed
 //! FrankenSQLite database (two connections A/B) and a file-backed stock SQLite
 //! database (rusqlite, two connections), and asserts the change/no-change
 //! vector matches stock on all four:
@@ -148,4 +153,208 @@ fn data_version_matches_stock_on_all_four_cases() {
             "(d) after reopen, a peer commit must still bump data_version"
         );
     });
+}
+
+/// Who runs a step: the connection whose `data_version` is read, or its peer.
+#[derive(Clone, Copy, PartialEq)]
+enum Who {
+    Own,
+    Peer,
+}
+use Who::{Own, Peer};
+
+type Step = (Who, &'static str);
+
+/// `data_version` is read before and after each step. A step that starts or
+/// ends a read transaction of the reading connection is a step like any other.
+const STEPS: &[Step] = &[
+    (Own, "INSERT INTO t VALUES (1)"),
+    (Own, "CREATE TABLE u(y)"),
+    (Own, "BEGIN; INSERT INTO t VALUES (2); INSERT INTO u VALUES (2); COMMIT"),
+    (Own, "BEGIN; INSERT INTO t VALUES (3); ROLLBACK"),
+    (Peer, "INSERT INTO t VALUES (4)"),
+    (Peer, "SELECT count(*) FROM t"),
+    (Peer, "UPDATE t SET x = x + 1"),
+    (Own, "INSERT INTO t VALUES (5)"),
+    (Peer, "CREATE TABLE v(z)"),
+    (Peer, "BEGIN; INSERT INTO t VALUES (6); ROLLBACK"),
+    // The value holds still inside a read transaction and moves after it.
+    (Own, "BEGIN; SELECT count(*) FROM t"),
+    (Peer, "INSERT INTO t VALUES (7)"),
+    (Own, "COMMIT"),
+    (Own, "DELETE FROM t WHERE x = 5"),
+    (Peer, "DELETE FROM t WHERE x = 7"),
+    (Peer, "PRAGMA user_version = 5"),
+    (Own, "PRAGMA user_version = 6"),
+];
+
+/// Own work that commits nothing new to the database. Kept apart: SQLite
+/// promises only that own commits leave the value alone.
+const OWN_MAINTENANCE: &[Step] = &[
+    (Own, "INSERT INTO t VALUES (1)"),
+    (Own, "PRAGMA wal_checkpoint(PASSIVE)"),
+    (Own, "INSERT INTO t VALUES (2)"),
+    (Own, "PRAGMA wal_checkpoint(TRUNCATE)"),
+    (Own, "INSERT INTO t VALUES (3)"),
+    (Own, "VACUUM"),
+    (Own, "INSERT INTO t VALUES (4)"),
+    (Peer, "INSERT INTO t VALUES (5)"),
+    (Own, "PRAGMA wal_checkpoint(TRUNCATE)"),
+    (Peer, "INSERT INTO t VALUES (6)"),
+    (Own, "INSERT INTO t VALUES (7)"),
+];
+
+const CHILD_TEST: &str = "data_version_peer_child";
+const ENV_ENGINE: &str = "FSQLITE_DATA_VERSION_ENGINE";
+const ENV_DB: &str = "FSQLITE_DATA_VERSION_DB";
+const ENV_SQL: &str = "FSQLITE_DATA_VERSION_SQL";
+
+/// Not a test of its own: the peer process of the tests below.
+#[test]
+fn data_version_peer_child() {
+    let Ok(engine) = std::env::var(ENV_ENGINE) else {
+        return;
+    };
+    let db = std::env::var(ENV_DB).unwrap();
+    let sql = std::env::var(ENV_SQL).unwrap();
+    if engine == "stock" {
+        stock_run(&rusqlite::Connection::open(db).unwrap(), &sql);
+    } else {
+        asupersync::test_utils::run_test(move || async move {
+            let conn = Connection::open(db).await.unwrap();
+            frank_run(&conn, &sql).await;
+            conn.close().await.unwrap();
+        });
+    }
+}
+
+fn run_in_child(engine: &str, db: &str, sql: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env(ENV_ENGINE, engine)
+        .env(ENV_DB, db)
+        .env(ENV_SQL, sql)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{engine} peer failed on {sql}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn stock_run(conn: &rusqlite::Connection, sql: &str) {
+    for statement in sql.split("; ") {
+        let mut prepared = conn.prepare(statement).unwrap();
+        let mut rows = prepared.query([]).unwrap();
+        while rows
+            .next()
+            .unwrap_or_else(|error| panic!("stock: {statement}: {error}"))
+            .is_some()
+        {}
+    }
+}
+
+async fn frank_run(conn: &Connection, sql: &str) {
+    for statement in sql.split("; ") {
+        conn.query(statement)
+            .await
+            .unwrap_or_else(|error| panic!("fsqlite: {statement}: {error}"));
+    }
+}
+
+fn seed(dir: &tempfile::TempDir, name: &str, journal_mode: &str) -> String {
+    let path = dir.path().join(name).to_string_lossy().into_owned();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    stock_run(&conn, &format!("PRAGMA journal_mode = {journal_mode}; CREATE TABLE t(x)"));
+    path
+}
+
+/// Which steps moved the value, on stock with a peer in another process.
+fn stock_moves(steps: &[Step], journal_mode: &str) -> Vec<bool> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed(&dir, "stock.db", journal_mode);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    steps
+        .iter()
+        .map(|(who, sql)| {
+            let before = stock_dv(&conn);
+            match who {
+                Own => stock_run(&conn, sql),
+                Peer => run_in_child("stock", &db, sql),
+            }
+            stock_dv(&conn) != before
+        })
+        .collect()
+}
+
+/// The same on fsqlite; `peer` is "local" for a connection in this process.
+fn frank_moves(steps: &'static [Step], journal_mode: &str, peer: &'static str) -> Vec<bool> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed(&dir, "frank.db", journal_mode);
+    let moves = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let out = std::sync::Arc::clone(&moves);
+    asupersync::test_utils::run_test(move || async move {
+        let conn = Connection::open(&db).await.unwrap();
+        let local = if peer == "local" {
+            Some(Connection::open(&db).await.unwrap())
+        } else {
+            None
+        };
+        for (who, sql) in steps {
+            let before = frank_dv(&conn).await;
+            assert!(before > 0, "0 reads as \"never read\" to a caller");
+            match (who, &local) {
+                (Own, _) => frank_run(&conn, sql).await,
+                (Peer, Some(local)) => frank_run(local, sql).await,
+                (Peer, None) => run_in_child(peer, &db, sql),
+            }
+            let after = frank_dv(&conn).await;
+            assert_eq!(after, frank_dv(&conn).await, "two reads in a row after {sql}");
+            out.lock().unwrap().push(after != before);
+        }
+    });
+    let moves = moves.lock().unwrap().clone();
+    assert_eq!(moves.len(), steps.len());
+    moves
+}
+
+fn assert_moves_with_stock(steps: &'static [Step], journal_mode: &str) {
+    let stock = stock_moves(steps, journal_mode);
+    assert!(
+        stock.iter().any(|moved| *moved) && !stock.iter().all(|moved| *moved),
+        "the steps must tell a moving value from a still one: {stock:?}"
+    );
+    for peer in ["local", "fsqlite", "stock"] {
+        let frank = frank_moves(steps, journal_mode, peer);
+        let wrong: Vec<_> = steps
+            .iter()
+            .zip(stock.iter().zip(&frank))
+            .filter(|(_, (stock, frank))| stock != frank)
+            .map(|((who, sql), (stock, _))| {
+                let who = if *who == Own { "own" } else { "peer" };
+                format!("{who} {sql}: stock moved = {stock}")
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "journal_mode={journal_mode}, {peer} peer, differs from stock on {wrong:#?}"
+        );
+    }
+}
+
+#[test]
+fn data_version_moves_with_stock_step_by_step() {
+    assert_moves_with_stock(STEPS, "wal");
+}
+
+#[test]
+fn data_version_stays_put_across_own_checkpoints_and_vacuum() {
+    assert_moves_with_stock(OWN_MAINTENANCE, "wal");
+}
+
+/// The checkpoints do nothing here; the rest are commits through the journal.
+#[test]
+fn data_version_moves_with_stock_in_rollback_mode() {
+    assert_moves_with_stock(OWN_MAINTENANCE, "delete");
 }

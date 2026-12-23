@@ -11558,6 +11558,10 @@ pub(crate) struct PagerInner<F: VfsFile> {
     /// complete, so a begin that finds that no frame since touched the
     /// metadata may clear this one too (bd-w4pr1.8).
     own_commit_jumped_peers: bool,
+    /// Moves whenever this pager takes in commits it did not make itself, by
+    /// another connection or another process; see
+    /// [`SimplePager::peer_change_epoch`].
+    peer_change_epoch: u64,
     /// Identity-wide image generation this handle last adopted.
     image_generation: u64,
     /// GH#410: the durable page-1 freelist metadata names more entries than
@@ -14332,6 +14336,10 @@ impl<F: VfsFile> PagerInner<F> {
             .get()
             .saturating_sub(self.commit_seq.get());
         self.commit_seq = self.commit_seq.max(certified_commit_seq);
+        // An own commit is one of them; any more are peers'.
+        if newly_visible_commits > 1 {
+            self.peer_change_epoch = self.peer_change_epoch.wrapping_add(1);
+        }
         self.committed_wal_visible_commit_count = self
             .committed_wal_visible_commit_count
             .checked_add(newly_visible_commits)
@@ -14659,6 +14667,7 @@ impl<F: VfsFile> PagerInner<F> {
             image_replaced || probe.visible_commit_seq != self.commit_seq || probe.durable_identity_changed;
         if page_cache_invalidated {
             cache.clear();
+            self.peer_change_epoch = self.peer_change_epoch.wrapping_add(1);
         }
         // Cache the freshly-verified committed page 1 so the immediately
         // following open/schema reload serves page 1 from the buffer pool
@@ -22882,6 +22891,9 @@ where
     ) {
         self.cache.evict_changed(pages);
         let advanced = signature.commit_seq > inner.commit_seq;
+        if advanced {
+            inner.peer_change_epoch = inner.peer_change_epoch.wrapping_add(1);
+        }
         inner.record_local_wal_commit_at(signature.commit_seq);
         inner.own_commit_jumped_peers = false;
         inner.wal_refresh_signature = Some(signature);
@@ -27145,6 +27157,18 @@ where
         self.cache.image_epoch()
     }
 
+    /// Moves whenever this pager has taken in commits it did not make itself:
+    /// another connection's or another process's, as stock SQLite's
+    /// `Pager.iDataVersion`. A begin (or any other refresh) takes them in, so
+    /// a caller that wants the current answer begins a transaction first.
+    #[must_use]
+    pub fn peer_change_epoch(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer_change_epoch
+    }
+
     /// Returns the database page size.
     #[must_use]
     pub fn page_size(&self) -> PageSize {
@@ -29825,6 +29849,7 @@ where
                 durable_freelist_view: freelist.iter().map(|page| page.get()).collect(),
                 committed_metadata_needs_refresh: defer_wal_freelist,
                 own_commit_jumped_peers: false,
+                peer_change_epoch: 0,
                 freelist,
                 abandoned_eof_reservations: Vec::new(),
                 // GH#410: the durable chain named entries this load could not
@@ -30402,6 +30427,7 @@ where
                     .collect(),
                 committed_metadata_needs_refresh: false,
                 own_commit_jumped_peers: false,
+                peer_change_epoch: 0,
                 freelist,
                 abandoned_eof_reservations: Vec::new(),
                 freelist_repair_pending: false,

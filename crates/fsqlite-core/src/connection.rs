@@ -5720,6 +5720,25 @@ impl PagerBackend {
         }
     }
 
+    /// How often the pager has taken in commits of other connections and
+    /// processes; see `SimplePager::peer_change_epoch`. `None` for native ECS
+    /// storage, which keeps no such count.
+    #[must_use]
+    pub fn peer_change_epoch(&self) -> Option<u64> {
+        match self {
+            Self::Memory(p) => Some(p.peer_change_epoch()),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => Some(p.peer_change_epoch()),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => Some(p.peer_change_epoch()),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => Some(p.peer_change_epoch()),
+            Self::Custom(p) => Some(p.peer_change_epoch()),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => None,
+        }
+    }
+
     /// Returns a string identifying the backend kind for diagnostics.
     #[must_use]
     pub fn kind_str(&self) -> &'static str {
@@ -19513,12 +19532,12 @@ pub struct Connection {
     /// transaction. Kept separate from the floor used to refresh mirrors.
     last_pager_commit_seq: Cell<Option<CommitSeq>>,
     /// bd-pragma-data-version-approximation-b3dpn: count of write commits made
-    /// by THIS connection. `PRAGMA data_version` returns
-    /// `data_version_global - data_version_own_commits`: an own write commit
-    /// bumps BOTH the shared per-database counter and this one, so they cancel
-    /// and the reported value is unchanged (matching stock, where own commits —
-    /// DML *or* DDL — never move data_version); another connection's commit bumps
-    /// only the shared counter and is therefore observed as a change. Both are
+    /// by THIS connection. An own write commit bumps BOTH the shared
+    /// per-database counter and this one, so
+    /// `data_version_global - data_version_own_commits` counts the commits of
+    /// the other connections in this process. That is `PRAGMA data_version` on
+    /// native ECS storage; elsewhere the pager's own count, which sees other
+    /// processes too, answers it (`Connection::data_version`). Both are
     /// incremented together in `emit_differential_commit_invalidations`, which
     /// every commit-entry path invokes exactly once per successful write commit
     /// (never on rollback or read-only commits).
@@ -122779,20 +122798,8 @@ impl Connection {
                     values: vec![SqliteValue::Text(name.into())],
                 })
                 .collect()),
-            // PRAGMA data_version — stock semantics: a per-connection change
-            // counter that advances when ANOTHER connection commits a change and
-            // stays constant across commits (DML or DDL) on this same
-            // connection. bd-pragma-data-version-approximation-b3dpn: computed as
-            // the shared per-database write-commit counter (`data_version_global`,
-            // bumped exactly once per write commit by whichever connection
-            // commits) minus this connection's own write commits, so own commits
-            // cancel and only peers' commits are observed as a change. (Was
-            // previously approximated with the schema cookie, which both MISSED
-            // peer DML and FALSE-POSITIVED on own DDL.)
             "data_version" => {
-                let global = self.data_version_global.load(AtomicOrdering::Acquire);
-                let own = self.data_version_own_commits.get();
-                let data_version = global.saturating_sub(own);
+                let data_version = self.data_version().await?;
                 Ok(vec![Row {
                     values: vec![SqliteValue::Integer(
                         i64::try_from(data_version).unwrap_or(i64::MAX),
@@ -122932,6 +122939,30 @@ impl Connection {
     pub async fn repair_freelist(&self) -> Result<u32> {
         let cx = self.op_cx()?;
         self.pager.repair_durable_freelist(&cx).await
+    }
+
+    /// `PRAGMA data_version`: a number that moves when another connection, in
+    /// this process or any other, has committed to the database, and stays
+    /// put across this connection's own commits.
+    ///
+    /// The pager counts the commits of others as it takes them in, which a
+    /// begin does. So, as in stock, the value is read inside a read
+    /// transaction, and it holds still while one is open.
+    async fn data_version(&self) -> Result<u64> {
+        if self.pager.peer_change_epoch().is_some() && self.active_txn.borrow().is_none() {
+            let cx = self.op_cx()?;
+            let mut txn = self
+                .begin_pager_txn_with_busy_timeout(&self.pager, &cx, TransactionMode::ReadOnly, false)
+                .await?;
+            txn.rollback(&cx).await?;
+        }
+        let peer_changes = self.pager.peer_change_epoch().unwrap_or_else(|| {
+            self.data_version_global
+                .load(AtomicOrdering::Acquire)
+                .saturating_sub(self.data_version_own_commits.get())
+        });
+        // Never 0, which a caller may use for "not read yet".
+        Ok(peer_changes.saturating_add(1))
     }
 
     async fn pragma_database_header(&self) -> Result<Option<DatabaseHeader>> {
@@ -175741,9 +175772,8 @@ struct SharedMvccCoordinationState {
     committed_schema_cookie: Arc<AtomicU32>,
     open_connection_count: Arc<AtomicUsize>,
     /// bd-pragma-data-version-approximation-b3dpn: shared count of write commits
-    /// across every connection to this database. `PRAGMA data_version` returns
-    /// this minus the reading connection's own write-commit count, so it moves
-    /// only when ANOTHER connection commits (stock semantics).
+    /// across every connection to this database in this process; see
+    /// `Connection::data_version_own_commits`.
     data_version_global: Arc<AtomicU64>,
     /// bd-11sz4: dense count of concurrent write commits, bumped under the
     /// commit registry guard once the commit is physically visible. See
