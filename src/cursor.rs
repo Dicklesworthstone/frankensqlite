@@ -8390,6 +8390,9 @@ impl<P: PageWriter> BtCursor<P> {
             ptrs[i] = new_content_offset as u16;
         }
 
+        header.first_freeblock = 0;
+        header.fragmented_free_bytes = 0;
+
         // Check if new cell fits.
         let ptr_array_end_with_new = ptr_array_end + 2;
         let fits = ptr_array_end_with_new
@@ -16546,6 +16549,48 @@ mod tests {
                 shared.borrow().pages.contains_key(&old_overflow_head.get()),
                 "the old separator must retain ownership of its overflow chain until balance succeeds"
             );
+        });
+    }
+
+    /// GH mcp_agent_mail_rust#439: standard SQLite leaves freeblocks and
+    /// fragments on an interior index page. The repacking that replaces a
+    /// separator moves the cells over them, so the header must drop both.
+    #[test]
+    fn test_interior_replacement_retires_the_free_metadata_of_a_fragmented_page() {
+        run_async(async {
+            let cx = Cx::new();
+            let separator = b"separator".repeat(8);
+            let mut page = build_interior_index(&[(pn(3), &separator)], pn(4));
+            let mut header = cell::parse_page_header(&page, pn(2)).unwrap();
+            // A 16-byte freeblock and three fragmented bytes follow the cell.
+            let old_offset = header.content_offset(USABLE);
+            let new_offset = old_offset - 19;
+            page.copy_within(old_offset..USABLE as usize, new_offset);
+            header.cell_content_offset = u32::try_from(new_offset).unwrap();
+            header.first_freeblock = u16::try_from(USABLE - 16).unwrap();
+            header.fragmented_free_bytes = 3;
+            let freeblock = usize::from(header.first_freeblock);
+            page[freeblock..freeblock + 2].copy_from_slice(&0_u16.to_be_bytes());
+            page[freeblock + 2..freeblock + 4].copy_from_slice(&16_u16.to_be_bytes());
+            header.write(&mut page, 0);
+            let pointers = [u16::try_from(new_offset).unwrap()];
+            cell::write_cell_pointers(&mut page, 0, &header, &pointers);
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, page);
+
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, false);
+            let entry = cursor.load_page(&cx, pn(2)).await.unwrap();
+            cursor.stack.push(entry);
+            cursor.at_eof = false;
+            let replaced = cursor.replace_interior_cell(&cx, b"replacement").await;
+            assert!(!replaced.unwrap(), "the page has room for the new cell");
+            assert_eq!(cursor.payload(&cx).await.unwrap(), b"replacement");
+
+            let page = &cursor.pager.pages[&2];
+            let header = cell::parse_page_header(page, pn(2)).unwrap();
+            assert_eq!(header.first_freeblock, 0);
+            assert_eq!(header.fragmented_free_bytes, 0);
+            assert_eq!(header.content_offset(USABLE), USABLE as usize - 16);
         });
     }
 
