@@ -2318,7 +2318,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         {
             // The commit is published. A mark left set only makes the next
             // commit check the file for a dead writer's tail (bd-nga3r).
-            warn!(%error, "published WAL append left its in-flight mark set");
+            tracing::warn!(%error, "published WAL append left its in-flight mark set");
         }
     }
 

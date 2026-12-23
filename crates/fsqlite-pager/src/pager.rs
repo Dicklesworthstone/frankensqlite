@@ -34359,7 +34359,6 @@ where
     /// Capture the SSI witnesses, not the contents of the bounded read
     /// cache. The cache may miss reads or include unrelated metadata. A
     /// Busy retry can replan, so replace rather than accumulate the set.
-    #[cfg(all(feature = "native", any(unix, windows)))]
     pub(crate) fn set_wal_serializable_reads(&mut self, pages: impl Iterator<Item = PageNumber>) {
         self.serializable_reads.clear();
         if self.journal_mode != JournalMode::Wal || self.mode != TransactionMode::Concurrent {
