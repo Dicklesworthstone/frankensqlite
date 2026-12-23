@@ -144,21 +144,27 @@ fn compiled_program_survives_explicit_write_commit_and_matches_stock() {
                 RusqliteConnection::open_in_memory().unwrap()
             };
 
-            let setup = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);";
+            let setup = "
+                CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                CREATE TABLE src (v TEXT);
+                INSERT INTO src VALUES ('alpha');
+            ";
             if file_backed {
                 fsq.execute("PRAGMA journal_mode=WAL;").await.unwrap();
                 stk.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
             }
-            fsq.execute(setup).await.unwrap();
+            fsq.execute_batch(setup).await.unwrap();
             stk.execute_batch(setup).unwrap();
 
-            // Warm the compiled-program cache with an explicit write txn.
-            let insert_sql = "INSERT INTO t(v) SELECT 'alpha';";
+            // Warm the compiled-program cache with an explicit write txn. The
+            // INSERT reads a table: since GH#491 a SELECT without a FROM is
+            // replayed as VALUES, which compiles no program.
+            let insert_sql = "INSERT INTO t(v) SELECT v FROM src;";
             fsq_in_txn(&fsq, insert_sql).await.unwrap();
             stock_in_txn(&stk, insert_sql).unwrap();
 
-            // Second explicit write txn with the same literal INSERT must hit
-            // the compiled-program cache with zero misses.
+            // Second explicit write txn with the same INSERT must hit the
+            // compiled-program cache with zero misses.
             reset_hot_path_profile();
             fsq_in_txn(&fsq, insert_sql).await.unwrap();
             stock_in_txn(&stk, insert_sql).unwrap();
@@ -372,16 +378,19 @@ fn statistics_planned_query_expires_after_write_commit_while_plain_dml_survives(
             CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER NOT NULL);
             CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER NOT NULL);
             CREATE INDEX b_k ON b(k);
+            CREATE TABLE src (k INTEGER);
             INSERT INTO a VALUES (1, 10), (2, 20), (3, 30);
             INSERT INTO b VALUES (1, 10), (2, 20), (3, 30), (4, 10);
+            INSERT INTO src VALUES (10);
             ANALYZE;
         ";
         fsq.execute_batch(setup).await.unwrap();
         stk.execute_batch(setup).unwrap();
 
-        // Prime a plain INSERT (reads no row statistics) and a two-table join
-        // (reads sqlite_stat1 / join row estimates).
-        let ins_sql = "INSERT INTO a(k) SELECT 10;";
+        // Prime a plain INSERT (reads no row statistics; from a table, so that
+        // it compiles a program) and a two-table join (reads sqlite_stat1 /
+        // join row estimates).
+        let ins_sql = "INSERT INTO a(k) SELECT k FROM src;";
         let join_sql = "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id;";
 
         fsq_in_txn(&fsq, ins_sql).await.unwrap();
