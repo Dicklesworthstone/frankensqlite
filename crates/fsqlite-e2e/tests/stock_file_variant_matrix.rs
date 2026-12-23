@@ -1099,6 +1099,160 @@ fn auto_vacuum_reads_after_incremental_vacuum_in_a_transaction() {
     }
 }
 
+/// bd-qkniy: what a transaction allocates and frees after its PRAGMA
+/// incremental_vacuum. The pager kept the size and the freelist the vacuum
+/// left, so COMMIT cut off the pages a later INSERT had added, lost the ones a
+/// later DELETE had freed, and refused a page the transaction had both freed
+/// and used again. ROLLBACK put such a page on the freelist while the table
+/// still used it, and ROLLBACK TO handed one page out twice. `seen` records
+/// what the engine itself reads in between. Every shape runs before the test
+/// fails, so one failure does not hide another.
+#[test]
+fn auto_vacuum_writes_after_incremental_vacuum_in_a_transaction() {
+    const INCREMENTAL_WAL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL;
+         PRAGMA journal_mode = WAL;";
+    const LAYOUT_DEPENDENT: &[&str] = &[];
+    let delete = "DELETE FROM t WHERE x BETWEEN 10 AND 40;";
+    let copy = "INSERT INTO t SELECT x + 100, y FROM t WHERE y LIKE '%5';";
+    let double = "INSERT INTO t SELECT x + 200, y FROM t;";
+    let see = "INSERT INTO seen SELECT count(*), sum(x), sum(length(y)) FROM t;";
+    let large =
+        |x: u32, bytes: u32| format!("INSERT INTO t VALUES ({x}, printf('%.*c', {bytes}, 'g'));");
+    let mut failed = Vec::new();
+    for (name, writes, same_pragmas) in [
+        (
+            "grow_past_the_vacuumed_end",
+            format!("BEGIN; {delete} PRAGMA incremental_vacuum; {copy} {double} {see} COMMIT;"),
+            FREELIST,
+        ),
+        (
+            "grow_past_the_vacuumed_end_after_a_committed_delete",
+            format!("{delete} BEGIN; PRAGMA incremental_vacuum; {copy} {double} {see} COMMIT;"),
+            FREELIST,
+        ),
+        (
+            "grow_past_the_original_end",
+            format!(
+                "BEGIN; {delete} PRAGMA incremental_vacuum; {} {see} COMMIT; {double}",
+                large(500, 40_000)
+            ),
+            FREELIST,
+        ),
+        (
+            "partial_vacuum_then_commit",
+            format!("BEGIN; {delete} PRAGMA incremental_vacuum(3); COMMIT; {double}"),
+            LAYOUT_DEPENDENT,
+        ),
+        (
+            "large_row_after_a_partial_vacuum",
+            format!(
+                "BEGIN; {delete} PRAGMA incremental_vacuum(3); {} {see} COMMIT;",
+                large(500, 3000)
+            ),
+            LAYOUT_DEPENDENT,
+        ),
+        (
+            "delete_after_a_partial_vacuum",
+            format!(
+                "BEGIN; {delete} PRAGMA incremental_vacuum(3); DELETE FROM t WHERE x > 45;
+                 {see} COMMIT; {double}"
+            ),
+            LAYOUT_DEPENDENT,
+        ),
+        (
+            "delete_after_a_partial_vacuum_of_a_committed_delete",
+            format!(
+                "{delete} BEGIN; PRAGMA incremental_vacuum(3); {copy}
+                 DELETE FROM t WHERE x > 45; COMMIT; {double}"
+            ),
+            LAYOUT_DEPENDENT,
+        ),
+        (
+            "two_vacuums_with_writes_between",
+            format!(
+                "BEGIN; {delete} PRAGMA incremental_vacuum(2); {} DELETE FROM t WHERE x > 45;
+                 PRAGMA incremental_vacuum; {copy} {double} {see} COMMIT;",
+                large(500, 3000)
+            ),
+            FREELIST,
+        ),
+        (
+            "rolled_back_after_reusing_a_freed_page",
+            format!(
+                "BEGIN; {delete} PRAGMA incremental_vacuum(1); {} ROLLBACK; {see} {} {see}",
+                large(500, 3000),
+                large(501, 9000)
+            ),
+            FREELIST,
+        ),
+        (
+            "rolled_back_after_reusing_a_cut_off_page",
+            format!(
+                "BEGIN; {delete} PRAGMA incremental_vacuum; {} ROLLBACK; {see} {} {see}",
+                large(500, 5000),
+                large(501, 9000)
+            ),
+            FREELIST,
+        ),
+        (
+            "rolled_back_after_cutting_off_new_pages",
+            format!(
+                "BEGIN; {} DELETE FROM t WHERE x = 500 OR x BETWEEN 10 AND 40;
+                 PRAGMA incremental_vacuum; ROLLBACK; {see} {} {see}",
+                large(500, 6000),
+                large(501, 9000)
+            ),
+            LAYOUT_DEPENDENT,
+        ),
+        (
+            "savepoint_after_the_vacuum_rolled_back",
+            format!(
+                "{delete} BEGIN; PRAGMA incremental_vacuum(3); SAVEPOINT s; {copy} ROLLBACK TO s;
+                 {see} INSERT INTO t SELECT x + 200, y FROM t WHERE x < 50; {see} COMMIT;"
+            ),
+            LAYOUT_DEPENDENT,
+        ),
+        (
+            "savepoint_after_the_vacuum_rolled_back_past_the_original_end",
+            format!(
+                "BEGIN; {delete} PRAGMA incremental_vacuum; SAVEPOINT s; {} ROLLBACK TO s; {see}
+                 {copy} {see} COMMIT; {double}",
+                large(500, 40_000)
+            ),
+            FREELIST,
+        ),
+        (
+            "savepoint_before_the_vacuum_rolled_back",
+            format!(
+                "BEGIN; SAVEPOINT s; {delete} PRAGMA incremental_vacuum(1); {} ROLLBACK TO s;
+                 {see} {} {see} COMMIT;",
+                large(500, 6000),
+                large(501, 9000)
+            ),
+            FREELIST,
+        ),
+        (
+            "vacuum_after_a_rolled_back_savepoint",
+            format!(
+                "{delete} BEGIN; SAVEPOINT s; {} ROLLBACK TO s; PRAGMA incremental_vacuum;
+                 {see} COMMIT; {double}",
+                large(500, 3000)
+            ),
+            LAYOUT_DEPENDENT,
+        ),
+    ] {
+        for (journal, setup) in [("rollback journal", INCREMENTAL), ("WAL", INCREMENTAL_WAL)] {
+            let schema = format!("{} CREATE TABLE seen(n, x, bytes);", av_table(60));
+            let mut case = Case::new(name, setup, schema, &writes);
+            case.same_pragmas = same_pragmas;
+            if std::panic::catch_unwind(|| run_case(&case)).is_err() {
+                failed.push(format!("{name} ({journal})"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "failed shapes: {failed:#?}");
+}
+
 /// Legacy schema formats (1..=3) are excluded by design. Such a file is valid
 /// stock, so the refusal must say how to upgrade it rather than call it
 /// malformed, and the file must be left as it was.

@@ -31715,6 +31715,7 @@ struct SavepointEntry {
     truncated_db_size: Option<u32>,
     vacuum_override_freelist: Option<Vec<PageNumber>>,
     vacuum_relocated_conflict_pages: Vec<PageNumber>,
+    shrink_grants: ShrinkGrants,
     /// Commit preparation can drain/reorder allocations and rewrite pages in
     /// bulk. Seal surviving boundaries before that operation, so failed or
     /// cancelled commits retain the same recovery images as statement writes.
@@ -31800,6 +31801,28 @@ struct PageSpaceEdits {
     /// stale entry only makes a relocation refuse (a child pointer naming a raw
     /// page). Cleared with `allocated_from_eof` at the transaction's end.
     raw_page_writes: Vec<u32>,
+    /// bd-qkniy: the pages on the pager's freelist when the last auto-vacuum
+    /// truncation ran. They stay on that list while the transaction allocates
+    /// from `vacuum_override_freelist`.
+    free_at_shrink: PagePageSet,
+    shrink_grants: ShrinkGrants,
+}
+
+/// bd-qkniy: page numbers an auto-vacuum truncation set apart from the ordinary
+/// allocation logs. `allocated_from_freelist` and `allocated_from_eof` name
+/// pages that go back to the shared allocator when the transaction, or the
+/// savepoint that took them, rolls back.
+#[derive(Clone, Debug, Default)]
+struct ShrinkGrants {
+    /// Pages allocated after the truncation that the committed image still
+    /// uses: pages this transaction freed, and page numbers between the new end
+    /// of the file and the old one. A rollback gives them back to that image,
+    /// so they must never reach a freelist through it.
+    image_pages: Vec<PageNumber>,
+    /// End-of-file allocations the truncation dropped from
+    /// `allocated_from_eof`. The shared allocator is still owed them if the
+    /// transaction rolls back.
+    truncated_eof: Vec<PageNumber>,
 }
 
 #[derive(Debug)]
@@ -33212,7 +33235,11 @@ where
         if page_no.get() > self.published_db_size.get() {
             let page_allocated_by_this_txn = self.allocated_from_eof.contains(&page_no)
                 || self.allocated_from_freelist.contains(&page_no)
-                || self.page_lease.contains(&page_no);
+                || self.page_lease.contains(&page_no)
+                || self
+                    .page_space_edits
+                    .as_ref()
+                    .is_some_and(|edits| edits.shrink_grants.image_pages.contains(&page_no));
             if !page_allocated_by_this_txn {
                 let latest_snapshot = self.published.snapshot();
                 tracing::trace!(
@@ -35040,12 +35067,28 @@ where
     }
 
     fn collect_unstaged_allocated_pages(&self) -> Vec<PageNumber> {
-        self.allocated_from_eof
+        let unstaged = |page: &PageNumber| {
+            !self.write_set.contains_key(page) && !self.contains_freed_page(*page)
+        };
+        let mut pages: Vec<PageNumber> = self
+            .allocated_from_eof
             .iter()
             .chain(self.allocated_from_freelist.iter())
             .copied()
-            .filter(|page| !self.write_set.contains_key(page) && !self.contains_freed_page(*page))
-            .collect()
+            .filter(unstaged)
+            .collect();
+        // bd-qkniy: after an auto-vacuum truncation some allocations are kept
+        // apart, and one freed before it can be on the vacuum's freelist again.
+        if let Some(edits) = self.page_space_edits.as_deref()
+            && edits.truncated_db_size.is_some()
+        {
+            pages.extend(edits.shrink_grants.image_pages.iter().copied().filter(unstaged));
+            if let Some(listed) = &self.vacuum_override_freelist {
+                let listed: PagePageSet = listed.iter().copied().collect();
+                pages.retain(|page| !listed.contains(page));
+            }
+        }
+        pages
     }
 
     fn pending_free_pages_for_commit(&self) -> Vec<PageNumber> {
@@ -35126,6 +35169,145 @@ where
         self.page_space_edits
             .get_or_insert_with(Box::default)
             .truncated_db_size = size;
+    }
+
+    fn shrink_grants(&self) -> ShrinkGrants {
+        self.page_space_edits
+            .as_ref()
+            .map_or_else(ShrinkGrants::default, |edits| edits.shrink_grants.clone())
+    }
+
+    fn set_shrink_grants(&mut self, grants: ShrinkGrants) {
+        if let Some(edits) = self.page_space_edits.as_deref_mut() {
+            edits.shrink_grants = grants;
+        }
+    }
+
+    /// bd-qkniy: record a page number handed out after an auto-vacuum
+    /// truncation where a later rollback finds its owner. The truncation makes
+    /// numbers available that the shared allocator does not hold: the pages
+    /// this transaction freed, and the ones between the new end of the file and
+    /// the old one. Those belong to the committed image again on rollback.
+    /// Logged as ordinary allocations, a rollback put them on the freelist
+    /// while a table still used them.
+    fn note_page_granted_after_shrink(
+        &mut self,
+        inner: &mut PagerInner<V::File>,
+        page: PageNumber,
+    ) {
+        if let Some(pos) = self
+            .savepoint_quarantined_allocations
+            .iter()
+            .position(|&held| held == page)
+        {
+            self.savepoint_quarantined_allocations.remove(pos);
+            if self.allocated_from_durable_freelist.contains(&page.get()) {
+                self.allocated_from_freelist.push(page);
+            } else {
+                self.allocated_from_eof.push(page);
+            }
+            return;
+        }
+        if let Some(pos) = inner
+            .abandoned_eof_reservations
+            .iter()
+            .position(|&held| held == page)
+        {
+            inner.abandoned_eof_reservations.remove(pos);
+            self.allocated_from_eof.push(page);
+            return;
+        }
+        if self.allocated_from_freelist.contains(&page) || self.allocated_from_eof.contains(&page) {
+            return;
+        }
+        let image_db_size = self
+            .original_db_size
+            .max(self.published_db_size.get())
+            .max(inner.db_size);
+        let edits = self.page_space_edits.get_or_insert_with(Box::default);
+        if edits.free_at_shrink.contains(&page) {
+            // Still on the pager's freelist, where a rollback's return of it
+            // changes nothing. The WAL freelist guard needs to see it consumed.
+            if inner.durable_freelist_view.contains(&page.get()) {
+                self.allocated_from_durable_freelist.insert(page.get());
+            }
+            self.allocated_from_freelist.push(page);
+        } else if page.get() > image_db_size {
+            edits.shrink_grants.truncated_eof.retain(|&held| held != page);
+            self.allocated_from_eof.push(page);
+        } else if !edits.shrink_grants.image_pages.contains(&page) {
+            edits.shrink_grants.image_pages.push(page);
+        }
+    }
+
+    /// bd-qkniy: an auto-vacuum truncation fixes this transaction's size and
+    /// freelist where it runs, but statements after PRAGMA incremental_vacuum
+    /// can go on to allocate and free pages. Before commit reads either, bring
+    /// both up to what the transaction holds now: the size covers every page
+    /// written since, and the freelist also takes the pages freed since, or
+    /// allocated and never written. Committing the vacuum's own size cut live
+    /// pages off the file, and its own freelist lost the others.
+    ///
+    /// `freed_pages` becomes every listed page that was not free before this
+    /// transaction, which is what the WAL freelist guard has to be told.
+    /// Repeating this after a failed commit changes nothing.
+    async fn settle_auto_vacuum_shrink_for_commit(&mut self, cx: &Cx) -> Result<()> {
+        if self.whole_image_replace {
+            return Ok(());
+        }
+        let (Some(shrunk), Some(listed)) =
+            (self.truncated_db_size(), &self.vacuum_override_freelist)
+        else {
+            return Ok(());
+        };
+        let listed: PagePageSet = listed.iter().copied().collect();
+        let new_db_size = self
+            .max_live_written_page()
+            .map_or(shrunk, |page| shrunk.max(page.get()));
+        let lock_byte_page = crate::journal::lock_byte_page(self.page_size());
+        let pointer_map_sizes = self.pointer_map_page_sizes();
+        let free: PagePageSet = listed
+            .iter()
+            .copied()
+            .chain(self.pending_free_pages_for_commit())
+            .filter(|page| {
+                page.get() <= new_db_size
+                    && page.get() != lock_byte_page
+                    && !pointer_map_sizes.is_some_and(|(usable_size, page_size)| {
+                        is_ptrmap_page(*page, usable_size, page_size)
+                    })
+            })
+            .collect();
+        for &page in free.difference(&listed) {
+            self.write_ptrmap_entry(
+                cx,
+                page,
+                PtrMapEntry {
+                    kind: PtrMapType::FreePage,
+                    parent: None,
+                },
+            )
+            .await?;
+        }
+
+        // Descending, so that `pop()` keeps handing out the lowest page first.
+        let mut free: Vec<PageNumber> = free.into_iter().collect();
+        free.sort_unstable_by_key(|page| std::cmp::Reverse(page.get()));
+        self.freed_pages = free
+            .iter()
+            .copied()
+            .filter(|page| {
+                !self
+                    .page_space_edits
+                    .as_ref()
+                    .is_some_and(|edits| edits.free_at_shrink.contains(page))
+            })
+            .collect();
+        self.freed_pages_index = self.freed_pages.iter().copied().collect();
+        self.refresh_freed_page_bounds();
+        self.set_truncated_db_size(Some(new_db_size));
+        self.vacuum_override_freelist = Some(free);
+        Ok(())
     }
 
     /// bd-emim5 (b) step 2: forget the raw-page list at the transaction's end
@@ -35214,7 +35396,18 @@ where
         unstaged
     }
 
+    /// bd-qkniy: a rollback returns the end-of-file pages an auto-vacuum
+    /// truncation dropped along with the rest. Left out, their numbers became
+    /// holes under the next growth.
+    fn reclaim_truncated_eof_allocations(&mut self) {
+        if let Some(edits) = self.page_space_edits.as_deref_mut() {
+            self.allocated_from_eof
+                .append(&mut edits.shrink_grants.truncated_eof);
+        }
+    }
+
     fn restore_uncommitted_allocations(&mut self, inner: &mut PagerInner<V::File>) {
+        self.reclaim_truncated_eof_allocations();
         return_pages_to_freelist(&mut inner.freelist, self.allocated_from_freelist.drain(..));
         restore_quarantined_durable_freelist_pages(
             &mut inner.freelist,
@@ -42152,10 +42345,15 @@ where
             // shared-state allocation. These are this transaction's own
             // rolled-back allocations; handing them back to the same
             // transaction is the only re-grant that cannot alias.
-            if let Some(pos) = self
-                .savepoint_quarantined_allocations
-                .iter()
-                .rposition(|page| page.get() <= self.max_page_count)
+            // Not after an auto-vacuum truncation (bd-qkniy): one of them can
+            // lie past the new end of the file, and taking it first would leave
+            // the numbers below it unused. The branches below reach the same
+            // numbers in order.
+            if self.truncated_db_size().is_none()
+                && let Some(pos) = self
+                    .savepoint_quarantined_allocations
+                    .iter()
+                    .rposition(|page| page.get() <= self.max_page_count)
             {
                 let page = self.savepoint_quarantined_allocations.remove(pos);
                 if self.allocated_from_durable_freelist.contains(&page.get()) {
@@ -42201,9 +42399,7 @@ where
                                 || !is_ptrmap_page(*page, ptrmap_usable_size, ptrmap_page_size))
                     }) {
                         let page = override_fl.remove(pos);
-                        if !self.allocated_from_freelist.contains(&page) {
-                            self.allocated_from_freelist.push(page);
-                        }
+                        self.note_page_granted_after_shrink(&mut inner, page);
                         return Ok(page);
                     }
                 } else {
@@ -42313,6 +42509,11 @@ where
                         let eof_max = self
                             .allocated_from_eof
                             .iter()
+                            .chain(
+                                self.page_space_edits
+                                    .iter()
+                                    .flat_map(|edits| &edits.shrink_grants.image_pages),
+                            )
                             .map(|p| p.get())
                             .max()
                             .unwrap_or(0);
@@ -42491,7 +42692,14 @@ where
                     dbg_alloc_db_size
                 );
             }
-            self.allocated_from_eof.push(page);
+            if self.truncated_db_size().is_some() {
+                let mut inner = inner_arc
+                    .lock()
+                    .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+                self.note_page_granted_after_shrink(&mut inner, page);
+            } else {
+                self.allocated_from_eof.push(page);
+            }
             alloc_ledger(
                 std::ptr::from_ref(self) as usize,
                 "alloc_eof",
@@ -42717,6 +42925,11 @@ where
                 return Ok(());
             }
             self.validate_namespace_binding_at_commit_entry()?;
+            // Before the overlay's older pages join the write set: some can lie
+            // past the vacuumed end of the file.
+            if self.vacuum_override_freelist.is_some() {
+                Box::pin(self.settle_auto_vacuum_shrink_for_commit(cx)).await?;
+            }
             if self.vfs.is_memory()
                 && self.memory_db_bump_alloc
                 && !self.retained_memory_overlay_dirty_pages.is_empty()
@@ -42884,8 +43097,13 @@ where
             // not holes. This rides the same pending_free_pages channel the
             // commit already uses for its own unstaged allocations, so the
             // gh302 exactness guard and cross-process conflict machinery
-            // apply unchanged.
-            if self.journal_mode == JournalMode::Wal && !self.whole_image_replace {
+            // apply unchanged. A commit that publishes a vacuum's own freelist
+            // has no such channel, so it leaves the pool for a later one.
+            if self.vacuum_override_freelist.is_some() {
+                inner
+                    .abandoned_eof_reservations
+                    .append(&mut self.reclaimed_abandoned_reservations);
+            } else if self.journal_mode == JournalMode::Wal && !self.whole_image_replace {
                 // bd-ioq6x Face-2: adopt the in-range pages disowned by
                 // connections that dropped before reconciling their own pool.
                 // They flow through the identical no-committed-frame fold below
@@ -44052,6 +44270,9 @@ where
                 self.commit(cx).await?;
                 return Ok(false);
             }
+            if self.vacuum_override_freelist.is_some() {
+                Box::pin(self.settle_auto_vacuum_shrink_for_commit(cx)).await?;
+            }
 
             // Perform the full commit but don't release writer state.
             // This is the same as commit() except we:
@@ -44746,6 +44967,7 @@ where
                 self.clear_savepoints();
                 self.rolled_back_pages.clear();
                 self.set_truncated_db_size(None);
+                self.set_shrink_grants(ShrinkGrants::default());
                 self.vacuum_override_freelist = None;
                 self.vacuum_relocated_conflict_pages.clear();
                 self.writes_observed = false;
@@ -45085,6 +45307,7 @@ where
             || !self.allocated_from_eof.is_empty()
             || !self.allocated_from_freelist.is_empty()
             || !self.rolled_back_pages.is_empty()
+            || self.truncated_db_size().is_some()
     }
 
     fn is_page_dirty(&self, page_no: PageNumber) -> bool {
@@ -45320,6 +45543,7 @@ where
             truncated_db_size: self.truncated_db_size(),
             vacuum_override_freelist: self.vacuum_override_freelist.clone(),
             vacuum_relocated_conflict_pages: self.vacuum_relocated_conflict_pages.clone(),
+            shrink_grants: self.shrink_grants(),
             commit_snapshot: None,
         });
         self.savepoint_journal.new_interval();
@@ -45479,6 +45703,20 @@ where
                 self.savepoint_quarantined_allocations
                     .sort_unstable_by_key(|page| std::cmp::Reverse(page.get()));
                 self.savepoint_quarantined_allocations.dedup();
+                // bd-qkniy: pages allocated after an auto-vacuum truncation
+                // never left the pager's freelist, and the restored state can
+                // hold them too. Quarantined as well, each was handed out twice.
+                if self.truncated_db_size().is_some() {
+                    let held: PagePageSet = inner
+                        .freelist
+                        .iter()
+                        .chain(entry.vacuum_override_freelist.iter().flatten())
+                        .chain(&entry.shrink_grants.truncated_eof)
+                        .copied()
+                        .collect();
+                    self.savepoint_quarantined_allocations
+                        .retain(|page| !held.contains(page));
+                }
             }
         }
         drop(inner);
@@ -45490,10 +45728,12 @@ where
         let restored_vacuum_override_freelist = entry.vacuum_override_freelist.clone();
         let restored_vacuum_relocated_conflict_pages =
             entry.vacuum_relocated_conflict_pages.clone();
+        let restored_shrink_grants = entry.shrink_grants.clone();
         let sealed = entry.commit_snapshot.is_some();
 
         self.pointer_map = restored_pointer_map;
         self.set_truncated_db_size(restored_truncated_db_size);
+        self.set_shrink_grants(restored_shrink_grants);
         self.vacuum_override_freelist = restored_vacuum_override_freelist;
         self.vacuum_relocated_conflict_pages = restored_vacuum_relocated_conflict_pages;
 
@@ -45735,6 +45975,11 @@ where
             && let Some(pos) = override_fl.iter().position(|&p| p == page_no)
         {
             override_fl.remove(pos);
+            let inner_arc = Arc::clone(&self.inner);
+            let mut inner = inner_arc
+                .lock()
+                .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+            self.note_page_granted_after_shrink(&mut inner, page_no);
             return Ok(true);
         }
         if self.contains_freed_page(page_no) {
@@ -45795,7 +46040,9 @@ where
         // the WAL append-gate freelist resurrection/erasure validator recognizes
         // them as consumed rather than accidentally erased.
         let remaining_set: HashSet<u32> = remaining_freelist.iter().map(|p| p.get()).collect();
+        let mut free_at_shrink = PagePageSet::default();
         if let Ok(inner) = self.inner.lock() {
+            free_at_shrink.extend(inner.freelist.iter().copied());
             for &free_pg in &inner.freelist {
                 let raw = free_pg.get();
                 if raw <= new_db_size && !remaining_set.contains(&raw) {
@@ -45821,6 +46068,18 @@ where
                     self.allocated_from_eof.clone(),
                 ));
         }
+        let edits = self.page_space_edits.get_or_insert_with(Box::default);
+        edits.free_at_shrink = free_at_shrink;
+        edits
+            .shrink_grants
+            .image_pages
+            .retain(|page| page.get() <= new_db_size);
+        edits.shrink_grants.truncated_eof.extend(
+            self.allocated_from_eof
+                .iter()
+                .copied()
+                .filter(|page| page.get() > new_db_size),
+        );
         self.allocated_from_eof
             .retain(|page| page.get() <= new_db_size);
         self.vacuum_override_freelist = Some(remaining_freelist);
@@ -45951,6 +46210,7 @@ where
             return;
         }
         if self.pending_group_commit_attempt.is_some() {
+            self.reclaim_truncated_eof_allocations();
             let attempt = self
                 .pending_group_commit_attempt
                 .take()
@@ -58700,6 +58960,66 @@ mod tests {
                 assert!(!txn.rolled_back_pages.contains(&high), "sealed={sealed}");
                 txn.rollback(&cx).await.unwrap();
             }
+        });
+    }
+
+    /// bd-qkniy: after an auto-vacuum truncation a transaction reuses numbers
+    /// the committed image still owns: a page it freed (5) and the cut-off ones
+    /// (9 and 10). A rollback must leave them off the freelist, and hand back
+    /// only the page that was new (11). A commit covers the pages written past
+    /// the vacuumed end and lists the ones freed since.
+    #[test]
+    fn test_allocations_after_auto_vacuum_truncation_keep_their_owner() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let page = |raw: u32| PageNumber::new(raw).unwrap();
+            let (pager, _) = test_pager().await;
+            let mut base = pager.begin(&cx, TransactionMode::Concurrent).await.unwrap();
+            base.set_auto_vacuum_state(AutoVacuumMode::Incremental, 1);
+            for expected in 3..=10 {
+                let allocated = base.allocate_page(&cx).await.unwrap();
+                assert_eq!(allocated.get(), expected, "page 2 is the pointer map");
+                base.write_page(&cx, allocated, &sample_page(0x11)).await.unwrap();
+            }
+            base.commit(&cx).await.unwrap();
+            drop(base);
+
+            let mut txn = pager.begin(&cx, TransactionMode::Concurrent).await.unwrap();
+            txn.free_page(&cx, page(5)).await.unwrap();
+            txn.apply_auto_vacuum_truncation(8, vec![page(5)], &[]).unwrap();
+            for expected in [5, 9, 10, 11] {
+                let allocated = txn.allocate_page(&cx).await.unwrap();
+                assert_eq!(allocated.get(), expected);
+                txn.write_page(&cx, allocated, &sample_page(0x22)).await.unwrap();
+            }
+            assert_eq!(txn.shrink_grants().image_pages, [page(5), page(9), page(10)]);
+            assert_eq!(txn.allocated_from_eof, [page(11)]);
+            assert!(txn.allocated_from_freelist.is_empty());
+            txn.rollback(&cx).await.unwrap();
+            drop(txn);
+            {
+                let inner = pager.inner.lock().unwrap();
+                assert_eq!(inner.db_size, 10);
+                assert!(
+                    inner.freelist.iter().all(|free| *free == page(11)),
+                    "a rollback freed a page the image uses: {:?}",
+                    inner.freelist
+                );
+            }
+
+            let mut txn = pager.begin(&cx, TransactionMode::Concurrent).await.unwrap();
+            txn.free_page(&cx, page(5)).await.unwrap();
+            txn.apply_auto_vacuum_truncation(8, vec![page(5)], &[]).unwrap();
+            for _ in 0..2 {
+                let allocated = txn.allocate_page(&cx).await.unwrap();
+                txn.write_page(&cx, allocated, &sample_page(0x33)).await.unwrap();
+            }
+            txn.free_page(&cx, page(6)).await.unwrap();
+            txn.commit(&cx).await.unwrap();
+            drop(txn);
+            let inner = pager.inner.lock().unwrap();
+            assert_eq!(inner.db_size, 9, "page 9 was written after the truncation to 8");
+            assert_eq!(inner.freelist, [page(6)]);
         });
     }
 
