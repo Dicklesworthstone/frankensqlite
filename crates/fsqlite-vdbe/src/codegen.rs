@@ -58698,6 +58698,19 @@ fn exists_projection_has_group_aggregate(columns: &[ResultColumn]) -> bool {
     })
 }
 
+/// The WHERE of a compiled one-table subquery scan, with each name that
+/// `table` does not have but the subquery's result list aliases replaced by
+/// the aliased expression, as SQLite resolves it (bd-ujuzr does this for a
+/// SELECT's own WHERE). Left as written, the name would be looked up in the
+/// enclosing row and, not found there, read as NULL (bd-tismu).
+fn subquery_where_without_aliases(
+    where_expr: &Expr,
+    columns: &[ResultColumn],
+    table: &TableSchema,
+) -> Box<Expr> {
+    Box::new(rewrite_having_select_aliases(where_expr, columns, table))
+}
+
 #[allow(clippy::too_many_lines)]
 fn emit_exists_subquery(
     b: &mut ProgramBuilder,
@@ -58790,6 +58803,10 @@ fn emit_exists_subquery(
         b.resolve_label(done_label);
         return;
     };
+
+    let where_clause = &where_clause
+        .as_deref()
+        .map(|expr| subquery_where_without_aliases(expr, columns, table));
 
     // Use cursor offset far from the main scan cursors.
     let sub_cursor = outer_ctx.cursor + 128;
@@ -59302,6 +59319,10 @@ fn emit_scalar_subquery_uncached(
         }
     };
 
+    let where_clause = where_clause
+        .as_deref()
+        .map(|expr| subquery_where_without_aliases(expr, columns, table));
+
     // Keep each scalar source open across outer rows without colliding with
     // complex-IN or sibling scalar-subquery cursors.
     let sub_cursor = b.alloc_aux_cursor_range(1);
@@ -59424,15 +59445,45 @@ fn emit_scalar_subquery_ordered(
     reg: i32,
 ) {
     let n_key = subquery.order_by.len();
-    // Sort-direction string: '+' ascending (default) / '-' descending per term.
-    let dir: String = subquery
+    // One sort key per term. A term that is the output's alias or ordinal
+    // sorts by the output value itself (`None`), so a volatile output is
+    // evaluated once per row; inside any other term an alias stands for its
+    // expression, as in the WHERE (bd-tismu).
+    let keys: Vec<Option<Expr>> = subquery
         .order_by
         .iter()
-        .map(|term| match term.direction {
-            Some(SortDirection::Desc) => '-',
-            _ => '+',
+        .map(|term| {
+            let names_output = resolve_order_by_output_expr(&term.expr, columns).is_some()
+                || order_by_refers_to_single_star_output(&term.expr, columns);
+            (!names_output)
+                .then(|| rewrite_having_select_aliases(&term.expr, columns, sub_ctx.table))
         })
         .collect();
+    // The same sort metadata as a top-level ordered SELECT: direction, NULL
+    // placement and collation per key.
+    let sort_order: String = subquery.order_by.iter().map(sorter_order_char).collect();
+    let collations: Vec<String> = subquery
+        .order_by
+        .iter()
+        .zip(&keys)
+        .map(|(term, key)| {
+            extract_collation(&term.expr)
+                .map(ToOwned::to_owned)
+                .or_else(|| match key {
+                    Some(key) => effective_collation_ctx(key, Some(sub_ctx)).map(ToOwned::to_owned),
+                    None => {
+                        result_output_slot_collation(0, columns, sub_ctx.table, sub_ctx.table_alias)
+                    }
+                })
+                .filter(|collation| !collation.eq_ignore_ascii_case("BINARY"))
+                .unwrap_or_default()
+        })
+        .collect();
+    let sorter_p4 = if collations.iter().all(String::is_empty) {
+        sort_order
+    } else {
+        format!("{sort_order}|{}", collations.join(","))
+    };
 
     // LIMIT gating already ran in `emit_scalar_subquery` via
     // `emit_subquery_limit_gate` (bd-7zeum).
@@ -59442,7 +59493,7 @@ fn emit_scalar_subquery_ordered(
         sorter_cursor,
         n_key as i32,
         0,
-        P4::Str(dir),
+        P4::Str(sorter_p4),
         0,
     );
 
@@ -59462,10 +59513,17 @@ fn emit_scalar_subquery_ordered(
     }
 
     let rec_regs = b.alloc_regs((n_key + 1) as i32);
-    for (j, term) in subquery.order_by.iter().enumerate() {
-        emit_expr_with_fallback(b, &term.expr, rec_regs + j as i32, sub_ctx, Some(outer_ctx));
+    let value_reg = rec_regs + n_key as i32;
+    emit_scalar_subquery_result_value(b, columns, value_reg, sub_ctx, outer_ctx);
+    for (j, key) in keys.iter().enumerate() {
+        let key_reg = rec_regs + j as i32;
+        match key {
+            Some(key) => emit_expr_with_fallback(b, key, key_reg, sub_ctx, Some(outer_ctx)),
+            None => {
+                b.emit_op(Opcode::Copy, value_reg, key_reg, 0, P4::None, 0);
+            }
+        }
     }
-    emit_scalar_subquery_result_value(b, columns, rec_regs + n_key as i32, sub_ctx, outer_ctx);
     let rec_reg = b.alloc_reg();
     b.emit_op(
         Opcode::MakeRecord,

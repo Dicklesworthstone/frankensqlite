@@ -173979,6 +173979,7 @@ fn exists_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -
     match &sub.body.select {
         SelectCore::Select {
             from,
+            where_clause,
             group_by,
             having,
             windows,
@@ -173987,13 +173988,18 @@ fn exists_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -
             if !group_by.is_empty() || having.is_some() || !windows.is_empty() {
                 return false;
             }
+            let Some(from_clause) = from else {
+                // With no FROM, emit_exists_subquery looks the names of the
+                // WHERE up in the enclosing row, which has no alias of this
+                // SELECT (bd-tismu).
+                return where_clause.is_none()
+                    || collect_select_core_result_aliases(&sub.body.select).is_empty();
+            };
             // emit_exists_subquery scans or probes a B-tree; a virtual table
             // has none.
-            from.as_ref().is_none_or(|from_clause| {
-                from_clause.joins.is_empty()
-                    && matches!(&from_clause.source, TableOrSubquery::Table { name, .. }
-                        if !conn.table_name_is_virtual(&name.name))
-            })
+            from_clause.joins.is_empty()
+                && matches!(&from_clause.source, TableOrSubquery::Table { name, .. }
+                    if !conn.table_name_is_virtual(&name.name))
         }
         SelectCore::Values(_) => false,
     }
