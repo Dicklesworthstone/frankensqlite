@@ -1089,6 +1089,10 @@ name = "bd_qyekq_unsynced_certificate_crash_images"
 path = "tests/bd_qyekq_unsynced_certificate_crash_images.rs"
 
 [[test]]
+name = "bd_r0n0h_wal_clock_base_exact"
+path = "tests/bd_r0n0h_wal_clock_base_exact.rs"
+
+[[test]]
 name = "bd_r9dhv_subquery_order_by_outer_ref_oracle"
 path = "tests/bd_r9dhv_subquery_order_by_outer_ref_oracle.rs"
 
