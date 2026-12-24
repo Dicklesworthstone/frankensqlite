@@ -3731,6 +3731,25 @@ where
         return DotCommandResult::Continue;
     }
 
+    if let Some(arg) = abbreviated_command_arg(trimmed, "timeout", 5) {
+        // Stock `.timeout MS` (bd-w4pr1.40): `sqlite3_busy_timeout(db,
+        // (int)integerValue(MS))`, 0 when no word follows. 0 or less turns the
+        // busy handler off; a word that is not a number counts as 0 and is not
+        // reported, and words after the first are ignored.
+        let value = split_dot_command_args(arg)
+            .first()
+            .map_or(0, |word| shell_integer_value(word));
+        let millis = c_int(value).max(0);
+        if let Err(error) = connection
+            .execute(&format!("PRAGMA busy_timeout = {millis}"))
+            .await
+        {
+            let _ = writeln!(err, "error: {error}");
+            *had_error = true;
+        }
+        return DotCommandResult::Continue;
+    }
+
     if let Some(arg) = dot_command_arg(trimmed, ".timer") {
         let Some(value) = parse_optional_quoted_arg(arg) else {
             let _ = writeln!(err, "error: .timer requires `on` or `off`");
@@ -4249,17 +4268,96 @@ fn dot_command_arg<'a>(trimmed: &'a str, command: &str) -> Option<&'a str> {
 /// The argument text of a `.print` line. Like the stock shell, any prefix of
 /// `print` at least three letters long names the command.
 fn print_command_arg(trimmed: &str) -> Option<&str> {
+    abbreviated_command_arg(trimmed, "print", 3)
+}
+
+/// The argument text of a dot command that, as in the stock shell, any prefix
+/// of `command` at least `min_len` letters long names (`.pri` for `.print`,
+/// `.timeo` for `.timeout`).
+fn abbreviated_command_arg<'a>(trimmed: &'a str, command: &str, min_len: usize) -> Option<&'a str> {
     let rest = trimmed.strip_prefix('.')?;
     let name_len = rest
         .bytes()
         .position(is_dot_command_space)
         .unwrap_or(rest.len());
     let name = &rest[..name_len];
-    if name.len() >= 3 && "print".starts_with(name) {
+    if name.len() >= min_len && command.starts_with(name) {
         Some(&rest[name_len..])
     } else {
         None
     }
+}
+
+/// The stock shell's `integerValue` (shell.c), which reads the number of
+/// `.timeout`: an optional sign, then decimal digits, or `0x` and hex digits,
+/// then one of the suffixes KiB, MiB, GiB, KB, MB, GB, K, M or G in any case
+/// if it is all that is left of the word. Anything else after the digits is
+/// ignored. A number out of range gives `i64::MAX`, or `i64::MIN` when it is
+/// negative; a positive hex number past `i64::MAX` wraps, as its C cast does.
+fn shell_integer_value(word: &[u8]) -> i64 {
+    const SUFFIXES: [(&[u8], u64); 9] = [
+        (b"KiB", 1 << 10),
+        (b"MiB", 1 << 20),
+        (b"GiB", 1 << 30),
+        (b"KB", 1_000),
+        (b"MB", 1_000_000),
+        (b"GB", 1_000_000_000),
+        (b"K", 1_000),
+        (b"M", 1_000_000),
+        (b"G", 1_000_000_000),
+    ];
+    const LARGEST: u64 = u64::MAX >> 1;
+    let (negative, mut rest) = match word {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, word),
+    };
+    let overflow = if negative { i64::MIN } else { i64::MAX };
+    let mut value = 0_u64;
+    if let Some(hex) = rest.strip_prefix(b"0x") {
+        rest = hex;
+        while let Some((&byte, tail)) = rest.split_first() {
+            let Some(digit) = char::from(byte).to_digit(16) else {
+                break;
+            };
+            if value > 0x0fff_ffff_ffff_ffff {
+                return overflow;
+            }
+            value = (value << 4) + u64::from(digit);
+            rest = tail;
+        }
+    } else {
+        while let [digit @ b'0'..=b'9', tail @ ..] = rest {
+            if value > LARGEST / 10 || (value == LARGEST / 10 && *digit >= b'8') {
+                return overflow;
+            }
+            value = value * 10 + u64::from(digit - b'0');
+            rest = tail;
+        }
+    }
+    if let Some((_, multiplier)) = SUFFIXES
+        .iter()
+        .find(|(suffix, _)| suffix.eq_ignore_ascii_case(rest))
+    {
+        if LARGEST / multiplier < value {
+            return overflow;
+        }
+        value *= multiplier;
+    }
+    if negative {
+        if value > LARGEST {
+            return overflow;
+        }
+        -value.cast_signed()
+    } else {
+        value.cast_signed()
+    }
+}
+
+/// C's `(int)` conversion of a 64-bit integer: its low 32 bits.
+const fn c_int(value: i64) -> i32 {
+    let bytes = value.to_le_bytes();
+    i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 /// The stock shell's `isspace` separators between dot-command arguments.
@@ -5623,6 +5721,8 @@ where
          .nullvalue STR Print STR in place of NULL\n\
          .headers on|off Toggle column headers for row output (`.header` alias also works)\n\
          .timer on|off Print `Run Time: real ... user ... sys ...` after each statement\n\
+         .timeout MS   Wait up to MS milliseconds for a locked database (0 or less: fail at once)\n\
+         .print STRING... Print the words, separated by one space\n\
          .quit         Exit the shell\n\
          .exit         Exit the shell\n\
          .read FILE    Execute SQL from file\n\
@@ -6880,6 +6980,149 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
                 expected,
                 "`.print` output differs from the stock shell"
             );
+        });
+    }
+
+    /// bd-w4pr1.40: `.timeout WORD` then `PRAGMA busy_timeout` gives what the
+    /// stock 3.54.1 shell gives (`/data/tmp/fsq_work/stock354/sqlite3`,
+    /// 2026-12-24): its `integerValue`, then C's `(int)`, 0 or less as 0.
+    const STOCK_TIMEOUT_VALUES: [(&str, i64); 37] = [
+        ("300", 300),
+        ("", 0),
+        ("abc", 0),
+        ("-5", 0),
+        ("1K", 1_000),
+        ("1KiB", 1_024),
+        ("1kib", 1_024),
+        ("2M", 2_000_000),
+        ("2g", 2_000_000_000),
+        ("3G", 0),
+        ("+7", 7),
+        ("007", 7),
+        ("0x10", 16),
+        ("0xFfF", 4_095),
+        ("0X10", 0),
+        ("0x", 0),
+        ("-", 0),
+        ("-0x10", 0),
+        ("0x1G", 1_000_000_000),
+        ("0x7fffffff", 2_147_483_647),
+        ("0xffffffff", 0),
+        ("0x8000000000000000", 0),
+        ("0x1000000000000012C", 0),
+        ("5abc", 5),
+        ("1.5", 1),
+        ("1MiBx", 1),
+        ("1 K", 1),
+        ("300 400", 300),
+        ("'300'", 300),
+        ("\"2K\"", 2_000),
+        ("4294967596", 300),
+        ("-4294967000", 296),
+        ("-4294967000K", 296_000),
+        ("18446744073709551916", 0),
+        ("99999999999999999999", 0),
+        ("9223372036854775807", 0),
+        ("9223372036854775807K", 0),
+    ];
+
+    async fn busy_timeout_after(script: &str) -> (i32, String, String) {
+        let mut input = Cursor::new(format!("{script}PRAGMA busy_timeout;\n").into_bytes());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit_code = run_with_shell_options(
+            vec![OsString::from("fsqlite")],
+            &mut input,
+            &mut out,
+            &mut err,
+            ShellOptions::batch(),
+        )
+        .await;
+        (
+            exit_code,
+            String::from_utf8(out).expect("utf8 stdout"),
+            String::from_utf8(err).expect("utf8 stderr"),
+        )
+    }
+
+    #[test]
+    fn test_timeout_dot_command_reads_its_number_as_the_stock_shell_does() {
+        asupersync::test_utils::run_test(|| async {
+            for (word, expected) in STOCK_TIMEOUT_VALUES {
+                // A large timeout first, so a word that is not applied shows.
+                let script = format!(".timeout 77777\n.timeout {word}\n");
+                let (exit_code, out, err) = busy_timeout_after(&script).await;
+                assert_eq!(exit_code, 0, ".timeout {word}: stderr {err}");
+                assert!(err.is_empty(), ".timeout {word}: stderr {err}");
+                assert_eq!(out, format!("{expected}\n"), ".timeout {word}");
+            }
+            if let Some((major, minor, version)) = system_sqlite3_version() {
+                if (major, minor) >= (3, 54) {
+                    for (word, expected) in STOCK_TIMEOUT_VALUES {
+                        let script =
+                            format!(".timeout 77777\n.timeout {word}\nPRAGMA busy_timeout;\n");
+                        assert_eq!(
+                            String::from_utf8(system_sqlite3_stdout(script.as_bytes())).unwrap(),
+                            format!("{expected}\n"),
+                            "system sqlite3 {version}: .timeout {word}"
+                        );
+                    }
+                    eprintln!("event=timeout_values_stock_verified sqlite={version}");
+                } else {
+                    eprintln!("SKIP: system sqlite3 {version} predates 3.54; values not compared");
+                }
+            }
+            // The number parser itself, where C's `(int)` hides the result.
+            for (word, expected) in [
+                ("9223372036854775807", i64::MAX),
+                ("9223372036854775808", i64::MAX),
+                ("-9223372036854775807", -i64::MAX),
+                ("-9223372036854775808", i64::MIN),
+                ("0xffffffffffffffff", -1),
+                ("0x10000000000000000", i64::MAX),
+                ("-0x8000000000000000", i64::MIN),
+                ("9223372036854775807K", i64::MAX),
+                ("-9223372036854775807K", i64::MIN),
+                ("8GiB", 8 << 30),
+            ] {
+                assert_eq!(
+                    super::shell_integer_value(word.as_bytes()),
+                    expected,
+                    "{word}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_timeout_dot_command_names_and_its_negatives() {
+        asupersync::test_utils::run_test(|| async {
+            // Any prefix of `timeout` from five letters names it, as in stock.
+            for name in [".timeo", ".timeou", ".timeout"] {
+                let (exit_code, out, err) = busy_timeout_after(&format!("{name} 300\n")).await;
+                assert_eq!(
+                    (exit_code, out.as_str(), err.as_str()),
+                    (0, "300\n", ""),
+                    "{name}"
+                );
+            }
+            // Negative: a longer word, a shorter one or another case is an
+            // unknown command; it fails and leaves the timeout alone.
+            for name in [".timeoutx", ".time", ".TIMEOUT"] {
+                let (exit_code, out, err) =
+                    busy_timeout_after(&format!(".timeout 700\n{name} 300\n")).await;
+                assert_eq!(exit_code, 1, "{name}: stdout {out}");
+                assert!(err.contains("unknown dot command"), "{name}: stderr {err}");
+                assert_eq!(out, "700\n", "{name}");
+            }
+            // `.timer` is still its own command.
+            let (exit_code, _, err) = busy_timeout_after(".timer on\n.timer off\n").await;
+            assert_eq!((exit_code, err.as_str()), (0, ""));
+            let mut help = Vec::new();
+            super::write_repl_help(&mut help).unwrap();
+            let help = String::from_utf8(help).unwrap();
+            assert!(help.contains("\n.timeout MS "), "{help}");
+            assert!(help.contains("\n.print STRING... "), "{help}");
         });
     }
 
