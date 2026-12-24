@@ -1154,6 +1154,58 @@ struct WalFecRepairTelemetryState {
 
 static RAPTORQ_REPAIR_TELEMETRY: OnceLock<Mutex<WalFecRepairTelemetryState>> = OnceLock::new();
 
+/// bd-9gg4f: the unit tests that reset and count the global repair telemetry
+/// hold this lock for their whole body, and in this crate's unit-test build
+/// every recording takes it too (unless its own thread holds it). A recovery
+/// another test runs at the same moment then records before or after a
+/// telemetry test, never inside the counts it asserts. Not compiled into any
+/// other build.
+#[cfg(test)]
+mod telemetry_test_serial {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    thread_local! {
+        static HELD_HERE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn lock() -> MutexGuard<'static, ()> {
+        match LOCK.get_or_init(|| Mutex::new(())).lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Held by a telemetry test: recordings on other threads wait for it.
+    pub(super) struct TestGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for TestGuard {
+        fn drop(&mut self) {
+            HELD_HERE.with(|held| held.set(false));
+        }
+    }
+
+    pub(super) fn acquire_for_test() -> TestGuard {
+        let guard = lock();
+        HELD_HERE.with(|held| held.set(true));
+        TestGuard { _guard: guard }
+    }
+
+    /// Held around one recording; `None` on the thread of the test that
+    /// holds the lock, which records its own events.
+    pub(super) fn for_recording() -> Option<MutexGuard<'static, ()>> {
+        if HELD_HERE.with(Cell::get) {
+            None
+        } else {
+            Some(lock())
+        }
+    }
+}
+
 fn raptorq_repair_telemetry() -> &'static Mutex<WalFecRepairTelemetryState> {
     RAPTORQ_REPAIR_TELEMETRY.get_or_init(|| Mutex::new(WalFecRepairTelemetryState::default()))
 }
@@ -1460,6 +1512,8 @@ pub fn record_raptorq_recovery_log_with_witness(
     witness: WalFecRepairWitnessTriple,
     latency: Duration,
 ) {
+    #[cfg(test)]
+    let _serial = telemetry_test_serial::for_recording();
     let Some(event) = build_repair_event(log, latency) else {
         return;
     };
@@ -5383,7 +5437,7 @@ fn read_array<const N: usize>(bytes: &[u8], cursor: &mut usize, field: &str) -> 
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     use tempfile::tempdir;
 
@@ -5397,12 +5451,10 @@ mod tests {
             const { std::cell::Cell::new(0) };
     }
 
-    fn telemetry_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        match LOCK.get_or_init(|| Mutex::new(())).lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    /// The serial lock of the global repair telemetry (bd-9gg4f): while a
+    /// test holds it, recordings on every other thread wait.
+    fn telemetry_test_lock() -> super::telemetry_test_serial::TestGuard {
+        super::telemetry_test_serial::acquire_for_test()
     }
 
     #[test]
@@ -6558,6 +6610,52 @@ mod tests {
         assert_eq!(metrics.severity_histogram.two_to_five, 1);
         assert_eq!(metrics.severity_histogram.six_to_ten, 1);
         assert_eq!(metrics.severity_histogram.eleven_plus, 1);
+    }
+
+    #[test]
+    fn test_telemetry_lock_holds_back_recordings_of_other_threads() {
+        // bd-9gg4f: a recovery that another test records while a telemetry
+        // test holds the lock lands only after the lock is released, so it
+        // cannot change the counts that test asserts.
+        let guard = telemetry_test_lock();
+        reset_raptorq_repair_telemetry();
+        let (about_to_record, recording) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let group_id = WalFecGroupId {
+                wal_salt1: 77,
+                wal_salt2: 78,
+                end_frame_no: 79,
+            };
+            let log = WalFecRecoveryLog {
+                group_id,
+                recovery_enabled: true,
+                outcome_is_recovered: true,
+                fallback_reason: None,
+                validated_source_symbols: 19,
+                validated_repair_symbols: 1,
+                required_symbols: 20,
+                available_symbols: 20,
+                recovered_frame_nos: vec![group_id.end_frame_no],
+                corruption_observations: 0,
+                decode_attempted: true,
+                decode_succeeded: true,
+            };
+            about_to_record.send(()).expect("signal the test");
+            record_raptorq_recovery_log(&log, Duration::from_micros(10));
+        });
+        recording
+            .recv()
+            .expect("the other thread reaches its recording");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !other.is_finished(),
+            "another thread recorded while a telemetry test held the lock"
+        );
+        assert_eq!(raptorq_repair_metrics_snapshot().repairs_total, 0);
+        drop(guard);
+        other
+            .join()
+            .expect("the other thread records once the lock is free");
     }
 
     #[test]
