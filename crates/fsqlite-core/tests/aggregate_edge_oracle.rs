@@ -8,8 +8,8 @@
 //! and empty-set behaviour (sum/avg/min/max -> NULL, total -> 0.0), min/max
 //! NULL-skipping and mixed storage-class ordering, group_concat (default and
 //! custom separator, in-aggregate ORDER BY, DISTINCT, empty -> NULL), the FILTER
-//! clause, grouped aggregates, and the result affinities (sum of mixed -> real,
-//! avg always real).
+//! clause, grouped aggregates, the result affinities (sum of mixed -> real, avg
+//! always real), and subqueries in the expression around an aggregate.
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
@@ -412,6 +412,255 @@ fn subqueries_with_order_by_limit_or_star_beside_an_aggregate() {
             "SELECT count(*) IN (SELECT t FROM c WHERE c.p = p.id ORDER BY t LIMIT 1) FROM p",
         ] {
             agree(SETUP, sql, "a subquery with ORDER BY, LIMIT or * beside an aggregate").await;
+        }
+    });
+}
+
+/// `count(*) IN (SELECT ...)` and `EXISTS (...)` beside an aggregate, without
+/// GROUP BY, used to stop with an internal error (bd-aggin). The five one-row
+/// MIN/MAX plans evaluate that expression too.
+#[test]
+fn subqueries_around_an_aggregate() {
+    const SETUP: &[&str] = &[
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER, w TEXT, n TEXT COLLATE NOCASE, k INT)",
+        "CREATE INDEX pv ON p(v)",
+        "CREATE INDEX pkv ON p(k, v)",
+        "INSERT INTO p VALUES (1,10,'10','a',1),(2,20,'20','B',1),(3,30,'30','c',2)",
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, p INTEGER, t INTEGER, x TEXT, y)",
+        "INSERT INTO c VALUES (100,1,1,'3','3'),(101,1,1,'30',3),(102,2,3,'C',30)",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        for sql in [
+            "SELECT count(*) IN (SELECT t FROM c) FROM p",
+            "SELECT count(*) NOT IN (SELECT t FROM c), count(*) FROM p",
+            "SELECT count(*) IN (SELECT t FROM c WHERE id = 101) + 1, count(*) FROM p WHERE id = 1",
+            "SELECT count(*) + (count(*) IN (SELECT t FROM c)) FROM p",
+            "SELECT count(*) IN (SELECT t FROM c WHERE 0) FROM p",
+            "SELECT count(*) IN (SELECT t FROM c ORDER BY t DESC LIMIT 1) FROM p",
+            "SELECT count(*) IN (SELECT t FROM c WHERE t IN (SELECT id FROM p)) FROM p",
+            // One subquery behind an OR, the other not.
+            "SELECT min(w) FILTER (WHERE v IS NULL OR v IN (SELECT y FROM c)) \
+             > (count(*) IN (SELECT max(t) FROM c)) FROM p",
+            "SELECT count(*) IN (SELECT t FROM c), id FROM p",
+            "SELECT count(*) IN (SELECT t FROM c) FROM p HAVING count(*) > 5",
+            "SELECT DISTINCT count(*) IN (SELECT t FROM c) FROM p",
+            "SELECT abs(count(*) IN (SELECT t FROM c)), sum(v) IN (SELECT 60) FROM p",
+            "SELECT CASE WHEN count(*) IN (SELECT t FROM c) THEN 'yes' ELSE 'no' END FROM p",
+            "SELECT EXISTS (SELECT 1 FROM c WHERE t = 3) AND count(*) > 1 FROM p",
+            "SELECT NOT EXISTS (SELECT 1 FROM c WHERE t = 4) + sum(v) FROM p",
+            "SELECT count(*) BETWEEN 1 AND 2 + EXISTS (SELECT 1 FROM c) FROM p",
+            "WITH k(a) AS (SELECT 3) SELECT count(*) IN (SELECT a FROM k), count(*) IN k FROM p",
+            // An aggregate brings no affinity and no collation.
+            "SELECT count(*) IN (SELECT x FROM c), count(*) IN (SELECT y FROM c) FROM p",
+            "SELECT max(v) IN (SELECT x FROM c), max(w) IN (SELECT y FROM c) FROM p",
+            "SELECT max(v) = CAST('30' AS TEXT), max(w) = 30, max(w) IN (30) FROM p",
+            "SELECT max(n) IN (SELECT x FROM c), max(n) COLLATE NOCASE IN (SELECT x FROM c) FROM p",
+            // One-row plans: rowid end, index end, range, rowid range, prefix.
+            "SELECT max(id) IN (SELECT t FROM c) FROM p",
+            "SELECT max(v) IN (SELECT y FROM c) FROM p",
+            "SELECT min(v) IN (SELECT 20 FROM c) FROM p WHERE v > 15",
+            "SELECT min(id) IN (SELECT p FROM c) FROM p WHERE id > 1",
+            "SELECT max(v) IN (SELECT 20 FROM c) FROM p WHERE k = 1",
+            "SELECT coalesce(max(v), 0) IN (SELECT v FROM p) FROM p",
+            "SELECT coalesce(min(v), 3) IN (SELECT t FROM c) FROM p WHERE v > 150",
+            // Nested, and naming the outer row.
+            "SELECT id, (SELECT count(*) IN (SELECT t FROM c AS c2) FROM c WHERE c.p = p.id) FROM p",
+            "SELECT id, (SELECT count(*) IN (SELECT t FROM c AS c2 WHERE c2.p = p.id) \
+             FROM c WHERE c.p = p.id) FROM p",
+            "SELECT id, (SELECT max(t) + count(*) IN (SELECT t FROM c AS c2) \
+             FROM c WHERE c.p = p.id AND c.t IN (SELECT id FROM p)) FROM p",
+            "SELECT id FROM p WHERE (SELECT count(*) IN (SELECT t FROM c AS c2) \
+             FROM c WHERE c.p = p.id)",
+            "SELECT count(*) IN (SELECT t FROM c WHERE c.p = p.id) FROM p WHERE id = 2",
+            // Beside max() and min() the outer row is the one that holds the
+            // extremum, here the last or the first.
+            "SELECT max(v), 3 IN (SELECT p + t FROM c WHERE c.p < p.id) FROM p",
+            "SELECT max(v) IN (SELECT 30 FROM c WHERE c.p = p.id - 1) FROM p",
+            "SELECT min(v) IN (SELECT 10 FROM c WHERE c.p = p.id), min(v) FROM p",
+            "SELECT min(-v) NOT IN (SELECT -30 FROM c WHERE c.t = p.id), count(*) FROM p",
+            "SELECT max(v), coalesce(max(v) IN (SELECT 30 FROM c WHERE c.t = p.id), 9) FROM p",
+            "SELECT max(v) FROM p HAVING max(v) IN (SELECT 30 FROM c WHERE c.t = p.id)",
+            "SELECT k, max(v), 2 IN (SELECT c.p FROM c WHERE c.p <= p.id) FROM p GROUP BY k",
+            "SELECT max(v), count(*) IN (SELECT t FROM c) FROM p",
+        ] {
+            agree(SETUP, sql, "subquery around an aggregate").await;
+        }
+    });
+}
+
+/// `LIKE`, `GLOB`, `->` and `->>` over an aggregate read NULL when a join or a
+/// derived table fed it (bd-aggop).
+#[test]
+fn patterns_and_arrows_around_an_aggregate() {
+    const SETUP: &[&str] = &[
+        "CREATE TABLE g(id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
+        "CREATE TABLE h(k INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO g VALUES (1,1,'1'),(2,2,'2'),(3,2,'x_y')",
+        "INSERT INTO h VALUES (2,7),(3,NULL)",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        for from in [
+            "g JOIN h ON h.k = g.id",
+            "g JOIN h ON h.k = g.id WHERE 0",
+            "g LEFT JOIN h ON h.k = g.id",
+            "(SELECT * FROM g)",
+            "(SELECT * FROM g LIMIT 0)",
+            "g",
+        ] {
+            for expr in [
+                "count(*) LIKE 2, count(*) NOT LIKE 2, 'X' LIKE 'x'",
+                "count(*) GLOB 2, count(*) NOT GLOB '[0-9]'",
+                "group_concat(b) LIKE '%x!_y' ESCAPE '!'",
+                "'a' || count(*) LIKE 'A%', count(*) LIKE NULL, NULL LIKE count(*)",
+                "CASE WHEN max(b) LIKE 'x%' THEN 'x' ELSE count(*) END",
+                "json_array(count(*)) -> 0, json_array(count(*)) ->> 0",
+                "json_group_array(b) -> 1, json_group_array(b) ->> '$[1]'",
+                "json_object('c', json_array(count(*)) -> '$')",
+                "json_array('p', 'q', 'r', 's') ->> count(*)",
+            ] {
+                let sql = format!("SELECT {expr} FROM {from}");
+                agree(SETUP, &sql, "an operator over an aggregate").await;
+            }
+        }
+        for sql in [
+            "SELECT count(*) FROM g JOIN h ON h.k = g.id HAVING count(*) LIKE 2",
+            "SELECT count(*) FROM g JOIN h ON h.k = g.id HAVING count(*) LIKE 3",
+            "SELECT a, count(*) LIKE 2 FROM g JOIN h ON h.k = g.id GROUP BY a",
+            "SELECT a FROM (SELECT * FROM g) GROUP BY a ORDER BY count(*) LIKE 2 DESC",
+        ] {
+            agree(SETUP, sql, "an operator over an aggregate").await;
+        }
+    });
+}
+
+/// A subquery inside an aggregate reads the aggregate's own row. When the
+/// aggregate stood in a larger expression or in HAVING, the subquery ran once
+/// for the group, so `round(sum(qty * (SELECT price ...)))` used one price for
+/// every line; behind an AND it stopped the statement (bd-aggsq).
+#[test]
+fn aggregates_over_correlated_subqueries() {
+    const SETUP: &[&str] = &[
+        "CREATE TABLE prod(id INTEGER PRIMARY KEY, price REAL, name TEXT COLLATE NOCASE)",
+        "CREATE TABLE item(id INTEGER PRIMARY KEY, ord INTEGER, prod INTEGER, qty INTEGER)",
+        "CREATE TABLE ord(id INTEGER PRIMARY KEY, cust TEXT)",
+        "CREATE TABLE tag(prod INTEGER, t TEXT)",
+        "INSERT INTO prod VALUES (1,1.5,'nut'),(2,2.5,'bolt'),(3,10.0,'NUT'),(4,4.0,'saw')",
+        "INSERT INTO ord VALUES (1,'ann'),(2,'bob'),(3,'cy')",
+        // By id and by prod in the same order, so an aggregate without ORDER BY
+        // reads a group the same way under any join order.
+        "INSERT INTO item VALUES (1,1,1,10),(2,1,3,1),(3,2,1,2),(4,2,2,4),(5,2,4,3),(6,2,9,1)",
+        "INSERT INTO tag VALUES (1,'a'),(1,'b'),(2,'c')",
+    ];
+    const PRICE: &str = "(SELECT p.price FROM prod p WHERE p.id = item.prod)";
+    const NAME: &str = "(SELECT p.name FROM prod p WHERE p.id = item.prod)";
+    const TAGS: &str = "(SELECT json_group_array(t) FROM tag WHERE tag.prod = item.prod)";
+    const TAGGED: &str = "EXISTS (SELECT 1 FROM tag WHERE tag.prod = item.prod)";
+    asupersync::test_utils::run_test(|| async {
+        for expr in [
+            format!("round(sum(qty * {PRICE}), 2), sum(qty * {PRICE})"),
+            format!("sum(qty * {PRICE}) / count(*), sum(qty) - sum(qty * {PRICE})"),
+            format!("sum(qty * {PRICE}) - sum(qty) * (SELECT avg(price) FROM prod)"),
+            format!("sum(qty * {PRICE}) / (SELECT count(*) FROM item j WHERE j.ord = item.ord)"),
+            format!("max({NAME}) || '!', count(DISTINCT {NAME}) + 0"),
+            format!("max({PRICE}) + 0, qty, max({PRICE}) + qty"),
+            format!("max({PRICE}), qty, {TAGGED}"),
+            format!("count(*) - sum({TAGGED}), total(iif({TAGGED}, qty, 0)) + 0"),
+            format!("sum({TAGGED} AND qty > 2) + 1, sum({TAGGED} OR qty = 1) + 1"),
+            "sum(prod IN (SELECT prod FROM tag) AND qty > 2) + 1".to_owned(),
+            "100.0 * sum(prod IN (SELECT t.prod FROM tag t WHERE t.prod = item.prod))".to_owned(),
+            // FILTER, ORDER BY, the second argument.
+            format!("sum(qty) FILTER (WHERE {PRICE} > 2) * 2"),
+            "count(*) FILTER (WHERE prod IN (SELECT prod FROM tag) AND qty > 2) + 1".to_owned(),
+            format!("group_concat(qty ORDER BY {PRICE} DESC) || ''"),
+            format!("group_concat(qty ORDER BY {NAME}, qty) || ''"),
+            format!("group_concat(qty, coalesce({NAME}, '-') ORDER BY qty, prod) || ''"),
+            // JSON stays JSON, text stays text.
+            format!("json_group_array({NAME}) || '', json_group_array({TAGS}) || ''"),
+            format!(
+                "json_group_array(json({TAGS})), json_object('t', json_group_array(json({TAGS})))"
+            ),
+            format!("json_object('n', json_group_object(item.id, {NAME}))"),
+            format!("json_group_array(json_object('p', prod, 'n', {NAME})) || ''"),
+            format!("json_group_array(iif({TAGGED}, json({TAGS}), {NAME})) || ''"),
+            format!("json_group_array(iif({TAGGED}, '[1]', 0) ORDER BY {PRICE}) || ''"),
+            format!("json_object('t', iif({TAGGED}, json_group_array(qty), 0))"),
+        ] {
+            for sql in [
+                format!("SELECT {expr} FROM item"),
+                format!("SELECT ord, {expr} FROM item GROUP BY ord"),
+                format!("SELECT {expr} FROM item JOIN ord ON ord.id = item.ord"),
+                format!(
+                    "SELECT cust, {expr} FROM ord JOIN item ON item.ord = ord.id GROUP BY cust"
+                ),
+                format!("SELECT {expr} FROM item WHERE 0"),
+                format!("SELECT ord, {expr} FROM (SELECT * FROM item) AS item GROUP BY ord"),
+            ] {
+                agree(SETUP, &sql, "a subquery inside an aggregate").await;
+            }
+        }
+        for sql in [
+            format!("SELECT ord FROM item GROUP BY ord HAVING sum(qty * {PRICE}) > 25"),
+            format!("SELECT ord FROM item GROUP BY ord HAVING sum(qty * {PRICE}) >= 25"),
+            format!("SELECT ord, count(*) FROM item GROUP BY ord HAVING sum({TAGGED}) = 1"),
+            format!("SELECT ord FROM item GROUP BY ord HAVING max({PRICE}) > qty"),
+            format!("SELECT ord FROM item GROUP BY ord ORDER BY round(avg({PRICE}), 1)"),
+            format!(
+                "SELECT ord FROM item GROUP BY ord ORDER BY abs(sum({TAGGED} AND qty > 2)) DESC"
+            ),
+            format!("SELECT ord, abs(sum(qty * {PRICE})) FROM item GROUP BY ord LIMIT 1 OFFSET 1"),
+            format!(
+                "SELECT ord FROM item GROUP BY ord \
+                 HAVING count(*) FILTER (WHERE prod IN (SELECT prod FROM tag) AND qty > 2) > 1"
+            ),
+            format!(
+                "SELECT cust, total(qty * {PRICE}) + 0 FROM ord LEFT JOIN item ON item.ord = ord.id \
+                 GROUP BY cust HAVING count(item.id) = 0 OR sum({PRICE}) > 12"
+            ),
+            // A branch no row takes must not run its subquery.
+            "SELECT sum(CASE WHEN qty > 99 THEN (SELECT abs(-9223372036854775808) \
+             FROM tag WHERE tag.prod = item.prod) ELSE qty END) + 0 FROM item"
+                .to_owned(),
+        ] {
+            agree(SETUP, &sql, "a subquery inside an aggregate").await;
+        }
+    });
+}
+
+/// bd-lgrcp: a correlated scalar subquery that reads two outer columns, inside
+/// an aggregate that is itself an operand (`COALESCE(SUM(...))`, `1 + SUM(...)`),
+/// reused the first row's value for every row: 3 for a sum of 1 + 4 + 9. A bare
+/// aggregate, grouped or not, was right.
+#[test]
+fn correlated_subqueries_on_two_outer_columns_inside_an_aggregate() {
+    const SETUP: &[&str] = &[
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, g, name)",
+        "INSERT INTO p VALUES (1,1,'a'),(2,1,'bbbb'),(3,1,'ccccccccc')",
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, g, pid)",
+        "INSERT INTO c VALUES (1,1,1),(2,1,2),(3,1,3)",
+    ];
+    let both = "(SELECT length(p.name) FROM p WHERE p.id = c.pid AND p.g = c.g)";
+    asupersync::test_utils::run_test(|| async move {
+        for sql in [
+            format!("SELECT COALESCE(SUM({both}), 0) FROM c"),
+            format!("SELECT COALESCE(SUM({both}), 0) FROM c GROUP BY g"),
+            format!("SELECT COALESCE(SUM({both}), 0), count(*) FROM c GROUP BY g"),
+            format!("SELECT 1 + SUM({both}) FROM c"),
+            format!("SELECT total({both}) + 0 FROM c"),
+            format!("SELECT COALESCE(MAX({both}), 0) FROM c"),
+            format!("SELECT group_concat({both}) || '' FROM c"),
+            "SELECT COALESCE(SUM((SELECT length(p.name) FROM p \
+             WHERE p.g = c.g AND p.id = c.pid)), 0) FROM c"
+                .to_owned(),
+            "SELECT COALESCE(SUM((SELECT length(p.name) FROM p \
+             WHERE p.id = c.pid AND c.g = 1)), 0) FROM c"
+                .to_owned(),
+            // Right before the fix as well.
+            format!("SELECT SUM({both}), MAX({both}), MIN({both}) FROM c"),
+            format!("SELECT SUM({both}) FROM c GROUP BY g"),
+            "SELECT COALESCE(SUM((SELECT length(p.name) FROM p WHERE p.id = c.pid)), 0) FROM c"
+                .to_owned(),
+        ] {
+            agree(SETUP, &sql, "a correlated subquery inside an aggregate").await;
         }
     });
 }

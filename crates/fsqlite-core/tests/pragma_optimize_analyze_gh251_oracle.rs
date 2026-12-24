@@ -651,3 +651,61 @@ fn bd_yqkh0_optimize_only_indexless_does_not_create_stat1_under_default() {
         }
     });
 }
+
+/// A query through a non-unique index marks the MAIN table it names for
+/// `PRAGMA optimize` when a TEMP table of the same name hides it (`main.t`),
+/// and the unqualified name reads the TEMP table, which marks nothing.
+#[test]
+fn optimize_marks_the_main_table_a_temp_table_hides() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let mode = if file_backed { "file" } else { "memory" };
+            let (_dir, f, r) = open_pair(file_backed).await;
+            exec_both(
+                &f,
+                &r,
+                "CREATE TABLE t(a INT, b INT);\
+                 CREATE INDEX t_a ON t(a);\
+                 INSERT INTO t VALUES (1,10),(2,20),(3,30);\
+                 CREATE TABLE u(a INT, b INT);\
+                 CREATE INDEX u_a ON u(a);\
+                 INSERT INTO u VALUES (1,10),(2,20),(3,30);",
+            )
+            .await;
+            frank_rows(&f, "PRAGMA optimize(0x10002)").await;
+            r.execute_batch("PRAGMA optimize(0x10002)").unwrap();
+            exec_both(
+                &f,
+                &r,
+                "WITH RECURSIVE c(x) AS (SELECT 4 UNION ALL SELECT x + 1 FROM c WHERE x < 66) \
+                 INSERT INTO t SELECT x, x * 10 FROM c;\
+                 WITH RECURSIVE c(x) AS (SELECT 4 UNION ALL SELECT x + 1 FROM c WHERE x < 66) \
+                 INSERT INTO u SELECT x, x * 10 FROM c;\
+                 CREATE TEMP TABLE t(a INT, b INT);\
+                 CREATE INDEX temp.tt_a ON t(a);\
+                 INSERT INTO temp.t VALUES (1, 1);",
+            )
+            .await;
+            for (query, listed) in [
+                ("SELECT b FROM t WHERE a = 1", &[][..]),
+                ("SELECT b FROM main.t WHERE a = 1", &["ANALYZE \"main\".\"t\""][..]),
+            ] {
+                let ours = frank_rows(&f, query).await.len();
+                let stock = r
+                    .prepare(query)
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, i64>(0))
+                    .unwrap()
+                    .count();
+                assert_eq!(ours, stock, "{mode}: `{query}`");
+                let ours = frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await;
+                assert_eq!(
+                    ours,
+                    rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                    "{mode}: after `{query}`"
+                );
+                assert_eq!(ours, listed, "{mode}: stock control after `{query}`");
+            }
+        }
+    });
+}

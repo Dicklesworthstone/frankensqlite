@@ -554,7 +554,7 @@ enum EvalCont<'a> {
         list: Vec<ExprNode<'a>>,
         list_ptr: Option<usize>,
         not: bool,
-        left_affinity: TypeAffinity,
+        left_affinity: ExprAffinity,
         left_explicit_collation: Option<String>,
         left_effective_collation: Option<String>,
         has_non_binary_collation: bool,
@@ -564,12 +564,13 @@ enum EvalCont<'a> {
         lhs_val: SqliteValue,
         lhs_is_null: bool,
         not: bool,
-        left_affinity: TypeAffinity,
+        left_affinity: ExprAffinity,
         left_explicit_collation: Option<String>,
         left_effective_collation: Option<String>,
         singleton_comparison: bool,
         collation_snapshot: CollationRegistry,
         current_item_collation: Option<String>,
+        current_item_affinity: ExprAffinity,
         remaining: VecDeque<ExprNode<'a>>,
         saw_null: bool,
     },
@@ -1959,6 +1960,7 @@ impl Connection {
                                 let val = self
                                     .eval_vector_in_expr_fallback(
                                         node.as_expr(),
+                                        node.stable_ptr().filter(|_| select_depth == 0),
                                         lhs_width,
                                         active_row,
                                         active_col_map,
@@ -1997,7 +1999,8 @@ impl Connection {
                                 );
                                 (explicit, defining, left_aff)
                             };
-                            let left_affinity = left_affinity_opt.unwrap_or(TypeAffinity::Blob);
+                            let left_affinity =
+                                left_affinity_opt.map_or(ExprAffinity::None, ExprAffinity::Affinity);
 
                             if normalized_is_list_values {
                                 let (lhs_node, list_nodes, list_ptr, singleton_comparison) =
@@ -2145,8 +2148,7 @@ impl Connection {
                                 .first()
                                 .and_then(|column| column.affinity);
                             let comparison = ComparisonAffinity::from_operands(
-                                left_affinity_opt
-                                    .map_or(ExprAffinity::None, ExprAffinity::Affinity),
+                                left_affinity,
                                 subquery_affinity
                                     .map_or(ExprAffinity::None, ExprAffinity::Affinity),
                             );
@@ -3121,7 +3123,10 @@ impl Connection {
                         } => {
                             let lhs_is_null = val.is_null();
                             if !has_non_binary_collation
-                                && left_affinity == TypeAffinity::Blob
+                                && matches!(
+                                    left_affinity,
+                                    ExprAffinity::None | ExprAffinity::Affinity(TypeAffinity::Blob)
+                                )
                                 && list.len() > 16
                                 && let Some(cache_key) = list_ptr
                                 && list
@@ -3204,6 +3209,9 @@ impl Connection {
                                     singleton_comparison,
                                     collation_snapshot,
                                     current_item_collation: item_coll,
+                                    current_item_affinity: in_list_item_affinity(
+                                        first_item.as_expr(),
+                                    ),
                                     remaining,
                                     saw_null: false,
                                 });
@@ -3222,6 +3230,7 @@ impl Connection {
                             singleton_comparison,
                             collation_snapshot,
                             current_item_collation,
+                            current_item_affinity,
                             mut remaining,
                             mut saw_null,
                         } => {
@@ -3229,11 +3238,13 @@ impl Connection {
                                 saw_null = true;
                                 false
                             } else {
-                                cmp_values_with_comparison_affinity(
+                                cmp_values_with_affinity(
                                     &lhs_val,
                                     &val,
-                                    left_affinity,
-                                    TypeAffinity::Blob,
+                                    comparison_affinity_coercion(ComparisonAffinity::from_operands(
+                                        left_affinity,
+                                        current_item_affinity,
+                                    )),
                                     current_item_collation.as_deref(),
                                     &collation_snapshot,
                                 ) == std::cmp::Ordering::Equal
@@ -3260,6 +3271,9 @@ impl Connection {
                                     singleton_comparison,
                                     collation_snapshot,
                                     current_item_collation: item_coll,
+                                    current_item_affinity: in_list_item_affinity(
+                                        next_item.as_expr(),
+                                    ),
                                     remaining,
                                     saw_null,
                                 });
@@ -3702,6 +3716,28 @@ impl Connection {
         )
     }
 
+    async fn eval_vector_in_list(
+        &self,
+        list: &[Expr],
+        row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Vec<Vec<SqliteValue>>> {
+        let mut rows = Vec::with_capacity(list.len());
+        for item in list {
+            let fields = in_list_row_fields(item);
+            let mut values = Vec::with_capacity(fields.len());
+            for field in fields {
+                values.push(
+                    self.eval_expr_with_subqueries(field, row, col_map, params)
+                        .await?,
+                );
+            }
+            rows.push(values);
+        }
+        Ok(rows)
+    }
+
     /// Vector `IN` (`lhs_width > 1`) helper preserved identically from
     /// `eval_expr_with_subqueries`; each sub-expression evaluation re-enters
     /// the iterative trampoline.
@@ -3709,13 +3745,17 @@ impl Connection {
     async fn eval_vector_in_expr_fallback(
         &self,
         expr: &Expr,
+        memo_key: Option<usize>,
         lhs_width: usize,
         row: &[SqliteValue],
         col_map: &[(String, String, bool)],
         params: Option<&[SqliteValue]>,
     ) -> Result<SqliteValue> {
         let Expr::In {
-            expr: e, set, not, ..
+            expr: e,
+            set,
+            not,
+            span,
         } = expr
         else {
             unreachable!()
@@ -3733,9 +3773,15 @@ impl Connection {
         if let InSet::List(values) = set {
             validate_vector_in_list_arity(lhs_width, values)?;
         }
+        let remembered_list = memo_key.and_then(|key| {
+            let memo = self.in_subquery_memo.borrow();
+            memo.last()?.row_lists.get(&key)?.clone()
+        });
         let materialized_list;
-        let list_exprs = if let InSet::List(list) = set {
-            list.as_slice()
+        let (list_span, list_exprs) = if let InSet::List(list) = set {
+            (*span, list.as_slice())
+        } else if let Some(list) = &remembered_list {
+            (list.span, list.rows.as_slice())
         } else {
             let (subquery, rows) = match set {
                 InSet::Subquery(subquery) => {
@@ -3765,24 +3811,28 @@ impl Connection {
                 }
                 InSet::List(_) => unreachable!(),
             };
-            materialized_list = self.materialize_in_subquery_rows(e, &subquery, rows)?;
-            materialized_list.as_slice()
-        };
-        let mut rhs_rows = Vec::with_capacity(list_exprs.len());
-        for list_item in list_exprs {
-            let rhs_exprs = match list_item {
-                Expr::RowValue(values, _) => values.as_slice(),
-                other => std::slice::from_ref(other),
-            };
-            let mut rhs = Vec::with_capacity(rhs_exprs.len());
-            for rhs_expr in rhs_exprs {
-                rhs.push(
-                    self.eval_expr_with_subqueries(rhs_expr, row, col_map, params)
-                        .await?,
-                );
+            materialized_list = Arc::new(MaterializedRowList {
+                span: in_list_set_span(),
+                rows: self.materialize_in_subquery_rows(e, &subquery, rows)?,
+            });
+            if let Some(key) = memo_key
+                && let Some(memo) = self.in_subquery_memo.borrow_mut().last_mut()
+                && let Some(slot) = memo.row_lists.get_mut(&key)
+            {
+                *slot = Some(Arc::clone(&materialized_list));
             }
-            rhs_rows.push(rhs);
-        }
+            (materialized_list.span, materialized_list.rows.as_slice())
+        };
+        // A written list is evaluated before the operand; the rows of a
+        // subquery are values already.
+        let written_rows = if is_in_list_set_span(list_span) {
+            None
+        } else {
+            Some(
+                self.eval_vector_in_list(list_exprs, row, col_map, params)
+                    .await?,
+            )
+        };
 
         let (lhs_exprs, lhs) = match e.as_ref() {
             Expr::RowValue(lhs_exprs, _) => {
@@ -3849,6 +3899,20 @@ impl Connection {
                 (lhs_exprs, lhs)
             }
             _ => unreachable!("multi-column IN LHS shape checked above"),
+        };
+        let rhs_rows = if let Some(rows) = written_rows {
+            rows
+        } else {
+            let comparison = |index: usize, donor: &Expr| {
+                self.vector_in_field_comparison(lhs_exprs.get(index)?, donor, row, col_map)
+            };
+            if let Some(answer) =
+                search_in_row_list_set(list_span, &lhs, list_exprs, *not, comparison)
+            {
+                return Ok(answer);
+            }
+            self.eval_vector_in_list(list_exprs, row, col_map, params)
+                .await?
         };
         let donor_exprs = list_exprs.last().map(|list_item| match list_item {
             Expr::RowValue(values, _) => values.as_slice(),

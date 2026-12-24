@@ -9,7 +9,7 @@
 //!
 //! The native-trigger scenario runs on an explicitly requested 4 MiB stack.
 //! Expression scenarios use the production actor's 16 MiB stack budget, while
-//! aggregate trigger/FK scenarios exercise their separate 50/51 semantic
+//! aggregate trigger/FK scenarios exercise their separate 1000/1001 semantic
 //! boundary on a large stack. The actor scenario exercises the real dedicated
 //! worker owned by `AsyncConnection`.
 //!

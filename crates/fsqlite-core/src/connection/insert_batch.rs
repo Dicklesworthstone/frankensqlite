@@ -128,7 +128,22 @@ struct CompiledInsertReplayDirectPlan {
     trigger_frame_schema_epoch: (u64, u64, u64, u64),
     trigger_frame_schema: Arc<TriggerFrameSchema>,
     after_triggers: SmallVec<[Arc<TriggerDef>; 2]>,
+    /// The columns whose NULL the program stores as their DEFAULT
+    /// ([`Connection::not_null_defaults_stored`]).
+    default_columns: Vec<usize>,
     sync_trigger_cache: RefCell<Option<Arc<SyncAfterTriggersCache>>>,
+}
+
+impl CompiledInsertReplayDirectPlan {
+    /// Whether `values` is the row the program stores (but for its rowid), so
+    /// that the AFTER INSERT triggers can be given it (bd-nndef).
+    fn stores_values(&self, values: &[SqliteValue]) -> bool {
+        values.len() == self.table_column_count
+            && !self
+                .default_columns
+                .iter()
+                .any(|&column| values[column].is_null())
+    }
 }
 
 pub(super) struct CompiledInsertReplay {
@@ -290,6 +305,33 @@ fn reusable_insert_returning(columns: &[fsqlite_ast::ResultColumn]) -> bool {
     true
 }
 
+/// bd-newim: `params` with a slot for every parameter the canonicalized
+/// statement of `bind_state` reads, so that frozen values bind after them. A
+/// caller that bound nothing reads NULLs. `None` when it bound too few.
+fn frozen_statement_params(
+    bind_state: &BindParamState,
+    params: Option<&[SqliteValue]>,
+) -> Option<Vec<SqliteValue>> {
+    let slots = usize::try_from(bind_state.next_index.saturating_sub(1)).unwrap_or(0);
+    match params {
+        Some(params) => (params.len() >= slots).then(|| params.to_vec()),
+        None => Some(vec![SqliteValue::Null; slots]),
+    }
+}
+
+/// bd-newim: an expression that reads `value`: a parameter added to `params`,
+/// so that every execution runs one SQL text, or a literal past the variable
+/// limit.
+fn freeze_value(value: SqliteValue, params: &mut Vec<SqliteValue>) -> Expr {
+    match u32::try_from(params.len() + 1) {
+        Ok(slot) if slot <= MAX_VARIABLE_NUMBER => {
+            params.push(value);
+            Expr::Placeholder(PlaceholderType::Numbered(slot), Span::ZERO)
+        }
+        _ => value_to_literal_expr(value),
+    }
+}
+
 impl Connection {
     /// Capture actual child FK values for a rowid UPSERT with one update arm.
     ///
@@ -331,18 +373,6 @@ impl Connection {
                 .iter()
                 .find(|table| table.name.eq_ignore_ascii_case(&insert.table.name))?;
             if table.without_rowid || table.foreign_keys.is_empty() {
-                return None;
-            }
-            // Generated child keys need dependency-aware SET-column tracking;
-            // the existing helper tracks directly assigned columns only.
-            if table.foreign_keys.iter().any(|fk| {
-                fk.child_columns.iter().any(|&column| {
-                    table
-                        .columns
-                        .get(column)
-                        .is_none_or(|column| column.generated_expr.is_some())
-                })
-            }) {
                 return None;
             }
             table
@@ -540,7 +570,17 @@ impl Connection {
             return Ok(None);
         }
         let runtime_requirements = self.insert_runtime_requirements(insert)?;
+        let default_columns = self
+            .not_null_defaults_stored(
+                &insert.table.name,
+                insert.table.schema.as_deref(),
+                insert.or_conflict,
+            )
+            .into_iter()
+            .map(|(column, _)| column)
+            .collect();
         Ok(Some(CompiledInsertReplayDirectPlan {
+            default_columns,
             runtime_requirements,
             table_column_count: layout.table_column_count,
             rowid_alias_col_idx: layout.rowid_alias_col_idx,
@@ -698,7 +738,7 @@ impl Connection {
         let Some(direct) = plan.direct_after_insert.as_ref() else {
             return SyncInsertReplayAttempt::RunAsyncFull;
         };
-        if values.len() != direct.table_column_count
+        if !direct.stores_values(values)
             || self.fk_enforcement_enabled()
             || self.triggers.version() != direct.triggers_version
             || self.trigger_frame_schema_epoch() != direct.trigger_frame_schema_epoch
@@ -1920,7 +1960,7 @@ impl Connection {
         // and cached LIFO AFTER INSERT triggers directly without re-running
         // `execute_insert_dispatch` and `collect_insert_trigger_rows` per row.
         let result = if let Some(direct) = plan.direct_after_insert.as_ref()
-            && values.len() == direct.table_column_count
+            && direct.stores_values(values)
             && !self.fk_enforcement_enabled()
             && self.triggers.version() == direct.triggers_version
             && self.trigger_frame_schema_epoch() == direct.trigger_frame_schema_epoch
@@ -2906,20 +2946,14 @@ impl Connection {
                 insert.table.name
             )));
         }
-        // Both FTS5 command forms name the table itself as the first column
-        // (`INSERT INTO ft(ft, ...)`). Any other INSERT is neither, so it does
-        // not allocate their futures (bd-w4pr1.13.35).
-        if fts5_insert_uses_command_column(insert) {
-            if Box::pin(self.execute_fts5_maintenance_insert(insert, params)).await? {
-                return Ok(Vec::new());
-            }
-            #[cfg(feature = "ext-fts5")]
-            if let Some(affected) =
-                Box::pin(self.execute_fts5_magic_delete_insert(insert, params)).await?
-            {
-                self.record_statement_changes(affected);
-                return Ok(Vec::new());
-            }
+        // FTS5 takes its commands in the column named like the table
+        // (`INSERT INTO ft(ft, ...)`). No other INSERT allocates the future
+        // (bd-w4pr1.13.35).
+        #[cfg(feature = "ext-fts5")]
+        if self.insert_targets_live_fts5_command_column(insert) {
+            let affected = Box::pin(self.execute_fts5_command_insert(insert, params)).await?;
+            self.record_statement_changes(affected);
+            return Ok(Vec::new());
         }
         // bd-mqsc4: an accepted multi-row `INSERT ... VALUES` holding an
         // aggregate or window call is evaluated as `SELECT row_0 UNION ALL
@@ -3039,20 +3073,13 @@ impl Connection {
                     "RETURNING is not supported for live virtual-table INSERT".to_owned(),
                 ));
             }
-            // INSERT OR REPLACE is supported for live virtual tables
-            // (delete any row conflicting on the rowid, then insert —
-            // matching SQLite's REPLACE). UPSERT (`ON CONFLICT ... DO
-            // ...`) and every other conflict action (ROLLBACK / ABORT /
-            // FAIL / IGNORE) remain unimplemented. (GH #214)
-            let is_replace = matches!(
-                insert.or_conflict,
-                Some(fsqlite_ast::ConflictAction::Replace)
-            );
-            if !insert.upsert.is_empty() || (insert.or_conflict.is_some() && !is_replace) {
-                return Err(FrankenError::NotImplemented(
-                    "UPSERT and conflict clauses are not supported for live virtual-table INSERT"
-                        .to_owned(),
-                ));
+            // Stock has no UPSERT for virtual tables either. The `OR` clauses
+            // it does honor, which a trigger body takes over from the
+            // statement that fires it (bd-z1lmj, GH #214).
+            if !insert.upsert.is_empty() {
+                return Err(FrankenError::FunctionError(format!(
+                    "UPSERT not implemented for virtual table \"{table_name}\""
+                )));
             }
         }
         // bd-d8fxs: INSERT needs the same changed-row projection boundary as
@@ -3262,6 +3289,31 @@ impl Connection {
             let _ = self.execute_morsel_insert(insert, source_rows).await?;
             return Ok(Vec::new());
         }
+        // bd-newim: the triggers' NEW row, the upsert's conflict plan and the
+        // foreign key check are computed apart from the row the program
+        // writes. A value that differs between two evaluations
+        // (`hex(randomblob(16))`) is evaluated here, once, and bound.
+        let frozen_insert;
+        let (statement, insert, params, precompiled) = if !is_live_vtab
+            && (has_before_insert
+                || has_after_insert
+                || upsert_needs_conflict_plan
+                || insert_has_outbound_fk)
+            && let Some(volatile_defaults) = self.volatile_insert_row(insert)
+        {
+            match Box::pin(self.freeze_volatile_insert_row(insert, params, volatile_defaults))
+                .await?
+            {
+                Some((frozen, frozen_params)) => {
+                    frozen_insert = (Statement::Insert(frozen.clone()), frozen, frozen_params);
+                    let (statement, insert, params) = &frozen_insert;
+                    (statement, insert, Some(params.as_slice()), None)
+                }
+                None => (statement, insert, params, precompiled),
+            }
+        } else {
+            (statement, insert, params, precompiled)
+        };
         let mut live_insert_rows = if is_live_vtab
             && !has_before_insert
             && !has_after_insert
@@ -3348,16 +3400,10 @@ impl Connection {
                     .get(&key)
                     .is_some_and(|instance| is_rtree_instance(instance.as_ref()))
             };
-            // INSERT OR REPLACE resolves a rowid conflict by deleting the
-            // existing row before inserting the new one (GH #214).
-            let replace = matches!(
-                insert.or_conflict,
-                Some(fsqlite_ast::ConflictAction::Replace)
-            );
-            let inserted_rowids = Box::pin(self.execute_live_vtab_insert_rows(
+            let (inserted_rowids, failed) = Box::pin(self.execute_live_vtab_insert_rows(
                 table_name,
                 &live_insert_rows,
-                replace,
+                insert.or_conflict,
             ))
             .await?;
 
@@ -3391,9 +3437,43 @@ impl Connection {
                 }
             }
 
-            self.record_statement_changes(live_insert_rows.len());
-            return Ok(Vec::new());
+            self.record_statement_changes(inserted_rowids.len());
+            return match failed {
+                None => Ok(Vec::new()),
+                Some(error) => Err(self.fail_after_vtab_rows(error, inserted_rowids.len())),
+            };
         }
+
+        // bd-nndef: only the BEFORE triggers see a NULL that a NOT NULL
+        // constraint replaces with the column's DEFAULT.
+        let stored_defaults = if trigger_new_rows.is_empty() {
+            Vec::new()
+        } else {
+            self.not_null_defaults_stored(
+                table_name,
+                insert.table.schema.as_deref(),
+                insert.or_conflict,
+            )
+        };
+        let mut stored_volatile_default = false;
+        if !stored_defaults.is_empty() {
+            for new_values in &mut trigger_new_rows {
+                stored_volatile_default |=
+                    Box::pin(self.store_not_null_defaults(&stored_defaults, new_values)).await?;
+            }
+        }
+        let frozen_defaults;
+        let (statement, insert, params, precompiled) = if stored_volatile_default
+            && let [new_values] = trigger_new_rows.as_slice()
+            && let Some((frozen, frozen_params)) =
+                self.freeze_stored_defaults(insert, params, &stored_defaults, new_values)?
+        {
+            frozen_defaults = (Statement::Insert(frozen.clone()), frozen, frozen_params);
+            let (statement, insert, params) = &frozen_defaults;
+            (statement, insert, Some(params.as_slice()), None)
+        } else {
+            (statement, insert, params, precompiled)
+        };
 
         // bd-jxurb: after BEFORE INSERT (whose effects a DO UPDATE sees), the
         // subqueries the compiled DO UPDATE cannot answer take their values
@@ -3432,13 +3512,15 @@ impl Connection {
         // (expression/partial index, or an omitted target on a table without
         // an INTEGER PRIMARY KEY), or the taken clause's OLD/NEW cannot be
         // evaluated.
+        let mut taken_clause = None;
         let (update_event, has_before_update, has_after_update, upsert_update_plan) =
             if upsert_needs_conflict_plan && trigger_new_rows.len() == 1 {
                 match self
                     .route_upsert_conflict(insert, &trigger_new_rows[0], params)
                     .await?
                 {
-                    Some((event_cols, plan)) => {
+                    Some((clause, event_cols, plan)) => {
+                        taken_clause = Some(clause);
                         let event = fsqlite_ast::TriggerEvent::Update(event_cols);
                         let hbu = self.has_matching_triggers(
                             table_name,
@@ -3471,6 +3553,22 @@ impl Connection {
         // the DO UPDATE ... WHERE applies (an update) or not (a no-op that
         // still fired only BEFORE INSERT in stock).
         let upsert_conflicted = upsert_update_plan.is_some();
+        // bd-newim: likewise the program writes the row the taken DO UPDATE's
+        // triggers and parent key actions are given.
+        let frozen_upsert;
+        let (statement, insert, params, precompiled) = match (taken_clause, &upsert_update_plan) {
+            (Some(clause), Some(plan)) => {
+                match self.freeze_volatile_do_update(insert, params, clause, plan)? {
+                    Some((frozen, frozen_params)) => {
+                        frozen_upsert = (Statement::Insert(frozen.clone()), frozen, frozen_params);
+                        let (statement, insert, params) = &frozen_upsert;
+                        (statement, insert, Some(params.as_slice()), None)
+                    }
+                    None => (statement, insert, params, precompiled),
+                }
+            }
+            _ => (statement, insert, params, precompiled),
+        };
         let upsert_before_update_ignored =
             if let Some((rowid, old_row, new_row, where_true)) = &upsert_update_plan
                 && *where_true
@@ -3685,7 +3783,8 @@ impl Connection {
         {
             // Ordinary INSERT and UPSERT shapes without a precise receipt keep
             // their established enforcement. Never check a skipped row.
-            Box::pin(self.enforce_fk_on_insert(insert, table_name, params)).await?;
+            Box::pin(self.enforce_fk_on_insert(insert, table_name, params, last_insert_rowid))
+                .await?;
         }
 
         // bd-d8s37: SQLite's parent ON UPDATE FK programs (CASCADE / SET NULL /
@@ -3817,6 +3916,201 @@ impl Connection {
         } else {
             Ok(rows)
         }
+    }
+
+    /// bd-newim: the columns `insert` omits whose DEFAULT is volatile
+    /// ([`Self::expr_is_volatile`]), with that DEFAULT.
+    fn volatile_omitted_defaults(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+    ) -> Vec<(String, String)> {
+        let all_omitted = matches!(insert.source, InsertSource::DefaultValues);
+        let Some(table) =
+            self.local_dml_target_table(&insert.table.name, insert.table.schema.as_deref())
+        else {
+            return Vec::new();
+        };
+        table
+            .columns
+            .iter()
+            .filter(|column| {
+                // An omitted rowid alias allocates a key; its DEFAULT is unused.
+                !column.is_ipk
+                    && column.generated_expr.is_none()
+                    && (all_omitted
+                        || (!insert.columns.is_empty()
+                            && !insert
+                                .columns
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(&column.name))))
+            })
+            .filter_map(|column| {
+                let default = column.default_value.as_deref()?;
+                self.default_is_volatile(default)
+                    .then(|| (column.name.clone(), default.to_owned()))
+            })
+            .collect()
+    }
+
+    /// bd-newim: [`Self::volatile_omitted_defaults`] when `insert` is one row
+    /// of values and one of them, or an omitted column's DEFAULT, is volatile.
+    fn volatile_insert_row(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+    ) -> Option<Vec<(String, String)>> {
+        let row: &[Expr] = match &insert.source {
+            InsertSource::Values(rows) => match rows.as_slice() {
+                [row] => row,
+                _ => return None,
+            },
+            InsertSource::DefaultValues => &[],
+            InsertSource::Select(_) => return None,
+        };
+        let defaults = self.volatile_omitted_defaults(insert);
+        (!defaults.is_empty() || row.iter().any(|value| self.expr_is_volatile(value)))
+            .then_some(defaults)
+    }
+
+    /// bd-newim: whether an `INSERT ... VALUES` writes a volatile value, an
+    /// omitted column's DEFAULT included.
+    pub(super) fn insert_values_are_volatile(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        rows: &[Vec<Expr>],
+    ) -> bool {
+        rows.iter().flatten().any(|value| self.expr_is_volatile(value))
+            || !self.volatile_omitted_defaults(insert).is_empty()
+    }
+
+    /// bd-newim: `insert`, one row of values, with each volatile value
+    /// replaced by a parameter that holds its one evaluation, and the
+    /// parameters to run it with. An omitted column of `volatile_defaults` is
+    /// named and bound likewise. `None` when the caller bound too few
+    /// parameters, which the ordinary path reports.
+    async fn freeze_volatile_insert_row(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        params: Option<&[SqliteValue]>,
+        volatile_defaults: Vec<(String, String)>,
+    ) -> Result<Option<(fsqlite_ast::InsertStatement, Vec<SqliteValue>)>> {
+        let mut bind_state = BindParamState::default();
+        let mut frozen = canonicalize_insert_placeholders_with_state(insert, &mut bind_state)?;
+        let Some(mut frozen_params) = frozen_statement_params(&bind_state, params) else {
+            return Ok(None);
+        };
+        let mut values = match &mut frozen.source {
+            InsertSource::Values(rows) => rows.pop().unwrap_or_default(),
+            InsertSource::DefaultValues | InsertSource::Select(_) => Vec::new(),
+        };
+        for value in &mut values {
+            if self.expr_is_volatile(value) {
+                let evaluated = self
+                    .evaluate_insert_source_row(std::slice::from_ref(value), params)
+                    .await?
+                    .pop()
+                    .unwrap_or(SqliteValue::Null);
+                *value = freeze_value(evaluated, &mut frozen_params);
+            }
+        }
+        for (column, default) in volatile_defaults {
+            let evaluated = self.evaluate_column_default_value(Some(&default)).await?;
+            frozen.columns.push(column);
+            values.push(freeze_value(evaluated, &mut frozen_params));
+        }
+        frozen.source = InsertSource::Values(vec![values]);
+        Ok(Some((frozen, frozen_params)))
+    }
+
+    /// bd-nndef: `insert`, one row of values, given the values that `row` holds
+    /// in the columns of `defaults`, and the parameters to run it with. `None`
+    /// as in [`Self::freeze_volatile_insert_row`], which binds omitted columns.
+    fn freeze_stored_defaults(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        params: Option<&[SqliteValue]>,
+        defaults: &[(usize, String)],
+        row: &[SqliteValue],
+    ) -> Result<Option<(fsqlite_ast::InsertStatement, Vec<SqliteValue>)>> {
+        let layout = self.resolve_insert_target_layout(insert)?;
+        let mut bind_state = BindParamState::default();
+        let mut frozen = canonicalize_insert_placeholders_with_state(insert, &mut bind_state)?;
+        let Some(mut frozen_params) = frozen_statement_params(&bind_state, params) else {
+            return Ok(None);
+        };
+        let InsertSource::Values(rows) = &mut frozen.source else {
+            return Ok(None);
+        };
+        let [values] = rows.as_mut_slice() else {
+            return Ok(None);
+        };
+        for (target, value) in layout.targets.iter().zip(values) {
+            if let InsertTarget::Column(column) = target
+                && defaults.iter().any(|(index, _)| index == column)
+                && let Some(stored) = row.get(*column)
+            {
+                *value = freeze_value(stored.clone(), &mut frozen_params);
+            }
+        }
+        Ok(Some((frozen, frozen_params)))
+    }
+
+    /// bd-newim: `insert` with the volatile SET values and WHERE of its DO
+    /// UPDATE `clause` replaced by what `plan`, the row its triggers and
+    /// parent key actions are given, holds, and the parameters to run it
+    /// with. `None` when the clause has none.
+    fn freeze_volatile_do_update(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        params: Option<&[SqliteValue]>,
+        clause: usize,
+        (_, _, new_values, where_true): &UpsertUpdatePlan,
+    ) -> Result<Option<(fsqlite_ast::InsertStatement, Vec<SqliteValue>)>> {
+        let Some(fsqlite_ast::UpsertAction::Update {
+            assignments,
+            where_clause,
+        }) = insert.upsert.get(clause).map(|clause| &clause.action)
+        else {
+            return Ok(None);
+        };
+        let set_is_volatile = assignments
+            .iter()
+            .any(|assignment| self.expr_is_volatile(&assignment.value));
+        let where_is_volatile = where_clause
+            .as_deref()
+            .is_some_and(|predicate| self.expr_is_volatile(predicate));
+        if !set_is_volatile && !where_is_volatile {
+            return Ok(None);
+        }
+        let mut bind_state = BindParamState::default();
+        let mut frozen = canonicalize_insert_placeholders_with_state(insert, &mut bind_state)?;
+        let Some(mut frozen_params) = frozen_statement_params(&bind_state, params) else {
+            return Ok(None);
+        };
+        if let fsqlite_ast::UpsertAction::Update {
+            assignments,
+            where_clause,
+        } = &mut frozen.upsert[clause].action
+        {
+            if where_is_volatile {
+                *where_clause = Some(Box::new(Expr::Literal(
+                    Literal::Integer(i64::from(*where_true)),
+                    Span::ZERO,
+                )));
+            }
+            if set_is_volatile
+                && let Some(set_params) = self.freeze_update_assignments_to_trigger_new_values(
+                    &insert.table.name,
+                    false,
+                    assignments,
+                    new_values,
+                    Some(&frozen_params),
+                    Some(frozen_params.len()),
+                )?
+            {
+                frozen_params = set_params;
+            }
+        }
+        Ok(Some((frozen, frozen_params)))
     }
 
     /// bd-jxurb: whether a DO UPDATE clause of `insert` holds, in its SET
@@ -4342,7 +4636,7 @@ impl Connection {
         let cx = self.op_cx()?;
         let column_names: Vec<String> = table.columns.iter().map(|col| col.name.clone()).collect();
         let ipk_idx = table.columns.iter().position(|col| col.is_ipk);
-        let rowid_alias = self.ignore_skip_rowid_alias(&table.name);
+        let rowid_alias = self.ignore_skip_rowid_alias(&insert.table);
         let non_generated_cols: Vec<(usize, String)> = table
             .columns
             .iter()
@@ -4359,12 +4653,28 @@ impl Connection {
         let mut statement_changes = 0usize;
         let mut returning_rows = Vec::new();
         let autoincrement = self.is_autoincrement_target(&table.name, Some("temp"));
+        let stored_defaults = self.not_null_defaults_stored(
+            &table.name,
+            insert.table.schema.as_deref(),
+            insert.or_conflict,
+        );
 
         let run_result: Result<()> = async {
             if autoincrement && incoming_rows.is_empty() {
                 self.write_temp_sequence(&table.name, None)?;
             }
             for (mut attempted_values, explicit_rowid) in incoming_rows {
+                // bd-nndef: conflict targets and `excluded` read the DEFAULT a
+                // NOT NULL constraint stores. The plain INSERT below stores it
+                // itself, after its BEFORE triggers.
+                let given_values = if stored_defaults.is_empty() {
+                    None
+                } else {
+                    let given = attempted_values.clone();
+                    Box::pin(self.store_not_null_defaults(&stored_defaults, &mut attempted_values))
+                        .await?;
+                    Some(given)
+                };
                 for (col_idx, col) in table.columns.iter().enumerate() {
                     if col.generated_expr.is_none()
                         && Some(col_idx) != ipk_idx
@@ -4500,7 +4810,9 @@ impl Connection {
                         .iter()
                         .map(|(idx, _)| {
                             value_to_literal_expr(
-                                attempted_values
+                                given_values
+                                    .as_ref()
+                                    .unwrap_or(&attempted_values)
                                     .get(*idx)
                                     .cloned()
                                     .unwrap_or(SqliteValue::Null),

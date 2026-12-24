@@ -191,7 +191,17 @@ pub(super) fn expr_contains_subquery_matching_deep_iter(
     conn: &Connection,
     predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
 ) -> bool {
-    subquery_matching_deep_walk(DeepSubqueryItem::Expr(root), conn, predicate)
+    subquery_matching_deep_walk(DeepSubqueryItem::Expr(root), conn, predicate, &|_| false)
+}
+
+/// Whether `matches` accepts `root` or an expression in it, those of its
+/// subqueries included.
+pub(super) fn expr_contains_deep_iter(
+    root: &Expr,
+    conn: &Connection,
+    matches: &dyn Fn(&Expr) -> bool,
+) -> bool {
+    subquery_matching_deep_walk(DeepSubqueryItem::Expr(root), conn, &|_, _| false, matches)
 }
 
 pub(super) fn select_contains_subquery_matching_iter(
@@ -199,7 +209,12 @@ pub(super) fn select_contains_subquery_matching_iter(
     conn: &Connection,
     predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
 ) -> bool {
-    subquery_matching_deep_walk(DeepSubqueryItem::Select(root), conn, predicate)
+    subquery_matching_deep_walk(
+        DeepSubqueryItem::Select(root),
+        conn,
+        predicate,
+        &|_| false,
+    )
 }
 
 enum DeepSubqueryItem<'a> {
@@ -236,9 +251,15 @@ fn subquery_matching_deep_walk(
     root: DeepSubqueryItem<'_>,
     conn: &Connection,
     predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
+    matches: &dyn Fn(&Expr) -> bool,
 ) -> bool {
     let mut stack = vec![root];
     while let Some(item) = stack.pop() {
+        if let DeepSubqueryItem::Expr(expr) = &item
+            && matches(expr)
+        {
+            return true;
+        }
         match item {
             DeepSubqueryItem::Select(select) => {
                 if let Some(limit) = &select.limit {
@@ -4601,6 +4622,11 @@ async fn rewrite_bottom_up(
                 } else {
                     let literals = conn.materialize_in_subquery_rows(&lhs, &sub, rows)?;
                     let item_count = literals.len();
+                    let span = if item_count > IN_LIST_SET_MIN_VALUES {
+                        in_list_set_span()
+                    } else {
+                        span
+                    };
                     let prev_ctx = conn.scalar_subquery_row_value_context.get();
                     let inner_row_ctx =
                         matches!(lhs.as_ref(), Expr::Subquery(_, _) | Expr::RowValue(..));

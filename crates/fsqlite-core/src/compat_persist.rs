@@ -1954,9 +1954,7 @@ where
                         // compares with a TEXT column unconverted, as VDBE writers do.
                         Some(JoinEvalCollationContextGuard::push(
                             JoinEvalCollationContext {
-                                declared_json_keys: table_row_declared_blob_columns(
-                                    &column_affinities,
-                                ),
+                                declared_json_keys: table_row_declared_blob_columns(table),
                                 json_value_type_columns: Vec::new(),
                                 column_collations,
                                 column_affinities,

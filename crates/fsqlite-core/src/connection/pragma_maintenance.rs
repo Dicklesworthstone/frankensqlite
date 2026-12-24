@@ -192,6 +192,17 @@ impl Connection {
             Err(error) => Err(error),
             Ok(()) => self.integrity_check_row_constraints(scope, *remaining, temp).await,
         };
+        // Full-text tables come last, as in stock. A TEMP one has no pages in
+        // the main pager to read.
+        #[cfg(feature = "ext-fts5")]
+        let result = match result {
+            Ok(mut findings) if !temp && findings.len() < *remaining => {
+                let budget = *remaining - findings.len();
+                findings.extend(self.integrity_check_fts5_tables(schema, scope, budget).await?);
+                Ok(findings)
+            }
+            other => other,
+        };
         match result {
             Ok(findings) => {
                 *remaining -= findings.len();

@@ -242,3 +242,91 @@ fn in_subquery_through_an_index_converts_like_a_scan() {
         }
     });
 }
+
+/// bd-indis: DISTINCT inside IN drops texts its column's collation calls
+/// equal, also where the comparison would tell them apart.
+#[test]
+fn distinct_in_subquery_keeps_one_of_equal_texts() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        for s in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT, n TEXT COLLATE NOCASE, x)",
+            "INSERT INTO t VALUES (1, 'abc', 'abc', 'abc'), (2, 'ABC', 'ABC', 'ABC'), \
+             (3, 'z', 'Z', 'z'), (4, 'q ', 'q', 'q ')",
+            "CREATE TABLE u(k INTEGER PRIMARY KEY, y TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, p TEXT)",
+            "INSERT INTO u VALUES (1, 'abc', 'q', 'abc'), (2, 'ABC', 'q ', 'ABC'), (3, 'Z', 'z', 'Z')",
+            "CREATE INDEX tb ON t(b)",
+        ] {
+            f.execute(s).await.unwrap();
+            r.execute_batch(s).unwrap();
+        }
+        let mut queries = Vec::new();
+        for left in ["b", "n", "x"] {
+            for right in ["y", "r", "p", "p COLLATE NOCASE", "lower(y)"] {
+                let set = format!("(SELECT DISTINCT {right} FROM u)");
+                queries.extend([
+                    format!("SELECT id FROM t WHERE {left} IN {set} ORDER BY id"),
+                    format!("SELECT id FROM t WHERE {left} NOT IN {set} ORDER BY id"),
+                    format!("SELECT count(*) FROM t WHERE {left} IN {set}"),
+                    format!("SELECT id, {left} IN {set} FROM t ORDER BY id"),
+                    format!(
+                        "SELECT x, count(*) FROM t WHERE {left} IN {set} GROUP BY x ORDER BY x"
+                    ),
+                ]);
+            }
+        }
+        // Searched through tb, stock compares `b IN (... COLLATE NOCASE)` under
+        // b's collation: in_through_an_index_seeks_each_value_of_the_set (bd-inixs).
+        queries.retain(|sql| !sql.contains("WHERE b IN (SELECT DISTINCT p COLLATE NOCASE"));
+        let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+        check(
+            &f,
+            &r,
+            &queries,
+            "distinct_in_subquery_keeps_one_of_equal_texts",
+        )
+        .await;
+    });
+}
+
+/// bd-inixs: SQLite's planner takes the collation of `b IN (SELECT ...)` from
+/// `b` alone, so through b's index it seeks each value of the set, which the
+/// set's own `COLLATE NOCASE` has already de-duplicated, under BINARY; without
+/// the index the same query compares under NOCASE. We compare under NOCASE in
+/// both.
+#[test]
+#[ignore = "bd-inixs: open; through an index we compare under the set's collation"]
+fn in_through_an_index_seeks_each_value_of_the_set() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        for s in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT, x)",
+            "INSERT INTO t VALUES (1, 'abc', 'abc'), (2, 'ABC', 'ABC'), (3, 'z', 'z')",
+            "CREATE TABLE u(k INTEGER PRIMARY KEY, p TEXT)",
+            "INSERT INTO u VALUES (1, 'abc'), (2, 'ABC'), (3, 'Z')",
+            "CREATE INDEX tb ON t(b)",
+        ] {
+            f.execute(s).await.unwrap();
+            r.execute_batch(s).unwrap();
+        }
+        let set = "(SELECT DISTINCT p COLLATE NOCASE FROM u)";
+        let queries = [
+            format!("SELECT id FROM t WHERE b IN {set} ORDER BY id"),
+            format!("SELECT count(*) FROM t WHERE b IN {set}"),
+            format!("SELECT x, count(*) FROM t WHERE b IN {set} GROUP BY x ORDER BY x"),
+            "SELECT id FROM t WHERE b IN (SELECT p COLLATE NOCASE FROM u) ORDER BY id".to_owned(),
+            // Right already: no index, so stock compares under NOCASE too.
+            format!("SELECT id FROM t NOT INDEXED WHERE b IN {set} ORDER BY id"),
+        ];
+        let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+        check(
+            &f,
+            &r,
+            &queries,
+            "in_through_an_index_seeks_each_value_of_the_set",
+        )
+        .await;
+    });
+}

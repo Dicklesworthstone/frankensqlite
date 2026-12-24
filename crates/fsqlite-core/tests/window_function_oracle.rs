@@ -13,6 +13,8 @@
 //! disk, through both direct and prepared queries.
 //! bd-3oyv2 covers subqueries over attached tables in window query filters,
 //! projections, wrapped window expressions, and the final ordering.
+//! bd-wincm: over a single table, every comparison in a window query ignored
+//! the columns' types and collations.
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
@@ -224,6 +226,63 @@ fn numeric_window_keys_match_stock() {
             ],
         )
         .await;
+    });
+}
+
+/// `sum(n = '3') OVER ()` counted no row, and a FILTER on a NOCASE column
+/// missed the rows in the other case; a join of the same table was right.
+#[test]
+fn comparisons_in_window_queries_use_column_types_and_collations() {
+    asupersync::test_utils::run_test(|| async {
+        let setup = [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT, r REAL, c TEXT, d TEXT COLLATE NOCASE, \
+             x, v TEXT GENERATED ALWAYS AS (n) VIRTUAL)",
+            "INSERT INTO t VALUES (1, 3, 3.0, '3', 'A', '3'), (2, 3, 1.5, 'B', 'b', 3), \
+             (3, 6, 2.0, 'x', 'B', x'33'), (4, 6, NULL, '06', 'a', NULL), \
+             (5, NULL, 0.0, 'a', 'b', 6)",
+        ];
+        let mut queries = Vec::new();
+        for test in [
+            "n = '3'",
+            "'3' = n",
+            "r = '3'",
+            "c = 3",
+            "c > 10",
+            "x = 3",
+            "x = '3'",
+            "v = 3",
+            "id < '3'",
+            "rowid = '2'",
+            "n = c",
+            "x = c",
+            "x = n",
+            "n IN ('3', '6')",
+            "n BETWEEN '2' AND '5'",
+            "d = 'B'",
+            "d < 'B'",
+            "d IN ('B', 'q')",
+            "c = d",
+            "d = c",
+            "d COLLATE BINARY = 'B'",
+            "+n = '3'",
+            "CAST(n AS TEXT) = 3",
+            "CASE n WHEN '3' THEN 1 ELSE 0 END",
+            "CASE d WHEN 'B' THEN 1 ELSE 0 END",
+            "n IS NOT DISTINCT FROM '3'",
+            "nullif(d, 'B') IS NULL",
+            "max(d, 'b') = 'B'",
+        ] {
+            queries.extend([
+                format!("SELECT id, count(*) FILTER (WHERE {test}) OVER () FROM t ORDER BY id"),
+                format!("SELECT id, sum({test}) OVER (ORDER BY id) FROM t ORDER BY id"),
+                format!("SELECT id, count(*) OVER (PARTITION BY {test}) FROM t ORDER BY id"),
+                format!("SELECT id, rank() OVER (ORDER BY {test}) FROM t ORDER BY id"),
+                format!("SELECT id, {test}, row_number() OVER (ORDER BY id) FROM t ORDER BY id"),
+                format!("SELECT id, ({test}) + count(*) OVER () FROM t ORDER BY {test}, id"),
+            ]);
+        }
+        let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+        queries_match_stock(&setup, &queries).await;
     });
 }
 

@@ -351,6 +351,53 @@ fn triggers_and_key_actions_see_the_converted_row() {
     assert_eq!(changed, [true, false, true, false, true], "{expected:?}");
 }
 
+const SEVERAL_SETUP: &[&str] = &[
+    "PRAGMA foreign_keys = ON",
+    "CREATE TABLE p(k PRIMARY KEY, x UNIQUE, y)",
+    "CREATE TABLE q(k REFERENCES p(k) ON UPDATE CASCADE)",
+    "INSERT INTO p VALUES (1, 1, 'one'), (2, 2, 'two'), (3, NULL, 'three')",
+    "INSERT INTO q VALUES (1), (2), (3)",
+    "CREATE TABLE seen(what, a, n)",
+    "CREATE TABLE r(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, b UNIQUE, c)",
+    "CREATE UNIQUE INDEX rc ON r(c)",
+    "CREATE TRIGGER bu BEFORE UPDATE ON r BEGIN INSERT INTO seen VALUES ('bu', OLD.id, NEW.c); END",
+    "CREATE TRIGGER au AFTER UPDATE ON r BEGIN INSERT INTO seen VALUES ('au', OLD.id, NEW.c); END",
+    "INSERT INTO r VALUES (1, 'a1', 'b1', 'c1'), (2, 'a2', 'b2', 'c2'), \
+       (3, 'a3', 'b3', 'c3'), (4, 'a4', 'b4', 'c4')",
+];
+
+/// Rows that conflict with several rows: the one met first is updated.
+const SEVERAL_STEPS: &[&str] = &[
+    "INSERT INTO p VALUES (3, 1, 'n') ON CONFLICT DO UPDATE SET k = p.k + 10",
+    "INSERT INTO r VALUES (9, 'a1', 'b2', 'c3') ON CONFLICT DO UPDATE SET c = r.c || '!'",
+    "INSERT INTO r VALUES (9, 'a1', 'b2', 'c9') ON CONFLICT DO UPDATE SET c = r.c || '!'",
+    "INSERT INTO r VALUES (4, 'a1', 'b2', 'c9') ON CONFLICT DO UPDATE SET c = r.c || '!'",
+    "INSERT INTO r VALUES (9, 'a1', 'b9', 'c9') ON CONFLICT DO UPDATE SET c = r.c || '!'",
+];
+
+const SEVERAL_VERIFY: &[&str] = &[
+    "SELECT * FROM p ORDER BY rowid",
+    "SELECT * FROM q ORDER BY rowid",
+    "SELECT * FROM pragma_foreign_key_check",
+    "SELECT * FROM r ORDER BY id",
+    "SELECT rowid, * FROM seen ORDER BY rowid",
+];
+
+/// bd-upsor: an upsert without a target updates the row of the constraint
+/// stock checks first, the newest index's. Triggers and ON UPDATE actions ran
+/// for the row of the oldest one: the wrong children followed the parent key,
+/// and the updated row's own were left without a parent.
+#[test]
+fn triggers_and_key_actions_follow_the_row_an_upsert_updates() {
+    let expected = compare(SEVERAL_SETUP, SEVERAL_STEPS, SEVERAL_VERIFY);
+    assert!(
+        expected
+            .iter()
+            .all(|outcome| outcome.starts_with("changes=1")),
+        "{expected:?}"
+    );
+}
+
 /// Run `steps` in stock and in fsqlite, on `:memory:` and on a file, directly
 /// and prepared, and return stock's outcomes.
 fn compare(setup: &[&str], steps: &[&str], verify: &[&str]) -> Vec<String> {

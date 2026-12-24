@@ -957,6 +957,17 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    /// Whether the table was declared WITHOUT ROWID, however it is stored.
+    ///
+    /// A TEMP table lives in memory rows ordered by rowid, which have no
+    /// clustered form. One declared WITHOUT ROWID is kept there as a rowid table
+    /// (`without_rowid` is false) whose PRIMARY KEY is an ordinary unique index;
+    /// only the key terms still record the declaration.
+    #[must_use]
+    pub fn declared_without_rowid(&self) -> bool {
+        self.without_rowid || !self.without_rowid_pk_terms.is_empty()
+    }
+
     /// Compare a clustered key using the COLLATE attached to its PRIMARY KEY term.
     #[must_use]
     pub fn without_rowid_pk_collation(&self, slot: usize, column: usize) -> Option<&str> {
@@ -43113,6 +43124,24 @@ pub fn without_rowid_upsert_probe_order(table: &TableSchema) -> Vec<Option<usize
         .collect();
     without_rowid_conflict_checks(table, &secondary, |offset| *offset)
         .map(|offset| offset.copied())
+        .collect()
+}
+
+/// The order in which an UPSERT meets the uniqueness constraints of `table`.
+///
+/// In the terms of [`without_rowid_upsert_probe_order`]: for a rowid table the
+/// rowid (`None`), then the UNIQUE indexes as the program checks them.
+#[must_use]
+pub fn upsert_probe_order(table: &TableSchema) -> Vec<Option<usize>> {
+    if table.without_rowid {
+        return without_rowid_upsert_probe_order(table);
+    }
+    std::iter::once(None)
+        .chain(
+            indexes_in_conflict_check_order(table)
+                .filter(|(_, index)| index.is_unique)
+                .map(|(offset, _)| Some(offset)),
+        )
         .collect()
 }
 

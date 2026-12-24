@@ -9,7 +9,7 @@
 mod unicode61_data;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::AsyncFnMut;
 use std::sync::Arc;
 
@@ -2415,6 +2415,22 @@ impl Fts5PendingHash {
             .push_position(column, position);
     }
 
+    /// Mark every `(term, rowid)` of `retired` deleted. A rowid this hash also
+    /// adds keeps its new positions next to the marker, so one segment both
+    /// hides the row's older postings and carries its new ones.
+    fn retire(&mut self, retired: Self) {
+        for (term, docs) in retired.terms {
+            self.pending_bytes = self
+                .pending_bytes
+                .saturating_add(term.as_bytes().len())
+                .saturating_add(docs.len().saturating_mul(8));
+            let entry = self.terms.entry(term).or_default();
+            for rowid in docs.into_keys() {
+                entry.entry(rowid).or_default().delete = true;
+            }
+        }
+    }
+
     fn push_index_posting(&mut self, index: Fts5PendingIndex, term: &str, posting: &Posting) {
         let key = Fts5PendingTermKey::new(index, term);
         for position in &posting.positions {
@@ -3418,11 +3434,27 @@ pub struct Fts5PrecomputedScores {
     total_docs: u64,
     avgdl: f64,
     term_df: HashMap<Fts5ScoreTerm, u64>,
+    /// The rows that have a `%_docsize` row.
     doc_len: HashMap<i64, u32>,
+    /// Whether every row must have one (`columnsize=1`).
+    needs_sizes: bool,
     term_rowid_cols: HashMap<(Fts5ScoreTerm, i64), Vec<(u32, u32)>>,
 }
 
 impl Fts5PrecomputedScores {
+    /// The stored length of a matched row, 0 where `columnsize=0` keeps none.
+    /// Otherwise a row without one was deleted from the table while the index
+    /// still lists it, and stock refuses to rank it.
+    fn stored_length(&self, rowid: i64) -> std::result::Result<u32, Fts5QueryError> {
+        match self.doc_len.get(&rowid) {
+            Some(length) => Ok(*length),
+            None if self.needs_sizes => Err(Fts5QueryError::ShadowStorage(format!(
+                "database disk image is malformed: row {rowid} is indexed but has no size"
+            ))),
+            None => Ok(0),
+        }
+    }
+
     /// BM25 for `rowid` over `score_terms` with per-column `weights`. This is the
     /// exact BM25 of [`bm25_score`] / the lazy provider's `bm25_score`, reading
     /// from the precomputed maps instead of an in-memory index, so scores are
@@ -3436,16 +3468,9 @@ impl Fts5PrecomputedScores {
     // file that stay unfused. Accuracy here means "matches SQLite", not
     // "minimises error".
     #[allow(clippy::suboptimal_flops)]
-    fn bm25(
-        &self,
-        rowid: i64,
-        score_terms: &[Fts5ScoreTerm],
-        weights: &[f64],
-        doc_len: u32,
-    ) -> f64 {
+    fn bm25(&self, rowid: i64, score_terms: &[Fts5ScoreTerm], weights: &[f64], dl: f64) -> f64 {
         let n = self.total_docs as f64;
         let avgdl = self.avgdl;
-        let dl = f64::from(doc_len);
         let mut score = 0.0;
         for term in score_terms {
             let df_int = self.term_df.get(term).copied().unwrap_or(0);
@@ -3495,6 +3520,9 @@ pub struct Fts5ScoreSnapshot {
     tokenizer_name: String,
     detail: DetailMode,
     source: Fts5ScoreSource,
+    /// The length every document counts with, for a table that can neither
+    /// read nor recompute one ([`Fts5Table::unknown_document_length`]).
+    unknown_length: Option<f64>,
 }
 
 impl Fts5ScoreSnapshot {
@@ -3566,6 +3594,7 @@ impl Fts5ScoreSnapshot {
                         });
                     }
                 }
+                let length = self.unknown_length.unwrap_or_else(|| f64::from(length));
                 return Ok(scores.bm25(rowid, score_terms, weights, length));
             }
             return self.bm25_score_for_terms_with_weights(rowid, score_terms, weights);
@@ -3604,6 +3633,10 @@ impl Fts5ScoreSnapshot {
             }
         }
         if row.term_rowid_cols.is_empty() {
+            // Stock asks for the size first, and refuses a row without one.
+            if let Fts5ScoreSource::Precomputed(scores) = &self.source {
+                scores.stored_length(rowid)?;
+            }
             return Ok(0.0);
         }
         let doc_len = self.populate_row_stats(rowid, score_terms, length, &mut row)?;
@@ -3616,7 +3649,7 @@ impl Fts5ScoreSnapshot {
         score_terms: &[Fts5ScoreTerm],
         length: u32,
         row: &mut Fts5PrecomputedScores,
-    ) -> std::result::Result<u32, Fts5QueryError> {
+    ) -> std::result::Result<f64, Fts5QueryError> {
         let stored_length = match &self.source {
             Fts5ScoreSource::Precomputed(scores) => {
                 row.total_docs = scores.total_docs;
@@ -3626,7 +3659,7 @@ impl Fts5ScoreSnapshot {
                         row.term_df.insert(term.clone(), *df);
                     }
                 }
-                scores.doc_len.get(&rowid).copied().unwrap_or(0)
+                scores.stored_length(rowid)?
             }
             Fts5ScoreSource::InMemory(index) => {
                 row.total_docs = index.total_docs();
@@ -3686,7 +3719,7 @@ impl Fts5ScoreSnapshot {
         } else {
             stored_length
         };
-        Ok(doc_len)
+        Ok(self.unknown_length.unwrap_or_else(|| f64::from(doc_len)))
     }
 
     pub fn query_terms_for_queries(
@@ -3716,11 +3749,13 @@ impl Fts5ScoreSnapshot {
         match &self.source {
             // The in-memory index scores prefixes as one unit from their
             // aggregated matching postings (bd-fts5-prefix-bm25-unranked).
-            Fts5ScoreSource::InMemory(index) => Ok(bm25_score_with_score_terms(
+            Fts5ScoreSource::InMemory(index) => Ok(bm25_score_with_length(
                 index,
                 rowid,
                 score_terms,
                 weights,
+                self.unknown_length
+                    .unwrap_or_else(|| f64::from(index.doc_length(rowid))),
             )),
             // The shadow score source (reached only when a contentless table is
             // promoted via the delete-of-pre-origin-row edge) scores each score
@@ -3732,13 +3767,16 @@ impl Fts5ScoreSnapshot {
             Fts5ScoreSource::Shadow(rows) => {
                 let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
                 Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), self.detail)?
-                    .bm25_for_score_terms(rowid, score_terms, weights)
+                    .bm25_for_score_terms(rowid, score_terms, weights, self.unknown_length)
             }
             Fts5ScoreSource::Precomputed(scores) => Ok(scores.bm25(
                 rowid,
                 score_terms,
                 weights,
-                scores.doc_len.get(&rowid).copied().unwrap_or(0),
+                match self.unknown_length {
+                    Some(length) => length,
+                    None => f64::from(scores.stored_length(rowid)?),
+                },
             )),
         }
     }
@@ -3758,6 +3796,7 @@ impl Fts5ScoreSnapshot {
             tokenizer_name,
             detail,
             source: Fts5ScoreSource::Precomputed(scores),
+            unknown_length: None,
         }
     }
 }
@@ -4292,6 +4331,144 @@ pub async fn collect_merged_term_groups_for_detail<R: Fts5OnDiskReader>(
     Ok(by_term.into_iter().collect())
 }
 
+/// One number per posting, summed: the same for an index and for the rows it
+/// was made from, in whatever order either is read.
+fn posting_digest(term: &[u8], entry: &Fts5DoclistEntry, detail: DetailMode) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut document = DefaultHasher::new();
+    (term, entry.rowid).hash(&mut document);
+    let posting = |column: u32, offset: u32| {
+        let mut hasher = document.clone();
+        (column, offset).hash(&mut hasher);
+        hasher.finish()
+    };
+    let columns = entry.poslist.columns.iter();
+    match detail {
+        DetailMode::None => posting(0, 0),
+        DetailMode::Column => columns.fold(0, |sum, at| sum.wrapping_add(posting(at.column, 0))),
+        DetailMode::Full => columns
+            .flat_map(|at| at.offsets.iter().map(|offset| posting(at.column, *offset)))
+            .fold(0, u64::wrapping_add),
+    }
+}
+
+/// The terms of one segment in order, read one leaf page at a time.
+struct Fts5SegmentCursor<'a> {
+    segment: &'a Fts5StructureSegment,
+    stitcher: Fts5DoclistStitcher,
+    next_pgno: u32,
+    terms: VecDeque<Fts5SegmentTerm>,
+    tombstones: HashMap<u32, Option<Fts5TombstonePage>>,
+}
+
+impl<'a> Fts5SegmentCursor<'a> {
+    fn new(segment: &'a Fts5StructureSegment, detail: DetailMode) -> Self {
+        Self {
+            segment,
+            stitcher: Fts5DoclistStitcher::new(detail),
+            next_pgno: segment.pgno_first,
+            terms: VecDeque::new(),
+            tombstones: HashMap::new(),
+        }
+    }
+
+    /// Read on until a term is ready. None is after the last one.
+    async fn fill<R: Fts5OnDiskReader>(&mut self, reader: &mut R) -> Result<()> {
+        while self.terms.is_empty() && self.next_pgno <= self.segment.pgno_last {
+            let id = fts5_data_rowid(self.segment.segid, false, 0, self.next_pgno, "segment leaf")?;
+            let block = reader
+                .read_data_block(id)
+                .await?
+                .ok_or_else(|| fts5_data_error("missing segment leaf page"))?;
+            self.terms.extend(self.stitcher.push_page(&block)?);
+            self.next_pgno = self.next_pgno.saturating_add(1);
+        }
+        if self.terms.is_empty() {
+            self.terms.extend(self.stitcher.finish()?);
+        }
+        Ok(())
+    }
+
+    /// [`rowid_tombstoned_in_segment`], reading each hash page once.
+    async fn is_tombstoned<R: Fts5OnDiskReader>(
+        &mut self,
+        reader: &mut R,
+        rowid: u64,
+    ) -> Result<bool> {
+        let count = self.segment.tombstone_page_count;
+        if count == 0 {
+            return Ok(false);
+        }
+        let hash_pgno = u32::try_from(rowid % u64::from(count)).unwrap_or(0);
+        if !self.tombstones.contains_key(&hash_pgno) {
+            let id = Fts5DataRowid::Tombstone {
+                segid: self.segment.segid,
+                hash_pgno,
+            }
+            .encode()?;
+            let page = match reader.read_data_block(id).await? {
+                Some(block) => Some(Fts5TombstonePage::decode(&block)?),
+                None => None,
+            };
+            self.tombstones.insert(hash_pgno, page);
+        }
+        Ok(self
+            .tombstones
+            .get(&hash_pgno)
+            .and_then(Option::as_ref)
+            .is_some_and(|page| page.contains_rowid(count, rowid)))
+    }
+}
+
+/// The digest of every live posting in the index.
+///
+/// For comparison with [`Fts5Table::digest_rows`]. Merges the segments term
+/// by term, so it holds a leaf page per segment and one term's rowids,
+/// however large the index is. Fails on a page that is missing or does not
+/// decode.
+pub async fn digest_live_postings<R: Fts5OnDiskReader>(
+    reader: &mut R,
+    structure: &Fts5StructureRecord,
+    detail: DetailMode,
+) -> Result<u64> {
+    // Newest first, as in `collect_doclist_recency`.
+    let mut cursors: Vec<_> = structure
+        .levels
+        .iter()
+        .flat_map(|level| level.segments.iter().rev())
+        .map(|segment| Fts5SegmentCursor::new(segment, detail))
+        .collect();
+    let mut digest = 0_u64;
+    loop {
+        for cursor in &mut cursors {
+            cursor.fill(reader).await?;
+        }
+        let Some(term) = cursors
+            .iter()
+            .filter_map(|cursor| cursor.terms.front().map(|next| &next.term))
+            .min()
+            .cloned()
+        else {
+            return Ok(digest);
+        };
+        let mut seen = HashSet::new();
+        for cursor in &mut cursors {
+            let Some(next) = cursor.terms.pop_front_if(|next| next.term == term) else {
+                continue;
+            };
+            for entry in next.doclist.entries {
+                if !seen.insert(entry.rowid) || cursor.is_tombstoned(reader, entry.rowid).await? {
+                    continue;
+                }
+                if let Some(entry) = entry.into_live() {
+                    digest = digest.wrapping_add(posting_digest(&term, &entry, detail));
+                }
+            }
+        }
+    }
+}
+
 /// Lazily collect the LIVE doclist entries for an exact `term`.
 ///
 /// Reads leaf pages on demand via `reader` across every on-disk segment of
@@ -4579,82 +4756,74 @@ fn config_integer_value(value: &SqliteValue) -> Option<i64> {
     }
 }
 
-fn apply_config_metadata_row(metadata: &mut Fts5ConfigMetadata, key: &str, value: &SqliteValue) {
-    match key.to_ascii_lowercase().as_str() {
-        "pgsz" => {
-            if let Some(page_size) = config_integer_value(value)
-                && (32..=FTS5_MAX_PAGE_SIZE).contains(&page_size)
-            {
-                metadata.page_size = page_size;
-            }
-        }
-        "hashsize" => {
-            if let Some(hash_size) = config_integer_value(value)
-                && hash_size > 0
-            {
-                metadata.hash_size = hash_size;
-            }
-        }
-        "automerge" => {
-            if let Some(mut automerge) = config_integer_value(value)
-                && (0..=64).contains(&automerge)
-            {
-                if automerge == 1 {
-                    automerge = FTS5_DEFAULT_AUTOMERGE;
+/// Apply one setting by the rules of stock's `sqlite3Fts5ConfigSetValue`.
+/// Returns false for a key or a value stock refuses, which changes nothing.
+fn apply_config_metadata_row(
+    metadata: &mut Fts5ConfigMetadata,
+    key: &str,
+    value: &SqliteValue,
+) -> bool {
+    let integer = config_integer_value(value);
+    let at_least = |min: i64| integer.filter(|n| *n >= min);
+    let (setting, value) = match key.to_ascii_lowercase().as_str() {
+        "pgsz" => (
+            &mut metadata.page_size,
+            integer.filter(|n| (32..=FTS5_MAX_PAGE_SIZE).contains(n)),
+        ),
+        "hashsize" => (&mut metadata.hash_size, at_least(1)),
+        "automerge" => (
+            &mut metadata.automerge,
+            integer
+                .filter(|n| (0..=64).contains(n))
+                .map(|n| if n == 1 { FTS5_DEFAULT_AUTOMERGE } else { n }),
+        ),
+        "usermerge" => (
+            &mut metadata.usermerge,
+            integer.filter(|n| (2..=16).contains(n)),
+        ),
+        "crisismerge" => (
+            &mut metadata.crisismerge,
+            at_least(0).map(|n| {
+                if n <= 1 {
+                    FTS5_DEFAULT_CRISISMERGE
+                } else {
+                    n.min(FTS5_MAX_SEGMENT - 1)
                 }
-                metadata.automerge = automerge;
-            }
-        }
-        "usermerge" => {
-            if let Some(usermerge) = config_integer_value(value)
-                && (2..=16).contains(&usermerge)
-            {
-                metadata.usermerge = usermerge;
-            }
-        }
-        "crisismerge" => {
-            if let Some(mut crisismerge) = config_integer_value(value)
-                && crisismerge >= 0
-            {
-                if crisismerge <= 1 {
-                    crisismerge = FTS5_DEFAULT_CRISISMERGE;
-                }
-                if crisismerge >= FTS5_MAX_SEGMENT {
-                    crisismerge = FTS5_MAX_SEGMENT - 1;
-                }
-                metadata.crisismerge = crisismerge;
-            }
-        }
-        "deletemerge" => {
-            if let Some(mut delete_merge) = config_integer_value(value) {
-                if delete_merge < 0 {
-                    delete_merge = FTS5_DEFAULT_DELETE_AUTOMERGE;
-                }
-                if delete_merge > 100 {
-                    delete_merge = 0;
-                }
-                metadata.delete_merge = delete_merge;
-            }
-        }
+            }),
+        ),
+        "deletemerge" => (
+            &mut metadata.delete_merge,
+            integer.map(|n| match n {
+                i64::MIN..=-1 => FTS5_DEFAULT_DELETE_AUTOMERGE,
+                0..=100 => n,
+                _ => 0,
+            }),
+        ),
         "rank" => {
-            metadata.rank = Some(value.to_text());
+            let spec = value.to_text();
+            let valid = !value.is_null() && parse_rank_spec(&spec).is_some();
+            if valid {
+                metadata.rank = Some(spec);
+            }
+            return valid;
         }
-        "secure-delete" => {
-            if let Some(value) = config_integer_value(value)
-                && value >= 0
-            {
+        flag @ ("secure-delete" | "insttoken") => {
+            let Some(value) = at_least(0) else {
+                return false;
+            };
+            if flag == "insttoken" {
+                metadata.insttoken = value != 0;
+            } else {
                 metadata.secure_delete = value != 0;
             }
+            return true;
         }
-        "insttoken" => {
-            if let Some(value) = config_integer_value(value)
-                && value >= 0
-            {
-                metadata.insttoken = value != 0;
-            }
-        }
-        _ => {}
+        _ => return false,
+    };
+    if let Some(value) = value {
+        *setting = value;
     }
+    value.is_some()
 }
 
 fn fts5_data_error(detail: impl Into<String>) -> FrankenError {
@@ -7857,13 +8026,6 @@ pub fn bm25_score(
 /// matching stock and the lazy [`Fts5PrecomputedScores`] path. (Plain
 /// [`bm25_score`] scores the literal prefix token, which no document contains,
 /// so a prefix contributes nothing there.)
-// BM25 accumulates each weighted term frequency as a separate multiply and
-// add, exactly as stock SQLite's FTS5 does. Folding that into `mul_add`
-// fuses the two roundings into one, which drifts from the reference scores
-// the conformance keepers pin and from the sibling scoring paths in this
-// file that stay unfused. Accuracy here means "matches SQLite", not
-// "minimises error".
-#[allow(clippy::suboptimal_flops)]
 #[must_use]
 pub fn bm25_score_with_score_terms(
     index: &InvertedIndex,
@@ -7871,9 +8033,27 @@ pub fn bm25_score_with_score_terms(
     score_terms: &[Fts5ScoreTerm],
     weights: &[f64],
 ) -> f64 {
+    let dl = f64::from(index.doc_length(docid));
+    bm25_score_with_length(index, docid, score_terms, weights, dl)
+}
+
+/// [`bm25_score_with_score_terms`] for a document of length `dl`.
+// BM25 accumulates each weighted term frequency as a separate multiply and
+// add, exactly as stock SQLite's FTS5 does. Folding that into `mul_add`
+// fuses the two roundings into one, which drifts from the reference scores
+// the conformance keepers pin and from the sibling scoring paths in this
+// file that stay unfused. Accuracy here means "matches SQLite", not
+// "minimises error".
+#[allow(clippy::suboptimal_flops)]
+fn bm25_score_with_length(
+    index: &InvertedIndex,
+    docid: i64,
+    score_terms: &[Fts5ScoreTerm],
+    weights: &[f64],
+    dl: f64,
+) -> f64 {
     let n = index.total_docs() as f64;
     let avgdl = index.avg_doc_length();
-    let dl = f64::from(index.doc_length(docid));
 
     let mut score = 0.0;
     for term in score_terms {
@@ -9410,10 +9590,14 @@ pub(crate) trait Fts5DoclistProvider {
         rowid: i64,
         score_terms: &[Fts5ScoreTerm],
         weights: &[f64],
+        unknown_length: Option<f64>,
     ) -> std::result::Result<f64, Fts5QueryError> {
         let n = self.total_docs()? as f64;
         let avgdl = self.avg_doc_length()?;
-        let dl = f64::from(self.doc_length(rowid)?);
+        let dl = match unknown_length {
+            Some(length) => length,
+            None => f64::from(self.doc_length(rowid)?),
+        };
         let mut score = 0.0;
 
         for term in score_terms {
@@ -9690,7 +9874,8 @@ pub struct Fts5LazyQuery<'a, R: Fts5OnDiskReader> {
     column_count: usize,
     exact_cache: HashMap<String, Vec<Fts5DoclistEntry>>,
     prefix_cache: HashMap<String, Vec<Fts5DoclistEntry>>,
-    docsize_cache: HashMap<i64, u32>,
+    /// None for a row that has no `%_docsize` row.
+    docsize_cache: HashMap<i64, Option<u32>>,
 }
 
 impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
@@ -9890,16 +10075,17 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
             }
         }
 
-        let mut doc_len: HashMap<i64, u32> = HashMap::with_capacity(matching_docs.len());
-        for &rowid in &matching_docs {
-            doc_len.insert(rowid, self.doc_length(rowid)?);
-        }
+        let doc_len = matching_docs
+            .iter()
+            .filter_map(|rowid| Some((*rowid, (*self.docsize_cache.get(rowid)?)?)))
+            .collect();
 
         Ok(Fts5PrecomputedScores {
             total_docs,
             avgdl,
             term_df,
             doc_len,
+            needs_sizes: false,
             term_rowid_cols,
         })
     }
@@ -10028,7 +10214,7 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
                 .await
                 .map_err(shadow_query_storage_error)?
                 .as_ref()
-                .map_or(0, Fts5DocsizeRow::total_tokens);
+                .map(Fts5DocsizeRow::total_tokens);
             self.docsize_cache.insert(rowid, length);
         }
         Ok(())
@@ -10067,9 +10253,12 @@ impl<R: Fts5OnDiskReader> Fts5DoclistProvider for Fts5LazyQuery<'_, R> {
     }
 
     fn doc_length(&self, rowid: i64) -> std::result::Result<u32, Fts5QueryError> {
-        self.docsize_cache.get(&rowid).copied().ok_or_else(|| {
-            Fts5QueryError::ShadowStorage(format!("docsize row {rowid} was not prefetched"))
-        })
+        self.docsize_cache
+            .get(&rowid)
+            .map(|length| length.unwrap_or(0))
+            .ok_or_else(|| {
+                Fts5QueryError::ShadowStorage(format!("docsize row {rowid} was not prefetched"))
+            })
     }
 
     fn total_docs(&self) -> std::result::Result<u64, Fts5QueryError> {
@@ -10834,7 +11023,7 @@ impl Fts5Table {
     pub fn ensure_rebuild_supported(&self) -> Result<()> {
         if self.config.content_mode == ContentMode::Contentless {
             return Err(FrankenError::function_error(
-                "fts5: rebuild is not available with contentless tables",
+                "'rebuild' may not be used with a contentless fts5 table",
             ));
         }
         Ok(())
@@ -11121,17 +11310,33 @@ impl Fts5Table {
     /// loading the whole index into memory. `doc_count` is the persisted live
     /// document count from the averages row.
     pub fn mark_lazy_on_disk(&mut self, doc_count: usize) {
-        self.lazy_on_disk = true;
-        self.lazy_doc_count = doc_count;
-        self.documents.clear();
-        self.non_text.clear();
-        self.shadow_rows = None;
-        self.index = InvertedIndex::with_options_and_tokendata(
+        let empty = InvertedIndex::with_options_and_tokendata(
             self.config.columnsize_enabled(),
             &self.prefix_lengths,
             self.config.detail_mode(),
             self.config.tokendata_enabled(),
         );
+        let index = std::mem::replace(&mut self.index, empty);
+        let documents = std::mem::take(&mut self.documents);
+        let non_text = std::mem::take(&mut self.non_text);
+        let shadow_rows = self.shadow_rows.take();
+        let row_locales = std::mem::take(&mut self.row_locales);
+        // A rollback has to bring back what is dropped here, so the undo log
+        // takes it over instead of a copy.
+        if self.txn_state.is_active() && !self.lazy_on_disk {
+            let snapshot = Fts5TableSnapshot {
+                index,
+                documents,
+                non_text,
+                shadow_rows,
+                row_locales,
+                ..self.snapshot_state()
+            };
+            self.txn_state
+                .record(Fts5UndoOp::FullSnapshot(Box::new(snapshot)));
+        }
+        self.lazy_on_disk = true;
+        self.lazy_doc_count = doc_count;
     }
 
     /// Whether the table is in lazy on-disk mode.
@@ -11340,6 +11545,20 @@ impl Fts5Table {
         )
     }
 
+    /// A contentless table with `columnsize=0` can neither read nor recompute
+    /// a document's length. Stock's `xColumnSize` answers -1 for each indexed
+    /// column, and `bm25()` adds those up like any other sizes.
+    fn unknown_document_length(&self) -> Option<f64> {
+        let unknown = self.config.content_mode() == ContentMode::Contentless
+            && !self.config.columnsize_enabled();
+        unknown.then(|| {
+            self.indexed_columns
+                .iter()
+                .filter(|indexed| **indexed)
+                .fold(0.0, |length, _| length - 1.0)
+        })
+    }
+
     #[must_use]
     pub fn auxiliary_score_snapshot(&self) -> Fts5ScoreSnapshot {
         let source = self.shadow_rows.as_ref().map_or_else(
@@ -11351,6 +11570,7 @@ impl Fts5Table {
             tokenizer_name: self.tokenizer_name.clone(),
             detail: self.config.detail_mode(),
             source,
+            unknown_length: self.unknown_document_length(),
         }
     }
 
@@ -11378,13 +11598,16 @@ impl Fts5Table {
             self.config.detail_mode(),
         )
         .await?;
-        let scores = query.precompute_scores(queries, &score_terms).await?;
-        Ok(Fts5ScoreSnapshot::from_precomputed(
+        let mut scores = query.precompute_scores(queries, &score_terms).await?;
+        scores.needs_sizes = self.config.columnsize_enabled();
+        let mut snapshot = Fts5ScoreSnapshot::from_precomputed(
             self.columns.clone(),
             self.tokenizer_name.clone(),
             self.config.detail_mode(),
             scores,
-        ))
+        );
+        snapshot.unknown_length = self.unknown_document_length();
+        Ok(snapshot)
     }
 
     #[must_use]
@@ -11403,6 +11626,25 @@ impl Fts5Table {
                 .collect()
         };
         rows.sort_by_key(|(rowid, _)| *rowid);
+        rows
+    }
+
+    /// [`Self::all_rows`], but only the rows whose rowid `wanted` accepts, so
+    /// that a lookup by rowid does not copy every document.
+    #[must_use]
+    pub fn rows_matching(&self, wanted: impl Fn(i64) -> bool) -> Vec<(i64, Vec<String>)> {
+        if self.documents.is_empty() && self.shadow_rows.is_some() {
+            let mut rows = self.all_rows();
+            rows.retain(|(rowid, _)| wanted(*rowid));
+            return rows;
+        }
+        let mut rows: Vec<_> = self
+            .documents
+            .iter()
+            .filter(|(rowid, _)| wanted(**rowid))
+            .map(|(rowid, columns)| (*rowid, columns.clone()))
+            .collect();
+        rows.sort_unstable_by_key(|(rowid, _)| *rowid);
         rows
     }
 
@@ -11481,6 +11723,23 @@ impl Fts5Table {
         }
     }
 
+    /// `INSERT INTO ft(ft, rank) VALUES(<key>, <value>)`: change a setting.
+    /// Returns the value to store, or None for a key or a value stock refuses,
+    /// which changes nothing.
+    pub fn set_config_value(&mut self, key: &str, value: &SqliteValue) -> Option<SqliteValue> {
+        let mut metadata = self.config_metadata();
+        if !apply_config_metadata_row(&mut metadata, key, value) {
+            return None;
+        }
+        metadata.apply_to_runtime_config(&mut self.config);
+        self.config_metadata = metadata;
+        // Every setting but `rank` is a number, also when it came as text.
+        Some(match config_integer_value(value) {
+            Some(number) if !key.eq_ignore_ascii_case("rank") => SqliteValue::Integer(number),
+            _ => value.clone(),
+        })
+    }
+
     #[must_use]
     pub fn encode_config_rows(&self) -> Vec<Fts5ConfigRecord> {
         self.config_metadata().encode_rows()
@@ -11549,7 +11808,29 @@ impl Fts5Table {
         if !self.config.columnsize_enabled() {
             return Vec::new();
         }
+        self.document_sizes()
+    }
 
+    /// The token totals for a full rewrite of `%_data`. Stock keeps them with
+    /// `columnsize=0` too, where no `%_docsize` row can supply them.
+    fn encode_averages(&self) -> Result<Fts5AveragesRecord> {
+        if !self.config.columnsize_enabled()
+            && self.documents.is_empty()
+            && self.index.doc_ids.is_empty()
+            && let Some(shadow) = self.shadow_rows.as_ref()
+            && let Some(stored) =
+                Fts5DataMetadata::decode_rows(&shadow.data, self.columns.len())?.averages
+        {
+            return Ok(stored);
+        }
+        Ok(Fts5AveragesRecord::from_docsize_rows(
+            u64::try_from(self.row_count()).unwrap_or(u64::MAX),
+            self.columns.len(),
+            &self.document_sizes(),
+        ))
+    }
+
+    fn document_sizes(&self) -> Vec<Fts5DocsizeRow> {
         // Bound to persisted shadow rows: serve the validated `_docsize`
         // rows directly (mirrors `encode_content_rows` / `all_rows`).
         if self.documents.is_empty()
@@ -11671,12 +11952,7 @@ impl Fts5Table {
              drop the on-disk corpus. Promote/hydrate before persisting, or use \
              the incremental append path (encode_incremental_insert_flush)."
         );
-        let docsize_rows = self.encode_docsize_rows();
-        let averages = Fts5AveragesRecord::from_docsize_rows(
-            u64::try_from(self.row_count()).unwrap_or(u64::MAX),
-            self.columns.len(),
-            &docsize_rows,
-        );
+        let averages = self.encode_averages()?;
         let structure = if self.config.contentless_delete_enabled() {
             Fts5StructureRecord::empty_with_origin_tracking(0)
         } else {
@@ -11767,43 +12043,72 @@ impl Fts5Table {
         existing_averages: &Fts5AveragesRecord,
         next_segid: u32,
     ) -> Result<Option<Fts5IncrementalInsertFlush>> {
-        if new_docs.is_empty() {
+        self.encode_incremental_write_flush(
+            &[],
+            new_docs,
+            existing_structure,
+            existing_averages,
+            next_segid,
+        )
+    }
+
+    /// Encode one statement that retires `old_docs` and adds `new_docs` as a
+    /// single appended segment, the way stock's pending hash writes it.
+    ///
+    /// `old_docs` are the retired rows with the values they were indexed
+    /// from. Tokenizing them again yields every term that needs a delete
+    /// marker and the counts to take off the totals. A rowid in both lists is
+    /// an UPDATE. `docsize_rows` covers `new_docs` only: the caller deletes
+    /// the `%_docsize` rows of the rowids that do not come back.
+    ///
+    /// Returns `None` when both lists are empty, and when the persisted
+    /// totals are smaller than what `old_docs` takes off them. The index does
+    /// not describe those rows then, and only a full rewrite can repair it.
+    pub fn encode_incremental_write_flush(
+        &self,
+        old_docs: &[(i64, &[SqliteValue])],
+        new_docs: &[(i64, &[SqliteValue])],
+        existing_structure: &Fts5StructureRecord,
+        existing_averages: &Fts5AveragesRecord,
+        next_segid: u32,
+    ) -> Result<Option<Fts5IncrementalInsertFlush>> {
+        if old_docs.is_empty() && new_docs.is_empty() {
             return Ok(None);
         }
-        let tokenizer = self.create_tokenizer_instance();
-        // A delta index holding ONLY this statement's rows, tokenized exactly as
-        // the live insert (`index_document_with_tokenizer` -> `add_text`), so
-        // its postings and docsizes match the in-memory index for these rows.
-        let mut delta = InvertedIndex::with_options_and_tokendata(
-            self.config.columnsize_enabled(),
-            &self.prefix_lengths,
-            self.config.detail_mode(),
-            self.config.tokendata_enabled(),
-        );
-        let mut new_rowids = Vec::with_capacity(new_docs.len());
-        for (rowid, column_args) in new_docs.iter().copied() {
-            new_rowids.push(rowid);
-            let DecodedColumnValues { values, .. } = self.decode_column_values(column_args)?;
-            #[allow(clippy::cast_possible_truncation)]
-            for (col_idx, text) in values.iter().enumerate() {
-                if matches!(self.indexed_columns.get(col_idx), Some(false)) {
-                    continue;
-                }
-                delta.add_text(rowid, col_idx as u32, tokenizer.as_ref(), text);
-            }
-        }
+        // Delta indexes holding ONLY this statement's rows, tokenized exactly
+        // as the live insert, so their postings and docsizes match the
+        // in-memory index for these rows.
+        let retired = self.index_statement_docs(old_docs)?;
+        let delta = self.index_statement_docs(new_docs)?;
 
         // Per-column docsize rows for the new docs. `delta` holds only the new
         // docs, so this canonical accumulation is O(new) yet row-for-row
         // identical to the full-encode path for these rowids.
         let docsize_rows =
-            delta.accumulate_docsize_rows(self.columns.len(), new_rowids.iter().copied());
+            delta.accumulate_docsize_rows(self.columns.len(), new_docs.iter().map(|doc| doc.0));
 
-        // Updated averages = old running totals + the new docs' contributions.
+        // Updated averages = old running totals, less the retired docs, plus
+        // the new docs' contributions.
         let mut column_token_totals = existing_averages.column_token_totals.clone();
         if column_token_totals.len() < self.columns.len() {
             column_token_totals.resize(self.columns.len(), 0);
         }
+        for row in
+            retired.accumulate_docsize_rows(self.columns.len(), old_docs.iter().map(|doc| doc.0))
+        {
+            for (total, count) in column_token_totals.iter_mut().zip(row.column_token_counts) {
+                let Some(rest) = total.checked_sub(u64::from(count)) else {
+                    return Ok(None);
+                };
+                *total = rest;
+            }
+        }
+        let Some(kept_rows) = u64::try_from(old_docs.len())
+            .ok()
+            .and_then(|count| existing_averages.total_rows.checked_sub(count))
+        else {
+            return Ok(None);
+        };
         for row in &docsize_rows {
             for (col, count) in row.column_token_counts.iter().copied().enumerate() {
                 if let Some(total) = column_token_totals.get_mut(col) {
@@ -11811,18 +12116,18 @@ impl Fts5Table {
                 }
             }
         }
-        let total_rows = existing_averages
-            .total_rows
-            .saturating_add(u64::try_from(new_docs.len()).unwrap_or(u64::MAX));
+        let total_rows =
+            kept_rows.saturating_add(u64::try_from(new_docs.len()).unwrap_or(u64::MAX));
         let averages_data_row = Fts5DataRow::new(
             FTS5_AVERAGES_ROWID,
             Fts5AveragesRecord::new(total_rows, column_token_totals).encode(),
         );
 
-        // Build and append the new segment. When the new rows produced no
+        // Build and append the new segment. When the rows produced no
         // indexable tokens, leave the structure unchanged but still advance the
         // averages/docsize (matching the full path's row accounting).
-        let pending = delta.build_pending_hash(&self.prefix_lengths)?;
+        let mut pending = delta.build_pending_hash(&self.prefix_lengths)?;
+        pending.retire(retired.build_pending_hash(&self.prefix_lengths)?);
         if pending.is_empty() {
             return Ok(Some(Fts5IncrementalInsertFlush {
                 leaf_data_rows: Vec::new(),
@@ -11855,6 +12160,50 @@ impl Fts5Table {
             docsize_rows,
             idx_rows: flush.idx_rows,
         }))
+    }
+
+    /// An index of just these rows, tokenized as an insert tokenizes them.
+    fn index_statement_docs(&self, docs: &[(i64, &[SqliteValue])]) -> Result<InvertedIndex> {
+        let tokenizer = self.create_tokenizer_instance();
+        let mut index = InvertedIndex::with_options_and_tokendata(
+            self.config.columnsize_enabled(),
+            &self.prefix_lengths,
+            self.config.detail_mode(),
+            self.config.tokendata_enabled(),
+        );
+        for (rowid, column_args) in docs.iter().copied() {
+            let DecodedColumnValues { values, .. } = self.decode_column_values(column_args)?;
+            index_document_columns(
+                &mut index,
+                &self.indexed_columns,
+                rowid,
+                &values,
+                tokenizer.as_ref(),
+            );
+        }
+        Ok(index)
+    }
+
+    /// Add to `digest` the postings that `rows` need in the index (see
+    /// [`digest_live_postings`]) and return the `%_docsize` rows they need.
+    pub fn digest_rows(
+        &self,
+        rows: &[(i64, Vec<SqliteValue>)],
+        digest: &mut u64,
+    ) -> Result<Vec<Fts5DocsizeRow>> {
+        let docs: Vec<(i64, &[SqliteValue])> = rows
+            .iter()
+            .map(|(rowid, values)| (*rowid, values.as_slice()))
+            .collect();
+        let index = self.index_statement_docs(&docs)?;
+        let detail = self.config.detail_mode();
+        for (term, docs) in &index.build_pending_hash(&self.prefix_lengths)?.terms {
+            for (rowid, doc) in docs {
+                let entry = Fts5DoclistEntry::new(rowid.cast_unsigned(), doc.to_poslist());
+                *digest = digest.wrapping_add(posting_digest(term.as_bytes(), &entry, detail));
+            }
+        }
+        Ok(index.accumulate_docsize_rows(self.columns.len(), rows.iter().map(|row| row.0)))
     }
 
     pub fn encode_shadow_rows(&self) -> Result<Fts5ShadowRows> {
@@ -12609,9 +12958,9 @@ impl VirtualTable for Fts5Table {
     }
 }
 
-/// Parse the literal-only argument grammar used by a saved BM25 rank mapping.
+/// Parse a rank mapping into its function name and literal arguments.
 /// This is deliberately separate from the MATCH grammar and never executes SQL.
-fn cursor_bm25_rank_weights(spec: &str) -> std::result::Result<Vec<f64>, String> {
+fn parse_rank_spec(spec: &str) -> Option<(&str, Vec<SqliteValue>)> {
     fn quoted(input: &str) -> Option<(String, &str)> {
         let mut offset = 1;
         loop {
@@ -12672,9 +13021,8 @@ fn cursor_bm25_rank_weights(spec: &str) -> std::result::Result<Vec<f64>, String>
         ))
     }
 
-    let invalid = || format!("parse error in FTS5 rank function: {spec}");
     let spec = spec.trim_ascii();
-    let open = spec.find('(').ok_or_else(invalid)?;
+    let open = spec.find('(')?;
     let name = spec[..open].trim_ascii();
     if !name
         .as_bytes()
@@ -12684,29 +13032,41 @@ fn cursor_bm25_rank_weights(spec: &str) -> std::result::Result<Vec<f64>, String>
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
-        return Err(invalid());
-    }
-    if !name.eq_ignore_ascii_case("bm25") {
-        return Err(format!("unsupported FTS5 rank function: {name}"));
+        return None;
     }
     let mut remaining = spec[open + 1..].trim_ascii_start();
-    let mut weights = Vec::new();
+    let mut args = Vec::new();
     if remaining.starts_with(')') {
-        return Ok(weights);
+        return Some((name, args));
     }
     loop {
-        let (value, rest) = literal(remaining).ok_or_else(invalid)?;
-        weights.push(value.to_float());
+        let (value, rest) = literal(remaining)?;
+        args.push(value);
         remaining = rest.trim_ascii_start();
         if remaining.starts_with(')') {
             // SQLite consumes this prefix and ignores text after the ')'.
-            return Ok(weights);
+            return Some((name, args));
         }
-        remaining = remaining
-            .strip_prefix(',')
-            .ok_or_else(invalid)?
-            .trim_ascii_start();
+        remaining = remaining.strip_prefix(',')?.trim_ascii_start();
     }
+}
+
+/// The column weights of a saved rank mapping. Stock accepts any function
+/// name when the mapping is saved and looks it up when a query reads `rank`,
+/// so the error is for that query to raise.
+pub fn fts5_rank_weights(spec: &str) -> std::result::Result<Vec<f64>, String> {
+    let (name, args) = parse_rank_spec(spec)
+        .ok_or_else(|| format!("parse error in FTS5 rank function: {spec}"))?;
+    if name.eq_ignore_ascii_case("bm25") {
+        return Ok(args.iter().map(SqliteValue::to_float).collect());
+    }
+    if ["highlight", "snippet"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+    {
+        return Err(format!("unsupported FTS5 rank function: {name}"));
+    }
+    Err(format!("no such function: {name}"))
 }
 
 #[derive(Debug)]
@@ -12759,12 +13119,7 @@ impl VirtualTableCursor for Fts5Cursor {
             // MATCH query: every filter arg is an additional MATCH expression
             // on the same table, combined with AND like SQLite does.
             if !args.is_empty() {
-                let weights = match self
-                    .rank_spec
-                    .as_deref()
-                    .map(cursor_bm25_rank_weights)
-                    .transpose()
-                {
+                let weights = match self.rank_spec.as_deref().map(fts5_rank_weights).transpose() {
                     Ok(weights) => {
                         self.rank_state = Fts5CursorRank::Scored;
                         weights.unwrap_or_default()
@@ -15348,7 +15703,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_saved_rank_rejects_malformed_literals_when_read() {
+    fn cursor_reads_a_malformed_saved_rank_as_the_default() {
         let cx = Cx::new();
         let stock = rusqlite::Connection::open_in_memory().unwrap();
         stock
@@ -15385,16 +15740,29 @@ mod tests {
                     .encode_rows(),
                 )
                 .unwrap();
-            let mut cursor = table.open().unwrap();
-            cursor
-                .filter(&cx, 1, None, &[SqliteValue::Text("quick".into())])
+            // Stock ignores such a value it finds in %_config.
+            stock
+                .execute("REPLACE INTO ft_config(k, v) VALUES ('rank', ?1)", [spec])
                 .unwrap();
-            assert_eq!(cursor.rowid().unwrap(), 1);
-            assert!(
-                cursor.column(&mut ColumnContext::new(), 1).is_err(),
-                "accepted corrupt rank {spec}"
-            );
+            stock.execute_batch("PRAGMA writable_schema=RESET").unwrap();
+            assert_cursor_rank_matches_stock(&table, &stock, spec);
         }
+        // The control: stock does read a well-formed one back.
+        let spec = "bm25(10.0)";
+        table
+            .apply_config_rows(
+                &Fts5ConfigMetadata {
+                    rank: Some(spec.to_owned()),
+                    ..Fts5ConfigMetadata::default()
+                }
+                .encode_rows(),
+            )
+            .unwrap();
+        stock
+            .execute("REPLACE INTO ft_config(k, v) VALUES ('rank', ?1)", [spec])
+            .unwrap();
+        stock.execute_batch("PRAGMA writable_schema=RESET").unwrap();
+        assert_cursor_rank_matches_stock(&table, &stock, spec);
         let spec = "highlight(0,'[',']')";
         stock
             .execute("INSERT INTO ft(ft, rank) VALUES ('rank', ?1)", [spec])

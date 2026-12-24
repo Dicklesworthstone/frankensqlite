@@ -314,3 +314,724 @@ fn schema_qualified_tvf_and_attached_pragma_table_info_match_stock() {
         );
     });
 }
+
+/// Runs `script` on both engines and reports every statement whose rows or
+/// error differ. A statement that returns no rows runs through `query` (as the
+/// shell runs it) or, with `prepared`, through `execute`, which compiles it.
+async fn compare_script(name: &str, script: &[&str], prepared: bool, failures: &mut Vec<String>) {
+    let f = Connection::open(":memory:").await.expect("open");
+    let r = rusqlite::Connection::open_in_memory().expect("stock open");
+    for sql in script {
+        let returns_rows = r
+            .prepare(sql)
+            .is_ok_and(|statement| statement.column_count() > 0);
+        let (ours, theirs) = if prepared && !returns_rows {
+            let ours = match f.execute(sql).await {
+                Ok(_) => Vec::new(),
+                Err(e) => vec![vec![format!("<ERR {e}>")]],
+            };
+            (ours, stock(&r, sql))
+        } else {
+            (frank(&f, sql).await, stock(&r, sql))
+        };
+        if ours != theirs {
+            failures.push(format!(
+                "[{name}, prepared={prepared}] `{sql}`:\n  frank {ours:?}\n  stock {theirs:?}"
+            ));
+        }
+    }
+    f.close().await.expect("close");
+}
+
+fn assert_scripts_match_stock(scripts: &'static [(&'static str, &'static [&'static str])]) {
+    asupersync::test_utils::run_test(move || async move {
+        let mut failures = Vec::new();
+        for (name, script) in scripts {
+            for prepared in [false, true] {
+                Box::pin(compare_script(name, script, prepared, &mut failures)).await;
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} differences from SQLite:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// bd-attdm: a bare name means TEMP's table, then MAIN's, then the first
+/// attached database's that has it. Only SELECT followed that; every write,
+/// ALTER TABLE and DROP failed with "no such table".
+#[test]
+fn bare_names_reach_objects_only_an_attached_database_has() {
+    assert_scripts_match_stock(&[
+        (
+            "writes",
+            &[
+                "ATTACH ':memory:' AS x",
+                "ATTACH ':memory:' AS y",
+                "CREATE TABLE x.t(id INTEGER PRIMARY KEY, a UNIQUE, b DEFAULT 'd')",
+                "CREATE TABLE y.t(only_y)",
+                "CREATE TABLE y.u(k, v)",
+                "CREATE TABLE x.log(m)",
+                "CREATE TRIGGER x.g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.id); END",
+                "INSERT INTO t(a) VALUES (10), (20)",
+                "SELECT last_insert_rowid(), changes(), total_changes()",
+                "INSERT OR IGNORE INTO t VALUES (1, 99, 'i'), (3, 20, 'i'), (4, 40, 'i')",
+                "INSERT OR REPLACE INTO t VALUES (9, 40, 'r')",
+                "INSERT INTO t VALUES (9, 1, 'u') ON CONFLICT(id) DO UPDATE SET b = excluded.b || 'p'",
+                "INSERT INTO t VALUES (9, 1, 'u')",
+                "INSERT INTO t(a, nope) VALUES (1, 2)",
+                "INSERT INTO t(a) VALUES (50) RETURNING id, a, b",
+                "UPDATE t SET b = t.b || '!' WHERE t.id < 3",
+                "UPDATE OR REPLACE t SET a = 10 WHERE id = 2",
+                "SELECT * FROM t ORDER BY id",
+                "SELECT * FROM log ORDER BY m",
+                "INSERT INTO u SELECT id, a FROM t",
+                "UPDATE u SET v = (SELECT max(k) FROM u)",
+                "SELECT * FROM u ORDER BY k",
+                "UPDATE t SET b = (SELECT count(*) FROM u) WHERE id = 9",
+                "DELETE FROM u WHERE EXISTS (SELECT 1 FROM u AS o WHERE o.k < u.k - 5)",
+                "DELETE FROM u WHERE k IN (SELECT id FROM t WHERE a = 10)",
+                "SELECT * FROM u ORDER BY k",
+                "WITH q(n) AS (SELECT 7) INSERT INTO u SELECT n, n FROM q",
+                "WITH q(n) AS (SELECT 8) UPDATE u SET v = (SELECT n FROM q)",
+                "SELECT * FROM u ORDER BY k",
+                "WITH q(n) AS (SELECT 8) DELETE FROM u WHERE v IN (SELECT n FROM q)",
+                "SELECT count(*) FROM u",
+                "BEGIN",
+                "INSERT INTO t(a) VALUES (60)",
+                "SELECT count(*) FROM t",
+                "ROLLBACK",
+                "SELECT count(*) FROM t",
+                "SELECT count(*) FROM y.t",
+            ],
+        ),
+        (
+            "schema changes",
+            &[
+                "ATTACH ':memory:' AS x",
+                "ATTACH ':memory:' AS y",
+                "CREATE TABLE x.t(a, b)",
+                "INSERT INTO x.t VALUES (1, 2)",
+                "CREATE TABLE y.t(only_y)",
+                "CREATE TABLE y.u(k)",
+                "ALTER TABLE t ADD COLUMN c DEFAULT 5",
+                "ALTER TABLE t RENAME COLUMN c TO d",
+                "ALTER TABLE t DROP COLUMN a",
+                "SELECT * FROM t",
+                "ALTER TABLE u RENAME TO w",
+                "INSERT INTO w VALUES (3)",
+                "SELECT * FROM y.w",
+                "CREATE INDEX x.ib ON t(b)",
+                "CREATE VIEW x.vt AS SELECT b FROM t",
+                "CREATE TRIGGER x.g AFTER INSERT ON t BEGIN SELECT 1; END",
+                "SELECT type, name FROM x.sqlite_schema ORDER BY name",
+                "DROP INDEX ib",
+                "DROP TRIGGER g",
+                "DROP TABLE vt",
+                "DROP VIEW vt",
+                "SELECT type, name FROM x.sqlite_schema ORDER BY name",
+                "DROP TABLE t",
+                "INSERT INTO t VALUES ('y')",
+                "SELECT * FROM t",
+                "SELECT name FROM x.sqlite_schema",
+                "DETACH y",
+                "DROP TABLE IF EXISTS y.t",
+                "DROP INDEX IF EXISTS y.i",
+                "DROP VIEW IF EXISTS y.v",
+                "DROP TRIGGER IF EXISTS y.g",
+                "DROP TABLE y.t",
+                "DROP INDEX y.i",
+            ],
+        ),
+        (
+            "local names stay local",
+            &[
+                "ATTACH ':memory:' AS x",
+                "CREATE TABLE x.t(a)",
+                "INSERT INTO t VALUES ('x')",
+                "CREATE TABLE t(a)",
+                "INSERT INTO t VALUES ('main')",
+                "CREATE TEMP TABLE t(a)",
+                "INSERT INTO t VALUES ('temp')",
+                "UPDATE t SET a = a || '!'",
+                "SELECT * FROM x.t",
+                "SELECT * FROM main.t",
+                "SELECT * FROM temp.t",
+                "DROP TABLE t",
+                "DELETE FROM t",
+                "SELECT * FROM x.t",
+                "SELECT * FROM main.t",
+                "INSERT INTO nowhere VALUES (1)",
+                "UPDATE nowhere SET a = 1",
+                "DELETE FROM nowhere",
+                "ALTER TABLE nowhere ADD COLUMN c",
+                "DROP TABLE nowhere",
+                "DROP TABLE IF EXISTS nowhere",
+                "DROP VIEW nowhere",
+                "DROP INDEX nowhere",
+                "DROP TRIGGER nowhere",
+            ],
+        ),
+    ]);
+}
+
+/// bd-tmpwr: a TEMP table declared WITHOUT ROWID took every INSERT and always
+/// read back empty. Scans carry an ORDER BY: the rows are kept in insertion
+/// order, where stock's unordered scan happens to follow the key.
+#[test]
+fn temp_without_rowid_tables_hold_their_rows() {
+    assert_scripts_match_stock(&[
+        (
+            "one-column key",
+            &[
+                "CREATE TABLE seed(z INTEGER PRIMARY KEY)",
+                "INSERT INTO seed VALUES (77)",
+                "CREATE TEMP TABLE w(id INTEGER PRIMARY KEY, a, b) WITHOUT ROWID",
+                "INSERT INTO w VALUES (3, 'a', 'z'), (1, 'a', 'x'), (2, 'b', 'y')",
+                "SELECT last_insert_rowid(), changes(), total_changes()",
+                "SELECT * FROM w ORDER BY id",
+                "SELECT count(*), min(id), max(id) FROM w",
+                "SELECT b FROM w WHERE id = 2",
+                "SELECT id FROM w WHERE id > 1 ORDER BY id DESC",
+                "SELECT id FROM w WHERE a = 'a' ORDER BY id",
+                "INSERT INTO w VALUES (2, 0, 0)",
+                "INSERT INTO w VALUES (NULL, 0, 0)",
+                "INSERT INTO w SELECT NULL, z, z FROM seed",
+                "INSERT INTO w(a) SELECT z FROM seed",
+                "UPDATE w SET id = NULL WHERE id = 1",
+                "INSERT INTO w(rowid, id) VALUES (1, 9)",
+                "INSERT INTO w VALUES ('4', 0, 0)",
+                "SELECT id, typeof(id) FROM w WHERE id = 4",
+                "INSERT OR IGNORE INTO w VALUES (2, 0, 0), (5, 'n', 'n')",
+                "INSERT OR REPLACE INTO w VALUES (2, 'r', 'r')",
+                "INSERT INTO w VALUES (2, 'q', 'q') ON CONFLICT(id) DO UPDATE SET b = excluded.b || w.b",
+                "INSERT INTO w VALUES (6, 6, 6) RETURNING id, a",
+                "UPDATE w SET b = b || '!' WHERE a = 'a'",
+                "UPDATE w SET id = id + 10 WHERE id > 4",
+                "UPDATE w SET id = 1 WHERE id = 2",
+                "UPDATE OR REPLACE w SET id = 1 WHERE id = 2",
+                "SELECT * FROM w ORDER BY id",
+                "DELETE FROM w WHERE id = 1",
+                "SELECT changes()",
+                "BEGIN",
+                "DELETE FROM w",
+                "INSERT INTO w VALUES (100, 1, 1)",
+                "SAVEPOINT s",
+                "INSERT INTO w VALUES (101, 1, 1)",
+                "ROLLBACK TO s",
+                "SELECT id FROM w ORDER BY id",
+                "ROLLBACK",
+                "SELECT id FROM w ORDER BY id",
+            ],
+        ),
+        (
+            "with other tables",
+            &[
+                "CREATE TABLE temp.w(k TEXT, n INTEGER, v, PRIMARY KEY(k COLLATE NOCASE, n DESC), UNIQUE(v)) WITHOUT ROWID",
+                "INSERT INTO w VALUES ('a', 1, 'p'), ('B', 1, 'q'), ('a', 2, 'r')",
+                "INSERT INTO w VALUES ('A', 1, 's')",
+                "INSERT INTO w VALUES ('c', 1, 'p')",
+                "SELECT * FROM w ORDER BY v",
+                "CREATE TABLE q(k)",
+                "INSERT INTO q VALUES ('a'), ('b'), ('z')",
+                "SELECT q.k, w.v FROM q JOIN w ON w.k = q.k ORDER BY w.v",
+                "SELECT q.k, w.v FROM q LEFT JOIN w ON w.k = q.k COLLATE NOCASE ORDER BY q.k, w.v",
+                "SELECT k FROM q WHERE k IN (SELECT k FROM w)",
+                "SELECT k, count(*) FROM w GROUP BY k ORDER BY k",
+                "INSERT INTO q SELECT v FROM w",
+                "SELECT k FROM q ORDER BY k",
+                "CREATE TABLE c AS SELECT * FROM w",
+                "SELECT * FROM c ORDER BY v",
+                "CREATE INDEX temp.wi ON w(n)",
+                "SELECT v FROM w WHERE n = 1 ORDER BY v",
+                "CREATE TEMP TRIGGER g AFTER INSERT ON q BEGIN INSERT INTO w VALUES (new.k, 50, new.k || '#'); END",
+                "INSERT INTO q VALUES ('t')",
+                "SELECT * FROM w WHERE n = 50",
+                "ALTER TABLE w ADD COLUMN extra DEFAULT 7",
+                "SELECT v, extra FROM w ORDER BY v",
+                "PRAGMA table_list(w)",
+                "PRAGMA table_info(w)",
+                "PRAGMA index_list(w)",
+                "SELECT type, name, tbl_name FROM sqlite_temp_schema ORDER BY name",
+                "DROP TABLE w",
+                "SELECT type, name FROM sqlite_temp_schema",
+            ],
+        ),
+        (
+            "STRICT, a hidden main table",
+            &[
+                "CREATE TABLE w(k TEXT PRIMARY KEY DESC, v) WITHOUT ROWID",
+                "INSERT INTO w VALUES ('m1', 1), ('m2', 2)",
+                "CREATE TEMP TABLE w(id INT PRIMARY KEY, v ANY) STRICT, WITHOUT ROWID",
+                "INSERT INTO w VALUES (1, 'old')",
+                "INSERT OR REPLACE INTO w VALUES (1, 'new'), (2, 'two')",
+                "INSERT INTO w VALUES ('x', 'two')",
+                "SELECT * FROM w ORDER BY id",
+                "INSERT INTO main.w VALUES ('m3', 3)",
+                "SELECT * FROM main.w ORDER BY k",
+                "SELECT k FROM main.w WHERE k < 'm3' ORDER BY k DESC",
+                "DROP TABLE w",
+                "SELECT * FROM w ORDER BY k",
+            ],
+        ),
+    ]);
+}
+
+/// bd-tshix: `main.` in front of a table that a TEMP table hides.
+#[test]
+fn a_main_table_hidden_by_a_temp_table_can_be_replaced_into_and_indexed() {
+    assert_scripts_match_stock(&[
+        (
+            "replace",
+            &[
+                "PRAGMA foreign_keys = ON",
+                "PRAGMA recursive_triggers = ON",
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)",
+                "CREATE TABLE child(p REFERENCES t(id) ON DELETE CASCADE)",
+                "CREATE TABLE gone(id, a)",
+                "CREATE TRIGGER g AFTER DELETE ON t BEGIN INSERT INTO gone VALUES (old.id, old.a); END",
+                "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)",
+                "INSERT INTO temp.t VALUES (1, 'temp')",
+                "INSERT INTO main.t VALUES (1, 'm1'), (2, 'm2')",
+                "INSERT INTO child VALUES (1), (2)",
+                "INSERT OR REPLACE INTO main.t VALUES (3, 'm2'), (4, 'm4')",
+                "UPDATE OR REPLACE main.t SET a = 'm1' WHERE id = 4",
+                "SELECT * FROM main.t ORDER BY id",
+                "SELECT * FROM temp.t ORDER BY id",
+                "SELECT * FROM child ORDER BY p",
+                "SELECT * FROM gone ORDER BY id",
+            ],
+        ),
+        (
+            "create index",
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)",
+                "INSERT INTO t VALUES (1, 5, 'x'), (2, 6, 'x')",
+                "CREATE TEMP TABLE t(c)",
+                "INSERT INTO t VALUES (1), (1)",
+                "CREATE INDEX main.i1 ON t(a)",
+                "CREATE UNIQUE INDEX main.i2 ON t(b)",
+                "CREATE UNIQUE INDEX main.i3 ON t(a, b)",
+                "CREATE INDEX main.i4 ON t(c)",
+                "CREATE INDEX i5 ON t(c)",
+                "CREATE INDEX temp.i6 ON t(c)",
+                "INSERT INTO main.t VALUES (3, 5, 'x')",
+                "SELECT id FROM main.t WHERE a = 6",
+                "SELECT * FROM t",
+                "SELECT type, name, tbl_name FROM main.sqlite_schema ORDER BY name",
+                "SELECT type, name, tbl_name FROM sqlite_temp_schema ORDER BY name",
+                "PRAGMA integrity_check",
+                "DROP TABLE t",
+                "SELECT id FROM t WHERE a = 5",
+                "CREATE TABLE only_main(a)",
+                "CREATE INDEX temp.i7 ON only_main(a)",
+                "CREATE TEMP TABLE only_temp(a)",
+                "CREATE INDEX main.i8 ON only_temp(a)",
+            ],
+        ),
+    ]);
+}
+
+/// bd-tshix: the rows an UPDATE, DELETE or upsert with a trigger works on are
+/// found by the key of its own table, whatever kind of table hides it.
+#[test]
+fn a_hidden_main_table_is_keyed_by_its_own_kind_of_key() {
+    assert_scripts_match_stock(&[
+        (
+            "WITHOUT ROWID behind a rowid table",
+            &[
+                "CREATE TABLE t(id INT PRIMARY KEY, a UNIQUE, b) WITHOUT ROWID",
+                "INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y'), (3, 'c', 'z')",
+                "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, a, b)",
+                "INSERT INTO t VALUES (1, 'ta', 'tx'), (7, 'tb', 'ty')",
+                "UPDATE OR REPLACE main.t SET a = 'b' WHERE id = 1",
+                "UPDATE main.t SET b = 'u2' RETURNING id, b",
+                "CREATE TEMP TRIGGER g AFTER UPDATE ON temp.t BEGIN SELECT 1; END",
+                "UPDATE main.t SET b = 'u3' WHERE a = 'c'",
+                "UPDATE OR REPLACE main.t SET b = 'u4'",
+                "UPDATE OR IGNORE main.t SET b = 'u5' WHERE b IN ('u4', 2)",
+                "INSERT INTO main.t VALUES (9, 'n', 'n')",
+                "INSERT OR REPLACE INTO main.t VALUES (9, 'c', 'r')",
+                "SELECT * FROM main.t ORDER BY id",
+                "CREATE TRIGGER main.mg AFTER UPDATE ON t BEGIN SELECT 1; END",
+                "CREATE TRIGGER main.md BEFORE DELETE ON t WHEN old.a = 'c' BEGIN SELECT RAISE(IGNORE); END",
+                "UPDATE main.t SET b = 'u6' WHERE a = 'c'",
+                "INSERT INTO main.t VALUES (9, 'n', 'n') ON CONFLICT(id) DO UPDATE SET b = excluded.b || t.b",
+                "INSERT INTO main.t VALUES (8, 'c', 'n') ON CONFLICT(a) DO UPDATE SET b = 'by a'",
+                "UPDATE t SET b = 'tu'",
+                "DELETE FROM main.t WHERE id > 0",
+                "SELECT * FROM main.t ORDER BY id",
+                "SELECT * FROM t ORDER BY id",
+            ],
+        ),
+        (
+            "a rowid table behind WITHOUT ROWID",
+            &[
+                "CREATE TABLE r(rowid, a UNIQUE, b)",
+                "INSERT INTO r VALUES (7, 'a', 'x'), (7, 'b', 'y'), (7, 'c', 'z')",
+                "CREATE TEMP TABLE r(k TEXT PRIMARY KEY, a, b) WITHOUT ROWID",
+                "INSERT INTO r VALUES ('k', 'a', 'x')",
+                "CREATE TRIGGER main.ru BEFORE UPDATE ON r WHEN old.a = 'b' BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER main.rd BEFORE DELETE ON r WHEN old.a = 'b' BEGIN SELECT RAISE(IGNORE); END",
+                "UPDATE main.r SET b = 'u1'",
+                "SELECT a, b FROM main.r ORDER BY a",
+                "UPDATE OR REPLACE main.r SET a = 'c' WHERE a = 'a'",
+                "SELECT a, b FROM main.r ORDER BY a",
+                "DELETE FROM main.r WHERE a > ''",
+                "SELECT a, b FROM main.r ORDER BY a",
+                "SELECT * FROM r",
+            ],
+        ),
+    ]);
+}
+
+/// bd-fkshd: a foreign key joins tables of one database. With a TEMP table
+/// named like a MAIN parent, deleting its rows cascaded into MAIN's children;
+/// with one named like a MAIN child, MAIN's keys were not enforced at all.
+#[test]
+fn foreign_keys_stay_inside_one_database() {
+    assert_scripts_match_stock(&[
+        (
+            "a TEMP table named like the parent",
+            &[
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a)",
+                "CREATE TABLE child(p REFERENCES t(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+                "CREATE TABLE plain(p REFERENCES t(id))",
+                "CREATE TABLE late(p REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)",
+                "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, a)",
+                "INSERT INTO main.t VALUES (1, 'm'), (2, 'm'), (3, 'm'), (4, 'm')",
+                "INSERT INTO child VALUES (1), (2)",
+                "INSERT INTO plain VALUES (3)",
+                "INSERT INTO temp.t VALUES (1, 't'), (2, 't'), (3, 't'), (50, 't')",
+                "DELETE FROM temp.t WHERE id = 1",
+                "UPDATE t SET id = 20 WHERE id = 2",
+                "DELETE FROM t WHERE id = 3",
+                "INSERT OR REPLACE INTO temp.t VALUES (20, 'r')",
+                "SELECT p FROM child ORDER BY p",
+                "SELECT * FROM temp.t ORDER BY id",
+                "INSERT INTO child VALUES (50)",
+                "INSERT INTO child VALUES (3), (50)",
+                "INSERT INTO child SELECT id FROM temp.t",
+                "UPDATE child SET p = 50 WHERE p = 1",
+                "DELETE FROM main.t WHERE id = 3",
+                "DELETE FROM main.t WHERE id = 1",
+                "UPDATE main.t SET id = 30 WHERE id = 2",
+                "INSERT OR REPLACE INTO main.t VALUES (30, 'r')",
+                "SELECT p FROM child ORDER BY p",
+                "SELECT * FROM main.t ORDER BY id",
+                "BEGIN",
+                "INSERT INTO late VALUES (50)",
+                "COMMIT",
+                "INSERT INTO main.t VALUES (50, 'late')",
+                "COMMIT",
+                "SELECT * FROM late",
+                "PRAGMA foreign_key_check",
+                "DROP TABLE t",
+                "SELECT count(*) FROM child",
+                "SELECT count(*) FROM t",
+            ],
+        ),
+        (
+            "a TEMP table named like the child",
+            &[
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+                "CREATE TABLE c(k REFERENCES p(id) ON DELETE CASCADE ON UPDATE SET NULL, note)",
+                "CREATE TABLE d(k DEFAULT 4 REFERENCES p ON DELETE SET DEFAULT)",
+                "CREATE TEMP TABLE c(note, k)",
+                "CREATE TEMP TABLE d(k)",
+                "INSERT INTO p VALUES (1), (2), (3), (4)",
+                "INSERT INTO main.c VALUES (1, 'main'), (2, 'main')",
+                "INSERT INTO main.d VALUES (3)",
+                "INSERT INTO temp.c VALUES ('temp', 1), ('temp', 77)",
+                "INSERT INTO temp.d VALUES (3)",
+                "INSERT INTO main.c VALUES (77, 'bad')",
+                "UPDATE main.c SET k = 77",
+                "DELETE FROM p WHERE id = 1",
+                "UPDATE p SET id = 22 WHERE id = 2",
+                "DELETE FROM p WHERE id = 3",
+                "DELETE FROM p WHERE id = 4",
+                "SELECT * FROM main.c ORDER BY note",
+                "SELECT * FROM temp.c ORDER BY k",
+                "SELECT * FROM main.d",
+                "SELECT * FROM temp.d",
+            ],
+        ),
+        (
+            "both tables in TEMP",
+            &[
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE q(id INTEGER PRIMARY KEY)",
+                "CREATE TEMP TABLE q(id INTEGER PRIMARY KEY)",
+                "CREATE TEMP TABLE d(k REFERENCES q(id) ON DELETE SET NULL)",
+                "INSERT INTO main.q VALUES (1), (8)",
+                "INSERT INTO temp.q VALUES (1)",
+                "INSERT INTO d VALUES (1)",
+                "INSERT INTO d VALUES (8)",
+                "DELETE FROM main.q",
+                "SELECT * FROM d",
+                "DELETE FROM temp.q",
+                "SELECT * FROM d",
+            ],
+        ),
+    ]);
+}
+
+/// bd-jnkey: a join of MAIN's table with the TEMP table that hides it read one
+/// of them twice. With other column counts the row width no longer fitted and
+/// the process panicked; with equal ones the answer was wrong.
+#[test]
+fn a_join_reads_both_tables_of_one_name() {
+    assert_scripts_match_stock(&[
+        (
+            "other columns",
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT)",
+                "INSERT INTO t(a, b) VALUES (1, 'x'), (2, 'Y'), (3, 'z')",
+                "CREATE TEMP TABLE t(b, a REAL, id TEXT, extra)",
+                "INSERT INTO t(id, a, b) VALUES ('k1', 1, 'x'), ('k2', 2.5, 'Y')",
+                "SELECT m.id, t.id FROM main.t m JOIN t ON t.a = m.a",
+                "SELECT m.id, t.id FROM main.t m, t WHERE t.a = m.a",
+                "SELECT m.id, q.id FROM main.t m JOIN temp.t q ON q.a = m.a",
+                "SELECT m.id, t.id FROM t JOIN main.t m ON t.a = m.a",
+                "SELECT m.id, t.id FROM main.t m LEFT JOIN t ON t.a = m.a ORDER BY 1",
+                "SELECT m.id, t.id FROM main.t m JOIN t ON t.a = m.a + 0",
+                "SELECT count(*) FROM main.t m JOIN t ON t.a < m.a",
+                "SELECT * FROM main.t m JOIN t q USING (b) ORDER BY 1",
+                "SELECT m.id, n.id, t.id FROM main.t m JOIN main.t n ON n.id = m.id + 1 \
+                 JOIN t ON t.a = m.a",
+                "CREATE UNIQUE INDEX main.ta ON t(a)",
+                "CREATE UNIQUE INDEX temp.tta ON t(a)",
+                "SELECT m.id, t.id FROM main.t m JOIN t ON t.a = m.a",
+                "SELECT m.id, t.id FROM t JOIN main.t m ON t.a = m.a",
+                "SELECT m.id, t.id FROM main.t m LEFT JOIN t ON t.a = m.a ORDER BY 1",
+                "SELECT m.b, count(*), max(t.id) FROM main.t m LEFT JOIN t ON t.a >= m.a \
+                 GROUP BY m.b ORDER BY 1",
+                "UPDATE main.t SET b = q.id FROM temp.t AS q WHERE q.a = main.t.a",
+                "SELECT * FROM main.t ORDER BY id",
+            ],
+        ),
+        (
+            "the same columns",
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v)",
+                "INSERT INTO t VALUES (1, 'm1'), (2, 'm2'), (3, 'm3')",
+                "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v)",
+                "INSERT INTO t VALUES (2, 't2'), (3, 't3'), (4, 't4')",
+                "SELECT m.v, t.v FROM main.t m JOIN t ON t.id = m.id ORDER BY 1",
+                "SELECT m.v, t.v FROM main.t m JOIN t ON t.id = m.id + 0 ORDER BY 1",
+                "SELECT m.v, t.v FROM t LEFT JOIN main.t m USING (id) ORDER BY t.id",
+                "SELECT * FROM main.t m FULL JOIN t USING (id) ORDER BY id",
+                "SELECT count(*) FROM main.t m, t",
+                "DROP TABLE temp.t",
+                "SELECT m.v, t.v FROM main.t m JOIN t ON t.id = m.id ORDER BY 1",
+            ],
+        ),
+    ]);
+}
+
+/// bd-shsel: a statement can read MAIN's table and the TEMP table that hides
+/// it. With one of them in the FROM clause and the other in an IN subquery
+/// both names read MAIN's, so `DELETE FROM main.t WHERE a IN (SELECT a FROM
+/// t)` with a trigger or RETURNING deleted every row.
+#[test]
+fn a_subquery_reads_the_temp_table_beside_the_main_one() {
+    assert_scripts_match_stock(&[
+        (
+            "queries",
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT)",
+                "CREATE INDEX tb ON t(b)",
+                "INSERT INTO t(a, b) VALUES (1, 'x'), (2, 'Y'), (3, 'z'), (4, 'w')",
+                "CREATE TABLE o(k INTEGER PRIMARY KEY, v)",
+                "INSERT INTO o VALUES (1, 'o1'), (3, 'o3')",
+                "CREATE TEMP TABLE t(b, a, id TEXT)",
+                "INSERT INTO t(id, a, b) VALUES ('k1', 1, 'tx'), ('k9', 9, 't9')",
+                "SELECT id FROM main.t WHERE a IN (SELECT a FROM t)",
+                "SELECT id FROM t WHERE a IN (SELECT a FROM main.t)",
+                "SELECT id FROM main.t WHERE id IN (SELECT a FROM t)",
+                "SELECT id FROM main.t WHERE a NOT IN (SELECT a FROM t) ORDER BY id",
+                "SELECT max(id), min(id), count(*) FROM main.t WHERE a NOT IN (SELECT a FROM t)",
+                "SELECT count(*) FROM main.t GROUP BY a IN (SELECT a FROM t) ORDER BY 1",
+                "SELECT t.id, t.b FROM main.t WHERE t.a IN (SELECT t.a FROM t WHERE t.a = 1)",
+                "SELECT t.* FROM main.t WHERE t.rowid IN (SELECT a FROM t)",
+                "SELECT main.t.id FROM main.t WHERE main.t.a IN (SELECT a FROM temp.t)",
+                "SELECT id FROM main.t WHERE a IN (SELECT a FROM main.t WHERE a IN (SELECT a FROM t))",
+                "SELECT k FROM o WHERE k IN (SELECT a FROM main.t WHERE a IN (SELECT a FROM t))",
+                "SELECT k FROM o WHERE k IN (SELECT a FROM t WHERE a IN (SELECT a FROM main.t))",
+                "WITH q AS (SELECT a FROM main.t WHERE a IN (SELECT a FROM t)) SELECT * FROM q",
+                "WITH t AS (SELECT 2 AS a) SELECT id FROM main.t WHERE a IN (SELECT a FROM t)",
+                "SELECT id FROM main.t WHERE a IN (SELECT a FROM t UNION SELECT a + 1 FROM main.t WHERE a = 3)",
+                "SELECT id FROM main.t WHERE a IN t",
+                "SELECT id FROM main.t WHERE a = (SELECT min(a) FROM t)",
+                "SELECT id, (SELECT count(*) FROM t) FROM main.t ORDER BY id",
+                "SELECT id FROM main.t AS m WHERE EXISTS (SELECT 1 FROM t WHERE t.a = m.a)",
+                "SELECT t.rowid, t.b FROM main.t, temp.t x WHERE x.a = t.a",
+                "SELECT t.b, x.b FROM main.t JOIN temp.t x ON x.a = t.a",
+                "CREATE TABLE copy AS SELECT id FROM main.t WHERE a IN (SELECT a FROM t)",
+                "INSERT INTO copy SELECT id FROM main.t WHERE a NOT IN (SELECT a FROM t)",
+                "SELECT * FROM copy ORDER BY rowid",
+            ],
+        ),
+        (
+            "writes",
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT)",
+                "CREATE TABLE log(who, x)",
+                "INSERT INTO t(a, b) VALUES (1, 'x'), (2, 'Y'), (3, 'z'), (4, 'w')",
+                "CREATE TEMP TABLE t(b, a, id TEXT)",
+                "INSERT INTO t(id, a, b) VALUES ('k1', 1, 'tx'), ('k9', 9, 't9')",
+                "BEGIN",
+                "DELETE FROM main.t WHERE a IN (SELECT a FROM t)",
+                "SELECT * FROM main.t",
+                "ROLLBACK",
+                "BEGIN",
+                "DELETE FROM main.t WHERE a IN (SELECT a FROM t) RETURNING id",
+                "SELECT * FROM main.t",
+                "ROLLBACK",
+                "BEGIN",
+                "UPDATE main.t SET b = (SELECT count(*) FROM t) WHERE a IN (SELECT a FROM t) RETURNING id, b",
+                "SELECT * FROM main.t",
+                "ROLLBACK",
+                "CREATE TRIGGER main.gd AFTER DELETE ON t BEGIN INSERT INTO log VALUES ('d', old.id); END",
+                "CREATE TRIGGER main.gu AFTER UPDATE ON t BEGIN INSERT INTO log VALUES ('u', old.id || new.b); END",
+                "UPDATE main.t SET b = (SELECT count(*) FROM t) WHERE a IN (SELECT a FROM t)",
+                "DELETE FROM main.t WHERE a IN (SELECT a FROM t)",
+                "DELETE FROM t WHERE a IN (SELECT a + 5 FROM main.t)",
+                "SELECT * FROM main.t",
+                "SELECT * FROM t",
+                "SELECT * FROM log",
+            ],
+        ),
+    ]);
+}
+
+/// bd-shvew: a TEMP view hides a table of MAIN, and a TEMP table a view of
+/// MAIN, but `main.` still names the hidden one and the bare name TEMP's.
+/// Every write was refused as one to a view.
+#[test]
+fn a_view_and_a_table_of_one_name_are_told_apart_by_their_database() {
+    assert_scripts_match_stock(&[
+        (
+            "a TEMP view over a table",
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT)",
+                "CREATE TABLE log(x)",
+                "INSERT INTO t(a, b) VALUES (1, 'x'), (2, 'Y')",
+                "CREATE TEMP VIEW t AS SELECT 'tv' AS z",
+                "INSERT INTO main.t(a) VALUES (500)",
+                "INSERT INTO main.t(a) SELECT a + 1 FROM main.t",
+                "WITH q(n) AS (SELECT 70) INSERT INTO main.t(a) SELECT n FROM q",
+                "UPDATE main.t SET b = 'nv' WHERE a = 500",
+                "DELETE FROM main.t WHERE a = 1",
+                "SELECT * FROM main.t ORDER BY id",
+                "SELECT * FROM t",
+                "INSERT INTO t VALUES (1)",
+                "DELETE FROM t",
+                "CREATE TRIGGER temp.iv INSTEAD OF INSERT ON t BEGIN INSERT INTO log VALUES (new.z); END",
+                "INSERT INTO t VALUES ('through the view')",
+                "INSERT INTO main.t(a) VALUES (8)",
+                "SELECT * FROM log",
+                "CREATE INDEX main.ti ON t(a)",
+                "CREATE INDEX tj ON t(a)",
+                "ALTER TABLE main.t ADD COLUMN c DEFAULT 'c'",
+                "ALTER TABLE t ADD COLUMN c DEFAULT 'c'",
+                "INSERT INTO main.t(a) VALUES (7) RETURNING id, a, c",
+                "REPLACE INTO main.t VALUES (1, 1, 'r', 's')",
+                "INSERT INTO main.t(id, a) VALUES (1, 1) ON CONFLICT DO UPDATE SET b = 'u'",
+                "SELECT * FROM main.t ORDER BY id",
+                "DROP TABLE main.t",
+                "SELECT name FROM main.sqlite_schema",
+                "SELECT * FROM t",
+                "INSERT INTO main.t(a) VALUES (1)",
+            ],
+        ),
+        (
+            "a TEMP table over a view",
+            &[
+                "CREATE VIEW w AS SELECT 'mw' AS z",
+                "CREATE TEMP TABLE w AS SELECT z, 1 AS n FROM w",
+                "INSERT INTO w VALUES ('more', 2)",
+                "UPDATE w SET n = n + 10",
+                "SELECT * FROM w ORDER BY n",
+                "SELECT * FROM main.w",
+                "INSERT INTO main.w VALUES (1)",
+                "UPDATE main.w SET z = 1",
+                "DELETE FROM main.w",
+                "CREATE INDEX wi ON w(n)",
+                "ALTER TABLE w ADD COLUMN extra DEFAULT 'e'",
+                "DELETE FROM w WHERE n = 12",
+                "SELECT * FROM w",
+                "DROP VIEW main.w",
+                "SELECT * FROM w",
+            ],
+        ),
+    ]);
+}
+
+/// bd-attfk: `foreign_keys`, `defer_foreign_keys`, `recursive_triggers` and
+/// `case_sensitive_like` hold for the whole connection. An attached database
+/// kept the values it was opened with, so its foreign keys went unenforced,
+/// and its deferred violations were found only after main had committed.
+#[test]
+fn an_attached_database_follows_the_connections_settings() {
+    assert_scripts_match_stock(&[(
+        "settings made after ATTACH",
+        &[
+            "PRAGMA foreign_keys = OFF",
+            "ATTACH ':memory:' AS x",
+            "CREATE TABLE x.p(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE x.c(k REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED, v UNIQUE)",
+            "CREATE TABLE x.d(k REFERENCES p(id))",
+            "CREATE TABLE m(a UNIQUE)",
+            "INSERT INTO x.d VALUES (5)",
+            "PRAGMA foreign_keys = ON",
+            "INSERT INTO x.d VALUES (6)",
+            "INSERT INTO x.c VALUES (7, 1)",
+            "SELECT count(*) FROM x.c",
+            "BEGIN",
+            "INSERT INTO m VALUES (1)",
+            "INSERT INTO x.c VALUES (8, 2)",
+            "COMMIT",
+            "SELECT count(*) FROM m",
+            "INSERT INTO x.p VALUES (8)",
+            "COMMIT",
+            "SELECT (SELECT count(*) FROM x.c), (SELECT count(*) FROM m)",
+            "BEGIN",
+            "PRAGMA defer_foreign_keys = ON",
+            "INSERT INTO x.d VALUES (9)",
+            "SELECT count(*) FROM x.d",
+            "COMMIT",
+            "INSERT INTO x.p VALUES (9)",
+            "COMMIT",
+            "PRAGMA defer_foreign_keys",
+            "SELECT count(*) FROM x.d",
+            "BEGIN",
+            "INSERT INTO m VALUES (2)",
+            "INSERT INTO x.c VALUES (10, 3)",
+            "COMMIT",
+            "ROLLBACK",
+            "SELECT (SELECT count(*) FROM x.c), (SELECT count(*) FROM m)",
+            "PRAGMA case_sensitive_like = ON",
+            "SELECT count(*) FROM x.p WHERE 'A' LIKE 'a'",
+            "PRAGMA case_sensitive_like = OFF",
+            "SELECT count(*) FROM x.p WHERE 'A' LIKE 'a'",
+            "CREATE TABLE x.r(n INTEGER PRIMARY KEY, v)",
+            "CREATE TRIGGER x.rt AFTER UPDATE ON r WHEN new.v < 5 \
+             BEGIN UPDATE r SET v = v + 1 WHERE n = new.n; END",
+            "INSERT INTO x.r VALUES (1, 0)",
+            "UPDATE x.r SET v = 1",
+            "SELECT * FROM x.r",
+            "PRAGMA recursive_triggers = ON",
+            "UPDATE x.r SET v = 1",
+            "SELECT * FROM x.r",
+            "PRAGMA foreign_keys = OFF",
+            "INSERT INTO x.d VALUES (77)",
+            "SELECT count(*) FROM x.d",
+        ],
+    )]);
+}

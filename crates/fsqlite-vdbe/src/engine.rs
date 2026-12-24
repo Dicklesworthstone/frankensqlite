@@ -1306,6 +1306,9 @@ pub struct MemTable {
     /// root (expression or partial UNIQUE indexes on TEMP tables). `None` for
     /// all ordinary tables; shared copy-on-write like `rows`.
     index_state: Option<Arc<MemIndexState>>,
+    /// The table was declared WITHOUT ROWID: its rowids only order the rows
+    /// here, so an INSERT must leave `last_insert_rowid()` alone.
+    rowid_hidden: bool,
 }
 
 impl MemTable {
@@ -1319,7 +1322,13 @@ impl MemTable {
             collation_registry: Arc::new(Mutex::new(CollationRegistry::new())),
             temp_spill: None,
             index_state: None,
+            rowid_hidden: false,
         }
+    }
+
+    /// Mark the rowids of this table as invisible to SQL.
+    pub fn hide_rowid(&mut self) {
+        self.rowid_hidden = true;
     }
 
     /// Attach live `PRAGMA temp_store` runtime policy to a `TEMP` or ephemeral
@@ -24014,8 +24023,18 @@ impl VdbeEngine {
                     if actually_inserted {
                         self.changes += 1;
                         if !is_update {
-                            self.last_insert_rowid = rowid;
-                            self.last_insert_rowid_valid = true;
+                            let rowid_hidden = !inserted_via_storage
+                                && self
+                                    .cursors
+                                    .get(&cursor_id)
+                                    .and_then(|cursor| {
+                                        self.db.as_ref()?.get_table(cursor.root_page)
+                                    })
+                                    .is_some_and(|table| table.rowid_hidden);
+                            if !rowid_hidden {
+                                self.last_insert_rowid = rowid;
+                                self.last_insert_rowid_valid = true;
+                            }
                         } else if op.p5 & OPFLAG_UPSERT_UPDATE != 0 {
                             self.record_upsert_update();
                         }

@@ -371,3 +371,107 @@ fn bd_0t3y0_spaced_column_index_keys_match_stock_and_pass_integrity() {
         }
     });
 }
+
+/// Stock builds a file whose UNIQUE indexes hold a key twice (an ordinary
+/// index declared UNIQUE afterwards), or only look as if they did.
+///
+/// bd-intuq: the check walked the entries of such an index in order without
+/// ever comparing the keys alone, and said "ok".
+#[test]
+fn a_unique_index_with_a_repeated_key_is_reported_as_stock_reports_it() {
+    const FILES: &[(&str, &str, &[&str])] = &[
+        (
+            "column",
+            "CREATE TABLE a(k INTEGER PRIMARY KEY, x, y); CREATE INDEX i1 ON a(x); CREATE INDEX i2 ON a(y);
+             INSERT INTO a VALUES (1, 1, 'p'), (2, 1, 'q'), (3, 1.0, 'p'), (4, NULL, 'r'), (5, NULL, 's'), (6, 2, 'q')",
+            &["i1 ON a(x)", "i2 ON a(y)"],
+        ),
+        (
+            "collated",
+            "CREATE TABLE a(k INTEGER PRIMARY KEY, x TEXT, y); CREATE INDEX i1 ON a(x COLLATE NOCASE, y DESC);
+             INSERT INTO a VALUES (1, 'a', 1), (2, 'A', 1), (3, 'a', 2), (4, 'b', NULL), (5, 'B', NULL)",
+            &["i1 ON a(x COLLATE NOCASE, y DESC)"],
+        ),
+        (
+            "utf16",
+            "PRAGMA encoding = 'UTF-16le';
+             CREATE TABLE a(k INTEGER PRIMARY KEY, x TEXT); CREATE INDEX i1 ON a(x COLLATE NOCASE);
+             INSERT INTO a VALUES (1, 'aé'), (2, 'Aé'), (3, 'Ω'), (4, 'ω')",
+            &["i1 ON a(x COLLATE NOCASE)"],
+        ),
+        (
+            "partial_expression",
+            "CREATE TABLE a(k INTEGER PRIMARY KEY, x, y); CREATE INDEX i1 ON a(x + 0) WHERE y > 1;
+             INSERT INTO a VALUES (1, 1, 1), (2, 1, 2), (3, 1.0, 3), (4, 1, 0)",
+            &["i1 ON a(x + 0) WHERE y > 1"],
+        ),
+        (
+            "without_rowid",
+            "CREATE TABLE a(k TEXT PRIMARY KEY, x, y) WITHOUT ROWID; CREATE INDEX i1 ON a(x); CREATE INDEX i2 ON a(y);
+             INSERT INTO a VALUES ('p', 1, 7), ('q', 1, 7), ('r', NULL, 7), ('s', NULL, 8), ('t', 1, 8)",
+            &["i1 ON a(x)", "i2 ON a(y)"],
+        ),
+        (
+            "several_pages",
+            "CREATE TABLE a(k INTEGER PRIMARY KEY, x, y); CREATE INDEX i1 ON a(x); CREATE INDEX i2 ON a(y);
+             WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000)
+             INSERT INTO a SELECT i, iif(i % 500 = 1, i / 2, i), i FROM c",
+            &["i1 ON a(x)", "i2 ON a(y)"],
+        ),
+        (
+            "sound",
+            "CREATE TABLE a(k INTEGER PRIMARY KEY, x TEXT, y); CREATE INDEX i1 ON a(x, y);
+             INSERT INTO a VALUES (1, 'a', 1), (2, 'A', 1), (3, 'a', 2), (4, NULL, 1), (5, NULL, 1), (6, 'a', NULL), (7, 'a', NULL)",
+            &["i1 ON a(x, y)"],
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut diffs = Vec::new();
+    let mut found = 0;
+    for (name, setup, unique) in FILES {
+        let path = dir.path().join(format!("{name}.db"));
+        let stock = rusqlite::Connection::open(&path).unwrap();
+        stock.execute_batch(setup).unwrap();
+        stock.execute_batch("PRAGMA writable_schema = ON").unwrap();
+        for index in *unique {
+            let (index_name, _) = index.split_once(' ').unwrap();
+            let changed = stock
+                .execute(
+                    "UPDATE sqlite_schema SET sql = ?1 WHERE name = ?2",
+                    [format!("CREATE UNIQUE INDEX {index}").as_str(), index_name],
+                )
+                .unwrap();
+            assert_eq!(changed, 1, "{name}: {index}");
+        }
+        drop(stock);
+        let stock = rusqlite::Connection::open(&path).unwrap();
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            for sql in [
+                "PRAGMA integrity_check",
+                "PRAGMA integrity_check(2)",
+                "PRAGMA integrity_check(a)",
+                "PRAGMA quick_check",
+            ] {
+                let expected = stock_query_rows(&stock, sql);
+                found += expected
+                    .iter()
+                    .filter(|row| row[0].contains("non-unique entry"))
+                    .count();
+                let got = run_query_mode(&conn, sql, false).await;
+                if got != expected {
+                    diffs.push(format!(
+                        "{name} `{sql}`:\n  fsqlite {got:?}\n  stock   {expected:?}"
+                    ));
+                }
+            }
+        });
+    }
+    assert!(found > 20, "stock reported only {found} repeated keys");
+    assert!(
+        diffs.is_empty(),
+        "{} difference(s) from stock:\n{}",
+        diffs.len(),
+        diffs.join("\n")
+    );
+}

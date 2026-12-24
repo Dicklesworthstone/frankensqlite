@@ -16,6 +16,15 @@
 //! NO ACTION, SET NULL and CASCADE with keys that the parent's affinity or
 //! collation leaves unchanged; a composite key; three-level cascades that
 //! fail at the middle table and at the leaf; and a deferred key at COMMIT.
+//!
+//! bd-fkorp — a child value can refer to its key in another form: TEXT '07'
+//! to the INTEGER key 7. The parent side searched for children under the
+//! child column's affinity alone, so deleting or re-keying such a parent left
+//! the child behind as an orphan. Stock finds every child that refers to the
+//! key, and refuses the statement when its action passes one over. Covered
+//! here: every key affinity against child values in every form, with each
+//! action, with and without an index on the child column; and rows that refer
+//! to themselves in another form (bd-c37cn).
 
 use std::path::Path;
 
@@ -290,19 +299,266 @@ async fn expect(
     }
 }
 
-async fn run_mode(path: Option<&Path>, mode: &str, mismatches: &mut Vec<String>) {
-    let (f, r) = match path {
+/// Opens database `name` of `path`, or one in memory, in both engines.
+async fn open_both(path: Option<&Path>, name: &str) -> (Connection, rusqlite::Connection) {
+    match path {
         Some(dir) => (
-            Connection::open(dir.join("frank.db").to_str().unwrap())
+            Connection::open(dir.join(format!("{name}-frank.db")).to_str().unwrap())
                 .await
                 .unwrap(),
-            rusqlite::Connection::open(dir.join("stock.db")).unwrap(),
+            rusqlite::Connection::open(dir.join(format!("{name}-stock.db"))).unwrap(),
         ),
         None => (
             Connection::open(":memory:").await.unwrap(),
             rusqlite::Connection::open_in_memory().unwrap(),
         ),
-    };
+    }
+}
+
+/// The definition of a parent table's key column `k`, to the statement's end.
+const FORM_PARENT_KEYS: [&str; 8] = [
+    "INTEGER PRIMARY KEY)",
+    "INTEGER UNIQUE)",
+    "TEXT UNIQUE)",
+    "NUMERIC UNIQUE)",
+    "REAL UNIQUE)",
+    "UNIQUE)",
+    "TEXT COLLATE NOCASE UNIQUE)",
+    "INTEGER PRIMARY KEY) WITHOUT ROWID",
+];
+
+/// Parent keys; 99 is every child column's default.
+const FORM_KEYS: [&str; 5] = ["7", "'07'", "'abc'", "2.5", "99"];
+
+const FORM_CHILD_TYPES: [&str; 4] = ["INTEGER", "TEXT", "", "TEXT COLLATE NOCASE"];
+
+/// Child values. Each table holds those that both engines take as references.
+const FORM_CHILD_VALUES: [&str; 9] = [
+    "7", "'7'", "'07'", "'7.0'", "' 7'", "x'37'", "'abc'", "'ABC'", "'2.50'",
+];
+
+const FORM_ACTIONS: [&str; 5] = [
+    "NO ACTION",
+    "RESTRICT",
+    "CASCADE",
+    "SET NULL",
+    "SET DEFAULT",
+];
+
+/// How stock decided the statements tried, and where fsqlite decides
+/// otherwise because stock's count of orphans goes wrong.
+#[derive(Debug, Default, PartialEq)]
+struct Verdicts {
+    refused: usize,
+    allowed: usize,
+    /// Stock refuses a statement that leaves no orphan. Its count compares a
+    /// child with the changed key under both columns' affinities, so an
+    /// INTEGER 7 counts as a child of '07' while its parent '7' stays.
+    refused_without_an_orphan: usize,
+    /// Stock runs a statement that leaves an orphan.
+    allowed_with_an_orphan: usize,
+}
+
+const ORPHANS: &str = "SELECT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check";
+
+/// Runs `sql` in a transaction and rolls it back. Both engines must decide
+/// alike and leave the same rows in `tables`. Two differences are allowed,
+/// each only where it holds: fsqlite may run what stock refuses if that
+/// leaves no orphan, and refuse what stock runs if that leaves one.
+///
+/// A refused statement must leave fsqlite's rows as they were. Stock's are
+/// not compared then: it opens no statement journal for some of these
+/// DELETEs, so the rows deleted before the refusal stay deleted.
+async fn try_out(
+    f: &Connection,
+    r: &rusqlite::Connection,
+    mode: &str,
+    sql: &str,
+    tables: &[String],
+    mismatches: &mut Vec<String>,
+    verdicts: &mut Verdicts,
+) {
+    let mut before = Vec::new();
+    for table in tables {
+        before.push(both(f, r, mode, table, mismatches).await);
+    }
+    for engine in [frank(f, "BEGIN").await, stock(r, "BEGIN")] {
+        engine.unwrap();
+    }
+    let ours = frank(f, sql).await;
+    let theirs = stock(r, sql);
+    if theirs.is_ok() {
+        verdicts.allowed += 1;
+    } else {
+        verdicts.refused += 1;
+    }
+    match (&ours, &theirs) {
+        (Ok(_), Ok(_)) => {
+            for table in tables {
+                let _ = both(f, r, &format!("{mode}, `{sql}`"), table, mismatches).await;
+            }
+        }
+        (Ok(_), Err(_)) => {
+            verdicts.refused_without_an_orphan += 1;
+            let orphans = frank(f, ORPHANS).await;
+            if orphans != Ok(Vec::new()) {
+                mismatches.push(format!(
+                    "{mode}: {sql}\n  fsqlite leaves orphans {orphans:?}\n  stock   {theirs:?}"
+                ));
+            }
+        }
+        (Err(_), Ok(_)) => {
+            verdicts.allowed_with_an_orphan += 1;
+            if stock(r, ORPHANS) == Ok(Vec::new()) {
+                mismatches.push(format!(
+                    "{mode}: {sql}\n  fsqlite {ours:?}\n  stock   {theirs:?}"
+                ));
+            }
+        }
+        (Err(_), Err(_)) if ours != theirs => {
+            mismatches.push(format!(
+                "{mode}: {sql}\n  fsqlite {ours:?}\n  stock   {theirs:?}"
+            ));
+        }
+        (Err(_), Err(_)) => {}
+    }
+    if ours.is_err() {
+        for (table, before) in tables.iter().zip(&before) {
+            let after = frank(f, table).await;
+            if after != *before {
+                mismatches.push(format!(
+                    "{mode}: refused `{sql}` changes {table}\n  before {before:?}\n  after  {after:?}"
+                ));
+            }
+        }
+    }
+    for engine in [frank(f, "ROLLBACK").await, stock(r, "ROLLBACK")] {
+        engine.unwrap();
+    }
+}
+
+async fn run_child_forms(path: Option<&Path>, mode: &str, mismatches: &mut Vec<String>) {
+    let mut verdicts = Verdicts::default();
+    for (i, key) in FORM_PARENT_KEYS.iter().enumerate() {
+        let (f, r) = open_both(path, &format!("forms{i}")).await;
+        both(&f, &r, mode, "PRAGMA foreign_keys = ON", mismatches)
+            .await
+            .unwrap();
+        for (j, ty) in FORM_CHILD_TYPES.iter().enumerate() {
+            for (a, action) in FORM_ACTIONS.iter().enumerate() {
+                let (p, c) = (format!("p_{j}_{a}"), format!("c_{j}_{a}"));
+                let mode = format!("{mode}, key {key}, child {ty}, {action}");
+                let mut setup = vec![
+                    format!("CREATE TABLE {p}(k {key}"),
+                    format!(
+                        "CREATE TABLE {c}(id INTEGER PRIMARY KEY, x {ty} DEFAULT 99 \
+                         REFERENCES {p}(k) ON DELETE {action} ON UPDATE {action})"
+                    ),
+                ];
+                if (i + j + a) % 2 == 0 {
+                    setup.push(format!("CREATE INDEX i{c} ON {c}(x)"));
+                }
+                for value in FORM_KEYS {
+                    setup.push(format!("INSERT OR IGNORE INTO {p} VALUES ({value})"));
+                }
+                for (id, value) in FORM_CHILD_VALUES.iter().enumerate() {
+                    setup.push(format!("INSERT INTO {c} VALUES ({id}, {value})"));
+                }
+                for sql in &setup {
+                    // A key or child value that the column refuses is refused
+                    // by both.
+                    let _ = both(&f, &r, &mode, sql, mismatches).await;
+                }
+                let tables = [
+                    format!("SELECT quote(k) FROM {p} ORDER BY quote(k)"),
+                    format!("SELECT id, quote(x) FROM {c} ORDER BY id"),
+                ];
+                let mut statements = vec![format!("DELETE FROM {p} WHERE k IS NOT 99")];
+                for value in &FORM_KEYS[..4] {
+                    let row = format!("quote(k) = quote({value})");
+                    statements.push(format!("DELETE FROM {p} WHERE {row}"));
+                    statements.push(format!("UPDATE {p} SET k = 60 WHERE {row}"));
+                }
+                for sql in &statements {
+                    try_out(&f, &r, &mode, sql, &tables, mismatches, &mut verdicts).await;
+                }
+            }
+        }
+    }
+    assert!(
+        verdicts.refused >= 300 && verdicts.allowed >= 300,
+        "{mode}: stock's verdicts {verdicts:?}"
+    );
+    let differences = (
+        verdicts.refused_without_an_orphan,
+        verdicts.allowed_with_an_orphan,
+    );
+    assert_eq!(differences, (24, 2), "{mode}: {verdicts:?}");
+}
+
+/// A key and child column of one table; whether stock also re-keys a row that
+/// refers to itself under ON UPDATE CASCADE. It refuses where the two are
+/// stored as different classes, which fsqlite allows (bd-53ej0).
+const SELF_KEYS: [(&str, &str, bool); 6] = [
+    ("TEXT PRIMARY KEY", "INTEGER", false),
+    ("INTEGER PRIMARY KEY", "TEXT", true),
+    ("INTEGER PRIMARY KEY", "INTEGER", true),
+    ("INTEGER UNIQUE", "TEXT", false),
+    ("NUMERIC UNIQUE", "", false),
+    ("TEXT COLLATE NOCASE UNIQUE", "TEXT", true),
+];
+
+/// bd-c37cn: a row that refers to itself is no child that survives its own
+/// DELETE or re-keying; one that refers to another row is.
+async fn run_self_references(path: Option<&Path>, mode: &str, mismatches: &mut Vec<String>) {
+    let (f, r) = open_both(path, "self").await;
+    let mut verdicts = Verdicts::default();
+    for (i, &(key, ty, rekeys_itself)) in SELF_KEYS.iter().enumerate() {
+        for (a, action) in ACTIONS.iter().enumerate() {
+            let t = format!("s_{i}_{a}");
+            let mode = format!("{mode}, key {key}, child {ty}, {action}");
+            for sql in [
+                "PRAGMA foreign_keys = OFF".to_owned(),
+                format!(
+                    "CREATE TABLE {t}(k {key}, x {ty} REFERENCES {t}(k) \
+                     ON DELETE {action} ON UPDATE {action})"
+                ),
+                format!("INSERT INTO {t} VALUES ('7', '7'), ('8', NULL), ('9', '8')"),
+                "PRAGMA foreign_keys = ON".to_owned(),
+            ] {
+                let outcome = both(&f, &r, &mode, &sql, mismatches).await;
+                assert!(outcome.is_ok(), "{mode}: stock runs {sql}: {outcome:?}");
+            }
+            let rows = [format!("SELECT quote(k), quote(x) FROM {t} ORDER BY k")];
+            let mut statements = vec![
+                format!("DELETE FROM {t} WHERE k = 7"),
+                format!("DELETE FROM {t} WHERE k = 8"),
+                format!("DELETE FROM {t}"),
+                format!("UPDATE {t} SET k = 60, x = NULL WHERE k = 7"),
+                format!("UPDATE {t} SET k = 60, x = 8 WHERE k = 7"),
+                format!("UPDATE {t} SET k = 60, x = NULL WHERE k = 8"),
+            ];
+            if rekeys_itself || *action != "CASCADE" {
+                statements.push(format!("UPDATE {t} SET k = 60 WHERE k = 7"));
+            }
+            for sql in &statements {
+                try_out(&f, &r, &mode, sql, &rows, mismatches, &mut verdicts).await;
+            }
+        }
+    }
+    assert!(
+        verdicts.refused >= 24 && verdicts.allowed >= 72,
+        "{mode}: stock's verdicts {verdicts:?}"
+    );
+    let differences = (
+        verdicts.refused_without_an_orphan,
+        verdicts.allowed_with_an_orphan,
+    );
+    assert_eq!(differences, (0, 0), "{mode}: {verdicts:?}");
+}
+
+async fn run_mode(path: Option<&Path>, mode: &str, mismatches: &mut Vec<String>) {
+    let (f, r) = open_both(path, "keys").await;
     for sql in setup_statements() {
         let outcome = both(&f, &r, mode, &sql, mismatches).await;
         assert!(outcome.is_ok(), "{mode}: stock runs {sql}: {outcome:?}");
@@ -436,6 +692,29 @@ fn fk_parent_key_update_applies_affinity_and_checks_cascaded_children_in_a_file_
         let dir = tempfile::tempdir().unwrap();
         let mut mismatches = Vec::new();
         run_mode(Some(dir.path()), "file", &mut mismatches).await;
+        report(&mismatches);
+    });
+}
+
+/// bd-fkorp and bd-c37cn — in memory.
+#[test]
+fn a_parent_key_finds_its_children_in_every_form_in_memory_bd_fkorp() {
+    asupersync::test_utils::run_test(|| async {
+        let mut mismatches = Vec::new();
+        run_child_forms(None, "memory", &mut mismatches).await;
+        run_self_references(None, "memory", &mut mismatches).await;
+        report(&mismatches);
+    });
+}
+
+/// bd-fkorp and bd-c37cn — in a file.
+#[test]
+fn a_parent_key_finds_its_children_in_every_form_in_a_file_bd_fkorp() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mismatches = Vec::new();
+        run_child_forms(Some(dir.path()), "file", &mut mismatches).await;
+        run_self_references(Some(dir.path()), "file", &mut mismatches).await;
         report(&mismatches);
     });
 }

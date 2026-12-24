@@ -43,7 +43,7 @@ mod linux {
     use std::process::Command;
 
     use asupersync::runtime::{Runtime, RuntimeBuilder};
-    use fsqlite_core::connection::{Connection, MAX_TRIGGER_DEPTH, MAX_TRIGGER_PROGRAM_DEPTH};
+    use fsqlite_core::connection::{Connection, MAX_TRIGGER_DEPTH};
     use fsqlite_core::native_stack;
     use fsqlite_error::FrankenError;
     use fsqlite_types::value::SqliteValue;
@@ -280,16 +280,18 @@ mod linux {
         println!("  engine: a {DEPTH}-deep view chain answered");
     }
 
-    /// A trigger, 48 FK cascades and a trigger: aggregate depth 50, exactly
-    /// what the semantic cap admits, so a refusal here can only come from the
-    /// stack guard. A 32 MiB stack has room for it and must run it. On a
+    /// A trigger, 48 FK cascades and a trigger: aggregate depth 50, far below
+    /// the semantic cap, so a refusal here can only come from the stack guard.
+    /// Each table has a DELETE trigger, which keeps its cascade a statement
+    /// inside the statement (a cascade without triggers takes no stack).
+    /// A 32 MiB stack has room for it and must run it. On a
     /// smaller stack the guard may refuse it, with the typed error and a full
     /// rollback. A guard that cannot see the stack lets it run off the end of
     /// the stack instead, and the child dies. In this workspace's test
     /// profile a level costs about 186 KiB, so the chain needs about 9.3 MiB
     /// and a 2 MiB stack must refuse it.
     fn trigger_fk_chain_of_fifty(runtime: &Runtime, limit: usize) {
-        let links = MAX_TRIGGER_PROGRAM_DEPTH - 2;
+        let links = 48;
         let conn = open(runtime);
         execute(runtime, &conn, "PRAGMA foreign_keys = ON;");
         execute(runtime, &conn, "CREATE TABLE trigger_log (entry INTEGER);");
@@ -302,6 +304,14 @@ mod linux {
                     "CREATE TABLE f{link} (id INTEGER PRIMARY KEY, \
                      parent INTEGER REFERENCES f{}(id) ON DELETE CASCADE);",
                     link - 1
+                ),
+            );
+            execute(
+                runtime,
+                &conn,
+                &format!(
+                    "CREATE TRIGGER keep{link} AFTER DELETE ON f{link} WHEN OLD.id = 0 \
+                     BEGIN INSERT INTO trigger_log VALUES (0); END;"
                 ),
             );
         }

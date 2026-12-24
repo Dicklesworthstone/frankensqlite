@@ -137,13 +137,14 @@ use fsqlite_error::{
 };
 #[cfg(feature = "ext-fts5")]
 use fsqlite_ext_fts5::{
-    FTS5_AVERAGES_ROWID, FTS5_STRUCTURE_ROWID, Fts5AuxiliaryQuery, Fts5AveragesRecord, Fts5DataRowid, Fts5DeletedDoc,
-    Fts5DocsizeRow, Fts5Expr, Fts5HighlightFunc, Fts5IdxRow, Fts5MergeScheduler, Fts5OnDiskReader,
+    FTS5_AVERAGES_ROWID, FTS5_STRUCTURE_ROWID, Fts5AuxiliaryQuery, Fts5AveragesRecord,
+    Fts5ConfigMetadata, Fts5ConfigRecord, Fts5DataRowid, Fts5DeletedDoc, Fts5DocsizeRow, Fts5Expr,
+    Fts5HighlightFunc, Fts5IdxRow, Fts5IncrementalInsertFlush, Fts5MergeScheduler, Fts5OnDiskReader,
     Fts5ScoreSnapshot, Fts5ShadowRows, Fts5SnippetFunc, Fts5StructureLevel,
     Fts5StructureRecord,
     Fts5StructureSegment, Fts5Table, Fts5TombstonePage, Fts5VocabTable, Fts5VocabType, build_expr,
     build_fts5vocab_rows, collect_merged_term_groups_for_detail, decode_docsize_blob,
-    encode_contentless_delete_all_flush, encode_incremental_delete_flush,
+    digest_live_postings, encode_contentless_delete_all_flush, encode_incremental_delete_flush,
     encode_merged_segment_for_detail,
     fts5vocab_module_factory, main_index_term_groups, parse_fts5_query, resolve_tombstone_target_segment,
 };
@@ -902,15 +903,19 @@ fn default_parallel_workers() -> usize {
 /// Maximum aggregate depth of active trigger and FK-action programs.
 ///
 /// SQLite charges trigger bodies and recursive foreign-key actions against one
-/// `SQLITE_MAX_TRIGGER_DEPTH` budget. FrankenSQLite's native Rust trigger
-/// recursion has the smaller [`MAX_TRIGGER_DEPTH`] cap above, but the two
-/// program kinds must still share this semantic admission budget.
+/// `SQLITE_MAX_TRIGGER_DEPTH` budget, and so does this cap, at SQLite's value.
+/// FrankenSQLite's native Rust trigger recursion has the smaller
+/// [`MAX_TRIGGER_DEPTH`] cap above.
 ///
-/// Like [`MAX_TRIGGER_DEPTH`] this is a semantic cap, not a byte budget: 50
-/// levels at this workspace's measured ~186 KiB/level already implies ~9.3 MiB
-/// of native stack, which is why the boundary tests spawn a 64 MiB thread.
-/// Stack safety comes from [`ensure_native_stack_headroom`] instead.
-pub const MAX_TRIGGER_PROGRAM_DEPTH: usize = 50;
+/// Like [`MAX_TRIGGER_DEPTH`] this is a semantic cap, not a byte budget. A
+/// chain of `ON DELETE CASCADE` rows takes no native stack
+/// ([`Connection::run_fk_delete_actions`]); for the programs that do, stack
+/// safety comes from [`ensure_native_stack_headroom`].
+pub const MAX_TRIGGER_PROGRAM_DEPTH: usize = 1000;
+
+/// How many trigger and FK-action programs may nest on the native stack of a
+/// thread whose stack cannot be measured (wasm32).
+const MAX_UNMEASURED_NATIVE_PROGRAMS: usize = 50;
 
 /// Maximum number of views one statement may expand inside each other
 /// (bd-5haia, bd-lpsil).
@@ -1035,19 +1040,24 @@ impl Drop for ViewColumnNameInference {
 /// makes the check self-calibrating across optimization levels — the same code
 /// prices a level at ~186 KiB in this workspace and at ~4 MiB at opt-level 0.
 ///
-/// `depth` must be the connection's *aggregate* recursive-program depth
-/// ([`Connection::active_recursive_program_depth`]): trigger frames and FK
-/// cascades descend on one native stack and are charged against one budget.
+/// `depth` must be how many of the connection's recursive programs, trigger
+/// frames and FK cascades together, are on the native stack
+/// ([`Connection::native_program_depth`]).
 ///
 /// This can only ever turn an abort into a typed error. Where the remaining
-/// stack is unknown, or where the baseline says nothing about this frame, the
-/// frame caps stand alone exactly as they do today. It cannot help when a
+/// stack is unknown, [`MAX_UNMEASURED_NATIVE_PROGRAMS`] bounds the depth, and
+/// where the baseline says nothing about this frame, the frame caps stand
+/// alone. It cannot help when a
 /// *single* level is larger than the whole stack — nothing at an admission
 /// point can — but at every measured frame size the engine has seen, the
 /// refusal lands with room to unwind.
 fn ensure_native_stack_headroom(depth: usize) -> Result<()> {
     let Some(remaining) = remaining_native_stack() else {
-        return Ok(());
+        return if depth < MAX_UNMEASURED_NATIVE_PROGRAMS {
+            Ok(())
+        } else {
+            Err(FrankenError::TriggerRecursionDepthExceeded)
+        };
     };
     if depth == 0 {
         TRIGGER_STACK_BASELINE.with(|cell| cell.set(Some((depth, remaining))));
@@ -1610,7 +1620,7 @@ fn trigger_program_depth_limit() -> usize {
 /// bd-wymdl.2: sets BOTH the local trigger cap and the aggregate trigger/FK
 /// recursive-program cap coherently. The aggregate cap becomes
 /// `max(limit, MAX_TRIGGER_PROGRAM_DEPTH)` so raising the local cap for a
-/// depth sweep cannot be silently truncated at 50, while lowering the local
+/// depth sweep cannot be silently truncated at that cap, while lowering the local
 /// cap never shrinks the aggregate semantic budget. Prefer
 /// [`TriggerDepthLimitOverrideGuard`], which restores both on `Drop`.
 #[cfg(test)]
@@ -1633,6 +1643,16 @@ struct TriggerDepthLimitOverrideGuard {
 
 #[cfg(test)]
 impl TriggerDepthLimitOverrideGuard {
+    /// Only the aggregate cap, for tests that build one table per level.
+    fn for_programs(limit: usize) -> Self {
+        let guard = Self {
+            previous_local: TRIGGER_DEPTH_LIMIT_OVERRIDE.with(std::cell::Cell::get),
+            previous_program: TRIGGER_PROGRAM_DEPTH_LIMIT_OVERRIDE.with(std::cell::Cell::get),
+        };
+        TRIGGER_PROGRAM_DEPTH_LIMIT_OVERRIDE.with(|cell| cell.set(Some(limit)));
+        guard
+    }
+
     fn new(limit: usize) -> Self {
         let previous_local = TRIGGER_DEPTH_LIMIT_OVERRIDE.with(std::cell::Cell::get);
         let previous_program = TRIGGER_PROGRAM_DEPTH_LIMIT_OVERRIDE.with(std::cell::Cell::get);
@@ -15188,9 +15208,24 @@ enum CreateTableRun {
 /// true when omitted); a false value means the update is a no-op.
 type UpsertUpdatePlan = (Option<i64>, Vec<SqliteValue>, Vec<SqliteValue>, bool);
 
-/// A foreign key bound to the referenced parent's declared columns. Its
-/// comparison must be identical when looking for children and when acting
-/// on them, even after the parent row has already been changed.
+/// Which child rows a search for a parent key's children finds. Stock has two
+/// rules. They differ when the child column does not store a value as the key
+/// is stored: TEXT '07' refers to the INTEGER key 7, whose text is '7'.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FkChildren {
+    /// The rows that refer to the key, compared under both columns' types like
+    /// any two columns (`fkScanChildren`). Each needs a parent when the
+    /// statement ends.
+    Referring,
+    /// The rows that the key's action changes, compared under the child
+    /// column's type alone, unless the key is the rowid (`fkActionTrigger`,
+    /// whose `OLD.key` has no type otherwise).
+    ActedOn,
+}
+
+/// A foreign key bound to the referenced parent's declared columns, for
+/// finding a parent key's children and acting on them, even after the parent
+/// row has already been changed.
 struct InboundForeignKey {
     child_table: String,
     /// The key's position in the child table's `foreign_keys`.
@@ -15200,7 +15235,12 @@ struct InboundForeignKey {
     parent_columns: Vec<usize>,
     parent_collations: Vec<Option<String>>,
     parent_affinities: Vec<TypeAffinity>,
-    predicate: String,
+    /// Whether the parent key is the parent table's rowid.
+    parent_key_is_rowid: bool,
+    /// The child columns as a search compares them: in the parent key's
+    /// collation.
+    child_terms: Vec<String>,
+    child_affinities: Vec<TypeAffinity>,
     /// Whether a key column has another affinity in the child than in the
     /// parent. Only then can a parent key copied into the child (ON UPDATE
     /// CASCADE) be stored as a value that no longer finds the parent: TEXT
@@ -15248,20 +15288,82 @@ impl InboundForeignKey {
             })
     }
 
+    /// The affinity that column `slot` of a parent key, whose value there is
+    /// `value`, needs in a search for `children`; `None` when the child
+    /// column's own affinity gives the same comparison. A CAST to the
+    /// affinity returned leaves `value` as it is.
+    fn key_affinity(
+        &self,
+        slot: usize,
+        value: &SqliteValue,
+        children: FkChildren,
+    ) -> Option<TypeAffinity> {
+        if children == FkChildren::ActedOn && !self.parent_key_is_rowid {
+            return None;
+        }
+        let numeric =
+            |affinity: TypeAffinity| !matches!(affinity, TypeAffinity::Text | TypeAffinity::Blob);
+        let (parent, child) = (self.parent_affinities[slot], self.child_affinities[slot]);
+        match value {
+            SqliteValue::Integer(_) | SqliteValue::Float(_)
+                if numeric(parent) && !numeric(child) =>
+            {
+                Some(TypeAffinity::Numeric)
+            }
+            SqliteValue::Text(_)
+                if parent == TypeAffinity::Text && child == TypeAffinity::Blob =>
+            {
+                Some(TypeAffinity::Text)
+            }
+            _ => None,
+        }
+    }
+
+    /// The `WHERE` condition that finds `children` of `key`, bound as `?1..`.
+    fn child_search(&self, key: &[SqliteValue], children: FkChildren) -> String {
+        let terms: Vec<String> = self
+            .child_terms
+            .iter()
+            .zip(key)
+            .enumerate()
+            .map(|(slot, (term, value))| {
+                let param = slot + 1;
+                match self.key_affinity(slot, value, children) {
+                    Some(TypeAffinity::Text) => format!("{term} = CAST(?{param} AS TEXT)"),
+                    Some(_) => format!("{term} = CAST(?{param} AS NUMERIC)"),
+                    None => format!("{term} = ?{param}"),
+                }
+            })
+            .collect();
+        terms.join(" AND ")
+    }
+
+    /// Whether a search for `children` of `key` finds the child row `row`.
     fn matches(
         &self,
         row: &[SqliteValue],
-        indices: &[usize],
         key: &[SqliteValue],
+        children: FkChildren,
         registry: &Mutex<CollationRegistry>,
     ) -> bool {
-        indices
+        self.fk
+            .child_columns
             .iter()
             .zip(key)
             .zip(&self.parent_collations)
-            .all(|((&i, value), coll)| {
-                row.get(i).is_some_and(|other| {
-                    cmp_sqlite_values_collated(other, value, coll.as_deref(), registry).is_eq()
+            .enumerate()
+            .all(|(slot, ((&column, value), coll))| {
+                let own = self.child_affinities[slot];
+                let compared = self.key_affinity(slot, value, children).unwrap_or(own);
+                row.get(column).is_some_and(|child| {
+                    let stored = coerce_child_fk_value_cow(child, own);
+                    cmp_sqlite_values_collated(
+                        &coerce_child_fk_value_cow(&stored, compared),
+                        &coerce_child_fk_value_cow(value, compared),
+                        coll.as_deref(),
+                        registry,
+                    )
+                    .is_eq()
                 })
             })
     }
@@ -15297,6 +15399,20 @@ enum FkDeleteAction {
     },
 }
 
+/// What is left to do of a deleted row's foreign-key actions
+/// ([`Connection::run_fk_delete_actions`]).
+enum FkDeleteStep {
+    /// An action, as the program `depth` levels below the delete.
+    Action { action: FkDeleteAction, depth: usize },
+    /// The rows the cascade at `depth` has yet to delete, each by running
+    /// `delete` with the row's key.
+    Rows {
+        delete: Box<Statement>,
+        keys: std::vec::IntoIter<Vec<SqliteValue>>,
+        depth: usize,
+    },
+}
+
 /// Describes the action to take when a FK-referenced parent row is updated.
 #[allow(dead_code)]
 enum FkUpdateAction {
@@ -15307,10 +15423,11 @@ enum FkUpdateAction {
         predicate: String,
         old_parent_values: Vec<SqliteValue>,
         new_parent_values: Vec<SqliteValue>,
-        /// The key's index in the child table's foreign keys when the copied
-        /// key can be stored as a value that no longer finds its parent; the
-        /// re-keyed children are then checked as an ordinary child UPDATE.
-        recheck_fk_index: Option<usize>,
+        /// The key's index in the child table's foreign keys, and the search
+        /// for the new key's children, when the copied key can be stored as a
+        /// value that no longer finds its parent; the re-keyed children are
+        /// then checked as an ordinary child UPDATE.
+        recheck: Option<(usize, String)>,
     },
     SetNull {
         child_table: String,
@@ -16194,12 +16311,19 @@ fn prepared_source_is_collated(table: &TableSchema, source: PreparedMemValueSour
 }
 
 /// How SQLite compares two joined columns, for a prepared path that matches
-/// them by value. `None` if the comparison takes a collation.
+/// them by value. `None` if the comparison takes a collation, or if a computed
+/// column without affinity may take TEXT.
 fn prepared_join_key_mode(
     left: (&TableSchema, PreparedMemValueSource),
     right: (&TableSchema, PreparedMemValueSource),
 ) -> Option<HashJoinKeyMode> {
-    if prepared_source_is_collated(left.0, left.1) || prepared_source_is_collated(right.0, right.1)
+    let has_affinity = |(table, source): (&TableSchema, PreparedMemValueSource)| {
+        prepared_source_column(table, source).is_none_or(ColumnInfo::has_affinity)
+    };
+    if prepared_source_is_collated(left.0, left.1)
+        || prepared_source_is_collated(right.0, right.1)
+        || !has_affinity(left)
+        || !has_affinity(right)
     {
         return None;
     }
@@ -16739,7 +16863,7 @@ struct SavepointEntry {
     /// Pending FK obligations belong to the saved row image. Keep the full
     /// queue: a successful FK recheck can drain it before a retriable pager
     /// COMMIT failure, so its length alone cannot restore the earlier state.
-    deferred_fk_checks: Vec<(String, Vec<SqliteValue>)>,
+    deferred_fk_checks: Vec<UnmatchedFkKey>,
     /// Concurrent savepoint state (MVCC mode only).
     concurrent_snapshot: Option<ConcurrentSavepoint>,
     /// bd-gh-147 (GH #147): the shared rowid allocator's per-session state at
@@ -19309,6 +19433,12 @@ pub struct Connection {
     /// Depth counter for FK cascade operations, charged against the shared
     /// trigger/FK recursive-program budget independently of FK enforcement.
     fk_cascade_depth: Cell<usize>,
+    /// How many of `fk_cascade_depth` are levels of a cascade that runs in a
+    /// loop and take no native stack.
+    looped_fk_cascades: Cell<usize>,
+    /// Set while such a loop deletes one row: the row's statement leaves its
+    /// FK actions here instead of running them.
+    handed_over_fk_actions: RefCell<Option<Vec<FkDeleteAction>>>,
     /// Ordinary FK checks are suppressed only for generated FK actions.
     /// User trigger programs temporarily restore enforcement while the
     /// enclosing action remains charged against the recursion budget.
@@ -19330,10 +19460,9 @@ pub struct Connection {
     /// aggregate recursive-program budget instead of resetting it to zero.
     /// Always zero outside an active delegation (restored by RAII guard).
     inherited_recursive_program_depth: Cell<usize>,
-    /// Pending `DEFERRABLE INITIALLY DEFERRED` parent-existence checks recorded
-    /// during an explicit transaction, rechecked at COMMIT (bd-do0d6). Each
-    /// entry is `(child_table_name, row_values_in_storage_order)`.
-    deferred_fk_checks: RefCell<Vec<(String, Vec<SqliteValue>)>>,
+    /// The keys an explicit transaction left without a parent under a deferred
+    /// constraint, rechecked at COMMIT (bd-do0d6).
+    deferred_fk_checks: RefCell<Vec<UnmatchedFkKey>>,
     /// When `true`, deferred FK checks are forced to run immediately (used while
     /// rechecking the deferred set at COMMIT so the recheck actually errors).
     fk_force_immediate_check: Cell<bool>,
@@ -19352,8 +19481,13 @@ pub struct Connection {
     /// observe the statement's final image.
     statement_fk_validation_depth: Cell<usize>,
     /// Child tables requiring final-image FK validation for the active logical
-    /// statement.
-    statement_fk_validation_tables: RefCell<Vec<String>>,
+    /// statement, each with whether it is a TEMP table.
+    statement_fk_validation_tables: RefCell<Vec<(String, bool)>>,
+    /// Whether the DML statement being run writes to a TEMP table. A foreign
+    /// key joins tables of one database only, so this decides which `t` a
+    /// foreign key means while TEMP and MAIN both have one. `None` while no
+    /// TEMP table exists: a bare name is then unambiguous.
+    fk_database_is_temp: Cell<Option<bool>>,
     /// bd-dk9ra (#111): rows queued for statement-suffix FK revalidation.
     /// Row-scoped so a single-row INSERT revalidates one row, not the whole
     /// child table (the former `SELECT *` rescan was O(rows) per statement).
@@ -20079,6 +20213,9 @@ impl Drop for StatementExecDepthGuard<'_> {
     fn drop(&mut self) {
         let depth = self.conn.statement_exec_depth.get();
         self.conn.statement_exec_depth.set(depth.saturating_sub(1));
+        if depth <= 1 {
+            forget_in_list_sets();
+        }
     }
 }
 
@@ -20492,6 +20629,51 @@ impl Drop for FkCascadeDepthGuard<'_> {
     }
 }
 
+/// Charges `levels` levels of a cascade that runs in a loop
+/// ([`Connection::run_fk_delete_actions`]) for as long as it lives.
+struct LoopedFkCascades<'a> {
+    conn: &'a Connection,
+    levels: usize,
+}
+
+impl<'a> LoopedFkCascades<'a> {
+    fn enter(conn: &'a Connection, levels: usize) -> Self {
+        for depth in [&conn.fk_cascade_depth, &conn.looped_fk_cascades] {
+            depth.set(depth.get().saturating_add(levels));
+        }
+        Self { conn, levels }
+    }
+}
+
+impl Drop for LoopedFkCascades<'_> {
+    fn drop(&mut self) {
+        for depth in [&self.conn.fk_cascade_depth, &self.conn.looped_fk_cascades] {
+            depth.set(depth.get().saturating_sub(self.levels));
+        }
+    }
+}
+
+/// Collects the FK actions of the row one statement deletes, for the loop that
+/// runs it ([`Connection::run_fk_delete_actions`]).
+struct FkActionHandover<'a>(&'a RefCell<Option<Vec<FkDeleteAction>>>);
+
+impl<'a> FkActionHandover<'a> {
+    fn open(slot: &'a RefCell<Option<Vec<FkDeleteAction>>>) -> Self {
+        *slot.borrow_mut() = Some(Vec::new());
+        Self(slot)
+    }
+
+    fn take(self) -> Vec<FkDeleteAction> {
+        self.0.borrow_mut().take().unwrap_or_default()
+    }
+}
+
+impl Drop for FkActionHandover<'_> {
+    fn drop(&mut self) {
+        *self.0.borrow_mut() = None;
+    }
+}
+
 /// RAII seed for a child connection's inherited recursive-program depth
 /// (bd-wymdl.3).
 ///
@@ -20543,10 +20725,46 @@ impl Drop for StatementFkValidationDepthGuard<'_> {
     }
 }
 
-/// A child row queued for statement-suffix FK revalidation: table, row image,
-/// and the child-side foreign keys to check (`None` = all of them; an UPDATE
-/// names only the keys whose child columns it assigns).
-type StatementFkRow = (String, Vec<SqliteValue>, Option<Vec<usize>>);
+/// A child row queued for statement-suffix FK revalidation: table, whether it
+/// is a TEMP table, row image, and the child-side foreign keys to check
+/// (`None` = all of them; an UPDATE names only the keys whose child columns it
+/// assigns).
+type StatementFkRow = (String, bool, Vec<SqliteValue>, Option<Vec<usize>>);
+
+/// Holds [`Connection::fk_database_is_temp`] at one statement's or one queued
+/// check's database, and restores the enclosing statement's.
+struct FkDatabaseGuard<'a> {
+    cell: &'a Cell<Option<bool>>,
+    previous: Option<bool>,
+}
+
+impl<'a> FkDatabaseGuard<'a> {
+    fn new(cell: &'a Cell<Option<bool>>, database_is_temp: Option<bool>) -> Self {
+        Self {
+            cell,
+            previous: cell.replace(database_is_temp),
+        }
+    }
+}
+
+impl Drop for FkDatabaseGuard<'_> {
+    fn drop(&mut self) {
+        self.cell.set(self.previous);
+    }
+}
+
+/// A foreign key value a child row was given while no parent had it. The key
+/// is kept, not the row: by the time it is judged, the row may have been
+/// repaired, moved to another primary key, replaced or deleted (bd-fkdef).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UnmatchedFkKey {
+    child_table: String,
+    child_is_temp: bool,
+    /// The key's position in the child table's `foreign_keys`.
+    fk_index: usize,
+    /// The values as the child stores them, none of them NULL.
+    values: Vec<SqliteValueHashable>,
+}
 
 /// bd-zokoo: a parent key that a statement deleted or re-keyed while rows of
 /// `child_table` pointed at it through its NO ACTION foreign key `fk_index`.
@@ -20554,9 +20772,12 @@ type StatementFkRow = (String, Vec<SqliteValue>, Option<Vec<usize>>);
 /// outermost statement every child row that `predicate` (the key's child
 /// columns compared with `parent_values` as `?1..`, in the parent's
 /// collations) still selects must find a parent again; rows the statement
-/// deleted or re-pointed, or a parent row it put back, satisfy it.
+/// deleted or re-pointed, or a parent row it put back, satisfy it. A key with
+/// an action is queued too when the action passes over some of its children
+/// ([`FkChildren`]).
 struct StatementFkParentKey {
     child_table: String,
+    child_is_temp: bool,
     fk_index: usize,
     predicate: String,
     parent_values: Vec<SqliteValue>,
@@ -20565,10 +20786,10 @@ struct StatementFkParentKey {
 /// Owns only the table/deferred-obligation suffixes appended by one outer
 /// logical-statement FK validation scope.
 struct StatementFkValidationSuffixGuard<'a> {
-    tables: &'a RefCell<Vec<String>>,
+    tables: &'a RefCell<Vec<(String, bool)>>,
     rows: &'a RefCell<Vec<StatementFkRow>>,
     parent_keys: &'a RefCell<Vec<StatementFkParentKey>>,
-    deferred: &'a RefCell<Vec<(String, Vec<SqliteValue>)>>,
+    deferred: &'a RefCell<Vec<UnmatchedFkKey>>,
     set_default_changes: &'a Cell<usize>,
     table_start: usize,
     row_start: usize,
@@ -20580,10 +20801,10 @@ struct StatementFkValidationSuffixGuard<'a> {
 
 impl<'a> StatementFkValidationSuffixGuard<'a> {
     fn new(
-        tables: &'a RefCell<Vec<String>>,
+        tables: &'a RefCell<Vec<(String, bool)>>,
         rows: &'a RefCell<Vec<StatementFkRow>>,
         parent_keys: &'a RefCell<Vec<StatementFkParentKey>>,
-        deferred: &'a RefCell<Vec<(String, Vec<SqliteValue>)>>,
+        deferred: &'a RefCell<Vec<UnmatchedFkKey>>,
         set_default_changes: &'a Cell<usize>,
     ) -> Self {
         let table_start = tables.borrow().len();
@@ -20641,14 +20862,14 @@ impl Drop for StatementFkValidationSuffixGuard<'_> {
 /// Restores deferred FK obligations unless a commit-time recheck discharges
 /// every one of them.
 struct DeferredFkChecksRestoreGuard<'a> {
-    destination: &'a RefCell<Vec<(String, Vec<SqliteValue>)>>,
-    pending: Option<Vec<(String, Vec<SqliteValue>)>>,
+    destination: &'a RefCell<Vec<UnmatchedFkKey>>,
+    pending: Option<Vec<UnmatchedFkKey>>,
 }
 
 impl<'a> DeferredFkChecksRestoreGuard<'a> {
     fn new(
-        destination: &'a RefCell<Vec<(String, Vec<SqliteValue>)>>,
-        pending: Vec<(String, Vec<SqliteValue>)>,
+        destination: &'a RefCell<Vec<UnmatchedFkKey>>,
+        pending: Vec<UnmatchedFkKey>,
     ) -> Self {
         Self {
             destination,
@@ -20656,7 +20877,7 @@ impl<'a> DeferredFkChecksRestoreGuard<'a> {
         }
     }
 
-    fn pending(&self) -> &[(String, Vec<SqliteValue>)] {
+    fn pending(&self) -> &[UnmatchedFkKey] {
         self.pending.as_deref().unwrap_or_default()
     }
 
@@ -21871,6 +22092,8 @@ impl Connection {
             pending_adopted_header_encoding: Cell::new(None),
             change_counter: RefCell::new(0),
             fk_cascade_depth: Cell::new(0),
+            looped_fk_cascades: Cell::new(0),
+            handed_over_fk_actions: RefCell::new(None),
             fk_action_checks_suppressed: Cell::new(false),
             suppress_inner_batched_insert_fk_check: Cell::new(false),
             suppress_morsel_insert_dispatch: Cell::new(false),
@@ -21882,6 +22105,7 @@ impl Connection {
             temp_max_page_count: Cell::new(fsqlite_types::limits::MAX_PAGE_COUNT),
             statement_fk_validation_depth: Cell::new(0),
             statement_fk_validation_tables: RefCell::new(Vec::new()),
+            fk_database_is_temp: Cell::new(None),
             statement_fk_validation_rows: RefCell::new(Vec::new()),
             statement_fk_parent_keys: RefCell::new(Vec::new()),
             drop_table_implicit_delete: RefCell::new(None),
@@ -23174,6 +23398,8 @@ impl Connection {
             pending_adopted_header_encoding: Cell::new(None),
             change_counter: RefCell::new(0),
             fk_cascade_depth: Cell::new(0),
+            looped_fk_cascades: Cell::new(0),
+            handed_over_fk_actions: RefCell::new(None),
             fk_action_checks_suppressed: Cell::new(false),
             suppress_inner_batched_insert_fk_check: Cell::new(false),
             suppress_morsel_insert_dispatch: Cell::new(false),
@@ -23185,6 +23411,7 @@ impl Connection {
             temp_max_page_count: Cell::new(fsqlite_types::limits::MAX_PAGE_COUNT),
             statement_fk_validation_depth: Cell::new(0),
             statement_fk_validation_tables: RefCell::new(Vec::new()),
+            fk_database_is_temp: Cell::new(None),
             statement_fk_validation_rows: RefCell::new(Vec::new()),
             statement_fk_parent_keys: RefCell::new(Vec::new()),
             drop_table_implicit_delete: RefCell::new(None),
@@ -25112,7 +25339,7 @@ impl Connection {
         }
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
-                declared_json_keys: table_row_declared_blob_columns(&column_affinities),
+                declared_json_keys: table_row_declared_blob_columns(table),
                 json_value_type_columns: Vec::new(),
                 column_collations,
                 column_affinities,
@@ -25774,7 +26001,7 @@ impl Connection {
             column_affinities.push(TypeAffinity::Integer);
         }
         let _guard = JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
-            declared_json_keys: table_row_declared_blob_columns(&column_affinities),
+            declared_json_keys: table_row_declared_blob_columns(table),
             json_value_type_columns: Vec::new(),
             column_collations,
             column_affinities,
@@ -28003,8 +28230,9 @@ impl Connection {
         // trigger/FK recursive-program budget as the delegating connection.
         let _budget_seed = InheritedRecursiveProgramDepthGuard::seed(
             &conn.inherited_recursive_program_depth,
-            self.active_recursive_program_depth(),
+            self.native_program_depth(),
         );
+        conn.inherit_connection_flags(self);
         f(conn.as_ref())
     }
 
@@ -28023,8 +28251,9 @@ impl Connection {
         // dropped at an await point (cancellation).
         let _budget_seed = InheritedRecursiveProgramDepthGuard::seed(
             &conn.inherited_recursive_program_depth,
-            self.active_recursive_program_depth(),
+            self.native_program_depth(),
         );
+        conn.inherit_connection_flags(self);
         let prior_steps = conn.trigger_step_changes.get();
         let result = f(conn.as_ref()).await;
         // The caller accounts for the outer write via last_changes. Completed
@@ -28226,16 +28455,7 @@ impl Connection {
         &self,
         select: &SelectStatement,
     ) -> Option<SelectStatement> {
-        let attached_order: Vec<String> = {
-            let registry = self.attached_schemas.borrow();
-            registry
-                .all_schemas()
-                .into_iter()
-                .filter(|schema| !is_builtin_schema(schema))
-                .map(str::to_owned)
-                .collect()
-        };
-        if attached_order.is_empty() {
+        if self.attached_schemas.borrow().count() == 0 {
             return None;
         }
         let mut candidates: Vec<String> = Vec::new();
@@ -28262,23 +28482,8 @@ impl Connection {
             if resolved.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
                 continue;
             }
-            // main/temp shadow an attached table for an unqualified reference.
-            if self.schema_index_of(name).is_some() || self.view_index_of(name).is_some() {
-                continue;
-            }
-            for schema in &attached_order {
-                // A probe failure (e.g. a not-yet-materialized child) just means
-                // "not resolvable here" — never fail an unrelated SELECT over it.
-                let found = self
-                    .with_attached_connection(schema, |conn| {
-                        Ok(conn.schema_index_of(name).is_some()
-                            || conn.view_index_of(name).is_some())
-                    })
-                    .unwrap_or(false);
-                if found {
-                    resolved.push((name.clone(), schema.clone()));
-                    break;
-                }
+            if let Some(schema) = self.attached_owner_of_bare_table(name) {
+                resolved.push((name.clone(), schema));
             }
         }
         if resolved.is_empty() {
@@ -28290,6 +28495,108 @@ impl Connection {
             qualify_bare_from_table_names(core, &resolved);
         }
         Some(rewritten)
+    }
+
+    /// The attached database a bare name means, when `holds` finds the object
+    /// in neither TEMP nor MAIN: the first that holds it, in attach order.
+    fn attached_owner_where(
+        &self,
+        holds: impl Fn(&Self, PragmaSchemaScope) -> bool,
+    ) -> Option<String> {
+        if holds(self, PragmaSchemaScope::Unqualified) {
+            return None;
+        }
+        self.attached_database_names().into_iter().find(|schema| {
+            // A probe failure (e.g. a not-yet-materialized child) just means
+            // "not resolvable here": never fail an unrelated statement over it.
+            self.with_attached_connection(schema, |conn| {
+                Ok(holds(conn, PragmaSchemaScope::Main))
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    fn attached_owner_of_bare_table(&self, name: &str) -> Option<String> {
+        self.attached_owner_where(|conn, scope| {
+            conn.table_exists_for_scope(name, scope)
+                || conn.view_index_for_scope(name, scope).is_some()
+        })
+    }
+
+    /// bd-attdm: name the attached database of a bare INSERT, UPDATE, DELETE,
+    /// ALTER TABLE or DROP target that only an attached database holds, as
+    /// [`Self::qualify_unqualified_attached_from_tables`] does for a SELECT's
+    /// FROM. Without it `INSERT INTO t` failed with "no such table: t" where
+    /// `SELECT * FROM t` read `aux.t`.
+    ///
+    /// The database's own connection runs such a write, so the other bare names
+    /// of that statement that only an attached database holds are named too. A
+    /// write to a TEMP or MAIN table is left as it is.
+    fn qualify_bare_attached_target(&self, statement: &Statement) -> Option<Statement> {
+        let has_target = matches!(
+            statement,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::AlterTable(_)
+                | Statement::Drop(_)
+        );
+        if !has_target || self.attached_schemas.borrow().count() == 0 {
+            return None;
+        }
+        let mut qualified = statement.clone();
+        let target = match &mut qualified {
+            Statement::Insert(insert) => &mut insert.table,
+            Statement::Update(update) => &mut update.table.name,
+            Statement::Delete(delete) => &mut delete.table.name,
+            Statement::AlterTable(alter) => &mut alter.table,
+            Statement::Drop(drop_stmt) => &mut drop_stmt.name,
+            _ => return None,
+        };
+        let mut changed = false;
+        match target.schema.as_deref() {
+            Some(schema) if is_builtin_schema(schema) => return None,
+            Some(_) => {}
+            None => {
+                let name = target.name.as_str();
+                let object = match statement {
+                    Statement::Drop(drop_stmt) => drop_stmt.object_type,
+                    _ => DropObjectType::Table,
+                };
+                let owner = match object {
+                    DropObjectType::Table | DropObjectType::View => {
+                        self.attached_owner_of_bare_table(name)
+                    }
+                    DropObjectType::Index => self.attached_owner_where(|conn, scope| {
+                        conn.index_exists_for_scope(name, scope)
+                    }),
+                    DropObjectType::Trigger => self.attached_owner_where(|conn, scope| {
+                        conn.trigger_index_for_scope(name, scope).is_some()
+                    }),
+                };
+                target.schema = Some(owner?);
+                changed = true;
+            }
+        }
+        // The names that are no CTE of the statement are the ones the trigger
+        // binder gives a database.
+        let mut bound = qualified.clone();
+        qualify_persistent_trigger_statement(&mut bound);
+        let mut names_table = Vec::new();
+        visit_dml_qualified_names_mut(&mut bound, &mut |name| {
+            names_table.push(name.schema.is_some());
+        });
+        let mut names_table = names_table.into_iter();
+        visit_dml_qualified_names_mut(&mut qualified, &mut |name| {
+            if names_table.next() == Some(true)
+                && name.schema.is_none()
+                && let Some(owner) = self.attached_owner_of_bare_table(&name.name)
+            {
+                name.schema = Some(owner);
+                changed = true;
+            }
+        });
+        changed.then_some(qualified)
     }
 
     async fn maybe_execute_attached_select(
@@ -28366,6 +28673,12 @@ impl Connection {
         Err(FrankenError::Internal(format!(
             "no such database: {schema}"
         )))
+    }
+
+    /// Whether a DROP ... IF EXISTS names a database that is not attached. IF
+    /// EXISTS covers the database too, so the statement does nothing.
+    fn drops_from_no_database(&self, drop_stmt: &fsqlite_ast::DropStatement) -> bool {
+        drop_stmt.if_exists && self.attached_target_schema(&drop_stmt.name).is_err()
     }
 
     /// Resolve a PRAGMA database qualifier with SQLite's public error class.
@@ -29386,6 +29699,9 @@ impl Connection {
                     Ok(Some(rows))
                 }
                 Statement::Drop(drop_stmt) => {
+                    if self.drops_from_no_database(drop_stmt) {
+                        return Ok(Some(Vec::new()));
+                    }
                     let Some(target_schema) = self.attached_target_schema(&drop_stmt.name)? else {
                         return Ok(None);
                     };
@@ -30965,6 +31281,7 @@ impl Connection {
         &self,
         src: &JoinTableSource,
         plan: &LiveVtabScanPlan,
+        #[cfg(feature = "ext-fts5")] keep: Option<&[bool]>,
         #[cfg(feature = "ext-fts5")] select: &SelectStatement,
         #[cfg(feature = "ext-fts5")] missing: &mut Option<Arc<Fts5MissingContent>>,
     ) -> Result<Vec<Vec<SqliteValue>>> {
@@ -31019,9 +31336,38 @@ impl Connection {
                     }
                     Some(Fts5ContentSource::sparse(&src.table_name, num_cols, &stored))
                 };
+                // With neither content nor sizes nothing lists the rows.
+                if plan.idx_num == 0 && content.is_none() {
+                    let instances = self.vtab_instances.borrow();
+                    let config = instances
+                        .get(&key)
+                        .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+                        .map(|fts5| *fts5.config());
+                    if config.is_some_and(|config| {
+                        config.content_mode() == fsqlite_ext_fts5::ContentMode::Contentless
+                            && !config.columnsize_enabled()
+                    }) {
+                        return Err(FrankenError::function_error(format!(
+                            "{}: table does not support scanning",
+                            src.table_name
+                        )));
+                    }
+                }
+                // The WHERE's rowid terms bound the scan. They also stay in
+                // the residual, which decides about each row that is read.
+                let wanted = match (&plan.residual_where, &select.body.select) {
+                    (Some(predicate), SelectCore::Select { from: Some(from), .. })
+                        if from.joins.is_empty() =>
+                    {
+                        Fts5RowidFilter::from_where(src, predicate)
+                    }
+                    _ => Fts5RowidFilter::ALL,
+                };
                 if let Some(content) = content {
                     return self
-                        .scan_fts5_rows_with_content(src, plan, is_lazy, &content, select, missing)
+                        .scan_fts5_rows_with_content(
+                            src, plan, is_lazy, &content, select, &wanted, keep, missing,
+                        )
                         .await;
                 }
                 if is_lazy {
@@ -31031,7 +31377,7 @@ impl Connection {
                     if !self.rootpage_zero_fts5_has_internal_content_shadow(&src.table_name) {
                         return self.scan_lazy_contentless_fts5_rows(src).await;
                     }
-                    self.promote_lazy_fts5_table(&src.table_name).await?;
+                    return self.scan_fts5_content_shadow(src, &wanted, keep).await;
                 }
                 let instances = self.vtab_instances.borrow();
                 let instance = instances.get(&key).ok_or_else(|| {
@@ -31046,7 +31392,7 @@ impl Connection {
                             src.table_name
                         ))
                     })?;
-                return Self::scan_live_fts5_rows(fts5, src, plan);
+                return Self::scan_live_fts5_rows(fts5, src, plan, &wanted);
             }
         }
 
@@ -31261,10 +31607,24 @@ impl Connection {
             if instance.as_any().downcast_ref::<Fts5VocabTable>().is_some() {
                 return Ok(None);
             }
-            instance
-                .as_any()
-                .downcast_ref::<Fts5Table>()
-                .map(Fts5Table::row_count)
+            let fts5 = instance.as_any().downcast_ref::<Fts5Table>();
+            // The scan refuses a table that keeps neither content nor sizes.
+            if fts5.is_some_and(|fts5| {
+                fts5.config().content_mode() == fsqlite_ext_fts5::ContentMode::Contentless
+                    && !fts5.config().columnsize_enabled()
+            }) {
+                return Ok(None);
+            }
+            // Read from disk, a contentless table knows its totals, which also
+            // count a rowid once more when it is written over another row. Its
+            // rows are those of `%_docsize`, which the scan reads.
+            if fts5.is_some_and(|fts5| {
+                fts5.config().content_mode() == fsqlite_ext_fts5::ContentMode::Contentless
+                    && fts5.is_lazy_on_disk()
+            }) {
+                return Ok(None);
+            }
+            fts5.map(Fts5Table::row_count)
         };
         let cursor_cx = self.op_cx()?;
         #[cfg(feature = "ext-fts5")]
@@ -31545,9 +31905,10 @@ impl Connection {
         fts5: &Fts5Table,
         src: &JoinTableSource,
         plan: &LiveVtabScanPlan,
+        wanted: &Fts5RowidFilter,
     ) -> Result<Vec<Vec<SqliteValue>>> {
         let rows = match plan.idx_num {
-            0 => fts5.all_rows().into_iter().collect::<Vec<_>>(),
+            0 => fts5.rows_matching(|rowid| wanted.contains(rowid)),
             1 => Self::live_fts5_match_rows(fts5, plan)?,
             idx_num => {
                 return Err(FrankenError::Internal(format!(
@@ -31556,10 +31917,14 @@ impl Connection {
             }
         };
 
+        // A contentless table has the words, not the text: its columns are
+        // NULL here as they are once the table is reopened.
+        let has_text =
+            fts5.config().content_mode() != fsqlite_ext_fts5::ContentMode::Contentless;
         Ok(rows
             .into_iter()
             .map(|(rowid, columns)| {
-                let mut row = fts5.sql_values(rowid, columns);
+                let mut row = if has_text { fts5.sql_values(rowid, columns) } else { Vec::new() };
                 row.resize(src.col_names.len(), SqliteValue::Null);
                 if src.hidden_rowid_projection.is_some() {
                     row.push(SqliteValue::Integer(rowid));
@@ -31596,8 +31961,8 @@ impl Connection {
     /// Whether `<table_name>` has the catalog shape needed for lazy on-disk FTS5.
     ///
     /// Regular stored-content tables need `_content` for result projection.
-    /// Schema-only contentless opens can also remain lazy when `_docsize` can
-    /// enumerate rowids; their projected user columns are NULL by definition.
+    /// The others need `_docsize`, which has an entry for each row, unless
+    /// `columnsize=0` leaves it out.
     /// The caller must additionally verify that `_data` has a non-empty
     /// structure row.
     #[cfg(feature = "ext-fts5")]
@@ -31623,15 +31988,15 @@ impl Connection {
         let projection_is_lazy_capable = match content.as_deref() {
             None => has_shadow("_content"),
             // Contentless tables project NULLs and use `_docsize` to enumerate
-            // rowids. Keep normal fully-hydrated opens unchanged; this bounded
-            // path is specifically for schema-only callers handling huge
-            // indexes that cannot fit in memory.
-            Some("") => {
-                allow_contentless
-                    && fts5_shadow_option_enabled(args, "columnsize", true)
-                    && has_shadow("_docsize")
+            // rowids. External-content ones read their columns from the content
+            // table (GH#211), where bm25() counts a row's tokens if there is no
+            // `_docsize`. A row's locales are only in memory.
+            Some(source) => {
+                (allow_contentless || !source.is_empty())
+                    && (!fts5_shadow_option_enabled(args, "columnsize", true)
+                        || has_shadow("_docsize"))
+                    && (source.is_empty() || !fts5_shadow_option_enabled(args, "locale", false))
             }
-            Some(_) => false,
         };
         has_shadow("_data") && projection_is_lazy_capable
     }
@@ -31681,13 +32046,18 @@ impl Connection {
             self.db_text_encoding.get(),
             registry,
         );
-        match reader.read_data_block(FTS5_AVERAGES_ROWID).await? {
-            Some(block) => Ok(usize::try_from(
-                Fts5AveragesRecord::decode(&block, column_count)?.total_rows,
-            )
-            .unwrap_or(usize::MAX)),
-            None => Ok(0),
-        }
+        let Some(block) = reader.read_data_block(FTS5_AVERAGES_ROWID).await? else {
+            return Ok(0);
+        };
+        let total_rows = match Fts5AveragesRecord::decode(&block, column_count) {
+            Ok(averages) => averages.total_rows,
+            // As in `read_fts5_lazy_has_segments`: the rows can still be counted.
+            Err(_) => match reader.docsize_root.or(reader.content_root) {
+                Some(root) => reader.count_rows(root).await?,
+                None => 0,
+            },
+        };
+        Ok(usize::try_from(total_rows).unwrap_or(usize::MAX))
     }
 
     #[cfg(feature = "ext-fts5")]
@@ -31726,7 +32096,11 @@ impl Connection {
         let Some(block) = reader.read_data_block(FTS5_STRUCTURE_ROWID).await? else {
             return Ok(false);
         };
-        Ok(Fts5StructureRecord::decode(&block)?.segment_count() > 0)
+        // A damaged record must not keep the whole database from opening. As in
+        // stock, the statement that needs the index reports it, and 'rebuild'
+        // repairs it.
+        Ok(Fts5StructureRecord::decode(&block)
+            .map_or(true, |structure| structure.segment_count() > 0))
     }
 
     /// GH#408: read the current [`Fts5PersistedContentStamp`] for `table_name`
@@ -32016,6 +32390,81 @@ impl Connection {
         .await
     }
 
+    /// Read the rows of a stored-content FTS5 table from its `%_content`
+    /// b-tree, as stock's scan and rowid lookup do: a lookup is a seek, and a
+    /// scan holds the columns the statement names (`keep`), not the index.
+    #[cfg(feature = "ext-fts5")]
+    async fn scan_fts5_content_shadow(
+        &self,
+        src: &JoinTableSource,
+        wanted: &Fts5RowidFilter,
+        keep: Option<&[bool]>,
+    ) -> Result<Vec<Vec<SqliteValue>>> {
+        let name = format!("{}_content", src.table_name);
+        let (root_page, _) =
+            self.fts5_pager_shadow_layout(&name)
+                .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                    detail: format!("FTS5 table `{}` is missing `{name}`", src.table_name),
+                })?;
+        let root = page_number_from_schema_root(root_page, &name, "fts5 content shadow")?;
+        let column_count = src.col_names.len();
+        let reads_values = keep.is_none_or(|keep| keep.contains(&true));
+        let encoding = self.db_text_encoding.get();
+        let project = |rowid: i64, record: Option<Vec<u8>>| -> Result<Vec<SqliteValue>> {
+            let mut row = match record {
+                None => Vec::new(),
+                Some(record) => {
+                    let values = parse_record_with_encoding(&record, encoding).ok_or_else(|| {
+                        FrankenError::DatabaseCorrupt {
+                            detail: format!("row {rowid} of `{name}` is not a valid SQLite record"),
+                        }
+                    })?;
+                    fts5_content_record_values(values, column_count)
+                }
+            };
+            row.resize(column_count, SqliteValue::Null);
+            if let Some(keep) = keep {
+                prune_join_source_row(&mut row, keep);
+            }
+            if src.hidden_rowid_projection.is_some() {
+                row.push(SqliteValue::Integer(rowid));
+            }
+            Ok(row)
+        };
+
+        self.with_integrity_txn(async |cx, txn| {
+            let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
+            let mut rows = Vec::new();
+            if let Some(keys) = &wanted.keys {
+                for &rowid in keys.iter().filter(|rowid| wanted.contains(**rowid)) {
+                    if cursor.table_move_to(cx, rowid).await?.is_found() {
+                        let record =
+                            if reads_values { Some(cursor.payload(cx).await?) } else { None };
+                        rows.push(project(rowid, record)?);
+                    }
+                }
+                return Ok(rows);
+            }
+            let mut positioned = if wanted.min == i64::MIN {
+                cursor.first(cx).await?
+            } else {
+                cursor.table_move_to(cx, wanted.min).await?;
+                !cursor.eof()
+            };
+            while positioned {
+                let rowid = cursor.rowid(cx).await?;
+                if rowid > wanted.max {
+                    break;
+                }
+                let record = if reads_values { Some(cursor.payload(cx).await?) } else { None };
+                rows.push(project(rowid, record)?);
+                positioned = cursor.next(cx).await?;
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
     /// Enumerate a lazy contentless FTS5 table without hydrating its posting
     /// lists. `_docsize` contains one row per live document; projected user
     /// columns are NULL by definition, so the scan only needs those rowids.
@@ -32088,7 +32537,22 @@ impl Connection {
         let content_rowid = virtual_table_option_value(&create_stmt.args, "content_rowid")
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "rowid".to_owned());
-        Some(Fts5ContentSource::external(&content, &content_rowid, &columns))
+        let has_columns = self.schema.borrow().iter().any(|table| {
+            table.name.eq_ignore_ascii_case(&content)
+                && columns.iter().all(|name| table.column_index(name).is_some())
+        });
+        Some(Fts5ContentSource::external(&content, &content_rowid, &columns, has_columns))
+    }
+
+    /// The content source of an external-content table whose writes go to its
+    /// own shadow tables.
+    #[cfg(feature = "ext-fts5")]
+    fn fts5_external_write_source(&self, table_name: &str) -> Result<Option<Fts5ContentSource>> {
+        let Some(content) = self.fts5_external_content(table_name) else {
+            return Ok(None);
+        };
+        let rootless = self.rootpage_zero_fts5_persistence_layout(table_name)?.is_some();
+        Ok((rootless && self.schema_table_exists(&format!("{table_name}_data"))).then_some(content))
     }
 
     #[cfg(feature = "ext-fts5")]
@@ -32176,7 +32640,12 @@ impl Connection {
         const POINT_LOOKUPS: usize = 64;
         if rowids.len() > POINT_LOOKUPS {
             let wanted: HashSet<i64> = rowids.iter().copied().collect();
-            let scan = parse_single_statement(&content.scan_sql())?;
+            let span = Fts5RowidFilter {
+                min: rowids.iter().copied().min().unwrap_or(i64::MIN),
+                max: rowids.iter().copied().max().unwrap_or(i64::MAX),
+                keys: None,
+            };
+            let scan = parse_single_statement(&content.scan_sql(&span, None))?;
             return Ok(self
                 .query_fts5_external_content(&scan, None)
                 .await?
@@ -32203,8 +32672,10 @@ impl Connection {
     /// GH#211 (bd-c6jre): scan an external-content FTS5 table. Its index
     /// holds only postings, so like stock a full scan reads the content table
     /// and a MATCH looks each hit up there by `content_rowid`: the values,
-    /// and their types, are the content table's, read by column name.
+    /// and their types, are the content table's, read by column name. The
+    /// scan reads the `wanted` rowids and the columns the statement names.
     #[cfg(feature = "ext-fts5")]
+    #[allow(clippy::too_many_arguments)]
     async fn scan_fts5_rows_with_content(
         &self,
         src: &JoinTableSource,
@@ -32212,6 +32683,8 @@ impl Connection {
         is_lazy: bool,
         content: &Fts5ContentSource,
         select: &SelectStatement,
+        wanted: &Fts5RowidFilter,
+        keep: Option<&[bool]>,
         missing: &mut Option<Arc<Fts5MissingContent>>,
     ) -> Result<Vec<Vec<SqliteValue>>> {
         let rows = match plan.idx_num {
@@ -32221,8 +32694,17 @@ impl Connection {
                         name: format!("main.{}", content.name),
                     });
                 }
-                let scan = parse_single_statement(&content.scan_sql())?;
-                self.query_fts5_external_content(&scan, None).await?
+                if let Some(keys) = &wanted.keys {
+                    let keys: Vec<i64> =
+                        keys.iter().copied().filter(|rowid| wanted.contains(*rowid)).collect();
+                    let mut found: Vec<_> =
+                        self.fts5_external_content_rows(content, &keys).await?.into_iter().collect();
+                    found.sort_unstable_by_key(|(rowid, _)| *rowid);
+                    found
+                } else {
+                    let scan = parse_single_statement(&content.scan_sql(wanted, keep))?;
+                    self.query_fts5_external_content(&scan, None).await?
+                }
             }
             1 => {
                 let mut rowids: Vec<i64> = if is_lazy {
@@ -32256,12 +32738,7 @@ impl Connection {
                         FrankenError::function_error(format!("fts5 query failed: {error}"))
                     })?
                 };
-                if let Some(predicate) = &plan.residual_where
-                    && let SelectCore::Select { from: Some(from), .. } = &select.body.select
-                    && from.joins.is_empty()
-                {
-                    constrain_fts5_external_hits(&mut rowids, src, predicate);
-                }
+                rowids.retain(|&rowid| wanted.contains(rowid));
                 // A MATCH whose residual, projection and sort need only
                 // postings can answer even if the content table lacks a column.
                 let needs_content =
@@ -32342,7 +32819,7 @@ impl Connection {
         }
         // As stock's rebuild reads them: the columns by name (GH#211), with
         // the transaction's uncommitted source rows.
-        let scan = parse_single_statement(&content.scan_sql())?;
+        let scan = parse_single_statement(&content.scan_sql(&Fts5RowidFilter::ALL, None))?;
         Ok(Some(
             self.query_fts5_external_content(&scan, None)
                 .await?
@@ -32358,7 +32835,7 @@ impl Connection {
     #[cfg(feature = "ext-fts5")]
     async fn promote_lazy_fts5_table(&self, table_name: &str) -> Result<()> {
         let key = table_name.to_ascii_uppercase();
-        let is_contentless = {
+        let keeps_rows = {
             let instances = self.vtab_instances.borrow();
             let Some(fts5) = instances
                 .get(&key)
@@ -32369,17 +32846,18 @@ impl Connection {
             if !fts5.is_lazy_on_disk() {
                 return Ok(());
             }
-            fts5.config().content_mode() == fsqlite_ext_fts5::ContentMode::Contentless
+            fts5_stores_full_content(fts5)
         };
 
         let schema_snapshot: Vec<TableSchema> = self.schema.borrow().clone();
         let alias_snapshot: HashMap<String, usize> = self.rowid_alias_columns.borrow().clone();
 
-        // A CONTENTLESS table keeps no `_content` rows — its `_data` postings are the
-        // ONLY copy of the corpus. Hydrate the in-memory index from those persisted
-        // segments; rebuilding from (empty) content would blank the index and, on a
-        // subsequent write, permanently drop the corpus. Content-backed tables still
-        // rebuild from their stored `_content`.
+        // A contentless or external-content table keeps no `_content` rows: its
+        // `_data` postings are the ONLY record of what was indexed. Hydrate the
+        // in-memory index from those persisted segments; rebuilding from (empty)
+        // content would blank the index and, on a subsequent write, permanently
+        // drop the corpus. Content-backed tables still rebuild from their stored
+        // `_content`.
         enum LazyPromoteSource {
             Content(Vec<(i64, Vec<SqliteValue>)>),
             Segments(Box<Fts5ShadowRows>),
@@ -32416,7 +32894,7 @@ impl Connection {
                         )));
                     }
                 };
-                if is_contentless {
+                if !keeps_rows {
                     Ok(LazyPromoteSource::Segments(Box::new(
                         self.read_fts5_shadow_rows_for_reload(
                             cx,
@@ -32485,7 +32963,7 @@ impl Connection {
         let key = src.table_name.to_ascii_uppercase();
         let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
 
-        let (is_lazy, text_query) = {
+        let (is_lazy, text_query, saved_rank, ranks_by_content) = {
             let instances = self.vtab_instances.borrow();
             match instances
                 .get(&key)
@@ -32495,7 +32973,14 @@ impl Connection {
                     let text_query = fts5.auxiliary_text_query(&query_refs).map_err(|error| {
                         FrankenError::function_error(format!("fts5 query failed: {error}"))
                     })?;
-                    (fts5.is_lazy_on_disk(), text_query)
+                    let ranks_by_content = !fts5.config().columnsize_enabled()
+                        || fts5.config().detail_mode() != fsqlite_ext_fts5::DetailMode::Full;
+                    (
+                        fts5.is_lazy_on_disk(),
+                        text_query,
+                        fts5.config_metadata().rank,
+                        ranks_by_content,
+                    )
                 }
                 None => return Ok(None),
             }
@@ -32541,12 +33026,17 @@ impl Connection {
             (fts5.auxiliary_score_snapshot(), fts5.columns().len())
         };
 
+        // A query that does not set `rank` uses the table's saved mapping.
+        let rank_weights = rank_weights.map(Ok).or_else(|| {
+            saved_rank.as_deref().map(fsqlite_ext_fts5::fts5_rank_weights)
+        });
         Ok(Some(Fts5AuxTableContext {
             score_snapshot,
             text_query,
             column_count,
             row_table_label: src.alias.clone().unwrap_or_else(|| src.table_name.clone()),
             rank_weights,
+            ranks_by_content,
         }))
     }
 
@@ -33333,18 +33823,21 @@ impl Connection {
         is_delete: bool,
         visited_triggers: &mut HashSet<String>,
     ) -> bool {
-        let children: Vec<TableSchema> = self
-            .schema
-            .borrow()
-            .iter()
-            .filter(|child| {
-                child
-                    .foreign_keys
-                    .iter()
-                    .any(|fk| fk.parent_table.eq_ignore_ascii_case(&parent.name))
-            })
-            .cloned()
-            .collect();
+        let refers = |child: &&TableSchema| {
+            child
+                .foreign_keys
+                .iter()
+                .any(|fk| fk.parent_table.eq_ignore_ascii_case(&parent.name))
+        };
+        let mut children: Vec<TableSchema> =
+            self.schema.borrow().iter().filter(refers).cloned().collect();
+        children.extend(
+            self.shadowed_main_tables
+                .borrow()
+                .values()
+                .filter(refers)
+                .cloned(),
+        );
         if children.is_empty() {
             return false;
         }
@@ -40076,6 +40569,14 @@ impl Connection {
             &self.having_alias_shadowing_column_names(select),
             variant_group_keys,
         )?;
+        if !walk.has_bare
+            && !walk
+                .in_subqueries
+                .iter()
+                .any(|subquery| is_correlated_subquery_in_connection(subquery, self))
+        {
+            return None;
+        }
         let builtin = walk.seen_minmax.iter().all(|(is_max, _, _)| {
             !self.application_function_replaces_builtin(if *is_max { "max" } else { "min" }, 1)
         });
@@ -40638,6 +41139,8 @@ impl Connection {
             let pragma_rewritten =
                 self.rewrite_statement_bare_pragma_table_functions(parsed.as_ref());
             let normalized: &Statement = pragma_rewritten.as_ref();
+            let attached_target = self.qualify_bare_attached_target(normalized);
+            let normalized: &Statement = attached_target.as_ref().unwrap_or(normalized);
             // bd-at0bx: bind `schema.table.column` references before
             // validation and compilation, as the direct execute path does.
             let bound = self.bind_schema_qualified_columns(normalized)?;
@@ -44098,14 +44601,14 @@ impl Connection {
         if insert.upsert.is_empty() {
             return Ok(());
         }
-        let schema = self.schema.borrow();
-        let Some(table) = schema
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(&insert.table.name))
+        let Some(table) =
+            self.local_dml_target_table(&insert.table.name, insert.table.schema.as_deref())
         else {
-            // A missing target table is reported elsewhere.
+            // A missing target table is reported elsewhere, one of an attached
+            // database is checked by its connection.
             return Ok(());
         };
+        let table = &*table;
         for clause in &insert.upsert {
             let Some(target) = clause.target.as_ref() else {
                 continue;
@@ -44792,13 +45295,7 @@ impl Connection {
         // compile it as table DML and fail "no such table". A trigger view runs
         // the trigger; a plain view is rejected "cannot modify V because it is a
         // view" downstream. bd-ffkpv / bd-ttof2.
-        let dml_view_target = match statement {
-            Statement::Insert(insert) => Some(insert.table.name.as_str()),
-            Statement::Update(update) => Some(update.table.name.name.as_str()),
-            Statement::Delete(delete) => Some(delete.table.name.name.as_str()),
-            _ => None,
-        };
-        if dml_view_target.is_some_and(|name| self.view_index_of(name).is_some()) {
+        if self.dml_target_view_name(statement).is_some() {
             return Ok(false);
         }
         match statement {
@@ -49366,6 +49863,8 @@ impl Connection {
     where
         F: std::ops::AsyncFnOnce() -> Result<usize>,
     {
+        // This lane goes by bare names, whatever an enclosing statement does.
+        let _database = FkDatabaseGuard::new(&self.fk_database_is_temp, None);
         let previous_changes = self.last_changes.get();
         let previous_total_changes = self.total_changes.get();
         let previous_trigger_step_changes = self.trigger_step_changes.get();
@@ -50112,7 +50611,10 @@ impl Connection {
                         "prepared INSERT FK enforcement expected canonical INSERT SQL",
                     ));
                 };
-                boxed_future(|| self.enforce_fk_on_insert(&insert, table_name, params)).await?;
+                boxed_future(|| {
+                    self.enforce_fk_on_insert(&insert, table_name, params, last_insert_rowid)
+                })
+                .await?;
             }
         }
         match post_write_action {
@@ -50206,7 +50708,7 @@ impl Connection {
             && self.fk_enforcement_enabled()
             && self.table_has_outbound_foreign_keys(&insert.table.name)
         {
-            self.enforce_fk_on_insert(&insert, &insert.table.name, params)
+            self.enforce_fk_on_insert(&insert, &insert.table.name, params, outcome.1)
                 .await?;
         }
         Ok(outcome)
@@ -56906,6 +57408,8 @@ impl Connection {
                 self.forget_validated_statement(source);
             }
         }
+        let attached_target = self.qualify_bare_attached_target(statement);
+        let statement: &Statement = attached_target.as_ref().unwrap_or(statement);
         // bd-at0bx: bind `schema.table.column` references to the FROM item
         // of that database (SQLite's `lookupName` with a `zDb`) before any
         // validator or executor sees them; they match by table name only.
@@ -57647,16 +58151,23 @@ impl Connection {
                 }
                 _ => false,
             };
-        let elides_stmt_journal = is_dml_statement
-            && !was_auto
-            && !self.retained_autocommit_batch_active()
-            && self.internal_statement_savepoint_depth.get() == 0
-            && !match valid_cached_dml_meta {
-                Some(meta) => {
-                    self.stmt_journal_abort_profile_may_abort_now(meta.stmt_journal_abort_profile)
+        // A row that a looped cascade deletes (bd-cascl) belongs to the
+        // statement that began the cascade, whose profile covers the cascade:
+        // it keeps that statement's decision. Working the decision out again
+        // walked the rest of the chain at every level.
+        let elides_stmt_journal = if self.fk_cascade_depth.get() > 0 {
+            self.statement_elides_stmt_journal.get()
+        } else {
+            is_dml_statement
+                && !was_auto
+                && !self.retained_autocommit_batch_active()
+                && self.internal_statement_savepoint_depth.get() == 0
+                && !match valid_cached_dml_meta {
+                    Some(meta) => self
+                        .stmt_journal_abort_profile_may_abort_now(meta.stmt_journal_abort_profile),
+                    None => self.statement_may_abort_now(statement.as_ref()),
                 }
-                None => self.statement_may_abort_now(statement.as_ref()),
-            };
+        };
         let _elide_stmt_journal_guard = (self.internal_statement_savepoint_depth.get() == 0)
             .then(|| {
                 BoolCellRestoreGuard::new(&self.statement_elides_stmt_journal, elides_stmt_journal)
@@ -57876,8 +58387,7 @@ impl Connection {
         matches!(
             statement,
             Statement::Insert(insert)
-                if fts5_maintenance_insert_command(insert)
-                    == Some(Fts5MaintenanceCommand::IntegrityCheck)
+                if insert_is_fts5_integrity_check(insert)
                     && self.insert_targets_live_fts5_command_column(insert)
         )
     }
@@ -57981,6 +58491,7 @@ impl Connection {
             // pass-through, so `insert_immediate_fk_preserves_last_insert_rowid`
             // would clone TableSchema/Vec<ColumnInfo> only to discard the bool.
             if self.pragma_state.borrow().foreign_keys {
+                let _database = self.enter_fk_database_of(statement);
                 // bd-fy65d: refuse a statement whose foreign keys stock
                 // cannot resolve, before it changes any row.
                 self.validate_dml_foreign_key_schema(statement)?;
@@ -58183,15 +58694,7 @@ impl Connection {
         // A view targeted by DML with no matching INSTEAD OF trigger cannot be
         // modified: stock reports "cannot modify V because it is a view", not the
         // "no such table" a table-DML fallthrough would otherwise raise. bd-ttof2.
-        let dml_view_target = match statement {
-            Statement::Insert(insert) => Some(insert.table.name.as_str()),
-            Statement::Update(update) => Some(update.table.name.name.as_str()),
-            Statement::Delete(delete) => Some(delete.table.name.name.as_str()),
-            _ => None,
-        };
-        if let Some(name) = dml_view_target
-            && self.view_index_of(name).is_some()
-        {
+        if let Some(name) = self.dml_target_view_name(statement) {
             return Err(FrankenError::FunctionError(format!(
                 "cannot modify {name} because it is a view"
             )));
@@ -59418,8 +59921,13 @@ impl Connection {
                 // lanes compute each row's NEW image with an evaluator that
                 // cannot run one. A SET list that does not flatten to columns
                 // keeps the old lane.
+                let has_foreign_key_work = self.fk_cascade_propagation_enabled()
+                    && self.update_modifies_foreign_keys(
+                        &effective_update.table.name,
+                        &effective_update.assignments,
+                    );
                 let computes_new_images =
-                    has_before_update || has_after_update || self.fk_cascade_propagation_enabled();
+                    has_before_update || has_after_update || has_foreign_key_work;
                 let update_from_present = effective_update.from.is_some();
                 let from_needs_select_path = self.update_from_needs_select_path(&effective_update);
                 let set_needs_select_path = Self::update_set_pairs(&effective_update)
@@ -59463,17 +59971,47 @@ impl Connection {
                             table_name,
                             effective_update.table.name.schema.as_deref(),
                         ));
+                // bd-newim: the triggers' NEW rows and the foreign key checks
+                // are computed apart from the rows the program writes. A
+                // volatile WHERE picks its rows once, for the replay below,
+                // and a volatile SET value is computed once, for the row it
+                // is frozen into.
+                let where_is_volatile = computes_new_images
+                    && effective_update
+                        .where_clause
+                        .as_ref()
+                        .is_some_and(|predicate| self.expr_is_volatile(predicate));
+                let set_is_volatile = computes_new_images
+                    && effective_update
+                        .assignments
+                        .iter()
+                        .any(|assignment| self.expr_is_volatile(&assignment.value));
                 let pins_one_row = (returning_needs_select_path
                     || computes_new_images
                     || update_may_fire_replace_callbacks)
+                    && !where_is_volatile
                     && self.dml_where_pins_one_row(
                         &effective_update.table,
                         effective_update.where_clause.as_ref(),
                     );
+                // bd-fkset: a child key is checked against its parents once, at
+                // the end of the statement. An UPDATE whose only foreign key
+                // work is that check runs as one program.
+                let checks_child_keys_only = has_foreign_key_work
+                    && !has_before_update
+                    && !has_after_update
+                    && effective_update.from.is_none()
+                    && !where_is_volatile
+                    && !set_is_volatile
+                    && !self.update_modifies_parent_keys(
+                        &effective_update.table.name,
+                        &effective_update.assignments,
+                    );
                 let needs_row_by_row_replay = from_needs_select_path
                     || set_needs_select_path
                     || (returning_needs_select_path && !pins_one_row)
-                    || ((computes_new_images || update_may_fire_replace_callbacks)
+                    || (((computes_new_images && !checks_child_keys_only)
+                        || update_may_fire_replace_callbacks)
                         && (effective_update.from.is_some() || !pins_one_row));
                 // bd-p5k2i: when SET subqueries cannot observe earlier writes
                 // in the same statement (no self-read directly or through
@@ -59543,9 +60081,13 @@ impl Connection {
                         "correlated UPDATE RETURNING requires an addressable row key".to_owned(),
                     ));
                 }
+                // A materialized UPDATE ... FROM holds its SET values already,
+                // for a single row too: the paths below would evaluate the
+                // join again.
                 if let Some((locator_columns, set_columns, locator_rows)) = replay_locators
                     && (locator_rows.len() > 1
-                        || from_needs_select_path
+                        || where_is_volatile
+                        || set_columns.is_some()
                         || set_needs_select_path
                         || returning_needs_select_path)
                 {
@@ -59594,7 +60136,8 @@ impl Connection {
                 // resolve on tables without an INTEGER PRIMARY KEY column. An
                 // ordinary UPDATE leaves the rowid unchanged, so the same rowid is
                 // passed as both OLD and NEW. (GH #205)
-                let mut trigger_rows = if has_before_update || has_after_update {
+                let mut trigger_rows = if has_before_update || has_after_update || set_is_volatile
+                {
                     lean_future(|| {
                         self.collect_update_trigger_rows_with_rowids(&effective_update, params)
                     })
@@ -59665,7 +60208,7 @@ impl Connection {
                             })
                             .collect();
                         let rowid_alias =
-                            self.ignore_skip_rowid_alias(&effective_update.table.name.name);
+                            self.ignore_skip_rowid_alias(&effective_update.table.name);
                         effective_update.where_clause = Some(Expr::In {
                             expr: Box::new(Expr::Column(
                                 fsqlite_ast::ColumnRef::bare(rowid_alias),
@@ -59680,14 +60223,37 @@ impl Connection {
                     }
                 }
 
+                // bd-nndef: only the BEFORE triggers see a NULL that a NOT NULL
+                // constraint replaces with the column's DEFAULT.
+                let stored_defaults = if trigger_rows.is_empty() && !has_foreign_key_work {
+                    Vec::new()
+                } else {
+                    self.not_null_defaults_stored(
+                        table_name,
+                        effective_update.table.name.schema.as_deref(),
+                        effective_update.or_conflict,
+                    )
+                };
+                let mut stored_volatile_default = false;
+                if !stored_defaults.is_empty() {
+                    for (_, _, new_values) in &mut trigger_rows {
+                        stored_volatile_default |=
+                            Box::pin(self.store_not_null_defaults(&stored_defaults, new_values))
+                                .await?;
+                    }
+                }
+
                 // SQLite computes the candidate NEW row before firing BEFORE
                 // triggers. A trigger may mutate the target row recursively,
                 // but the outer UPDATE must still apply the already-computed
                 // values rather than evaluating its SET expressions again
-                // against that mutated storage state.
-                let froze_before_update_assignments = has_before_update && trigger_rows.len() == 1;
+                // against that mutated storage state. A volatile SET value
+                // would differ on its own (bd-newim).
+                let froze_update_assignments =
+                    (has_before_update || set_is_volatile || stored_volatile_default)
+                        && trigger_rows.len() == 1;
                 let frozen_params;
-                let params = if froze_before_update_assignments {
+                let params = if froze_update_assignments {
                     let parameter_base = if update_contains_rewritable_subquery(&effective_update)
                     {
                         None
@@ -59718,15 +60284,26 @@ impl Connection {
                 // 2. Child-side: check new FK values have valid parents
                 //    (uses strict gate — not needed during cascade operations)
                 let mut pending_fk_actions = Vec::new();
-                if self.fk_cascade_propagation_enabled() {
+                if has_foreign_key_work {
                     let rows_to_check = if !trigger_rows.is_empty() {
                         trigger_rows
                             .iter()
                             .map(|(_rowid, old, new)| (old.clone(), new.clone()))
                             .collect::<Vec<_>>()
                     } else {
-                        lean_future(|| self.collect_update_trigger_rows(&effective_update, params))
-                            .await?
+                        let mut rows = lean_future(|| {
+                            self.collect_update_trigger_rows(&effective_update, params)
+                        })
+                        .await?;
+                        if !stored_defaults.is_empty() {
+                            for (_, new_values) in &mut rows {
+                                Box::pin(
+                                    self.store_not_null_defaults(&stored_defaults, new_values),
+                                )
+                                .await?;
+                            }
+                        }
+                        rows
                     };
                     let modified_child_keys =
                         self.fk_keys_modified_by_update(table_name, &effective_update.assignments);
@@ -59770,7 +60347,7 @@ impl Connection {
                 }
                 let arc_prog;
                 let program: &VdbeProgram = if let Some(p) = precompiled.filter(|_| {
-                    !froze_before_update_assignments
+                    !froze_update_assignments
                         && !update_where_rewritten
                         && returning_projection.is_none()
                 }) {
@@ -60033,12 +60610,26 @@ impl Connection {
                 } else {
                     None
                 };
-                if returning_needs_select_path
-                    && !self.dml_where_pins_one_row(
-                        &effective_delete.table,
-                        effective_delete.where_clause.as_ref(),
-                    )
-                {
+                // bd-newim: the triggers' OLD rows and the parent key checks
+                // are read apart from the rows the program deletes, so a
+                // volatile WHERE (`random() % 10 = 0`) picks its rows once,
+                // for a replay by key.
+                let where_is_volatile = (has_before_delete
+                    || has_after_delete
+                    || self.fk_cascade_propagation_enabled())
+                    && effective_delete
+                        .where_clause
+                        .as_ref()
+                        .is_some_and(|predicate| self.expr_is_volatile(predicate))
+                    && (has_before_delete
+                        || has_after_delete
+                        || self.table_is_foreign_key_parent(table_name))
+                    && !self.has_live_vtab_instance(table_name);
+                let pins_one_row = |delete: &fsqlite_ast::DeleteStatement| {
+                    !where_is_volatile
+                        && self.dml_where_pins_one_row(&delete.table, delete.where_clause.as_ref())
+                };
+                if returning_needs_select_path && !pins_one_row(&effective_delete) {
                     let Some((locator_columns, locator_rows)) = lean_future(|| {
                         self.materialize_dml_replay_locators(
                             &effective_delete.table,
@@ -60076,15 +60667,13 @@ impl Connection {
                 // the parent: child triggers see the partially deleted parent,
                 // and a self-cascade can remove a later frozen target. Replay
                 // then skips that missing row instead of counting it twice.
-                if (has_before_delete || has_after_delete || fk_delete_actions)
+                if (has_before_delete || has_after_delete || fk_delete_actions || where_is_volatile)
                     && !self.has_live_vtab_instance(table_name)
-                    && !self.dml_where_pins_one_row(
-                        &effective_delete.table,
-                        effective_delete.where_clause.as_ref(),
-                    )
+                    && !pins_one_row(&effective_delete)
                     && (fk_delete_actions
+                        || where_is_volatile
                         || self.delete_trigger_order_is_observable(
-                            table_name,
+                            &effective_delete.table.name,
                             has_before_delete,
                             has_after_delete,
                         ))
@@ -60096,7 +60685,7 @@ impl Connection {
                         )
                     })
                     .await?
-                    && locator_rows.len() > 1
+                    && (where_is_volatile || locator_rows.len() > 1)
                 {
                     self.log_mem_execution_fallback(
                         "delete",
@@ -60153,8 +60742,8 @@ impl Connection {
                 // via a `rowid IN (<non-ignored>)` rewrite — instead of aborting the
                 // whole statement on the first IGNORE. The row set is the pre-scan
                 // snapshot in `trigger_old_rows`; IGNORE simply removes rows from it.
-                // WITHOUT ROWID tables have no rowid to key the rewrite on, so they
-                // retain the historical statement-level skip semantics.
+                // A WITHOUT ROWID table has no rowid to key the rewrite on, so its
+                // rows arrive here one at a time (bd-wrign).
                 let mut delete_where_rewritten = false;
                 if has_before_delete {
                     self.note_counted_rows(trigger_old_rows.len());
@@ -60177,8 +60766,6 @@ impl Connection {
                         {
                             ignored_any = true;
                             if !is_rowid_table {
-                                // No rowid to key a per-row rewrite on: preserve the
-                                // historical statement-level skip.
                                 self.reset_statement_change_count();
                                 return Ok(Vec::new());
                             }
@@ -60201,7 +60788,7 @@ impl Connection {
                             })
                             .collect();
                         let rowid_alias =
-                            self.ignore_skip_rowid_alias(&effective_delete.table.name.name);
+                            self.ignore_skip_rowid_alias(&effective_delete.table.name);
                         effective_delete.where_clause = Some(Expr::In {
                             expr: Box::new(Expr::Column(
                                 fsqlite_ast::ColumnRef::bare(rowid_alias),
@@ -60228,7 +60815,9 @@ impl Connection {
                 // `fk_enforcement_enabled`) so that multi-level cascades propagate
                 // through intermediate tables (e.g., grandparent -> parent ->
                 // child).
-                let pending_fk_actions = if self.fk_cascade_propagation_enabled() {
+                let pending_fk_actions = if self.fk_cascade_propagation_enabled()
+                    && self.table_is_foreign_key_parent(table_name)
+                {
                     let rows_to_check = if !trigger_old_rows.is_empty() {
                         trigger_old_rows.clone()
                     } else {
@@ -60269,8 +60858,8 @@ impl Connection {
                         boxed_future(|| self.execute_live_vtab_delete(&effective_delete, params))
                             .await?;
 
-                    for action in &pending_fk_actions {
-                        boxed_future(|| self.execute_fk_delete_action(action)).await?;
+                    if !pending_fk_actions.is_empty() {
+                        boxed_future(|| self.run_fk_delete_actions(pending_fk_actions)).await?;
                     }
 
                     // Phase 5G.3: Fire AFTER DELETE triggers.
@@ -60339,8 +60928,8 @@ impl Connection {
                 })
                 .await?;
 
-                for action in &pending_fk_actions {
-                    boxed_future(|| self.execute_fk_delete_action(action)).await?;
+                if !pending_fk_actions.is_empty() {
+                    boxed_future(|| self.run_fk_delete_actions(pending_fk_actions)).await?;
                 }
 
                 let rows = if let Some(projection) = &returning_projection {
@@ -60408,7 +60997,9 @@ impl Connection {
                 Ok(Vec::new())
             }
             Statement::AlterTable(alter) => {
+                let alters_temp_table = self.targets_temp_table(&alter.table);
                 boxed_future(|| self.execute_alter_table(alter)).await?;
+                self.rename_deferred_fk_keys(alter, alters_temp_table);
                 // 5D.4: Persistence now handled by pager WAL, not compat_persist.
                 Ok(Vec::new())
             }
@@ -62859,7 +63450,6 @@ struct BatchedInsertFkCollector {
     /// the rare missing-key path).
     capture_replace_rows: bool,
     replace_source_rows: Vec<Vec<SqliteValue>>,
-    layout: InsertTargetLayout,
 }
 
 impl BatchedFkSpec {
@@ -62885,24 +63475,6 @@ impl BatchedFkSpec {
         }
     }
 
-    fn extract_key_for_row(&self, source_row: &[SqliteValue]) -> Option<Vec<SqliteValue>> {
-        let mut key = Vec::with_capacity(self.sources.len());
-        for (source, affinity, replace_null_default) in &self.sources {
-            let mut raw = match source {
-                BatchedFkColSource::SourceIdx(idx) => source_row.get(*idx)?,
-                BatchedFkColSource::Constant(val) => val,
-            };
-            if raw.is_null() {
-                if let Some(default_val) = replace_null_default {
-                    raw = default_val;
-                } else {
-                    return None;
-                }
-            }
-            key.push(coerce_child_fk_value_cow(raw, *affinity).into_owned());
-        }
-        Some(key)
-    }
 }
 
 impl BatchedInsertFkCollector {
@@ -63065,7 +63637,6 @@ impl BatchedInsertFkCollector {
             replace_key_groups: Vec::new(),
             capture_replace_rows: false,
             replace_source_rows: Vec::new(),
-            layout: self.layout.clone(),
         };
         for row in surviving {
             next.observe_row(row);
@@ -63220,35 +63791,10 @@ impl BatchedInsertFkCollector {
             return Err(FrankenError::ForeignKeyViolation);
         }
 
-        if !deferred_missing.is_empty() {
-            let default_row = conn
-                .evaluate_default_row_from_sqls(&self.layout.default_sqls)
-                .await?;
-            for (row_idx, source_row) in self.deferred_source_rows.iter().enumerate() {
-                let violated = deferred_missing.iter().any(|(fk_index, missing_set)| {
-                    self.specs
-                        .iter()
-                        .find(|spec| spec.fk_index == *fk_index)
-                        .and_then(|spec| spec.extract_key_for_row(source_row))
-                        .is_some_and(|key| {
-                            let hashable: Vec<SqliteValueHashable> =
-                                key.into_iter().map(SqliteValueHashable).collect();
-                            missing_set.contains(&hashable)
-                        })
-                });
-                if violated {
-                    let (table_row, _explicit_rowid) = conn.map_insert_source_row_to_table_row(
-                        &default_row,
-                        &self.layout.targets,
-                        self.layout.rowid_alias_col_idx,
-                        self.layout.explicit_rowid_source,
-                        source_row,
-                        format_args!("batched FK deferred row {}", row_idx + 1),
-                    )?;
-                    conn.deferred_fk_checks
-                        .borrow_mut()
-                        .push((self.table_name.clone(), table_row));
-                }
+        for (fk_index, keys) in &deferred_missing {
+            for key in keys {
+                let values: Vec<&SqliteValue> = key.iter().map(|value| &value.0).collect();
+                conn.defer_fk_key(&self.table_name, *fk_index, &values);
             }
         }
 
@@ -65672,6 +66218,15 @@ impl IntegrityCheckReports {
         Ok(())
     }
 
+    /// Two rows hold one key of a UNIQUE index. The tree itself is sound, so
+    /// the internal validators, which guard structure, do not fail on it.
+    fn repeated_key(&mut self, index_name: &str) {
+        if self.index_findings.len() < self.limit {
+            self.index_findings
+                .push(format!("non-unique entry in index {index_name}"));
+        }
+    }
+
     fn check(
         &mut self,
         upper: &mut Option<(i64, bool)>,
@@ -67778,7 +68333,7 @@ impl Connection {
             let Some(idx) = table_schema.column_index(column) else {
                 // Only a rowid table has a rowid to name (stock's
                 // `sqlite3IsRowid(zCName) && !withoutRowid`).
-                if is_hidden_rowid_alias_name(column) && !table_schema.without_rowid {
+                if is_hidden_rowid_alias_name(column) && !table_schema.declared_without_rowid() {
                     continue;
                 }
                 // Stock: "table T has no column named C" under SQLITE_ERROR.
@@ -68228,19 +68783,33 @@ impl Connection {
         Self::validate_insert_target_columns(table, &insert.table, &insert.columns)?;
 
         let table_column_count = table.columns.len();
-        let default_sqls = table
-            .columns
-            .iter()
-            .map(|column| {
-                // An omitted rowid alias allocates a key; its declared DEFAULT
-                // must not become an explicit key or a BEFORE trigger NEW value.
-                if column.is_ipk {
-                    None
-                } else {
-                    column.default_value.clone()
+        let no_values = matches!(insert.source, InsertSource::DefaultValues);
+        let default_sqls = |targets: &[InsertTarget]| {
+            let mut defaults: Vec<Option<String>> = table
+                .columns
+                .iter()
+                .map(|column| {
+                    // An omitted rowid alias allocates a key; its declared DEFAULT
+                    // must not become an explicit key or a BEFORE trigger NEW value.
+                    if column.is_ipk {
+                        None
+                    } else {
+                        column.default_value.clone()
+                    }
+                })
+                .collect();
+            // bd-newim: the default of a column the statement gives a value is
+            // not evaluated, which its author can see where it calls a function
+            // that counts its calls or can fail.
+            for target in targets {
+                if let InsertTarget::Column(index) = target
+                    && !no_values
+                {
+                    defaults[*index] = None;
                 }
-            })
-            .collect();
+            }
+            defaults
+        };
         let rowid_alias_col_idx = table.columns.iter().position(|column| column.is_ipk);
 
         if insert.columns.is_empty() {
@@ -68260,7 +68829,7 @@ impl Connection {
             });
             return Ok(InsertTargetLayout {
                 table_column_count,
-                default_sqls,
+                default_sqls: default_sqls(&targets),
                 targets,
                 rowid_alias_col_idx,
                 explicit_rowid_source,
@@ -68288,7 +68857,7 @@ impl Connection {
         });
         Ok(InsertTargetLayout {
             table_column_count,
-            default_sqls,
+            default_sqls: default_sqls(&targets),
             targets,
             rowid_alias_col_idx,
             explicit_rowid_source,
@@ -68439,7 +69008,9 @@ impl Connection {
                 }
             }
             Statement::Drop(drop_stmt) => {
-                if self.prepared_target_is_local(&drop_stmt.name, statement)? {
+                if !self.drops_from_no_database(drop_stmt)
+                    && self.prepared_target_is_local(&drop_stmt.name, statement)?
+                {
                     self.validate_prepared_drop(drop_stmt)?;
                 }
             }
@@ -69328,9 +69899,6 @@ impl Connection {
         if self.insert_targets_live_fts5_command_column(insert) {
             return false;
         }
-        if fts5_maintenance_insert_command(insert).is_some() {
-            return false;
-        }
         if !insert.upsert.is_empty() {
             return false;
         }
@@ -69393,6 +69961,13 @@ impl Connection {
         let Some(idx) = self.schema_index_of(table_name) else {
             return false;
         };
+        // bd-newim: the foreign key check evaluates the row again, so a
+        // volatile key goes to the dispatcher, which evaluates it once.
+        if self.table_has_outbound_foreign_keys(table_name)
+            && self.insert_values_are_volatile(insert, values_rows.unwrap_or_default())
+        {
+            return false;
+        }
         let schema = self.schema.borrow();
         schema.get(idx).is_some_and(|table| {
             // Single-row OR IGNORE/FAIL/ROLLBACK is safe on the precompiled
@@ -70205,11 +70780,11 @@ impl Connection {
         // `MemTable` enforces uniqueness directly; TEMP UPSERTs therefore run
         // through the dispatcher's `MemTable`-backed conflict path.
         Ok(self.targets_shadowed_main(&insert.table)
+            || self.foreign_keys_need_a_database()
             || self.main_target_is_temp_only(&insert.table)
             || self.temp_target_is_missing(&insert.table).is_some()
             || (!insert.upsert.is_empty() && self.targets_temp_table(&insert.table))
             || self.view_index_of(&insert.table.name).is_some()
-            || fts5_maintenance_insert_command(insert).is_some()
             || self.upsert_has_uncompiled_correlated_subquery(insert)
             || insert_multi_row_values_has_agg_or_window(insert)
             || self.attached_target_schema(&insert.table)?.is_some())
@@ -70233,9 +70808,14 @@ impl Connection {
     ) -> Result<bool> {
         let registry = self.attached_schemas.borrow();
         Ok(self.targets_shadowed_main(&update.table.name)
+            || self.foreign_keys_need_a_database()
             || self.main_target_is_temp_only(&update.table.name)
             || self.temp_target_is_missing(&update.table.name).is_some()
             || self.view_index_of(&update.table.name.name).is_some()
+            // Table bytecode finds no `f` in `WHERE f MATCH ...`, no `rank` and
+            // no auxiliary function: a virtual table's rows are found by the
+            // dispatcher (bd-ftswr).
+            || self.has_live_vtab_instance(&update.table.name.name)
             || self.update_from_needs_select_path(update)
             || attached_dml_usage_requires_dispatch(determine_attached_update_schema(
                 update, &registry,
@@ -70320,9 +70900,12 @@ impl Connection {
     ) -> Result<bool> {
         let registry = self.attached_schemas.borrow();
         Ok(self.targets_shadowed_main(&delete.table.name)
+            || self.foreign_keys_need_a_database()
             || self.main_target_is_temp_only(&delete.table.name)
             || self.temp_target_is_missing(&delete.table.name).is_some()
             || self.view_index_of(&delete.table.name.name).is_some()
+            // As for UPDATE.
+            || self.has_live_vtab_instance(&delete.table.name.name)
             || attached_dml_usage_requires_dispatch(determine_attached_delete_schema(
                 delete, &registry,
             ))?)
@@ -70419,7 +71002,10 @@ impl Connection {
                 (update_can_replace && self.table_has_delete_triggers(table_name))
                     .then_some(PreparedUpdateDeleteFallbackReason::Trigger)
             });
-        let foreign_key_work = self.table_has_foreign_key_work(table_name);
+        // A REPLACE can delete a referenced row without assigning a key.
+        let foreign_key_work = self
+            .update_modifies_foreign_keys(&update.table.name, &update.assignments)
+            || (update_can_replace && self.table_is_foreign_key_parent(table_name));
         let direct_simple_update = if static_fallback_reason.is_none() && !foreign_key_work {
             self.try_build_prepared_direct_simple_update(update)
                 .await
@@ -70531,13 +71117,11 @@ impl Connection {
         else {
             return Ok(None);
         };
-        // Narrow gate: no CHECK, no without-rowid, no generated, no strict,
-        // no FK. The outer caller already verifies the last two via
-        // `foreign_key_work` / static fallback reason; we re-assert here so
-        // the helper is self-contained.
+        // Narrow gate: no CHECK, no without-rowid, no generated, no strict.
+        // The caller builds this lane only for an UPDATE that can change no
+        // foreign key (`foreign_key_work`).
         if table.without_rowid
             || !table.check_constraints.is_empty()
-            || !table.foreign_keys.is_empty()
             || table.columns.iter().any(|c| {
                 c.generated_expr.is_some()
                     || c.generated_stored.is_some()
@@ -70880,22 +71464,14 @@ impl Connection {
     /// first rowid alias NOT used as a column name; fall back to `rowid` only
     /// when a table shadows all three (a case SQLite itself cannot address by
     /// name).
-    fn ignore_skip_rowid_alias(&self, table_name: &str) -> &'static str {
-        let columns: Option<Vec<String>> = self.schema_index_of(table_name).and_then(|index| {
-            self.schema.borrow().get(index).map(|table| {
-                table
-                    .columns
-                    .iter()
-                    .map(|column| column.name.clone())
-                    .collect()
-            })
-        });
-        let Some(columns) = columns else {
+    fn ignore_skip_rowid_alias(&self, target: &QualifiedName) -> &'static str {
+        let Some(table) = self.local_dml_target_table(&target.name, target.schema.as_deref())
+        else {
             return "rowid";
         };
         ["rowid", "_rowid_", "oid"]
             .into_iter()
-            .find(|alias| !columns.iter().any(|c| c.eq_ignore_ascii_case(alias)))
+            .find(|alias| !table.columns.iter().any(|c| c.name.eq_ignore_ascii_case(alias)))
             .unwrap_or("rowid")
     }
 
@@ -70980,19 +71556,25 @@ impl Connection {
     fn validate_schema_index(&self) {}
 
     fn table_is_foreign_key_parent(&self, table_name: &str) -> bool {
-        self.schema.borrow().iter().any(|table| {
+        let references = |table: &TableSchema| {
             table
                 .foreign_keys
                 .iter()
                 .any(|fk| fk.parent_table.eq_ignore_ascii_case(table_name))
-        })
+        };
+        self.schema.borrow().iter().any(references)
+            || self
+                .shadowed_main_tables
+                .borrow()
+                .values()
+                .any(references)
     }
 
     /// These actions execute child DML between individual parent deletions.
     /// NO ACTION and RESTRICT only validate references and do not themselves
     /// require the row-replay lane when the parent has no triggers.
     fn table_has_foreign_key_delete_actions(&self, table_name: &str) -> bool {
-        self.schema.borrow().iter().any(|table| {
+        let acts = |table: &TableSchema| {
             table.foreign_keys.iter().any(|fk| {
                 fk.parent_table.eq_ignore_ascii_case(table_name)
                     && matches!(
@@ -71000,7 +71582,9 @@ impl Connection {
                         FkActionType::Cascade | FkActionType::SetNull | FkActionType::SetDefault
                     )
             })
-        })
+        };
+        self.schema.borrow().iter().any(acts)
+            || self.shadowed_main_tables.borrow().values().any(acts)
     }
 
     fn table_needs_runtime_column_defaults(&self, table_name: &str) -> bool {
@@ -71017,28 +71601,9 @@ impl Connection {
     }
 
     fn table_has_outbound_foreign_keys(&self, table_name: &str) -> bool {
-        let Some(idx) = self.schema_index_of(table_name) else {
-            return false;
-        };
-        let schema = self.schema.borrow();
-        schema
-            .get(idx)
-            .is_some_and(|table| !table.foreign_keys.is_empty())
-    }
-
-    fn table_has_foreign_key_work(&self, table_name: &str) -> bool {
-        let schema = self.schema.borrow();
-        let has_outbound_foreign_keys = self
-            .schema_index_of(table_name)
-            .and_then(|i| schema.get(i))
-            .is_some_and(|table| !table.foreign_keys.is_empty());
-        has_outbound_foreign_keys
-            || schema.iter().any(|table| {
-                table
-                    .foreign_keys
-                    .iter()
-                    .any(|fk| fk.parent_table.eq_ignore_ascii_case(table_name))
-            })
+        self.with_fk_table(table_name, |table| {
+            table.is_some_and(|table| !table.foreign_keys.is_empty())
+        })
     }
 
     fn insert_runtime_requirements(
@@ -77285,13 +77850,16 @@ impl Connection {
             _ => return None,
         }
 
-        Some(current_join_eval_collation_context_snapshot().map_or_else(
+        current_join_eval_collation_context_snapshot().map_or_else(
             || {
                 let schemas = self.schema.borrow();
-                resolve_operand_affinity(expr, &schemas)
+                Some(resolve_operand_affinity(expr, &schemas))
             },
-            |context| join_expr_affinity(expr, col_map, &context),
-        ))
+            |context| match join_operand_expr_affinity(expr, col_map, &context) {
+                ExprAffinity::None => None,
+                ExprAffinity::Affinity(affinity) => Some(affinity),
+            },
+        )
     }
 
     /// Compare one field of a vector `IN` probe using metadata from the
@@ -77311,24 +77879,59 @@ impl Connection {
         col_map: &[(String, String, bool)],
     ) -> std::cmp::Ordering {
         let collation = join_comparison_collation(left_expr, right_expr, col_map);
-        let left_affinity = self
-            .operand_affinity_for_current_row(left_expr, row, col_map)
-            .unwrap_or(TypeAffinity::Blob);
-        let right_affinity = self
-            .operand_affinity_for_current_row(right_expr, row, col_map)
-            .unwrap_or(TypeAffinity::Blob);
+        let affinity = self.vector_in_field_affinity(left_expr, right_expr, row, col_map);
         let registry = current_join_eval_collation_context_snapshot().map_or_else(
             || lock_unpoisoned(&self.collation_registry).clone(),
             |context| context.registry.clone(),
         );
-        cmp_values_with_comparison_affinity(
+        cmp_values_with_affinity(
             left_value,
             right_value,
-            left_affinity,
-            right_affinity,
+            affinity,
             collation.as_deref(),
             &registry,
         )
+    }
+
+    fn vector_in_field_affinity(
+        &self,
+        left_expr: &Expr,
+        right_expr: &Expr,
+        row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+    ) -> Option<TypeAffinity> {
+        let operand_affinity = |expr: &Expr| {
+            self.operand_affinity_for_current_row(expr, row, col_map)
+                .map_or(ExprAffinity::None, ExprAffinity::Affinity)
+        };
+        comparison_affinity_coercion(ComparisonAffinity::from_operands(
+            operand_affinity(left_expr),
+            operand_affinity(right_expr),
+        ))
+    }
+
+    /// How [`Self::compare_vector_in_field_for_current_row`] compares a field
+    /// with one of a materialized list.
+    fn vector_in_field_comparison(
+        &self,
+        left_expr: &Expr,
+        right_expr: &Expr,
+        row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+    ) -> Option<InListFieldComparison> {
+        let collation = join_comparison_collation(left_expr, right_expr, col_map);
+        let affinity = self.vector_in_field_affinity(left_expr, right_expr, row, col_map);
+        with_current_join_eval_collation_context(|context| {
+            context.map_or_else(
+                || {
+                    let registry = lock_unpoisoned(&self.collation_registry);
+                    in_list_set_comparison(affinity, collation.as_deref(), &registry)
+                },
+                |context| {
+                    in_list_set_comparison(affinity, collation.as_deref(), &context.registry)
+                },
+            )
+        })
     }
 
     /// Preserve the comparison metadata of a materialized `IN (SELECT ...)`
@@ -78417,6 +79020,13 @@ impl Connection {
                     .collect(),
             ))
         })?
+    }
+
+    /// Whether the table a DML statement targets has a rowid; a name that is no
+    /// table counts as one that has.
+    fn dml_target_has_rowid(&self, target: &QualifiedName) -> bool {
+        self.local_dml_target_table(&target.name, target.schema.as_deref())
+            .is_none_or(|table| !table.without_rowid)
     }
 
     /// Run `f` on the schema of the table a DML statement targets (the
@@ -81086,13 +81696,49 @@ impl Connection {
         table_name: &str,
         stored: &[usize],
         rows: &[LiveVtabInsertRow],
-        replace: bool,
+        or_conflict: Option<fsqlite_ast::ConflictAction>,
         updating: &[i64],
-    ) -> Result<Vec<LiveVtabInsertRow>> {
+    ) -> Result<(Vec<LiveVtabInsertRow>, Option<FrankenError>)> {
         let root = self.fts5_sparse_content_root(table_name, stored)?;
-        let replace = replace && self.vtab_instances.borrow().get(&table_name.to_ascii_uppercase())
+        let honors_replace = self.vtab_instances.borrow().get(&table_name.to_ascii_uppercase())
             .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
             .is_some_and(|fts5| fts5.config().contentless_delete_enabled());
+        let or_conflict = or_conflict.filter(|action| {
+            honors_replace || *action != fsqlite_ast::ConflictAction::Replace
+        });
+        let (placed, failed) =
+            self.resolve_fts5_insert_rowids(root, rows, or_conflict, updating).await?;
+        Ok((Self::fts5_rows_at(rows, &placed), failed))
+    }
+
+    #[cfg(feature = "ext-fts5")]
+    fn fts5_rows_at(rows: &[LiveVtabInsertRow], placed: &[(usize, i64)]) -> Vec<LiveVtabInsertRow> {
+        placed
+            .iter()
+            .map(|&(idx, rowid)| LiveVtabInsertRow {
+                explicit_rowid: Some(SqliteValue::Integer(rowid)),
+                values: rows[idx].values.clone(),
+            })
+            .collect()
+    }
+
+    /// The rowids `%_content` (rooted at `root`; `%_docsize` for a table that
+    /// does not keep its rows) gives an INSERT's rows, by the rules of the
+    /// INTEGER PRIMARY KEY that stock inserts them under: a row without one
+    /// takes the highest rowid plus one, and a live rowid is a conflict.
+    ///
+    /// Returns the index and the rowid of each row that goes in. `OR REPLACE`
+    /// takes all, `OR IGNORE` leaves out those with a conflict, and `OR FAIL`
+    /// ends at the first and returns its error too.
+    #[cfg(feature = "ext-fts5")]
+    async fn resolve_fts5_insert_rowids(
+        &self,
+        root: PageNumber,
+        rows: &[LiveVtabInsertRow],
+        or_conflict: Option<fsqlite_ast::ConflictAction>,
+        updating: &[i64],
+    ) -> Result<(Vec<(usize, i64)>, Option<FrankenError>)> {
+        let replace = or_conflict == Some(fsqlite_ast::ConflictAction::Replace);
         self.with_integrity_txn(async |cx, txn| {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
             let mut max = if cursor.last(cx).await? {
@@ -81102,7 +81748,7 @@ impl Connection {
             };
             let mut seen = HashSet::with_capacity(rows.len());
             let mut vacated = HashSet::with_capacity(updating.len());
-            let mut result = Vec::with_capacity(rows.len());
+            let mut result: Vec<(usize, i64)> = Vec::with_capacity(rows.len());
             for (idx, row) in rows.iter().enumerate() {
                 if let Some(old) = updating.get(idx) {
                     seen.remove(old);
@@ -81122,16 +81768,423 @@ impl Connection {
                 if !replace && (duplicate
                     || (!vacated.contains(&rowid) && cursor.table_move_to(cx, rowid).await?.is_found()))
                 {
-                    return Err(FrankenError::PrimaryKeyViolation { columns: String::new() });
+                    if or_conflict == Some(fsqlite_ast::ConflictAction::Ignore) {
+                        continue;
+                    }
+                    // Stock has inserted the rows before this one by now, and
+                    // undoing them does not take back last_insert_rowid().
+                    if updating.is_empty() && let Some(&(_, last)) = result.last() {
+                        self.record_last_insert_rowid(last);
+                    }
+                    let error = FrankenError::PrimaryKeyViolation { columns: String::new() };
+                    if or_conflict == Some(fsqlite_ast::ConflictAction::Fail) {
+                        return Ok((result, Some(error)));
+                    }
+                    return Err(error);
                 }
                 max = max.max(Some(rowid));
-                result.push(LiveVtabInsertRow {
-                    explicit_rowid: Some(SqliteValue::Integer(rowid)),
-                    values: row.values.clone(),
-                });
+                result.push((idx, rowid));
             }
-            Ok(result)
+            Ok((result, None))
         }).await
+    }
+
+    /// The root of the `%_content` of a table whose writes
+    /// [`Self::write_fts5_rows`] can append: one that keeps its own
+    /// rows. A `locale=1` table is not one, because a row's locales are part
+    /// of what was indexed and native `%_content` rows do not hold them.
+    #[cfg(feature = "ext-fts5")]
+    fn fts5_appendable_content_root(&self, table_name: &str) -> Result<Option<PageNumber>> {
+        let appendable = self
+            .vtab_instances
+            .borrow()
+            .get(&table_name.to_ascii_uppercase())
+            .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+            .is_some_and(|fts5| fts5_stores_full_content(fts5) && !fts5.config().locale_enabled());
+        let rootless = self
+            .schema
+            .borrow()
+            .iter()
+            .any(|table| table.name.eq_ignore_ascii_case(table_name) && table.root_page == 0);
+        let name = format!("{table_name}_content");
+        if !appendable
+            || !rootless
+            || !self.schema_table_exists(&format!("{table_name}_data"))
+            || !self
+                .original_ddl_sql
+                .borrow()
+                .get(&name.to_ascii_lowercase())
+                .is_some_and(|sql| ddl_matches_fts5_internal_content_shadow(sql))
+        {
+            return Ok(None);
+        }
+        match self.fts5_pager_shadow_layout(&name) {
+            Some((root_page, _)) if root_page > 0 => {
+                page_number_from_schema_root(root_page, &name, "fts5 content shadow").map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Take the `retired` rowids out of an FTS5 table and put the `added` rows
+    /// in; a rowid in both is replaced.
+    ///
+    /// Stock's way: append one segment that holds a delete marker for each
+    /// term of the retired rows next to the new rows' postings. The cost
+    /// follows the rows written, not the size of the index. A long statement
+    /// is written in batches, as stock flushes its pending hash, so its memory
+    /// is bounded too.
+    ///
+    /// A table that keeps its own rows has the retired text in `%_content`.
+    /// For any other, `given` says what the retired rows were indexed as: the
+    /// content table's values, or those of a `'delete'` command. As in stock,
+    /// terms it does not name keep their postings, and totals that would go
+    /// below zero are corruption.
+    ///
+    /// The caller has resolved rowid conflicts. The whole index is rewritten
+    /// only where a segment cannot carry the change: before the first one
+    /// exists, to retire a row under `secure-delete` (which must remove the
+    /// postings, not hide them), for a table with locales, and where the index
+    /// does not match the rows of a table that keeps them.
+    #[cfg(feature = "ext-fts5")]
+    async fn write_fts5_rows(
+        &self,
+        table_name: &str,
+        retired: &BTreeSet<i64>,
+        added: &BTreeMap<i64, &[SqliteValue]>,
+        given: Option<&HashMap<i64, Vec<SqliteValue>>>,
+    ) -> Result<()> {
+        /// How much text one segment covers. Stock's `hashsize` allows one
+        /// megabyte of postings, which is about as much text.
+        const BATCH_BYTES: usize = 4 << 20;
+
+        let key = table_name.to_ascii_uppercase();
+        let cx = self.op_cx()?;
+        self.with_active_live_vtab_instance(&cx, table_name, "xBegin", |instance| {
+            self.begin_live_vtab_transaction_if_needed(table_name, instance, &cx)
+        })?;
+        let missing = || FrankenError::Internal(format!("missing FTS5 instance: {table_name}"));
+        let (is_lazy, secure_delete, locales, has_docsize, column_count) = {
+            let instances = self.vtab_instances.borrow();
+            let fts5 = instances
+                .get(&key)
+                .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+                .ok_or_else(missing)?;
+            let config = fts5.config();
+            (
+                fts5.is_lazy_on_disk(),
+                config.secure_delete_enabled(),
+                config.locale_enabled(),
+                config.columnsize_enabled(),
+                fts5.columns().len(),
+            )
+        };
+        // Only the segments know what such a table has left after a write, so
+        // it is read from them from then on, as after a reopen.
+        let settles = given.is_some();
+        let touched: BTreeSet<i64> =
+            retired.iter().copied().chain(added.keys().copied()).collect();
+        let mut rest: VecDeque<i64> = touched.into_iter().collect();
+        while !rest.is_empty() {
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            let mut batch = Vec::new();
+            let mut old_rows: Vec<(i64, Cow<'_, [SqliteValue]>)> = Vec::new();
+            // The rowids `%_docsize` has, which are the rows a table without
+            // its own rows counts. With `columnsize=0` it goes by its totals.
+            let mut counted: HashSet<i64> = HashSet::new();
+            let (structure, averages) = self
+                .with_lazy_fts5_reader(table_name, async |reader| {
+                    let mut bytes = 0;
+                    while bytes < BATCH_BYTES
+                        && let Some(rowid) = rest.pop_front()
+                    {
+                        batch.push(rowid);
+                        if retired.contains(&rowid) {
+                            let values = match given {
+                                Some(given) => {
+                                    given.get(&rowid).map(|values| Cow::Borrowed(values.as_slice()))
+                                }
+                                None => {
+                                    reader.content_values(rowid, column_count).await?.map(Cow::Owned)
+                                }
+                            };
+                            if let Some(values) = values {
+                                bytes += fts5_row_bytes(&values);
+                                old_rows.push((rowid, values));
+                            }
+                        }
+                        bytes += added.get(&rowid).map_or(0, |values| fts5_row_bytes(values));
+                        let is_counted = if has_docsize {
+                            settles && reader.read_docsize(rowid, column_count).await?.is_some()
+                        } else {
+                            retired.contains(&rowid)
+                        };
+                        if is_counted {
+                            counted.insert(rowid);
+                        }
+                    }
+                    let structure = match reader.read_data_block(FTS5_STRUCTURE_ROWID).await? {
+                        Some(block) => Some(Fts5StructureRecord::decode(&block)?),
+                        None => None,
+                    };
+                    let averages = match reader.read_data_block(FTS5_AVERAGES_ROWID).await? {
+                        Some(block) => Some(Fts5AveragesRecord::decode(&block, column_count)?),
+                        None => None,
+                    };
+                    Ok((structure, averages))
+                })
+                .await?;
+            let new_rows: Vec<(i64, &[SqliteValue])> = batch
+                .iter()
+                .filter_map(|rowid| added.get(rowid).map(|values| (*rowid, *values)))
+                .collect();
+            if old_rows.is_empty() && new_rows.is_empty() {
+                continue;
+            }
+
+            // An in-memory table without a segment has not laid down all of
+            // its shadows yet. A lazy one had a segment when it was opened.
+            // A BLOB's index text is not certain to be what stock made of it.
+            let appendable = structure
+                .filter(|structure| {
+                    is_lazy
+                        || structure.segment_count() > 0
+                        || (given.is_some() && new_rows.is_empty())
+                })
+                .zip(averages)
+                .filter(|_| {
+                    !locales
+                        && (!secure_delete || old_rows.is_empty())
+                        && !old_rows
+                            .iter()
+                            .any(|(_, values)| values.iter().any(|v| v.as_blob_bytes().is_some()))
+                });
+            let flush = match appendable {
+                None => None,
+                Some((mut structure, averages)) => {
+                    // bd-kon3m: only `contentless_delete=1` tracks origins.
+                    if structure.uses_origin_tracking() {
+                        structure.strip_origin_tracking();
+                    }
+                    let segid = structure.allocate_segid()?;
+                    let old_docs: Vec<(i64, &[SqliteValue])> =
+                        old_rows.iter().map(|(rowid, values)| (*rowid, values.as_ref())).collect();
+                    let flush = self
+                        .vtab_instances
+                        .borrow()
+                        .get(&key)
+                        .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+                        .ok_or_else(missing)?
+                        .encode_incremental_write_flush(
+                            &old_docs, &new_rows, &structure, &averages, segid,
+                        )?;
+                    if flush.is_none() && given.is_some() {
+                        return Err(FrankenError::DatabaseCorrupt {
+                            detail: format!(
+                                "FTS5 table {table_name} never indexed the values a row was removed with"
+                            ),
+                        });
+                    }
+                    flush
+                }
+            };
+            let Some(flush) = flush else {
+                batch.extend(rest);
+                return self.rewrite_fts5_index(table_name, &batch, retired, added).await;
+            };
+
+            let old_rowids: Vec<i64> = old_rows.iter().map(|(rowid, _)| *rowid).collect();
+            drop(old_rows);
+            if settles {
+                let gone: Vec<i64> =
+                    old_rowids.iter().copied().filter(|rowid| counted.contains(rowid)).collect();
+                let grown = new_rows
+                    .iter()
+                    .filter(|(rowid, _)| {
+                        !counted.contains(rowid) || gone.binary_search(rowid).is_ok()
+                    })
+                    .count();
+                self.apply_fts5_rows(table_name, &gone, &new_rows, grown, true)?;
+            } else {
+                self.apply_fts5_rows(table_name, &old_rowids, &new_rows, new_rows.len(), false)?;
+            }
+            self.append_fts5_segment(table_name, flush, None, has_docsize).await?;
+            if has_docsize {
+                let gone = Self::fts5_rowids_without_new_row(&old_rowids, &new_rows);
+                self.delete_storage_table_rows(&format!("{table_name}_docsize"), &gone).await?;
+            }
+            if given.is_none() {
+                self.write_fts5_content_rows(table_name, &old_rowids, &new_rows).await?;
+            }
+            self.maybe_merge_rootpage_zero_fts5_segments(table_name).await?;
+        }
+        Ok(())
+    }
+
+    /// Bring the live instance in step with rows the shadow tables gained and
+    /// lost: a lazy one only counts them, an in-memory one indexes them.
+    /// `settle` makes an in-memory one lazy first.
+    #[cfg(feature = "ext-fts5")]
+    fn apply_fts5_rows(
+        &self,
+        table_name: &str,
+        old_rowids: &[i64],
+        new_rows: &[(i64, &[SqliteValue])],
+        new_row_count: usize,
+        settle: bool,
+    ) -> Result<()> {
+        let cx = self.op_cx()?;
+        self.with_active_live_vtab_instance(&cx, table_name, "xUpdate", |instance| {
+            let fts5 = instance.as_any_mut().downcast_mut::<Fts5Table>().ok_or_else(|| {
+                FrankenError::Internal(format!("missing FTS5 instance: {table_name}"))
+            })?;
+            if settle && !fts5.is_lazy_on_disk() {
+                fts5.mark_lazy_on_disk(fts5.row_count());
+            }
+            if fts5.is_lazy_on_disk() {
+                let new_rowids: Vec<i64> = new_rows.iter().map(|(rowid, _)| *rowid).collect();
+                fts5.note_lazy_deleted_rows(old_rowids);
+                fts5.note_lazy_inserted_rows(&new_rowids, new_row_count);
+                return Ok(());
+            }
+            // Not xUpdate, which refuses to delete from a plain contentless
+            // table: the `'delete'` command may.
+            fts5.ensure_shadow_rows_materializable_for_mutation()?;
+            for &rowid in old_rowids {
+                fts5.delete_document(rowid);
+            }
+            for (rowid, values) in new_rows {
+                let mut args = Vec::with_capacity(values.len() + 2);
+                args.push(SqliteValue::Null);
+                args.push(SqliteValue::Integer(*rowid));
+                args.extend(values.iter().cloned());
+                instance.update(&cx, &args)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "ext-fts5")]
+    fn fts5_rowids_without_new_row(
+        old_rowids: &[i64],
+        new_rows: &[(i64, &[SqliteValue])],
+    ) -> Vec<i64> {
+        old_rowids
+            .iter()
+            .copied()
+            .filter(|rowid| new_rows.binary_search_by_key(rowid, |(new, _)| *new).is_err())
+            .collect()
+    }
+
+    /// Write `new_rows` to `%_content`, and drop the `old_rowids` that do not
+    /// come back from it.
+    #[cfg(feature = "ext-fts5")]
+    async fn write_fts5_content_rows(
+        &self,
+        table_name: &str,
+        old_rowids: &[i64],
+        new_rows: &[(i64, &[SqliteValue])],
+    ) -> Result<()> {
+        let content_name = format!("{table_name}_content");
+        let gone = Self::fts5_rowids_without_new_row(old_rowids, new_rows);
+        self.delete_storage_table_rows(&content_name, &gone).await?;
+        self.upsert_storage_table_rows(
+            &content_name,
+            new_rows.iter().map(|(rowid, values)| {
+                let mut record = Vec::with_capacity(values.len() + 1);
+                record.push(SqliteValue::Integer(*rowid));
+                record.extend(values.iter().cloned());
+                (*rowid, record)
+            }),
+        )
+        .await
+    }
+
+    /// The part of [`Self::write_fts5_rows`] that is left when a segment
+    /// cannot carry the change: apply it for `rowids` and encode the index
+    /// again from all rows.
+    #[cfg(feature = "ext-fts5")]
+    async fn rewrite_fts5_index(
+        &self,
+        table_name: &str,
+        rowids: &[i64],
+        retired: &BTreeSet<i64>,
+        added: &BTreeMap<i64, &[SqliteValue]>,
+    ) -> Result<()> {
+        let old_rowids: Vec<i64> =
+            rowids.iter().copied().filter(|rowid| retired.contains(rowid)).collect();
+        let new_rows: Vec<(i64, &[SqliteValue])> = rowids
+            .iter()
+            .filter_map(|rowid| added.get(rowid).map(|values| (*rowid, *values)))
+            .collect();
+        self.promote_lazy_fts5_table(table_name).await?;
+        self.apply_fts5_rows(table_name, &old_rowids, &new_rows, new_rows.len(), false)?;
+        self.persist_rootpage_zero_fts5_shadow_rows(table_name).await?;
+        Ok(())
+    }
+
+    /// Drop the in-memory index of a table whose segments now hold all of it:
+    /// it is read from them from here on, as after a reopen.
+    #[cfg(feature = "ext-fts5")]
+    async fn settle_fts5_on_disk(&self, table_name: &str) -> Result<()> {
+        if !self.schema_table_exists(&format!("{table_name}_data")) {
+            return Ok(());
+        }
+        let has_segment = self
+            .with_lazy_fts5_reader(table_name, async |reader| {
+                Ok(match reader.read_data_block(FTS5_STRUCTURE_ROWID).await? {
+                    Some(block) => Fts5StructureRecord::decode(&block)?.segment_count() > 0,
+                    None => false,
+                })
+            })
+            .await?;
+        if has_segment
+            && let Some(fts5) = self
+                .vtab_instances
+                .borrow_mut()
+                .get_mut(&table_name.to_ascii_uppercase())
+                .and_then(|instance| instance.as_any_mut().downcast_mut::<Fts5Table>())
+                .filter(|fts5| !fts5.config().locale_enabled())
+        {
+            fts5.mark_lazy_on_disk(fts5.row_count());
+        }
+        Ok(())
+    }
+
+    /// Where a table that does not keep its rows takes the next free rowid
+    /// from, if one of `rows` needs it: `%_docsize` has an entry for each row.
+    #[cfg(feature = "ext-fts5")]
+    fn fts5_docsize_root_for_new_rowids(
+        &self,
+        table_name: &str,
+        rows: &[LiveVtabInsertRow],
+    ) -> Result<Option<PageNumber>> {
+        let numbered = |row: &LiveVtabInsertRow| {
+            row.explicit_rowid.as_ref().is_some_and(|rowid| !rowid.is_null())
+        };
+        if rows.iter().all(numbered) || !self.schema_table_exists(&format!("{table_name}_data")) {
+            return Ok(None);
+        }
+        let has_docsize = {
+            let instances = self.vtab_instances.borrow();
+            match instances
+                .get(&table_name.to_ascii_uppercase())
+                .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+            {
+                Some(fts5) if !fts5_stores_full_content(fts5) => fts5.config().columnsize_enabled(),
+                _ => return Ok(None),
+            }
+        };
+        if !has_docsize {
+            return Err(FrankenError::DatatypeMismatch);
+        }
+        let name = format!("{table_name}_docsize");
+        match self.fts5_pager_shadow_layout(&name) {
+            Some((root_page, _)) if root_page > 0 => {
+                page_number_from_schema_root(root_page, &name, "fts5 docsize shadow").map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     #[cfg(feature = "ext-fts5")]
@@ -81153,13 +82206,41 @@ impl Connection {
         self.upsert_storage_table_rows(&format!("{table_name}_content"), records).await
     }
 
+    /// The conflict that ends an `OR FAIL` statement on a virtual table after
+    /// `changes` rows. Without this state the statement would take them back.
+    fn fail_after_vtab_rows(&self, error: FrankenError, changes: usize) -> FrankenError {
+        self.record_after_trigger_error_state(changes, Some(self.current_last_insert_rowid()));
+        error
+    }
+
+    /// Insert `rows` into a live virtual table under the statement's `OR`
+    /// clause. Returns the rowids of the rows that went in, which `OR IGNORE`
+    /// makes fewer, and the conflict that ended an `OR FAIL` after them.
     async fn execute_live_vtab_insert_rows(
         &self,
         table_name: &str,
         rows: &[LiveVtabInsertRow],
-        replace: bool,
-    ) -> Result<Vec<i64>> {
+        or_conflict: Option<fsqlite_ast::ConflictAction>,
+    ) -> Result<(Vec<i64>, Option<FrankenError>)> {
         let cx = self.op_cx()?;
+        let replace = or_conflict == Some(fsqlite_ast::ConflictAction::Replace);
+        let mut failed = None;
+        #[cfg(feature = "ext-fts5")]
+        if let Some(root) = self.fts5_appendable_content_root(table_name)? {
+            let (placed, failed) =
+                self.resolve_fts5_insert_rowids(root, rows, or_conflict, &[]).await?;
+            // The last of several rows for one rowid is the one that stays.
+            let added: BTreeMap<i64, &[SqliteValue]> = placed
+                .iter()
+                .map(|&(idx, rowid)| (rowid, rows[idx].values.as_slice()))
+                .collect();
+            let retired = if replace { added.keys().copied().collect() } else { BTreeSet::new() };
+            self.write_fts5_rows(table_name, &retired, &added, None).await?;
+            if let Some(&(_, last)) = placed.last() {
+                self.record_last_insert_rowid(last);
+            }
+            return Ok((placed.into_iter().map(|(_, rowid)| rowid).collect(), failed));
+        }
         #[cfg(feature = "ext-fts5")]
         let stored = self.fts5_stored_unindexed_columns(table_name);
         #[cfg(feature = "ext-fts5")]
@@ -81168,8 +82249,22 @@ impl Connection {
         let rows = if stored.is_empty() {
             rows
         } else {
-            sparse_rows = self.prepare_fts5_sparse_insert(table_name, &stored, rows, replace, &[]).await?;
+            (sparse_rows, failed) =
+                self.prepare_fts5_sparse_insert(table_name, &stored, rows, or_conflict, &[]).await?;
             &sparse_rows
+        };
+        #[cfg(feature = "ext-fts5")]
+        let numbered_rows;
+        #[cfg(feature = "ext-fts5")]
+        let rows = match self.fts5_docsize_root_for_new_rowids(table_name, rows)? {
+            None => rows,
+            Some(root) => {
+                // A live rowid is no conflict here (bd-qxdk4).
+                let replace = Some(fsqlite_ast::ConflictAction::Replace);
+                let (placed, _) = self.resolve_fts5_insert_rowids(root, rows, replace, &[]).await?;
+                numbered_rows = Self::fts5_rows_at(rows, &placed);
+                &numbered_rows
+            }
         };
         #[cfg(feature = "ext-fts5")]
         if replace {
@@ -81234,12 +82329,27 @@ impl Connection {
             }
             contentless.then_some(new_row_count)
         };
+        #[cfg(feature = "ext-fts5")]
+        let contentless_rows = || {
+            let instances = self.vtab_instances.borrow();
+            instances
+                .get(&key)
+                .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+                .filter(|fts5| {
+                    fts5.config().content_mode() == fsqlite_ext_fts5::ContentMode::Contentless
+                        && !fts5.is_lazy_on_disk()
+                })
+                .map(Fts5Table::row_count)
+        };
+        #[cfg(feature = "ext-fts5")]
+        let rows_before = contentless_rows();
+        let mut left_out = HashSet::new();
         let (inserted_rowids, patch_first_column_with_rowid) = self
             .with_active_live_vtab_instance(&cx, table_name, "xBegin/xUpdate", |instance| {
                 self.begin_live_vtab_transaction_if_needed(table_name, instance, &cx)?;
                 let patch_first_column_with_rowid = is_rtree_instance(instance);
                 let mut inserted_rowids = Vec::with_capacity(rows.len());
-                for row in rows {
+                for (idx, row) in rows.iter().enumerate() {
                     let mut args = Vec::with_capacity(row.values.len() + 2);
                     args.push(SqliteValue::Null);
                     let new_rowid = if patch_first_column_with_rowid {
@@ -81265,22 +82375,52 @@ impl Connection {
                     }
                     args.push(new_rowid);
                     args.extend(row.values.iter().cloned());
-                    let rowid = instance.update(&cx, &args)?.ok_or_else(|| {
-                        FrankenError::Internal(format!(
-                            "virtual table {table_name} did not return a rowid for INSERT",
-                        ))
-                    })?;
+                    let rowid = match (instance.update(&cx, &args), or_conflict) {
+                        (Err(error), Some(fsqlite_ast::ConflictAction::Ignore))
+                            if error_is_conflict_resolvable(&error) =>
+                        {
+                            left_out.insert(idx);
+                            continue;
+                        }
+                        (Err(error), Some(fsqlite_ast::ConflictAction::Fail))
+                            if error_is_conflict_resolvable(&error) =>
+                        {
+                            left_out.extend(idx..rows.len());
+                            failed = Some(error);
+                            break;
+                        }
+                        (updated, _) => updated?.ok_or_else(|| {
+                            FrankenError::Internal(format!(
+                                "virtual table {table_name} did not return a rowid for INSERT",
+                            ))
+                        })?,
+                    };
                     inserted_rowids.push(rowid);
                     self.record_last_insert_rowid(rowid);
                 }
                 Ok((inserted_rowids, patch_first_column_with_rowid))
             })?;
+        let kept_rows: Vec<LiveVtabInsertRow>;
+        let rows = if left_out.is_empty() {
+            rows
+        } else {
+            kept_rows = rows
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !left_out.contains(idx))
+                .map(|(_, row)| row.clone())
+                .collect();
+            &kept_rows
+        };
+        if rows.is_empty() {
+            return Ok((inserted_rowids, failed));
+        }
 
         // Before the FTS5 path, which takes every rootpage=0 table for FTS5.
         #[cfg(feature = "ext-rtree")]
         if self.is_live_shadow_rtree_instance(table_name) {
             self.persist_rtree_shadow_writes(table_name).await?;
-            return Ok(inserted_rowids);
+            return Ok((inserted_rowids, failed));
         }
         #[cfg(feature = "ext-fts5")]
         if self
@@ -81302,7 +82442,14 @@ impl Connection {
                     })?;
                 fts5.note_lazy_inserted_rows(&inserted_rowids, new_row_count);
             }
-            return Ok(inserted_rowids);
+            // A row laid over another counts once more in the totals `bm25()`
+            // reads. The in-memory index holds it once, so leave that behind.
+            if let (Some(before), Some(after)) = (rows_before, contentless_rows())
+                && after < before.saturating_add(inserted_rowids.len())
+            {
+                Box::pin(self.settle_fts5_on_disk(table_name)).await?;
+            }
+            return Ok((inserted_rowids, failed));
         }
 
         self.persist_materialized_live_vtab_rows(
@@ -81313,7 +82460,7 @@ impl Connection {
         )
         .await?;
 
-        Ok(inserted_rowids)
+        Ok((inserted_rowids, failed))
     }
 
     /// Execute a `DELETE` against a live virtual-table instance (FTS5, R-Tree,
@@ -81377,6 +82524,21 @@ impl Connection {
         if rowids.is_empty() {
             return Ok(0);
         }
+        #[cfg(feature = "ext-fts5")]
+        if self
+            .vtab_instances
+            .borrow()
+            .get(&table_name.to_ascii_uppercase())
+            .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+            .is_some_and(|fts5| {
+                fts5.config().content_mode() == fsqlite_ext_fts5::ContentMode::Contentless
+                    && !fts5.config().contentless_delete_enabled()
+            })
+        {
+            return Err(FrankenError::function_error(format!(
+                "cannot DELETE from contentless fts5 table: {table_name}"
+            )));
+        }
 
         self.execute_live_vtab_delete_rowids(&table_name, &rowids)
             .await
@@ -81404,6 +82566,9 @@ impl Connection {
         // delete the old row and insert a partial one, corrupting the index.
         #[cfg(feature = "ext-fts5")]
         let mut update_sparse_only = false;
+        // Raised for the first row, so an UPDATE that finds none is accepted.
+        #[cfg(feature = "ext-fts5")]
+        let mut refusal: Option<String> = None;
         #[cfg(feature = "ext-fts5")]
         {
             let key = table_name.to_ascii_uppercase();
@@ -81443,12 +82608,11 @@ impl Connection {
                 update_sparse_only = stores_unindexed && assigned.iter().all(|name|
                     columns.iter().any(|col| col.eq_ignore_ascii_case(name)) && !required.contains(name));
                 if !delete_enabled && !update_sparse_only {
-                    return Err(FrankenError::function_error(format!("cannot UPDATE contentless fts5 table: {table_name}")));
-                }
-                if !update_sparse_only && !required.is_subset(&assigned) {
-                    return Err(FrankenError::function_error(format!(
+                    refusal = Some(format!("cannot UPDATE contentless fts5 table: {table_name}"));
+                } else if !update_sparse_only && !required.is_subset(&assigned) {
+                    refusal = Some(format!(
                         "cannot UPDATE a subset of columns on fts5 contentless-delete table: {table_name}"
-                    )));
+                    ));
                 }
             }
         }
@@ -81459,28 +82623,31 @@ impl Connection {
         #[cfg(feature = "ext-fts5")]
         let stored = self.fts5_stored_unindexed_columns(&table_name);
         #[cfg(feature = "ext-fts5")]
+        let external = self.fts5_external_write_source(&table_name)?;
+        #[cfg(feature = "ext-fts5")]
         let moves_rowid = self.is_live_fts5_instance(&table_name) && self.hidden_rowid_update_target(
             &table_name, self.targets_shadowed_main(&update.table.name), &update.assignments,
-        ).is_some() && (!stored.is_empty() || self.rootpage_zero_fts5_has_internal_content_shadow(&table_name));
+        ).is_some() && (!stored.is_empty() || external.is_some()
+            || self.rootpage_zero_fts5_has_internal_content_shadow(&table_name));
         #[cfg(not(feature = "ext-fts5"))]
         let moves_rowid = false;
-        let images = if moves_rowid {
-            self.collect_projected_update_rows(update, params, true, Some(&mut destinations)).await?
-        } else if update
-            .assignments
-            .iter()
-            .any(|assignment| expr_has_subquery_or_in_table(&assignment.value))
-        {
-            // bd-9rvet: the row-image evaluator cannot run a SET subquery, so
-            // the SELECT over the target projects the SET values instead. Stock
-            // also computes every new row before the first xUpdate.
-            self.collect_projected_update_rows(update, params, true, None)
-                .await?
-        } else {
-            self.collect_update_trigger_rows_with_rowids(update, params).await?
-        };
+        // bd-9rvet: the SELECT over the target projects the SET values too. The
+        // row-image evaluator can run no subquery and knows no rowid, and stock
+        // also computes every new row before the first xUpdate.
+        let images = self
+            .collect_projected_update_rows(
+                update,
+                params,
+                true,
+                moves_rowid.then_some(&mut destinations),
+            )
+            .await?;
         if images.is_empty() {
             return Ok(0);
+        }
+        #[cfg(feature = "ext-fts5")]
+        if let Some(refusal) = refusal {
+            return Err(FrankenError::function_error(refusal));
         }
         let mut old_rowids = Vec::with_capacity(images.len());
         let mut new_rows = Vec::with_capacity(images.len());
@@ -81500,15 +82667,59 @@ impl Connection {
         // persistence path until it can consume an update delta directly.
         #[cfg(feature = "ext-fts5")]
         if self.is_live_fts5_instance(&table_name) {
+            if let Some(content) = &external {
+                // Only the index changes: stock leaves the content table to
+                // the statement's author, and no rowid is a conflict.
+                let given = self.fts5_external_content_rows(content, &old_rowids).await?;
+                let retired = old_rowids.iter().copied().collect();
+                let rowids: Vec<i64> = new_rows
+                    .iter()
+                    .filter_map(|row| row.explicit_rowid.as_ref().map(SqliteValue::to_integer))
+                    .collect();
+                let added = rowids
+                    .iter()
+                    .copied()
+                    .zip(new_rows.iter().map(|row| row.values.as_slice()))
+                    .collect();
+                self.write_fts5_rows(&table_name, &retired, &added, Some(&given)).await?;
+                // Stock sets it by writing the row's sizes to `%_docsize`, which
+                // a `columnsize=0` table does not keep.
+                let keeps_sizes = self
+                    .vtab_instances
+                    .borrow()
+                    .get(&table_name.to_ascii_uppercase())
+                    .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+                    .is_some_and(|fts5| fts5.config().columnsize_enabled());
+                if keeps_sizes && let Some(&last) = rowids.last() {
+                    self.record_last_insert_rowid(last);
+                }
+                return Ok(old_rowids.len());
+            }
             if moves_rowid && stored.is_empty() {
                 return self.move_stored_fts5_rows(update, &old_rowids, new_rows).await;
+            }
+            if self.fts5_appendable_content_root(&table_name)?.is_some() {
+                let retired = old_rowids.iter().copied().collect();
+                let added = old_rowids
+                    .iter()
+                    .copied()
+                    .zip(new_rows.iter().map(|row| row.values.as_slice()))
+                    .collect();
+                self.write_fts5_rows(&table_name, &retired, &added, None).await?;
+                // Stock writes the row to `%_content` again, which sets it.
+                if let Some(&last) = old_rowids.last() {
+                    self.record_last_insert_rowid(last);
+                }
+                return Ok(old_rowids.len());
             }
             if update_sparse_only {
                 self.fts5_sparse_content_root(&table_name, &stored)?;
                 self.persist_fts5_sparse_values(&table_name, &stored, &new_rows, &old_rowids).await?;
                 return Ok(old_rowids.len());
             }
-            let replace = moves_rowid && update.or_conflict == Some(fsqlite_ast::ConflictAction::Replace);
+            let replace = update
+                .or_conflict
+                .filter(|action| moves_rowid && *action == fsqlite_ast::ConflictAction::Replace);
             if moves_rowid {
                 // Check every destination before retiring any old postings.
                 self.prepare_fts5_sparse_insert(&table_name, &stored, &new_rows, replace, &old_rowids).await?;
@@ -81562,26 +82773,53 @@ impl Connection {
         self.with_active_live_vtab_instance(&cx, name, "xBegin", |instance| {
             self.begin_live_vtab_transaction_if_needed(name, instance, &cx)
         })?;
-        self.promote_lazy_fts5_table(name).await?;
+        let appends = self.fts5_appendable_content_root(name)?.is_some();
+        let live = if appends {
+            let destinations: Vec<i64> = rows
+                .iter()
+                .filter_map(|row| row.explicit_rowid.as_ref().map(SqliteValue::to_integer))
+                .collect();
+            self.with_lazy_fts5_reader(name, async |reader| {
+                let mut live = HashSet::new();
+                for rowid in destinations {
+                    if reader.content_values(rowid, 0).await?.is_some() {
+                        live.insert(rowid);
+                    }
+                }
+                Ok(live)
+            })
+            .await?
+        } else {
+            self.promote_lazy_fts5_table(name).await?;
+            HashSet::new()
+        };
         let assigned = Self::assignment_target_column_names(&update.assignments);
-        let changed = self.with_active_live_vtab_instance(&cx, name, "xUpdate", |instance| {
+        let mut moves: Vec<(i64, i64, Vec<SqliteValue>)> = Vec::with_capacity(rows.len());
+        // None marks a vacated rowid, Some points to the row that took it.
+        let mut overlay: HashMap<i64, Option<usize>> = HashMap::new();
+        let mut failed = None;
+        // Validate the entire sequence before changing any postings.
+        self.with_active_live_vtab_instance(&cx, name, "xUpdate", |instance| {
             let table = instance.as_any().downcast_ref::<Fts5Table>()
                 .ok_or_else(|| FrankenError::Internal(format!("{name} is not an FTS5 table")))?;
-            // Validate the entire sequence before changing any postings. None
-            // marks a vacated rowid, Some points to a prior replacement.
-            let mut overlay: HashMap<i64, Option<usize>> = HashMap::new();
-            let mut moves: Vec<(i64, i64, Vec<SqliteValue>)> = Vec::with_capacity(rows.len());
             for (&old, row) in old_rowids.iter().zip(rows) {
                 let Some(SqliteValue::Integer(new)) = row.explicit_rowid else {
                     return Err(FrankenError::Internal("missing FTS5 rowid destination".into()));
                 };
-                let occupied = new != old && overlay.get(&new)
-                    .map_or_else(|| table.has_document_or_shadow_rowid(new), Option::is_some);
+                let occupied = new != old && overlay.get(&new).map_or_else(
+                    || live.contains(&new) || table.has_document_or_shadow_rowid(new),
+                    Option::is_some,
+                );
                 if occupied {
+                    let error = FrankenError::PrimaryKeyViolation { columns: String::new() };
                     match update.or_conflict {
                         Some(fsqlite_ast::ConflictAction::Ignore) => continue,
                         Some(fsqlite_ast::ConflictAction::Replace) => {}
-                        _ => return Err(FrankenError::PrimaryKeyViolation { columns: String::new() }),
+                        Some(fsqlite_ast::ConflictAction::Fail) => {
+                            failed = Some(error);
+                            break;
+                        }
+                        _ => return Err(error),
                     }
                 }
                 let mut values = row.values;
@@ -81596,7 +82834,22 @@ impl Connection {
                 overlay.insert(new, Some(moves.len()));
                 moves.push((old, new, values));
             }
-            let count = moves.len();
+            Ok(())
+        })?;
+        let changed = moves.len();
+        if let Some(&(_, last, _)) = moves.last() {
+            self.record_last_insert_rowid(last);
+        }
+        if appends {
+            let retired = overlay.keys().copied().collect();
+            let added = overlay
+                .iter()
+                .filter_map(|(&rowid, taken)| taken.map(|idx| (rowid, moves[idx].2.as_slice())))
+                .collect();
+            self.write_fts5_rows(name, &retired, &added, None).await?;
+            return failed.map_or(Ok(changed), |e| Err(self.fail_after_vtab_rows(e, changed)));
+        }
+        self.with_active_live_vtab_instance(&cx, name, "xUpdate", |instance| {
             for (old, new, values) in moves {
                 cx.checkpoint().map_err(|_| FrankenError::Abort)?;
                 if old != new && update.or_conflict == Some(fsqlite_ast::ConflictAction::Replace) {
@@ -81606,12 +82859,12 @@ impl Connection {
                 args.extend(values);
                 instance.update(&cx, &args)?;
             }
-            Ok(count)
+            Ok(())
         })?;
         if changed > 0 {
             self.persist_rootpage_zero_fts5_shadow_rows(name).await?;
         }
-        Ok(changed)
+        failed.map_or(Ok(changed), |e| Err(self.fail_after_vtab_rows(e, changed)))
     }
 
     async fn execute_live_vtab_delete_rowids(
@@ -81623,6 +82876,19 @@ impl Connection {
             return Ok(0);
         }
 
+        #[cfg(feature = "ext-fts5")]
+        if self.fts5_appendable_content_root(table_name)?.is_some() {
+            let retired = rowids.iter().copied().collect();
+            self.write_fts5_rows(table_name, &retired, &BTreeMap::new(), None).await?;
+            return Ok(rowids.len());
+        }
+        #[cfg(feature = "ext-fts5")]
+        if let Some(content) = self.fts5_external_write_source(table_name)? {
+            let given = self.fts5_external_content_rows(&content, rowids).await?;
+            let retired = rowids.iter().copied().collect();
+            self.write_fts5_rows(table_name, &retired, &BTreeMap::new(), Some(&given)).await?;
+            return Ok(rowids.len());
+        }
         #[cfg(feature = "ext-fts5")]
         let key = table_name.to_ascii_uppercase();
         let root_page = {
@@ -81749,315 +83015,439 @@ impl Connection {
         Ok(deleted)
     }
 
-    #[cfg(feature = "ext-fts5")]
-    async fn execute_fts5_magic_delete_insert(
-        &self,
-        insert: &fsqlite_ast::InsertStatement,
-        params: Option<&[SqliteValue]>,
-    ) -> Result<Option<usize>> {
-        if !self.insert_targets_live_fts5_command_column(insert) {
-            return Ok(None);
-        }
-        let fsqlite_ast::InsertSource::Values(rows) = &insert.source else {
-            return Ok(None);
-        };
-        let [row_exprs] = rows.as_slice() else {
-            return Ok(None);
-        };
-        let source_values = self.evaluate_insert_source_row(row_exprs, params).await?;
-        let Some(SqliteValue::Text(command)) = source_values.first() else {
-            return Ok(None);
-        };
-        if !command.eq_ignore_ascii_case("delete") {
-            return Ok(None);
-        }
-        let rowid = source_values
-            .get(1)
-            .ok_or_else(|| {
-                FrankenError::Internal(format!(
-                    "FTS5 delete command for `{}` is missing rowid argument",
-                    insert.table.name
-                ))
-            })
-            .and_then(Self::coerce_insert_rowid_value)?
-            .ok_or_else(|| FrankenError::TypeMismatch {
-                expected: "non-NULL FTS5 delete rowid".to_owned(),
-                actual: "null".to_owned(),
-            })?;
-        let table_name = insert.table.name.as_str();
-        let stored = self.fts5_stored_unindexed_columns(table_name);
-        if !stored.is_empty() {
-            self.fts5_sparse_content_root(table_name, &stored)?;
-            let cx = self.op_cx()?;
-            self.with_active_live_vtab_instance(&cx, table_name, "xBegin", |instance| {
-                self.begin_live_vtab_transaction_if_needed(table_name, instance, &cx)
-            })?;
-            self.promote_lazy_fts5_table(table_name).await?;
-            self.with_active_live_vtab_instance(&cx, table_name, "delete", |instance| {
-                let fts5 = instance.as_any_mut().downcast_mut::<Fts5Table>()
-                    .ok_or_else(|| FrankenError::internal("missing FTS5 instance for delete command"))?;
-                if fts5.config().contentless_delete_enabled() {
-                    return Err(FrankenError::function_error("'delete' may not be used with a contentless_delete=1 table"));
-                }
-                // The special 'delete' command is valid on a plain contentless
-                // table even though SQL DELETE is forbidden for that table.
-                fts5.ensure_shadow_rows_materializable_for_mutation()?;
-                fts5.delete_document(rowid);
-                Ok(())
-            })?;
-            self.persist_rootpage_zero_fts5_deleted_rowids(table_name).await?;
-            self.delete_storage_table_rows(&format!("{table_name}_content"), &[rowid]).await?;
-            return Ok(Some(1));
-        }
-        let affected = self
-            .execute_live_vtab_delete_rowids(&insert.table.name, &[rowid])
-            .await?;
-        Ok(Some(affected))
-    }
-
+    /// Whether an INSERT names the hidden column that an FTS5 table takes its
+    /// commands in: the one called like the table itself.
     #[cfg(feature = "ext-fts5")]
     fn insert_targets_live_fts5_command_column(
         &self,
         insert: &fsqlite_ast::InsertStatement,
     ) -> bool {
-        if !fts5_insert_uses_command_column(insert) {
-            return false;
-        }
-        let key = insert.table.name.to_ascii_uppercase();
-        let instances = self.vtab_instances.borrow();
-        instances
-            .get(&key)
-            .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
-            .is_some()
+        let table_name = insert.table.name.as_str();
+        insert.columns.iter().any(|column| column.eq_ignore_ascii_case(table_name))
+            && self.is_live_fts5_instance(table_name)
     }
 
+    /// `INSERT INTO ft(ft, ...)`, taken row by row like stock's xUpdate: the
+    /// value of the column named like the table is a command, and a row that
+    /// has NULL there is an ordinary one. Returns the change count, which a
+    /// command raises by one like a row (bd-w4pr1.36).
     #[cfg(feature = "ext-fts5")]
-    async fn execute_fts5_maintenance_insert(
+    async fn execute_fts5_command_insert(
         &self,
         insert: &fsqlite_ast::InsertStatement,
         params: Option<&[SqliteValue]>,
-    ) -> Result<bool> {
-        let Some(command) = fts5_maintenance_insert_command(insert) else {
-            return Ok(false);
-        };
-        if !self.insert_targets_live_fts5_command_column(insert) {
-            return Ok(false);
+    ) -> Result<usize> {
+        enum Target {
+            Command,
+            Argument,
+            Rowid,
+            Column(usize),
         }
 
-        // `'delete-all'` resets the FTS index to empty by rewriting the persisted
-        // `_data` structure directly — WITHOUT hydrating the corpus (the
-        // O(1)-in-corpus reset the lazy epic exists for). It never touches the
-        // content SOURCE, so stock allows it on both CONTENTLESS (content='') and
-        // EXTERNAL-CONTENT (content='<table>') tables — neither keeps an internal
-        // `_content` shadow — and rejects it only on a regular stored-content
-        // table (bd-i3ldw). Handled fully here, before the promote-on-lazy
-        // fallback used by the other commands.
-        if command == Fts5MaintenanceCommand::DeleteAll {
-            if self.rootpage_zero_fts5_has_internal_content_shadow(insert.table.name.as_str()) {
-                return Err(FrankenError::function_error(
-                    "'delete-all' may only be used with a contentless or external content fts5 table",
-                ));
-            }
-            // bd-zdsh2: register the live-vtab transaction BEFORE the delete-all
-            // mutates the instance (persist_..._delete_all -> mark_lazy_on_disk),
-            // mirroring the bd-90m1n fix for execute_live_vtab_delete_rowids and
-            // fixing the reviewer-flagged asymmetry between the two mutation paths.
-            // This keeps the live-vtab instance's transactional bookkeeping
-            // consistent so a ROLLBACK restores the pre-delete-all instance state.
-            // (The observable `count(*)=0`-after-ROLLBACK symptom the review
-            // suspected does NOT reproduce via a normal reopen — the query
-            // re-reads the rolled-back durable image — so this is defensive
-            // consistency hardening, not a fix for a demonstrated divergence.)
-            if self.is_live_fts5_instance(insert.table.name.as_str()) {
-                let cx = self.op_cx()?;
-                let table_name = insert.table.name.as_str();
-                self.with_active_live_vtab_instance(&cx, table_name, "xBegin", |instance| {
-                    self.begin_live_vtab_transaction_if_needed(table_name, instance, &cx)
+        let table_name = insert.table.name.as_str();
+        let (columns, keeps_rows, contentless_delete) = {
+            let instances = self.vtab_instances.borrow();
+            let fts5 = instances
+                .get(&table_name.to_ascii_uppercase())
+                .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+                .ok_or_else(|| {
+                    FrankenError::Internal(format!("missing FTS5 instance: {table_name}"))
                 })?;
-            }
-            self.persist_rootpage_zero_fts5_contentless_delete_all(insert.table.name.as_str())
-                .await?;
-            // Stock executes special FTS5 command inserts via OP_VUpdate, which
-            // increments nChange by 1 on SQLITE_OK (bd-w4pr1.36).
-            self.record_statement_changes(1);
-            return Ok(true);
-        }
-
-        // `'integrity-check'` validates the persisted index WITHOUT hydrating the
-        // corpus: it decodes structure/averages and scans every segment's leaves
-        // through the page-boundary reader, so a decode failure surfaces as an
-        // error. Read-only, so it runs before the promote-on-lazy fallback.
-        if command == Fts5MaintenanceCommand::IntegrityCheck {
-            self.fts5_shadow_integrity_check(insert.table.name.as_str())
-                .await?;
-            self.record_statement_changes(1);
-            return Ok(true);
-        }
-
-        // `'flush'` moves pending in-memory writes to disk. FrankenSQLite persists
-        // every statement synchronously, so there is no pending buffer to flush —
-        // accept it as a no-op, exactly as stock does on a table with no pending
-        // writes.
-        if command == Fts5MaintenanceCommand::Flush {
-            self.record_statement_changes(1);
-            return Ok(true);
-        }
-
-        // `'merge'` merges persisted segments when the optional `rank` parameter
-        // is non-zero (`nMerge == 0` is a stock no-op). Like `'optimize'`, handle
-        // already-optimized and lazy contentless tables without hydrating the
-        // corpus (bd-w4pr1.36).
-        if command == Fts5MaintenanceCommand::Merge {
-            let n_merge = match &insert.source {
-                fsqlite_ast::InsertSource::Values(rows) if rows[0].len() == 2 => {
-                    let values = self.evaluate_insert_source_row(&rows[0], params).await?;
-                    values
-                        .get(1)
-                        .map_or(0, fsqlite_types::value::SqliteValue::to_integer)
+            (
+                fts5.columns().to_vec(),
+                fts5_stores_full_content(fts5),
+                fts5.config().contentless_delete_enabled(),
+            )
+        };
+        let targets = insert
+            .columns
+            .iter()
+            .map(|name| {
+                if let Some(idx) = columns.iter().position(|col| col.eq_ignore_ascii_case(name)) {
+                    Ok(Target::Column(idx))
+                } else if name.eq_ignore_ascii_case(table_name) {
+                    Ok(Target::Command)
+                } else if name.eq_ignore_ascii_case("rank") {
+                    Ok(Target::Argument)
+                } else if is_hidden_rowid_alias_name(name) {
+                    Ok(Target::Rowid)
+                } else {
+                    Err(FrankenError::FunctionError(format!(
+                        "table {table_name} has no column named {name}"
+                    )))
                 }
-                _ => 0,
-            };
-            if n_merge == 0
-                || self
-                    .fts5_persisted_index_is_optimized(insert.table.name.as_str())
-                    .await?
-            {
-                self.record_statement_changes(1);
-                return Ok(true);
-            }
-            let is_lazy_contentless = {
-                let instances = self.vtab_instances.borrow();
-                instances
-                    .get(&insert.table.name.to_ascii_uppercase())
-                    .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
-                    .is_some_and(|fts5| {
-                        fts5.config().content_mode() == fsqlite_ext_fts5::ContentMode::Contentless
-                    })
-                    && self.schema_table_exists(&format!("{}_data", insert.table.name))
-            };
-            if is_lazy_contentless {
-                self.optimize_rootpage_zero_fts5_segments(insert.table.name.as_str())
-                    .await?;
-                self.record_statement_changes(1);
-                return Ok(true);
-            }
-        }
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        // `'optimize'` (bd-aks56), decided before the promote-on-lazy fallback:
-        // an index that is already one tombstone-free, seekable segment is a
-        // no-op, exactly as in stock; a contentless table is merged from its
-        // persisted segments without ever hydrating the corpus (it has no
-        // `_content` to re-index, so the full re-encode below would write an
-        // EMPTY index). Only a content-backed table falls through to promote +
-        // full re-encode.
-        if command == Fts5MaintenanceCommand::Optimize {
-            if self
-                .fts5_persisted_index_is_optimized(insert.table.name.as_str())
-                .await?
-            {
-                self.record_statement_changes(1);
-                return Ok(true);
+        let source = self.evaluate_fts5_command_rows(insert, targets.len(), params).await?;
+        let mut changes = 0;
+        // Neighbouring rows of one kind are written together.
+        let mut retired: HashMap<i64, Vec<SqliteValue>> = HashMap::new();
+        let mut rows: Vec<LiveVtabInsertRow> = Vec::new();
+        for source_row in source {
+            if source_row.len() != targets.len() {
+                return Err(FrankenError::FunctionError(format!(
+                    "{} values for {} columns",
+                    source_row.len(),
+                    targets.len()
+                )));
             }
-            let is_lazy_contentless = {
-                let instances = self.vtab_instances.borrow();
-                instances
-                    .get(&insert.table.name.to_ascii_uppercase())
-                    .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
-                    .is_some_and(|fts5| {
-                        fts5.config().content_mode() == fsqlite_ext_fts5::ContentMode::Contentless
-                    })
-                    && self.schema_table_exists(&format!("{}_data", insert.table.name))
-            };
-            if is_lazy_contentless {
-                self.optimize_rootpage_zero_fts5_segments(insert.table.name.as_str())
-                    .await?;
-                self.record_statement_changes(1);
-                return Ok(true);
+            let mut command = SqliteValue::Null;
+            let mut argument = SqliteValue::Null;
+            let mut rowid = SqliteValue::Null;
+            let mut values = vec![SqliteValue::Null; columns.len()];
+            for (target, value) in targets.iter().zip(source_row) {
+                match target {
+                    Target::Command => command = value,
+                    Target::Argument => argument = value,
+                    Target::Rowid => rowid = value,
+                    Target::Column(idx) => values[*idx] = value,
+                }
             }
-        }
-
-        {
-            let key = insert.table.name.to_ascii_uppercase();
-            let is_lazy = {
-                let instances = self.vtab_instances.borrow();
-                instances
-                    .get(&key)
-                    .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
-                    .is_some_and(Fts5Table::is_lazy_on_disk)
-            };
-            if is_lazy {
-                self.promote_lazy_fts5_table(insert.table.name.as_str())
-                    .await?;
+            let rowid = Self::coerce_insert_rowid_value(&rowid)?;
+            if command.is_null() {
+                self.retire_given_fts5_rows(table_name, std::mem::take(&mut retired)).await?;
+                rows.push(LiveVtabInsertRow {
+                    explicit_rowid: rowid.map(SqliteValue::Integer),
+                    values,
+                });
+                continue;
             }
-        }
-
-        match command {
-            Fts5MaintenanceCommand::Optimize | Fts5MaintenanceCommand::Merge => {
-                // Content-backed only (contentless returned above): the
-                // promotion re-indexed `_content` into memory, and the full
-                // re-encode writes it back as one stock-shaped segment with
-                // fresh `%_idx` seek rows — stock's post-optimize shape
-                // (bd-aks56, bd-w4pr1.36).
-                self.persist_rootpage_zero_fts5_shadow_rows(&insert.table.name)
+            if !rows.is_empty() {
+                let (inserted, failed) = self
+                    .execute_live_vtab_insert_rows(table_name, &rows, insert.or_conflict)
                     .await?;
+                changes += inserted.len();
+                if let Some(error) = failed {
+                    return Err(self.fail_after_vtab_rows(error, changes));
+                }
+                rows.clear();
             }
-            Fts5MaintenanceCommand::Rebuild => {
-                // bd-plxob(b): for EXTERNAL content, `'rebuild'` re-indexes the
-                // content SOURCE (stock behavior), not the in-memory documents,
-                // which are empty after a lazy delete-all (leaving count(*)=0).
-                // Read the source rows up front (needs a txn) before borrowing the
-                // instance. `None` => not external content: rebuild from all_rows().
-                let external_rows = self
-                    .fts5_read_external_content_rows_for_rebuild(
-                        insert.table.schema.as_deref(),
-                        insert.table.name.as_str(),
-                    )
-                    .await?;
-                let key = insert.table.name.to_ascii_uppercase();
-                let mut instances = self.vtab_instances.borrow_mut();
-                #[cfg(feature = "ext-fts5")]
-                if let Some(instance) = instances.get_mut(&key)
-                    && let Some(fts5) = instance.as_any_mut().downcast_mut::<Fts5Table>()
-                {
-                    fts5.ensure_rebuild_supported()?;
-                    if let Some(rows) = external_rows {
-                        // Stock re-indexes the source from scratch: postings of
-                        // rows no longer in it must not survive (GH#211).
-                        fts5.rebuild_documents(rows);
-                    } else {
-                        fts5.ensure_shadow_rows_materializable_for_mutation()?;
-                        let rows = fts5.all_rows().into_iter()
-                            .map(|(id, text)| (id, fts5.sql_values(id, text)))
-                            .collect::<Vec<_>>();
-                        fts5.rebuild_sql_documents(&rows);
+            changes += 1;
+            let command = command.to_text();
+            if !keeps_rows && command.eq_ignore_ascii_case("delete") {
+                if contentless_delete {
+                    return Err(FrankenError::function_error(
+                        "'delete' may not be used with a contentless_delete=1 table",
+                    ));
+                }
+                // Without a rowid it names no row.
+                if let Some(rowid) = rowid {
+                    if retired.contains_key(&rowid) {
+                        self.retire_given_fts5_rows(table_name, std::mem::take(&mut retired))
+                            .await?;
                     }
+                    retired.insert(rowid, values);
                 }
-                drop(instances);
-                self.persist_rootpage_zero_fts5_shadow_rows(&insert.table.name)
-                    .await?;
-            }
-            Fts5MaintenanceCommand::DeleteAll
-            | Fts5MaintenanceCommand::IntegrityCheck
-            | Fts5MaintenanceCommand::Flush => {
-                // All handled above (they return early); none needs the promote
-                // fallback or the in-memory rewrite path.
-                unreachable!(
-                    "delete-all/integrity-check/flush are handled before the promote fallback"
+            } else {
+                self.retire_given_fts5_rows(table_name, std::mem::take(&mut retired)).await?;
+                self.run_fts5_command(
+                    table_name,
+                    insert.table.schema.as_deref(),
+                    &command,
+                    &argument,
                 )
+                .await?;
+            }
+            // Stock takes it from xUpdate, where a command leaves it at zero.
+            self.record_last_insert_rowid(0);
+        }
+        self.retire_given_fts5_rows(table_name, retired).await?;
+        if !rows.is_empty() {
+            let (inserted, failed) =
+                self.execute_live_vtab_insert_rows(table_name, &rows, insert.or_conflict).await?;
+            changes += inserted.len();
+            if let Some(error) = failed {
+                return Err(self.fail_after_vtab_rows(error, changes));
             }
         }
-
-        self.record_statement_changes(1);
-        Ok(true)
+        Ok(changes)
     }
 
-    #[cfg(not(feature = "ext-fts5"))]
-    async fn execute_fts5_maintenance_insert(
+    /// The rows an `INSERT INTO ft(ft, ...)` supplies.
+    #[cfg(feature = "ext-fts5")]
+    async fn evaluate_fts5_command_rows(
         &self,
-        _insert: &fsqlite_ast::InsertStatement,
-        _params: Option<&[SqliteValue]>,
-    ) -> Result<bool> {
-        Ok(false)
+        insert: &fsqlite_ast::InsertStatement,
+        width: usize,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Vec<Vec<SqliteValue>>> {
+        match &insert.source {
+            fsqlite_ast::InsertSource::Values(rows) => {
+                let mut bind_state = BindParamState::default();
+                let mut source = Vec::with_capacity(rows.len());
+                for exprs in rows {
+                    let mut exprs = exprs.clone();
+                    for expr in &mut exprs {
+                        canonicalize_expr_placeholders(expr, &mut bind_state)?;
+                    }
+                    source.push(self.evaluate_insert_source_row(&exprs, params).await?);
+                }
+                Ok(source)
+            }
+            fsqlite_ast::InsertSource::Select(select) => {
+                let mut select = select.clone();
+                if let Some(outer) = &insert.with {
+                    let mut with = outer.clone();
+                    if let Some(inner) = select.with.take() {
+                        with.recursive |= inner.recursive;
+                        with.ctes.extend(inner.ctes);
+                    }
+                    select.with = Some(with);
+                }
+                let rows = self.execute_statement(&Statement::Select(*select), params).await?;
+                Ok(rows.into_iter().map(|row| row.values).collect())
+            }
+            fsqlite_ast::InsertSource::DefaultValues => {
+                Ok(vec![vec![SqliteValue::Null; width]])
+            }
+        }
+    }
+
+    /// `'delete'`: take rows out of an index that does not keep them, by the
+    /// values they were indexed as.
+    #[cfg(feature = "ext-fts5")]
+    async fn retire_given_fts5_rows(
+        &self,
+        table_name: &str,
+        given: HashMap<i64, Vec<SqliteValue>>,
+    ) -> Result<()> {
+        if given.is_empty() {
+            return Ok(());
+        }
+        let retired: BTreeSet<i64> = given.keys().copied().collect();
+        if !self.schema_table_exists(&format!("{table_name}_data")) {
+            let rowids: Vec<i64> = retired.into_iter().collect();
+            self.execute_live_vtab_delete_rowids(table_name, &rowids).await?;
+            return Ok(());
+        }
+        let stored = self.fts5_stored_unindexed_columns(table_name);
+        if !stored.is_empty() {
+            self.fts5_sparse_content_root(table_name, &stored)?;
+        }
+        self.write_fts5_rows(table_name, &retired, &BTreeMap::new(), Some(&given)).await?;
+        if !stored.is_empty() {
+            let rowids: Vec<i64> = retired.into_iter().collect();
+            self.delete_storage_table_rows(&format!("{table_name}_content"), &rowids).await?;
+        }
+        Ok(())
+    }
+
+    /// Stock's `fts5SpecialInsertCommand`: the commands every kind of table
+    /// takes. A name that is not a command is a setting.
+    #[cfg(feature = "ext-fts5")]
+    async fn run_fts5_command(
+        &self,
+        table_name: &str,
+        schema_name: Option<&str>,
+        command: &str,
+        argument: &SqliteValue,
+    ) -> Result<()> {
+        // It writes nothing, so a read-only connection may run it.
+        if command.eq_ignore_ascii_case("integrity-check") {
+            return self.check_fts5_index(table_name, argument.to_integer() != 0).await;
+        }
+        // Before anything changes the instance, so that a rollback restores
+        // it (bd-zdsh2, bd-90m1n).
+        let cx = self.op_cx()?;
+        self.with_active_live_vtab_instance(&cx, table_name, "xBegin", |instance| {
+            self.begin_live_vtab_transaction_if_needed(table_name, instance, &cx)
+        })?;
+        match command.to_ascii_lowercase().as_str() {
+            // Empties the index and leaves the content alone, so only a table
+            // that keeps its own rows refuses it (bd-i3ldw).
+            "delete-all" => {
+                if self.rootpage_zero_fts5_has_internal_content_shadow(table_name) {
+                    return Err(FrankenError::function_error(
+                        "'delete-all' may only be used with a contentless or external content fts5 table",
+                    ));
+                }
+                self.persist_rootpage_zero_fts5_contentless_delete_all(table_name).await
+            }
+            "rebuild" => self.rebuild_fts5_index(table_name, schema_name).await,
+            "merge" if argument.to_integer() == 0 => Ok(()),
+            // Both rearrange the persisted segments and nothing else, whatever
+            // the table keeps its content in, so they never load the corpus
+            // (bd-aks56). An index that is already one tombstone-free, seekable
+            // segment is left as it is, as in stock.
+            "optimize" | "merge" => {
+                if !self.fts5_persisted_index_is_optimized(table_name).await? {
+                    self.optimize_rootpage_zero_fts5_segments(table_name).await?;
+                }
+                Ok(())
+            }
+            // Every statement is written out when it ends: nothing is pending.
+            "flush" => Ok(()),
+            _ => self.set_fts5_config_value(table_name, command, argument).await,
+        }
+    }
+
+    /// `'rebuild'`: index every row again, from the table's own `%_content` or
+    /// from its content table (bd-plxob, GH#211).
+    #[cfg(feature = "ext-fts5")]
+    async fn rebuild_fts5_index(&self, table_name: &str, schema_name: Option<&str>) -> Result<()> {
+        let key = table_name.to_ascii_uppercase();
+        let missing = || FrankenError::Internal(format!("missing FTS5 instance: {table_name}"));
+        self.vtab_instances
+            .borrow()
+            .get(&key)
+            .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+            .ok_or_else(missing)?
+            .ensure_rebuild_supported()?;
+        // Read before anything changes, so that an error leaves the index be.
+        let external_rows = self
+            .fts5_read_external_content_rows_for_rebuild(schema_name, table_name)
+            .await?;
+        let is_external = external_rows.is_some();
+        if !is_external {
+            self.promote_lazy_fts5_table(table_name).await?;
+        }
+        {
+            let mut instances = self.vtab_instances.borrow_mut();
+            let fts5 = instances
+                .get_mut(&key)
+                .and_then(|instance| instance.as_any_mut().downcast_mut::<Fts5Table>())
+                .ok_or_else(missing)?;
+            if let Some(rows) = external_rows {
+                // From scratch: postings of rows no longer in the content
+                // must not survive (GH#211).
+                fts5.rebuild_documents(rows);
+            } else {
+                fts5.ensure_shadow_rows_materializable_for_mutation()?;
+                let rows = fts5
+                    .all_rows()
+                    .into_iter()
+                    .map(|(id, text)| (id, fts5.sql_values(id, text)))
+                    .collect::<Vec<_>>();
+                fts5.rebuild_sql_documents(&rows);
+            }
+        }
+        self.persist_rootpage_zero_fts5_shadow_rows(table_name).await?;
+        if is_external {
+            self.settle_fts5_on_disk(table_name).await?;
+        }
+        Ok(())
+    }
+
+    /// The cookie of the persisted structure record, which counts the settings
+    /// stored so far: another connection reads `%_config` again when it moves.
+    /// A record that is missing or cannot be read has none.
+    #[cfg(feature = "ext-fts5")]
+    async fn fts5_structure_cookie(&self, table_name: &str) -> Result<u32> {
+        if self
+            .fts5_pager_shadow_layout(&format!("{table_name}_data"))
+            .is_none_or(|(root_page, _)| root_page <= 0)
+        {
+            return Ok(0);
+        }
+        let block = self
+            .with_lazy_fts5_reader(table_name, async |reader| {
+                reader.read_data_block(FTS5_STRUCTURE_ROWID).await
+            })
+            .await?;
+        Ok(block
+            .and_then(|block| Fts5StructureRecord::decode(&block).ok())
+            .map_or(0, |structure| structure.cookie))
+    }
+
+    /// The rows of `%_config` as this connection sees them now.
+    #[cfg(feature = "ext-fts5")]
+    async fn read_fts5_config_rows(&self, table_name: &str) -> Result<Vec<Fts5ConfigRecord>> {
+        let name = format!("{table_name}_config");
+        let config_table: Vec<TableSchema> = self
+            .schema
+            .borrow()
+            .iter()
+            .filter(|table| table.name.eq_ignore_ascii_case(&name))
+            .cloned()
+            .collect();
+        self.with_integrity_txn(async |cx, txn| {
+            let page1 = txn.get_page(cx, PageNumber::ONE).await?;
+            let header = parse_database_header_checked(page1.as_ref())?;
+            self.read_fts5_config_rows_for_reload(
+                cx,
+                txn,
+                header.page_size,
+                header.reserved_per_page,
+                &config_table,
+                &HashMap::new(),
+                table_name,
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Store a setting: `%_config` keeps it as it was given, and the cookie in
+    /// the structure record tells stock's other connections to read it.
+    #[cfg(feature = "ext-fts5")]
+    async fn set_fts5_config_value(
+        &self,
+        table_name: &str,
+        key: &str,
+        value: &SqliteValue,
+    ) -> Result<()> {
+        let cx = self.op_cx()?;
+        let accepted =
+            self.with_active_live_vtab_instance(&cx, table_name, "xUpdate", |instance| {
+                Ok(instance
+                    .as_any_mut()
+                    .downcast_mut::<Fts5Table>()
+                    .and_then(|fts5| {
+                        let value = fts5.set_config_value(key, value)?;
+                        Some((fts5.config_metadata().format_version, value))
+                    }))
+            })?;
+        let Some((version, value)) = accepted else {
+            return Err(FrankenError::function_error("SQL logic error"));
+        };
+        if !self.schema_table_exists(&format!("{table_name}_config")) {
+            return Ok(());
+        }
+        let mut rows = self.read_fts5_config_rows(table_name).await?;
+        if !rows.iter().any(|row| row.key == "version") {
+            rows.push(Fts5ConfigRecord {
+                key: "version".to_owned(),
+                value: SqliteValue::Integer(version),
+            });
+        }
+        match rows.iter_mut().find(|row| row.key == key) {
+            Some(row) => row.value = value,
+            None => rows.push(Fts5ConfigRecord {
+                key: key.to_owned(),
+                value,
+            }),
+        }
+        rows.sort_by(|left, right| left.key.cmp(&right.key));
+        self.replace_storage_table_rows(
+            &format!("{table_name}_config"),
+            (1_i64..).zip(rows.into_iter().map(|row| vec![SqliteValue::Text(row.key.into()), row.value])),
+        )
+        .await?;
+
+        let structure = self
+            .with_lazy_fts5_reader(table_name, async |reader| {
+                match reader.read_data_block(FTS5_STRUCTURE_ROWID).await? {
+                    Some(block) => Fts5StructureRecord::decode(&block).map(Some),
+                    None => Ok(None),
+                }
+            })
+            .await?;
+        if let Some(mut structure) = structure {
+            structure.cookie = structure.cookie.wrapping_add(1);
+            self.upsert_storage_table_rows(
+                &format!("{table_name}_data"),
+                [(
+                    FTS5_STRUCTURE_ROWID,
+                    vec![
+                        SqliteValue::Integer(FTS5_STRUCTURE_ROWID),
+                        SqliteValue::Blob(Arc::from(structure.encode().into_boxed_slice())),
+                    ],
+                )],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::disallowed_methods)] // `encode_batch` lane is gated on UTF-8
@@ -82152,6 +83542,7 @@ impl Connection {
 
     #[cfg(feature = "ext-fts5")]
     async fn persist_rootpage_zero_fts5_shadow_rows(&self, table_name: &str) -> Result<bool> {
+        let cookie = self.fts5_structure_cookie(table_name).await?;
         let root_page = {
             let schema = self.schema.borrow();
             schema
@@ -82179,6 +83570,14 @@ impl Connection {
                     ))
                 })?;
             let mut shadow = fts5.encode_shadow_rows()?;
+            // The structure record begins with the cookie.
+            for row in &mut shadow.data {
+                if row.id == FTS5_STRUCTURE_ROWID
+                    && let Some(start) = row.block.get_mut(..4)
+                {
+                    start.copy_from_slice(&cookie.to_be_bytes());
+                }
+            }
             let content_rows = std::mem::take(&mut shadow.content).into_iter()
                 .map(|row| (row.rowid, fts5.sql_values(row.rowid, row.values)))
                 .collect::<Vec<_>>();
@@ -82291,20 +83690,21 @@ impl Connection {
         self.replace_storage_table_rows(&idx_name, idx_values)
             .await?;
 
-        self.replace_storage_table_rows(
-            &format!("{table_name}_config"),
-            shadow_rows
-                .config
-                .into_iter()
-                .enumerate()
-                .map(|(index, row)| {
-                    (
-                        i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1),
-                        vec![SqliteValue::Text(row.key.into()), row.value],
-                    )
-                }),
-        )
-        .await?;
+        // Saved settings stay as they were given. Only a table that has none
+        // yet takes them from the live instance.
+        let saved = self.read_fts5_config_rows(table_name).await?;
+        if !saved.iter().any(|row| row.key == "version") {
+            self.replace_storage_table_rows(
+                &format!("{table_name}_config"),
+                (1_i64..).zip(
+                    shadow_rows
+                        .config
+                        .into_iter()
+                        .map(|row| vec![SqliteValue::Text(row.key.into()), row.value]),
+                ),
+            )
+            .await?;
+        }
 
         let content_name = format!("{table_name}_content");
         if owns_content && self.schema_table_exists(&content_name) {
@@ -82543,61 +83943,18 @@ impl Connection {
             return Ok(true);
         };
 
-        // Append the new segment leaf and replace the structure + averages rows
-        // (point upserts — O(new), never touching the existing leaves).
-        let mut data_rows: Vec<(i64, Vec<SqliteValue>)> =
-            Vec::with_capacity(flush.leaf_data_rows.len() + 2);
-        for row in flush
-            .leaf_data_rows
-            .into_iter()
-            .chain([flush.structure_data_row, flush.averages_data_row])
-        {
-            data_rows.push((
-                row.id,
-                vec![
-                    SqliteValue::Integer(row.id),
-                    SqliteValue::Blob(Arc::from(row.block.into_boxed_slice())),
-                ],
-            ));
-        }
-        self.upsert_storage_table_rows(&format!("{table_name}_data"), data_rows)
-            .await?;
-
-        // Append the new segment's `%_idx` seek rows (GH#404): without them
-        // stock SQLite's term seek never leaves page 1 of a multi-leaf segment.
-        self.append_fts5_idx_rows(&format!("{table_name}_idx"), &flush.idx_rows)
-            .await?;
-
-        // Append the new documents' docsize rows (read back on reopen for BM25).
-        let docsize_name = format!("{table_name}_docsize");
-        if has_docsize && self.schema_table_exists(&docsize_name) {
-            // Contentless-delete tables carry a per-row `origin` (the 3rd
-            // `_docsize` column) identifying the segment a rowid was inserted
-            // into, so a later lazy DELETE can tombstone the owning segment
-            // without hydrating the corpus (bd-fts5-lazy-shadow-reads-itcc4.3,
-            // v2 origin-targeted). The batch's segment origin is the structure's
-            // `origin_counter` at the point of this append — exactly what
-            // `flush_to_segment` stamps onto the new segment. Legacy
-            // (non-origin-tracking) tables keep the 2-column `(id, sz)` layout.
-            let batch_origin = structure
-                .uses_origin_tracking()
-                .then(|| i64::try_from(structure.origin_counter).unwrap_or(i64::MAX));
-            self.upsert_storage_table_rows(
-                &docsize_name,
-                flush.docsize_rows.into_iter().map(|row| {
-                    let sz = encode_fts5_docsize_blob(&row.column_token_counts);
-                    let mut values = vec![
-                        SqliteValue::Integer(row.rowid),
-                        SqliteValue::Blob(Arc::from(sz.into_boxed_slice())),
-                    ];
-                    if let Some(origin) = batch_origin {
-                        values.push(SqliteValue::Integer(origin));
-                    }
-                    (row.rowid, values)
-                }),
-            )
-            .await?;
-        }
+        // Contentless-delete tables carry a per-row `origin` (the 3rd
+        // `_docsize` column) identifying the segment a rowid was inserted
+        // into, so a later lazy DELETE can tombstone the owning segment
+        // without hydrating the corpus (bd-fts5-lazy-shadow-reads-itcc4.3,
+        // v2 origin-targeted). The batch's segment origin is the structure's
+        // `origin_counter` at the point of this append — exactly what
+        // `flush_to_segment` stamps onto the new segment. Legacy
+        // (non-origin-tracking) tables keep the 2-column `(id, sz)` layout.
+        let batch_origin = structure
+            .uses_origin_tracking()
+            .then(|| i64::try_from(structure.origin_counter).unwrap_or(i64::MAX));
+        self.append_fts5_segment(table_name, flush, batch_origin, has_docsize).await?;
 
         // Append this statement's `_content` rows so a content-backed table's
         // durable index and its content stay in lockstep (GH #300) without the
@@ -82626,6 +83983,63 @@ impl Connection {
         self.maybe_merge_rootpage_zero_fts5_segments(table_name)
             .await?;
         Ok(true)
+    }
+
+    /// Write one encoded segment: its leaves, seek rows and `%_docsize` rows,
+    /// plus the structure and averages rows that now include it.
+    #[cfg(feature = "ext-fts5")]
+    async fn append_fts5_segment(
+        &self,
+        table_name: &str,
+        flush: Fts5IncrementalInsertFlush,
+        batch_origin: Option<i64>,
+        has_docsize: bool,
+    ) -> Result<()> {
+        // Append the new segment leaf and replace the structure + averages rows
+        // (point upserts — O(new), never touching the existing leaves).
+        let mut data_rows: Vec<(i64, Vec<SqliteValue>)> =
+            Vec::with_capacity(flush.leaf_data_rows.len() + 2);
+        for row in flush
+            .leaf_data_rows
+            .into_iter()
+            .chain([flush.structure_data_row, flush.averages_data_row])
+        {
+            data_rows.push((
+                row.id,
+                vec![
+                    SqliteValue::Integer(row.id),
+                    SqliteValue::Blob(Arc::from(row.block.into_boxed_slice())),
+                ],
+            ));
+        }
+        self.upsert_storage_table_rows(&format!("{table_name}_data"), data_rows)
+            .await?;
+
+        // Append the new segment's `%_idx` seek rows (GH#404): without them
+        // stock SQLite's term seek never leaves page 1 of a multi-leaf segment.
+        self.append_fts5_idx_rows(&format!("{table_name}_idx"), &flush.idx_rows)
+            .await?;
+
+        // Append the new documents' docsize rows (read back on reopen for BM25).
+        let docsize_name = format!("{table_name}_docsize");
+        if has_docsize && self.schema_table_exists(&docsize_name) {
+            self.upsert_storage_table_rows(
+                &docsize_name,
+                flush.docsize_rows.into_iter().map(|row| {
+                    let sz = encode_fts5_docsize_blob(&row.column_token_counts);
+                    let mut values = vec![
+                        SqliteValue::Integer(row.rowid),
+                        SqliteValue::Blob(Arc::from(sz.into_boxed_slice())),
+                    ];
+                    if let Some(origin) = batch_origin {
+                        values.push(SqliteValue::Integer(origin));
+                    }
+                    (row.rowid, values)
+                }),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// After a lazy contentless INSERT appended a segment, run the merge policy
@@ -82693,7 +84107,7 @@ impl Connection {
         .await
     }
 
-    /// `'optimize'` for a lazy contentless table (bd-aks56): stock parity with
+    /// `'optimize'` (bd-aks56): stock parity with
     /// fts5_index.c `sqlite3Fts5IndexOptimize`, which merges every segment into
     /// one freshly written segment. Runs level by level — the shallowest
     /// non-empty level is merged whole into the next one — until a single
@@ -82864,7 +84278,7 @@ impl Connection {
             merged = merged_segids.len(),
             new_segid,
             reason,
-            "fts5: merged lazy contentless segments (bd-fts5-lazy-shadow-reads-itcc4.3)"
+            "fts5: merged segments (bd-fts5-lazy-shadow-reads-itcc4.3)"
         );
         Ok(())
     }
@@ -83049,14 +84463,7 @@ impl Connection {
         table_name: &str,
     ) -> Result<()> {
         let key = table_name.to_ascii_uppercase();
-        // bd-2mzkj: distinguish CONTENTLESS (content='') from EXTERNAL-CONTENT
-        // (content='<table>'). Both reach this path (neither keeps an internal
-        // `_content` shadow, so both are allowed 'delete-all'), but their
-        // semantics differ: contentless delete-all removes every document, while
-        // external-content delete-all clears ONLY the index — the documents still
-        // live in the content source, so `count(*)`/scans must keep reading them.
-        // Capture the current row count now so it can be preserved below.
-        let (column_count, config, preserved_row_count) = {
+        let (column_count, columnsize) = {
             let instances = self.vtab_instances.borrow();
             let Some(fts5) = instances
                 .get(&key)
@@ -83064,13 +84471,8 @@ impl Connection {
             else {
                 return Ok(());
             };
-            (
-                fts5.columns().len(),
-                *fts5.config(),
-                fts5.row_count(),
-            )
+            (fts5.columns().len(), fts5.config().columnsize_enabled())
         };
-        let is_contentless = config.content_mode() == fsqlite_ext_fts5::ContentMode::Contentless;
         if !self.schema_table_exists(&format!("{table_name}_data")) {
             return Ok(());
         }
@@ -83089,10 +84491,9 @@ impl Connection {
             return Ok(());
         };
 
-        // delete-all clears the index: an empty structure + zeroed averages. For
-        // an EXTERNAL-CONTENT table the rows stay visible through the preserved
-        // `_docsize` shadow (below), not through the averages record — which
-        // counts INDEXED documents, now zero (bd-2mzkj).
+        // delete-all clears the index: an empty structure + zeroed averages. The
+        // rows of an external-content table stay visible, because its scans read
+        // the content table (bd-2mzkj).
         let flush = encode_contentless_delete_all_flush(&structure, column_count)?;
 
         // Upsert the empty structure + zeroed averages, then delete every
@@ -83134,11 +84535,9 @@ impl Connection {
                 .await?;
         }
 
-        // Contentless: every document is gone, so clear the whole `_docsize`
-        // shadow. External-content: the documents still live in the content
-        // source and delete-all clears only the index, so the docsize shadow
-        // must be preserved (bd-2mzkj: f6f864a7c wrongly wiped it for both).
-        if is_contentless && config.columnsize_enabled() {
+        // No row is indexed any more, so none has a size. Stock empties the
+        // `_docsize` shadow of both kinds of table.
+        if columnsize {
             self.replace_storage_table_rows(
                 &format!("{table_name}_docsize"),
                 std::iter::empty::<(i64, Vec<SqliteValue>)>(),
@@ -83152,20 +84551,14 @@ impl Connection {
         }
 
         // Reset the in-memory index so a later MATCH re-reads the now-empty
-        // on-disk structure. Contentless zeroes the doc count (every document was
-        // deleted); external-content PRESERVES it (the documents still live in
-        // the content source, so `count(*)`/scans keep reading them) — bd-2mzkj.
+        // on-disk structure.
         {
             let mut instances = self.vtab_instances.borrow_mut();
             if let Some(fts5) = instances
                 .get_mut(&key)
                 .and_then(|instance| instance.as_any_mut().downcast_mut::<Fts5Table>())
             {
-                fts5.mark_lazy_on_disk(if is_contentless {
-                    0
-                } else {
-                    preserved_row_count
-                });
+                fts5.mark_lazy_on_disk(0);
             }
         }
 
@@ -83176,42 +84569,155 @@ impl Connection {
         Ok(())
     }
 
-    /// `'integrity-check'`: validate the persisted FTS5 index without hydrating
-    /// the corpus. Decodes the structure + averages and scans every segment's
-    /// leaves through the page-boundary doclist reader; a corrupt/unreadable
-    /// index surfaces as a decode error, while a readable one returns Ok. An
-    /// index with no persisted structure is trivially consistent.
-    /// (bd-fts5-lazy-shadow-reads-itcc4.3 special commands.)
+    /// `'integrity-check'`, as stock's `sqlite3Fts5StorageIntegrity`: every
+    /// page of the index decodes, and the index, `%_docsize` and the totals
+    /// hold what the content needs. A table that keeps its rows is always
+    /// compared with them, an external-content table only when asked, and a
+    /// contentless one has nothing to compare (bd-2nzo8.4.5).
     #[cfg(feature = "ext-fts5")]
-    async fn fts5_shadow_integrity_check(&self, table_name: &str) -> Result<()> {
+    async fn check_fts5_index(&self, table_name: &str, external: bool) -> Result<()> {
+        const BATCH: usize = 256;
         if !self.schema_table_exists(&format!("{table_name}_data")) {
             return Ok(());
         }
         let key = table_name.to_ascii_uppercase();
-        let (column_count, detail) = {
-            let instances = self.vtab_instances.borrow();
-            instances
-                .get(&key)
-                .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
-                .map(|fts5| (fts5.columns().len(), fts5.config().detail_mode()))
-                .ok_or_else(|| {
-                    FrankenError::function_error(format!("no such fts5 table: {table_name}"))
-                })?
+        let missing =
+            || FrankenError::function_error(format!("no such fts5 table: {table_name}"));
+        let malformed = |what: String| FrankenError::DatabaseCorrupt {
+            detail: format!("FTS5 table {table_name}: {what}"),
+        };
+        let (column_count, detail) = self
+            .vtab_instances
+            .borrow()
+            .get(&key)
+            .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+            .map(|fts5| (fts5.columns().len(), fts5.config().detail_mode()))
+            .ok_or_else(missing)?;
+        let mut external_rows = match self.fts5_external_content(table_name).filter(|_| external) {
+            Some(content) => {
+                let scan = parse_single_statement(&content.scan_sql(&Fts5RowidFilter::ALL, None))?;
+                Some(self.query_fts5_external_content(&scan, None).await?.into_iter())
+            }
+            None => None,
         };
         self.with_lazy_fts5_reader(table_name, async |reader| {
-            let Some(block) = reader.read_data_block(FTS5_STRUCTURE_ROWID).await? else {
-                return Ok(());
-            };
-            let structure = Fts5StructureRecord::decode(&block)?;
-            if let Some(block) = reader.read_data_block(FTS5_AVERAGES_ROWID).await? {
-                Fts5AveragesRecord::decode(&block, column_count)?;
+            let keeps_rows = reader.content_root.is_some();
+            let compare = keeps_rows || external_rows.is_some();
+            let mut needed = 0_u64;
+            let mut row_count = 0_u64;
+            let mut token_totals = vec![0_u64; column_count];
+            let mut last = None;
+            loop {
+                let rows: Vec<_> = match &mut external_rows {
+                    Some(rows) => rows.by_ref().take(BATCH).collect(),
+                    None => reader.content_rows_after(last, BATCH, column_count).await?,
+                };
+                let Some((rowid, _)) = rows.last() else { break };
+                last = Some(*rowid);
+                row_count += rows.len() as u64;
+                let sizes = self
+                    .vtab_instances
+                    .borrow()
+                    .get(&key)
+                    .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+                    .ok_or_else(missing)?
+                    .digest_rows(&rows, &mut needed)?;
+                for size in sizes {
+                    for (total, count) in token_totals.iter_mut().zip(&size.column_token_counts) {
+                        *total += u64::from(*count);
+                    }
+                    if reader.docsize_root.is_some()
+                        && reader.read_docsize(size.rowid, column_count).await?.as_ref()
+                            != Some(&size)
+                    {
+                        return Err(malformed(format!(
+                            "row {} does not have the size recorded for it",
+                            size.rowid
+                        )));
+                    }
+                }
             }
-            // Scanning every term of every segment decodes every leaf/doclist
-            // (page-boundary-stitched), so a corrupt segment errors here.
-            collect_merged_term_groups_for_detail(reader, &structure, detail).await?;
+            let totals = match reader.read_data_block(FTS5_AVERAGES_ROWID).await? {
+                Some(block) => Fts5AveragesRecord::decode(&block, column_count)
+                    .map_err(|error| malformed(error.to_string()))?,
+                None => Fts5AveragesRecord::new(0, vec![0; column_count]),
+            };
+            if compare {
+                if totals.column_token_totals != token_totals {
+                    return Err(malformed("the token totals are wrong".to_owned()));
+                }
+                let mut counts = Vec::new();
+                if keeps_rows {
+                    counts.push(row_count);
+                }
+                if let Some(root) = reader.docsize_root {
+                    counts.push(reader.count_rows(root).await?);
+                }
+                if let Some(count) = counts.into_iter().find(|count| *count != totals.total_rows) {
+                    return Err(malformed(format!(
+                        "it has {count} rows, not the {} recorded",
+                        totals.total_rows
+                    )));
+                }
+            }
+            let indexed = match reader.read_data_block(FTS5_STRUCTURE_ROWID).await? {
+                Some(block) => async {
+                    let structure = Fts5StructureRecord::decode(&block)?;
+                    digest_live_postings(reader, &structure, detail).await
+                }
+                .await
+                .map_err(|error| match error {
+                    FrankenError::FunctionError(detail) => FrankenError::DatabaseCorrupt { detail },
+                    other => other,
+                })?,
+                None => 0,
+            };
+            if compare && indexed != needed {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!("fts5: checksum mismatch for table \"{table_name}\""),
+                });
+            }
             Ok(())
         })
         .await
+    }
+
+    /// The FTS5 pass of `PRAGMA integrity_check`, stock's xIntegrity: one
+    /// line for every table whose index fails [`Self::check_fts5_index`].
+    #[cfg(feature = "ext-fts5")]
+    async fn integrity_check_fts5_tables(
+        &self,
+        schema: &str,
+        only_table: Option<&str>,
+        budget: usize,
+    ) -> Result<Vec<String>> {
+        let tables: Vec<String> = self
+            .schema
+            .borrow()
+            .iter()
+            .map(|table| &table.name)
+            .filter(|name| only_table.is_none_or(|only| only.eq_ignore_ascii_case(name)))
+            .filter(|name| self.is_live_fts5_instance(name))
+            .cloned()
+            .collect();
+        let mut findings = Vec::new();
+        for table in tables {
+            if findings.len() == budget {
+                break;
+            }
+            match self.check_fts5_index(&table, false).await {
+                Ok(()) => {}
+                Err(error) if error.is_transient() => return Err(error),
+                Err(FrankenError::DatabaseCorrupt { detail }) if detail.starts_with("fts5: ") => {
+                    findings.push(detail);
+                }
+                Err(FrankenError::DatabaseCorrupt { .. }) => findings.push(format!(
+                    "malformed inverted index for FTS5 table {schema}.{table}"
+                )),
+                Err(error) => findings.push(error.to_string()),
+            }
+        }
+        Ok(findings)
     }
 
     #[cfg(feature = "ext-fts5")]
@@ -83411,24 +84917,38 @@ impl Connection {
         self.with_pager_write_txn(async |cx, txn| {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
             // Collect the doomed ids first, then delete (never mutate the tree
-            // while iterating it).
+            // while iterating it). A segment's leaves and doclist-index pages
+            // are one run of rowids, its tombstone pages another, so a merge
+            // reads its inputs' rows and not the whole index.
             let mut to_delete: Vec<i64> = Vec::new();
-            if cursor.first(cx).await? {
-                loop {
-                    let id = cursor.rowid(cx).await?;
-                    if let Ok(decoded) = Fts5DataRowid::decode(id) {
-                        let segid = match decoded {
-                            Fts5DataRowid::SegmentLeaf { segid, .. }
-                            | Fts5DataRowid::DoclistIndex { segid, .. }
-                            | Fts5DataRowid::Tombstone { segid, .. } => Some(segid),
-                            Fts5DataRowid::Averages | Fts5DataRowid::Structure => None,
+            for &segid in segids {
+                for first in [
+                    Fts5DataRowid::SegmentLeaf { segid, pgno: 0 },
+                    Fts5DataRowid::Tombstone { segid, hash_pgno: 0 },
+                ] {
+                    cursor.table_move_to(cx, first.encode()?).await?;
+                    let mut positioned = !cursor.eof();
+                    while positioned {
+                        let id = cursor.rowid(cx).await?;
+                        let same_run = match (first, Fts5DataRowid::decode(id)) {
+                            (
+                                Fts5DataRowid::SegmentLeaf { .. },
+                                Ok(
+                                    Fts5DataRowid::SegmentLeaf { segid: owner, .. }
+                                    | Fts5DataRowid::DoclistIndex { segid: owner, .. },
+                                ),
+                            )
+                            | (
+                                Fts5DataRowid::Tombstone { .. },
+                                Ok(Fts5DataRowid::Tombstone { segid: owner, .. }),
+                            ) => owner == segid,
+                            _ => false,
                         };
-                        if segid.is_some_and(|segid| segids.contains(&segid)) {
-                            to_delete.push(id);
+                        if !same_run {
+                            break;
                         }
-                    }
-                    if !cursor.next(cx).await? {
-                        break;
+                        to_delete.push(id);
+                        positioned = cursor.next(cx).await?;
                     }
                 }
             }
@@ -83523,24 +85043,28 @@ impl Connection {
                 .ok_or_else(|| FrankenError::Internal(format!("table not found: {idx_name}")))?
         };
         let root = page_number_from_schema_root(root_page, idx_name, "fts5 %_idx shadow")?;
-        let doomed_segids: Vec<i64> = segids.iter().map(|segid| i64::from(*segid)).collect();
         self.with_pager_write_txn(async |cx, txn| {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, false).await?;
             // Collect the doomed full-record keys first, then delete (never
-            // mutate the tree while iterating it).
+            // mutate the tree while iterating it). The key leads with the
+            // segid, so each segment's rows are one run.
             let mut doomed_records: Vec<Vec<u8>> = Vec::new();
-            if cursor.first(cx).await? {
-                loop {
+            for segid in segids.iter().copied().map(i64::from) {
+                let probe = serialize_record(&[
+                    SqliteValue::Integer(segid),
+                    SqliteValue::Blob(Arc::from(&[][..])),
+                ]);
+                let _ = cursor.index_move_to(cx, &probe).await?;
+                let mut positioned = !cursor.eof();
+                while positioned {
                     let payload = cursor.payload(cx).await?;
-                    if let Some(values) = parse_record(&payload) {
-                        let segid = values.first().map_or(0, SqliteValue::to_integer);
-                        if doomed_segids.contains(&segid) {
-                            doomed_records.push(payload.clone());
-                        }
-                    }
-                    if !cursor.next(cx).await? {
+                    let owner = parse_record(&payload)
+                        .and_then(|values| values.first().map(SqliteValue::to_integer));
+                    if owner != Some(segid) {
                         break;
                     }
+                    doomed_records.push(payload.clone());
+                    positioned = cursor.next(cx).await?;
                 }
             }
             for record in doomed_records {
@@ -84260,6 +85784,47 @@ impl Connection {
         })
     }
 
+    /// bd-newim: whether two evaluations of `expr` for one row may differ: it
+    /// calls `random()`, `randomblob()`, `changes()` or an application
+    /// function that is not registered as deterministic. The clock is not
+    /// volatile, a statement reads it once. Stock evaluates a value once and
+    /// shows that one to each trigger, foreign key check and RETURNING, so
+    /// this engine must freeze such a value wherever it would evaluate it
+    /// again.
+    fn expr_is_volatile(&self, expr: &Expr) -> bool {
+        if matches!(
+            expr,
+            Expr::Literal(..) | Expr::Placeholder(..) | Expr::Column(..) | Expr::BoundOuterValue { .. }
+        ) {
+            return false;
+        }
+        let registry = self.func_registry.borrow();
+        let is_volatile = |name: &str, arity: i32| {
+            registry
+                .resolve_scalar(name, arity)
+                .is_some_and(|resolved| !resolved.query_constancy().is_query_constant())
+        };
+        expr_contains_deep_iter(expr, self, &|expr| match expr {
+            Expr::FunctionCall { name, args, .. } => {
+                is_volatile(name, bounded_function_args_len(args))
+            }
+            Expr::Like { op, escape, .. } => {
+                let (name, arity) = like_operator_function(*op, escape.is_some());
+                is_volatile(name, arity)
+            }
+            Expr::JsonAccess { arrow, .. } => is_volatile(json_access_function_name(*arrow), 2),
+            _ => false,
+        })
+    }
+
+    /// Whether a column's DEFAULT is volatile ([`Self::expr_is_volatile`]).
+    /// Only an expression in parentheses can call a function.
+    fn default_is_volatile(&self, default: &str) -> bool {
+        default.contains('(')
+            && fsqlite_parser::expr::parse_expr(default)
+                .is_ok_and(|expr| self.expr_is_volatile(&expr))
+    }
+
     async fn collect_update_trigger_rows(
         &self,
         update: &fsqlite_ast::UpdateStatement,
@@ -84289,13 +85854,7 @@ impl Connection {
         // tables and views have no rowid) so the aliases resolve without an
         // INTEGER PRIMARY KEY column, mirroring `collect_delete_trigger_rows`.
         let targets_view = self.table_binding_resolves_to_view(&update.table.name);
-        let is_rowid_table = !targets_view && {
-            let schema = self.schema.borrow();
-            schema
-                .iter()
-                .find(|table| table.name.eq_ignore_ascii_case(&update.table.name.name))
-                .is_none_or(|table| !table.without_rowid)
-        };
+        let is_rowid_table = !targets_view && self.dml_target_has_rowid(&update.table.name);
         if update.from.is_some() {
             return self
                 .collect_projected_update_rows(update, params, is_rowid_table, None)
@@ -84311,7 +85870,7 @@ impl Connection {
             // picks the first of rowid/_rowid_/oid that is NOT a user column, so it
             // always resolves to the true rowid (bd-zaar8). `OLD.rowid`/`NEW.rowid`
             // in trigger bodies still resolve the user column from the `*` below.
-            let rowid_alias = self.ignore_skip_rowid_alias(&update.table.name.name);
+            let rowid_alias = self.ignore_skip_rowid_alias(&update.table.name);
             vec![
                 ResultColumn::Expr {
                     expr: Expr::Column(
@@ -84376,14 +85935,23 @@ impl Connection {
         // `SET n = (a = 'ABC')` on a NOCASE column is 1, and `n = '0'` on an
         // INTEGER column converts the text.
         let eval_context = (!targets_view).then(|| self.table_row_eval_context(table));
+        // A SET value may read the row's rowid (`SET a = rowid`, `t.oid`), so
+        // the image it is evaluated against carries the rowid behind the
+        // declared columns, where the eval context has its slot.
+        let hidden_rowid_alias = is_rowid_table
+            .then(|| unshadowed_hidden_rowid_alias(table))
+            .flatten();
         drop(visible_schema);
         drop(shadowed_schema);
 
-        let col_map = column_names
+        let mut col_map = column_names
             .iter()
             .cloned()
             .map(|name| (table_label.clone(), name, false))
             .collect::<Vec<_>>();
+        if let Some(alias) = hidden_rowid_alias {
+            col_map.push((table_label, alias.to_owned(), true));
+        }
 
         // Bind placeholders in assignment values so eval_join_expr can
         // evaluate them.  Without this, numbered placeholders (`?1`, `?2`, ...)
@@ -84409,7 +85977,7 @@ impl Connection {
         let mut trigger_rows = Vec::with_capacity(matched_rows.len());
         for row in matched_rows {
             let values = row.values();
-            let (row_rowid, old_values) = if is_rowid_table {
+            let (row_rowid, mut old_values) = if is_rowid_table {
                 let rowid = match values.first() {
                     Some(SqliteValue::Integer(n)) => Some(*n),
                     _ => None,
@@ -84425,6 +85993,9 @@ impl Connection {
                 (None, values.to_vec())
             };
             let mut new_values = old_values.clone();
+            if hidden_rowid_alias.is_some() {
+                old_values.push(row_rowid.map_or(SqliteValue::Null, SqliteValue::Integer));
+            }
 
             for assignment in &bound_assignments {
                 match &assignment.target {
@@ -84484,6 +86055,9 @@ impl Connection {
                 }
             }
 
+            if hidden_rowid_alias.is_some() {
+                old_values.pop();
+            }
             trigger_rows.push((row_rowid, old_values, new_values));
         }
         Ok(trigger_rows)
@@ -84530,7 +86104,7 @@ impl Connection {
         let label = Self::update_from_target_label(&update.table).to_owned();
         let mut projections = Vec::with_capacity(2 + set_pairs.len());
         if is_rowid_table {
-            let rowid_alias = self.ignore_skip_rowid_alias(table_name);
+            let rowid_alias = self.ignore_skip_rowid_alias(&update.table.name);
             projections.push(ResultColumn::Expr {
                 expr: Self::update_from_target_column(&update.table, rowid_alias),
                 alias: None,
@@ -84616,15 +86190,11 @@ impl Connection {
         _params: Option<&[SqliteValue]>,
     ) -> Result<UpsertConflictProbe> {
         let table_name = &insert.table.name;
-        let table = {
-            let schema = self.schema.borrow();
-            let Some(table) = schema
-                .iter()
-                .find(|table| table.name.eq_ignore_ascii_case(table_name))
-            else {
-                return Ok(UpsertConflictProbe::Indeterminate);
-            };
-            table.clone()
+        let Some(table) = self
+            .local_dml_target_table(table_name, insert.table.schema.as_deref())
+            .map(|table| table.clone())
+        else {
+            return Ok(UpsertConflictProbe::Indeterminate);
         };
         if attempted.len() != table.columns.len() {
             return Ok(UpsertConflictProbe::Indeterminate);
@@ -84672,19 +86242,7 @@ impl Connection {
                     Vec::new()
                 }
             }
-            None if table.without_rowid => {
-                fsqlite_vdbe::codegen::without_rowid_upsert_probe_order(&table)
-            }
-            None => std::iter::once(None)
-                .chain(
-                    table
-                        .indexes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, index)| index.is_unique)
-                        .map(|(offset, _)| Some(offset)),
-                )
-                .collect(),
+            None => fsqlite_vdbe::codegen::upsert_probe_order(&table),
         };
         for arbiter in arbiters {
             if let Some(offset) = arbiter {
@@ -84726,7 +86284,7 @@ impl Connection {
             time_travel: None,
         };
         let projected = if is_rowid_table {
-            let rowid_alias = self.ignore_skip_rowid_alias(table_name);
+            let rowid_alias = self.ignore_skip_rowid_alias(&insert.table);
             vec![
                 ResultColumn::Expr {
                     expr: Expr::Column(
@@ -85189,17 +86747,17 @@ impl Connection {
     }
 
     /// bd-bwm0x: Route a (single-row) upsert to the ON CONFLICT clause the VDBE
-    /// would apply, and return that TAKEN clause's `UPDATE OF` columns plus its
-    /// OLD/NEW plan for BEFORE/AFTER UPDATE trigger firing and parent-side FK
-    /// actions.
+    /// would apply, and return that TAKEN clause's position, its `UPDATE OF`
+    /// columns and its OLD/NEW plan for BEFORE/AFTER UPDATE trigger firing and
+    /// parent-side FK actions.
     async fn route_upsert_conflict(
         &self,
         insert: &fsqlite_ast::InsertStatement,
         attempted: &[SqliteValue],
         params: Option<&[SqliteValue]>,
-    ) -> Result<Option<(Vec<String>, UpsertUpdatePlan)>> {
+    ) -> Result<Option<(usize, Vec<String>, UpsertUpdatePlan)>> {
         let attempted = &*self.upsert_attempted_row(&insert.table.name, attempted)?;
-        for clause in &insert.upsert {
+        for (position, clause) in insert.upsert.iter().enumerate() {
             match self
                 .probe_upsert_conflict_row(insert, clause.target.as_ref(), attempted, params)
                 .await?
@@ -85231,8 +86789,10 @@ impl Connection {
                             params,
                         )
                         .await?;
-                    return Ok(plan
-                        .map(|plan| (Self::assignment_target_column_names(assignments), plan)));
+                    return Ok(plan.map(|plan| {
+                        let columns = Self::assignment_target_column_names(assignments);
+                        (position, columns, plan)
+                    }));
                 }
             }
         }
@@ -85295,7 +86855,9 @@ impl Connection {
     }
 
     /// Replace each SET value of a single-row UPDATE with the NEW value its
-    /// BEFORE triggers were given, so the UPDATE applies that precomputed row.
+    /// triggers and foreign key checks are given, so the UPDATE applies that
+    /// precomputed row. A target the row image has no column for, the rowid
+    /// of a table without an INTEGER PRIMARY KEY, keeps its expression.
     ///
     /// bd-l9j27: the values bind as parameters numbered after
     /// `parameter_base`, every slot the statement already uses, so a replay
@@ -85352,8 +86914,17 @@ impl Connection {
                 frozen.resize(base, SqliteValue::Null);
                 frozen
             });
+        let column_slot = |column: &str| {
+            table.column_index(column).or_else(|| {
+                is_hidden_rowid_alias_name(column)
+                    .then(|| table.columns.iter().position(|column| column.is_ipk))
+                    .flatten()
+            })
+        };
+        let keeps_expression =
+            |column: &str| column_slot(column).is_none() && is_hidden_rowid_alias_name(column);
         let mut frozen_value = |column: &str| -> Result<Expr> {
-            let index = table.column_index(column).ok_or_else(|| {
+            let index = column_slot(column).ok_or_else(|| {
                 FrankenError::Internal(format!(
                     "UPDATE trigger snapshot: unknown column `{column}`"
                 ))
@@ -85371,6 +86942,15 @@ impl Connection {
             })
         };
         for assignment in assignments {
+            let is_kept = match &assignment.target {
+                fsqlite_ast::AssignmentTarget::Column(column) => keeps_expression(column),
+                fsqlite_ast::AssignmentTarget::ColumnList(columns) => {
+                    columns.iter().any(|column| keeps_expression(column))
+                }
+            };
+            if is_kept {
+                continue;
+            }
             assignment.value = match &assignment.target {
                 fsqlite_ast::AssignmentTarget::Column(column) => frozen_value(column)?,
                 fsqlite_ast::AssignmentTarget::ColumnList(columns) => Expr::RowValue(
@@ -85394,13 +86974,8 @@ impl Connection {
         // DELETE trigger bodies even on tables without an INTEGER PRIMARY KEY
         // (GH #216). WITHOUT ROWID tables and views have no rowid, so fall back
         // to `*`.
-        let is_rowid_table = !self.table_binding_resolves_to_view(&delete.table.name) && {
-            let schema = self.schema.borrow();
-            schema
-                .iter()
-                .find(|table| table.name.eq_ignore_ascii_case(&delete.table.name.name))
-                .is_none_or(|table| !table.without_rowid)
-        };
+        let is_rowid_table = !self.table_binding_resolves_to_view(&delete.table.name)
+            && self.dml_target_has_rowid(&delete.table.name);
         let columns = if is_rowid_table {
             // Project the IMPLICIT rowid via the shadow-aware alias: on a table
             // with a user column literally named `rowid`, bare `rowid` resolves
@@ -85411,7 +86986,7 @@ impl Connection {
             // it always resolves to the true rowid — matching the alias the
             // rewrite itself uses (bd-uur1d). `OLD.rowid` in trigger bodies still
             // resolves the user column from the `*` projection below.
-            let rowid_alias = self.ignore_skip_rowid_alias(&delete.table.name.name);
+            let rowid_alias = self.ignore_skip_rowid_alias(&delete.table.name);
             vec![
                 ResultColumn::Expr {
                     expr: Expr::Column(
@@ -95171,7 +96746,10 @@ impl Connection {
                         validate_expr_collation_consumers(self, expr, &collation_registry)?;
                     }
                 }
-                if create.without_rowid {
+                // A TEMP table's rows are kept in memory by rowid, so its
+                // declared key becomes an ordinary unique index (bd-tmpwr).
+                let clustered = create.without_rowid && !target_is_temp;
+                if clustered {
                     self.without_rowid_pk_desc.borrow_mut().insert(
                         name_lc.clone(),
                         collect_primary_key_desc_flags(columns, constraints)
@@ -95198,12 +96776,12 @@ impl Connection {
                 // the table before parsing column/table constraints).
                 let num_columns = col_infos.len();
                 let root_page = self
-                    .allocate_schema_table_root(target_is_temp, num_columns, create.without_rowid)
+                    .allocate_schema_table_root(target_is_temp, num_columns, clustered)
                     .await?;
 
                 let mut implicit_indexes = Vec::new();
                 for (slot_index, slot) in implicit_autoindex_slots.iter().cloned().enumerate() {
-                    if slot.is_hidden_without_rowid_primary_key() {
+                    if clustered && slot.is_hidden_without_rowid_primary_key() {
                         continue;
                     }
                     let idx_root = self
@@ -95223,6 +96801,9 @@ impl Connection {
                 {
                     let mut db = self.db.borrow_mut();
                     if let Some(mem_table) = db.get_table_mut(root_page) {
+                        if create.without_rowid {
+                            mem_table.hide_rowid();
+                        }
                         // Use the same deduplicated layout as physical index
                         // allocation and reload. Hidden WITHOUT ROWID PK slots
                         // still describe a real uniqueness contract even though
@@ -95315,21 +96896,30 @@ impl Connection {
                 let without_rowid_pk_terms = implicit_autoindex_slots.iter()
                     .find_map(|slot| slot.without_rowid_pk_terms(&mut primary_key_constraints))
                     .unwrap_or_default();
-                let table_schema = TableSchema {
+                let mut table_schema = TableSchema {
                     name: table_name,
                     root_page,
                     columns: col_infos,
                     indexes: implicit_indexes,
                     strict: create.strict,
-                    without_rowid: create.without_rowid,
+                    without_rowid: clustered,
                     without_rowid_pk_terms,
                     without_rowid_pk_conflict: implicit_autoindex_slots
                         .iter()
-                        .find_map(ImplicitAutoindexSlot::without_rowid_pk_conflict),
+                        .find_map(ImplicitAutoindexSlot::without_rowid_pk_conflict)
+                        .filter(|_| clustered),
                     primary_key_constraints,
                     foreign_keys: fk_defs,
                     check_constraints: check_defs,
                 };
+                if create.without_rowid && !clustered {
+                    // The key of a WITHOUT ROWID table holds no NULL.
+                    for column in without_rowid_pk_indices(&table_schema)
+                        .map_err(codegen_error_to_franken)?
+                    {
+                        table_schema.columns[column].notnull = true;
+                    }
+                }
                 let implicit_indexes_for_master = table_schema.indexes.clone();
                 // Normalize only the CREATE prefix for sqlite_master. Stock
                 // SQLite's ALTER ADD COLUMN relies on that prefix; retaining IF
@@ -97060,7 +98650,7 @@ impl Connection {
         // lookup below would otherwise report). Messages are stock's
         // (`alter_view_error`; FunctionError == SQLITE_ERROR, per the bd-3nppp
         // verbatim-message discipline), and prepare raises them too.
-        if let Some(view) = self.view_index_for_scope(table_name, PragmaSchemaScope::Unqualified) {
+        if let Some(view) = self.local_view_index_for_relation(&alter.table) {
             return Err(self.alter_view_target_error(view, &alter.action));
         }
         // Sequence rows use the declared spelling even when ALTER uses
@@ -100871,7 +102461,10 @@ impl Connection {
             return;
         }
 
-        let main_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
+        // Look up only the tables the statement names: cloning every MAIN table
+        // here made each filtered SELECT cost time in proportion to the schema.
+        let schema = self.schema.borrow();
+        let shadowed_main_tables = self.shadowed_main_tables.borrow();
         let temp_names = self.temp_table_names.borrow();
         let mut matched_tables = Vec::new();
         for (name, alias) in &referenced {
@@ -100881,12 +102474,24 @@ impl Connection {
                 continue;
             }
             let name_lc = name.name.to_ascii_lowercase();
-            if name.schema.is_none() && temp_names.contains(&name_lc) {
+            let is_temp_name = temp_names.contains(&name_lc);
+            if name.schema.is_none() && is_temp_name {
                 continue;
             }
-            if let Some(table) = main_tables
-                .iter()
-                .find(|table| table.name.eq_ignore_ascii_case(&name.name))
+            // MAIN's tables: those no TEMP table hides, then the hidden ones.
+            let unhidden = if is_temp_name {
+                None
+            } else {
+                schema
+                    .iter()
+                    .find(|table| table.name.eq_ignore_ascii_case(&name.name))
+            };
+            let main_table = unhidden.or_else(|| {
+                shadowed_main_tables
+                    .values()
+                    .find(|table| table.name.eq_ignore_ascii_case(&name.name))
+            });
+            if let Some(table) = main_table
                 && predicates.iter().any(|expr| {
                     table_where_uses_non_unique_index(table, alias.as_deref(), expr)
                 })
@@ -100895,6 +102500,8 @@ impl Connection {
             }
         }
         drop(temp_names);
+        drop(shadowed_main_tables);
+        drop(schema);
         if !matched_tables.is_empty() {
             let mut maybe_reanalyze = self.optimize_maybe_reanalyze_tables.borrow_mut();
             for name_lc in matched_tables {
@@ -101260,6 +102867,55 @@ impl Connection {
         Ok(())
     }
 
+    /// `CREATE INDEX main.i ON t` indexes MAIN's `t` although a TEMP table `t`
+    /// hides it. An index names no other table, so MAIN's can simply be the
+    /// visible one until the guard is dropped. `None` when nothing hides it.
+    fn unhide_index_target(
+        &self,
+        stmt: &fsqlite_ast::CreateIndexStatement,
+    ) -> Option<UnhiddenMainTable<'_>> {
+        stmt.name
+            .schema
+            .as_deref()
+            .filter(|schema| schema.eq_ignore_ascii_case("main"))?;
+        let key = stmt.table.to_ascii_lowercase();
+        let main = self.shadowed_main_tables.borrow_mut().remove(&key)?;
+        self.temp_table_names.borrow_mut().remove(&key);
+        let temp = self.replace_visible_table(&key, main);
+        Some(UnhiddenMainTable {
+            conn: self,
+            key,
+            temp,
+        })
+    }
+
+    /// Make `table` the visible table named `key`, and return the one it
+    /// replaces. None is left when a schema reload found it dropped.
+    fn replace_visible_table(&self, key: &str, table: TableSchema) -> Option<TableSchema> {
+        let rowid_alias = table.columns.iter().position(|column| column.is_ipk);
+        let replaced = {
+            let mut schema = self.schema.borrow_mut();
+            let slot = schema
+                .iter()
+                .position(|visible| visible.name.eq_ignore_ascii_case(key));
+            match slot {
+                Some(slot) => Some(std::mem::replace(&mut schema[slot], table)),
+                None => {
+                    schema.push(table);
+                    None
+                }
+            }
+        };
+        let mut aliases = self.rowid_alias_columns.borrow_mut();
+        match rowid_alias {
+            Some(index) => aliases.insert(key.to_owned(), index),
+            None => aliases.remove(key),
+        };
+        drop(aliases);
+        self.rebuild_schema_indices();
+        replaced
+    }
+
     /// Everything stock's sqlite3CreateIndex checks before it allocates the
     /// index: its name and schema, the table it indexes, and the bound index
     /// (columns, expressions, partial predicate, collations, functions).
@@ -101271,6 +102927,7 @@ impl Connection {
         &self,
         stmt: &fsqlite_ast::CreateIndexStatement,
     ) -> Result<Option<(TableSchema, fsqlite_vdbe::codegen::BoundExplicitIndex)>> {
+        let _main_table = self.unhide_index_target(stmt);
         let table_name = &stmt.table;
         let index_name = stmt.name.name.clone();
         let target_is_temp = self
@@ -101278,11 +102935,17 @@ impl Connection {
             .borrow()
             .contains(&table_name.to_ascii_lowercase());
         if let Some(index_schema) = stmt.name.schema.as_deref() {
-            let names_temp = index_schema.eq_ignore_ascii_case("temp");
-            let names_main = index_schema.eq_ignore_ascii_case("main");
-            if (names_temp && !target_is_temp) || (names_main && target_is_temp) {
+            if index_schema.eq_ignore_ascii_case("main") && target_is_temp {
+                return Err(FrankenError::NoSuchTable {
+                    name: format!("main.{table_name}"),
+                });
+            }
+            if index_schema.eq_ignore_ascii_case("temp")
+                && !target_is_temp
+                && self.schema_index_of(table_name).is_some()
+            {
                 return Err(FrankenError::FunctionError(format!(
-                    "cannot create index `{index_name}` in schema `{index_schema}` on table `{table_name}`"
+                    "cannot create a TEMP index on non-TEMP table \"{table_name}\""
                 )));
             }
         }
@@ -101294,12 +102957,11 @@ impl Connection {
                 "virtual tables may not be indexed".to_owned(),
             ));
         }
-        if self
-            .views
-            .borrow()
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case(table_name))
-        {
+        let target = QualifiedName {
+            schema: stmt.name.schema.clone(),
+            name: table_name.clone(),
+        };
+        if self.local_view_index_for_relation(&target).is_some() {
             return Err(FrankenError::FunctionError(
                 "views may not be indexed".to_owned(),
             ));
@@ -101438,6 +103100,7 @@ impl Connection {
 
     /// Execute a CREATE INDEX statement, allocating a B-tree root page.
     async fn execute_create_index(&self, stmt: &fsqlite_ast::CreateIndexStatement) -> Result<()> {
+        let _main_table = self.unhide_index_target(stmt);
         let Some((table_schema, bound_index)) = self.bind_create_index(stmt)? else {
             return Ok(());
         };
@@ -102047,7 +103710,11 @@ impl Connection {
         let (table_exists, view_exists, missing_table_label) = if is_temp_trigger {
             match stmt.table_schema.as_deref() {
                 None => {
-                    let mut tbl = self.schema_index_of(table_name).is_some();
+                    // A TEMP view hides a table of MAIN.
+                    let mut tbl = self.schema_index_of(table_name).is_some()
+                        && self
+                            .view_index_for_scope(table_name, PragmaSchemaScope::Temp)
+                            .is_none();
                     let mut vw = self.view_index_of(table_name).is_some();
                     if !tbl && !vw {
                         let attached_names: Vec<String> = self
@@ -102667,6 +104334,63 @@ impl Connection {
         self.pragma_state.borrow().foreign_keys && !self.fk_action_checks_suppressed.get()
     }
 
+    /// Pin the foreign-key work of `statement` to the database it writes to.
+    fn enter_fk_database_of(&self, statement: &Statement) -> FkDatabaseGuard<'_> {
+        let target = match statement {
+            Statement::Insert(insert) => Some(&insert.table),
+            Statement::Update(update) => Some(&update.table.name),
+            Statement::Delete(delete) => Some(&delete.table.name),
+            _ => None,
+        };
+        let database = target
+            .filter(|_| !self.temp_table_names.borrow().is_empty())
+            .map(|target| self.targets_temp_table(target));
+        FkDatabaseGuard::new(&self.fk_database_is_temp, database)
+    }
+
+    fn enter_fk_database(&self, is_temp: bool) -> FkDatabaseGuard<'_> {
+        FkDatabaseGuard::new(&self.fk_database_is_temp, Some(is_temp))
+    }
+
+    /// Whether a TEMP table hides a MAIN one while foreign keys are enforced.
+    /// The prepared lanes look tables up by bare name, so the dispatcher runs
+    /// every write then.
+    fn foreign_keys_need_a_database(&self) -> bool {
+        !self.shadowed_main_tables.borrow().is_empty() && self.pragma_state.borrow().foreign_keys
+    }
+
+    fn temp_has_table(&self, name: &str) -> bool {
+        let temp_names = self.temp_table_names.borrow();
+        !temp_names.is_empty() && temp_names.contains(&name.to_ascii_lowercase())
+    }
+
+    /// Whether the foreign-key work under way means TEMP's table by `name`.
+    fn fk_table_is_temp(&self, name: &str) -> bool {
+        self.fk_database_is_temp
+            .get()
+            .unwrap_or_else(|| self.temp_has_table(name))
+    }
+
+    /// Run `f` on the table a foreign key of the current statement's database
+    /// means by `name`.
+    fn with_fk_table<R>(&self, name: &str, f: impl FnOnce(Option<&TableSchema>) -> R) -> R {
+        self.with_table_in_database(self.fk_table_is_temp(name), name, f)
+    }
+
+    /// `name` as generated foreign-key SQL has to spell it.
+    fn fk_table_sql(&self, name: &str) -> String {
+        let table = quote_identifier(name);
+        if !self.temp_has_table(name) {
+            return table;
+        }
+        let database = if self.fk_database_is_temp.get() == Some(false) {
+            "main"
+        } else {
+            "temp"
+        };
+        format!("{database}.{table}")
+    }
+
     /// Returns `true` when `PRAGMA foreign_keys` is ON, regardless of cascade
     /// depth. Used for DELETE/UPDATE FK cascade propagation so that multi-level
     /// cascades (grandparent -> parent -> child) work correctly.
@@ -102688,6 +104412,13 @@ impl Connection {
             .get()
             .saturating_add(self.fk_cascade_depth.get())
             .saturating_add(self.trigger_frame_stack.borrow().len())
+    }
+
+    /// How many of those programs are on the native stack: all but the levels
+    /// of a cascade that runs in a loop.
+    fn native_program_depth(&self) -> usize {
+        self.active_recursive_program_depth()
+            .saturating_sub(self.looped_fk_cascades.get())
     }
 
     /// Reject ATTACH/DETACH while any trigger/FK recursive program is active
@@ -102719,7 +104450,7 @@ impl Connection {
         // GH#414: the frame caps above are semantic; this is what actually
         // keeps the process off a stack overflow, on whatever stack and at
         // whatever optimization level the consumer is running.
-        ensure_native_stack_headroom(depth)
+        ensure_native_stack_headroom(self.native_program_depth())
     }
 
     /// Enforce both the native-stack trigger cap and the aggregate
@@ -102737,7 +104468,7 @@ impl Connection {
         // GH#414: FK-action programs descend on the same native stack as
         // trigger bodies and are charged against the same aggregate budget, so
         // they answer to the same measured stack check.
-        ensure_native_stack_headroom(self.active_recursive_program_depth())?;
+        ensure_native_stack_headroom(self.native_program_depth())?;
         FkCascadeDepthGuard::try_enter(
             &self.fk_cascade_depth,
             &self.fk_action_checks_suppressed,
@@ -102770,6 +104501,11 @@ impl Connection {
         if pending.is_empty() {
             return Ok(());
         }
+        // Boxed: inline this future would size every COMMIT's.
+        boxed_future(|| self.recheck_deferred_fk_keys(pending)).await
+    }
+
+    async fn recheck_deferred_fk_keys(&self, pending: Vec<UnmatchedFkKey>) -> Result<()> {
         // A failed COMMIT leaves the transaction open, and dropping this future
         // at an await must likewise restore the outstanding obligations for a
         // later retry without cloning every deferred row.
@@ -102777,97 +104513,230 @@ impl Connection {
             DeferredFkChecksRestoreGuard::new(&self.deferred_fk_checks, pending);
         let _force_immediate_guard =
             BoolCellRestoreGuard::new(&self.fk_force_immediate_check, true);
-        for (table_name, row_values) in pending_guard.pending() {
-            self.recheck_deferred_obligation(table_name, row_values)
-                .await?;
+        let mut seen = HashSet::new();
+        let mut unmatched = Vec::new();
+        for key in pending_guard.pending() {
+            let _database = self.enter_fk_database(key.child_is_temp);
+            if seen.insert(key) && !self.fk_key_has_parent(key).await? {
+                self.collect_unmatched_fk_key(&mut unmatched, key.clone())
+                    .await?;
+            }
         }
+        self.refuse_collected_fk_keys(&unmatched).await?;
         pending_guard.discharge();
         Ok(())
     }
 
-    /// Recheck a single deferred FK obligation against the child row's CURRENT
-    /// state (GH #149 / GH #161).
-    ///
-    /// The obligation is queued as a SNAPSHOT of the child row at mutation time.
-    /// Between then and COMMIT the child may have been re-pointed to a different
-    /// (valid) parent, deleted, or had its own key changed — in which case
-    /// rechecking the stale snapshot yields a false `ForeignKeyViolation`. When
-    /// the child table has a usable identity (an INTEGER PRIMARY KEY rowid alias
-    /// or a declared PRIMARY KEY), re-read the row by that identity and validate
-    /// its present foreign keys instead: a child that no longer exists carries no
-    /// obligation, a re-pointed child validates against its new parent, and a
-    /// genuinely-orphaned child still errors. Tables without a usable identity
-    /// fall back to the snapshot recheck (unchanged prior behavior).
-    async fn recheck_deferred_obligation(
-        &self,
-        table_name: &str,
-        snapshot: &[SqliteValue],
-    ) -> Result<()> {
-        let identity = {
-            let schema = self.schema.borrow();
-            match schema
+    /// Remember a key without a parent for the check at COMMIT.
+    fn defer_fk_key(&self, child_table: &str, fk_index: usize, values: &[&SqliteValue]) {
+        let key = UnmatchedFkKey {
+            child_table: child_table.to_owned(),
+            child_is_temp: self.fk_table_is_temp(child_table),
+            fk_index,
+            values: values
                 .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(table_name))
-            {
-                // The child table itself is gone — nothing left to violate.
-                None => return Ok(()),
-                Some(table) => Self::fk_child_identity_predicate(table, snapshot),
-            }
+                .map(|value| SqliteValueHashable((*value).clone()))
+                .collect(),
         };
-        let Some((where_sql, id_values)) = identity else {
-            // No usable identity: preserve the prior snapshot-based recheck.
-            return self.check_fk_parent_exists(table_name, snapshot).await;
-        };
-        let sql = format!(
-            "SELECT * FROM {} WHERE {}",
-            quote_identifier(table_name),
-            where_sql
-        );
-        let current = self.fk_validation_query(&sql, &id_values).await?;
-        match current.into_iter().next() {
-            // The child row was deleted (or its identity changed) before COMMIT
-            // — its deferred obligation is discharged.
-            None => Ok(()),
-            Some(row) => self.check_fk_parent_exists(table_name, row.values()).await,
+        let mut deferred = self.deferred_fk_checks.borrow_mut();
+        if deferred.last() != Some(&key) {
+            deferred.push(key);
         }
     }
 
-    /// Build an identity predicate `col = ?n AND ...` (plus the matching values)
-    /// that uniquely selects the child row `snapshot` came from, using the
-    /// table's INTEGER PRIMARY KEY rowid alias or declared PRIMARY KEY. Returns
-    /// `None` when the table exposes no such identity or an identity component
-    /// is NULL (which cannot uniquely match), so the caller falls back to the
-    /// snapshot recheck.
-    fn fk_child_identity_predicate(
-        table: &TableSchema,
-        snapshot: &[SqliteValue],
-    ) -> Option<(String, Vec<SqliteValue>)> {
-        let mut id_cols: Vec<usize> = Vec::new();
-        if let Some(ipk) = table.columns.iter().position(|c| c.is_ipk) {
-            id_cols.push(ipk);
-        } else if let Some(pk_names) = table.primary_key_constraints.first() {
-            for name in pk_names {
-                id_cols.push(table.column_index(name)?);
+    /// Pending checks follow their table through ALTER TABLE ... RENAME TO.
+    fn rename_deferred_fk_keys(
+        &self,
+        alter: &fsqlite_ast::AlterTableStatement,
+        renamed_temp_table: bool,
+    ) {
+        if let AlterTableAction::RenameTo(new_name) = &alter.action {
+            for key in self.deferred_fk_checks.borrow_mut().iter_mut() {
+                if key.child_table.eq_ignore_ascii_case(&alter.table.name)
+                    && key.child_is_temp == renamed_temp_table
+                {
+                    key.child_table.clone_from(new_name);
+                }
             }
         }
-        if id_cols.is_empty() {
-            return None;
-        }
-        let mut parts = Vec::with_capacity(id_cols.len());
-        let mut values = Vec::with_capacity(id_cols.len());
-        for (i, &ci) in id_cols.iter().enumerate() {
-            let value = snapshot.get(ci)?.clone();
-            if matches!(value, SqliteValue::Null) {
-                return None;
+    }
+
+    /// Whether `key` has a parent now. A key whose child table was dropped
+    /// needs none.
+    async fn fk_key_has_parent(&self, key: &UnmatchedFkKey) -> Result<bool> {
+        let row = self.with_fk_table(&key.child_table, |table| {
+            let table = table?;
+            let fk = table
+                .foreign_keys
+                .get(key.fk_index)
+                .filter(|fk| fk.child_columns.len() == key.values.len())?;
+            let mut row = vec![SqliteValue::Null; table.columns.len()];
+            for (&column, value) in fk.child_columns.iter().zip(&key.values) {
+                if let Some(slot) = row.get_mut(column) {
+                    slot.clone_from(&value.0);
+                }
             }
-            parts.push(format!(
-                "{} = ?{}",
-                quote_identifier(&table.columns[ci].name),
-                i + 1
-            ));
-            values.push(value);
+            Some(row)
+        });
+        let Some(row) = row else {
+            return Ok(true);
+        };
+        // The row holds nothing but the key, so a generated key must not be
+        // computed again.
+        match self
+            .check_fk_parent_exists_inner(&key.child_table, &row, Some(&[key.fk_index]))
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(FrankenError::ForeignKeyViolation) => Ok(false),
+            Err(error) => Err(error),
         }
-        Some((parts.join(" AND "), values))
+    }
+
+    /// A key without a parent is a violation while a row of the child table
+    /// holds it. The first key is looked up at once, so a plain violation ends
+    /// there; the others wait for [`Self::refuse_collected_fk_keys`], which
+    /// reads the child table once for all of them.
+    async fn collect_unmatched_fk_key(
+        &self,
+        unmatched: &mut Vec<UnmatchedFkKey>,
+        key: UnmatchedFkKey,
+    ) -> Result<()> {
+        if unmatched.is_empty() && self.child_holds_any_fk_key(std::slice::from_ref(&key)).await? {
+            return Err(FrankenError::ForeignKeyViolation);
+        }
+        unmatched.push(key);
+        Ok(())
+    }
+
+    async fn refuse_collected_fk_keys(&self, unmatched: &[UnmatchedFkKey]) -> Result<()> {
+        if self
+            .child_holds_any_fk_key(unmatched.get(1..).unwrap_or_default())
+            .await?
+        {
+            return Err(FrankenError::ForeignKeyViolation);
+        }
+        Ok(())
+    }
+
+    /// A row the statement queued has no parent for one of its foreign keys.
+    /// Whether that counts depends on what the child table holds in the end: a
+    /// conflict clause may have skipped or replaced the row, a trigger may
+    /// have changed or deleted it.
+    async fn collect_unmatched_fk_row(
+        &self,
+        unmatched: &mut Vec<UnmatchedFkKey>,
+        child_table: &str,
+        row: &[SqliteValue],
+        fk_indexes: Option<&[usize]>,
+    ) -> Result<()> {
+        let child_is_temp = self.fk_table_is_temp(child_table);
+        let keys: Vec<UnmatchedFkKey> = self.with_fk_table(child_table, |table| {
+            let Some(table) = table else {
+                return Vec::new();
+            };
+            let stored = |&column: &usize| {
+                let value = row.get(column).filter(|value| !value.is_null())?;
+                let affinity = affinity_char_to_type(table.columns.get(column)?.affinity);
+                Some(SqliteValueHashable(
+                    coerce_child_fk_value_cow(value, affinity).into_owned(),
+                ))
+            };
+            table
+                .foreign_keys
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| fk_indexes.is_none_or(|wanted| wanted.contains(index)))
+                .filter_map(|(fk_index, fk)| {
+                    Some(UnmatchedFkKey {
+                        child_table: child_table.to_owned(),
+                        child_is_temp,
+                        fk_index,
+                        values: fk.child_columns.iter().map(stored).collect::<Option<_>>()?,
+                    })
+                })
+                .collect()
+        });
+        for key in keys {
+            match self
+                .check_fk_parent_exists_for_keys(child_table, row, Some(&[key.fk_index]))
+                .await
+            {
+                Err(FrankenError::ForeignKeyViolation) => {
+                    self.collect_unmatched_fk_key(unmatched, key).await?;
+                }
+                checked => checked?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a row of a child table holds one of `keys` now.
+    async fn child_holds_any_fk_key(&self, keys: &[UnmatchedFkKey]) -> Result<bool> {
+        /// More keys than this read the child table once instead.
+        const LOOKUPS: usize = 16;
+
+        let mut by_foreign_key: HashMap<
+            (&str, bool, usize),
+            HashSet<&Vec<SqliteValueHashable>>,
+        > = HashMap::new();
+        for key in keys {
+            by_foreign_key
+                .entry((key.child_table.as_str(), key.child_is_temp, key.fk_index))
+                .or_default()
+                .insert(&key.values);
+        }
+        for ((child_table, child_is_temp, fk_index), values) in by_foreign_key {
+            let _database = self.enter_fk_database(child_is_temp);
+            let key_columns = self.with_fk_table(child_table, |table| {
+                let table = table?;
+                let fk = table.foreign_keys.get(fk_index)?;
+                let (columns, terms): (Vec<String>, Vec<String>) = fk
+                    .child_columns
+                    .iter()
+                    .filter_map(|&column| table.columns.get(column))
+                    .enumerate()
+                    .map(|(i, column)| {
+                        let name = quote_identifier(&column.name);
+                        let param = i + 1;
+                        let term = if column.collation.is_none() {
+                            format!("{name} = ?{param}")
+                        } else {
+                            // Another value the column's collation calls equal
+                            // is another key.
+                            format!("{name} = ?{param} AND {name} COLLATE BINARY = ?{param}")
+                        };
+                        (name, term)
+                    })
+                    .unzip();
+                Some((columns, terms))
+            });
+            let Some((columns, terms)) = key_columns else {
+                continue;
+            };
+            let table = self.fk_table_sql(child_table);
+            if values.len() <= LOOKUPS {
+                let sql = format!("SELECT 1 FROM {table} WHERE {} LIMIT 1", terms.join(" AND "));
+                for key in values {
+                    let params: Vec<SqliteValue> = key.iter().map(|value| value.0.clone()).collect();
+                    if !self.fk_validation_query(&sql, &params).await?.is_empty() {
+                        return Ok(true);
+                    }
+                }
+            } else {
+                let sql = format!("SELECT {} FROM {table}", columns.join(", "));
+                let rows = self.fk_validation_query(&sql, &[]).await?;
+                let holds = |row: &Row| {
+                    let key: Vec<SqliteValueHashable> =
+                        row.values().iter().cloned().map(SqliteValueHashable).collect();
+                    values.contains(&key)
+                };
+                if rows.iter().any(holds) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// GH #542: In C SQLite (`insert.c` / `fkey.c`), a single-row `INSERT`
@@ -102883,24 +104752,7 @@ impl Connection {
         table: &TableSchema,
         assignments: &[fsqlite_ast::Assignment],
     ) -> Vec<usize> {
-        let assigned: Vec<usize> = assignments
-            .iter()
-            .flat_map(|assignment| match &assignment.target {
-                fsqlite_ast::AssignmentTarget::Column(column) => std::slice::from_ref(column),
-                fsqlite_ast::AssignmentTarget::ColumnList(columns) => columns.as_slice(),
-            })
-            .filter_map(|name| {
-                table
-                    .columns
-                    .iter()
-                    .position(|column| column.name.eq_ignore_ascii_case(name))
-                    .or_else(|| {
-                        is_hidden_rowid_alias_name(name)
-                            .then(|| table.columns.iter().position(|column| column.is_ipk))
-                            .flatten()
-                    })
-            })
-            .collect();
+        let modified = Self::columns_modified_by_update(table, assignments);
         table
             .foreign_keys
             .iter()
@@ -102908,10 +104760,179 @@ impl Connection {
             .filter(|(_, fk)| {
                 fk.child_columns
                     .iter()
-                    .any(|column| assigned.contains(column))
+                    .any(|column| modified.contains(column))
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// The columns of `table` that `assignments` can change: the ones they
+    /// name, the INTEGER PRIMARY KEY for a rowid alias, and every generated
+    /// column computed from one of those (update.c marks them the same way).
+    fn columns_modified_by_update(
+        table: &TableSchema,
+        assignments: &[fsqlite_ast::Assignment],
+    ) -> Vec<usize> {
+        let named = assignments
+            .iter()
+            .flat_map(|assignment| match &assignment.target {
+                fsqlite_ast::AssignmentTarget::Column(column) => std::slice::from_ref(column),
+                fsqlite_ast::AssignmentTarget::ColumnList(columns) => columns.as_slice(),
+            })
+            .filter_map(|name| Self::column_or_rowid_position(table, name))
+            .collect();
+        Self::with_columns_computed_from(table, named)
+    }
+
+    fn column_or_rowid_position(table: &TableSchema, name: &str) -> Option<usize> {
+        table
+            .columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                is_hidden_rowid_alias_name(name)
+                    .then(|| table.columns.iter().position(|column| column.is_ipk))
+                    .flatten()
+            })
+    }
+
+    /// `modified` and the generated columns whose value depends on one of them.
+    fn with_columns_computed_from(table: &TableSchema, mut modified: Vec<usize>) -> Vec<usize> {
+        // Each generated column with the columns it reads.
+        let mut generated: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (index, column) in table.columns.iter().enumerate() {
+            let Some(sql) = column.generated_expr.as_deref() else {
+                continue;
+            };
+            match fsqlite_parser::expr::parse_expr(sql) {
+                Ok(expr) => {
+                    let mut names = Vec::new();
+                    collect_expr_column_refs(&expr, &mut names);
+                    let reads = names
+                        .into_iter()
+                        .filter_map(|name| Self::column_or_rowid_position(table, name))
+                        .collect();
+                    generated.push((index, reads));
+                }
+                Err(_) => modified.push(index),
+            }
+        }
+        loop {
+            let known = modified.len();
+            generated.retain(|(index, reads)| {
+                let follows = reads.iter().any(|read| modified.contains(read));
+                if follows {
+                    modified.push(*index);
+                }
+                !follows
+            });
+            if modified.len() == known {
+                return modified;
+            }
+        }
+    }
+
+    /// bd-nndef: the columns of a table whose NULL a NOT NULL constraint
+    /// replaces with the column's DEFAULT in a statement with the `OR` clause
+    /// `clause`, and that DEFAULT. The compiled program does so after the
+    /// BEFORE triggers (codegen's `emit_not_null_constraints`), so everything
+    /// that comes after them is given the row with the DEFAULT.
+    fn not_null_defaults_stored(
+        &self,
+        table_name: &str,
+        schema: Option<&str>,
+        clause: Option<fsqlite_ast::ConflictAction>,
+    ) -> Vec<(usize, String)> {
+        let Some(table) = self.local_dml_target_table(table_name, schema) else {
+            return Vec::new();
+        };
+        let primary_key = if table.without_rowid {
+            fsqlite_vdbe::codegen::without_rowid_pk_indices(&table).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        table
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(index, column)| {
+                clause.or(column.conflict_action) == Some(fsqlite_ast::ConflictAction::Replace)
+                    && (column.notnull || primary_key.contains(index))
+                    && !column.is_ipk
+                    && column.generated_expr.is_none()
+            })
+            .filter_map(|(index, column)| Some((index, column.default_value.clone()?)))
+            .collect()
+    }
+
+    /// bd-nndef: stores `defaults` ([`Self::not_null_defaults_stored`]) in the
+    /// NULL columns of `row`. Returns whether one of them was volatile, so that
+    /// the program must be given this value instead of evaluating its own.
+    async fn store_not_null_defaults(
+        &self,
+        defaults: &[(usize, String)],
+        row: &mut [SqliteValue],
+    ) -> Result<bool> {
+        let mut volatile = false;
+        for (index, default) in defaults {
+            if let Some(value) = row.get_mut(*index)
+                && value.is_null()
+            {
+                *value = self.evaluate_column_default_value(Some(default)).await?;
+                volatile |= self.default_is_volatile(default);
+            }
+        }
+        Ok(volatile)
+    }
+
+    /// Whether an UPDATE of `target` with `assignments` can change a foreign
+    /// key, on either side: it assigns a child key column of the table, or a
+    /// parent key column that some table references. Stock does no foreign-key
+    /// work for any other UPDATE (fkey.c `sqlite3FkRequired`), whatever keys
+    /// the table takes part in.
+    fn update_modifies_foreign_keys(
+        &self,
+        target: &QualifiedName,
+        assignments: &[fsqlite_ast::Assignment],
+    ) -> bool {
+        let schema = target.schema.as_deref();
+        let mut assigned_cols = Self::assignment_target_column_names(assignments);
+        {
+            let Some(table) = self.local_dml_target_table(&target.name, schema) else {
+                return true;
+            };
+            if !Self::table_fk_keys_modified_by_update(&table, assignments).is_empty() {
+                return true;
+            }
+            assigned_cols.extend(
+                Self::columns_modified_by_update(&table, assignments)
+                    .into_iter()
+                    .map(|index| table.columns[index].name.clone()),
+            );
+        }
+        self.fk_parent_keys_modified_by_update(&target.name, schema, &assigned_cols)
+    }
+
+    /// Whether an UPDATE of `target` with `assignments` can change a key that
+    /// some table references, a generated column's included.
+    fn update_modifies_parent_keys(
+        &self,
+        target: &QualifiedName,
+        assignments: &[fsqlite_ast::Assignment],
+    ) -> bool {
+        let schema = target.schema.as_deref();
+        let mut assigned_cols = Self::assignment_target_column_names(assignments);
+        {
+            let Some(table) = self.local_dml_target_table(&target.name, schema) else {
+                return true;
+            };
+            assigned_cols.extend(
+                Self::columns_modified_by_update(&table, assignments)
+                    .into_iter()
+                    .map(|index| table.columns[index].name.clone()),
+            );
+        }
+        self.fk_parent_keys_modified_by_update(&target.name, schema, &assigned_cols)
     }
 
     fn fk_parent_keys_modified_by_update(
@@ -103155,8 +105176,10 @@ impl Connection {
             .statement_fk_validation_tables
             .borrow_mut()
             .split_off(table_start);
-        child_tables.sort_by_key(|table| table.to_ascii_lowercase());
-        child_tables.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+        child_tables.sort_by_key(|(table, is_temp)| (table.to_ascii_lowercase(), *is_temp));
+        child_tables.dedup_by(|left, right| {
+            left.1 == right.1 && left.0.eq_ignore_ascii_case(&right.0)
+        });
         let queued_rows = self
             .statement_fk_validation_rows
             .borrow_mut()
@@ -103180,12 +105203,18 @@ impl Connection {
         // Boxed: only statements with foreign keys get here, and inline this
         // future would size every prepared DML statement's (bd-go24j).
         let validation_result = boxed_future(|| async move {
+            let whole_table_checked = |child_table: &str, child_is_temp: bool| {
+                child_tables.iter().any(|(table, is_temp)| {
+                    *is_temp == child_is_temp && table.eq_ignore_ascii_case(child_table)
+                })
+            };
             // Table-scoped pass: only paths that cannot name their affected
             // rows (SET DEFAULT cascades) queue a whole table; the former
             // unconditional `SELECT *` rescan per statement was the #111
             // O(rows-per-statement) super-linear term.
-            for child_table in &child_tables {
-                let sql = format!("SELECT * FROM {}", quote_identifier(child_table));
+            for (child_table, child_is_temp) in &child_tables {
+                let _database = self.enter_fk_database(*child_is_temp);
+                let sql = format!("SELECT * FROM {}", self.fk_table_sql(child_table));
                 let rows = self.query(&sql).await?;
                 for row in rows {
                     self.check_fk_parent_exists(child_table, row.values())
@@ -103193,29 +105222,40 @@ impl Connection {
                 }
             }
             // Row-scoped pass: exactly the rows this statement touched.
-            for (child_table, row_values, keys) in &queued_rows {
-                if child_tables
-                    .iter()
-                    .any(|table| table.eq_ignore_ascii_case(child_table))
-                {
+            let mut unmatched = Vec::new();
+            for (child_table, child_is_temp, row_values, keys) in &queued_rows {
+                if whole_table_checked(child_table, *child_is_temp) {
                     continue; // already revalidated by the table-scoped pass
                 }
-                self.check_fk_parent_exists_for_keys(child_table, row_values, keys.as_deref())
-                    .await?;
+                let _database = self.enter_fk_database(*child_is_temp);
+                match self
+                    .check_fk_parent_exists_for_keys(child_table, row_values, keys.as_deref())
+                    .await
+                {
+                    Err(FrankenError::ForeignKeyViolation) => {
+                        self.collect_unmatched_fk_row(
+                            &mut unmatched,
+                            child_table,
+                            row_values,
+                            keys.as_deref(),
+                        )
+                        .await?;
+                    }
+                    checked => checked?,
+                }
             }
+            self.refuse_collected_fk_keys(&unmatched).await?;
             // Parent-key pass (bd-zokoo): the child rows that still hold a
             // NO ACTION parent key this statement deleted or re-keyed, read as
             // they are now, need a parent for that one foreign key.
             for parent_key in &parent_keys {
-                if child_tables
-                    .iter()
-                    .any(|table| table.eq_ignore_ascii_case(&parent_key.child_table))
-                {
+                if whole_table_checked(&parent_key.child_table, parent_key.child_is_temp) {
                     continue; // already revalidated by the table-scoped pass
                 }
+                let _database = self.enter_fk_database(parent_key.child_is_temp);
                 let sql = format!(
                     "SELECT * FROM {} WHERE {}",
-                    quote_identifier(&parent_key.child_table),
+                    self.fk_table_sql(&parent_key.child_table),
                     parent_key.predicate
                 );
                 let children = self
@@ -103267,7 +105307,7 @@ impl Connection {
         {
             self.statement_fk_validation_tables
                 .borrow_mut()
-                .push(table_name.to_owned());
+                .push((table_name.to_owned(), self.fk_table_is_temp(table_name)));
         }
     }
 
@@ -103277,8 +105317,9 @@ impl Connection {
             && !self.statement_fk_validation_rechecking.get()
     }
 
-    /// Queue a NO ACTION parent key for the statement-end check (bd-zokoo).
-    /// Callers check [`Self::statement_fk_scope_active`] first.
+    /// Queue a parent key whose children no action changes for the
+    /// statement-end check (bd-zokoo). Callers check
+    /// [`Self::statement_fk_scope_active`] first.
     fn queue_statement_fk_parent_key(
         &self,
         reference: &InboundForeignKey,
@@ -103288,8 +105329,9 @@ impl Connection {
             .borrow_mut()
             .push(StatementFkParentKey {
                 child_table: reference.child_table.clone(),
+                child_is_temp: self.fk_table_is_temp(&reference.child_table),
                 fk_index: reference.fk_index,
-                predicate: reference.predicate.clone(),
+                predicate: reference.child_search(parent_values, FkChildren::Referring),
                 parent_values: parent_values.to_vec(),
             });
     }
@@ -103322,11 +105364,16 @@ impl Connection {
     /// statement depth, deduplicate distinct child-FK parent keys so repeated
     /// parent keys (the common case) pay only one parent lookup per distinct
     /// key, even in autocommit mode.
+    ///
+    /// `last_rowid` is the rowid the last inserted row got. It is the value of
+    /// an INTEGER PRIMARY KEY the statement left out, which may be a child key
+    /// itself or feed a generated one.
     async fn enforce_fk_on_insert(
         &self,
         insert: &fsqlite_ast::InsertStatement,
         table_name: &str,
         params: Option<&[SqliteValue]>,
+        last_rowid: Option<i64>,
     ) -> Result<()> {
         if self.statement_fk_validation_depth.get() <= 1
             && let fsqlite_ast::InsertSource::Values(rows) = &insert.source
@@ -103383,12 +105430,55 @@ impl Connection {
                 return Ok(());
             }
         }
-        for (row_values, _explicit_rowid) in
-            self.collect_insert_trigger_rows(insert, params).await?
-        {
+        let mut rows = self.collect_insert_trigger_rows(insert, params).await?;
+        let stored_defaults = self.not_null_defaults_stored(
+            table_name,
+            insert.table.schema.as_deref(),
+            insert.or_conflict,
+        );
+        if !stored_defaults.is_empty() {
+            for (row, _) in &mut rows {
+                self.store_not_null_defaults(&stored_defaults, row).await?;
+            }
+        }
+        if let Some(rowid_column) = self.rowid_column_of_child_keys(table_name) {
+            let one_row = rows.len() == 1;
+            let mut unassigned = rows
+                .iter_mut()
+                .filter_map(|(row, _)| row.get_mut(rowid_column))
+                .filter(|rowid| rowid.is_null());
+            match (unassigned.next(), last_rowid) {
+                (None, _) => {}
+                (Some(rowid), Some(last_rowid)) if one_row => {
+                    *rowid = SqliteValue::Integer(last_rowid);
+                }
+                // Which row got which rowid is not known here.
+                _ => {
+                    self.queue_statement_fk_validation_table(table_name);
+                    return Ok(());
+                }
+            }
+        }
+        for (row_values, _explicit_rowid) in rows {
             self.check_fk_parent_exists(table_name, &row_values).await?;
         }
         Ok(())
+    }
+
+    /// The INTEGER PRIMARY KEY of `table_name` if one of the table's foreign
+    /// keys is made of it, directly or through a generated column.
+    fn rowid_column_of_child_keys(&self, table_name: &str) -> Option<usize> {
+        self.with_fk_table(table_name, |table| {
+            let table = table?;
+            let rowid_column = table.columns.iter().position(|column| column.is_ipk)?;
+            let follows = Self::with_columns_computed_from(table, vec![rowid_column]);
+            table
+                .foreign_keys
+                .iter()
+                .flat_map(|fk| &fk.child_columns)
+                .any(|column| follows.contains(column))
+                .then_some(rowid_column)
+        })
     }
 
     /// bd-5ofes (GH#496): whether `insert`'s target table has outbound foreign
@@ -103687,7 +105777,7 @@ impl Connection {
         let mut specs = Vec::with_capacity(table.foreign_keys.len());
         let mut capture_deferred_rows = false;
         for (fk_index, fk) in table.foreign_keys.iter().enumerate() {
-            if self.fk_should_defer(fk) {
+            if is_replace && self.fk_should_defer(fk) {
                 capture_deferred_rows = true;
             }
             let mut sources = SmallVec::with_capacity(fk.child_columns.len());
@@ -103771,7 +105861,6 @@ impl Connection {
             replace_key_groups,
             capture_replace_rows,
             replace_source_rows: Vec::new(),
-            layout: layout.clone(),
         })
     }
 
@@ -103975,6 +106064,13 @@ impl Connection {
                 if col.is_ipk || col.generated_expr.is_some() {
                     return None;
                 }
+                // A NULL may be stored as the column's DEFAULT (bd-nndef).
+                if insert.or_conflict.is_none()
+                    && col.conflict_action == Some(fsqlite_ast::ConflictAction::Replace)
+                    && col.default_value.is_some()
+                {
+                    return None;
+                }
                 affinities.push(affinity_char_to_type(col.affinity));
                 if let Some(src_pos) = layout
                     .targets
@@ -104037,19 +106133,12 @@ impl Connection {
         plan: &PreparedInsertFkPlan,
         params: Option<&[SqliteValue]>,
     ) -> Result<bool> {
-        let fk_defs = {
-            let schema = self.schema.borrow();
-            let Some(table) = schema
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(table_name))
-            else {
-                return Ok(true);
-            };
-            if table.foreign_keys.is_empty() {
-                return Ok(true);
-            }
-            table.foreign_keys.clone()
-        };
+        let fk_defs = self.with_fk_table(table_name, |table| {
+            table.map_or_else(Vec::new, |table| table.foreign_keys.clone())
+        });
+        if fk_defs.is_empty() {
+            return Ok(true);
+        }
 
         let needs_cache_scope =
             plan.row_count > 1 && self.fk_parent_validation_cache.borrow().is_none();
@@ -104186,19 +106275,8 @@ impl Connection {
         fk: &FkDef,
         fk_values: &[&SqliteValue],
     ) -> Result<FkParentKeyPresence> {
-        let parent_cols = {
-            let parent_schema = self.schema.borrow();
-            let Some(parent) = parent_schema
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&fk.parent_table))
-            else {
-                return Ok(FkParentKeyPresence::Missing);
-            };
-            if fk.parent_columns.is_empty() {
-                Self::fk_implicit_parent_key_columns(Some(parent))
-            } else {
-                fk.parent_columns.clone()
-            }
+        let Some(parent_cols) = self.fk_parent_key_columns(fk) else {
+            return Ok(FkParentKeyPresence::Missing);
         };
         if parent_cols.is_empty() || parent_cols.len() != fk_values.len() {
             return Err(FrankenError::ForeignKeyViolation);
@@ -104238,7 +106316,7 @@ impl Connection {
             .collect();
         let sql = format!(
             "SELECT 1 FROM {} WHERE {} LIMIT 1",
-            quote_identifier(&fk.parent_table),
+            self.fk_table_sql(&fk.parent_table),
             where_parts.join(" AND ")
         );
         let params: Vec<SqliteValue> = fk_values.iter().map(|v| (*v).clone()).collect();
@@ -104258,6 +106336,18 @@ impl Connection {
             self.fk_parent_validation_cache_insert(cache_key);
         }
         Ok(FkParentKeyPresence::Present)
+    }
+
+    /// The parent key columns `fk` names or implies. `None` without the table.
+    fn fk_parent_key_columns(&self, fk: &FkDef) -> Option<Vec<String>> {
+        self.with_fk_table(&fk.parent_table, |parent| {
+            let parent = parent?;
+            Some(if fk.parent_columns.is_empty() {
+                Self::fk_implicit_parent_key_columns(Some(parent))
+            } else {
+                fk.parent_columns.clone()
+            })
+        })
     }
 
     /// Verify that every FK value in a child row has a matching parent row.
@@ -104284,14 +106374,11 @@ impl Connection {
         table_name: &str,
         assignments: &[fsqlite_ast::Assignment],
     ) -> Vec<usize> {
-        let schema = self.schema.borrow();
-        let Some(table) = schema
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(table_name))
-        else {
-            return Vec::new();
-        };
-        Self::table_fk_keys_modified_by_update(table, assignments)
+        self.with_fk_table(table_name, |table| {
+            table.map_or_else(Vec::new, |table| {
+                Self::table_fk_keys_modified_by_update(table, assignments)
+            })
+        })
     }
 
     /// Check the child-side foreign keys of `row_values`, or only the keys at
@@ -104307,6 +106394,8 @@ impl Connection {
         // printed every 1024 calls; a flat average across N proves the #111
         // super-linear term lives OUTSIDE this function.
         let attribution_start = hot_path_profile_enabled().then(Instant::now);
+        let computed_row = self.row_with_generated_child_keys(table_name, row_values)?;
+        let row_values = computed_row.as_deref().unwrap_or(row_values);
         let result = self
             .check_fk_parent_exists_inner(table_name, row_values, keys)
             .await;
@@ -104327,34 +106416,51 @@ impl Connection {
         result
     }
 
+    /// `row_values` with its generated columns computed, if one of them is a
+    /// child key of `table_name`.
+    fn row_with_generated_child_keys(
+        &self,
+        table_name: &str,
+        row_values: &[SqliteValue],
+    ) -> Result<Option<Vec<SqliteValue>>> {
+        self.with_fk_table(table_name, |table| {
+            table
+                .filter(|table| {
+                    table
+                        .foreign_keys
+                        .iter()
+                        .flat_map(|fk| &fk.child_columns)
+                        .filter_map(|&column| table.columns.get(column))
+                        .any(|column| column.generated_expr.is_some())
+                })
+                .map(|table| self.row_with_generated_columns(table, row_values))
+                .transpose()
+        })
+    }
+
+    /// Check the keys as `row_values` holds them, generated ones included.
     async fn check_fk_parent_exists_inner(
         &self,
         table_name: &str,
         row_values: &[SqliteValue],
         keys: Option<&[usize]>,
     ) -> Result<()> {
-        let schema = self.schema.borrow();
-        let table = schema
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(table_name));
-        let Some(table) = table else {
-            return Ok(());
-        };
-        if table.foreign_keys.is_empty() {
-            return Ok(());
-        }
-        let fk_defs = table.foreign_keys.clone();
         // SQLite looks a child key up as the child row stores it: the child
         // column's affinity applies first, then the parent key's. An INSERT's
         // or UPDATE's row image can predate the child column's affinity, so
         // it is applied here (on a stored row it changes nothing): a child
         // INTEGER '01' is stored, and looked up, as 1.
-        let child_affinities: SmallVec<[TypeAffinity; 16]> = table
-            .columns
-            .iter()
-            .map(|column| affinity_char_to_type(column.affinity))
-            .collect();
-        drop(schema);
+        let Some((fk_defs, child_affinities)) = self.with_fk_table(table_name, |table| {
+            let table = table.filter(|table| !table.foreign_keys.is_empty())?;
+            let child_affinities: SmallVec<[TypeAffinity; 16]> = table
+                .columns
+                .iter()
+                .map(|column| affinity_char_to_type(column.affinity))
+                .collect();
+            Some((table.foreign_keys.clone(), child_affinities))
+        }) else {
+            return Ok(());
+        };
 
         if self.statement_fk_validation_depth.get() > 0
             && !self.statement_fk_validation_rechecking.get()
@@ -104369,6 +106475,7 @@ impl Connection {
             // cascades, which cannot name their affected rows here.
             self.statement_fk_validation_rows.borrow_mut().push((
                 table_name.to_owned(),
+                self.fk_table_is_temp(table_name),
                 row_values.to_vec(),
                 keys.map(<[usize]>::to_vec),
             ));
@@ -104382,9 +106489,6 @@ impl Connection {
         // skip the FK existence SELECT and its O(rows-so-far) memdb reload.
         self.ensure_fk_parent_validation_cache();
 
-        // bd-do0d6: record a deferred row at most once even if several of its
-        // FKs are violated.
-        let mut deferred_recorded = false;
         // GH #542: in autocommit mode, a `DEFERRABLE INITIALLY DEFERRED` FK
         // fails at statement end (after `OP_Insert`), whereas an immediate FK
         // halts before `OP_Insert` on single-row inserts. Record an autocommit
@@ -104421,18 +106525,9 @@ impl Connection {
             }
 
             // Build a lookup query against the parent table.
-            let parent_schema = self.schema.borrow();
-            let parent = parent_schema
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&fk.parent_table));
-            let Some(parent) = parent else {
+            let Some(parent_cols) = self.fk_parent_key_columns(fk) else {
                 if self.fk_should_defer(fk) {
-                    if !deferred_recorded {
-                        self.deferred_fk_checks
-                            .borrow_mut()
-                            .push((table_name.to_owned(), row_values.to_vec()));
-                        deferred_recorded = true;
-                    }
+                    self.defer_fk_key(table_name, key_index, &fk_values);
                     continue;
                 }
                 if fk.deferred || self.defer_foreign_keys.get() {
@@ -104442,14 +106537,6 @@ impl Connection {
                 self.last_fk_violation_was_deferred.set(false);
                 return Err(FrankenError::ForeignKeyViolation);
             };
-
-            // Determine the parent columns to match against.
-            let parent_cols: Vec<String> = if fk.parent_columns.is_empty() {
-                Self::fk_implicit_parent_key_columns(Some(parent))
-            } else {
-                fk.parent_columns.clone()
-            };
-            drop(parent_schema);
 
             if parent_cols.is_empty() || parent_cols.len() != fk_values.len() {
                 return Err(FrankenError::ForeignKeyViolation);
@@ -104488,12 +106575,7 @@ impl Connection {
                     continue;
                 }
                 if self.fk_should_defer(fk) {
-                    if !deferred_recorded {
-                        self.deferred_fk_checks
-                            .borrow_mut()
-                            .push((table_name.to_owned(), row_values.to_vec()));
-                        deferred_recorded = true;
-                    }
+                    self.defer_fk_key(table_name, key_index, &fk_values);
                     continue;
                 }
                 if fk.deferred || self.defer_foreign_keys.get() {
@@ -104512,7 +106594,7 @@ impl Connection {
                 .collect();
             let sql = format!(
                 "SELECT 1 FROM {} WHERE {} LIMIT 1",
-                quote_identifier(&fk.parent_table),
+                self.fk_table_sql(&fk.parent_table),
                 where_parts.join(" AND ")
             );
             let params: Vec<SqliteValue> = fk_values.iter().map(|v| (*v).clone()).collect();
@@ -104533,12 +106615,7 @@ impl Connection {
             let rows = self.fk_validation_query(&sql, &params).await?;
             if rows.is_empty() {
                 if self.fk_should_defer(fk) {
-                    if !deferred_recorded {
-                        self.deferred_fk_checks
-                            .borrow_mut()
-                            .push((table_name.to_owned(), row_values.to_vec()));
-                        deferred_recorded = true;
-                    }
+                    self.defer_fk_key(table_name, key_index, &fk_values);
                     continue;
                 }
                 if fk.deferred || self.defer_foreign_keys.get() {
@@ -104675,6 +106752,10 @@ impl Connection {
         if !cache.can_cache_parent(parent_table) {
             return None;
         }
+        // The cache goes by bare name, which a TEMP parent makes ambiguous.
+        if self.temp_has_table(parent_table) {
+            return None;
+        }
         // Per-FK self-reference guard. The transaction-scoped cache (issue
         // #110) has no single target table, so reject self-referential FKs
         // (child table == parent table) here: an in-flight row in the same
@@ -104761,28 +106842,17 @@ impl Connection {
             return Ok(None);
         };
         let rowid = *rowid;
-        let root_page = {
-            let schema = self.schema.borrow();
-            let Some(parent) = schema
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(parent_table))
-            else {
-                return Ok(None);
-            };
-            if parent.without_rowid || parent.root_page <= 0 {
-                return Ok(None);
-            }
-            let Some(column) = parent
+        let root_page = self.with_fk_table(parent_table, |parent| {
+            let parent = parent.filter(|parent| !parent.without_rowid && parent.root_page > 0)?;
+            parent
                 .columns
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(&parent_cols[0]))
-            else {
-                return Ok(None);
-            };
-            if !column.is_ipk {
-                return Ok(None);
-            }
-            parent.root_page
+                .filter(|column| column.is_ipk)?;
+            Some(parent.root_page)
+        });
+        let Some(root_page) = root_page else {
+            return Ok(None);
         };
 
         let parent_lc = parent_table.to_ascii_lowercase();
@@ -105316,22 +107386,39 @@ impl Connection {
         error
     }
 
+    /// The foreign keys that refer to `table_name`, in the order stock runs
+    /// their actions: the newest first. `sqlite3CreateForeignKey` puts each
+    /// key at the head of its parent's list, so a parent row's cascade into
+    /// a table created later runs before one into a table created earlier,
+    /// and a RESTRICT key of the later table on the earlier one no longer
+    /// finds the rows that first cascade deleted.
     fn inbound_foreign_keys(&self, table_name: &str) -> Result<Vec<InboundForeignKey>> {
         // A DML statement whose keys do not all resolve was refused before
         // this; only DROP TABLE's DELETE gets here with one, and skips it.
         let skip_unresolved = self.is_drop_table_implicit_delete(table_name)
             && self.foreign_key_schema_defects_present();
         let schema = self.schema.borrow();
-        let parent = schema
+        let temp_names = self.temp_table_names.borrow();
+        let shadowed = self.shadowed_main_tables.borrow();
+        let is_temp = |table: &TableSchema| {
+            !temp_names.is_empty() && temp_names.contains(&table.name.to_ascii_lowercase())
+        };
+        let parent_is_temp = self.fk_table_is_temp(table_name);
+        // The parent's own database, a MAIN table that TEMP hides included.
+        let mut tables: Vec<&TableSchema> = schema
             .iter()
+            .filter(|table| is_temp(table) == parent_is_temp)
+            .collect();
+        if !parent_is_temp && !shadowed.is_empty() {
+            tables.extend(shadowed.values());
+            tables.sort_by_key(|table| table.root_page);
+        }
+        let parent = tables
+            .iter()
+            .copied()
             .find(|t| t.name.eq_ignore_ascii_case(table_name));
         let mut references = Vec::new();
-        for child in schema.iter() {
-            let child_in_temp = skip_unresolved
-                && self
-                    .temp_table_names
-                    .borrow()
-                    .contains(&child.name.to_ascii_lowercase());
+        for child in tables {
             for (fk_index, fk) in child
                 .foreign_keys
                 .iter()
@@ -105339,7 +107426,7 @@ impl Connection {
                 .filter(|(_, fk)| fk.parent_table.eq_ignore_ascii_case(table_name))
             {
                 if skip_unresolved
-                    && self.foreign_key_schema_defect(child_in_temp, fk).is_some()
+                    && self.foreign_key_schema_defect(parent_is_temp, fk).is_some()
                 {
                     continue;
                 }
@@ -105358,9 +107445,10 @@ impl Connection {
                 let mut parent_collations = Vec::with_capacity(names.len());
                 let mut parent_affinities = Vec::with_capacity(names.len());
                 let mut child_columns = Vec::with_capacity(names.len());
-                let mut terms = Vec::with_capacity(names.len());
-                let mut affinities_differ = false;
-                for (slot, (name, &cid)) in names.iter().zip(&fk.child_columns).enumerate() {
+                let mut child_terms = Vec::with_capacity(names.len());
+                let mut child_affinities = Vec::with_capacity(names.len());
+                let mut parent_key_is_rowid = false;
+                for (name, &cid) in names.iter().zip(&fk.child_columns) {
                     let pid = parent
                         .column_index(name)
                         .ok_or(FrankenError::ForeignKeyViolation)?;
@@ -105368,9 +107456,9 @@ impl Connection {
                         .columns
                         .get(cid)
                         .ok_or(FrankenError::ForeignKeyViolation)?;
-                    let parent_affinity = affinity_char_to_type(parent.columns[pid].affinity);
-                    affinities_differ |= affinity_char_to_type(column.affinity) != parent_affinity;
-                    parent_affinities.push(parent_affinity);
+                    parent_key_is_rowid |= parent.columns[pid].is_ipk && !parent.without_rowid;
+                    parent_affinities.push(affinity_char_to_type(parent.columns[pid].affinity));
+                    child_affinities.push(affinity_char_to_type(column.affinity));
                     let collation = &parent.columns[pid].collation;
                     let parent_collation = collation.as_deref().unwrap_or("BINARY");
                     let mut term = quote_identifier(&column.name);
@@ -105383,7 +107471,7 @@ impl Connection {
                         term.push_str(" COLLATE ");
                         term.push_str(&quote_identifier(parent_collation));
                     }
-                    terms.push(format!("{term} = ?{}", slot + 1));
+                    child_terms.push(term);
                     parent_columns.push(pid);
                     parent_collations.push(collation.clone());
                     child_columns.push(column.name.clone());
@@ -105395,12 +107483,15 @@ impl Connection {
                     child_columns,
                     parent_columns,
                     parent_collations,
+                    parent_key_is_rowid,
+                    child_terms,
+                    affinities_differ: parent_affinities != child_affinities,
                     parent_affinities,
-                    predicate: terms.join(" AND "),
-                    affinities_differ,
+                    child_affinities,
                 });
             }
         }
+        references.reverse();
         Ok(references)
     }
 
@@ -105426,6 +107517,26 @@ impl Connection {
         self.plan_fk_on_delete(table_name, row_values, true).await
     }
 
+    /// Whether the child table holds `children` of `key`. `own_row` says that
+    /// the row being deleted or re-keyed, still stored, is one of them: it
+    /// refers to itself, and is no surviving child (bd-01rla).
+    async fn has_fk_children(
+        &self,
+        reference: &InboundForeignKey,
+        key: &[SqliteValue],
+        children: FkChildren,
+        own_row: bool,
+    ) -> Result<bool> {
+        let wanted = if own_row { 2 } else { 1 };
+        let sql = format!(
+            "SELECT 1 FROM {} WHERE {} LIMIT {wanted}",
+            self.fk_table_sql(&reference.child_table),
+            reference.child_search(key, children)
+        );
+        // bd-issue59: Use fk_validation_query for consistent FK checking.
+        Ok(self.fk_validation_query(&sql, key).await?.len() >= wanted)
+    }
+
     /// `row_already_removed`: a REPLACE victim is planned after it left the
     /// table; a DELETE plans each row before removing it.
     async fn plan_fk_on_delete(
@@ -105440,7 +107551,6 @@ impl Connection {
                 child_table,
                 fk,
                 child_columns: child_col_names,
-                predicate,
                 ..
             } = &reference;
             let parent_values = reference.parent_values(row_values)?;
@@ -105451,40 +107561,47 @@ impl Connection {
 
             // Check if any child rows reference this parent row.
             // bd-01rla: when `plan_fk_on_delete` runs BEFORE the parent row is
-            // physically removed (`!row_already_removed`), a self-referencing
-            // row (`child_table == table_name` whose own FK child columns match
-            // its parent key) will still appear in the table scan. Deleting a
-            // row that only references itself does not leave any surviving
-            // child orphaned, so require at least 2 matching rows in that case.
-            // bd-ygcuj: for REPLACE victims (`row_already_removed`), the victim
-            // row has already been physically removed and the staged
-            // replacement row has been unwound out of the table, so every
-            // matching row still present is a genuine surviving child and
-            // `min_matching_rows` must be 1.
-            let self_references_deleted_row = !row_already_removed
-                && child_table.eq_ignore_ascii_case(table_name)
-                && reference.matches(
-                    row_values,
-                    &fk.child_columns,
-                    &parent_values,
-                    &self.collation_registry,
-                );
-            let min_matching_rows = if self_references_deleted_row { 2 } else { 1 };
-            let sql = format!(
-                "SELECT 1 FROM {} WHERE {} LIMIT {min_matching_rows}",
-                quote_identifier(child_table),
-                predicate
-            );
-            // bd-issue59: Use fk_validation_query for consistent FK checking.
-            let rows = self.fk_validation_query(&sql, &parent_values).await?;
-            if rows.len() >= min_matching_rows {
+            // physically removed (`!row_already_removed`), a row that
+            // references itself is still in the table.
+            // bd-ygcuj: a REPLACE victim (`row_already_removed`) has left it,
+            // and the staged replacement row has been unwound out of the
+            // table, so every matching row is a genuine surviving child.
+            let own_row = |children| {
+                !row_already_removed
+                    && child_table.eq_ignore_ascii_case(table_name)
+                    && reference.matches(
+                        row_values,
+                        &parent_values,
+                        children,
+                        &self.collation_registry,
+                    )
+            };
+            let referring = FkChildren::Referring;
+            if self
+                .has_fk_children(&reference, &parent_values, referring, own_row(referring))
+                .await?
+            {
                 // Children exist — action depends on ON DELETE clause.
+                let acted_on = FkChildren::ActedOn;
+                let predicate = reference.child_search(&parent_values, acted_on);
+                // The children an action passes over fail the statement when
+                // it ends, unless they have a parent again.
+                let passes_over = fk.on_delete != FkActionType::NoAction
+                    && predicate != reference.child_search(&parent_values, referring);
+                if passes_over || fk.on_delete == FkActionType::NoAction {
+                    if !self.statement_fk_scope_active() {
+                        return Err(FrankenError::internal(
+                            "foreign key validation requires a logical statement scope",
+                        ));
+                    }
+                    self.queue_statement_fk_parent_key(&reference, &parent_values);
+                }
                 match fk.on_delete {
                     FkActionType::Cascade => {
                         result_actions.push(FkDeleteAction::Cascade {
                             child_table: child_table.clone(),
                             child_columns: child_col_names.clone(),
-                            predicate: predicate.clone(),
+                            predicate,
                             parent_values: parent_values.clone(),
                         });
                     }
@@ -105492,7 +107609,7 @@ impl Connection {
                         result_actions.push(FkDeleteAction::SetNull {
                             child_table: child_table.clone(),
                             child_columns: child_col_names.clone(),
-                            predicate: predicate.clone(),
+                            predicate,
                             parent_values: parent_values.clone(),
                         });
                     }
@@ -105502,7 +107619,7 @@ impl Connection {
                         result_actions.push(FkDeleteAction::SetDefault {
                             child_table: child_table.clone(),
                             child_columns: child_col_names.clone(),
-                            predicate: predicate.clone(),
+                            predicate,
                             child_defaults,
                             parent_values: parent_values.clone(),
                         });
@@ -105513,19 +107630,25 @@ impl Connection {
                         // re-points, or a parent row it puts back, are no
                         // violation (a DELETE of a manager and their reports,
                         // a trigger that removes the children). The
-                        // statement-end check reads the children that still
-                        // hold this key; a DEFERRED key that fails there
-                        // becomes a COMMIT obligation (GH #149).
-                        if !self.statement_fk_scope_active() {
-                            return Err(FrankenError::internal(
-                                "NO ACTION validation requires a logical statement scope",
-                            ));
-                        }
-                        self.queue_statement_fk_parent_key(&reference, &parent_values);
+                        // statement-end check, queued above, reads the
+                        // children that still hold this key; a DEFERRED key
+                        // that fails there becomes a COMMIT obligation
+                        // (GH #149).
                     }
                     FkActionType::Restrict => {
                         // RESTRICT is checked at once, even when deferred.
-                        return Err(FrankenError::ForeignKeyViolation);
+                        if !passes_over
+                            || self
+                                .has_fk_children(
+                                    &reference,
+                                    &parent_values,
+                                    acted_on,
+                                    own_row(acted_on),
+                                )
+                                .await?
+                        {
+                            return Err(FrankenError::ForeignKeyViolation);
+                        }
                     }
                 }
             }
@@ -105660,11 +107783,12 @@ impl Connection {
             };
         }
 
+        // `main.t` may be hidden behind a TEMP table of the name.
         let table_root_page = self
-            .schema
-            .borrow()
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(table_name))
+            .local_dml_target_table(
+                table_name,
+                target.schema.as_deref().filter(|schema| is_builtin_schema(schema)),
+            )
             .map(|table| table.root_page)
             .ok_or_else(|| FrankenError::NoSuchTable {
                 name: table_name.to_owned(),
@@ -105729,11 +107853,11 @@ impl Connection {
 
         self.with_statement_fk_validation_scope(false, false, async move || {
             for victim in &victims {
-                for action in self
+                let actions = self
                     .check_fk_on_replace_victim(table_name, &victim.values)
-                    .await?
-                {
-                    self.execute_fk_delete_action(&action).await?;
+                    .await?;
+                if !actions.is_empty() {
+                    boxed_future(|| self.run_fk_delete_actions(actions)).await?;
                 }
             }
             match staged_write {
@@ -105748,23 +107872,157 @@ impl Connection {
     /// ON DELETE/UPDATE SET DEFAULT. Columns with no declared default fall back
     /// to `NULL`, matching SQLite's SET DEFAULT semantics.
     fn fk_child_column_defaults(&self, child_table: &str, child_columns: &[String]) -> Vec<String> {
-        let schema = self.schema.borrow();
-        let table = schema
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(child_table));
-        child_columns
-            .iter()
-            .map(|col| {
-                table
-                    .and_then(|t| {
-                        t.columns
-                            .iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(col))
-                            .and_then(|c| c.default_value.clone())
-                    })
-                    .unwrap_or_else(|| "NULL".to_owned())
-            })
-            .collect()
+        self.with_fk_table(child_table, |table| {
+            child_columns
+                .iter()
+                .map(|col| {
+                    table
+                        .and_then(|t| {
+                            t.columns
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(col))
+                                .and_then(|c| c.default_value.clone())
+                        })
+                        .unwrap_or_else(|| "NULL".to_owned())
+                })
+                .collect()
+        })
+    }
+
+    /// Run the actions a deleted row's foreign keys call for, and those of
+    /// every row they delete in turn.
+    ///
+    /// bd-cascl: a cascade into a table with cascades of its own and no DELETE
+    /// trigger runs in this loop, not as a statement inside the statement. A
+    /// level of those takes about 186 KiB of the thread's stack, so on a 2 MiB
+    /// thread a reply chain ten deep could not be deleted, and on no thread
+    /// one deeper than 50. The steps go depth first, as stock's nested
+    /// programs do: a row's actions run before its cascade's next row.
+    async fn run_fk_delete_actions(&self, actions: Vec<FkDeleteAction>) -> Result<()> {
+        if let Some(handed_over) = self.handed_over_fk_actions.borrow_mut().as_mut() {
+            handed_over.extend(actions);
+            return Ok(());
+        }
+        // The last step pushed runs first.
+        let steps_of = |actions: Vec<FkDeleteAction>, depth: usize| {
+            actions
+                .into_iter()
+                .rev()
+                .map(move |action| FkDeleteStep::Action { action, depth })
+        };
+        let mut steps: Vec<FkDeleteStep> = steps_of(actions, 1).collect();
+        while let Some(step) = steps.pop() {
+            match step {
+                FkDeleteStep::Action { action, depth } => {
+                    let _levels = LoopedFkCascades::enter(self, depth - 1);
+                    match boxed_future(|| self.plan_looped_fk_cascade(&action)).await? {
+                        Some((delete, keys)) => steps.push(FkDeleteStep::Rows {
+                            delete: Box::new(delete),
+                            keys: keys.into_iter(),
+                            depth,
+                        }),
+                        None => boxed_future(|| self.execute_fk_delete_action(&action)).await?,
+                    }
+                }
+                FkDeleteStep::Rows {
+                    delete,
+                    mut keys,
+                    depth,
+                } => {
+                    let Some(key) = keys.next() else {
+                        continue;
+                    };
+                    let actions = {
+                        let _levels = LoopedFkCascades::enter(self, depth - 1);
+                        boxed_future(|| self.delete_cascaded_row(&delete, &key)).await?
+                    };
+                    steps.push(FkDeleteStep::Rows {
+                        delete,
+                        keys,
+                        depth,
+                    });
+                    steps.extend(steps_of(actions, depth + 1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The statement that deletes one child row by its key, and the keys of
+    /// the rows `action` deletes, in the order stock visits them. `None` for
+    /// an action that is left to [`Self::execute_fk_delete_action`].
+    async fn plan_looped_fk_cascade(
+        &self,
+        action: &FkDeleteAction,
+    ) -> Result<Option<(Statement, Vec<Vec<SqliteValue>>)>> {
+        let FkDeleteAction::Cascade {
+            child_table,
+            predicate,
+            parent_values,
+            ..
+        } = action
+        else {
+            return Ok(None);
+        };
+        let event = fsqlite_ast::TriggerEvent::Delete;
+        if !self.table_has_foreign_key_delete_actions(child_table)
+            || [
+                fsqlite_ast::TriggerTiming::Before,
+                fsqlite_ast::TriggerTiming::After,
+            ]
+            .into_iter()
+            .any(|timing| self.has_matching_triggers(child_table, timing, &event))
+        {
+            return Ok(None);
+        }
+        let sql = format!(
+            "DELETE FROM {} WHERE {predicate}",
+            self.fk_table_sql(child_table)
+        );
+        let statement = self.cached_parse_single(&sql)?;
+        let Statement::Delete(delete) = statement.as_ref() else {
+            return Err(FrankenError::internal("a cascade is not a DELETE"));
+        };
+        let Some((key_columns, keys)) = self
+            .materialize_dml_replay_locators(
+                &delete.table,
+                delete.where_clause.as_ref(),
+                Some(parent_values),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let key_slots = (1..)
+            .take(key_columns.len())
+            .map(|slot| Expr::Placeholder(PlaceholderType::Numbered(slot), Span::ZERO))
+            .collect();
+        let row_delete = self.build_dml_replay_row_statement(
+            DmlRowReplay::Delete(delete),
+            &key_columns,
+            key_slots,
+            Vec::new(),
+        )?;
+        Ok(Some((row_delete, keys)))
+    }
+
+    /// Delete one row of a looped cascade, and return the actions its own
+    /// foreign keys call for. As in [`Self::execute_fk_delete_action`], the
+    /// row counts in `total_changes()` only.
+    async fn delete_cascaded_row(
+        &self,
+        delete: &Statement,
+        key: &[SqliteValue],
+    ) -> Result<Vec<FkDeleteAction>> {
+        if self.root_cx.is_cancel_requested() {
+            return Err(FrankenError::Abort);
+        }
+        let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
+        let _cascade = self.enter_fk_cascade()?;
+        let handover = FkActionHandover::open(&self.handed_over_fk_actions);
+        self.execute_statement_impl_after_background_status(delete, Some(key), None, false)
+            .await?;
+        Ok(handover.take())
     }
 
     /// Execute FK cascade/set-null actions for a DELETE operation.
@@ -105791,7 +108049,7 @@ impl Connection {
             } => {
                 let sql = format!(
                     "DELETE FROM {} WHERE {}",
-                    quote_identifier(child_table),
+                    self.fk_table_sql(child_table),
                     predicate
                 );
                 let result = {
@@ -105820,7 +108078,7 @@ impl Connection {
                     .collect();
                 let sql = format!(
                     "UPDATE OR ABORT {} SET {} WHERE {}",
-                    quote_identifier(child_table),
+                    self.fk_table_sql(child_table),
                     set_parts.join(", "),
                     predicate
                 );
@@ -105852,7 +108110,7 @@ impl Connection {
                     .collect();
                 let sql = format!(
                     "UPDATE OR ABORT {} SET {} WHERE {}",
-                    quote_identifier(child_table),
+                    self.fk_table_sql(child_table),
                     set_parts.join(", "),
                     predicate
                 );
@@ -105883,7 +108141,7 @@ impl Connection {
     ) -> Result<()> {
         let sql = format!(
             "SELECT * FROM {} WHERE {}",
-            quote_identifier(child_table),
+            self.fk_table_sql(child_table),
             predicate
         );
         let rows = self.fk_validation_query(&sql, new_parent_values).await?;
@@ -105912,13 +108170,9 @@ impl Connection {
             return Ok(());
         }
         // The child-side keys over exactly these columns.
-        let keys: Vec<usize> = {
-            let schema = self.schema.borrow();
-            let Some(table) = schema
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(child_table))
-            else {
-                return Ok(());
+        let keys: Vec<usize> = self.with_fk_table(child_table, |table| {
+            let Some(table) = table else {
+                return Vec::new();
             };
             table
                 .foreign_keys
@@ -105939,13 +108193,13 @@ impl Connection {
                 })
                 .map(|(index, _)| index)
                 .collect()
-        };
+        });
         if keys.is_empty() {
             return Ok(());
         }
         let sql = format!(
             "SELECT * FROM {} WHERE {}",
-            quote_identifier(child_table),
+            self.fk_table_sql(child_table),
             predicate
         );
         for row in self.fk_validation_query(&sql, parent_values).await? {
@@ -105966,12 +108220,27 @@ impl Connection {
         new_values: &[SqliteValue],
     ) -> Result<Vec<FkUpdateAction>> {
         let mut result_actions = Vec::new();
-        for reference in self.inbound_foreign_keys(table_name)? {
+        let references = self.inbound_foreign_keys(table_name)?;
+        if references.is_empty() {
+            return Ok(result_actions);
+        }
+        let computed_row = self.with_fk_table(table_name, |table| {
+            table
+                .filter(|table| {
+                    table
+                        .columns
+                        .iter()
+                        .any(|column| column.generated_expr.is_some())
+                })
+                .map(|table| self.row_with_generated_columns(table, new_values))
+                .transpose()
+        })?;
+        let new_values = computed_row.as_deref().unwrap_or(new_values);
+        for reference in references {
             let InboundForeignKey {
                 child_table,
                 fk,
                 child_columns: child_col_names,
-                predicate,
                 ..
             } = &reference;
             let old_parent_vals = reference.parent_values(old_values)?;
@@ -105996,53 +108265,61 @@ impl Connection {
             // table_name`), if the old row referenced its own parent key and the
             // updated row no longer references `old_parent_vals`, the old copy
             // of the row still sitting in storage is not a surviving dependent
-            // child — require at least 2 matching rows before triggering
-            // RESTRICT / NO ACTION / CASCADE / SET NULL / SET DEFAULT.
-            let old_row_matched_self = child_table.eq_ignore_ascii_case(table_name)
-                && reference.matches(
-                    old_values,
-                    &fk.child_columns,
-                    &old_parent_vals,
-                    &self.collation_registry,
-                );
-            let new_row_still_matches_old_parent = child_table.eq_ignore_ascii_case(table_name)
-                && reference.matches(
-                    new_values,
-                    &fk.child_columns,
-                    &old_parent_vals,
-                    &self.collation_registry,
-                );
-            let min_matching_rows = if old_row_matched_self && !new_row_still_matches_old_parent {
-                2
-            } else {
-                1
+            // child for RESTRICT / NO ACTION / CASCADE / SET NULL / SET DEFAULT.
+            let own_row = |children| {
+                let refers = |row: &[SqliteValue]| {
+                    reference.matches(row, &old_parent_vals, children, &self.collation_registry)
+                };
+                child_table.eq_ignore_ascii_case(table_name)
+                    && refers(old_values)
+                    && !refers(new_values)
             };
-            let sql = format!(
-                "SELECT 1 FROM {} WHERE {} LIMIT {min_matching_rows}",
-                quote_identifier(child_table),
-                predicate
-            );
-            // bd-issue59: Use fk_validation_query for consistent FK checking.
-            let rows = self.fk_validation_query(&sql, &old_parent_vals).await?;
-            if rows.len() >= min_matching_rows {
+            let referring = FkChildren::Referring;
+            if self
+                .has_fk_children(&reference, &old_parent_vals, referring, own_row(referring))
+                .await?
+            {
+                let acted_on = FkChildren::ActedOn;
+                let predicate = reference.child_search(&old_parent_vals, acted_on);
+                // As in `plan_fk_on_delete`.
+                let passes_over = fk.on_update != FkActionType::NoAction
+                    && predicate != reference.child_search(&old_parent_vals, referring);
+                if passes_over {
+                    if !self.statement_fk_scope_active() {
+                        return Err(FrankenError::internal(
+                            "foreign key validation requires a logical statement scope",
+                        ));
+                    }
+                    self.queue_statement_fk_parent_key(&reference, &old_parent_vals);
+                }
+                if fk.on_update == FkActionType::Restrict
+                    && passes_over
+                    && !self
+                        .has_fk_children(&reference, &old_parent_vals, acted_on, own_row(acted_on))
+                        .await?
+                {
+                    continue;
+                }
                 match fk.on_update {
                     fsqlite_vdbe::codegen::FkActionType::Cascade => {
+                        let recheck = reference.affinities_differ.then(|| {
+                            let rekeyed = reference.child_search(&new_parent_vals, acted_on);
+                            (reference.fk_index, rekeyed)
+                        });
                         result_actions.push(FkUpdateAction::Cascade {
                             child_table: child_table.clone(),
                             child_columns: child_col_names.clone(),
-                            predicate: predicate.clone(),
+                            predicate,
                             old_parent_values: old_parent_vals,
                             new_parent_values: new_parent_vals,
-                            recheck_fk_index: reference
-                                .affinities_differ
-                                .then_some(reference.fk_index),
+                            recheck,
                         });
                     }
                     fsqlite_vdbe::codegen::FkActionType::SetNull => {
                         result_actions.push(FkUpdateAction::SetNull {
                             child_table: child_table.clone(),
                             child_columns: child_col_names.clone(),
-                            predicate: predicate.clone(),
+                            predicate,
                             old_parent_values: old_parent_vals,
                         });
                     }
@@ -106052,7 +108329,7 @@ impl Connection {
                         result_actions.push(FkUpdateAction::SetDefault {
                             child_table: child_table.clone(),
                             child_columns: child_col_names.clone(),
-                            predicate: predicate.clone(),
+                            predicate,
                             child_defaults,
                             old_parent_values: old_parent_vals,
                         });
@@ -106077,15 +108354,19 @@ impl Connection {
                         {
                             let fetch_sql = format!(
                                 "SELECT * FROM {} WHERE {}",
-                                quote_identifier(child_table),
-                                predicate
+                                self.fk_table_sql(child_table),
+                                reference.child_search(&old_parent_vals, referring)
                             );
                             let affected = self
                                 .fk_validation_query(&fetch_sql, &old_parent_vals)
                                 .await?;
-                            let mut queue = self.deferred_fk_checks.borrow_mut();
                             for row in affected {
-                                queue.push((child_table.clone(), row.values().to_vec()));
+                                let key: Vec<&SqliteValue> = fk
+                                    .child_columns
+                                    .iter()
+                                    .filter_map(|&column| row.values().get(column))
+                                    .collect();
+                                self.defer_fk_key(child_table, reference.fk_index, &key);
                             }
                         } else {
                             return Err(FrankenError::ForeignKeyViolation);
@@ -106111,7 +108392,7 @@ impl Connection {
                 predicate,
                 old_parent_values,
                 new_parent_values,
-                recheck_fk_index,
+                recheck,
             } => {
                 let set_parts: Vec<String> = child_columns
                     .iter()
@@ -106126,7 +108407,7 @@ impl Connection {
                     .collect();
                 let sql = format!(
                     "UPDATE OR ABORT {} SET {} WHERE {}",
-                    quote_identifier(child_table),
+                    self.fk_table_sql(child_table),
                     set_parts.join(", "),
                     predicate
                 );
@@ -106137,12 +108418,12 @@ impl Connection {
                     self.execute_with_params(&sql, &params).await
                 };
                 result?;
-                if let Some(fk_index) = *recheck_fk_index {
+                if let Some((fk_index, rekeyed)) = recheck {
                     self.check_cascaded_child_keys(
                         child_table,
-                        predicate,
+                        rekeyed,
                         new_parent_values,
-                        fk_index,
+                        *fk_index,
                     )
                     .await?;
                 }
@@ -106167,7 +108448,7 @@ impl Connection {
                     .collect();
                 let sql = format!(
                     "UPDATE OR ABORT {} SET {} WHERE {}",
-                    quote_identifier(child_table),
+                    self.fk_table_sql(child_table),
                     set_parts.join(", "),
                     predicate
                 );
@@ -106199,7 +108480,7 @@ impl Connection {
                     .collect();
                 let sql = format!(
                     "UPDATE OR ABORT {} SET {} WHERE {}",
-                    quote_identifier(child_table),
+                    self.fk_table_sql(child_table),
                     set_parts.join(", "),
                     predicate
                 );
@@ -106253,15 +108534,21 @@ impl Connection {
             )
     }
 
+    /// The table `name` or `schema.name` means in MAIN or TEMP, or `None`. A
+    /// TEMP view of the name does not hide `main.name` (bd-shvew).
     fn local_dml_target_table(&self, name: &str, schema: Option<&str>) -> Option<std::cell::Ref<'_, TableSchema>> {
-        if schema.is_some_and(|schema| schema.eq_ignore_ascii_case("main"))
-            && let Ok(main) = std::cell::Ref::filter_map(self.shadowed_main_tables.borrow(), |tables| {
-                tables.get(&name.to_ascii_lowercase())
-            }) {
-            return Some(main);
-        }
-        if schema.is_some_and(|schema| !schema.eq_ignore_ascii_case(self.visible_trigger_target_schema(name))) {
-            return None;
+        if let Some(schema) = schema {
+            let key = name.to_ascii_lowercase();
+            if schema.eq_ignore_ascii_case("main")
+                && let Ok(main) = std::cell::Ref::filter_map(self.shadowed_main_tables.borrow(), |tables| {
+                    tables.get(&key)
+                }) {
+                return Some(main);
+            }
+            let holder = if self.temp_table_names.borrow().contains(&key) { "temp" } else { "main" };
+            if !schema.eq_ignore_ascii_case(holder) {
+                return None;
+            }
         }
         let index = self.schema_index_of(name)?;
         std::cell::Ref::filter_map(self.schema.borrow(), |tables| tables.get(index)).ok()
@@ -107451,6 +109738,9 @@ impl Connection {
     /// - only one of BEFORE / AFTER DELETE triggers exists (with both, their
     ///   side effects would interleave differently);
     /// - the table is not an FK parent with actions to propagate;
+    /// - no BEFORE trigger of a table without a rowid can RAISE(IGNORE): the
+    ///   batch leaves a skipped row out by its rowid, so without one it left
+    ///   every row (bd-wrign);
     /// - no trigger WHEN or body names the target table, a view, a virtual
     ///   table, or a table that has triggers or foreign keys (any of which
     ///   could read or react to the partially deleted table), and none uses
@@ -107461,16 +109751,18 @@ impl Connection {
     /// like a table conservatively selects the row-by-row path.
     fn delete_trigger_order_is_observable(
         &self,
-        table_name: &str,
+        target: &QualifiedName,
         has_before: bool,
         has_after: bool,
     ) -> bool {
+        let table_name = target.name.as_str();
         if has_before && has_after {
             return true;
         }
         if self.fk_cascade_propagation_enabled() && self.table_is_foreign_key_parent(table_name) {
             return true;
         }
+        let skips_need_a_rowid = has_before && !self.dml_target_has_rowid(target);
         let delete_event = fsqlite_ast::TriggerEvent::Delete;
         let mut trigger_text = String::new();
         for trigger in self.triggers.borrow().iter().filter(|trigger| {
@@ -107503,6 +109795,7 @@ impl Connection {
                 return false;
             }
             if name.eq_ignore_ascii_case(table_name)
+                || (skips_need_a_rowid && name.eq_ignore_ascii_case("ignore"))
                 || name.eq_ignore_ascii_case("fail")
                 || name.eq_ignore_ascii_case("changes")
                 || name.eq_ignore_ascii_case("total_changes")
@@ -108298,25 +110591,34 @@ impl Connection {
     /// dispatcher (`maybe_execute_instead_of_view_dml`) rather than the prepared
     /// fast lane, which would compile it as table DML and fail "no such table".
     fn statement_targets_instead_of_view(&self, statement: &Statement) -> bool {
-        let (view_name, event): (&str, fsqlite_ast::TriggerEvent) = match statement {
-            Statement::Insert(insert) => (
-                insert.table.name.as_str(),
-                fsqlite_ast::TriggerEvent::Insert,
+        let Some(view_name) = self.dml_target_view_name(statement) else {
+            return false;
+        };
+        let event = match statement {
+            Statement::Insert(_) => fsqlite_ast::TriggerEvent::Insert,
+            Statement::Update(update) => fsqlite_ast::TriggerEvent::Update(
+                Self::assignment_target_column_names(&update.assignments),
             ),
-            Statement::Update(update) => (
-                update.table.name.name.as_str(),
-                fsqlite_ast::TriggerEvent::Update(Self::assignment_target_column_names(
-                    &update.assignments,
-                )),
-            ),
-            Statement::Delete(delete) => (
-                delete.table.name.name.as_str(),
-                fsqlite_ast::TriggerEvent::Delete,
-            ),
+            Statement::Delete(_) => fsqlite_ast::TriggerEvent::Delete,
             _ => return false,
         };
-        self.view_index_of(view_name).is_some()
-            && self.has_matching_triggers(view_name, fsqlite_ast::TriggerTiming::InsteadOf, &event)
+        self.has_matching_triggers(view_name, fsqlite_ast::TriggerTiming::InsteadOf, &event)
+    }
+
+    /// The name of the view an INSERT, UPDATE or DELETE targets. A TEMP table
+    /// hides a view of MAIN, and a TEMP view a table of MAIN, which `main.`
+    /// still reaches (bd-shvew).
+    fn dml_target_view_name<'a>(&self, statement: &'a Statement) -> Option<&'a str> {
+        let target = match statement {
+            Statement::Insert(insert) => &insert.table,
+            Statement::Update(update) => &update.table.name,
+            Statement::Delete(delete) => &delete.table.name,
+            _ => return None,
+        };
+        // The first lookup settles it for a name no view has.
+        (self.view_index_of(&target.name).is_some()
+            && self.local_view_index_for_relation(target).is_some())
+        .then_some(target.name.as_str())
     }
 
     /// Effective output column names of a view, for binding NEW/OLD in an
@@ -111429,6 +113731,10 @@ impl Connection {
             ]);
 
             for index in &table.indexes {
+                // Stock has no schema row for a WITHOUT ROWID primary key.
+                if table.declared_without_rowid() && table.index_is_primary_key(index) {
+                    continue;
+                }
                 let original_sql = ddl_cache.get(&index.root_page);
                 let index_sql = if is_implicit_autoindex_entry(
                     &index.name,
@@ -113545,6 +115851,9 @@ impl Connection {
     /// that ends the transaction ends both (see
     /// `end_transaction_after_refused_commit`).
     async fn execute_commit_with_attached_participants(&self, cx: &Cx) -> Result<()> {
+        if !self.attached_connections.borrow().is_empty() && self.in_transaction.get() {
+            Box::pin(self.recheck_attached_deferred_fk()).await?;
+        }
         if let Err(error) = Box::pin(self.execute_commit_with_cx(cx)).await {
             return Err(Box::pin(self.end_transaction_after_refused_commit(cx, error)).await);
         }
@@ -113552,6 +115861,21 @@ impl Connection {
             return Ok(());
         }
         Box::pin(self.commit_attached_participants(cx)).await
+    }
+
+    /// bd-attfk: stock counts deferred foreign-key violations once for the
+    /// whole connection, so a COMMIT refuses before any database commits. An
+    /// attached database's own COMMIT came after main's was durable; its
+    /// violations are checked first instead, and a refusal leaves the
+    /// transaction open, as main's own does.
+    async fn recheck_attached_deferred_fk(&self) -> Result<()> {
+        for key in self.attached_transaction_participants() {
+            self.with_attached_connection_async(&key, async |child| {
+                child.recheck_deferred_fk_at_commit().await
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// bd-reality-check-1022-llk6g.5.1, bd-3yi6t: a failed COMMIT ends its
@@ -116866,13 +119190,49 @@ impl Connection {
             column_affinities.push(TypeAffinity::Integer);
         }
         Arc::new(JoinEvalCollationContext {
-            declared_json_keys: table_row_declared_blob_columns(&column_affinities),
+            declared_json_keys: table_row_declared_blob_columns(table),
             json_value_type_columns: Vec::new(),
             column_collations,
             column_affinities,
             using_column_projections: HashMap::new(),
             registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         })
+    }
+
+    /// [`Self::table_row_eval_context`] for a row that holds only the columns
+    /// `col_map` names, in its order.
+    fn table_slots_eval_context(
+        &self,
+        table: &TableSchema,
+        col_map: &[(String, String, bool)],
+    ) -> JoinEvalCollationContext {
+        let mut declared_blob_slots = HashSet::new();
+        let mut column_collations = Vec::with_capacity(col_map.len());
+        let mut column_affinities = Vec::with_capacity(col_map.len());
+        for (slot, (_, name, hidden_rowid)) in col_map.iter().enumerate() {
+            let column = table
+                .columns
+                .iter()
+                .find(|column| !hidden_rowid && column.name.eq_ignore_ascii_case(name));
+            let affinity = column.map_or(TypeAffinity::Integer, |column| {
+                affinity_char_to_type(column.affinity)
+            });
+            if affinity == TypeAffinity::Blob && column.is_some_and(ColumnInfo::has_affinity) {
+                declared_blob_slots.insert(slot);
+            }
+            column_affinities.push(affinity);
+            column_collations.push(
+                column.and_then(|column| normalize_column_collation(column.collation.as_deref())),
+            );
+        }
+        JoinEvalCollationContext {
+            declared_json_keys: declared_blob_slots,
+            json_value_type_columns: Vec::new(),
+            column_collations,
+            column_affinities,
+            using_column_projections: HashMap::new(),
+            registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -117894,7 +120254,7 @@ impl Connection {
         let context = self.table_row_eval_context(table);
         let functions = Arc::clone(&self.func_registry.borrow());
         let aggregates = Arc::clone(&self.custom_aggregate_keys.borrow());
-        let mut missing = Vec::new();
+        let mut findings = Vec::new();
         for (index_order, index) in table.indexes.iter().rev().enumerate() {
             let spec = Self::bounded_index_spec(table, index)?;
             let columns: Vec<Option<usize>> = if spec.key_expressions.is_empty() {
@@ -117986,25 +120346,46 @@ impl Connection {
             );
             let mut index_errors = 0;
             for (position, key, raw) in expected {
-                if cursor.index_move_to(cx, &key).await?.is_found() {
-                    continue;
-                }
-                if let Some(raw) = raw && cursor.index_move_to(cx, &raw).await?.is_found() {
-                    continue;
-                }
-                if reports.limit == 0 {
+                let found = cursor.index_move_to(cx, &key).await?.is_found()
+                    || match raw {
+                        Some(raw) => cursor.index_move_to(cx, &raw).await?.is_found(),
+                        None => false,
+                    };
+                if found {
+                    if reports.limit == 0 || !index.is_unique {
+                        continue;
+                    }
+                    // Byte-preserving decode: `compare_index_key_values_for_integrity`
+                    // needs it on a UTF-16 database (bd-npl2p).
+                    #[allow(clippy::disallowed_methods)]
+                    let own = parse_record(&cursor.payload(cx).await?);
+                    if !cursor.next(cx).await? {
+                        continue;
+                    }
+                    #[allow(clippy::disallowed_methods)]
+                    let next = parse_record(&cursor.payload(cx).await?);
+                    if !own.zip(next).is_some_and(|(own, next)| {
+                        self.bounded_unique_terms_equal(index, &own, &next)
+                    }) {
+                        continue;
+                    }
+                } else if reports.limit == 0 {
                     return reports.index_finding(format!("row {position} missing from index {}", index.name));
                 }
-                missing.push((position, index_order, &index.name));
+                findings.push((position, index_order, found, &index.name));
                 index_errors += 1;
                 if index_errors >= reports.limit - reports.index_findings.len() {
                     break;
                 }
             }
         }
-        missing.sort_unstable();
-        for (position, _, name) in missing {
-            reports.index_finding(format!("row {position} missing from index {name}"))?;
+        findings.sort_unstable();
+        for (position, _, found, name) in findings {
+            if found {
+                reports.repeated_key(name);
+            } else {
+                reports.index_finding(format!("row {position} missing from index {name}"))?;
+            }
         }
         Ok(())
     }
@@ -118675,8 +121056,11 @@ impl Connection {
                         }
                     }
                 }
-                for (index_spec, expected_keys) in
-                    index_specs.iter().zip(expected_index_keys.iter())
+                // Stock looks at the entry behind each row's own, row by row
+                // and the newest index first.
+                let mut repeated_keys = Vec::new();
+                for (index_position, (index_spec, expected_keys)) in
+                    index_specs.iter().zip(expected_index_keys.iter()).enumerate()
                 {
                     let index = index_spec.index;
                     let index_root =
@@ -118731,6 +121115,7 @@ impl Connection {
                         self.db_text_encoding.get(),
                     );
                     let mut prev_payload: Option<Vec<u8>> = None;
+                    let mut prev_rowid = 0;
                     if cursor.first(cx).await? {
                         loop {
                             let payload = cursor.payload(cx).await?;
@@ -118782,8 +121167,22 @@ impl Connection {
                                         ),
                                     });
                                 }
+                                if index.is_unique
+                                    && self.bounded_unique_terms_equal(
+                                        index,
+                                        &prev_values,
+                                        &payload_values,
+                                    )
+                                {
+                                    repeated_keys.push((
+                                        prev_rowid,
+                                        std::cmp::Reverse(index_position),
+                                        &index.name,
+                                    ));
+                                }
                             }
                             let rowid = cursor.rowid(cx).await?;
+                            prev_rowid = rowid;
                             let Some(expected_payload) = expected_keys.get(&rowid) else {
                                 let detail = if table_rowids.contains(&rowid) {
                                     format!(
@@ -118843,6 +121242,10 @@ impl Connection {
                             ),
                         });
                     }
+                }
+                repeated_keys.sort_unstable();
+                for (_, _, name) in repeated_keys {
+                    reports.repeated_key(name);
                 }
 
                 continue;
@@ -122638,12 +125041,13 @@ impl Connection {
                                 "table"
                             };
                             let ncol = self.pragma_table_list_column_count(&table);
+                            let without_rowid = table.declared_without_rowid();
                             row(
                                 schema_label(table_scope),
                                 table.name,
                                 kind,
                                 ncol,
-                                table.without_rowid,
+                                without_rowid,
                                 table.strict,
                             )
                         }),
@@ -123479,6 +125883,32 @@ impl Connection {
             expire
         };
         if expire {
+            self.expire_prepared_statements_for_pragma_flag();
+        }
+    }
+
+    /// bd-attfk: `foreign_keys`, `recursive_triggers`, `case_sensitive_like`
+    /// and `defer_foreign_keys` are settings of the whole connection in stock,
+    /// so an attached database's statements obey the values main has when they
+    /// run. Its connection kept the values of its own open, so foreign keys
+    /// went unenforced in an attached database.
+    fn inherit_connection_flags(&self, parent: &Self) {
+        let (foreign_keys, recursive_triggers, case_sensitive_like) = {
+            let p = parent.pragma_state.borrow();
+            (p.foreign_keys, p.recursive_triggers, p.case_sensitive_like)
+        };
+        self.defer_foreign_keys.set(parent.defer_foreign_keys.get());
+        let changed = {
+            let mut s = self.pragma_state.borrow_mut();
+            let changed = s.foreign_keys != foreign_keys
+                || s.recursive_triggers != recursive_triggers
+                || s.case_sensitive_like != case_sensitive_like;
+            s.foreign_keys = foreign_keys;
+            s.recursive_triggers = recursive_triggers;
+            s.case_sensitive_like = case_sensitive_like;
+            changed
+        };
+        if changed {
             self.expire_prepared_statements_for_pragma_flag();
         }
     }
@@ -124814,8 +127244,9 @@ impl Connection {
             return;
         }
         // bd-ghiey: a shadowed name referenced as `main.<name>` while ALSO
-        // appearing as a non-main FROM source (unqualified or `temp.<name>`) in
-        // the same statement cannot use the flat single-slot swap: the schema
+        // named unqualified or as `temp.<name>` anywhere in the same statement,
+        // in a subquery as well as in its own FROM clause (bd-shsel),
+        // cannot use the flat single-slot swap: the schema
         // Vec holds one entry per name, so replacing it would collapse BOTH
         // references onto the main table (observed: `main.t m JOIN temp.t tm`
         // scanned main × main, 9 all-NULL rows vs stock's 6). For such
@@ -124827,20 +127258,23 @@ impl Connection {
         // name (it ignores the schema qualifier), so distinct names are what
         // makes the two sources land on distinct roots. Non-conflicting lone
         // `main.<name>` refs keep the simpler in-place slot swap.
-        let mut from_refs: Vec<(Option<String>, String)> = Vec::new();
-        collect_from_source_schema_refs(select, &mut from_refs);
+        let mut other_refs = HashSet::new();
+        visit_select_qualified_name_sites_mut(select, &mut |name, site| {
+            if !matches!(site, QualifiedNameSite::TableStar)
+                && !name
+                    .schema
+                    .as_deref()
+                    .is_some_and(|schema| schema.eq_ignore_ascii_case("main"))
+            {
+                other_refs.insert(name.name.to_ascii_lowercase());
+            }
+        });
         let shadowed = self.shadowed_main_tables.borrow();
         for name_lc in &main_refs {
             let Some(main_table) = shadowed.get(name_lc) else {
                 continue;
             };
-            let has_nonmain_from_ref = from_refs.iter().any(|(schema_q, name)| {
-                name.eq_ignore_ascii_case(name_lc)
-                    && !schema_q
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("main"))
-            });
-            if has_nonmain_from_ref {
+            if other_refs.contains(name_lc) {
                 let synthetic = format!("\u{0}main\u{0}{name_lc}");
                 let mut main_entry = main_table.clone();
                 main_entry.name.clone_from(&synthetic);
@@ -127195,6 +129629,17 @@ impl Connection {
                                 .await?;
                             &owned_bound
                         };
+                        let bound;
+                        let expr: &Expr = if expr_has_any_subquery(expr) {
+                            let refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
+                            bound = Box::pin(self.bind_aggregates_over_subqueries(
+                                expr, &refs, cached, &col_map, using_skip,
+                            ))
+                            .await?;
+                            &bound
+                        } else {
+                            expr
+                        };
                         let val = if has_guarded_subquery(expr) {
                             let refs: Vec<_> = group_rows.iter().collect();
                             let rows = GroupRows::with_bare_row(&refs, bare_row, cached);
@@ -127605,6 +130050,17 @@ impl Connection {
                             }
                             _ => expr,
                         };
+                        let bound;
+                        let expr: &Expr = if expr_has_any_subquery(expr) {
+                            let refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
+                            bound = Box::pin(self.bind_aggregates_over_subqueries(
+                                expr, &refs, cached, &col_map, using_skip,
+                            ))
+                            .await?;
+                            &bound
+                        } else {
+                            expr
+                        };
                         let val = if has_guarded_subquery(expr) {
                             let refs: Vec<_> = group_rows.iter().collect();
                             let rows = GroupRows::with_bare_row(&refs, bare_row, cached);
@@ -127832,6 +130288,65 @@ impl Connection {
         }
         for term in &select.order_by {
             for_each_column_ref_in_expr(&term.expr, &mut record_ref);
+        }
+        // Stock's automatic index covers every column the statement uses, the
+        // ones a correlated subquery reads among them (bd-aggsq). Bind a copy
+        // of each subquery to a row whose values name their columns, and keep
+        // the columns it took.
+        const OUTER_COLUMN_MARKER: &str = "\u{1}fsqlite outer column ";
+        let marker_row: Vec<SqliteValue> = (0..col_map.len())
+            .map(|index| SqliteValue::Text(format!("{OUTER_COLUMN_MARKER}{index}").into()))
+            .collect();
+        let mut subquery_positions: Vec<&Expr> = columns
+            .iter()
+            .filter_map(|column| match column {
+                ResultColumn::Expr { expr, .. } => Some(expr),
+                _ => None,
+            })
+            .collect();
+        subquery_positions.extend(where_clause.as_deref());
+        subquery_positions.extend(group_by);
+        subquery_positions.extend(having.as_deref());
+        subquery_positions.extend(select.order_by.iter().map(|term| &term.expr));
+        let mut read_by_subquery = |subquery: &SelectStatement| {
+            let mut bound = subquery.clone();
+            self.substitute_outer_refs_for_current_schema(&mut bound, &marker_row, col_map, None);
+            walk_select_exprs_mut(&mut bound, &mut |node, _| {
+                let text = match node {
+                    Expr::BoundOuterValue { value, .. } => value.as_text(),
+                    Expr::Literal(Literal::String(text), _) => Some(text.as_str()),
+                    _ => None,
+                };
+                if let Some(index) = text
+                    .and_then(|text| text.strip_prefix(OUTER_COLUMN_MARKER))
+                    .and_then(|index| index.parse::<usize>().ok())
+                {
+                    referenced_indices.insert(index);
+                }
+                true
+            });
+        };
+        for expr in subquery_positions {
+            if !expr_has_any_subquery(expr) {
+                continue;
+            }
+            let mut expr = expr.clone();
+            walk_expr_mut(&mut expr, UNPLACED_AGGREGATE_WALK_SITE, false, &mut |node, _| {
+                match node {
+                    Expr::Subquery(subquery, _) | Expr::Exists { subquery, .. } => {
+                        read_by_subquery(subquery);
+                        false
+                    }
+                    Expr::In {
+                        set: InSet::Subquery(subquery),
+                        ..
+                    } => {
+                        read_by_subquery(subquery);
+                        true
+                    }
+                    _ => true,
+                }
+            });
         }
 
         // Walk sources in col_map order, accumulating one sort key per source:
@@ -130613,10 +133128,13 @@ impl Connection {
                     expr: left,
                     set: InSet::Subquery(subquery),
                     ..
-                } if !matches!(left.as_ref(), Expr::RowValue(..))
-                    && self.in_memo_subquery_is_uncorrelated(subquery) =>
-                {
-                    scope.sets.insert(std::ptr::from_ref(expr) as usize, None);
+                } if self.in_memo_subquery_is_uncorrelated(subquery) => {
+                    let key = std::ptr::from_ref(expr) as usize;
+                    if matches!(left.as_ref(), Expr::RowValue(..)) {
+                        scope.row_lists.insert(key, None);
+                    } else {
+                        scope.sets.insert(key, None);
+                    }
                 }
                 Expr::Subquery(sub, _) | Expr::Exists { subquery: sub, .. }
                     if !rewrite_probe_is_correlated(self, sub) =>
@@ -130797,13 +133315,13 @@ impl Connection {
                 };
                 // GH#428: when both operands carry an affinity and neither is
                 // numeric, SQLite compares without conversion, so a TEXT column
-                // never coerces a typeless column's integer to text. The inner
-                // side is always a declared table/CTE column; the outer side
-                // counts as declared when it has a non-BLOB affinity or is a
-                // known typeless base column.
+                // never coerces a typeless column's integer to text. The outer
+                // side counts as declared when it has a non-BLOB affinity or is
+                // a known typeless base column.
                 let outer_declared = outer_affinity != TypeAffinity::Blob
                     || context.declared_json_keys.contains(&probe.outer_index);
                 let mode = if outer_declared
+                    && inner_column.has_affinity()
                     && matches!(
                         (inner_affinity, outer_affinity),
                         (TypeAffinity::Text, TypeAffinity::Blob)
@@ -131258,15 +133776,10 @@ impl Connection {
                 .iter()
                 .map(|column| affinity_char_to_type(column.affinity))
                 .collect();
-            // bd-6i9c5: every probe column is declared, so a typeless one has
-            // real BLOB affinity: `b.aid = CAST(a.id AS TEXT)` compares
-            // without conversion (6 does not match '6'), as on the join path.
-            let declared_blob_columns: HashSet<usize> = affinities
-                .iter()
-                .enumerate()
-                .filter(|(_, affinity)| **affinity == TypeAffinity::Blob)
-                .map(|(index, _)| index)
-                .collect();
+            // bd-6i9c5: a typeless probe column has real BLOB affinity:
+            // `b.aid = CAST(a.id AS TEXT)` compares without conversion (6 does
+            // not match '6'), as on the join path.
+            let declared_blob_columns = table_row_declared_blob_columns(table);
             if !table.indexes.is_empty() {
                 let db = self.db.borrow();
                 if db.get_table(table.root_page)?.row_count()
@@ -132535,13 +135048,10 @@ impl Connection {
         };
 
         // Resolve table schema to map column names to indices.
-        let schema = self.schema.borrow();
-        let table_schema = schema
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(&table_name))
-            .cloned()
+        let table_schema = self
+            .local_dml_target_table(&table_name, table_binding_name.schema.as_deref())
+            .map(|table| table.clone())
             .ok_or_else(|| FrankenError::Internal(format!("table not found: {table_name}")))?;
-        drop(schema);
 
         // Build a column map for expression evaluation: (table_label, col_name).
         // Use the alias as the table label when present so that alias-qualified
@@ -133482,6 +135992,17 @@ impl Connection {
                         values.push(SqliteValue::Null);
                     }
                     GroupByColumn::Plain(expr) => {
+                        let bound;
+                        let expr: &Expr = if expr_has_any_subquery(expr) {
+                            let refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
+                            bound = Box::pin(self.bind_aggregates_over_subqueries(
+                                expr, &refs, cached, &col_map, None,
+                            ))
+                            .await?;
+                            &bound
+                        } else {
+                            expr
+                        };
                         let val = if has_guarded_subquery(expr) {
                             let refs: Vec<_> = group_rows.iter().collect();
                             let rows = GroupRows::with_bare_row(&refs, repr_row, cached);
@@ -133869,6 +136390,17 @@ impl Connection {
                         .unwrap_or(&empty_group_row);
                     let mut extra_values = Vec::with_capacity(extra_order_terms.len());
                     for (_term_idx, expr) in &extra_order_terms {
+                        let bound;
+                        let expr: &Expr = if expr_has_any_subquery(expr) {
+                            let refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
+                            bound = Box::pin(self.bind_aggregates_over_subqueries(
+                                expr, &refs, cached, &col_map, None,
+                            ))
+                            .await?;
+                            &bound
+                        } else {
+                            expr
+                        };
                         let val = if has_guarded_subquery(expr) {
                             let refs: Vec<_> = group_rows.iter().collect();
                             let rows = GroupRows::with_bare_row(&refs, bare_row, cached);
@@ -135926,7 +138458,7 @@ impl Connection {
                 true,
                 true,
             )?;
-            (cmap, using_skip_indices, Some(eval_ctx), expanded)
+            (cmap, using_skip_indices, eval_ctx, expanded)
         } else {
             // Single-table path (original logic).
             let (table_name, table_alias, table_binding_name) = match from {
@@ -135946,21 +138478,18 @@ impl Connection {
                     ));
                 }
             };
-            let table_schema = {
-                let schema = self.schema.try_borrow().map_err(|_| {
-                    FrankenError::Internal(
-                        "schema metadata is already mutably borrowed while planning window SELECT"
-                            .to_owned(),
-                    )
-                })?;
-                schema
-                    .iter()
-                    .find(|t| t.name.eq_ignore_ascii_case(&table_name))
-                    .cloned()
-                    .ok_or_else(|| {
-                        FrankenError::Internal(format!("table not found: {table_name}"))
-                    })?
-            };
+            // A schema someone holds mutably is a query error, not a panic in
+            // the lookup below (bd-7rmuo).
+            if self.schema.try_borrow().is_err() {
+                return Err(FrankenError::Internal(
+                    "schema metadata is already mutably borrowed while planning window SELECT"
+                        .to_owned(),
+                ));
+            }
+            let table_schema = self
+                .local_dml_target_table(&table_name, table_binding_name.schema.as_deref())
+                .map(|table| table.clone())
+                .ok_or_else(|| FrankenError::Internal(format!("table not found: {table_name}")))?;
             let effective_label = table_alias.as_deref().unwrap_or(&table_name);
             let table_column_names = table_schema
                 .columns
@@ -136027,7 +138556,8 @@ impl Connection {
                     other => vec![other.clone()],
                 })
                 .collect();
-            (cmap, HashSet::new(), None, expanded)
+            let eval_ctx = self.table_slots_eval_context(&table_schema, &cmap);
+            (cmap, HashSet::new(), eval_ctx, expanded)
         };
         let using_skip: Option<&HashSet<usize>> = if using_skip_indices.is_empty() {
             None
@@ -136371,9 +138901,9 @@ impl Connection {
             let custom_aggregate_keys = Arc::clone(&self.custom_aggregate_keys.borrow());
             SyncFunctionRegistryGuard::push(registry, custom_aggregate_keys)
         });
-        let join_eval_collation_guard = window_eval_collation_ctx
-            .clone()
-            .map(JoinEvalCollationContextGuard::push);
+        let window_eval_collation_ctx = Arc::new(window_eval_collation_ctx);
+        let join_eval_collation_guard =
+            JoinEvalCollationContextGuard::push_shared(Arc::clone(&window_eval_collation_ctx));
         let join_using_skip_guard = using_skip.map(JoinUsingSkipGuard::push);
 
         // Compute window function values.  Each window function may have its
@@ -136939,9 +139469,9 @@ impl Connection {
                 if expr_has_any_subquery(expr) {
                     return None;
                 }
-                let _eval_ctx_guard = window_eval_collation_ctx
-                    .clone()
-                    .map(JoinEvalCollationContextGuard::push);
+                let _eval_ctx_guard = JoinEvalCollationContextGuard::push_shared(Arc::clone(
+                    &window_eval_collation_ctx,
+                ));
                 Some(self.eval_join_expr_with_using_registry(expr, row, &col_map, using_skip))
             };
         // The row loop walks the window's slice of the output order, the whole
@@ -140475,7 +143005,7 @@ impl Connection {
         // gets here as a view (any other view DML is refused before). Its
         // source rows are read with the CTEs bound, and the trigger fires for
         // each of them; the trigger bodies cannot see the CTEs.
-        if self.view_index_of(&stripped.table.name).is_some() {
+        if self.local_view_index_for_relation(&stripped.table).is_some() {
             drop(_hydration_suppression);
             let _target_scope =
                 MaterializedBindingsVisibilityGuard::for_insert_target(self, &mut stripped);
@@ -144207,10 +146737,17 @@ impl Connection {
                 )?);
             } else {
                 if let Some(plan) = live_vtab_scan_plans[i].as_ref() {
+                    // A later alias of the same table may read columns this
+                    // one does not name.
+                    let later_alias = table_sources[i + 1..]
+                        .iter()
+                        .any(|later| later.scan_cache_key.eq(&src.scan_cache_key));
                     let row_data = lean_future(|| {
                         self.scan_live_vtab_rows(
                             src,
                             plan,
+                            #[cfg(feature = "ext-fts5")]
+                            keep_masks[i].as_deref().filter(|_| !later_alias),
                             #[cfg(feature = "ext-fts5")]
                             select,
                             #[cfg(feature = "ext-fts5")]
@@ -144220,7 +146757,7 @@ impl Connection {
                     .await?;
                     // A scan narrowed by its own terms holds only this alias's
                     // rows: `r a JOIN r b ... WHERE a.x0 = 5` reads all of `b`.
-                    if plan.args.is_empty() {
+                    if plan.args.is_empty() && later_alias {
                         scanned_cache.insert(src.scan_cache_key.clone(), row_data.clone());
                     }
                     table_rows.push(maybe_filter_primary_join_rows(
@@ -147214,12 +149751,7 @@ impl Connection {
                     _ => return true,
                 }
                 status = evaluate_having_value(node, values, columns, rows, col_map).map(|value| {
-                    *node = Expr::BoundOuterValue {
-                        value,
-                        affinity: None,
-                        collation: BoundCollation::Unspecified,
-                        span: node.span(),
-                    };
+                    *node = finalized_aggregate_expr(node, value);
                 });
                 false
             });
@@ -147558,6 +150090,20 @@ impl Connection {
         representative_row: &[SqliteValue],
         col_map: &[(String, String, bool)],
     ) -> Result<bool> {
+        let bound_having;
+        let having = if expr_has_any_subquery(having) {
+            bound_having = Box::pin(self.bind_aggregates_over_subqueries(
+                having,
+                rows.rows,
+                rows.extremum,
+                col_map,
+                None,
+            ))
+            .await?;
+            &bound_having
+        } else {
+            having
+        };
         if expr_has_subquery_or_in_table(having) {
             return self
                 .eval_having_predicate_with_subqueries(
@@ -147604,6 +150150,20 @@ impl Connection {
                 )
                 .await?;
             &owned_having
+        };
+        let bound_having;
+        let having = if expr_has_any_subquery(having) {
+            bound_having = Box::pin(self.bind_aggregates_over_subqueries(
+                having,
+                rows.rows,
+                rows.extremum,
+                col_map,
+                using_skip,
+            ))
+            .await?;
+            &bound_having
+        } else {
+            having
         };
         if expr_has_subquery_or_in_table(having) {
             return self
@@ -150740,19 +153300,7 @@ impl Connection {
             return Ok(rows
                 .into_iter()
                 .map(|(rowid, values)| {
-                    let content_values = if values.len() == fts_columns.len().saturating_add(1) {
-                        &values[1..]
-                    } else {
-                        values.as_slice()
-                    };
-                    (
-                        rowid,
-                        content_values
-                            .iter()
-                            .take(fts_columns.len())
-                            .cloned()
-                            .collect(),
-                    )
+                    (rowid, fts5_content_record_values(values, fts_columns.len()))
                 })
                 .collect());
         }
@@ -150830,9 +153378,62 @@ impl Connection {
                 args,
             )
             .await?;
-        let rows = Fts5ShadowRows::from_storage_rows(&data, &docsize, &content, column_count);
+        let mut rows = Fts5ShadowRows::from_storage_rows(&data, &docsize, &content, column_count);
+        let config = self
+            .read_fts5_config_rows_for_reload(
+                cx,
+                txn,
+                page_size,
+                reserved_per_page,
+                schema,
+                rowid_alias_columns,
+                table_name,
+            )
+            .await?;
+        if Fts5ConfigMetadata::decode_rows(&config).is_ok() {
+            rows.config = config;
+        }
         content.retain(|(_, values)| values.iter().any(|v| v.as_text().is_none()));
         Ok((rows, content))
+    }
+
+    /// The settings `%_config` holds for `table_name`; none without the shadow.
+    #[cfg(feature = "ext-fts5")]
+    #[allow(clippy::too_many_arguments)]
+    async fn read_fts5_config_rows_for_reload(
+        &self,
+        cx: &Cx,
+        txn: &mut TransactionKind,
+        page_size: PageSize,
+        reserved_per_page: u8,
+        schema: &[TableSchema],
+        rowid_alias_columns: &HashMap<String, usize>,
+        table_name: &str,
+    ) -> Result<Vec<Fts5ConfigRecord>> {
+        let name = format!("{table_name}_config");
+        let Some(table) = schema
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(&name) && table.root_page > 0)
+        else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .read_storage_table_rows_for_reload(
+                cx,
+                txn,
+                page_size,
+                reserved_per_page,
+                table,
+                rowid_alias_columns,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(_, values)| match <[SqliteValue; 2]>::try_from(values) {
+                Ok([key, value]) => Some(Fts5ConfigRecord { key: key.to_text(), value }),
+                Err(_) => None,
+            })
+            .collect())
     }
 
     #[cfg(feature = "ext-fts5")]
@@ -150945,6 +153546,17 @@ impl Connection {
                             column_count,
                         )
                         .await?;
+                    let config = self
+                        .read_fts5_config_rows_for_reload(
+                            cx,
+                            txn,
+                            page_size,
+                            reserved_per_page,
+                            schema,
+                            rowid_alias_columns,
+                            table_name,
+                        )
+                        .await?;
                     self.invoke_live_vtab_callback("asAnyMut", || {
                         let fts5 = pending_instance
                             .instance_mut()
@@ -150956,6 +153568,7 @@ impl Connection {
                                 ))
                             })?;
                         fts5.mark_lazy_on_disk(doc_count);
+                        bind_fts5_config_rows(fts5, table_name, &config);
                         Ok(())
                     })?;
                     if hot_path_profile_enabled() {
@@ -151328,6 +153941,17 @@ impl Connection {
                                 column_count,
                             )
                             .await?;
+                        let config = self
+                            .read_fts5_config_rows_for_reload(
+                                cx,
+                                txn,
+                                page_size,
+                                reserved_per_page,
+                                schema,
+                                rowid_alias_columns,
+                                table_name,
+                            )
+                            .await?;
                         self.invoke_live_vtab_callback("asAnyMut", || {
                             let fts5 = pending_instance
                                 .instance_mut()
@@ -151339,6 +153963,7 @@ impl Connection {
                                     ))
                                 })?;
                             fts5.mark_lazy_on_disk(doc_count);
+                            bind_fts5_config_rows(fts5, table_name, &config);
                             Ok(())
                         })?;
                         reloaded.insert_pending(table_key.clone(), &mut pending_instance)?;
@@ -154198,7 +156823,7 @@ fn materialized_result_column_info(
         name,
         affinity: metadata
             .and_then(|metadata| metadata.affinity)
-            .map_or('A', type_affinity_to_char),
+            .map_or(ColumnInfo::NO_AFFINITY, type_affinity_to_char),
         is_ipk: false,
         // A materialized SELECT result has expression affinity, not a declared
         // SQL type. Codegen must consume `affinity` directly instead of
@@ -155074,7 +157699,9 @@ impl<'a> CteResultMetadataResolver<'a> {
                             .columns
                             .iter()
                             .map(|column| MaterializedResultColumnMetadata {
-                                affinity: Some(affinity_char_to_type(column.affinity)),
+                                affinity: column
+                                    .has_affinity()
+                                    .then(|| affinity_char_to_type(column.affinity)),
                                 collation: normalize_column_collation(column.collation.as_deref()),
                             })
                             .collect(),
@@ -156325,7 +158952,10 @@ fn select_minmax_bare_tracking_walk(
             return None;
         }
     }
-    if state.agg_count == 0 || !state.has_bare || state.minmax.is_none() {
+    if state.agg_count == 0
+        || (!state.has_bare && state.in_subqueries.is_empty())
+        || state.minmax.is_none()
+    {
         return None;
     }
     Some(state)
@@ -156409,6 +159039,10 @@ struct MinMaxBareTrackingWalk {
     minmax_distinct: bool,
     /// Whether a bare (non-aggregate, non-GROUP-BY) column reference was found.
     has_bare: bool,
+    /// The subqueries of `x IN (SELECT ...)`. One that names a column of the
+    /// outer row reads it from the extremum row, as a bare column is read; the
+    /// others leave a compiled aggregate alone, so the caller tells them apart.
+    in_subqueries: Vec<SelectStatement>,
     /// Set when a shape disqualifies the optimization (a window function, or
     /// a second distinct min()/max() beside a DISTINCT or FILTER one).
     bail: bool,
@@ -156569,10 +159203,14 @@ fn walk_minmax_bare_tracking_children(
             expr: inner, set, ..
         } => {
             walk_minmax_bare_tracking(inner, group_by, state);
-            if let InSet::List(values) = set {
-                for v in values {
-                    walk_minmax_bare_tracking(v, group_by, state);
+            match set {
+                InSet::List(values) => {
+                    for v in values {
+                        walk_minmax_bare_tracking(v, group_by, state);
+                    }
                 }
+                InSet::Subquery(subquery) => state.in_subqueries.push((**subquery).clone()),
+                InSet::Table(_) => {}
             }
         }
         Expr::Like {
@@ -160948,75 +163586,35 @@ fn qualify_bare_from_source_names(source: &mut TableOrSubquery, resolved: &[(Str
     }
 }
 
-/// bd-ghiey: collect `(schema-qualifier, bare-name)` for every FROM/JOIN table
-/// source across the select body (primary core + compound arms). Used to detect
-/// a main-vs-temp shadow conflict — the same base name referenced both as
-/// `main.<name>` and as an unqualified/`temp.` FROM source in one statement.
-fn collect_from_source_schema_refs(
-    select: &SelectStatement,
-    out: &mut Vec<(Option<String>, String)>,
-) {
-    collect_from_source_schema_refs_core(&select.body.select, out);
-    for (_, core) in &select.body.compounds {
-        collect_from_source_schema_refs_core(core, out);
-    }
-}
-
-fn collect_from_source_schema_refs_core(
-    core: &SelectCore,
-    out: &mut Vec<(Option<String>, String)>,
-) {
-    if let SelectCore::Select {
-        from: Some(from), ..
-    } = core
-    {
-        collect_from_source_schema_ref(&from.source, out);
-        for join in &from.joins {
-            collect_from_source_schema_ref(&join.table, out);
-        }
-    }
-}
-
-fn collect_from_source_schema_ref(
-    source: &TableOrSubquery,
-    out: &mut Vec<(Option<String>, String)>,
-) {
-    match source {
-        TableOrSubquery::Table { name, .. } => {
-            out.push((name.schema.clone(), name.name.clone()));
-        }
-        TableOrSubquery::ParenJoin(inner) => {
-            collect_from_source_schema_ref(&inner.source, out);
-            for join in &inner.joins {
-                collect_from_source_schema_ref(&join.table, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// bd-ghiey: rewrite every `main.<name_lc>` qualified name in the statement
-/// (FROM/JOIN sources and `main.<name>.*` table-stars) to the unqualified
-/// synthetic name so codegen's bare-name table resolution lands it on the
-/// distinct shadowed-main schema entry. Column references are left to bind
-/// through their FROM-source alias (the common `main.t m` form); an explicit
-/// three-part `main.t.col` reference in this rare conflict shape is not yet
-/// retargeted.
+/// bd-ghiey: rewrite every `main.<name_lc>` qualified name in the statement to
+/// the unqualified synthetic name so codegen's bare-name table resolution lands
+/// it on the distinct shadowed-main schema entry. A FROM item without an alias
+/// takes its old name as one, which its column references go on using
+/// (bd-shsel).
 fn retarget_main_qualified_from_sources(
     select: &mut SelectStatement,
     name_lc: &str,
     synthetic: &str,
 ) {
-    visit_select_qualified_names_mut(select, &mut |qn: &mut QualifiedName| {
-        if qn.name.eq_ignore_ascii_case(name_lc)
-            && qn
+    visit_select_qualified_name_sites_mut(select, &mut |qn, site| {
+        if !qn.name.eq_ignore_ascii_case(name_lc)
+            || !qn
                 .schema
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("main"))
         {
-            qn.schema = None;
-            synthetic.clone_into(&mut qn.name);
+            return;
         }
+        qn.schema = None;
+        match site {
+            // `t.*` names the FROM item, whose qualifier stays.
+            QualifiedNameSite::TableStar => return,
+            QualifiedNameSite::Source(alias) => {
+                alias.get_or_insert_with(|| qn.name.clone());
+            }
+            QualifiedNameSite::Target | QualifiedNameSite::InTable => {}
+        }
+        synthetic.clone_into(&mut qn.name);
     });
 }
 
@@ -161049,6 +163647,32 @@ fn validate_persistent_view_schema_references(
     match fixer.select(select) {
         ControlFlow::Break(error) => Err(error),
         ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// MAIN's table made visible in place of the TEMP table that hides it, by
+/// [`Connection::unhide_index_target`]. Dropping it hides the table again.
+struct UnhiddenMainTable<'a> {
+    conn: &'a Connection,
+    key: String,
+    temp: Option<TableSchema>,
+}
+
+impl Drop for UnhiddenMainTable<'_> {
+    fn drop(&mut self) {
+        let Some(temp) = self.temp.take() else {
+            return;
+        };
+        if let Some(main) = self.conn.replace_visible_table(&self.key, temp) {
+            self.conn
+                .shadowed_main_tables
+                .borrow_mut()
+                .insert(self.key.clone(), main);
+        }
+        self.conn
+            .temp_table_names
+            .borrow_mut()
+            .insert(self.key.clone());
     }
 }
 
@@ -162370,6 +164994,31 @@ fn visit_update_qualified_names(
     Ok(())
 }
 
+/// Every table name of an INSERT, UPDATE or DELETE, its WITH clause's included,
+/// in a fixed order.
+fn visit_dml_qualified_names_mut(
+    statement: &mut Statement,
+    f: &mut impl FnMut(&mut QualifiedName),
+) {
+    let with = match statement {
+        Statement::Insert(insert) => insert.with.as_mut(),
+        Statement::Update(update) => update.with.as_mut(),
+        Statement::Delete(delete) => delete.with.as_mut(),
+        _ => return,
+    };
+    if let Some(with) = with {
+        for cte in &mut with.ctes {
+            visit_select_qualified_names_mut(&mut cte.query, f);
+        }
+    }
+    match statement {
+        Statement::Insert(insert) => visit_insert_qualified_names_mut(insert, f),
+        Statement::Update(update) => visit_update_qualified_names_mut(update, f),
+        Statement::Delete(delete) => visit_delete_qualified_names_mut(delete, f),
+        _ => {}
+    }
+}
+
 fn visit_insert_qualified_names_mut(
     insert: &mut fsqlite_ast::InsertStatement,
     f: &mut impl FnMut(&mut QualifiedName),
@@ -163669,16 +166318,6 @@ fn resolve_virtual_table_column_infos(
     vec![default_virtual_table_column_info()]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fts5MaintenanceCommand {
-    Optimize,
-    Rebuild,
-    Merge,
-    DeleteAll,
-    IntegrityCheck,
-    Flush,
-}
-
 fn fts5_insert_uses_command_column(insert: &fsqlite_ast::InsertStatement) -> bool {
     insert
         .columns
@@ -163686,60 +166325,26 @@ fn fts5_insert_uses_command_column(insert: &fsqlite_ast::InsertStatement) -> boo
         .is_some_and(|column| column.eq_ignore_ascii_case(&insert.table.name))
 }
 
-/// Detect `INSERT INTO t(t[, rank]) VALUES('<command>'[, <arg>])` maintenance
-/// commands.
-fn fts5_maintenance_insert_command(
-    insert: &fsqlite_ast::InsertStatement,
-) -> Option<Fts5MaintenanceCommand> {
-    if !fts5_insert_uses_command_column(insert) {
-        return None;
-    }
-    let has_rank_arg = match insert.columns.len() {
-        1 => false,
-        2 if insert.columns[1].eq_ignore_ascii_case("rank") => true,
-        _ => return None,
+/// Whether the INSERT is `INSERT INTO t(t[, rank]) VALUES('integrity-check'
+/// [, <arg>])` with the command written out.
+#[cfg(feature = "ext-fts5")]
+fn insert_is_fts5_integrity_check(insert: &fsqlite_ast::InsertStatement) -> bool {
+    let fsqlite_ast::InsertSource::Values(rows) = &insert.source else {
+        return false;
     };
-    let expected_values = if has_rank_arg { 2 } else { 1 };
-    match &insert.source {
-        fsqlite_ast::InsertSource::Values(rows)
-            if rows.len() == 1 && rows[0].len() == expected_values =>
-        {
-            match &rows[0][0] {
-                Expr::Literal(Literal::String(command), _)
-                    if !has_rank_arg && command.eq_ignore_ascii_case("optimize") =>
-                {
-                    Some(Fts5MaintenanceCommand::Optimize)
-                }
-                Expr::Literal(Literal::String(command), _)
-                    if !has_rank_arg && command.eq_ignore_ascii_case("rebuild") =>
-                {
-                    Some(Fts5MaintenanceCommand::Rebuild)
-                }
-                Expr::Literal(Literal::String(command), _)
-                    if command.eq_ignore_ascii_case("merge") =>
-                {
-                    Some(Fts5MaintenanceCommand::Merge)
-                }
-                Expr::Literal(Literal::String(command), _)
-                    if !has_rank_arg && command.eq_ignore_ascii_case("delete-all") =>
-                {
-                    Some(Fts5MaintenanceCommand::DeleteAll)
-                }
-                Expr::Literal(Literal::String(command), _)
-                    if command.eq_ignore_ascii_case("integrity-check") =>
-                {
-                    Some(Fts5MaintenanceCommand::IntegrityCheck)
-                }
-                Expr::Literal(Literal::String(command), _)
-                    if !has_rank_arg && command.eq_ignore_ascii_case("flush") =>
-                {
-                    Some(Fts5MaintenanceCommand::Flush)
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    let takes_only_a_command = match insert.columns.as_slice() {
+        [_] => true,
+        [_, argument] => argument.eq_ignore_ascii_case("rank"),
+        _ => false,
+    };
+    takes_only_a_command
+        && fts5_insert_uses_command_column(insert)
+        && matches!(
+            rows.as_slice(),
+            [row] if row.len() == insert.columns.len()
+                && matches!(&row[0], Expr::Literal(Literal::String(command), _)
+                    if command.eq_ignore_ascii_case("integrity-check"))
+        )
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -165815,7 +168420,7 @@ where
         write!(check_clauses, ", CHECK({})", check.expr).ok();
     }
     let mut table_options = Vec::new();
-    if table.without_rowid {
+    if table.declared_without_rowid() {
         table_options.push("WITHOUT ROWID");
     }
     if table.strict {
@@ -168128,6 +170733,45 @@ fn drop_true_literal_conjuncts(core: &mut SelectCore) {
     }
 }
 
+/// Whether `filter` is one `x IN (SELECT ...)`, maybe under NOT or a truth
+/// test, whose rows `Connection::with_subquery_memo` keeps as a set.
+///
+/// The scan then looks each row up in that set, as it does for an AND of such
+/// terms. A list of the same values is searched from the start for every row
+/// (bd-inlst). `x IN table` becomes `x IN (SELECT * FROM table)` on the way.
+///
+/// A subquery with subqueries of its own stays with the rewrite, which works
+/// a deep chain from the inside out instead of recursing into it.
+fn filter_is_memoized_in_subquery(filter: &mut Expr, conn: &Connection) -> bool {
+    let mut filter = filter;
+    loop {
+        filter = match filter {
+            Expr::UnaryOp {
+                op: UnaryOp::Not,
+                expr,
+                ..
+            } => expr,
+            Expr::BinaryOp {
+                op, left, right, ..
+            } if op.truth_test(right).is_some() => left,
+            Expr::In {
+                expr: left, set, ..
+            } => {
+                if let InSet::Table(name) = set {
+                    *set = InSet::Subquery(Box::new(in_table_name_to_select_statement(name)));
+                }
+                let InSet::Subquery(subquery) = set else {
+                    return false;
+                };
+                return !matches!(left.as_ref(), Expr::RowValue(..))
+                    && !select_contains_rewritable_subquery(subquery)
+                    && conn.in_memo_subquery_is_uncorrelated(subquery);
+            }
+            _ => return false,
+        };
+    }
+}
+
 /// Walk a `SelectCore` and rewrite subquery expressions found in its
 /// result columns, WHERE clause, or HAVING clause.
 ///
@@ -168165,7 +170809,13 @@ async fn rewrite_in_select_core(
             // bd-x25ka(a): a table WHERE is cost-reordered by stock, so a never-true
             // constant folds in either position; a FROM-less WHERE is left-to-right.
             fold_never_true_and_in_filter(wh, from.is_some());
-            if !has_guarded_subquery(wh) {
+            // Bytecode wants the list when it cannot compile the subquery, and
+            // a join filters its first source by it before joining.
+            let keeps_in_subquery =
+                rewrite_in && from.as_ref().is_some_and(|from| from.joins.is_empty());
+            if !(has_guarded_subquery(wh)
+                || (keeps_in_subquery && filter_is_memoized_in_subquery(wh, conn)))
+            {
                 rewrite_in_expr(wh, conn, rewrite_in, params).await?;
             }
         }
@@ -171590,6 +174240,27 @@ fn direct_subquery_mut(expr: &mut Expr) -> Option<&mut SelectStatement> {
     }
 }
 
+/// The expression that stands for the finalized `value` of `node`, an aggregate
+/// call or a name for one, in the expression around it. A bound value, not a
+/// literal: an integer literal in a subquery's GROUP BY or ORDER BY would read
+/// as a column ordinal. An aggregate's result has no affinity and donates no
+/// collation. JSON text is a marked literal, which json_object() around
+/// json_group_array() embeds.
+fn finalized_aggregate_expr(node: &Expr, value: SqliteValue) -> Expr {
+    if matches!(node, Expr::FunctionCall { .. }) && matches!(value, SqliteValue::Text(_)) {
+        let subtype = evaluated_arg_json_subtype(node);
+        if subtype != 0 {
+            return window_result_literal_expr(&value, subtype, node.span());
+        }
+    }
+    Expr::BoundOuterValue {
+        value,
+        collation: BoundCollation::Unspecified,
+        affinity: None,
+        span: node.span(),
+    }
+}
+
 /// Whether `expr` is a call some query owns as an aggregate: a non-window call
 /// of an aggregate function (two-argument max()/min() are scalar).
 fn is_owned_aggregate_candidate(expr: &Expr) -> bool {
@@ -171819,6 +174490,182 @@ impl Connection {
         Ok(bound)
     }
 
+    /// `expr` with each aggregate call that holds a subquery replaced by its
+    /// value over one group's rows.
+    ///
+    /// The rest of `expr` reads a single row of the group. Binding the whole
+    /// of `round(sum(qty * (SELECT price ...)))` to that row added the price
+    /// for its product once per row of the group (bd-aggsq).
+    async fn bind_aggregates_over_subqueries(
+        &self,
+        expr: &Expr,
+        group_rows: &[&Vec<SqliteValue>],
+        extremum: Option<(&TrackedMinMax, &SqliteValue)>,
+        col_map: &[(String, String, bool)],
+        using_skip: Option<&HashSet<usize>>,
+    ) -> Result<Expr> {
+        let mut bound = expr.clone();
+        // Two walks along one path, as in `bind_owned_subquery_aggregates`.
+        let mut visit = |visit_call: &mut dyn FnMut(&mut Expr)| {
+            self.with_fallback_function_registry(|| {
+                walk_expr_mut(
+                    &mut bound,
+                    UNPLACED_AGGREGATE_WALK_SITE,
+                    false,
+                    &mut |node, _| {
+                        if !is_owned_aggregate_candidate(node) {
+                            return true;
+                        }
+                        if expr_has_any_subquery(node) {
+                            visit_call(node);
+                        }
+                        false
+                    },
+                );
+            });
+        };
+        let mut calls = Vec::new();
+        visit(&mut |call| calls.push(call.clone()));
+        let mut values = Vec::with_capacity(calls.len());
+        for call in &calls {
+            values.push(match extremum {
+                // The call that selected the group's bare row has its value.
+                Some((tracked, value)) if expr_matches_tracked_minmax(call, tracked) => {
+                    finalized_aggregate_expr(call, value.clone())
+                }
+                _ => {
+                    self.eval_owned_subquery_aggregate(call, group_rows, col_map, using_skip)
+                        .await?
+                }
+            });
+        }
+        let mut values = values.into_iter();
+        visit(&mut |call| {
+            if let Some(value) = values.next() {
+                *call = value;
+            }
+        });
+        Ok(bound)
+    }
+
+    /// The value over `group_rows` of `call`, an aggregate whose FILTER,
+    /// arguments or ORDER BY hold a subquery. They are evaluated against every
+    /// row, a subquery in them only when its row reaches it, and `call`
+    /// aggregates the values as extra columns of the rows (bd-p42bj).
+    async fn eval_aggregate_over_subqueries(
+        &self,
+        call: &Expr,
+        group_rows: &[&Vec<SqliteValue>],
+        col_map: &[(String, String, bool)],
+        using_skip: Option<&HashSet<usize>>,
+    ) -> Result<SqliteValue> {
+        let mut aggregated = call.clone();
+        let Expr::FunctionCall {
+            name,
+            args,
+            filter,
+            order_by,
+            ..
+        } = &mut aggregated
+        else {
+            return Err(FrankenError::internal("aggregate call expected"));
+        };
+        let filter = filter.take();
+        let builds_json = is_builtin_json_aggregate(name);
+        let mut probes = Vec::new();
+        let mut probe_term = |term: &mut Expr| {
+            if !expr_has_any_subquery(term) {
+                return;
+            }
+            let span = term.span();
+            let index = probes.len();
+            let column = |kind: char| {
+                Expr::Column(
+                    ColumnRef::qualified(OWNED_AGGREGATE_PROBE_TABLE, format!("{kind}{index}")),
+                    span,
+                )
+            };
+            let mut value = column('p');
+            if builds_json {
+                // A JSON value is embedded, any other text is quoted.
+                value = Expr::Case {
+                    operand: None,
+                    whens: vec![(
+                        column('j'),
+                        Expr::FunctionCall {
+                            name: "json".to_owned(),
+                            args: FunctionArgs::List(vec![column('p')]),
+                            distinct: false,
+                            order_by: Vec::new(),
+                            filter: None,
+                            over: None,
+                            span,
+                        },
+                    )],
+                    else_expr: Some(Box::new(value)),
+                    span,
+                };
+            }
+            if let Some(collation) = self
+                .with_fallback_function_registry(|| join_expr_effective_collation(term, col_map))
+            {
+                value = Expr::Collate {
+                    expr: Box::new(value),
+                    collation,
+                    span,
+                };
+            }
+            probes.push(std::mem::replace(term, value));
+        };
+        if let FunctionArgs::List(args) = args {
+            args.iter_mut().for_each(&mut probe_term);
+        }
+        for term in order_by {
+            probe_term(&mut term.expr);
+        }
+
+        let mut probe_col_map = col_map.to_vec();
+        for index in 0..probes.len() {
+            for kind in ['p', 'j'] {
+                probe_col_map.push((
+                    OWNED_AGGREGATE_PROBE_TABLE.to_owned(),
+                    format!("{kind}{index}"),
+                    false,
+                ));
+            }
+        }
+        let mut probe_rows = Vec::with_capacity(group_rows.len());
+        for row in group_rows {
+            if let Some(filter) = &filter {
+                let kept = self
+                    .eval_row_expr_allowing_subqueries_with_using(filter, row, col_map, using_skip)
+                    .await?;
+                if !is_sqlite_truthy(&kept) {
+                    continue;
+                }
+            }
+            let mut probe_row = Vec::with_capacity(probe_col_map.len());
+            probe_row.extend_from_slice(row);
+            for probe in &probes {
+                LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(0));
+                probe_row.push(
+                    self.eval_row_expr_allowing_subqueries_with_using(
+                        probe, row, col_map, using_skip,
+                    )
+                    .await?,
+                );
+                let subtype =
+                    self.with_fallback_function_registry(|| evaluated_arg_json_subtype(probe));
+                probe_row.push(SqliteValue::Integer(i64::from(subtype != 0)));
+            }
+            probe_rows.push(probe_row);
+        }
+        let probe_refs: Vec<&Vec<SqliteValue>> = probe_rows.iter().collect();
+        self.with_fallback_function_registry(|| {
+            eval_group_agg_join_expr(&aggregated, &GroupRows::new(&probe_refs), &probe_col_map)
+        })
+    }
+
     /// bd-k66zh: the value of `call`, an aggregate of the grouped core, over
     /// one group's rows, as the literal its subquery reads.
     async fn eval_owned_subquery_aggregate(
@@ -171829,75 +174676,14 @@ impl Connection {
         using_skip: Option<&HashSet<usize>>,
     ) -> Result<Expr> {
         let value = if expr_has_any_subquery(call) {
-            // bd-p42bj: `sum((SELECT n))`. Each subquery the call holds reads
-            // the owning core's columns, so it is evaluated against every row
-            // of the group, and the call aggregates those values as extra
-            // columns of the rows.
-            let mut aggregated = call.clone();
-            let mut probes = Vec::new();
-            walk_expr_mut(
-                &mut aggregated,
-                UNPLACED_AGGREGATE_WALK_SITE,
-                false,
-                &mut |node, _| {
-                    if direct_subquery_mut(node).is_none() {
-                        return true;
-                    }
-                    let column = Expr::Column(
-                        ColumnRef::qualified(
-                            OWNED_AGGREGATE_PROBE_TABLE,
-                            format!("p{}", probes.len()),
-                        ),
-                        node.span(),
-                    );
-                    probes.push(std::mem::replace(node, column));
-                    false
-                },
-            );
-            let mut probe_col_map = col_map.to_vec();
-            probe_col_map.extend((0..probes.len()).map(|index| {
-                (
-                    OWNED_AGGREGATE_PROBE_TABLE.to_owned(),
-                    format!("p{index}"),
-                    false,
-                )
-            }));
-            let mut probe_rows = Vec::with_capacity(group_rows.len());
-            for row in group_rows {
-                let mut probe_row = Vec::with_capacity(row.len() + probes.len());
-                probe_row.extend_from_slice(row);
-                for probe in &probes {
-                    let inlined = self
-                        .inline_subqueries_in_expr_with_using(probe, row, col_map, using_skip)
-                        .await?;
-                    probe_row.push(self.with_fallback_function_registry(|| {
-                        eval_join_expr(&inlined, row, col_map)
-                    })?);
-                }
-                probe_rows.push(probe_row);
-            }
-            let probe_refs: Vec<&Vec<SqliteValue>> = probe_rows.iter().collect();
-            self.with_fallback_function_registry(|| {
-                eval_group_agg_join_expr(&aggregated, &GroupRows::new(&probe_refs), &probe_col_map)
-            })?
+            self.eval_aggregate_over_subqueries(call, group_rows, col_map, using_skip)
+                .await?
         } else {
             self.with_fallback_function_registry(|| {
                 eval_group_agg_join_expr(call, &GroupRows::new(group_rows), col_map)
             })?
         };
-        let span = match call {
-            Expr::FunctionCall { span, .. } => *span,
-            _ => Span::ZERO,
-        };
-        // A bound value, not a literal: an integer literal in the
-        // subquery's GROUP BY or ORDER BY would read as a column ordinal. An
-        // aggregate's result has no affinity and donates no collation.
-        Ok(Expr::BoundOuterValue {
-            value,
-            collation: BoundCollation::Unspecified,
-            affinity: None,
-            span,
-        })
+        Ok(self.with_fallback_function_registry(|| finalized_aggregate_expr(call, value)))
     }
 
     /// bd-mqsc4: stock refuses an aggregate or window call that stands outside
@@ -174355,7 +177141,12 @@ fn select_needs_short_circuit_fallback(
     where_clause.as_ref().is_some_and(|expr| walk(conn, expr))
         || columns.iter().any(|column| {
             matches!(column, ResultColumn::Expr { expr, .. }
-                if has_guarded_subquery(expr) && walk(conn, expr))
+                if has_guarded_subquery(expr)
+                    && expr_contains_subquery_matching_deep(
+                        expr,
+                        conn,
+                        &subquery_is_noncorrelated_nonlowerable,
+                    ))
         })
 }
 
@@ -174584,7 +177375,26 @@ fn scalar_expr_has_invalid_local_binding(
 
 fn in_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -> bool {
     match &sub.body.select {
-        SelectCore::Select { columns, from, .. } => {
+        SelectCore::Select {
+            distinct,
+            columns,
+            from,
+            ..
+        } => {
+            // The native lanes read every row and leave out the DISTINCT. That
+            // is the same set unless the column's collation calls different
+            // texts equal: DISTINCT then keeps one of them, and the comparison
+            // may tell it from the others (bd-indis).
+            if *distinct == Distinctness::Distinct
+                && conn
+                    .resolve_in_rhs_donor_metadata(sub)
+                    .columns
+                    .iter()
+                    .filter_map(|column| column.collation.as_deref())
+                    .any(|collation| !collation.eq_ignore_ascii_case("BINARY"))
+            {
+                return false;
+            }
             let Some(from_clause) = from.as_ref() else {
                 return false;
             };
@@ -179664,7 +182474,8 @@ fn expr_is_pure_bound_outer_const_expr(expr: &Expr) -> bool {
 ///     coercion identical on both operands (either donor affinity is `None`, or
 ///     `col` is numeric and `value` is already `Integer`/`Float`, or `col` is
 ///     `Text` with `Text`/`Blob` donor and `Text` value, or `col` is `Blob`
-///     with `Blob`/`Text` donor).
+///     with `Blob`/`Text` donor). A computed column of a materialized CTE has
+///     no affinity, so a `Text` donor converts it and has to stay (bd-noaff).
 /// When any condition fails the bound value is left in place and the interpreted
 /// per-row fallback still evaluates it with full SQLite comparison semantics.
 fn bound_outer_relaxable_to_literal(
@@ -179707,6 +182518,7 @@ fn bound_outer_relaxable_to_literal(
         Some(TypeAffinity::Text | TypeAffinity::Blob) if col_affinity == TypeAffinity::Text => {
             matches!(value, SqliteValue::Text(_))
         }
+        Some(TypeAffinity::Text) if !col.has_affinity() => false,
         Some(TypeAffinity::Blob | TypeAffinity::Text) if col_affinity == TypeAffinity::Blob => {
             true
         }
@@ -181681,77 +184493,22 @@ fn eval_group_agg_join_expr(
             expr,
             set: InSet::List(list),
             not,
-            ..
+            span,
         } => {
             if list.is_empty() {
                 return Ok(SqliteValue::Integer(i64::from(*not)));
             }
             if let Expr::RowValue(lhs_exprs, _) = expr.as_ref() {
-                validate_vector_in_list_arity(lhs_exprs.len(), list)?;
-                let rhs_rows = list
-                    .iter()
-                    .map(|list_item| {
-                        let rhs_exprs = match list_item {
-                            Expr::RowValue(values, _) => values.as_slice(),
-                            other => std::slice::from_ref(other),
-                        };
-                        rhs_exprs
-                            .iter()
-                            .map(|rhs_expr| eval_group_agg_join_expr(rhs_expr, group_rows, col_map))
-                            .collect::<Result<Vec<_>>>()
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let lhs = lhs_exprs
-                    .iter()
-                    .map(|lhs_expr| eval_group_agg_join_expr(lhs_expr, group_rows, col_map))
-                    .collect::<Result<Vec<_>>>()?;
-                let donor_exprs = list.last().map(|list_item| match list_item {
-                    Expr::RowValue(values, _) => values.as_slice(),
-                    other => std::slice::from_ref(other),
+                return row_value_in_list(lhs_exprs, list, *not, *span, col_map, |field| {
+                    eval_group_agg_join_expr(field, group_rows, col_map)
                 });
-                let mut saw_null = false;
-                for (list_item, rhs) in list.iter().zip(&rhs_rows) {
-                    let rhs_exprs = match list_item {
-                        Expr::RowValue(values, _) => values.as_slice(),
-                        other => std::slice::from_ref(other),
-                    };
-                    debug_assert_eq!(rhs_exprs.len(), lhs.len());
-                    let mut tuple_has_null = false;
-                    let mut tuple_all_equal = true;
-                    for (field_index, (lhs_expr, lhs_value)) in
-                        lhs_exprs.iter().zip(&lhs).enumerate()
-                    {
-                        let rhs_value = &rhs[field_index];
-                        if lhs_value.is_null() || rhs_value.is_null() {
-                            tuple_has_null = true;
-                        } else if donor_exprs
-                            .and_then(|donors| donors.get(field_index))
-                            .is_none_or(|donor_expr| {
-                                compare_join_expr_values(
-                                    lhs_expr, lhs_value, donor_expr, rhs_value, col_map,
-                                ) != std::cmp::Ordering::Equal
-                            })
-                        {
-                            tuple_all_equal = false;
-                            break;
-                        }
-                    }
-                    if tuple_all_equal && !tuple_has_null {
-                        return Ok(SqliteValue::Integer(i64::from(!*not)));
-                    }
-                    if tuple_all_equal {
-                        saw_null = true;
-                    }
-                }
-                return if saw_null {
-                    Ok(SqliteValue::Null)
-                } else {
-                    Ok(SqliteValue::Integer(i64::from(*not)))
-                };
             }
             let val = eval_group_agg_join_expr(expr, group_rows, col_map)?;
             if val.is_null() {
                 return Ok(SqliteValue::Null);
+            }
+            if let Some(result) = search_in_list_set(*span, expr, &val, list, *not, col_map) {
+                return Ok(result);
             }
             let list_vals: Vec<SqliteValue> = list
                 .iter()
@@ -181846,6 +184603,31 @@ fn eval_group_agg_join_expr(
             Ok(apply_cast(val, type_name.cast_affinity()))
         }
         Expr::Collate { expr: inner, .. } => eval_group_agg_join_expr(inner, group_rows, col_map),
+        Expr::Like {
+            expr: inner,
+            pattern,
+            op,
+            not,
+            escape,
+            ..
+        } => eval_join_like(
+            (inner, pattern, escape.as_deref()),
+            *op,
+            *not,
+            |e| eval_group_agg_join_expr(e, group_rows, col_map),
+            group_rows.bare_row().map_or(&[][..], |row| row.as_slice()),
+            col_map,
+        ),
+        Expr::JsonAccess {
+            expr: inner,
+            path,
+            arrow,
+            ..
+        } => {
+            let source = eval_group_agg_join_expr(inner, group_rows, col_map)?;
+            let path_value = eval_group_agg_join_expr(path, group_rows, col_map)?;
+            eval_join_json_arrow((inner, source), *arrow, (path, path_value), col_map)
+        }
         // No aggregate sub-expressions: delegate to per-row eval on the bare
         // row. When group_rows is empty (implicit aggregation on an empty
         // table), still try evaluating with an empty row — this correctly
@@ -191886,7 +194668,7 @@ fn evaluate_having_value(
             expr: inner,
             set,
             not,
-            ..
+            span,
         } => {
             if matches!(set, InSet::List(exprs) if exprs.is_empty()) {
                 return Ok(SqliteValue::Integer(i64::from(*not)));
@@ -191895,73 +194677,9 @@ fn evaluate_having_value(
                 let InSet::List(list_exprs) = set else {
                     return Ok(SqliteValue::Null);
                 };
-                validate_vector_in_list_arity(lhs_exprs.len(), list_exprs)?;
-                let rhs_rows = list_exprs
-                    .iter()
-                    .map(|list_item| {
-                        let rhs_exprs = match list_item {
-                            Expr::RowValue(fields, _) => fields.as_slice(),
-                            other => std::slice::from_ref(other),
-                        };
-                        rhs_exprs
-                            .iter()
-                            .map(|rhs_expr| {
-                                evaluate_having_value(
-                                    rhs_expr, values, columns, group_rows, col_map,
-                                )
-                            })
-                            .collect::<Result<Vec<_>>>()
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let lhs = lhs_exprs
-                    .iter()
-                    .map(|lhs_expr| {
-                        evaluate_having_value(lhs_expr, values, columns, group_rows, col_map)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let donor_exprs = list_exprs.last().map(|list_item| match list_item {
-                    Expr::RowValue(fields, _) => fields.as_slice(),
-                    other => std::slice::from_ref(other),
+                return row_value_in_list(lhs_exprs, list_exprs, *not, *span, col_map, |field| {
+                    evaluate_having_value(field, values, columns, group_rows, col_map)
                 });
-                let mut saw_null = false;
-                for (list_item, rhs) in list_exprs.iter().zip(&rhs_rows) {
-                    let rhs_exprs = match list_item {
-                        Expr::RowValue(fields, _) => fields.as_slice(),
-                        other => std::slice::from_ref(other),
-                    };
-                    debug_assert_eq!(rhs_exprs.len(), lhs.len());
-                    let mut tuple_has_null = false;
-                    let mut tuple_all_equal = true;
-                    for (field_index, (lhs_expr, lhs_value)) in
-                        lhs_exprs.iter().zip(&lhs).enumerate()
-                    {
-                        let rhs_value = &rhs[field_index];
-                        if lhs_value.is_null() || rhs_value.is_null() {
-                            tuple_has_null = true;
-                        } else if donor_exprs
-                            .and_then(|donors| donors.get(field_index))
-                            .is_none_or(|donor_expr| {
-                                compare_join_expr_values(
-                                    lhs_expr, lhs_value, donor_expr, rhs_value, col_map,
-                                ) != std::cmp::Ordering::Equal
-                            })
-                        {
-                            tuple_all_equal = false;
-                            break;
-                        }
-                    }
-                    if tuple_all_equal && !tuple_has_null {
-                        return Ok(SqliteValue::Integer(i64::from(!*not)));
-                    }
-                    if tuple_all_equal {
-                        saw_null = true;
-                    }
-                }
-                return if saw_null {
-                    Ok(SqliteValue::Null)
-                } else {
-                    Ok(SqliteValue::Integer(i64::from(*not)))
-                };
             }
             let val = evaluate_having_value(inner, values, columns, group_rows, col_map)?;
             if val.is_null() {
@@ -191969,6 +194687,11 @@ fn evaluate_having_value(
             }
             match set {
                 InSet::List(exprs) => {
+                    if let Some(result) =
+                        search_in_list_set(*span, inner, &val, exprs, *not, col_map)
+                    {
+                        return Ok(result);
+                    }
                     let mut found = false;
                     let mut saw_null = false;
                     let singleton_constant = exprs.len() == 1
@@ -192268,9 +194991,19 @@ impl MaterializedInSubquery {
     }
 }
 
+/// The rows of a `(a, b) IN (SELECT ...)`, as a list with a span of
+/// [`in_list_set_span`].
+struct MaterializedRowList {
+    span: Span,
+    rows: Vec<Expr>,
+}
+
 #[derive(Default)]
 struct InSubqueryMemo {
     sets: HashMap<usize, Option<MaterializedInSubquery>>,
+    // `Arc`, not `Rc`: the memo lives on the `Connection`, which has to stay
+    // `Send` (bd-3v5ci).
+    row_lists: HashMap<usize, Option<Arc<MaterializedRowList>>>,
     values: HashMap<usize, Option<SqliteValue>>,
 }
 
@@ -192726,33 +195459,7 @@ impl CompiledScanBuilder<'_> {
         let context = &self.plan.context;
         let col_map = &self.plan.col_map;
         let collation_name = join_comparison_collation(sub_left, sub_right, col_map);
-        let declared_blob_operand = |expr: &Expr| {
-            is_declared_json_key(expr, col_map, context)
-                || matches!(
-                    expr,
-                    Expr::BoundOuterValue {
-                        affinity: Some(TypeAffinity::Blob),
-                        ..
-                    }
-                )
-        };
-        let affinity = if !declared_blob_operand(sub_left) && !declared_blob_operand(sub_right) {
-            numeric_aware_comparison_affinity(
-                join_expr_affinity(sub_left, col_map, context),
-                join_expr_affinity(sub_right, col_map, context),
-            )
-        } else {
-            match ComparisonAffinity::from_operands(
-                join_operand_expr_affinity(sub_left, col_map, context),
-                join_operand_expr_affinity(sub_right, col_map, context),
-            ) {
-                ComparisonAffinity::None | ComparisonAffinity::Blob => None,
-                ComparisonAffinity::Text => Some(TypeAffinity::Text),
-                ComparisonAffinity::Numeric
-                | ComparisonAffinity::Integer
-                | ComparisonAffinity::Real => Some(TypeAffinity::Numeric),
-            }
-        };
+        let affinity = join_operands_comparison_affinity(sub_left, sub_right, col_map, context);
         let effective_name = collation_name.as_deref().or_else(|| {
             (!context.registry.uses_builtin_implementation("BINARY")).then_some("BINARY")
         });
@@ -194848,7 +197555,7 @@ impl Drop for FkParentValidationCacheScope<'_> {
 /// Hashable wrapper for `SqliteValue` used by the IN-list HashSet probe
 /// (bd-wwqen.2).  Hash and equality use the same comparison semantics as
 /// `cmp_values` (type-affinity-aware, Integer/Float cross-comparable).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct SqliteValueHashable(SqliteValue);
 
 impl std::hash::Hash for SqliteValueHashable {
@@ -203619,6 +206326,16 @@ fn values_row_is_constant_without_affinity(
         && row.iter().all(|expr| !values_expr_has_affinity(expr))
 }
 
+/// The scalar function a LIKE-family operator calls, and its argument count.
+const fn like_operator_function(op: LikeOp, has_escape: bool) -> (&'static str, i32) {
+    match op {
+        LikeOp::Like => ("like", if has_escape { 3 } else { 2 }),
+        LikeOp::Glob => ("glob", 2),
+        LikeOp::Match => ("match", 2),
+        LikeOp::Regexp => ("regexp", 2),
+    }
+}
+
 /// Match `sqlite3ExprIsConstant()` (with `group_by` empty), or
 /// `sqlite3ExprIsConstantOrGroupBy()` (bd-5caej: a node equal to one of the
 /// `group_by` terms, apart from an outer COLLATE, counts as constant), without
@@ -203679,12 +206396,7 @@ fn expr_is_constant_or_group_by(
             op,
             ..
         } => {
-            let (name, arity) = match op {
-                LikeOp::Like => ("like", if escape.is_some() { 3 } else { 2 }),
-                LikeOp::Glob => ("glob", 2),
-                LikeOp::Match => ("match", 2),
-                LikeOp::Regexp => ("regexp", 2),
-            };
+            let (name, arity) = like_operator_function(*op, escape.is_some());
             function_registry
                 .resolve_scalar(name, arity)
                 .is_some_and(|resolved| resolved.query_constancy().is_query_constant())
@@ -212796,6 +215508,40 @@ pub fn virtual_table_shadow_names(
     }
 }
 
+/// Give a reopened table the settings its `%_config` holds. Rows that do not
+/// decode leave the defaults, as before the settings were read at all.
+#[cfg(feature = "ext-fts5")]
+fn bind_fts5_config_rows(fts5: &mut Fts5Table, table_name: &str, rows: &[Fts5ConfigRecord]) {
+    if !rows.is_empty()
+        && let Err(error) = fts5.apply_config_rows(rows)
+    {
+        tracing::warn!(table = table_name, %error, "fts5: ignored an unreadable %_config");
+    }
+}
+
+/// The text one `%_content` row adds to a write batch.
+#[cfg(feature = "ext-fts5")]
+fn fts5_row_bytes(values: &[SqliteValue]) -> usize {
+    values
+        .iter()
+        .map(|value| value.as_text().map_or(8, str::len))
+        .sum()
+}
+
+/// The column values of a `%_content` record: `id`, then the columns, then
+/// for a `locale=1` table their locales. Older native records may lack `id`.
+#[cfg(feature = "ext-fts5")]
+fn fts5_content_record_values(
+    mut values: Vec<SqliteValue>,
+    column_count: usize,
+) -> Vec<SqliteValue> {
+    if values.len() > column_count {
+        values.remove(0);
+        values.truncate(column_count);
+    }
+    values
+}
+
 #[cfg(feature = "ext-fts5")]
 fn fts5_stores_full_content(fts5: &Fts5Table) -> bool {
     !fts5.is_external_content() && fts5.config().content_mode() == fsqlite_ext_fts5::ContentMode::Stored
@@ -212948,15 +215694,25 @@ fn fts4_shadow_drop_names(table_name: &str, args: &[String]) -> Vec<String> {
 struct Fts5ContentSource {
     /// The content table or view, as the `content=` option names it.
     name: String,
-    /// `SELECT T.<content_rowid>, T.<column>... FROM <content> AS T`.
-    select: String,
     /// `T.<content_rowid>`.
     rowid: String,
+    /// `T.<column>`, or NULL where the content does not have it.
+    columns: Vec<String>,
+    /// `<content> AS T`.
+    from: String,
+    /// Whether a scan may leave columns out. Where the content might lack
+    /// one of them, naming them all raises stock's error for it.
+    prunable: bool,
 }
 
 #[cfg(feature = "ext-fts5")]
 impl Fts5ContentSource {
-    fn external(content: &str, content_rowid: &str, columns: &[String]) -> Self {
+    fn external(
+        content: &str,
+        content_rowid: &str,
+        columns: &[String],
+        has_columns: bool,
+    ) -> Self {
         // A rowid name stays bare so it names the rowid of any table.
         let rowid = if ["rowid", "oid", "_rowid_"]
             .iter()
@@ -212966,54 +215722,77 @@ impl Fts5ContentSource {
         } else {
             format!("T.{}", quote_identifier(content_rowid))
         };
-        let projection = columns.iter().map(|name| format!("T.{}", quote_identifier(name)));
-        Self::from_projection(content, None, rowid, projection)
+        Self {
+            name: content.to_owned(),
+            rowid,
+            columns: columns
+                .iter()
+                .map(|name| format!("T.{}", quote_identifier(name)))
+                .collect(),
+            from: format!("{} AS T", quote_identifier(content)),
+            prunable: has_columns,
+        }
     }
 
     fn sparse(table_name: &str, column_count: usize, stored: &[usize]) -> Self {
-        let projection = (0..column_count).map(|idx| {
-            if stored.binary_search(&idx).is_ok() {
-                format!("T.c{idx}")
-            } else {
-                "NULL".to_owned()
-            }
-        });
-        Self::from_projection(&format!("{table_name}_content"), Some("main"), "T.id".to_owned(), projection)
+        let name = format!("{table_name}_content");
+        Self {
+            rowid: "T.id".to_owned(),
+            columns: (0..column_count)
+                .map(|idx| {
+                    if stored.binary_search(&idx).is_ok() {
+                        format!("T.c{idx}")
+                    } else {
+                        "NULL".to_owned()
+                    }
+                })
+                .collect(),
+            from: format!("main.{} AS T", quote_identifier(&name)),
+            prunable: true,
+            name,
+        }
     }
 
-    fn from_projection(
-        content: &str,
-        schema: Option<&str>,
-        rowid: String,
-        columns: impl IntoIterator<Item = String>,
-    ) -> Self {
-        let mut select = format!("SELECT {rowid}");
-        for column in columns {
+    /// `SELECT T.<content_rowid>, T.<column>... FROM <content> AS T`, with
+    /// NULL for the columns `keep` leaves out.
+    fn select(&self, keep: Option<&[bool]>) -> String {
+        let keep = keep.filter(|_| self.prunable);
+        let mut select = format!("SELECT {}", self.rowid);
+        for (idx, column) in self.columns.iter().enumerate() {
+            let read = keep.is_none_or(|keep| keep.get(idx).copied().unwrap_or(true));
             select.push_str(", ");
-            select.push_str(&column);
+            select.push_str(if read { column } else { "NULL" });
         }
         select.push_str(" FROM ");
-        if let Some(schema) = schema {
-            select.push_str(schema);
-            select.push('.');
-        }
-        select.push_str(&quote_identifier(content));
-        select.push_str(" AS T");
-        Self {
-            name: content.to_owned(),
-            select,
-            rowid,
-        }
+        select.push_str(&self.from);
+        select
     }
 
-    /// Every content row, in rowid order.
-    fn scan_sql(&self) -> String {
-        format!("{} ORDER BY {}", self.select, self.rowid)
+    /// The content rows between the bounds of `wanted`, in rowid order.
+    fn scan_sql(&self, wanted: &Fts5RowidFilter, keep: Option<&[bool]>) -> String {
+        let rowid = &self.rowid;
+        let mut bounds = Vec::new();
+        if wanted.min == wanted.max {
+            bounds.push(format!("{rowid} = {}", wanted.min));
+        } else {
+            if wanted.min != i64::MIN {
+                bounds.push(format!("{rowid} >= {}", wanted.min));
+            }
+            if wanted.max != i64::MAX {
+                bounds.push(format!("{rowid} <= {}", wanted.max));
+            }
+        }
+        let filter = if bounds.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", bounds.join(" AND "))
+        };
+        format!("{}{filter} ORDER BY {rowid}", self.select(keep))
     }
 
     /// The content row with the rowid bound to `?`.
     fn lookup_sql(&self) -> String {
-        format!("{} WHERE {} = ?", self.select, self.rowid)
+        format!("{} WHERE {} = ?", self.select(None), self.rowid)
     }
 }
 
@@ -213336,6 +216115,63 @@ impl<'a> Fts5LiveShadowReader<'a> {
         Ok(Some(values))
     }
 
+    /// Up to `limit` `%_content` rows in order, from the one after `after`.
+    async fn content_rows_after(
+        &mut self,
+        after: Option<i64>,
+        limit: usize,
+        column_count: usize,
+    ) -> Result<Vec<(i64, Vec<SqliteValue>)>> {
+        let Some(root) = self.content_root else { return Ok(Vec::new()) };
+        let mut cursor = Connection::new_header_btree_cursor(
+            self.txn,
+            root,
+            self.page_size,
+            self.reserved_per_page,
+            true,
+        );
+        let mut more = match after {
+            None => cursor.first(self.cx).await?,
+            Some(rowid) => {
+                cursor.table_move_to(self.cx, rowid).await?.is_found()
+                    && cursor.next(self.cx).await?
+            }
+        };
+        let mut rows = Vec::new();
+        while more && rows.len() < limit {
+            let rowid = cursor.rowid(self.cx).await?;
+            let payload = cursor.payload(self.cx).await?;
+            let values =
+                parse_record_with_encoding(&payload, self.text_encoding).ok_or_else(|| {
+                    FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "fts5 content row {rowid} payload is not a valid SQLite record"
+                        ),
+                    }
+                })?;
+            rows.push((rowid, fts5_content_record_values(values, column_count)));
+            more = cursor.next(self.cx).await?;
+        }
+        Ok(rows)
+    }
+
+    async fn count_rows(&mut self, root: PageNumber) -> Result<u64> {
+        let mut cursor = Connection::new_header_btree_cursor(
+            self.txn,
+            root,
+            self.page_size,
+            self.reserved_per_page,
+            true,
+        );
+        let mut count = 0;
+        let mut more = cursor.first(self.cx).await?;
+        while more {
+            count += 1;
+            more = cursor.next(self.cx).await?;
+        }
+        Ok(count)
+    }
+
     /// Return stored cells without coercing NULL or binary data to text.
     async fn content_values(
         &mut self,
@@ -213343,12 +216179,10 @@ impl<'a> Fts5LiveShadowReader<'a> {
         column_count: usize,
     ) -> Result<Option<Vec<SqliteValue>>> {
         let Some(root) = self.content_root else { return Ok(None) };
-        let Some(mut values) = self.read_table_record(root, rowid).await? else {
+        let Some(values) = self.read_table_record(root, rowid).await? else {
             return Ok(None);
         };
-        // Skip the id placeholder, if present.
-        values.drain(..values.len().saturating_sub(column_count));
-        Ok(Some(values))
+        Ok(Some(fts5_content_record_values(values, column_count)))
     }
 
     /// The `origin` column of a `contentless_delete` `_docsize` row for `rowid`
@@ -218782,9 +221616,12 @@ fn join_hidden_rowid_projection(columns: &[String], supports_hidden_rowid: bool)
         .map(str::to_owned)
 }
 
+/// Two sources of one join with the same key share the rows of one scan. The
+/// schema counts as written: beside a TEMP table `t`, `main.t` and a bare `t`
+/// are two tables.
 fn join_scan_cache_key(name: &QualifiedName) -> String {
-    let schema = normalized_attached_schema_name(name.schema.as_deref()).unwrap_or("main");
-    format!("table:{schema}:{}", name.name.to_ascii_lowercase())
+    let schema = name.schema.as_deref().unwrap_or_default();
+    format!("table:{schema}:{}", name.name).to_ascii_lowercase()
 }
 
 /// The lowercased SQL a join statement's column references can be matched
@@ -219453,71 +222290,94 @@ fn fts5_rowid_constant(expr: &Expr) -> Option<SqliteValue> {
     }
 }
 
-/// Stock FTS5 narrows its posting scan to inclusive integer rowid bounds.
-/// The SQL evaluator still enforces strict inequalities and the remaining
-/// predicates in order. Integer text participates, but real bounds do not.
-/// A declared column named "oid" can shadow the hidden rowid.
+/// The rowids an FTS5 scan has to read for the rowid terms of a WHERE:
+/// inclusive integer bounds, and the keys of an IN list.
+///
+/// Stock FTS5 narrows its scan to the same bounds. The SQL evaluator still
+/// enforces strict inequalities and the remaining predicates in order.
+/// Integer text participates, but real bounds do not. A declared column named
+/// "oid" can shadow the hidden rowid.
 #[cfg(feature = "ext-fts5")]
-fn constrain_fts5_external_hits(ids: &mut Vec<i64>, source: &JoinTableSource, predicate: &Expr) {
-    let bound = |expr: &Expr| match fts5_rowid_constant(expr)? {
-        SqliteValue::Integer(n) => Some(n),
-        SqliteValue::Text(text) => text.trim_ascii().parse::<i64>().ok(),
-        _ => None,
-    };
-    let hidden = |expr: &Expr| {
-        matches!(expr, Expr::Column(col, _) if source.hidden_rowid_projection.is_some()
-            && is_hidden_rowid_alias_name(&col.column)
-            && !source.col_names.iter().any(|name| name.eq_ignore_ascii_case(&col.column)))
-    };
-    let mut terms = Vec::new();
-    flatten_and_terms(predicate, &mut terms);
-    let (mut min, mut max) = (i64::MIN, i64::MAX);
-    for term in terms {
-        match term {
-            Expr::BinaryOp { left, op, right, .. } => {
-                let (op, value) = if hidden(left) {
-                    (direct_vtab_constraint_op(*op), bound(right))
-                } else if hidden(right) {
-                    (reverse_vtab_constraint_op(*op), bound(left))
-                } else {
-                    continue;
-                };
-                if let (Some(op), Some(value)) = (op, value) {
-                    if matches!(op, ConstraintOp::Eq | ConstraintOp::Gt | ConstraintOp::Ge) {
-                        min = min.max(value);
-                    }
-                    if matches!(op, ConstraintOp::Eq | ConstraintOp::Lt | ConstraintOp::Le) {
-                        max = max.min(value);
-                    }
-                }
-            }
-            Expr::Between { expr, low, high, not: false, .. } if hidden(expr) => {
-                if let Some(lower) = bound(low) {
-                    min = min.max(lower);
-                }
-                if let Some(upper) = bound(high) {
-                    max = max.min(upper);
-                }
-            }
-            Expr::In { expr, set: fsqlite_ast::InSet::List(list), not: false, .. } if hidden(expr) => {
-                // IN builds a set with rowid affinity, including integral
-                // reals. A NULL key can never select a row in this WHERE.
-                let keys = list.iter().try_fold(HashSet::new(), |mut keys, key| {
-                    let value = fts5_rowid_constant(key)?;
-                    if !value.is_null() {
-                        keys.insert(sqlite_value_exact_integer_join_key(&value)?);
-                    }
-                    Some(keys)
-                });
-                if let Some(keys) = keys {
-                    ids.retain(|id| keys.contains(id));
-                }
-            }
-            _ => {}
-        }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fts5RowidFilter {
+    min: i64,
+    max: i64,
+    keys: Option<BTreeSet<i64>>,
+}
+
+#[cfg(feature = "ext-fts5")]
+impl Fts5RowidFilter {
+    const ALL: Self = Self { min: i64::MIN, max: i64::MAX, keys: None };
+
+    fn contains(&self, rowid: i64) -> bool {
+        (self.min..=self.max).contains(&rowid)
+            && self.keys.as_ref().is_none_or(|keys| keys.contains(&rowid))
     }
-    if min != i64::MIN || max != i64::MAX {
-        ids.retain(|id| (min..=max).contains(id));
+
+    fn from_where(source: &JoinTableSource, predicate: &Expr) -> Self {
+        let bound = |expr: &Expr| match fts5_rowid_constant(expr)? {
+            SqliteValue::Integer(n) => Some(n),
+            SqliteValue::Text(text) => text.trim_ascii().parse::<i64>().ok(),
+            _ => None,
+        };
+        let hidden = |expr: &Expr| {
+            matches!(expr, Expr::Column(col, _) if source.hidden_rowid_projection.is_some()
+                && is_hidden_rowid_alias_name(&col.column)
+                && !source.col_names.iter().any(|name| name.eq_ignore_ascii_case(&col.column)))
+        };
+        let mut terms = Vec::new();
+        flatten_and_terms(predicate, &mut terms);
+        let Self { mut min, mut max, mut keys } = Self::ALL;
+        for term in terms {
+            match term {
+                Expr::BinaryOp { left, op, right, .. } => {
+                    let (op, value) = if hidden(left) {
+                        (direct_vtab_constraint_op(*op), bound(right))
+                    } else if hidden(right) {
+                        (reverse_vtab_constraint_op(*op), bound(left))
+                    } else {
+                        continue;
+                    };
+                    if let (Some(op), Some(value)) = (op, value) {
+                        if matches!(op, ConstraintOp::Eq | ConstraintOp::Gt | ConstraintOp::Ge) {
+                            min = min.max(value);
+                        }
+                        if matches!(op, ConstraintOp::Eq | ConstraintOp::Lt | ConstraintOp::Le) {
+                            max = max.min(value);
+                        }
+                    }
+                }
+                Expr::Between { expr, low, high, not: false, .. } if hidden(expr) => {
+                    if let Some(lower) = bound(low) {
+                        min = min.max(lower);
+                    }
+                    if let Some(upper) = bound(high) {
+                        max = max.min(upper);
+                    }
+                }
+                Expr::In { expr, set: fsqlite_ast::InSet::List(list), not: false, .. }
+                    if hidden(expr) =>
+                {
+                    // IN builds a set with rowid affinity, including integral
+                    // reals. A NULL key can never select a row in this WHERE.
+                    let listed = list.iter().try_fold(BTreeSet::new(), |mut listed, key| {
+                        let value = fts5_rowid_constant(key)?;
+                        if !value.is_null() {
+                            listed.insert(sqlite_value_exact_integer_join_key(&value)?);
+                        }
+                        Some(listed)
+                    });
+                    if let Some(listed) = listed {
+                        keys = Some(match keys {
+                            None => listed,
+                            Some(earlier) => &earlier & &listed,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { min, max, keys }
     }
 }
 
@@ -219648,7 +222508,10 @@ struct Fts5AuxTableContext {
     /// the query supplied one. `None` means default all-ones weighting. Fewer
     /// weights than columns leaves the trailing columns at weight 1.0 (matching
     /// stock FTS5, since `bm25_score` defaults missing entries). bd-pulz6.
-    rank_weights: Option<Vec<f64>>,
+    rank_weights: Option<std::result::Result<Vec<f64>, String>>,
+    /// The index alone cannot rank a row: its size or the places of its hits
+    /// come from the content row.
+    ranks_by_content: bool,
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -219775,18 +222638,44 @@ pub(crate) struct JoinEvalCollationContext {
     pub(crate) registry: CollationRegistry,
 }
 
+impl JoinEvalCollationContext {
+    /// The affinity the column at `index` brings to a comparison. A BLOB entry
+    /// that is not declared stands for a computed column, which has none.
+    fn column_affinity(&self, index: usize) -> ExprAffinity {
+        match self.column_affinities.get(index) {
+            Some(TypeAffinity::Blob) if !self.declared_json_keys.contains(&index) => {
+                ExprAffinity::None
+            }
+            Some(affinity) => ExprAffinity::Affinity(*affinity),
+            None => ExprAffinity::None,
+        }
+    }
+
+    /// The conversion `=` applies to the columns at `left` and `right`. A TEXT
+    /// column against a declared typeless one converts nothing, so the integer
+    /// 2 does not equal '2' (GH#428, bd-y5mc8).
+    fn column_pair_comparison_affinity(&self, left: usize, right: usize) -> Option<TypeAffinity> {
+        comparison_affinity_coercion(ComparisonAffinity::from_operands(
+            self.column_affinity(left),
+            self.column_affinity(right),
+        ))
+    }
+}
+
 /// The declared-BLOB positions of one table's evaluation row.
 ///
-/// Every slot is a declared column (the hidden rowid slot is INTEGER), so a
-/// BLOB affinity is real, and it compares with a TEXT column without
-/// conversion (bd-69fkp: `'1' = 1` is false).
-pub(crate) fn table_row_declared_blob_columns(
-    column_affinities: &[TypeAffinity],
-) -> HashSet<usize> {
-    column_affinities
+/// A BLOB affinity is real unless the table is a materialized view, CTE or
+/// subquery and the column is computed ([`ColumnInfo::NO_AFFINITY`]), and it
+/// compares with a TEXT column without conversion (bd-69fkp: `'1' = 1` is
+/// false).
+pub(crate) fn table_row_declared_blob_columns(table: &TableSchema) -> HashSet<usize> {
+    table
+        .columns
         .iter()
         .enumerate()
-        .filter(|(_, affinity)| **affinity == TypeAffinity::Blob)
+        .filter(|(_, column)| {
+            column.has_affinity() && affinity_char_to_type(column.affinity) == TypeAffinity::Blob
+        })
         .map(|(index, _)| index)
         .collect()
 }
@@ -221028,32 +223917,11 @@ fn hash_join_pairs_with_modes(
         equi_pairs
             .iter()
             .map(|&(left_idx, right_idx)| {
-                let left_affinity = context.column_affinities.get(left_idx).copied()?;
-                let right_affinity = context
-                    .column_affinities
-                    .get(left_width + right_idx)
-                    .copied()?;
-                // GH#428 (bd-y5mc8): a TEXT column against a declared typeless
-                // column has no comparison affinity, so the integer 2 does not
-                // equal '2'. A BLOB entry that is not declared may stand for a
-                // computed column with no affinity, which does take TEXT.
-                let declared_typeless_against_text = match (left_affinity, right_affinity) {
-                    (TypeAffinity::Text, TypeAffinity::Blob) => {
-                        context.declared_json_keys.contains(&(left_width + right_idx))
-                    }
-                    (TypeAffinity::Blob, TypeAffinity::Text) => {
-                        context.declared_json_keys.contains(&left_idx)
-                    }
-                    _ => false,
-                };
-                if declared_typeless_against_text {
-                    return Some(HashJoinPair {
-                        left_idx,
-                        right_idx,
-                        mode: HashJoinKeyMode::Raw,
-                    });
+                let right_slot = left_width + right_idx;
+                if left_idx.max(right_slot) >= context.column_affinities.len() {
+                    return None;
                 }
-                let mode = match numeric_aware_comparison_affinity(left_affinity, right_affinity) {
+                let mode = match context.column_pair_comparison_affinity(left_idx, right_slot) {
                     None => HashJoinKeyMode::Raw,
                     Some(TypeAffinity::Text) => HashJoinKeyMode::Text,
                     Some(TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric) => {
@@ -223092,21 +225960,10 @@ fn eval_using_constraint_terms(
                     context.map_or_else(
                         || cmp_values(l, r),
                         |context| {
-                            let left_affinity = context
-                                .column_affinities
-                                .get(left_idx)
-                                .copied()
-                                .unwrap_or(TypeAffinity::Blob);
-                            let right_affinity = context
-                                .column_affinities
-                                .get(right_idx)
-                                .copied()
-                                .unwrap_or(TypeAffinity::Blob);
-                            cmp_values_with_comparison_affinity(
+                            cmp_values_with_affinity(
                                 l,
                                 r,
-                                left_affinity,
-                                right_affinity,
+                                context.column_pair_comparison_affinity(left_idx, right_idx),
                                 collation.as_deref(),
                                 &context.registry,
                             )
@@ -223249,12 +226106,19 @@ fn try_eval_fts5_rank_column(
             return Ok(None);
         };
 
-        // bd-pulz6: honor a `rank MATCH '<bm25(...)>'` directive's weights when
-        // present; otherwise fall back to the default all-ones weighting.
-        let weights = table_ctx
-            .rank_weights
-            .clone()
-            .unwrap_or_else(|| vec![1.0; table_ctx.column_count]);
+        // bd-pulz6: honor a `rank MATCH '<bm25(...)>'` directive's weights, or
+        // the table's saved ones, when present; otherwise fall back to the
+        // default all-ones weighting.
+        let weights = match &table_ctx.rank_weights {
+            None => vec![1.0; table_ctx.column_count],
+            Some(Ok(weights)) => weights.clone(),
+            Some(Err(error)) => return Err(FrankenError::function_error(error.clone())),
+        };
+        if table_ctx.ranks_by_content
+            && let Some(missing) = &ctx.missing
+        {
+            missing.check(rowid, true)?;
+        }
         let values = table_ctx.text_query.needs_score_values().then(|| {
             current_fts5_visible_columns(&table_ctx.row_table_label, row, col_map)
         });
@@ -223344,7 +226208,8 @@ fn eval_fts5_aux_function(
                     "unable to use function {name} in the requested context"
                 ))
             })?;
-        if matches!(name, "highlight" | "snippet")
+        if (matches!(name, "highlight" | "snippet")
+            || (name == "bm25" && table_ctx.ranks_by_content))
             && let Some(missing) = &ctx.missing
         {
             missing.check(rowid, true)?;
@@ -223776,6 +226641,7 @@ const fn numeric_aware_comparison_affinity(
     }
 }
 
+#[cfg(test)]
 fn cmp_values_with_comparison_affinity(
     left: &SqliteValue,
     right: &SqliteValue,
@@ -223819,20 +226685,8 @@ fn cmp_values_with_affinity(
     cmp_sqlite_values(left.as_ref(), right.as_ref())
 }
 
-fn is_declared_json_key(
-    expr: &Expr,
-    col_map: &[(String, String, bool)],
-    context: &JoinEvalCollationContext,
-) -> bool {
-    match expr {
-        Expr::Column(column, _) => resolve_join_expr_column_index(column, col_map)
-            .is_ok_and(|index| context.declared_json_keys.contains(&index)),
-        Expr::Collate { expr, .. } => is_declared_json_key(expr, col_map, context),
-        _ => false,
-    }
-}
-
-/// Preserve declared BLOB affinity separately from an affinity-less expression.
+/// The affinity `expr` brings to a comparison: none for a computed expression,
+/// nor for a computed column of a view, CTE or subquery.
 fn join_operand_expr_affinity(
     expr: &Expr,
     col_map: &[(String, String, bool)],
@@ -223842,24 +226696,40 @@ fn join_operand_expr_affinity(
         Expr::BoundOuterValue { affinity, .. } => {
             affinity.map_or(ExprAffinity::None, ExprAffinity::Affinity)
         }
-        Expr::Column(..) | Expr::Cast { .. } => {
-            ExprAffinity::Affinity(join_expr_affinity(expr, col_map, context))
+        Expr::Cast { type_name, .. } => ExprAffinity::Affinity(type_name.cast_affinity()),
+        Expr::Column(col_ref, _) => {
+            let affinity = join_expr_affinity(expr, col_map, context);
+            if affinity != TypeAffinity::Blob {
+                return ExprAffinity::Affinity(affinity);
+            }
+            // A bare USING column reads the slots its projection coalesces; the
+            // first one donates the affinity.
+            let using_slot = if col_ref.table.is_none() {
+                current_join_using_column_projection(&col_ref.column)
+                    .and_then(|projection| projection.value_indices.first().copied())
+            } else {
+                None
+            };
+            using_slot
+                .or_else(|| resolve_join_expr_column_index(col_ref, col_map).ok())
+                .map_or(ExprAffinity::None, |index| context.column_affinity(index))
         }
         Expr::Collate { expr, .. } => join_operand_expr_affinity(expr, col_map, context),
         _ => ExprAffinity::None,
     }
 }
 
-/// A bound outer value carrying `Some(Blob)`: it binds only a declared typeless
-/// column (GH#428, bd-bsajz), whose affinity SQLite counts as declared.
-fn is_declared_blob_donor(expr: &Expr) -> bool {
-    matches!(
-        strip_collate_wrappers(expr),
-        Expr::BoundOuterValue {
-            affinity: Some(TypeAffinity::Blob),
-            ..
-        }
-    )
+/// The conversion a comparison of `left` and `right` applies to both values.
+fn join_operands_comparison_affinity(
+    left: &Expr,
+    right: &Expr,
+    col_map: &[(String, String, bool)],
+    context: &JoinEvalCollationContext,
+) -> Option<TypeAffinity> {
+    comparison_affinity_coercion(ComparisonAffinity::from_operands(
+        join_operand_expr_affinity(left, col_map, context),
+        join_operand_expr_affinity(right, col_map, context),
+    ))
 }
 
 /// The coercion a combined comparison affinity applies to both values: BLOB and
@@ -223931,32 +226801,10 @@ fn compare_join_expr_values(
                 )
             },
             |context| {
-                // Other sources can contain computed columns whose lack of
-                // affinity is currently represented as BLOB in this context.
-                // Limit this correction to keys whose declaration we proved.
-                // A bound outer value binds `Some(Blob)` only for a declared
-                // typeless column (GH#428), so it takes the precise rule too.
-                let declared_blob_operand = |expr: &Expr| {
-                    is_declared_json_key(expr, col_map, context) || is_declared_blob_donor(expr)
-                };
-                if !declared_blob_operand(left_expr) && !declared_blob_operand(right_expr) {
-                    return cmp_values_with_comparison_affinity(
-                        left_value,
-                        right_value,
-                        join_expr_affinity(left_expr, col_map, context),
-                        join_expr_affinity(right_expr, col_map, context),
-                        collation.as_deref(),
-                        &context.registry,
-                    );
-                }
-                let affinity = comparison_affinity_coercion(ComparisonAffinity::from_operands(
-                    join_operand_expr_affinity(left_expr, col_map, context),
-                    join_operand_expr_affinity(right_expr, col_map, context),
-                ));
                 cmp_values_with_affinity(
                     left_value,
                     right_value,
-                    affinity,
+                    join_operands_comparison_affinity(left_expr, right_expr, col_map, context),
                     collation.as_deref(),
                     &context.registry,
                 )
@@ -223977,6 +226825,347 @@ fn in_list_expr_is_bound_donor(expr: &Expr) -> bool {
     }
 }
 
+/// The affinity one IN-list element brings to the comparison: a materialized
+/// `IN (SELECT ...)` row that of its column, a written element none.
+fn in_list_item_affinity(expr: &Expr) -> ExprAffinity {
+    fromless_in_donor_affinity(expr).map_or(ExprAffinity::None, ExprAffinity::Affinity)
+}
+
+/// Up to this many values, looking at each of them is as fast as a set.
+const IN_LIST_SET_MIN_VALUES: usize = 16;
+
+/// How many lists a thread keeps sets for. A subquery that runs once per row
+/// makes a new list each time.
+const IN_LIST_SETS_KEPT: usize = 64;
+
+/// The values of one materialized `x IN (SELECT ...)` list, as sets.
+#[derive(Default)]
+struct InListSets {
+    /// When the list was last searched, in searches of any list.
+    last_search: u64,
+    has_null: bool,
+    /// One set for each conversion and collation it was searched under.
+    sets: Vec<ExistsValueSet>,
+    /// The same for a list of row values.
+    row_sets: Vec<InListRowSet>,
+}
+
+/// The rows of a `(a, b) IN (SELECT ...)` list that hold no NULL.
+struct InListRowSet {
+    fields: SmallVec<[InListFieldComparison; 2]>,
+    rows: std::collections::HashSet<SmallVec<[ExistsCanonicalKey; 2]>>,
+}
+
+/// The conversion and the collation one field is compared under.
+type InListFieldComparison = (ExistsProbeMode, ExistsProbeCollation);
+
+#[derive(Default)]
+struct InListSetCache {
+    searches: u64,
+    lists: HashMap<(u32, u32), InListSets>,
+}
+
+std::thread_local! {
+    static IN_LIST_SETS: RefCell<InListSetCache> = RefCell::new(InListSetCache::default());
+}
+
+/// The span of a materialized list: a number that no other list in this
+/// process has, by which [`search_in_list_set`] knows the list again from row
+/// to row. It ends before it starts, which no place in a statement's text does.
+fn in_list_set_span() -> Span {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const HALF: u64 = 0x7fff_ffff;
+    let number = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
+    let half = |bits: u64| u32::try_from(bits & HALF).unwrap_or_default();
+    Span::new(half(number >> 31) | 0x8000_0000, half(number))
+}
+
+const fn is_in_list_set_span(span: Span) -> bool {
+    span.start > span.end
+}
+
+fn forget_in_list_sets() {
+    // A connection may be dropped while its thread ends.
+    let _ = IN_LIST_SETS.try_with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut()
+            && !cache.lists.is_empty()
+        {
+            cache.lists.clear();
+        }
+    });
+}
+
+/// Run `search` on the sets of the list `span` belongs to. `None` for any other
+/// list, and for a list's first search, which may be its only one.
+fn with_in_list_sets<T>(
+    span: Span,
+    search: impl FnOnce(&mut InListSets) -> Option<T>,
+) -> Option<T> {
+    if !is_in_list_set_span(span) {
+        return None;
+    }
+    IN_LIST_SETS.with_borrow_mut(|cache| {
+        cache.searches += 1;
+        let last_search = cache.searches;
+        let key = (span.start, span.end);
+        if let Some(entry) = cache.lists.get_mut(&key) {
+            entry.last_search = last_search;
+            return search(entry);
+        }
+        if cache.lists.len() >= IN_LIST_SETS_KEPT {
+            let oldest = cache.lists.iter().min_by_key(|(_, list)| list.last_search);
+            if let Some(oldest) = oldest.map(|(&key, _)| key) {
+                cache.lists.remove(&oldest);
+            }
+        }
+        cache.lists.entry(key).or_default().last_search = last_search;
+        None
+    })
+}
+
+/// `operand IN (list)` for a value that is not NULL and a list of
+/// [`in_list_set_span`]: what comparing `value` with each of its values by
+/// [`compare_join_in_values`] gives. `None` leaves that to the caller: for any
+/// other list, for a collation no set can follow, and for a list's first
+/// search, which may be its only one.
+fn search_in_list_set(
+    span: Span,
+    operand: &Expr,
+    value: &SqliteValue,
+    list: &[Expr],
+    not: bool,
+    col_map: &[(String, String, bool)],
+) -> Option<SqliteValue> {
+    if !is_in_list_set_span(span) {
+        return None;
+    }
+    // Every row of the subquery brings the same affinity and collation.
+    let donor = list.first().filter(|item| in_list_expr_is_bound_donor(item))?;
+    let (mode, collation) = with_current_join_eval_collation_context(|context| {
+        let Some(context) = context else {
+            return Some((ExistsProbeMode::Raw, ExistsProbeCollation::Binary));
+        };
+        let collation = match join_comparison_collation(operand, donor, col_map) {
+            None => ExistsProbeCollation::Binary,
+            Some(name) if !context.registry.uses_builtin_implementation(&name) => return None,
+            Some(name) if name.eq_ignore_ascii_case("NOCASE") => ExistsProbeCollation::NoCase,
+            Some(name) if name.eq_ignore_ascii_case("RTRIM") => ExistsProbeCollation::Rtrim,
+            Some(_) => ExistsProbeCollation::Binary,
+        };
+        let mode = match join_operands_comparison_affinity(operand, donor, col_map, context) {
+            None => ExistsProbeMode::Raw,
+            Some(TypeAffinity::Text) => ExistsProbeMode::Text,
+            Some(_) => ExistsProbeMode::Numeric,
+        };
+        Some((mode, collation))
+    })?;
+    with_in_list_sets(span, |entry| {
+        let known = |set: &&ExistsValueSet| set.mode == mode && set.collation == collation;
+        if !entry.sets.iter().any(|set| known(&set)) {
+            let mut set = ExistsValueSet::new(mode, collation);
+            for item in list {
+                let bound = match item {
+                    Expr::Collate { expr, .. } => expr.as_ref(),
+                    item => item,
+                };
+                let Expr::BoundOuterValue { value, .. } = bound else {
+                    return None;
+                };
+                entry.has_null |= value.is_null();
+                set.add(value);
+            }
+            entry.sets.push(set);
+        }
+        let found = entry.sets.iter().find(known)?.contains(value);
+        Some(if found || !entry.has_null {
+            SqliteValue::Integer(i64::from(found != not))
+        } else {
+            SqliteValue::Null
+        })
+    })
+}
+
+/// The fields of one element of a row value's IN list.
+fn in_list_row_fields(item: &Expr) -> &[Expr] {
+    match item {
+        Expr::RowValue(fields, _) => fields,
+        field => std::slice::from_ref(field),
+    }
+}
+
+/// How [`compare_join_expr_values`] compares `left` with a field of a
+/// materialized list. `None` for a collation of the application's own.
+fn in_list_field_comparison(
+    left: &Expr,
+    right: &Expr,
+    col_map: &[(String, String, bool)],
+) -> Option<InListFieldComparison> {
+    let collation = join_comparison_collation(left, right, col_map);
+    with_current_join_eval_collation_context(|context| {
+        context.map_or_else(
+            || {
+                in_list_set_comparison(
+                    fromless_comparison_affinity(left, right),
+                    collation.as_deref(),
+                    &ROW_VALUE_BUILTIN_COLLATIONS,
+                )
+            },
+            |context| {
+                in_list_set_comparison(
+                    join_operands_comparison_affinity(left, right, col_map, context),
+                    collation.as_deref(),
+                    &context.registry,
+                )
+            },
+        )
+    })
+}
+
+fn in_list_set_comparison(
+    affinity: Option<TypeAffinity>,
+    collation: Option<&str>,
+    registry: &CollationRegistry,
+) -> Option<InListFieldComparison> {
+    let mode = match affinity {
+        None => ExistsProbeMode::Raw,
+        Some(TypeAffinity::Text) => ExistsProbeMode::Text,
+        Some(_) => ExistsProbeMode::Numeric,
+    };
+    let collation = match collation {
+        None => ExistsProbeCollation::Binary,
+        Some(name) if !registry.uses_builtin_implementation(name) => return None,
+        Some(name) if name.eq_ignore_ascii_case("NOCASE") => ExistsProbeCollation::NoCase,
+        Some(name) if name.eq_ignore_ascii_case("RTRIM") => ExistsProbeCollation::Rtrim,
+        Some(_) => ExistsProbeCollation::Binary,
+    };
+    Some((mode, collation))
+}
+
+/// The key of a row in an [`InListRowSet`]; `None` where it holds a NULL.
+fn in_list_row_key<'a>(
+    values: impl IntoIterator<Item = &'a SqliteValue>,
+    fields: &[InListFieldComparison],
+) -> Option<SmallVec<[ExistsCanonicalKey; 2]>> {
+    values
+        .into_iter()
+        .zip(fields)
+        .map(|(value, &(mode, collation))| canonical_exists_probe_key(value, mode, collation))
+        .collect()
+}
+
+/// [`search_in_list_set`] for a row value; `comparison` tells how a field of
+/// it, by its place, is compared with the list's. The set holds no row with a
+/// NULL, so where one can make the answer unknown, it is left to the caller.
+fn search_in_row_list_set(
+    span: Span,
+    lhs: &[SqliteValue],
+    list: &[Expr],
+    not: bool,
+    comparison: impl Fn(usize, &Expr) -> Option<InListFieldComparison>,
+) -> Option<SqliteValue> {
+    if !is_in_list_set_span(span) {
+        return None;
+    }
+    let fields = in_list_row_fields(list.last()?)
+        .iter()
+        .enumerate()
+        .map(|(index, donor)| {
+            in_list_expr_is_bound_donor(donor)
+                .then(|| comparison(index, donor))
+                .flatten()
+        })
+        .collect::<Option<SmallVec<[InListFieldComparison; 2]>>>()?;
+    let wanted = in_list_row_key(lhs, &fields)?;
+    with_in_list_sets(span, |entry| {
+        if !entry.row_sets.iter().any(|set| set.fields == fields) {
+            let mut rows = std::collections::HashSet::with_capacity(list.len());
+            for item in list {
+                let values = in_list_row_fields(item)
+                    .iter()
+                    .map(|field| match strip_collate_wrappers(field) {
+                        Expr::BoundOuterValue { value, .. } => Some(value),
+                        _ => None,
+                    })
+                    .collect::<Option<SmallVec<[&SqliteValue; 2]>>>()?;
+                match in_list_row_key(values, &fields) {
+                    Some(row) => {
+                        rows.insert(row);
+                    }
+                    None => entry.has_null = true,
+                }
+            }
+            entry.row_sets.push(InListRowSet {
+                fields: fields.clone(),
+                rows,
+            });
+        }
+        let set = entry.row_sets.iter().find(|set| set.fields == fields)?;
+        let found = set.rows.contains(&wanted);
+        (found || !entry.has_null).then(|| SqliteValue::Integer(i64::from(found != not)))
+    })
+}
+
+/// `(a, b) IN (list)`: a row of the list that differs in one field does not
+/// match, whatever its other fields hold. One that differs in none but holds a
+/// NULL, on either side, makes the answer unknown.
+fn row_value_in_list(
+    lhs_exprs: &[Expr],
+    list: &[Expr],
+    not: bool,
+    span: Span,
+    col_map: &[(String, String, bool)],
+    eval: impl Fn(&Expr) -> Result<SqliteValue>,
+) -> Result<SqliteValue> {
+    validate_vector_in_list_arity(lhs_exprs.len(), list)?;
+    let eval_fields = |fields: &[Expr]| fields.iter().map(&eval).collect::<Result<Vec<_>>>();
+    let eval_list = || {
+        list.iter()
+            .map(|item| eval_fields(in_list_row_fields(item)))
+            .collect::<Result<Vec<_>>>()
+    };
+    // A written list is evaluated before the operand; the rows of a subquery
+    // are values already.
+    let (lhs, rhs_rows) = if is_in_list_set_span(span) {
+        let lhs = eval_fields(lhs_exprs)?;
+        let comparison = |index: usize, donor: &Expr| {
+            in_list_field_comparison(lhs_exprs.get(index)?, donor, col_map)
+        };
+        if let Some(answer) = search_in_row_list_set(span, &lhs, list, not, comparison) {
+            return Ok(answer);
+        }
+        (lhs, eval_list()?)
+    } else {
+        let rhs_rows = eval_list()?;
+        (eval_fields(lhs_exprs)?, rhs_rows)
+    };
+    // The last row's expressions give every row its affinity and collation.
+    let donors = list.last().map_or(&[][..], in_list_row_fields);
+    let mut saw_null = false;
+    for rhs in &rhs_rows {
+        let mut row_has_null = false;
+        let mut differs = false;
+        for (((lhs_expr, lhs), donor), rhs) in lhs_exprs.iter().zip(&lhs).zip(donors).zip(rhs) {
+            if lhs.is_null() || rhs.is_null() {
+                row_has_null = true;
+            } else if compare_join_expr_values(lhs_expr, lhs, donor, rhs, col_map)
+                != std::cmp::Ordering::Equal
+            {
+                differs = true;
+                break;
+            }
+        }
+        if !differs && !row_has_null {
+            return Ok(SqliteValue::Integer(i64::from(!not)));
+        }
+        saw_null |= !differs;
+    }
+    Ok(if saw_null {
+        SqliteValue::Null
+    } else {
+        SqliteValue::Integer(i64::from(not))
+    })
+}
+
 fn compare_join_in_values(
     operand_expr: &Expr,
     operand_value: &SqliteValue,
@@ -223992,18 +227181,18 @@ fn compare_join_in_values(
         context.map_or_else(
             || cmp_sqlite_values(operand_value, list_value),
             |context| {
-                let lhs_affinity = join_expr_affinity(operand_expr, col_map, context);
                 // An `x IN (SELECT y)` RHS donates y's affinity to the
                 // comparison; the materialized rows carry it as
                 // BoundOuterValue metadata (bd-di4he class C).
                 let donor_affinity = singleton_list_expr
                     .filter(|list_expr| in_list_expr_is_bound_donor(list_expr))
-                    .map(|list_expr| join_expr_affinity(list_expr, col_map, context))
-                    .filter(|affinity| *affinity != TypeAffinity::Blob);
-                let affinity = donor_affinity.map_or_else(
-                    || (lhs_affinity != TypeAffinity::Blob).then_some(lhs_affinity),
-                    |donor| TypeAffinity::comparison_affinity(lhs_affinity, donor),
-                );
+                    .map_or(ExprAffinity::None, |list_expr| {
+                        join_operand_expr_affinity(list_expr, col_map, context)
+                    });
+                let affinity = comparison_affinity_coercion(ComparisonAffinity::from_operands(
+                    join_operand_expr_affinity(operand_expr, col_map, context),
+                    donor_affinity,
+                ));
                 let (operand_value, list_value) =
                     coerce_values_for_comparison_affinity(operand_value, list_value, affinity);
                 if let (
@@ -224358,6 +227547,76 @@ fn invoke_current_registered_pattern_operator(
     }))
 }
 
+/// `inner [NOT] LIKE pattern [ESCAPE escape]` and its siblings, with `eval`
+/// giving the value of each operand.
+fn eval_join_like(
+    (inner, pattern, escape): (&Expr, &Expr, Option<&Expr>),
+    op: LikeOp,
+    not: bool,
+    eval: impl Fn(&Expr) -> Result<SqliteValue>,
+    row: &[SqliteValue],
+    col_map: &[(String, String, bool)],
+) -> Result<SqliteValue> {
+    let val = eval(inner)?;
+    let pat = eval(pattern)?;
+    let escape_value = escape.map(eval).transpose()?;
+    if let Some(result) = invoke_current_registered_pattern_operator(
+        op,
+        pattern,
+        inner,
+        escape,
+        &pat,
+        &val,
+        escape_value.as_ref(),
+        not,
+        col_map,
+    ) {
+        return result;
+    }
+    if let Some(result) = builtin_like_or_glob(op, &pat, &val, escape_value.as_ref(), not) {
+        return result;
+    }
+    if val.is_null() || pat.is_null() || escape_value.as_ref().is_some_and(SqliteValue::is_null) {
+        return Ok(SqliteValue::Null);
+    }
+    let s = val.to_text();
+    let p = pat.to_text();
+    let matched = match op {
+        LikeOp::Like | LikeOp::Glob => {
+            unreachable!("builtin_like_or_glob answers LIKE and GLOB")
+        }
+        LikeOp::Match => match_query_with_table_columns(inner, &p, &s, row, col_map),
+        LikeOp::Regexp => {
+            return Err(FrankenError::Internal(
+                "no such function: regexp".to_owned(),
+            ));
+        }
+    };
+    Ok(SqliteValue::Integer(i64::from(not != matched)))
+}
+
+/// `source -> path` or `source ->> path`, given both operands' values.
+fn eval_join_json_arrow(
+    (source_expr, source): (&Expr, SqliteValue),
+    arrow: JsonArrow,
+    (path_expr, path): (&Expr, SqliteValue),
+    col_map: &[(String, String, bool)],
+) -> Result<SqliteValue> {
+    let name = match arrow {
+        JsonArrow::Arrow => "->",
+        JsonArrow::DoubleArrow => "->>",
+    };
+    let collation = join_expr_defining_collation(source_expr, col_map)
+        .or_else(|| join_expr_defining_collation(path_expr, col_map));
+    invoke_current_registered_scalar(name, &[source, path], &[], collation.as_deref())
+        .unwrap_or_else(|| {
+            Err(FrankenError::Internal(format!(
+                "no such function: {}",
+                name.to_ascii_lowercase()
+            )))
+        })
+}
+
 pub(crate) fn eval_join_expr(
     expr: &Expr,
     row: &[SqliteValue],
@@ -224532,7 +227791,7 @@ pub(crate) fn eval_join_expr(
             expr: inner,
             set,
             not,
-            ..
+            span,
         } => {
             if matches!(set, InSet::List(values) if values.is_empty()) {
                 return Ok(SqliteValue::Integer(i64::from(*not)));
@@ -224544,73 +227803,9 @@ pub(crate) fn eval_join_expr(
                         "multi-column IN with subquery not supported".to_owned(),
                     ));
                 };
-                validate_vector_in_list_arity(rv_exprs.len(), list_exprs)?;
-                let rhs_rows = list_exprs
-                    .iter()
-                    .map(|list_item| {
-                        let rhs_exprs = match list_item {
-                            Expr::RowValue(values, _) => values.as_slice(),
-                            other => std::slice::from_ref(other),
-                        };
-                        rhs_exprs
-                            .iter()
-                            .map(|rhs_expr| eval_join_expr(rhs_expr, row, col_map))
-                            .collect::<Result<Vec<_>>>()
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let lhs: Vec<SqliteValue> = rv_exprs
-                    .iter()
-                    .map(|e| eval_join_expr(e, row, col_map))
-                    .collect::<Result<Vec<_>>>()?;
-                let donor_exprs = list_exprs.last().map(|list_item| match list_item {
-                    Expr::RowValue(values, _) => values.as_slice(),
-                    other => std::slice::from_ref(other),
+                return row_value_in_list(rv_exprs, list_exprs, *not, *span, col_map, |field| {
+                    eval_join_expr(field, row, col_map)
                 });
-                let mut saw_null = false;
-                let mut found = false;
-                for (list_item, rhs) in list_exprs.iter().zip(&rhs_rows) {
-                    let rhs_exprs = match list_item {
-                        Expr::RowValue(rv, _) => rv.as_slice(),
-                        _ => std::slice::from_ref(list_item),
-                    };
-                    debug_assert_eq!(rhs_exprs.len(), lhs.len());
-                    // Element-wise three-valued comparison:
-                    // - If any pair is FALSE (not equal), this tuple is FALSE.
-                    // - If no pair is FALSE but some are NULL, this tuple is NULL.
-                    // - If all pairs are TRUE (equal), this tuple matches.
-                    let mut tuple_has_null = false;
-                    let mut tuple_all_equal = true;
-                    for (field_index, ((l_expr, l), r)) in
-                        rv_exprs.iter().zip(lhs.iter()).zip(rhs.iter()).enumerate()
-                    {
-                        if l.is_null() || r.is_null() {
-                            tuple_has_null = true;
-                        } else if donor_exprs
-                            .and_then(|donors| donors.get(field_index))
-                            .is_none_or(|donor_expr| {
-                                compare_join_expr_values(l_expr, l, donor_expr, r, col_map)
-                                    != std::cmp::Ordering::Equal
-                            })
-                        {
-                            tuple_all_equal = false;
-                            break;
-                        }
-                    }
-                    if tuple_all_equal && !tuple_has_null {
-                        found = true;
-                        break;
-                    }
-                    if tuple_all_equal && tuple_has_null {
-                        saw_null = true;
-                    }
-                }
-                return if found {
-                    Ok(SqliteValue::Integer(i64::from(!*not)))
-                } else if saw_null {
-                    Ok(SqliteValue::Null)
-                } else {
-                    Ok(SqliteValue::Integer(i64::from(*not)))
-                };
             }
 
             // Scalar IN: val IN (1, 2, 3)
@@ -224618,6 +227813,11 @@ pub(crate) fn eval_join_expr(
             // Three-valued IN: NULL operand → NULL result.
             if val.is_null() {
                 return Ok(SqliteValue::Null);
+            }
+            if let InSet::List(exprs) = set
+                && let Some(result) = search_in_list_set(*span, inner, &val, exprs, *not, col_map)
+            {
+                return Ok(result);
             }
             let mut saw_null = false;
             let found = match set {
@@ -224744,50 +227944,14 @@ pub(crate) fn eval_join_expr(
             escape,
             ..
         } => {
-            let val = eval_join_expr(inner, row, col_map)?;
-            let pat = eval_join_expr(pattern, row, col_map)?;
-            let escape_value = if let Some(escape_expr) = escape {
-                Some(eval_join_expr(escape_expr, row, col_map)?)
-            } else {
-                None
-            };
-            if let Some(result) = invoke_current_registered_pattern_operator(
+            eval_join_like(
+                (inner, pattern, escape.as_deref()),
                 *op,
-                pattern,
-                inner,
-                escape.as_deref(),
-                &pat,
-                &val,
-                escape_value.as_ref(),
                 *not,
+                |e| eval_join_expr(e, row, col_map),
+                row,
                 col_map,
-            ) {
-                return result;
-            }
-            if let Some(result) = builtin_like_or_glob(*op, &pat, &val, escape_value.as_ref(), *not)
-            {
-                return result;
-            }
-            if val.is_null()
-                || pat.is_null()
-                || escape_value.as_ref().is_some_and(SqliteValue::is_null)
-            {
-                return Ok(SqliteValue::Null);
-            }
-            let s = val.to_text();
-            let p = pat.to_text();
-            let matched = match op {
-                LikeOp::Like | LikeOp::Glob => {
-                    unreachable!("builtin_like_or_glob answers LIKE and GLOB")
-                }
-                LikeOp::Match => match_query_with_table_columns(inner, &p, &s, row, col_map),
-                LikeOp::Regexp => {
-                    return Err(FrankenError::Internal(
-                        "no such function: regexp".to_owned(),
-                    ));
-                }
-            };
-            Ok(SqliteValue::Integer(i64::from(*not != matched)))
+            )
         }
         Expr::JsonAccess {
             expr: inner,
@@ -224797,19 +227961,7 @@ pub(crate) fn eval_join_expr(
         } => {
             let source = eval_join_expr(inner, row, col_map)?;
             let path_value = eval_join_expr(path, row, col_map)?;
-            let name = match arrow {
-                JsonArrow::Arrow => "->",
-                JsonArrow::DoubleArrow => "->>",
-            };
-            let collation = join_expr_defining_collation(inner, col_map)
-                .or_else(|| join_expr_defining_collation(path, col_map));
-            invoke_current_registered_scalar(name, &[source, path_value], &[], collation.as_deref())
-                .unwrap_or_else(|| {
-                    Err(FrankenError::Internal(format!(
-                        "no such function: {}",
-                        name.to_ascii_lowercase()
-                    )))
-                })
+            eval_join_json_arrow((inner, source), *arrow, (path, path_value), col_map)
         }
         Expr::Case {
             operand,
@@ -232697,7 +235849,7 @@ mod tests {
         asupersync::test_utils::run_test(|| async {
             let _serial = super::fsqlite_core_test_serializer();
             let conn = Connection::open(":memory:").await.unwrap();
-            conn.execute("CREATE VIRTUAL TABLE docs USING fts5(subject, body)")
+            conn.execute("CREATE VIRTUAL TABLE docs USING fts5(subject, body, content='')")
                 .await
                 .unwrap();
             conn.execute(
@@ -232708,6 +235860,27 @@ mod tests {
             conn.execute("INSERT INTO docs(rowid, subject, body) VALUES (2, 'Other', 'Nothing')")
                 .await
                 .unwrap();
+
+            // A table that stores its content refuses the command, as stock does.
+            conn.execute("CREATE VIRTUAL TABLE stored USING fts5(subject, body)")
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO stored(rowid, subject, body) VALUES (1, 'Hello', 'Rust')")
+                .await
+                .unwrap();
+            let error = conn
+                .execute(
+                    "INSERT INTO stored(stored, rowid, subject, body)
+                     VALUES('delete', 1, 'Hello', 'Rust')",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "SQL logic error");
+            let kept = conn
+                .query("SELECT rowid FROM stored WHERE stored MATCH 'hello'")
+                .await
+                .unwrap();
+            assert_eq!(kept.len(), 1, "a refused 'delete' leaves the index alone");
 
             conn.execute(
                 "INSERT INTO docs(docs, rowid, subject, body)
@@ -257515,6 +260688,11 @@ mod tests {
             "trigger frame stack must unwind completely"
         );
         assert_eq!(conn.fk_cascade_depth.get(), 0, "FK depth must be restored");
+        assert_eq!(conn.looped_fk_cascades.get(), 0, "looped levels must unwind");
+        assert!(
+            conn.handed_over_fk_actions.borrow().is_none(),
+            "no FK action may wait for a loop"
+        );
         assert!(
             !conn.fk_action_checks_suppressed.get(),
             "generated-action FK check suppression must unwind"
@@ -257926,12 +261104,13 @@ mod tests {
     fn depth_override_guard_updates_both_limits_and_restores_on_drop() {
         assert_eq!(trigger_depth_limit(), MAX_TRIGGER_DEPTH);
         assert_eq!(trigger_program_depth_limit(), MAX_TRIGGER_PROGRAM_DEPTH);
+        let raised = MAX_TRIGGER_PROGRAM_DEPTH + 24;
         {
-            let _outer = TriggerDepthLimitOverrideGuard::new(64);
-            assert_eq!(trigger_depth_limit(), 64);
+            let _outer = TriggerDepthLimitOverrideGuard::new(raised);
+            assert_eq!(trigger_depth_limit(), raised);
             assert_eq!(
                 trigger_program_depth_limit(),
-                64,
+                raised,
                 "raising the local cap must raise the aggregate cap with it"
             );
             {
@@ -257943,8 +261122,8 @@ mod tests {
                     "lowering the local cap must not shrink the aggregate budget"
                 );
             }
-            assert_eq!(trigger_depth_limit(), 64, "inner Drop must restore outer");
-            assert_eq!(trigger_program_depth_limit(), 64);
+            assert_eq!(trigger_depth_limit(), raised, "inner Drop must restore outer");
+            assert_eq!(trigger_program_depth_limit(), raised);
         }
         assert_eq!(trigger_depth_limit(), MAX_TRIGGER_DEPTH);
         assert_eq!(trigger_program_depth_limit(), MAX_TRIGGER_PROGRAM_DEPTH);
@@ -257992,7 +261171,7 @@ mod tests {
         // Production policy is unchanged: the override is thread-local and
         // scoped, and the compile-time constants keep their released values.
         assert_eq!(MAX_TRIGGER_DEPTH, 8);
-        assert_eq!(MAX_TRIGGER_PROGRAM_DEPTH, 50);
+        assert_eq!(MAX_TRIGGER_PROGRAM_DEPTH, 1000);
         assert_eq!(trigger_depth_limit(), MAX_TRIGGER_DEPTH);
         assert_eq!(trigger_program_depth_limit(), MAX_TRIGGER_PROGRAM_DEPTH);
     }
@@ -258086,6 +261265,12 @@ mod tests {
         });
     }
 
+    /// The aggregate cap the tests below run under: a chain of tables one
+    /// longer than the cap is part of each, and [`MAX_TRIGGER_PROGRAM_DEPTH`]
+    /// tables take long to create. `a_cascade_goes_as_deep_as_stocks` in
+    /// `fk_and_trigger_update_oracle` takes a chain of rows to the real cap.
+    const TABLE_CHAIN_PROGRAMS: usize = 50;
+
     /// Build `trigger → fk_links FK cascades → trigger`: DELETE FROM start
     /// fires start_trg (program 1), whose body deletes the FK chain root;
     /// the chain charges `fk_links` FK-action programs; the deepest table's
@@ -258141,8 +261326,9 @@ mod tests {
     fn mixed_trigger_fk_trigger_boundary_is_exactly_fifty() {
         run_on_large_stack("trigger-fk-trigger-50", || {
             asupersync::test_utils::run_test(|| async {
+                let _limit = TriggerDepthLimitOverrideGuard::for_programs(TABLE_CHAIN_PROGRAMS);
                 // 48 FK links + the two trigger programs = aggregate 50.
-                let at_limit = build_trigger_fk_trigger_chain(MAX_TRIGGER_PROGRAM_DEPTH - 2).await;
+                let at_limit = build_trigger_fk_trigger_chain(TABLE_CHAIN_PROGRAMS - 2).await;
                 at_limit
                     .execute("DELETE FROM start WHERE id = 1;")
                     .await
@@ -258159,7 +261345,7 @@ mod tests {
                 let rows = at_limit
                     .query(&format!(
                         "SELECT COUNT(*) FROM f{};",
-                        MAX_TRIGGER_PROGRAM_DEPTH - 2
+                        TABLE_CHAIN_PROGRAMS - 2
                     ))
                     .await
                     .unwrap();
@@ -258172,7 +261358,7 @@ mod tests {
 
                 // 49 FK links: the tail trigger would be admission 51.
                 let over_limit =
-                    build_trigger_fk_trigger_chain(MAX_TRIGGER_PROGRAM_DEPTH - 1).await;
+                    build_trigger_fk_trigger_chain(TABLE_CHAIN_PROGRAMS - 1).await;
                 let error = over_limit
                     .execute("DELETE FROM start WHERE id = 1;")
                     .await
@@ -258188,7 +261374,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(row_values(&rows[0])[0], SqliteValue::Integer(1));
-                for i in 0..MAX_TRIGGER_PROGRAM_DEPTH {
+                for i in 0..TABLE_CHAIN_PROGRAMS {
                     let rows = over_limit
                         .query(&format!("SELECT COUNT(*) FROM f{i};"))
                         .await
@@ -258260,7 +261446,8 @@ mod tests {
     fn mixed_fk_trigger_fk_boundary_is_exactly_fifty() {
         run_on_large_stack("fk-trigger-fk-50", || {
             asupersync::test_utils::run_test(|| async {
-                let at_limit = build_fk_trigger_fk_chain(MAX_TRIGGER_PROGRAM_DEPTH - 2).await;
+                let _limit = TriggerDepthLimitOverrideGuard::for_programs(TABLE_CHAIN_PROGRAMS);
+                let at_limit = build_fk_trigger_fk_chain(TABLE_CHAIN_PROGRAMS - 2).await;
                 at_limit
                     .execute("DELETE FROM p WHERE id = 1;")
                     .await
@@ -258268,7 +261455,7 @@ mod tests {
                 let rows = at_limit
                     .query(&format!(
                         "SELECT COUNT(*) FROM g{};",
-                        MAX_TRIGGER_PROGRAM_DEPTH - 2
+                        TABLE_CHAIN_PROGRAMS - 2
                     ))
                     .await
                     .unwrap();
@@ -258279,7 +261466,7 @@ mod tests {
                 );
                 assert_trigger_program_state_clean(&at_limit);
 
-                let over_limit = build_fk_trigger_fk_chain(MAX_TRIGGER_PROGRAM_DEPTH - 1).await;
+                let over_limit = build_fk_trigger_fk_chain(TABLE_CHAIN_PROGRAMS - 1).await;
                 let error = over_limit
                     .execute("DELETE FROM p WHERE id = 1;")
                     .await
@@ -258292,7 +261479,7 @@ mod tests {
                 assert_eq!(row_values(&rows[0])[0], SqliteValue::Integer(1));
                 let rows = over_limit.query("SELECT COUNT(*) FROM c;").await.unwrap();
                 assert_eq!(row_values(&rows[0])[0], SqliteValue::Integer(1));
-                for i in 0..MAX_TRIGGER_PROGRAM_DEPTH {
+                for i in 0..TABLE_CHAIN_PROGRAMS {
                     let rows = over_limit
                         .query(&format!("SELECT COUNT(*) FROM g{i};"))
                         .await
@@ -258380,13 +261567,8 @@ mod tests {
         ))
         .await
         .unwrap();
-        // PRAGMA forwarding to attached child connections does not exist yet,
-        // so arm FK enforcement on the child directly (test-only access).
-        conn.with_attached_connection("aux", |child| {
-            child.pragma_state.borrow_mut().foreign_keys = true;
-            Ok(())
-        })
-        .unwrap();
+        // An attached database's statements take main's foreign_keys (bd-attfk).
+        conn.execute("PRAGMA foreign_keys = ON;").await.unwrap();
         conn.execute("CREATE TABLE aux.f0 (id INTEGER PRIMARY KEY);")
             .await
             .unwrap();
@@ -258425,12 +261607,13 @@ mod tests {
     fn cross_schema_recursive_program_budget_is_not_reset_by_attach_delegation() {
         run_on_large_stack("cross-schema-budget-50", || {
             asupersync::test_utils::run_test(|| async {
+                let _limit = TriggerDepthLimitOverrideGuard::for_programs(TABLE_CHAIN_PROGRAMS);
                 let dir = tempfile::tempdir().unwrap();
 
                 // 49 FK links + 1 main trigger frame = aggregate 50: admitted.
                 let at_limit = build_cross_schema_fk_chain(
                     &dir.path().join("aux-at-limit.db"),
-                    MAX_TRIGGER_PROGRAM_DEPTH - 1,
+                    TABLE_CHAIN_PROGRAMS - 1,
                 )
                 .await;
                 let frame_guard = push_parent_program_frame(&at_limit);
@@ -258442,7 +261625,7 @@ mod tests {
                 let rows = at_limit
                     .query(&format!(
                         "SELECT COUNT(*) FROM aux.f{};",
-                        MAX_TRIGGER_PROGRAM_DEPTH - 1
+                        TABLE_CHAIN_PROGRAMS - 1
                     ))
                     .await
                     .unwrap();
@@ -258466,7 +261649,7 @@ mod tests {
                 // all 50 cascade programs and the DELETE would succeed.
                 let over_limit = build_cross_schema_fk_chain(
                     &dir.path().join("aux-over-limit.db"),
-                    MAX_TRIGGER_PROGRAM_DEPTH,
+                    TABLE_CHAIN_PROGRAMS,
                 )
                 .await;
                 let frame_guard = push_parent_program_frame(&over_limit);
@@ -258482,7 +261665,7 @@ mod tests {
                     "expected typed depth error, got {error:?}"
                 );
                 drop(frame_guard);
-                for i in 0..=MAX_TRIGGER_PROGRAM_DEPTH {
+                for i in 0..=TABLE_CHAIN_PROGRAMS {
                     let rows = over_limit
                         .query(&format!("SELECT COUNT(*) FROM aux.f{i};"))
                         .await
@@ -269802,6 +272985,49 @@ mod tests {
         });
     }
 
+    /// A list is searched from its start for every row, so filtering n rows by
+    /// n values that way takes n * n comparisons (bd-inlst).
+    #[test]
+    fn test_rewrite_in_subqueries_select_keeps_a_lone_in_filter_over_one_source() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE allowed(v)").await.unwrap();
+            conn.execute("CREATE TABLE src(a)").await.unwrap();
+            for (sql, kept) in [
+                (
+                    "SELECT a FROM (SELECT a FROM src) WHERE a IN (SELECT v FROM allowed)",
+                    true,
+                ),
+                ("SELECT a FROM src WHERE NOT a IN allowed", true),
+                (
+                    "SELECT a FROM src WHERE a IN (SELECT v FROM allowed) IS TRUE",
+                    true,
+                ),
+                // A join filters its first source by the list.
+                (
+                    "SELECT a FROM src JOIN allowed WHERE a IN (SELECT v FROM allowed)",
+                    false,
+                ),
+            ] {
+                let Statement::Select(select) = super::parse_single_statement(sql).unwrap() else {
+                    panic!("expected SELECT statement");
+                };
+                let rewritten = conn
+                    .rewrite_in_subqueries_select(&select, None)
+                    .await
+                    .unwrap();
+                let fsqlite_ast::SelectCore::Select {
+                    where_clause: Some(filter),
+                    ..
+                } = &rewritten.body.select
+                else {
+                    panic!("expected a WHERE clause");
+                };
+                assert_eq!(filter.contains_subquery(), kept, "{sql}");
+            }
+        });
+    }
+
     #[test]
     fn test_rewrite_in_subqueries_select_rewrites_group_by_in_table_name() {
         asupersync::test_utils::run_test(|| async {
@@ -269897,11 +273123,14 @@ mod tests {
             conn.execute("INSERT INTO allowed VALUES (2);")
                 .await
                 .unwrap();
+            conn.execute("CREATE TABLE one (b INTEGER);").await.unwrap();
 
+            // A lone IN over one source stays a set (bd-inlst); a join's filter
+            // is evaluated into a list.
             let statement = super::parse_single_statement(
                 "UPDATE dst \
              SET a = s.a \
-             FROM (SELECT a FROM src WHERE a IN (SELECT a FROM allowed)) AS s \
+             FROM (SELECT a FROM src JOIN one WHERE a IN (SELECT a FROM allowed)) AS s \
              WHERE dst.a = s.a;",
             )
             .unwrap();
@@ -293637,7 +296866,6 @@ mod autocommit_txn_tests {
         let cell = TxnRestorableCell::new(vec![1_u8]);
         assert_eq!(cell.version(), 0);
         drop(cell.borrow());
-        drop(cell.try_borrow());
         assert_eq!(cell.version(), 0, "reads leave the version alone");
         cell.borrow_mut().push(2);
         assert_eq!(cell.version(), 1);
@@ -297602,8 +300830,8 @@ SELECT x FROM t;
                 .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
                 .expect("docs should still be an FTS5 table");
             assert!(
-                !fts5.is_lazy_on_disk(),
-                "full scans should promote because they need the materialized row set"
+                fts5.is_lazy_on_disk(),
+                "a full scan reads %_content row by row without loading the index"
             );
         });
     }
@@ -297803,8 +301031,8 @@ SELECT x FROM t;
                 .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
                 .expect("docs should be an FTS5 table");
             assert!(
-                !fts5.is_lazy_on_disk(),
-                "full scan should promote because it needs materialized rows"
+                fts5.is_lazy_on_disk(),
+                "a full scan reads %_content row by row without loading the index"
             );
         });
     }

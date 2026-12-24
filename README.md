@@ -2953,7 +2953,10 @@ Execution model:
     Each body statement is dispatched independently through the normal
     trigger/FK/constraint/transaction pipeline.
     Pure-trigger admission currently stops at depth 8. Trigger and FK-action
-    programs also share an aggregate admission ceiling of 50. That aggregate
+    programs also share an aggregate admission ceiling of 1000, as in SQLite.
+    A cascading delete through tables without DELETE triggers runs as a loop and
+    reaches it on any stack; a program that nests on the native stack is refused
+    earlier when the measured headroom runs out. That aggregate
     budget is preserved across attached-schema delegation: statements executed
     on an attached child connection inherit the delegating connection's active
     recursive-program depth, and ATTACH/DETACH are rejected while any
