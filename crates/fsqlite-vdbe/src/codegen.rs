@@ -24862,7 +24862,6 @@ fn emit_aggregate_accumulate_body(
     emit_aggregate_accumulate_body_with_ctx(b, &scan_ctx, agg_columns, accum_base, bare_capture);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_aggregate_accumulate_body_with_ctx(
     b: &mut ProgramBuilder,
     scan_ctx: &ScanCtx<'_>,
@@ -24870,7 +24869,38 @@ fn emit_aggregate_accumulate_body_with_ctx(
     accum_base: i32,
     bare_capture: BareRowCapture,
 ) {
-    let first_row_flag = bare_capture.first_row_flag;
+    emit_aggregate_accumulate_row(
+        b,
+        scan_ctx,
+        None,
+        agg_columns,
+        accum_base,
+        Some(bare_capture),
+    );
+}
+
+/// Step each aggregate with the row `scan_ctx` reads, and capture the bare
+/// columns beside them. A correlated subquery's aggregates also read the row
+/// of the enclosing query, `outer_ctx`, in their arguments and FILTER
+/// (bd-dml-agg-subq-se0lb). `bare_capture` is `None` only when no column is
+/// bare.
+#[allow(clippy::too_many_lines)]
+fn emit_aggregate_accumulate_row(
+    b: &mut ProgramBuilder,
+    scan_ctx: &ScanCtx<'_>,
+    outer_ctx: Option<&ScanCtx<'_>>,
+    agg_columns: &[AggColumn],
+    accum_base: i32,
+    bare_capture: Option<BareRowCapture>,
+) {
+    let emit_value = |b: &mut ProgramBuilder, expr: &Expr, reg: i32| {
+        if outer_ctx.is_some() {
+            emit_expr_with_fallback(b, expr, reg, scan_ctx, outer_ctx);
+        } else {
+            emit_expr(b, expr, reg, Some(scan_ctx));
+        }
+    };
+    let minmax_skip_reg = bare_capture.and_then(|capture| capture.minmax_skip_reg);
     let cursor = scan_ctx.cursor;
     let table = scan_ctx.table;
     let table_alias = scan_ctx.table_alias;
@@ -24890,15 +24920,22 @@ fn emit_aggregate_accumulate_body_with_ctx(
             // exactly once and still have a value for an empty input group.
             // Under min()/max() tracking every bare column loads after the
             // AggSteps, once their skip register is known.
-            if !expr_references_scan(bare, table, table_alias)
-                || bare_capture.minmax_skip_reg.is_some()
-            {
+            let Some(capture) = bare_capture.filter(|_| {
+                minmax_skip_reg.is_none() && expr_references_scan(bare, table, table_alias)
+            }) else {
                 continue;
-            }
+            };
             // GH #226: capture the first scanned row's value; skip on later rows.
             let skip_bare = b.emit_label();
-            b.emit_jump_to_label(Opcode::If, first_row_flag, 0, skip_bare, P4::None, 0);
-            emit_expr(b, bare, accum_reg, Some(scan_ctx));
+            b.emit_jump_to_label(
+                Opcode::If,
+                capture.first_row_flag,
+                0,
+                skip_bare,
+                P4::None,
+                0,
+            );
+            emit_value(b, bare, accum_reg);
             b.resolve_label(skip_bare);
             continue;
         }
@@ -24907,16 +24944,28 @@ fn emit_aggregate_accumulate_body_with_ctx(
         let filter_skip_label = if let Some(ref filter_expr) = agg.filter {
             // bd-6hoc8: SQLite's "magnet" copy: a row this FILTER rejects
             // loads the bare columns only when it is the first row.
-            if bare_capture.minmax_filtered_magnet
-                && let Some(skip_reg) = bare_capture.minmax_skip_reg
+            if let Some(capture) = bare_capture
+                && capture.minmax_filtered_magnet
+                && let Some(skip_reg) = minmax_skip_reg
                 && agg_column_is_minmax(agg)
             {
-                b.emit_op(Opcode::Copy, first_row_flag, skip_reg, 0, P4::None, 0);
+                b.emit_op(
+                    Opcode::Copy,
+                    capture.first_row_flag,
+                    skip_reg,
+                    0,
+                    P4::None,
+                    0,
+                );
             }
             let skip_lbl = b.emit_label();
             // A NULL FILTER skips the AggStep, and an operand the jump does
             // not reach never runs: sqlite3ExprIfFalse(filter, JUMPIFNULL).
-            emit_cond_jump(b, filter_expr, false, true, skip_lbl, Some(scan_ctx));
+            if outer_ctx.is_some() {
+                emit_truth_condition_with_fallback(b, filter_expr, skip_lbl, scan_ctx, outer_ctx);
+            } else {
+                emit_cond_jump(b, filter_expr, false, true, skip_lbl, Some(scan_ctx));
+            }
             Some(skip_lbl)
         } else {
             None
@@ -24949,7 +24998,7 @@ fn emit_aggregate_accumulate_body_with_ctx(
                     b.emit_op(Opcode::Rowid, cursor, arg_base, 0, P4::None, 0);
                 }
             } else if let Some(ref expr) = agg.arg_expr {
-                emit_expr(b, expr, arg_base, Some(scan_ctx));
+                emit_value(b, expr, arg_base);
             } else {
                 let col_idx = agg.arg_col_index.unwrap_or(0);
                 if let Some(reg_row) = scan_ctx.register_base {
@@ -24991,13 +25040,13 @@ fn emit_aggregate_accumulate_body_with_ctx(
             if !agg.extra_args.is_empty() {
                 for (j, extra_expr) in agg.extra_args.iter().enumerate() {
                     let extra_reg = arg_base + 1 + j as i32;
-                    emit_expr(b, extra_expr, extra_reg, Some(scan_ctx));
+                    emit_value(b, extra_expr, extra_reg);
                 }
             }
 
             // bd-6hoc8: SQLite's OP_CollSeq before a min()/max() step names
             // the register that step sets when this row is not its extremum.
-            if let Some(skip_reg) = bare_capture.minmax_skip_reg
+            if let Some(skip_reg) = minmax_skip_reg
                 && agg_column_is_minmax(agg)
             {
                 b.emit_op(Opcode::CollSeq, skip_reg, 0, 0, P4::None, 0);
@@ -25020,7 +25069,7 @@ fn emit_aggregate_accumulate_body_with_ctx(
     }
     // bd-6hoc8: load the bare columns from every row the min()/max() steps
     // did not skip, so they end on the extremum row.
-    if let Some(skip_reg) = bare_capture.minmax_skip_reg {
+    if let Some(skip_reg) = minmax_skip_reg {
         let skip_bare = b.emit_label();
         b.emit_jump_to_label(Opcode::If, skip_reg, 0, skip_bare, P4::None, 0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -25028,14 +25077,16 @@ fn emit_aggregate_accumulate_body_with_ctx(
             if let Some(bare) = agg.bare_expr.as_deref()
                 && expr_references_scan(bare, table, table_alias)
             {
-                emit_expr(b, bare, accum_base + i as i32, Some(scan_ctx));
+                emit_value(b, bare, accum_base + i as i32);
             }
         }
         b.resolve_label(skip_bare);
     }
     // GH #226: after the first scanned row's bare columns are captured, mark the
     // flag so subsequent rows skip the bare-column store (idempotent each row).
-    b.emit_op(Opcode::Integer, 1, first_row_flag, 0, P4::None, 0);
+    if let Some(capture) = bare_capture {
+        b.emit_op(Opcode::Integer, 1, capture.first_row_flag, 0, P4::None, 0);
+    }
 }
 
 /// Populate a row register image from an open secondary index cursor and rowid.
@@ -33259,6 +33310,7 @@ fn codegen_select_aggregate(
                         &agg_columns,
                         &agg.multi_agg_indices,
                         &row,
+                        None,
                     );
                 }
             }
@@ -33679,7 +33731,16 @@ fn emit_agg_wrapper(
         result_reg,
         cursor,
         Some(schema),
+        None,
     );
+}
+
+/// Whether `expr` reads a column of the enclosing row `outer` that `inner`
+/// does not hold.
+fn expr_reads_outer_row(expr: &Expr, inner: &ScanCtx<'_>, outer: &ScanCtx<'_>) -> bool {
+    matches!(expr, Expr::Column(column, _)
+        if !column_ref_resolves_in_ctx(column, inner) && column_ref_resolves_in_ctx(column, outer))
+        || expr.any_operand(|operand| expr_reads_outer_row(operand, inner, outer))
 }
 
 /// Evaluate an expression over finished aggregates, whose values it reads as
@@ -33687,7 +33748,10 @@ fn emit_agg_wrapper(
 ///
 /// `schema` lets the expression hold a subquery over tables
 /// (`count(*) IN (SELECT ...)`), which scans on cursors numbered from
-/// `cursor`, that of the aggregate's own scan.
+/// `cursor`, that of the aggregate's own scan. In a correlated subquery the
+/// expression may also read `outer_ctx`, the enclosing query's row
+/// (`(SELECT count(*) + c.x FROM o WHERE o.cid = c.id)`).
+#[allow(clippy::too_many_arguments)]
 fn emit_agg_placeholder_expr(
     b: &mut ProgramBuilder,
     expr: &Expr,
@@ -33696,6 +33760,7 @@ fn emit_agg_placeholder_expr(
     values: i32,
     cursor: i32,
     schema: Option<&[TableSchema]>,
+    outer_ctx: Option<&ScanCtx<'_>>,
 ) {
     let placeholders = TableSchema {
         name: String::new(),
@@ -33719,34 +33784,47 @@ fn emit_agg_placeholder_expr(
         secondaries: &[],
     };
     let temp = b.alloc_temp();
-    emit_expr(b, expr, temp, Some(&scan));
+    if let Some(outer) = outer_ctx.filter(|outer| expr_reads_outer_row(expr, &scan, outer)) {
+        emit_expr_with_fallback(b, expr, temp, &scan, Some(outer));
+    } else {
+        emit_expr(b, expr, temp, Some(&scan));
+    }
     b.emit_op(Opcode::Copy, temp, result_reg, 0, P4::None, 0);
     b.free_temp(temp);
 }
 
-/// Emit bytecode for a multi-aggregate wrapper expression.
-///
-/// Evaluate a simple aggregate wrapper expression (e.g. `COUNT(*) - 1`).
+/// Evaluate a subquery's wrapper over one aggregate (e.g. `COUNT(*) - 1`).
 ///
 /// The wrapper uses a single placeholder column that maps to the finalized
-/// aggregate value in `accum_reg`. `row` is the aggregate's own scan.
+/// aggregate value in `accum_reg`. `row` is the aggregate's own scan, and
+/// `outer_ctx` the row of the enclosing query.
 fn emit_simple_agg_wrapper(
     b: &mut ProgramBuilder,
     wrapper: &Expr,
     result_reg: i32,
     accum_reg: i32,
     row: &ScanCtx<'_>,
+    outer_ctx: &ScanCtx<'_>,
 ) {
     let columns = vec![finished_aggregate_column(0, None, None)];
     emit_agg_placeholder_expr(
-        b, wrapper, result_reg, columns, accum_reg, row.cursor, row.schema,
+        b,
+        wrapper,
+        result_reg,
+        columns,
+        accum_reg,
+        row.cursor,
+        row.schema,
+        Some(outer_ctx),
     );
 }
 
 /// Handles patterns like `MAX(x) - MIN(x)` where the wrapper contains
 /// numbered placeholder columns ([`finished_aggregate_name`]) that map to
 /// accumulator registers at `accum_base + multi_agg_indices[N]`. `row` is the
-/// aggregates' own scan.
+/// aggregates' own scan, and `outer_ctx` the row of the enclosing query when
+/// the aggregates are a subquery's.
+#[allow(clippy::too_many_arguments)]
 fn emit_multi_agg_wrapper(
     b: &mut ProgramBuilder,
     wrapper: &Expr,
@@ -33755,6 +33833,7 @@ fn emit_multi_agg_wrapper(
     agg_columns: &[AggColumn],
     multi_agg_indices: &[usize],
     row: &ScanCtx<'_>,
+    outer_ctx: Option<&ScanCtx<'_>>,
 ) {
     // Copy accumulators into a contiguous register block so the fake scan
     // context can address them via register_base + column_index.
@@ -33775,7 +33854,7 @@ fn emit_multi_agg_wrapper(
         })
         .collect();
     emit_agg_placeholder_expr(
-        b, wrapper, result_reg, columns, fake_base, row.cursor, row.schema,
+        b, wrapper, result_reg, columns, fake_base, row.cursor, row.schema, outer_ctx,
     );
 }
 
@@ -60065,38 +60144,32 @@ fn emit_scalar_aggregate_subquery(
         return;
     }
 
-    let accum_reg = b.alloc_temp();
-    b.emit_op(Opcode::Null, 0, accum_reg, 0, P4::None, 0);
-
-    // Separate the accumulated values, aggregates and the row values beside
-    // them, from the output entry (which may have a wrapper_expr for complex
-    // expressions like COUNT(*) - 1).
-    let real_aggs: Vec<&AggColumn> = agg_cols
+    // One accumulator per aggregate and per row value beside them, set to NULL
+    // before the scan. The result is the last entry; when that is an
+    // expression over several of the others (`max(d) - min(d)`), it has no
+    // accumulator of its own.
+    let accumulators = agg_cols
         .iter()
-        .filter(|a| !a.name.is_empty() || a.multi_agg_indices.is_empty())
-        .collect();
-    let output_entry = agg_cols.last();
-
-    // Allocate one accumulator per real aggregate and initialize them to NULL
-    // BEFORE scanning rows (initializing inside the per-row callback wiped the
-    // accumulator on every row, retaining only the last row's value).
+        .filter(|agg| !agg.name.is_empty() || agg.multi_agg_indices.is_empty())
+        .count();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let accum_base = if real_aggs.len() > 1 {
-        b.alloc_regs(real_aggs.len() as i32)
-    } else {
-        accum_reg
-    };
-    for i in 0..real_aggs.len() {
-        #[allow(clippy::cast_possible_wrap)]
-        b.emit_op(Opcode::Null, 0, accum_base + i as i32, 0, P4::None, 0);
+    let accum_base = b.alloc_regs(accumulators as i32);
+    for (_, accum_reg) in (0..accumulators).zip(accum_base..) {
+        b.emit_op(Opcode::Null, 0, accum_reg, 0, P4::None, 0);
     }
-    // Row values beside the aggregates come from the first row.
-    let first_row_flag = real_aggs
+    // The row values come from the row a min()/max() picks, else the first.
+    let minmax_tracking =
+        aggregate_bare_columns_minmax_tracking(&agg_cols, sub_ctx.table, sub_ctx.table_alias);
+    let bare_capture = agg_cols
         .iter()
         .any(|agg| agg.bare_expr.is_some())
-        .then(|| b.alloc_reg());
-    if let Some(flag) = first_row_flag {
-        b.emit_op(Opcode::Integer, 0, flag, 0, P4::None, 0);
+        .then(|| BareRowCapture {
+            first_row_flag: b.alloc_reg(),
+            minmax_skip_reg: minmax_tracking.map(|_| b.alloc_reg()),
+            minmax_filtered_magnet: minmax_tracking == Some(true),
+        });
+    if let Some(capture) = bare_capture {
+        b.emit_op(Opcode::Integer, 0, capture.first_row_flag, 0, P4::None, 0);
     }
 
     let finalize_label = b.emit_label();
@@ -60108,75 +60181,27 @@ fn emit_scalar_aggregate_subquery(
         false,
         finalize_label,
         &mut |b, _next| {
-            // AggStep for each real aggregate in the loop body.
-            for (i, agg) in real_aggs.iter().enumerate() {
-                if let (Some(bare), Some(flag)) = (agg.bare_expr.as_deref(), first_row_flag) {
-                    let skip_bare = b.emit_label();
-                    b.emit_jump_to_label(Opcode::If, flag, 0, skip_bare, P4::None, 0);
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                    let accum_reg = accum_base + i as i32;
-                    emit_expr_with_fallback(b, bare, accum_reg, sub_ctx, Some(outer_ctx));
-                    b.resolve_label(skip_bare);
-                    continue;
-                }
-                let total_args = agg.num_args.max(1);
-                let arg_base = b.alloc_regs(total_args);
-                if agg.num_args > 0 {
-                    if agg.arg_is_rowid {
-                        b.emit_op(Opcode::Rowid, sub_ctx.cursor, arg_base, 0, P4::None, 0);
-                    } else if let Some(expr) = &agg.arg_expr {
-                        emit_expr_with_fallback(b, expr, arg_base, sub_ctx, Some(outer_ctx));
-                    } else if let Some(col_idx) = agg.arg_col_index {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                        b.emit_op(
-                            Opcode::Column,
-                            sub_ctx.cursor,
-                            col_idx as i32,
-                            arg_base,
-                            P4::None,
-                            0,
-                        );
-                    }
-                    for (j, extra_expr) in agg.extra_args.iter().enumerate() {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                        let extra_reg = arg_base + 1 + j as i32;
-                        emit_expr_with_fallback(b, extra_expr, extra_reg, sub_ctx, Some(outer_ctx));
-                    }
-                }
-
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                {
-                    let num_args = agg.num_args as u16;
-                    let distinct_flag = i32::from(agg.distinct);
-                    b.emit_op(
-                        Opcode::AggStep,
-                        distinct_flag,
-                        arg_base,
-                        accum_base + i as i32,
-                        agg_func_p4(&agg.name, agg.collation.as_ref()),
-                        num_args,
-                    );
-                }
-            }
-            if let Some(flag) = first_row_flag {
-                b.emit_op(Opcode::Integer, 1, flag, 0, P4::None, 0);
-            }
+            emit_aggregate_accumulate_row(
+                b,
+                sub_ctx,
+                Some(outer_ctx),
+                &agg_cols,
+                accum_base,
+                bare_capture,
+            );
         },
     );
 
     // Finalize all accumulators.
     b.resolve_label(finalize_label);
-    for (i, agg) in real_aggs.iter().enumerate() {
-        if let (Some(bare), Some(flag)) = (agg.bare_expr.as_deref(), first_row_flag) {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let accum_reg = accum_base + i as i32;
-            emit_bare_value_of_empty_group(b, bare, accum_reg, flag, sub_ctx);
+    for (agg, accum_reg) in agg_cols.iter().take(accumulators).zip(accum_base..) {
+        if let (Some(bare), Some(capture)) = (agg.bare_expr.as_deref(), bare_capture) {
+            emit_bare_value_of_empty_group(b, bare, accum_reg, capture.first_row_flag, sub_ctx);
             continue;
         }
-        #[allow(clippy::cast_possible_wrap)]
         b.emit_op(
             Opcode::AggFinal,
-            accum_base + i as i32,
+            accum_reg,
             agg.num_args,
             0,
             P4::FuncName(agg.name.clone()),
@@ -60184,35 +60209,26 @@ fn emit_scalar_aggregate_subquery(
         );
     }
 
-    // Evaluate wrapper expression or copy the single result.
-    if let Some(entry) = output_entry {
-        if let Some(ref wrapper) = entry.wrapper_expr {
-            if entry.multi_agg_indices.is_empty() {
-                // Simple wrapper (e.g. COUNT(*) - 1): evaluate the wrapper
-                // expression with its placeholder mapped to accum_reg.
-                emit_simple_agg_wrapper(b, wrapper, reg, accum_reg, sub_ctx);
-            } else {
-                emit_multi_agg_wrapper(
-                    b,
-                    wrapper,
-                    reg,
-                    accum_base,
-                    &agg_cols,
-                    &entry.multi_agg_indices,
-                    sub_ctx,
-                );
-            }
-        } else {
+    // Evaluate the expression around the aggregates, or copy the lone result.
+    let result = agg_cols.last();
+    match result.and_then(|entry| Some((entry, entry.wrapper_expr.as_deref()?))) {
+        Some((entry, wrapper)) if entry.multi_agg_indices.is_empty() => {
+            emit_simple_agg_wrapper(b, wrapper, reg, accum_base, sub_ctx, outer_ctx);
+        }
+        Some((entry, wrapper)) => emit_multi_agg_wrapper(
+            b,
+            wrapper,
+            reg,
+            accum_base,
+            &agg_cols,
+            &entry.multi_agg_indices,
+            sub_ctx,
+            Some(outer_ctx),
+        ),
+        None => {
             b.emit_op(Opcode::Copy, accum_base, reg, 0, P4::None, 0);
         }
-    } else {
-        b.emit_op(Opcode::Copy, accum_base, reg, 0, P4::None, 0);
     }
-
-    if real_aggs.len() > 1 {
-        // Free the extra accumulators (accum_reg was already allocated).
-    }
-    b.free_temp(accum_reg);
 }
 
 /// Evaluate an expression with fallback context for correlated subqueries.

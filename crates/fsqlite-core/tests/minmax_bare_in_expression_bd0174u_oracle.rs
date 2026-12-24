@@ -256,3 +256,68 @@ fn minmax_multi_aggregate_no_bare_bd0174u() {
         assert_agree(&f, &r, "SELECT max(price) || '/' || count(*) FROM t").await;
     });
 }
+
+/// An aggregate under LIKE, GLOB, `->` or `->>` is computed over the group.
+/// The grouped evaluator read those operators' operands from its bare row,
+/// where `max(name)` is that row's name and a JSON aggregate is NULL.
+#[test]
+fn aggregates_under_pattern_operators_and_json_access() {
+    const SOURCES: &[&str] = &[
+        "t",
+        "t JOIN k ON t.g = k.g",
+        "t WHERE price > 1000",
+        "t JOIN k ON t.g = k.g WHERE price > 1000",
+    ];
+    const EXPRS: &[&str] = &[
+        "max(name) LIKE 'P%'",
+        "max(name) NOT LIKE 'P%'",
+        "min(name) GLOB 'P*'",
+        "'pear' LIKE max(name)",
+        "max(name) LIKE 'p!%' ESCAPE '!'",
+        "max(name) LIKE '%' || min(name)",
+        "count(*) LIKE '5'",
+        "NOT max(name) LIKE 'p%'",
+        "(max(name) LIKE 'p%') || name",
+        "max(name LIKE 'p%')",
+        "CASE WHEN max(name) LIKE 'p%' THEN name ELSE 'no' END",
+        "json_group_array(price) ->> 0",
+        "json_group_array(price) -> '$[1]'",
+        "'[7,8,9,10]' ->> (count(*) - 5)",
+        "typeof(json_group_array(price) -> 0)",
+        "json_array(max(price)) ->> 0 || name",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.db");
+        for path in [":memory:", file.to_str().unwrap()] {
+            let f = Connection::open(path).await.unwrap();
+            let r = rusqlite::Connection::open_in_memory().unwrap();
+            seed(
+                &f,
+                &r,
+                &[
+                    "CREATE TABLE t(name TEXT, price INTEGER, g INTEGER)",
+                    "INSERT INTO t VALUES ('apple',30,1),('pear',10,1),('kiwi',50,2),\
+                     (NULL,20,2),('Plum',NULL,3)",
+                    "CREATE TABLE k(g INTEGER)",
+                    "INSERT INTO k VALUES (1),(2),(3)",
+                ],
+            )
+            .await;
+            for source in SOURCES {
+                for expr in EXPRS {
+                    for sql in [
+                        format!("SELECT {expr} FROM {source}"),
+                        format!("SELECT {expr}, min(price) || name FROM {source}"),
+                        format!("SELECT t.g, {expr} FROM {source} GROUP BY t.g ORDER BY t.g"),
+                        format!("SELECT t.g FROM {source} GROUP BY t.g HAVING {expr} ORDER BY t.g"),
+                        format!("SELECT t.g FROM {source} GROUP BY t.g ORDER BY {expr}, t.g"),
+                    ] {
+                        assert_agree(&f, &r, &sql).await;
+                    }
+                }
+            }
+            f.close().await.unwrap();
+        }
+    });
+}

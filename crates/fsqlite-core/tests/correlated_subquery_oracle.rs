@@ -575,6 +575,37 @@ fn correlated_having_and_nested() {
     });
 }
 
+/// bd-dml-agg-subq-se0lb: an aggregate with an ORDER BY inside a subquery
+/// belongs to the subquery. The enclosing SELECT returns all of its rows, and
+/// is an aggregate query only through its own aggregates.
+#[test]
+fn an_ordered_aggregate_in_a_subquery_keeps_the_outer_rows() {
+    const NAMES: &str = "(SELECT group_concat(id, ',' ORDER BY amt DESC, id) FROM ord \
+                         WHERE ord.cust = cust.id)";
+    asupersync::test_utils::run_test(|| async {
+        for sql in [
+            format!("SELECT id, {NAMES} FROM cust ORDER BY id"),
+            format!("SELECT id FROM cust WHERE {NAMES} IS NOT NULL ORDER BY id"),
+            format!("SELECT id FROM cust WHERE '10,11' IN ({NAMES}, 'x') ORDER BY id"),
+            format!("SELECT id, CASE WHEN id > 1 THEN {NAMES} ELSE name END FROM cust ORDER BY id"),
+            format!("SELECT id FROM cust ORDER BY coalesce({NAMES}, ''), id"),
+            format!("SELECT id, count(*) FROM cust GROUP BY id HAVING {NAMES} <> 'x' ORDER BY id"),
+            format!(
+                "SELECT group_concat(name, '-' ORDER BY id DESC) FROM cust WHERE {NAMES} <> 'x'"
+            ),
+            "SELECT id FROM cust WHERE '10,11,12,13' IN \
+             (SELECT group_concat(id, ',' ORDER BY id) FROM ord) ORDER BY id"
+                .to_owned(),
+            "SELECT id FROM cust WHERE EXISTS \
+             (SELECT group_concat(id ORDER BY id) FROM ord WHERE ord.cust = cust.id) ORDER BY id"
+                .to_owned(),
+        ] {
+            agree(D, &sql, "ordered aggregate in a subquery").await;
+            agree_file_backed(D, &sql, "ordered aggregate in a subquery, in a file").await;
+        }
+    });
+}
+
 /// bd-scbik: each input row supplies the outer references in its GROUP BY
 /// keys, including keys reached through result aliases and JOIN ... USING.
 #[test]

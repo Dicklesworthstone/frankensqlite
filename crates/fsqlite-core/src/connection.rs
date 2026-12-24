@@ -112972,6 +112972,14 @@ impl Connection {
         if aggregates != 0 && aggregates != columns.len() {
             return None;
         }
+        // The last min()/max() of all the result columns picks the row their
+        // bare columns read, and a projection keeps only its own.
+        if self
+            .select_uses_builtin_minmax_bare_tracking(subquery)
+            .is_some()
+        {
+            return None;
+        }
         let projections = columns
             .iter()
             .map(|column| {
@@ -158679,91 +158687,31 @@ fn select_core_has_ordered_aggregate(core: &SelectCore) -> bool {
     }
 }
 
+/// A subquery's aggregates are its own, so the walk leaves subqueries out: an
+/// ordered aggregate inside one does not make the enclosing SELECT an
+/// aggregate query (bd-dml-agg-subq-se0lb).
 fn expr_has_ordered_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::BinaryOp { left, right, .. } => {
-            expr_has_ordered_aggregate(left) || expr_has_ordered_aggregate(right)
-        }
-        Expr::UnaryOp { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. } => expr_has_ordered_aggregate(inner),
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => {
-            expr_has_ordered_aggregate(inner)
-                || expr_has_ordered_aggregate(low)
-                || expr_has_ordered_aggregate(high)
-        }
+        // `x IN ()` is false without evaluating `x`.
         Expr::In {
-            expr: inner, set, ..
-        } => {
-            if matches!(set, InSet::List(values) if values.is_empty()) {
-                return false;
-            }
-            expr_has_ordered_aggregate(inner)
-                || match set {
-                    InSet::List(exprs) => exprs.iter().any(expr_has_ordered_aggregate),
-                    InSet::Subquery(select) => has_ordered_aggregate(select),
-                    InSet::Table(_) => false,
-                }
-        }
-        Expr::Like {
-            expr: inner,
-            pattern,
-            escape,
+            set: InSet::List(values),
             ..
-        } => {
-            expr_has_ordered_aggregate(inner)
-                || expr_has_ordered_aggregate(pattern)
-                || escape.as_deref().is_some_and(expr_has_ordered_aggregate)
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_has_ordered_aggregate)
-                || whens.iter().any(|(when_expr, then_expr)| {
-                    expr_has_ordered_aggregate(when_expr) || expr_has_ordered_aggregate(then_expr)
-                })
-                || else_expr.as_deref().is_some_and(expr_has_ordered_aggregate)
-        }
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            has_ordered_aggregate(subquery)
-        }
+        } if values.is_empty() => false,
         Expr::FunctionCall {
             name,
-            args,
             order_by,
-            filter,
-            over,
+            over: None,
             ..
-        } => {
-            (!order_by.is_empty() && is_agg_fn(name) && over.is_none())
-                || match args {
-                    FunctionArgs::List(exprs) => exprs.iter().any(expr_has_ordered_aggregate),
-                    FunctionArgs::Star => false,
-                }
-                || order_by
-                    .iter()
-                    .any(|term| expr_has_ordered_aggregate(&term.expr))
-                || filter.as_deref().is_some_and(expr_has_ordered_aggregate)
-        }
-        Expr::JsonAccess {
-            expr: inner, path, ..
-        } => expr_has_ordered_aggregate(inner) || expr_has_ordered_aggregate(path),
-        Expr::RowValue(values, _) => values.iter().any(expr_has_ordered_aggregate),
-        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_ordered_aggregate),
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => false,
+        } if !order_by.is_empty() && is_agg_fn(name) => true,
+        _ => expr.any_operand(expr_has_ordered_aggregate),
     }
+}
+
+/// Whether `expr` holds a call with an ORDER BY in its argument list, outside
+/// its subqueries.
+fn expr_has_call_with_order_by(expr: &Expr) -> bool {
+    matches!(expr, Expr::FunctionCall { order_by, .. } if !order_by.is_empty())
+        || expr.any_operand(expr_has_call_with_order_by)
 }
 
 /// Recursively check whether an expression contains an aggregate function call.
@@ -173129,8 +173077,7 @@ fn select_has_unsupported_correlated_scalar_subquery(
 
 /// bd-jf4s4: whether a correlated EXISTS in `select` is a shape
 /// `emit_exists_subquery` would compile wrong: one its one-table scan does
-/// not answer, or one whose scan holds a subquery reading past the scanned
-/// table (bd-6taya).
+/// not answer, or one whose scan cannot read what it holds (bd-6taya).
 fn select_has_unsupported_correlated_exists_subquery(
     select: &SelectStatement,
     conn: &Connection,
@@ -173140,7 +173087,7 @@ fn select_has_unsupported_correlated_exists_subquery(
             subquery,
             SubqueryExprRef::Exists(inner)
                 if (!exists_subquery_answered_by_table_scan(inner, conn)
-                    || scan_holds_subquery_reading_past_its_table(inner, conn))
+                    || table_scan_misreads_an_operand(inner, conn))
                     && is_correlated_subquery_in_connection(inner, conn)
         )
     })
@@ -175567,6 +175514,12 @@ fn exists_subquery_answered_by_table_scan(sub: &SelectStatement, conn: &Connecti
 /// applies LIMIT/OFFSET. It ignores joins, compounds, CTEs, GROUP BY and
 /// HAVING, reads any other source as NULL, and without that sort ignores
 /// LIMIT/OFFSET. With no FROM it returns the expression and ignores a WHERE.
+/// It steps an aggregate in scan order, so it ignores an ORDER BY inside the
+/// call, and it does not see the aggregates of the subquery's own ORDER BY,
+/// which can pick the row a bare column is read from. It has no window
+/// functions, and the bare columns beside a `min(DISTINCT x)` or
+/// `max(DISTINCT x)` would come from its first row, not the extremum's
+/// (bd-dml-agg-subq-se0lb).
 fn scalar_subquery_answered_by_table_scan(sub: &SelectStatement, conn: &Connection) -> bool {
     let SelectCore::Select {
         columns,
@@ -175594,11 +175547,23 @@ fn scalar_subquery_answered_by_table_scan(sub: &SelectStatement, conn: &Connecti
                     matches!(offset, Expr::Literal(Literal::Integer(value), _) if *value <= 0)
                 }))
     });
+    let aggregate_order_is_ignored = columns.iter().any(|column| {
+        matches!(column, ResultColumn::Expr { expr, .. } if expr_has_call_with_order_by(expr))
+    }) || sub
+        .order_by
+        .iter()
+        .any(|term| conn.expr_contains_aggregate_with_registry(&term.expr));
+    let extremum_row_is_ignored = conn
+        .select_uses_builtin_minmax_bare_tracking(sub)
+        .is_some_and(|(_, _, _, distinct)| distinct);
     sub.with.is_none()
         && sub.body.compounds.is_empty()
         && group_by.is_empty()
         && source_is_scanned
         && limit_is_applied
+        && !aggregate_order_is_ignored
+        && !extremum_row_is_ignored
+        && !has_window_functions(sub)
 }
 
 /// Whether `from` is one main-schema base table with no join, the only
@@ -175621,9 +175586,9 @@ fn from_is_one_base_table(from: &FromClause, conn: &Connection) -> bool {
 
 /// bd-h7hox: whether `expr`, part of an UPDATE or DELETE, holds a correlated
 /// subquery the DML codegen compiles wrong: an EXISTS or scalar subquery its
-/// one-table scan does not answer, one whose scan holds a subquery reading
-/// past the scanned table (bd-6taya), or an IN subquery (its probe cannot
-/// read the row being changed). Nested subqueries count.
+/// one-table scan does not answer, one whose scan cannot read what it holds
+/// (bd-6taya), or an IN subquery (its probe cannot read the row being
+/// changed). Nested subqueries count.
 fn dml_expr_has_uncompiled_correlated_subquery(expr: &Expr, conn: &Connection) -> bool {
     expr_contains_subquery_matching_deep(expr, conn, &|subquery, conn| {
         let (inner, answered) = match subquery {
@@ -175636,7 +175601,7 @@ fn dml_expr_has_uncompiled_correlated_subquery(expr: &Expr, conn: &Connection) -
             SubqueryExprRef::In(inner) => (inner, false),
         };
         if answered {
-            scan_holds_subquery_reading_past_its_table(inner, conn)
+            table_scan_misreads_an_operand(inner, conn)
         } else {
             is_correlated_subquery_in_connection(inner, conn)
         }
@@ -175644,15 +175609,27 @@ fn dml_expr_has_uncompiled_correlated_subquery(expr: &Expr, conn: &Connection) -
 }
 
 /// bd-6taya: whether `sub`, a subquery the compiled one-table scan answers,
-/// holds a subquery in its result columns, WHERE, ORDER BY or LIMIT that
-/// reads a table other than its own sources and the scanned one. The codegen
-/// compiles such a nested subquery with the scan's row as its only outer row
-/// (`emit_expr_with_fallback` hands it the scan's context alone), so a column
-/// of the row being changed, or of any table further out, reads as NULL.
-/// Each nested subquery is probed with the scanned table added to its FROM.
-/// The probe sees every level below it; a deeper scan's own nested
-/// subqueries are checked when the walk reaches that scan.
-fn scan_holds_subquery_reading_past_its_table(sub: &SelectStatement, conn: &Connection) -> bool {
+/// holds a part in its result columns, WHERE, ORDER BY or LIMIT that the scan
+/// reads wrong. `emit_expr_with_fallback` compiles such a part with the scan's
+/// row as its only outer row, so a column of the row being changed, or of any
+/// table further out, reads as NULL there:
+///
+/// - a nested subquery that reads a table other than its own sources and the
+///   scanned one. Each is probed with the scanned table added to its FROM.
+///   The probe sees every level below it; a deeper scan's own nested
+///   subqueries are checked when the walk reaches that scan.
+/// - an IN over a subquery or a table whose left side reads past the scanned
+///   table (bd-dml-agg-subq-se0lb).
+///
+/// The scan compares no row value in an IN, wherever its columns come from.
+fn table_scan_misreads_an_operand(sub: &SelectStatement, conn: &Connection) -> bool {
+    fn holds_misread_in(expr: &Expr, reads_past: &dyn Fn(&Expr) -> bool) -> bool {
+        matches!(expr, Expr::In { expr: operand, set, .. }
+            if matches!(operand.as_ref(), Expr::RowValue(..))
+                || (!matches!(set, InSet::List(_)) && reads_past(operand)))
+            || expr.any_operand(|child| holds_misread_in(child, reads_past))
+    }
+
     let SelectCore::Select {
         columns,
         from: Some(scanned),
@@ -175661,6 +175638,24 @@ fn scan_holds_subquery_reading_past_its_table(sub: &SelectStatement, conn: &Conn
     } = &sub.body.select
     else {
         return false;
+    };
+    let operand_reads_past = |operand: &Expr| {
+        let mut probe = sub.clone();
+        probe.order_by.clear();
+        probe.limit = None;
+        if let SelectCore::Select {
+            columns,
+            where_clause,
+            ..
+        } = &mut probe.body.select
+        {
+            *columns = vec![ResultColumn::Expr {
+                expr: operand.clone(),
+                alias: None,
+            }];
+            *where_clause = None;
+        }
+        is_correlated_subquery_in_connection(&probe, conn)
     };
     let mut reads_past = |nested: SubqueryExprRef<'_>| {
         let (SubqueryExprRef::Scalar(nested)
@@ -175688,22 +175683,22 @@ fn scan_holds_subquery_reading_past_its_table(sub: &SelectStatement, conn: &Conn
         }
         is_correlated_subquery_in_connection(&scoped, conn)
     };
-    columns.iter().any(|column| {
-        matches!(column, ResultColumn::Expr { expr, .. }
-            if expr_contains_subquery_match(expr, &mut reads_past))
-    }) || where_clause
-        .as_deref()
-        .is_some_and(|expr| expr_contains_subquery_match(expr, &mut reads_past))
-        || sub
-            .order_by
-            .iter()
-            .any(|term| expr_contains_subquery_match(&term.expr, &mut reads_past))
-        || sub.limit.as_ref().is_some_and(|limit| {
-            expr_contains_subquery_match(&limit.limit, &mut reads_past)
-                || limit
-                    .offset
-                    .as_ref()
-                    .is_some_and(|offset| expr_contains_subquery_match(offset, &mut reads_past))
+    columns
+        .iter()
+        .filter_map(|column| match column {
+            ResultColumn::Expr { expr, .. } => Some(expr),
+            _ => None,
+        })
+        .chain(where_clause.as_deref())
+        .chain(sub.order_by.iter().map(|term| &term.expr))
+        .chain(
+            sub.limit
+                .iter()
+                .flat_map(|limit| std::iter::once(&limit.limit).chain(limit.offset.as_ref())),
+        )
+        .any(|part| {
+            expr_contains_subquery_match(part, &mut reads_past)
+                || holds_misread_in(part, &operand_reads_past)
         })
 }
 

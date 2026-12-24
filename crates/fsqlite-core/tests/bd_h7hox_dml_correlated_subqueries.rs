@@ -72,6 +72,17 @@ INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHE
 INSERT INTO k WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 6) \
   SELECT i, 'k' || i FROM s;\
 CREATE VIEW vt AS SELECT id, g FROM t WHERE n > 1;\
+CREATE TABLE a(id INTEGER PRIMARY KEY, g INTEGER, d INTEGER, s TEXT, e AS (d * 2) VIRTUAL);\
+CREATE INDEX a_g ON a(g);\
+INSERT INTO a(id, g, d, s) VALUES \
+  (1, 0, 5, 'b'), (2, 0, 9, 'a'), (3, 0, 7, 'c'), (4, 0, 9, 'D'), (5, 0, NULL, 'e'), \
+  (6, 1, 3, 'z'), (7, 1, 8, 'Y'), (8, 1, 3, 'x'), (9, 1, 8, 'y'), \
+  (10, 2, 1, 'q'), (11, 2, NULL, NULL), (12, 3, 4, 'k'), \
+  (13, 4, 6, 'm'), (14, 4, 2, 'M'), (15, 4, 12, 'l'), \
+  (16, 5, 10, 'p'), (17, 5, 10, 'P'), (18, 5, 1, NULL), \
+  (19, 6, NULL, 'n'), (20, NULL, 4, 'o');\
+CREATE TABLE one(v INTEGER);\
+INSERT INTO one VALUES (1), (3);\
 CREATE TABLE log(id, old_n, new_n);";
 
 /// Each target is rebuilt, holding a copy of `t`, before every statement:
@@ -348,6 +359,230 @@ const STATEMENTS: &[(&str, &[i64])] = &[
          WHERE x.id = u.id) * 1000",
         &[],
     ),
+    // bd-dml-agg-subq-se0lb: aggregates over the NULLs, ties and empty groups
+    // of `a`. An aggregate's FILTER, over the inner row and the outer one.
+    (
+        "UPDATE u SET n = (SELECT count(*) FILTER (WHERE a.d > 100) FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT sum(a.d) FILTER (WHERE a.d > u.n + 3 OR a.s = 'k') \
+         FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT count(DISTINCT a.d) FILTER (WHERE a.d IN (3, 9, u.g + 5)) \
+         FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT count(*) FILTER (WHERE a.d > 100) FROM a \
+         WHERE a.g = u.g) > 0",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = -1 WHERE (SELECT max(a.d) FILTER (WHERE a.d < 9) FROM a \
+         WHERE a.g = u.g) = 7",
+        &[],
+    ),
+    // An expression over the aggregates that also reads the outer row.
+    (
+        "UPDATE u SET n = (SELECT count(*) + u.id FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT coalesce(sum(a.d), u.id) FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT max(a.d) - min(a.d) + u.id * count(*) FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT CASE WHEN count(*) > u.n THEN 'many' ELSE u.v END FROM a \
+         WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT max(max(a.d), u.id) FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT coalesce(sum(a.d), u.id) FROM a WHERE a.g = u.g) > 20",
+        &[],
+    ),
+    // A column beside min()/max() comes from the row they pick, and beside
+    // other aggregates from the first row.
+    (
+        "UPDATE u SET n = (SELECT max(a.d) || a.s FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT min(a.d) || a.s || u.v FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT max(a.d) FILTER (WHERE a.d < 9) || a.s FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT count(*) || a.s FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT max(a.d) || a.s FROM a WHERE a.g = u.g ORDER BY min(a.d))",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT max(a.d) || a.s FROM a WHERE a.g = u.g) = '7c'",
+        &[],
+    ),
+    // One min()/max(), the last, picks the row for every column of a row value.
+    (
+        "UPDATE u SET (n, v) = (SELECT max(a.d) || a.s, min(a.d) || a.s FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET (n, v) = (SELECT count(*) FILTER (WHERE a.d > 3), sum(a.d) || u.v FROM a \
+         WHERE a.g = u.g)",
+        &[],
+    ),
+    // An ORDER BY inside the aggregate.
+    (
+        "UPDATE u SET n = (SELECT group_concat(a.s, ',' ORDER BY a.d DESC, a.id) FROM a \
+         WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT group_concat(a.s, u.v ORDER BY a.s) FILTER (WHERE a.d > 3) \
+         || u.id FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT group_concat(a.s, '' ORDER BY a.d, a.id) FROM a \
+         WHERE a.g = u.g) = 'zxYy'",
+        &[],
+    ),
+    // A VIRTUAL generated column, which no record holds.
+    (
+        "UPDATE u SET n = (SELECT sum(a.e) FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT max(a.e) || ':' || a.e FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT count(a.e) FILTER (WHERE a.e > 8) FROM a \
+         WHERE a.g = u.g) = 3",
+        &[],
+    ),
+    // The extremum of a DISTINCT min()/max() picks the row too.
+    (
+        "UPDATE u SET n = (SELECT max(DISTINCT a.d) || a.s FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT min(DISTINCT a.d) FILTER (WHERE a.d > 3) || a.s FROM a \
+         WHERE a.g = u.g) = '8Y'",
+        &[],
+    ),
+    // Window functions.
+    (
+        "UPDATE u SET n = (SELECT sum(a.d) OVER (ORDER BY a.id) FROM a WHERE a.g = u.g LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT a.d FROM a WHERE a.g = u.g \
+         ORDER BY row_number() OVER (ORDER BY a.id DESC) LIMIT 1)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT count(*) OVER (ORDER BY a.id DESC) FROM a WHERE a.g = u.g \
+         ORDER BY a.id LIMIT 1) = 4",
+        &[],
+    ),
+    // An IN over a subquery or a table whose left side is the outer row's.
+    (
+        "UPDATE u SET n = (SELECT count(*) FROM a WHERE a.g = u.g \
+         AND u.n IN (SELECT v FROM one))",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT count(*) FILTER (WHERE u.n IN one) FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM a WHERE a.g = u.g AND a.d + u.n IN one)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.g = u.g \
+         AND u.n NOT IN (SELECT v FROM one))",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT u.n IN one FROM a WHERE a.g = u.g LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = -1 WHERE EXISTS (SELECT 1 FROM a WHERE a.g = u.g AND EXISTS \
+         (SELECT 1 FROM k WHERE k.g = a.id - 1 AND a.d IN (SELECT v + 4 FROM one)))",
+        &[],
+    ),
+    // A row value in an IN.
+    (
+        "UPDATE u SET n = (SELECT count(*) FROM a WHERE a.g = u.g \
+         AND (a.d, u.n) IN ((9, 1), (8, 3), (1, 0)))",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE EXISTS (SELECT 1 FROM a WHERE a.g = u.g \
+         AND (a.d, a.id) IN ((5, 1), (8, 9)))",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE EXISTS (SELECT 1 FROM a WHERE a.g = u.g \
+         AND (a.d, u.n) IN (SELECT 9, v FROM one))",
+        &[],
+    ),
+    // A pattern operator and a JSON access over the aggregates.
+    (
+        "UPDATE u SET (n, v) = (SELECT max(a.s) LIKE 'z%', min(a.d) || a.s FROM a \
+         WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET (n, v) = (SELECT json_array(max(a.d)) ->> 0, min(a.d) || a.s FROM a \
+         WHERE a.g = u.g)",
+        &[],
+    ),
+    // The same in UPDATE ... FROM and in an upsert.
+    (
+        "INSERT INTO u SELECT id, v, g, n FROM t WHERE true ON CONFLICT(id) DO UPDATE \
+         SET n = (SELECT count(*) FROM a WHERE a.g = u.g AND excluded.n IN (SELECT v FROM one))",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM a WHERE a.g = u.g AND k.g IN one) \
+         FROM k WHERE k.g = u.g",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT count(*) FILTER (WHERE a.d > k.g) + u.id FROM a \
+         WHERE a.g = u.g) FROM k WHERE k.g = u.g",
+        &[],
+    ),
+    (
+        "INSERT INTO u SELECT id, v, g, n FROM t WHERE true ON CONFLICT(id) DO UPDATE \
+         SET n = (SELECT count(*) FILTER (WHERE a.d > 5) + excluded.id FROM a WHERE a.g = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT count(*) FILTER (WHERE a.d > ?1) + u.id * ?2 FROM a \
+         WHERE a.g = u.g)",
+        &[3, 10],
+    ),
     // Bound parameters, numbered and anonymous.
     (
         "UPDATE u SET n = (SELECT count(*) FROM vt WHERE vt.g = u.g AND vt.id > ?1) \
@@ -398,19 +633,25 @@ async fn open_pair(
             rusqlite::Connection::open_in_memory().unwrap(),
         )
     };
-    f.execute_batch(SCHEMA).await.unwrap();
-    r.execute_batch(SCHEMA).unwrap();
+    // Thousands of small transactions follow and none of them has to survive a
+    // power loss: waiting for the disk took most of the run on files.
+    for setup in ["PRAGMA synchronous = OFF;", SCHEMA] {
+        f.execute_batch(setup).await.unwrap();
+        r.execute_batch(setup).unwrap();
+    }
     (f, r)
 }
 
-async fn compare(file_backed: bool) -> (Vec<String>, usize) {
+/// Runs every fourth statement of `STATEMENTS`, from `quarter` on, against
+/// every target table.
+async fn compare(file_backed: bool, quarter: usize) -> (Vec<String>, usize) {
     let dir = tempfile::tempdir().unwrap();
     let (f, r) = open_pair(file_backed, &dir).await;
     let db = if file_backed { "file" } else { "memory" };
     let mut diffs = Vec::new();
     let mut runs = 0usize;
     for (target, ddl, after_fill) in TARGETS {
-        for (sql, params) in STATEMENTS {
+        for (sql, params) in STATEMENTS.iter().skip(quarter).step_by(4) {
             let values: Vec<SqliteValue> =
                 params.iter().copied().map(SqliteValue::Integer).collect();
             for prepared in [false, true] {
@@ -458,13 +699,31 @@ async fn compare(file_backed: bool) -> (Vec<String>, usize) {
     (diffs, runs)
 }
 
-#[test]
-fn dml_correlated_subqueries_match_stock() {
-    asupersync::test_utils::run_test(|| async {
-        let (mut diffs, mut runs) = compare(false).await;
-        let (file_diffs, file_runs) = compare(true).await;
-        diffs.extend(file_diffs);
-        runs += file_runs;
+/// One test per quarter and storage, so that they run side by side: in one
+/// test they took over five minutes in a debug build.
+macro_rules! dml_correlated_subqueries_match_stock {
+    ($($name:ident: $file_backed:literal, $quarter:literal;)*) => {
+        $(#[test]
+        fn $name() {
+            assert_dml_matches_stock($file_backed, $quarter);
+        })*
+    };
+}
+
+dml_correlated_subqueries_match_stock! {
+    dml_correlated_subqueries_match_stock_in_memory_1: false, 0;
+    dml_correlated_subqueries_match_stock_in_memory_2: false, 1;
+    dml_correlated_subqueries_match_stock_in_memory_3: false, 2;
+    dml_correlated_subqueries_match_stock_in_memory_4: false, 3;
+    dml_correlated_subqueries_match_stock_on_file_1: true, 0;
+    dml_correlated_subqueries_match_stock_on_file_2: true, 1;
+    dml_correlated_subqueries_match_stock_on_file_3: true, 2;
+    dml_correlated_subqueries_match_stock_on_file_4: true, 3;
+}
+
+fn assert_dml_matches_stock(file_backed: bool, quarter: usize) {
+    asupersync::test_utils::run_test(move || async move {
+        let (diffs, runs) = compare(file_backed, quarter).await;
         assert!(
             diffs.is_empty(),
             "{} divergence(s) over {runs} statement run(s) from rusqlite:\n{}",
@@ -485,8 +744,23 @@ fn only_uncompiled_set_subqueries_run_row_by_row() {
         "UPDATE u SET n = (SELECT x.n FROM t AS x WHERE x.id = u.id + 3)",
         "UPDATE u SET n = (SELECT 5)",
         "UPDATE u SET n = -1 WHERE EXISTS (SELECT 1 FROM vt WHERE vt.id = u.id)",
+        "UPDATE u SET n = (SELECT count(*) FILTER (WHERE a.d > u.n) FROM a WHERE a.g = u.g)",
+        "UPDATE u SET n = (SELECT max(a.d) - min(a.d) + u.id FROM a WHERE a.g = u.g)",
+        "UPDATE u SET n = (SELECT max(a.d) || a.s FROM a WHERE a.g = u.g)",
+        "UPDATE u SET n = (SELECT sum(a.e) FROM a WHERE a.g = u.g)",
+        "UPDATE u SET n = (SELECT max(DISTINCT a.d) FROM a WHERE a.g = u.g)",
+        "UPDATE u SET n = (SELECT count(*) FROM a WHERE a.g = u.g AND a.d IN (SELECT v FROM one))",
+        "UPDATE u SET n = (SELECT count(*) FROM a WHERE a.g = u.g AND u.n IN (1, 3))",
+        "UPDATE u SET n = (SELECT count(*) FROM a WHERE (a.d, a.id) IN ((5, 1), (8, 9)))",
     ];
     let row_by_row = [
+        "UPDATE u SET n = (SELECT max(DISTINCT a.d) || a.s FROM a WHERE a.g = u.g)",
+        "UPDATE u SET n = (SELECT sum(a.d) OVER () FROM a WHERE a.g = u.g LIMIT 1)",
+        "UPDATE u SET n = (SELECT count(*) FROM a WHERE a.g = u.g AND u.n IN (SELECT v FROM one))",
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM a WHERE a.g = u.g AND u.n IN one)",
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM a WHERE a.g = u.g AND (a.d, a.id) IN ((5, 1)))",
+        "UPDATE u SET n = (SELECT group_concat(a.s ORDER BY a.d) FROM a WHERE a.g = u.g)",
+        "UPDATE u SET (n, v) = (SELECT max(a.d) || a.s, min(a.d) || a.s FROM a WHERE a.g = u.g)",
         "UPDATE u SET n = (SELECT count(*) FROM vt WHERE vt.id = u.id)",
         "UPDATE u SET n = EXISTS (SELECT 1 FROM t AS x JOIN k ON x.g = k.g WHERE x.id = u.id)",
         "UPDATE u SET n = (SELECT 5 WHERE u.n > 2)",
@@ -519,6 +793,70 @@ fn only_uncompiled_set_subqueries_run_row_by_row() {
         }
         f.close().await.unwrap();
         assert!(wrong.is_empty(), "routing:\n{}", wrong.join("\n"));
+    });
+}
+
+/// bd-dml-agg-subq-se0lb: the subqueries of `STATEMENTS` over `a`, in the body
+/// of a trigger, in RETURNING and in a SELECT's columns, WHERE and ORDER BY.
+#[test]
+fn subqueries_in_triggers_returning_and_select_match_stock() {
+    const SUBQUERIES: &[&str] = &[
+        "SELECT count(*) FILTER (WHERE a.d > 100) FROM a WHERE a.g = u.g",
+        "SELECT sum(a.d) FILTER (WHERE a.d > u.id) FROM a WHERE a.g = u.g",
+        "SELECT count(*) + u.id FROM a WHERE a.g = u.g",
+        "SELECT coalesce(sum(a.d), u.v) FROM a WHERE a.g = u.g",
+        "SELECT max(a.d) || a.s FROM a WHERE a.g = u.g",
+        "SELECT min(a.d) || a.s || u.v FROM a WHERE a.g = u.g",
+        "SELECT group_concat(a.s, ',' ORDER BY a.d DESC, a.id) FROM a WHERE a.g = u.g",
+        "SELECT sum(a.e) FROM a WHERE a.g = u.g",
+        "SELECT max(DISTINCT a.d) || a.s FROM a WHERE a.g = u.g",
+        "SELECT sum(a.d) OVER (ORDER BY a.id) FROM a WHERE a.g = u.g LIMIT 1",
+        "SELECT count(*) FROM a WHERE a.g = u.g AND u.n IN (SELECT v FROM one)",
+        "SELECT count(*) FROM a WHERE a.g = u.g AND (a.d, a.id) IN ((5, 1), (8, 9))",
+        "EXISTS (SELECT 1 FROM a WHERE a.g = u.g AND u.n IN (SELECT v FROM one))",
+        "NOT EXISTS (SELECT 1 FROM a WHERE a.g = u.g AND u.n NOT IN one)",
+        "EXISTS (SELECT 1 FROM a WHERE a.g = u.g AND (a.d, u.n) IN (SELECT 9, v FROM one))",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let mut diffs = Vec::new();
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, r) = open_pair(file_backed, &dir).await;
+            for sub in SUBQUERIES {
+                let trigger = format!(
+                    "CREATE TRIGGER u_v AFTER UPDATE OF v ON u BEGIN \
+                       UPDATE u SET n = ({sub}) WHERE id = new.id; END; \
+                     UPDATE u SET v = v; DROP TRIGGER u_v;"
+                );
+                for setup in [RESET, TARGETS[0].1, FILL, TARGETS[0].2, &trigger] {
+                    f.execute_batch(setup).await.unwrap();
+                    r.execute_batch(setup).unwrap();
+                }
+                for query in [
+                    "SELECT id, v, g, n FROM u ORDER BY id".to_owned(),
+                    format!("UPDATE u SET v = v RETURNING id, ({sub})"),
+                    format!("SELECT id, ({sub}) FROM u ORDER BY id"),
+                    format!("SELECT id FROM u WHERE ({sub}) IS NOT NULL ORDER BY id"),
+                    format!("SELECT id FROM u WHERE ({sub}) ORDER BY id"),
+                    format!("SELECT id FROM u ORDER BY ({sub}), id"),
+                ] {
+                    let (actual, expected) = (fq(&f, &query).await, rq(&r, &query));
+                    if actual != expected {
+                        diffs.push(format!(
+                            "  [file={file_backed}] `{sub}` then `{query}`\n     \
+                             frank= {actual:?}\n     stock= {expected:?}"
+                        ));
+                    }
+                }
+            }
+            f.close().await.unwrap();
+        }
+        assert!(
+            diffs.is_empty(),
+            "{} divergence(s):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
     });
 }
 
