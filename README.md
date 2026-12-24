@@ -22,7 +22,7 @@
 
 **The Solution:** FrankenSQLite reimplements SQLite from scratch in Rust, with a safe engine core and two architectural innovations:
 
-1. **MVCC Concurrent Writers.** The single-writer lock is replaced with page-level Multi-Version Concurrency Control. Writers that touch different pages can overlap their page work, while commit validation and publication still contain coordinated sections. Serializable Snapshot Isolation (SSI) tracks write-skew dependencies by default. A safe write-merge ladder (intent replay + structured page patches) is present as dormant/tested implementation work but is not yet wired into the live commit path; current same-page base drift aborts and retries.
+1. **MVCC Concurrent Writers.** The single-writer lock is replaced with page-level Multi-Version Concurrency Control. Writers that touch different pages can overlap their page work, while commit validation and publication still contain coordinated sections. Serializable Snapshot Isolation (SSI) tracks write-skew dependencies by default. Under `BEGIN CONCURRENT`, a safe write-merge ladder (intent replay + structured page patches) merges cell-disjoint writes to the same table leaf page at commit (`PRAGMA fsqlite.write_merge = SAFE`, the default); any other same-page conflict aborts with `SQLITE_BUSY_SNAPSHOT` and retries.
 
 2. **RaptorQ Durability Research.** The workspace contains RaptorQ/ECS building blocks and partial native-mode integration. The live compatibility runtime does not yet justify a blanket self-healing or numeric durability claim; the native-mode sections below are design plus partial implementation and are gated on end-to-end recovery evidence.
 
@@ -512,9 +512,11 @@ Transaction C and D both reach COMMIT:
   1. Page-Level First-Committer-Wins
      │
      ├── Both touch leaf page 47 (same B-tree leaf)?
-     │   ├── Yes → First to lock page 47 wins. Loser hits base drift at commit
-     │   │         and aborts/retries. The intent-replay/structured-patch merge
-     │   │         ladder is not wired into the live commit path.
+     │   ├── Yes → First to lock page 47 wins. Under BEGIN CONCURRENT the
+     │   │         safe merge ladder (write_merge = SAFE, the default) merges
+     │   │         the loser's cell-disjoint table-leaf writes onto the new
+     │   │         page; any other overlap hits base drift at commit and
+     │   │         aborts with BUSY_SNAPSHOT/retries.
      │   │         A page-lock wait-for cycle fails one member with BUSY.
      │
      └── No (different leaf pages) → page work can overlap, and both commit
@@ -1911,7 +1913,7 @@ FrankenSQLite supports temporal queries using SQL:2011-inspired `FOR SYSTEM_TIME
 
 **How it works:**
 
-At each `COMMIT`, a snapshot of the in-memory database state is captured into a ring buffer (max 256 entries). When a `SELECT ... FOR SYSTEM_TIME AS OF` query is issued, the matching historical snapshot is loaded and the query executes against it using the connection-level interpreted path. The live database state is restored after the query completes.
+A snapshot of the in-memory database state is captured into a ring buffer (max 256 entries) at each commit of the main database by an explicit `COMMIT`, or by an autocommit statement other than `INSERT`, `UPDATE` and `DELETE` (DDL, for example). An autocommit `INSERT`, `UPDATE` or `DELETE` takes no snapshot, so its rows first appear in the next one. When a `SELECT ... FOR SYSTEM_TIME AS OF` query is issued, the matching historical snapshot is loaded and the query executes against it using the connection-level interpreted path. The live database state is restored after the query completes.
 
 **Syntax:**
 
