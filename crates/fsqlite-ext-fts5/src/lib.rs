@@ -3581,10 +3581,11 @@ impl Fts5ScoreSnapshot {
         }
         if self.detail == DetailMode::Full {
             // With columnsize=0 the postings still carry the true hit
-            // positions but the lazy reader had no _docsize record.
-            if query.needs_score_values
-                && let Fts5ScoreSource::Precomputed(scores) = &self.source
-            {
+            // positions, but no _docsize record keeps the row's length. Stock
+            // tokenizes the row's current values for it (xColumnSize), which
+            // an external content table can change behind the index: the
+            // in-memory index's own length is that of the text it indexed.
+            if query.needs_score_values && !matches!(self.source, Fts5ScoreSource::Shadow(_)) {
                 let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
                 let mut length = 0_u32;
                 for (value, &enabled) in values.iter().zip(indexed) {
@@ -3595,7 +3596,21 @@ impl Fts5ScoreSnapshot {
                     }
                 }
                 let length = self.unknown_length.unwrap_or_else(|| f64::from(length));
-                return Ok(scores.bm25(rowid, score_terms, weights, length));
+                match &self.source {
+                    Fts5ScoreSource::Precomputed(scores) => {
+                        return Ok(scores.bm25(rowid, score_terms, weights, length));
+                    }
+                    Fts5ScoreSource::InMemory(index) => {
+                        return Ok(bm25_score_with_length(
+                            index,
+                            rowid,
+                            score_terms,
+                            weights,
+                            length,
+                        ));
+                    }
+                    Fts5ScoreSource::Shadow(_) => {}
+                }
             }
             return self.bm25_score_for_terms_with_weights(rowid, score_terms, weights);
         }
