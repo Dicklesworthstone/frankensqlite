@@ -2627,6 +2627,96 @@ struct PlannedDerivedMaterialization {
     query: SelectStatement,
 }
 
+/// bd-ndlim: the most rows `select` reads of its FROM subquery, when it passes
+/// them on as they come: one subquery source and no WHERE, DISTINCT, ORDER BY,
+/// grouping, aggregate or window, with an integer LIMIT (and OFFSET) or a
+/// `budget`, the most rows its own reader takes. `None` where it may read them
+/// all. Materializing the subquery to that many rows leaves what the reader
+/// sees unchanged and keeps rows stock never reaches from being evaluated
+/// (bd-ct8zm), as `execute_bound_join_select`'s row budget does for one level.
+fn derived_source_row_budget(select: &SelectStatement, budget: Option<u64>) -> Option<u64> {
+    if select.with.is_some()
+        || !select.body.compounds.is_empty()
+        || !select.order_by.is_empty()
+        || select_core_is_aggregate(&select.body.select)
+        || has_window_functions(select)
+    {
+        return None;
+    }
+    let SelectCore::Select {
+        distinct: Distinctness::All,
+        from: Some(from),
+        where_clause: None,
+        windows,
+        ..
+    } = &select.body.select
+    else {
+        return None;
+    };
+    if !from.joins.is_empty()
+        || !windows.is_empty()
+        || !matches!(from.source, TableOrSubquery::Subquery { .. })
+    {
+        return None;
+    }
+    let (limit, offset) = match &select.limit {
+        None => (None, 0),
+        Some(LimitClause { limit, offset }) => {
+            let Expr::Literal(Literal::Integer(limit), _) = limit else {
+                return None;
+            };
+            let offset = match offset {
+                None => 0,
+                Some(Expr::Literal(Literal::Integer(offset), _)) => {
+                    u64::try_from(*offset).unwrap_or(0)
+                }
+                Some(_) => return None,
+            };
+            // A negative LIMIT is none.
+            (u64::try_from(*limit).ok(), offset)
+        }
+    };
+    let rows = match (limit, budget) {
+        (Some(limit), Some(budget)) => limit.min(budget),
+        (Some(rows), None) | (None, Some(rows)) => rows,
+        (None, None) => return None,
+    };
+    Some(offset.saturating_add(rows))
+}
+
+/// bd-ndlim: make `query` materialize at most `budget` rows (see
+/// `derived_source_row_budget`): an integer LIMIT above it comes down to it
+/// and a missing one is added, to a compound only after a UNION ALL, as
+/// `execute_bound_join_select` bounds one level.
+fn bound_materialized_rows(query: &mut SelectStatement, budget: u64) {
+    if query
+        .body
+        .compounds
+        .last()
+        .is_some_and(|(op, _)| !matches!(op, CompoundOp::UnionAll))
+    {
+        return;
+    }
+    let Ok(budget) = i64::try_from(budget) else {
+        return;
+    };
+    match query.limit.as_mut() {
+        None => {
+            query.limit = Some(LimitClause {
+                limit: Expr::Literal(Literal::Integer(budget), Span::ZERO),
+                offset: None,
+            });
+        }
+        Some(clause) => {
+            if let Expr::Literal(Literal::Integer(limit), _) = clause.limit
+                && (limit < 0 || limit > budget)
+            {
+                clause.limit = Expr::Literal(Literal::Integer(budget), Span::ZERO);
+            }
+        }
+    }
+}
+
 impl Connection {
     fn unused_materialized_derived_name(&self, next_name: &mut usize) -> String {
         loop {
@@ -2642,7 +2732,8 @@ impl Connection {
 
     /// Iteratively extract nested `FROM (SELECT ...)` derived tables in
     /// post-order (innermost first), replacing each with a temp-table name so
-    /// every derived level executes flat at depth 1.
+    /// every derived level executes flat at depth 1, and only as many of its
+    /// rows as its reader takes (bd-ndlim).
     fn plan_nested_derived_materialization(
         &self,
         select: &mut SelectStatement,
@@ -2658,6 +2749,7 @@ impl Connection {
             Expand {
                 materialized_name: String,
                 query: Box<SelectStatement>,
+                budget: Option<u64>,
             },
             Emit {
                 materialized_name: String,
@@ -2723,6 +2815,7 @@ impl Connection {
             };
 
         let mut stack: Vec<PlanFrame> = Vec::new();
+        let budget = derived_source_row_budget(select, None);
         for (materialized_name, query) in
             extract_direct_from_subqueries(self, select, &mut next_name)
                 .into_iter()
@@ -2731,6 +2824,7 @@ impl Connection {
             stack.push(PlanFrame::Expand {
                 materialized_name,
                 query,
+                budget,
             });
         }
 
@@ -2740,7 +2834,12 @@ impl Connection {
                 PlanFrame::Expand {
                     materialized_name,
                     mut query,
+                    budget,
                 } => {
+                    let child_budget = derived_source_row_budget(&query, budget);
+                    if let Some(budget) = budget {
+                        bound_materialized_rows(&mut query, budget);
+                    }
                     let children = if query.with.is_none() && extract_temporal_clause(&query).is_none()
                     {
                         extract_direct_from_subqueries(self, &mut query, &mut next_name)
@@ -2755,6 +2854,7 @@ impl Connection {
                         stack.push(PlanFrame::Expand {
                             materialized_name: child_name,
                             query: child_query,
+                            budget: child_budget,
                         });
                     }
                 }

@@ -52,6 +52,8 @@ fn classify_error(msg: &str) -> String {
         "no such column".to_owned()
     } else if lower.contains("no such table") {
         "no such table".to_owned()
+    } else if lower.contains("no such function") {
+        "no such function".to_owned()
     } else {
         lower
     }
@@ -136,6 +138,8 @@ CREATE TABLE u(a INTEGER PRIMARY KEY);
 INSERT INTO u VALUES (1), (2);
 CREATE TABLE s(k INTEGER PRIMARY KEY, v INTEGER);
 INSERT INTO s VALUES (1, 10), (2, 80);
+CREATE TABLE s4(k INTEGER PRIMARY KEY, v INTEGER);
+INSERT INTO s4 VALUES (1, 10), (2, 80), (3, 30), (4, 40);
 CREATE TABLE big(x INTEGER);
 INSERT INTO big VALUES (9223372036854775807), (1);
 ";
@@ -297,6 +301,115 @@ const CASES: &[(&str, &str, &[i64])] = &[
     (
         "nested_derived_compound_limit_1",
         "SELECT v FROM (SELECT v FROM (SELECT v FROM s WHERE k = 2 UNION ALL SELECT abs(-9223372036854775808))) LIMIT 1",
+        &[],
+    ),
+    // bd-ndlim: two or more derived levels materialize one by one; each
+    // may stop at the rows its reader takes, and must read every row
+    // where an aggregate, window, filter, sort, DISTINCT, GROUP BY or
+    // join reads them.
+    (
+        "nested_derived_compound_limit_1_three_levels",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM (SELECT v FROM s WHERE k = 2 UNION ALL SELECT abs(-9223372036854775808)))) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_compound_inner_limit_under_count",
+        "SELECT count(*) FROM (SELECT v FROM (SELECT v FROM s WHERE k = 2 UNION ALL SELECT abs(-9223372036854775808)) LIMIT 1)",
+        &[],
+    ),
+    (
+        "nested_derived_compound_expression_limit_1",
+        "SELECT v FROM (SELECT v + 1 AS v FROM (SELECT v FROM s WHERE k = 2 UNION ALL SELECT abs(-9223372036854775808))) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_compound_constant_column_limit_1",
+        "SELECT 'a', v FROM (SELECT v FROM (SELECT v FROM s WHERE k = 2 UNION ALL SELECT abs(-9223372036854775808))) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_compound_limit_2_must_overflow",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s WHERE k = 2 UNION ALL SELECT abs(-9223372036854775808))) LIMIT 2",
+        &[],
+    ),
+    (
+        "nested_derived_compound_order_by_level_must_overflow",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s WHERE k = 2 UNION ALL SELECT abs(-9223372036854775808)) ORDER BY v) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_limit_offset_chain",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s4) LIMIT 3 OFFSET 1) LIMIT 1 OFFSET 1",
+        &[],
+    ),
+    (
+        "nested_derived_inner_limit_below_outer",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s4) LIMIT 1) LIMIT 5",
+        &[],
+    ),
+    (
+        "nested_derived_negative_limit_passes_budget",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s4 LIMIT 3) LIMIT -1) LIMIT 2 OFFSET 1",
+        &[],
+    ),
+    (
+        "nested_derived_comma_limit",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s4)) LIMIT 2, 1",
+        &[],
+    ),
+    (
+        "nested_derived_count_reads_every_row",
+        "SELECT count(*) FROM (SELECT v FROM (SELECT v FROM s4)) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_max_reads_every_row",
+        "SELECT max(v) FROM (SELECT v FROM (SELECT v FROM s4)) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_window_reads_every_row",
+        "SELECT v, count(*) OVER () FROM (SELECT v FROM (SELECT v FROM s4)) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_where_level_reads_on",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s4) WHERE v > 20) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_order_by_level_reads_every_row",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s4) ORDER BY v DESC) LIMIT 1",
+        &[],
+    ),
+    (
+        "nested_derived_distinct_level_reads_on",
+        "SELECT v FROM (SELECT DISTINCT v FROM (SELECT v FROM s4 UNION ALL SELECT v FROM s4)) LIMIT 3",
+        &[],
+    ),
+    (
+        "nested_derived_group_by_level_reads_every_row",
+        "SELECT v FROM (SELECT v FROM (SELECT v FROM s4) GROUP BY v) LIMIT 2",
+        &[],
+    ),
+    (
+        "nested_derived_join_reads_on",
+        "SELECT a.v FROM (SELECT v FROM (SELECT v FROM s4)) AS a, (SELECT v FROM s4) AS b LIMIT 2",
+        &[],
+    ),
+    (
+        "nested_derived_limit_0_skips_rows",
+        "SELECT v FROM (SELECT v FROM (SELECT abs(-9223372036854775808) AS v)) LIMIT 0",
+        &[],
+    ),
+    (
+        "nested_derived_limit_0_keeps_no_such_function",
+        "SELECT v FROM (SELECT v FROM (SELECT nosuchfn(1) AS v)) LIMIT 0",
+        &[],
+    ),
+    (
+        "nested_derived_limit_0_keeps_no_such_column",
+        "SELECT v FROM (SELECT v FROM (SELECT nosuchcol AS v FROM s4)) LIMIT 0",
         &[],
     ),
     (
