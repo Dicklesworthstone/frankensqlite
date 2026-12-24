@@ -28280,10 +28280,17 @@ impl Connection {
     {
         let ddl_source = self.pending_ddl_source.borrow().clone();
         let alter_source = self.pending_alter_source.borrow().clone();
+        // bd-crtfn: stock has one function registry per connection, whichever
+        // database a statement names, so the DDL resolves the functions this
+        // connection knows (its application functions included) and refuses
+        // only a name it does not.
+        let functions = Arc::clone(&self.func_registry.borrow());
         self.with_attached_connection_async(schema, async move |conn| {
             *conn.pending_ddl_source.borrow_mut() = ddl_source;
             *conn.pending_alter_source.borrow_mut() = alter_source;
+            let own_functions = conn.func_registry.replace(functions);
             let result = f(conn).await;
+            *conn.func_registry.borrow_mut() = own_functions;
             conn.pending_ddl_source.borrow_mut().take();
             conn.pending_alter_source.borrow_mut().take();
             result
@@ -40241,7 +40248,7 @@ impl Connection {
         })
     }
 
-    /// Resolves a CHECK constraint, or with `generated` a generated
+    /// Resolves a CHECK constraint, or with `site.generated` a generated
     /// column's expression, as stock's `sqlite3EndTable` does
     /// (`sqlite3ResolveSelfReference` under NC_IsCheck / NC_GenCol), for
     /// the errors fsqlite has not raised before this point: the functions
@@ -40256,11 +40263,17 @@ impl Connection {
     /// a column, TRUE or FALSE, `IS [NOT] NULL` and `IS [NOT] TRUE/FALSE`,
     /// which it resolves past an error. A call walks its arguments up to
     /// the first that stops the walk and then lets its parent go on.
-    /// Returns whether the walk stopped. An unknown function is not
-    /// reported: stock defers that one while loading, and the registry does
-    /// not list every name stock resolves (bd-hh8k2).
-    fn resolve_table_expr(&self, expr: &Expr, generated: bool, error: &mut Option<String>) -> bool {
-        let context = if generated {
+    /// Returns whether the walk stopped. A function no registry knows is
+    /// reported where `site` says so, in CREATE TABLE (bd-crtfn); stock
+    /// defers that one while it loads or reloads a schema, and so in ALTER
+    /// TABLE ADD COLUMN.
+    fn resolve_table_expr(
+        &self,
+        expr: &Expr,
+        site: TableExprSite,
+        error: &mut Option<String>,
+    ) -> bool {
+        let context = if site.generated {
             "generated columns"
         } else {
             "CHECK constraints"
@@ -40281,7 +40294,7 @@ impl Connection {
                     filtered: filter.is_some(),
                     ordered: !order_by.is_empty(),
                 };
-                self.resolve_table_call(call, args, generated, error);
+                self.resolve_table_call(call, args, site, error);
                 false
             }
             Expr::Like {
@@ -40304,7 +40317,7 @@ impl Connection {
                 self.resolve_table_call(
                     TableExprCall::operator(name, &args),
                     &args,
-                    generated,
+                    site,
                     error,
                 );
                 false
@@ -40324,7 +40337,7 @@ impl Connection {
                 self.resolve_table_call(
                     TableExprCall::operator(name, &args),
                     &args,
-                    generated,
+                    site,
                     error,
                 );
                 false
@@ -40334,7 +40347,7 @@ impl Connection {
                 _,
             ) => {
                 if let Some(call_error) =
-                    self.table_expr_call_error(TableExprCall::CurrentTimeKeyword, generated)
+                    self.table_expr_call_error(TableExprCall::CurrentTimeKeyword, site)
                 {
                     *error = Some(call_error);
                 }
@@ -40346,7 +40359,7 @@ impl Connection {
             | Expr::Literal(Literal::True | Literal::False, _) => false,
             // TK_ISNULL / TK_NOTNULL walk their operand and return WRC_Prune.
             Expr::IsNull { expr: operand, .. } => {
-                self.resolve_table_expr(operand, generated, error);
+                self.resolve_table_expr(operand, site, error);
                 false
             }
             Expr::Placeholder(..) => {
@@ -40374,17 +40387,17 @@ impl Connection {
                 Expr::Literal(Literal::True | Literal::False, _)
             ) =>
             {
-                self.resolve_table_expr(left, generated, error) || error.is_some()
+                self.resolve_table_expr(left, site, error) || error.is_some()
             }
             _ if error.is_some() => true,
             Expr::BinaryOp { left, right, .. } => {
-                self.resolve_table_expr(left, generated, error)
-                    || self.resolve_table_expr(right, generated, error)
+                self.resolve_table_expr(left, site, error)
+                    || self.resolve_table_expr(right, site, error)
             }
             Expr::UnaryOp { expr: operand, .. }
             | Expr::Cast { expr: operand, .. }
             | Expr::Collate { expr: operand, .. } => {
-                self.resolve_table_expr(operand, generated, error)
+                self.resolve_table_expr(operand, site, error)
             }
             Expr::Between {
                 expr: operand,
@@ -40393,16 +40406,16 @@ impl Connection {
                 ..
             } => [operand, low, high]
                 .into_iter()
-                .any(|term| self.resolve_table_expr(term, generated, error)),
+                .any(|term| self.resolve_table_expr(term, site, error)),
             Expr::In {
                 expr: operand,
                 set: InSet::List(values),
                 ..
             } => {
-                self.resolve_table_expr(operand, generated, error)
+                self.resolve_table_expr(operand, site, error)
                     || values
                         .iter()
-                        .any(|value| self.resolve_table_expr(value, generated, error))
+                        .any(|value| self.resolve_table_expr(value, site, error))
             }
             Expr::Case {
                 operand,
@@ -40414,10 +40427,10 @@ impl Connection {
                 .into_iter()
                 .chain(whens.iter().flat_map(|(when, then)| [when, then]))
                 .chain(else_expr.as_deref())
-                .any(|term| self.resolve_table_expr(term, generated, error)),
+                .any(|term| self.resolve_table_expr(term, site, error)),
             Expr::RowValue(values, _) => values
                 .iter()
-                .any(|value| self.resolve_table_expr(value, generated, error)),
+                .any(|value| self.resolve_table_expr(value, site, error)),
             Expr::Literal(..) | Expr::Raise { .. } => false,
         }
     }
@@ -40428,15 +40441,15 @@ impl Connection {
         &self,
         call: TableExprCall<'_>,
         args: &FunctionArgs,
-        generated: bool,
+        site: TableExprSite,
         error: &mut Option<String>,
     ) {
-        if let Some(call_error) = self.table_expr_call_error(call, generated) {
+        if let Some(call_error) = self.table_expr_call_error(call, site) {
             *error = Some(call_error);
         }
         if let FunctionArgs::List(values) = args {
             for value in values {
-                if self.resolve_table_expr(value, generated, error) {
+                if self.resolve_table_expr(value, site, error) {
                     break;
                 }
             }
@@ -40446,7 +40459,11 @@ impl Connection {
     /// One call's error for [`Self::resolve_table_expr`], as
     /// `resolveExprStep` raises them for a function: a later check
     /// overwrites an earlier one, so they run in stock's order.
-    fn table_expr_call_error(&self, call: TableExprCall<'_>, generated: bool) -> Option<String> {
+    fn table_expr_call_error(
+        &self,
+        call: TableExprCall<'_>,
+        site: TableExprSite,
+    ) -> Option<String> {
         const NON_DETERMINISTIC: &str =
             "non-deterministic functions prohibited in generated columns";
         let TableExprCall::Function {
@@ -40458,7 +40475,7 @@ impl Connection {
         } = call
         else {
             // CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP.
-            return generated.then(|| NON_DETERMINISTIC.to_owned());
+            return site.generated.then(|| NON_DETERMINISTIC.to_owned());
         };
         let arity = aggregate_args_len_for_lookup(args);
         let aggregate = self.function_call_is_current_aggregate(name, args);
@@ -40496,7 +40513,7 @@ impl Connection {
             if let Err(probability) = validate_likelihood_probability_arg(name, args) {
                 error = Some(probability.to_string());
             }
-            if generated && !deterministic {
+            if site.generated && !deterministic {
                 error = Some(NON_DETERMINISTIC.to_owned());
             }
         }
@@ -40512,7 +40529,9 @@ impl Connection {
             };
             Some(format!("misuse of {kind} function {name}()"))
         } else if scalar.is_none() {
-            None
+            // No registry knows the name (bd-crtfn): stock's CREATE TABLE
+            // reports it, a schema load or reload defers it.
+            site.reports_unknown_functions.then(|| format!("no such function: {name}"))
         } else if filtered {
             Some(format!(
                 "FILTER may not be used with non-aggregate {name}()"
@@ -96699,7 +96718,11 @@ impl Connection {
                     _ => None,
                 });
                 for expr in column_checks.chain(table_checks) {
-                    self.resolve_table_expr(expr, false, &mut resolution_error);
+                    self.resolve_table_expr(
+                        expr,
+                        TableExprSite::CREATE_CHECK,
+                        &mut resolution_error,
+                    );
                     if resolution_error.is_some() {
                         break;
                     }
@@ -96707,7 +96730,11 @@ impl Connection {
                 for col in columns {
                     for c in &col.constraints {
                         if let ColumnConstraintKind::Generated { expr, .. } = &c.kind {
-                            self.resolve_table_expr(expr, true, &mut resolution_error);
+                            self.resolve_table_expr(
+                                expr,
+                                TableExprSite::CREATE_GENERATED,
+                                &mut resolution_error,
+                            );
                         }
                     }
                 }
@@ -99171,11 +99198,17 @@ impl Connection {
                         // as CREATE TABLE resolves them: the column's CHECKs
                         // up to the first that fails, then its generated
                         // expression (bd-hh8k2). The table's own expressions
-                        // already resolve cleanly.
+                        // already resolve cleanly. Unlike CREATE TABLE, an
+                        // unknown function is not reported here: stock's
+                        // schema reload defers it (bd-crtfn).
                         let mut resolution_error = None;
                         for constraint in &col_def.constraints {
                             if let ColumnConstraintKind::Check(expr) = &constraint.kind {
-                                self.resolve_table_expr(expr, false, &mut resolution_error);
+                                self.resolve_table_expr(
+                                    expr,
+                                    TableExprSite::ADD_COLUMN_CHECK,
+                                    &mut resolution_error,
+                                );
                                 if resolution_error.is_some() {
                                     break;
                                 }
@@ -99183,7 +99216,11 @@ impl Connection {
                         }
                         for constraint in &col_def.constraints {
                             if let ColumnConstraintKind::Generated { expr, .. } = &constraint.kind {
-                                self.resolve_table_expr(expr, true, &mut resolution_error);
+                                self.resolve_table_expr(
+                                    expr,
+                                    TableExprSite::ADD_COLUMN_GENERATED,
+                                    &mut resolution_error,
+                                );
                             }
                         }
                         if let Some(msg) = resolution_error {
@@ -226368,6 +226405,37 @@ fn is_stock_fts5_variadic_function(name: &str) -> bool {
     ["match", "bm25", "highlight", "snippet"]
         .iter()
         .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Where [`Connection::resolve_table_expr`] resolves an expression.
+#[derive(Clone, Copy)]
+struct TableExprSite {
+    /// A generated column's expression; otherwise a CHECK constraint.
+    generated: bool,
+    /// Report a function no registry knows, as stock's CREATE TABLE does
+    /// ("no such function: NAME", bd-crtfn). ALTER TABLE ADD COLUMN does
+    /// not: stock resolves the new column while it reloads the schema, which
+    /// defers that error to the code that calls the function.
+    reports_unknown_functions: bool,
+}
+
+impl TableExprSite {
+    const CREATE_CHECK: Self = Self {
+        generated: false,
+        reports_unknown_functions: true,
+    };
+    const CREATE_GENERATED: Self = Self {
+        generated: true,
+        reports_unknown_functions: true,
+    };
+    const ADD_COLUMN_CHECK: Self = Self {
+        generated: false,
+        reports_unknown_functions: false,
+    };
+    const ADD_COLUMN_GENERATED: Self = Self {
+        generated: true,
+        reports_unknown_functions: false,
+    };
 }
 
 /// A call [`Connection::resolve_table_expr`] meets in a CHECK constraint or
