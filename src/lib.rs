@@ -1,0 +1,93 @@
+// bd-h9o9r: this crate's engine futures are deliberately not `Send` — pager
+// state is driven on a current-thread runtime and several futures hold
+// std::sync mutex guards across awaits (each such site carries its own
+// `#[allow(clippy::await_holding_lock)]` audit tag). Requiring `Send`
+// futures contradicts that design, so the lint is noise here; every other
+// workspace crate keeps it enabled.
+#![allow(clippy::future_not_send)]
+// bd-h9o9r: the `fn f<'a>(..) -> impl Future + 'a { async move { .. } }`
+// trait-impl shape predates async-fn-in-trait and appears at 36 sites with
+// large bodies. Converting them is pure whitespace churn in files under
+// active Phase-C reconstruction; new code should still prefer `async fn`.
+#![allow(clippy::manual_async_fn)]
+
+// Shared with B-tree without relaxing the engine crates' unsafe-code ban.
+#[doc(hidden)]
+pub use fsqlite_vfs::cache_hint::prefetch_l1_read;
+
+pub mod arc_cache;
+mod cancellation;
+#[cfg(feature = "encryption")]
+pub mod encrypt;
+#[cfg(feature = "evalue-eviction")]
+pub mod evalue_eviction;
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod fault_hooks;
+pub mod journal;
+pub mod memory_page_snapshots;
+// Native private-page work is synchronous, but sealed futures must remain lazy:
+// creating and dropping an unpolled operation must not mutate the transaction.
+#[allow(clippy::unused_async_trait_impl)]
+pub mod native;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub mod native_service;
+pub mod page_buf;
+pub mod page_cache;
+pub mod pager;
+pub mod persistent_page_map;
+pub mod s3_fifo;
+pub mod submodular_prefetch;
+pub mod thompson_partitioner;
+pub mod traits;
+
+pub use arc_cache::{ArcCache, ArcCacheInner, ArcEvictionModel, CacheKey, CacheLookup, CachedPage};
+#[cfg(feature = "encryption")]
+pub use encrypt::{
+    Argon2Params, DATABASE_ID_SIZE, DatabaseId, ENCRYPTION_RESERVED_BYTES, EncryptError, KEY_SIZE,
+    KeyManager, NONCE_SIZE, PageEncryptor, TAG_SIZE, validate_reserved_bytes,
+};
+#[cfg(feature = "evalue-eviction")]
+pub use evalue_eviction::{
+    DEFAULT_INITIAL_E, DEFAULT_R_HIT, DEFAULT_R_TICK, DEFAULT_TICK_INTERVAL, E_VALUE_CEIL,
+    E_VALUE_FLOOR, EValueEvictor,
+};
+pub use journal::{
+    CHECKSUM_STRIDE, JOURNAL_HEADER_SIZE, JOURNAL_MAGIC, JournalError, JournalHeader,
+    JournalPageRecord, PENDING_BYTE_OFFSET, checksum_sample_count, journal_checksum,
+    lock_byte_page,
+};
+pub use memory_page_snapshots::{
+    MemoryPageImage, MemoryPageSnapshots, MemorySnapshotCommit, MemorySnapshotSettlement,
+    MemorySnapshotTransaction, PageImageCaptureStats,
+};
+pub use page_buf::{
+    PageBuf, PageBufPool, PageBufPoolMetricsSnapshot, page_buffer_pool_metrics_snapshot,
+    reset_page_buffer_pool_metrics,
+};
+pub use page_cache::{
+    ArcEvictionConfig, DEFAULT_PAGE_BUFFER_MAX, PageCache, PageCacheEvictionPolicy,
+    PageCacheLightweightSnapshot, PageCacheMetricsSnapshot, PageCachePageSnapshot,
+    PageCacheQueueKind, ShardedPageCache, resolve_page_buffer_max,
+};
+pub use pager::{
+    ConnectionPagerOpenMode, PAGER_METADATA_PUBLICATION_CONTRACTS, PagerCommitProfileSnapshot,
+    PagerMetadataPublicationClass, PagerMetadataPublicationContract, PagerPublishedSnapshot,
+    ParallelWalPublicationIntent, RollbackCleanup, SimplePager, SimplePagerCheckpointWriter,
+    SimpleTransaction, WalCommitSyncPolicy, WalIndexReaderLease, WalIndexShmSource, pager_commit_profile_enabled,
+    pager_commit_profile_snapshot, remove_group_commit_queue, reset_pager_commit_profile,
+    reset_staged_page_overwrite_steals_total, set_pager_commit_profile_enabled,
+    staged_page_overwrite_steals_total,
+};
+pub use persistent_page_map::PersistentPageMap;
+pub use s3_fifo::{
+    QueueKind, QueueLocation, RolloutDecision, RolloutMetrics, RolloutPolicy, S3Fifo, S3FifoConfig,
+    S3FifoEvent, S3FifoRolloutGate,
+};
+pub use submodular_prefetch::{Candidate as PrefetchCandidate, expected_gain, greedy_select};
+pub use thompson_partitioner::{BetaArm, RESAMPLE_INTERVAL, ThompsonPartitioner};
+pub use traits::{
+    CheckpointMode, CheckpointPageWriter, CheckpointResult, JournalMode, MemoryMockMvccPager,
+    MemoryMockTransaction, MockCheckpointPageWriter, MockMvccPager, MockTransaction, MvccPager,
+    PagerCommitState, ParallelWalCommitReconciliation, TransactionHandle, TransactionKind,
+    TransactionMode, WalBackend, WalPublicationSnapshot,
+};
