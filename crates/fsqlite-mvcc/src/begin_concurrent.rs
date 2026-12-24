@@ -1197,29 +1197,37 @@ impl ConcurrentHandle {
         self.invalidate_witness_summaries();
     }
 
+    /// Capture a bounded write-intent footprint alongside a cell write witness
+    /// so the commit-time safe merge ladder can enforce the intent budget
+    /// without touching uncontended read-only paths.
+    fn record_cell_write_intent(&mut self, btree_root: PageNumber, tag: u64) {
+        let table = fsqlite_types::TableId::new(btree_root.get());
+        #[allow(clippy::cast_possible_wrap)]
+        let row_key = fsqlite_types::RowId::new(tag as i64);
+        let mut footprint = fsqlite_types::IntentFootprint::empty();
+        footprint.structural = fsqlite_types::StructuralEffects::NONE;
+        self.record_write_intent(fsqlite_types::IntentOp {
+            schema_epoch: self.snapshot.schema_epoch.get(),
+            footprint,
+            op: fsqlite_types::IntentOpKind::Update {
+                table,
+                key: row_key,
+                new_record: Vec::new(),
+            },
+        });
+    }
+
     /// Record a granular write witness for fine-grained SSI.
+    ///
+    /// Looks for a duplicate among all witnesses filed under the same page, and
+    /// a cell is filed under its b-tree's root: record the cells of a commit
+    /// with [`Self::refine_leaf_table_write_witnesses`].
     pub fn record_write_witness(&mut self, key: WitnessKey) {
-        // Capture a bounded write-intent footprint alongside fine-grained write
-        // witnesses so the commit-time safe merge ladder can enforce the intent
-        // budget without touching uncontended read-only paths.
         if let WitnessKey::Cell {
             btree_root, tag, ..
         } = &key
         {
-            let table = fsqlite_types::TableId::new(btree_root.get());
-            #[allow(clippy::cast_possible_wrap)]
-            let row_key = fsqlite_types::RowId::new(*tag as i64);
-            let mut footprint = fsqlite_types::IntentFootprint::empty();
-            footprint.structural = fsqlite_types::StructuralEffects::NONE;
-            self.record_write_intent(fsqlite_types::IntentOp {
-                schema_epoch: self.snapshot.schema_epoch.get(),
-                footprint,
-                op: fsqlite_types::IntentOpKind::Update {
-                    table,
-                    key: row_key,
-                    new_record: Vec::new(),
-                },
-            });
+            self.record_cell_write_intent(*btree_root, *tag);
         }
         if let Some(p) = witness_key_page(&key) {
             let witnesses = self.write_index.entry(p).or_default();
@@ -1314,59 +1322,127 @@ impl ConcurrentHandle {
         )
     }
 
-    /// Resolve the unique B-tree root associated with cell read witnesses on
-    /// `leaf`, if all point reads on `leaf` belong to a single table root.
+    /// The root of the B-tree whose cells this transaction read on each of
+    /// `leaves` (distinct pages), in their order: `None` for a leaf without a
+    /// cell read, or with point reads of more than one B-tree.
+    ///
+    /// One pass over the reads answers for all the leaves. A commit asks for
+    /// every table leaf it wrote, and a pass for each would cost the rows it
+    /// read times those leaves (bd-commit-witness-n2-3t936).
     #[must_use]
-    pub fn cell_read_root_for_leaf(&self, leaf: PageNumber) -> Option<PageNumber> {
-        let mut root: Option<PageNumber> = None;
+    pub fn cell_read_roots(
+        &self,
+        leaves: &[PageNumber],
+    ) -> smallvec::SmallVec<[Option<PageNumber>; 4]> {
+        struct Wanted {
+            leaf: PageNumber,
+            place: usize,
+            root: Option<PageNumber>,
+            several_roots: bool,
+        }
+
+        let mut roots = smallvec::smallvec![None; leaves.len()];
+        let mut wanted: smallvec::SmallVec<[Wanted; 4]> = leaves
+            .iter()
+            .enumerate()
+            .filter(|(_, leaf)| self.cell_read_leaves.contains(leaf))
+            .map(|(place, &leaf)| Wanted {
+                leaf,
+                place,
+                root: None,
+                several_roots: false,
+            })
+            .collect();
+        if wanted.is_empty() {
+            return roots;
+        }
+        wanted.sort_unstable_by_key(|wanted| wanted.leaf);
+        // Rows are read leaf by leaf: try the leaf of the read before.
+        let mut at = 0;
         for key in self.read_index.values().flatten() {
-            if let WitnessKey::Cell {
+            let WitnessKey::Cell {
                 btree_root,
                 leaf_page,
                 ..
             } = key
-                && *leaf_page == leaf
-            {
-                match root {
-                    None => root = Some(*btree_root),
-                    Some(existing) if existing == *btree_root => {}
-                    Some(_) => return None,
+            else {
+                continue;
+            };
+            if wanted[at].leaf != *leaf_page {
+                match wanted.binary_search_by_key(leaf_page, |wanted| wanted.leaf) {
+                    Ok(found) => at = found,
+                    Err(_) => continue,
                 }
             }
+            let leaf = &mut wanted[at];
+            leaf.several_roots |= leaf.root.is_some_and(|root| root != *btree_root);
+            leaf.root = Some(*btree_root);
         }
-        root
+        for leaf in wanted {
+            if !leaf.several_roots {
+                roots[leaf.place] = leaf.root;
+            }
+        }
+        roots
     }
 
-    /// Replace an implicit coarse `WitnessKey::Page(leaf_page)` write witness
-    /// with the exact modified table-cell witnesses proven by a diff of the
-    /// staged leaf page against its snapshot base (GH#548).
+    /// Replace the implicit coarse `WitnessKey::Page(leaf_page)` write witness
+    /// of each leaf in `leaves` (its page, the root of its B-tree, the tags of
+    /// its changed cells) with the exact modified table-cell witnesses proven
+    /// by a diff of the staged leaf page against its snapshot base (GH#548).
     ///
     /// Leaves `page_states` (FCW & page locks) untouched so FCW and merge-ladder
     /// checks continue to observe `leaf_page`, while SSI evaluates rw-edges at
     /// exact cell granularity (still conflicting with any range-scan
     /// `WitnessKey::Page` witness on `leaf_page` or `btree_root`).
-    pub fn refine_leaf_table_write_witnesses(
+    ///
+    /// Takes all the leaves of a commit at once. A cell is filed under the root
+    /// of its B-tree, so looking for a duplicate at every cell cost the square
+    /// of the rows a commit changed, under the registry lock
+    /// (bd-commit-witness-n2-3t936). Here the cells join their files first, and
+    /// each file is freed of duplicates once. There are some when a commit that
+    /// ended in BUSY is tried again.
+    pub fn refine_leaf_table_write_witnesses<'a>(
         &mut self,
-        leaf_page: PageNumber,
-        btree_root: PageNumber,
-        cell_tags: &[u64],
+        leaves: impl IntoIterator<Item = (PageNumber, PageNumber, &'a [u64])>,
     ) {
-        if cell_tags.is_empty() {
-            return;
-        }
-        if let Some(witnesses) = self.write_index.get_mut(&leaf_page) {
-            witnesses
-                .retain(|existing| !matches!(existing, WitnessKey::Page(p) if *p == leaf_page));
-            if witnesses.is_empty() {
-                self.write_index.remove(&leaf_page);
+        let mut roots: smallvec::SmallVec<[PageNumber; 4]> = smallvec::SmallVec::new();
+        for (leaf_page, btree_root, cell_tags) in leaves {
+            if cell_tags.is_empty() {
+                continue;
+            }
+            if let Some(witnesses) = self.write_index.get_mut(&leaf_page) {
+                witnesses
+                    .retain(|existing| !matches!(existing, WitnessKey::Page(p) if *p == leaf_page));
+                if witnesses.is_empty() {
+                    self.write_index.remove(&leaf_page);
+                }
+            }
+            for &tag in cell_tags {
+                self.record_cell_write_intent(btree_root, tag);
+            }
+            self.write_index
+                .entry(btree_root)
+                .or_default()
+                .extend(cell_tags.iter().map(|&tag| WitnessKey::Cell {
+                    btree_root,
+                    leaf_page,
+                    tag,
+                }));
+            if roots.last() != Some(&btree_root) {
+                roots.push(btree_root);
             }
         }
-        for &tag in cell_tags {
-            self.record_write_witness(WitnessKey::Cell {
-                btree_root,
-                leaf_page,
-                tag,
-            });
+        if roots.is_empty() {
+            return;
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        for root in roots {
+            if let Some(witnesses) = self.write_index.get_mut(&root) {
+                witnesses.sort_unstable();
+                witnesses.dedup();
+            }
         }
         self.invalidate_witness_summaries();
     }
@@ -9476,6 +9552,160 @@ mod tests {
             }
         }
         assert!(overlapping > keys.len() && overlapping < keys.len() * keys.len());
+    }
+
+    /// bd-commit-witness-n2-3t936: given all at once, the leaves of a commit
+    /// get the roots and the cells they get one by one: a root only where the
+    /// point reads belong to one b-tree, and each changed cell once, however
+    /// often a commit that is tried again names it.
+    #[test]
+    fn test_leaves_refined_together_equal_leaves_refined_one_by_one() {
+        /// The root of `leaf`, by a pass over the reads for this leaf alone.
+        fn root_of(handle: &ConcurrentHandle, leaf: PageNumber) -> Option<PageNumber> {
+            let roots: BTreeSet<PageNumber> = handle
+                .read_index
+                .values()
+                .flatten()
+                .filter_map(|key| match key {
+                    WitnessKey::Cell {
+                        btree_root,
+                        leaf_page,
+                        ..
+                    } if *leaf_page == leaf => Some(*btree_root),
+                    _ => None,
+                })
+                .collect();
+            if roots.len() == 1 {
+                roots.first().copied()
+            } else {
+                None
+            }
+        }
+
+        /// Refine one leaf, looking for each cell among all those before it.
+        fn refine_one(
+            handle: &mut ConcurrentHandle,
+            leaf_page: PageNumber,
+            btree_root: PageNumber,
+            cell_tags: &[u64],
+        ) {
+            if cell_tags.is_empty() {
+                return;
+            }
+            if let Some(witnesses) = handle.write_index.get_mut(&leaf_page) {
+                witnesses.retain(|existing| !witness_is_page(existing, leaf_page));
+                if witnesses.is_empty() {
+                    handle.write_index.remove(&leaf_page);
+                }
+            }
+            for &tag in cell_tags {
+                handle.record_write_witness(WitnessKey::Cell {
+                    btree_root,
+                    leaf_page,
+                    tag,
+                });
+            }
+        }
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state % u64::from(bound)).expect("below a u32 bound")
+        };
+        let (mut one_root, mut several_roots, mut named_again) = (0, 0, 0);
+        for case in 0..600 {
+            let mut together = ConcurrentHandle::new(test_snapshot(10), test_token(3014));
+            let mut apart = ConcurrentHandle::new(test_snapshot(10), test_token(3015));
+            for _ in 0..below(12) {
+                let page = test_page(1 + below(8));
+                let key = match below(5) {
+                    0 => WitnessKey::Page(page),
+                    1 => WitnessKey::KeyRange {
+                        btree_root: test_page(1 + below(3)),
+                        lo: Vec::new(),
+                        hi: vec![1],
+                    },
+                    _ => WitnessKey::Cell {
+                        btree_root: test_page(1 + below(3)),
+                        leaf_page: page,
+                        tag: u64::from(below(4)),
+                    },
+                };
+                together.record_read_witness(key.clone());
+                apart.record_read_witness(key);
+            }
+            for page in (1..=8).map(test_page) {
+                together.record_write_witness(WitnessKey::Page(page));
+                apart.record_write_witness(WitnessKey::Page(page));
+            }
+            // The second round is the commit tried again.
+            for round in 0..2 {
+                let mut leaves: Vec<(PageNumber, PageNumber, Vec<u64>)> = Vec::new();
+                for page in (1..=8).map(test_page) {
+                    if below(2) == 0 {
+                        let tags = (0..below(5)).map(|_| u64::from(below(6))).collect();
+                        let at = usize::try_from(below(3))
+                            .expect("a usize")
+                            .min(leaves.len());
+                        leaves.insert(at, (page, test_page(1 + below(3)), tags));
+                    }
+                }
+                let pages: Vec<PageNumber> = leaves.iter().map(|(page, ..)| *page).collect();
+                let roots = together.cell_read_roots(&pages);
+                let expected: Vec<_> = pages.iter().map(|&page| root_of(&apart, page)).collect();
+                assert_eq!(roots.to_vec(), expected, "case {case}, round {round}");
+                one_root += roots.iter().flatten().count();
+                several_roots += pages
+                    .iter()
+                    .zip(&roots)
+                    .filter(|(page, root)| root.is_none() && apart.cell_read_leaves.contains(page))
+                    .count();
+
+                // A view built before must not outlive the refinement.
+                drop(HandleView::new(&mut together));
+                drop(HandleView::new(&mut apart));
+                together.refine_leaf_table_write_witnesses(
+                    leaves
+                        .iter()
+                        .map(|(leaf, root, tags)| (*leaf, *root, tags.as_slice())),
+                );
+                for (leaf, root, tags) in &leaves {
+                    refine_one(&mut apart, *leaf, *root, tags);
+                }
+                let mut keys = together.write_witness_keys();
+                keys.sort_unstable();
+                let mut expected = apart.write_witness_keys();
+                expected.sort_unstable();
+                assert_eq!(keys, expected, "case {case}, round {round}: {leaves:?}");
+                assert_eq!(together.intent_ops(), apart.intent_ops());
+                named_again += usize::from(together.intent_ops().len() > keys.len());
+                let together = HandleView::new(&mut together);
+                let apart = HandleView::new(&mut apart);
+                for page in (1..=8).map(test_page) {
+                    for read in [
+                        WitnessKey::Page(page),
+                        WitnessKey::Cell {
+                            btree_root: test_page(1),
+                            leaf_page: page,
+                            tag: 1,
+                        },
+                    ] {
+                        assert_eq!(
+                            together.check_write_overlap(&read),
+                            apart.check_write_overlap(&read),
+                            "case {case}, round {round}: {read:?} against {leaves:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            one_root > 100 && several_roots > 100 && named_again > 100,
+            "leaves with one root {one_root}, with several {several_roots}, \
+             rounds that named a cell again {named_again}"
+        );
     }
 
     #[test]

@@ -115227,11 +115227,14 @@ impl Connection {
             let Some(handle) = registry.get(session_id) else {
                 return;
             };
-            for (page, tags) in precomputed {
+            let pages: SmallVec<[PageNumber; 4]> =
+                precomputed.iter().map(|(page, _)| *page).collect();
+            let roots = handle.cell_read_roots(&pages);
+            for ((page, tags), root) in precomputed.iter().zip(roots) {
                 if tags.is_empty() {
                     continue;
                 }
-                let Some(btree_root) = handle.cell_read_root_for_leaf(*page).or_else(|| {
+                let Some(btree_root) = root.or_else(|| {
                     let only_this_non_header_page = handle
                         .read_set()
                         .iter()
@@ -115246,9 +115249,7 @@ impl Connection {
         if !refinements.is_empty()
             && let Some(mut handle) = registry.get_mut(session_id)
         {
-            for (leaf_page, btree_root, tags) in refinements {
-                handle.refine_leaf_table_write_witnesses(leaf_page, btree_root, tags);
-            }
+            handle.refine_leaf_table_write_witnesses(refinements);
         }
     }
 
@@ -115287,11 +115288,13 @@ impl Connection {
             let Some(handle) = registry.get(session_id) else {
                 return;
             };
-            for page in txn.write_set_page_numbers() {
+            let pages = txn.write_set_page_numbers();
+            let roots = handle.cell_read_roots(&pages);
+            for (page, root) in pages.into_iter().zip(roots) {
                 if page == PageNumber::ONE {
                     continue;
                 }
-                let Some(btree_root) = handle.cell_read_root_for_leaf(page).or_else(|| {
+                let Some(btree_root) = root.or_else(|| {
                     let only_this_non_header_page = handle
                         .read_set()
                         .iter()
@@ -115343,9 +115346,11 @@ impl Connection {
         if !refinements.is_empty()
             && let Some(mut handle) = registry.get_mut(session_id)
         {
-            for (leaf_page, btree_root, tags) in refinements {
-                handle.refine_leaf_table_write_witnesses(leaf_page, btree_root, &tags);
-            }
+            handle.refine_leaf_table_write_witnesses(
+                refinements.iter().map(|(leaf_page, btree_root, tags)| {
+                    (*leaf_page, *btree_root, tags.as_slice())
+                }),
+            );
         }
     }
 

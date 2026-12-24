@@ -20,6 +20,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use asupersync::runtime::RuntimeBuilder;
 use fsqlite::{Connection, FrankenError, SqliteValue, WriteMergeMode, WriteMergeStats};
@@ -1243,6 +1244,64 @@ fn two_writers_of_one_leaf_below_the_root_both_commit() {
             b.close().await.unwrap();
             assert_eq!(stock_check_and_read_kv(&path, "kv"), expected);
         }
+    });
+}
+
+/// bd-commit-witness-n2-3t936: a commit does not cost the square of the rows it
+/// changed. Before it is judged, each changed row found by its rowid becomes a
+/// witness, and each witness was compared with all those before it, under the
+/// lock that every other writer of the process needs to commit. The UPDATE just
+/// before, which costs the same for every row, is the measure: this commit took
+/// many times as long as it.
+#[test]
+fn a_commit_of_many_rows_costs_less_than_their_update() {
+    const ROWS: i64 = 60_000;
+    block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("many_rows.db");
+        let conn = open_wal_concurrent(&path, "SAFE").await;
+        conn.execute_batch(&format!(
+            "CREATE TABLE kv (id INTEGER PRIMARY KEY, k INTEGER, n INTEGER);
+             CREATE INDEX kv_k ON kv (k);
+             WITH RECURSIVE seq (id) AS (
+                 SELECT 1 UNION ALL SELECT id + 1 FROM seq WHERE id < {ROWS}
+             )
+             INSERT INTO kv SELECT id, 7, 20 FROM seq;"
+        ))
+        .await
+        .expect("seed the table");
+
+        // The rows are found through the index and keep their size: a scan or a
+        // split page would leave the page witnesses as they are.
+        let update = "UPDATE kv SET n = n + 1 WHERE k = 7;";
+        let program = conn.query(&format!("EXPLAIN {update}")).await.unwrap();
+        assert!(
+            program
+                .iter()
+                .any(|row| row.values()[1] == SqliteValue::Text("IdxRowid".into())),
+            "the index finds the rows"
+        );
+        conn.execute("BEGIN CONCURRENT;").await.unwrap();
+        let started = Instant::now();
+        conn.execute(update).await.expect("update the rows");
+        let updated = started.elapsed();
+        let started = Instant::now();
+        conn.execute("COMMIT;").await.expect("commit the rows");
+        let committed = started.elapsed();
+        eprintln!("{ROWS} rows: updated in {updated:?}, committed in {committed:?}");
+        assert!(
+            committed < updated,
+            "{ROWS} rows were updated in {updated:?} and committed in {committed:?}"
+        );
+        conn.close().await.unwrap();
+
+        let stock = rusqlite::Connection::open(&path).expect("stock open");
+        let changed: i64 = stock
+            .query_row("SELECT count(*) FROM kv WHERE n = 21;", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(changed, ROWS);
     });
 }
 
