@@ -294101,17 +294101,20 @@ mod sqlite_master_btree_tests {
                 conn.execute("COMMIT").await.unwrap();
             }
 
-            // Bytes returned by read syscalls: the probe's page reads go through
-            // pread, which the page-cache hit/miss counters do not see.
+            // Bytes returned by this thread's read syscalls: the probe's page
+            // reads go through pread, which the page-cache hit/miss counters do
+            // not see. The test runtime polls the query on this thread; the
+            // process-wide /proc/self/io would also count the reads of tests
+            // running beside it (bd-ykqmi).
             let read_bytes = || {
-                std::fs::read_to_string("/proc/self/io")
+                std::fs::read_to_string("/proc/thread-self/io")
                     .ok()
                     .and_then(|io| {
                         io.lines()
                             .find_map(|line| line.strip_prefix("rchar: "))
                             .and_then(|value| value.trim().parse::<u64>().ok())
                     })
-                    .expect("/proc/self/io rchar")
+                    .expect("/proc/thread-self/io rchar")
             };
             let conn = Connection::open_existing_schema_only(db_path).await.unwrap();
             let before = read_bytes();
@@ -294129,6 +294132,21 @@ mod sqlite_master_btree_tests {
             assert!(
                 read < 1024 * 1024,
                 "one sqlite_master query read {read} bytes of a ~12 MB file"
+            );
+
+            // The counter sees this connection's page reads: a query that reads
+            // every page of the table, as the unbounded probe did, counts far
+            // past the bound above.
+            let before = read_bytes();
+            let rows = conn
+                .query("SELECT sum(length(payload)) FROM bulk")
+                .await
+                .unwrap();
+            let scanned = read_bytes() - before;
+            assert_eq!(rows[0].get(0), Some(&SqliteValue::Integer(3_000 * 3_500)));
+            assert!(
+                scanned > 8 * 1024 * 1024,
+                "a full scan of the ~12 MB table counted only {scanned} bytes on this thread"
             );
         });
     }
