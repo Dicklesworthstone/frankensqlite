@@ -127051,7 +127051,28 @@ impl Connection {
                 order_by_follows_group_keys(&select.order_by, &group_by_exprs, &expanded_columns, "")
                     .map(|descending| (window, descending))
             });
-        if let Some((_, descending)) = &early_window
+        // bd-gbdir: otherwise the directions stock's sorter forms the groups
+        // in, when every source is a table.
+        let tie_directions = if early_window.is_none() {
+            let schema = self.schema.borrow();
+            join_sources
+                .iter()
+                .map(|source| match source {
+                    TableOrSubquery::Table { name, alias, .. } if name.schema.is_none() => schema
+                        .iter()
+                        .find(|table| table.name.eq_ignore_ascii_case(&name.name))
+                        .map(|table| (table, alias.as_deref().unwrap_or(&name.name))),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .and_then(|tables| sorted_group_tie_directions(select, &group_by_exprs, &tables))
+        } else {
+            None
+        };
+        if let Some(descending) = early_window
+            .as_ref()
+            .map(|(_, descending)| descending)
+            .or(tie_directions.as_ref())
             && descending.iter().any(|&desc| desc)
         {
             groups.sort_by(|(k1, _), (k2, _)| {
@@ -133047,8 +133068,25 @@ impl Connection {
                 StreamingGroupWindow::new(*window, reversed)
             })
         });
+        // bd-gbdir: otherwise the groups take the directions stock's sorter
+        // forms them in, which decide the order of the rows the ORDER BY ties.
+        // The streaming lanes give them by reversing their rows, so only when
+        // every one is DESC.
+        let tie_directions = if early_window.is_none() {
+            sorted_group_tie_directions(
+                select,
+                &group_by_exprs,
+                &[(&table_schema, effective_label)],
+            )
+        } else {
+            None
+        };
+        let ties_reversed = tie_directions
+            .as_ref()
+            .is_some_and(|directions| !directions.contains(&false));
         let simple_streaming_outputs = if minmax_bare_tracking.is_some()
             || keys_have_subqueries
+            || (tie_directions.is_some() && !ties_reversed)
             || self.scalar_function_overridden.get()
             || self.custom_aggregate_registered.get()
             || !lock_unpoisoned(self.collation_registry.as_ref())
@@ -133094,6 +133132,9 @@ impl Connection {
                 if is_distinct_select(select) {
                     let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
                     dedup_rows_collated(&mut result, &result_col_collations, &coll_snap);
+                }
+                if ties_reversed {
+                    result.reverse();
                 }
                 if !select.order_by.is_empty() {
                     sort_rows_by_order_terms_with_table(
@@ -133147,6 +133188,9 @@ impl Connection {
             if is_distinct_select(select) {
                 let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
                 dedup_rows_collated(&mut result, &result_col_collations, &coll_snap);
+            }
+            if ties_reversed {
+                result.reverse();
             }
             if !select.order_by.is_empty() {
                 sort_rows_by_order_terms_with_table(
@@ -133217,8 +133261,12 @@ impl Connection {
         }
 
         // bd-7td98: walk the groups in the ORDER BY's directions (see
-        // `early_window`).
-        if let Some((_, descending)) = &early_window
+        // `early_window`), or bd-gbdir: in those stock's sorter forms them in
+        // (see `tie_directions`).
+        if let Some(descending) = early_window
+            .as_ref()
+            .map(|(_, descending)| descending)
+            .or(tie_directions.as_ref())
             && descending.iter().any(|&desc| desc)
         {
             groups.sort_by(|(k1, _), (k2, _)| {
@@ -225204,6 +225252,105 @@ fn resolve_group_by_aliases(
         }
     }
     Ok(())
+}
+
+/// bd-gbdir: the directions stock's sorter forms a grouped SELECT's groups in,
+/// when some is DESC. SQLite gives each GROUP BY term the direction of the
+/// ORDER BY term in its place when the two lists have the same length,
+/// whatever the terms (sqlite3CopySortOrder), and its ORDER BY sort keeps the
+/// groups' order among the rows it ties: `GROUP BY x ORDER BY count(*) DESC`
+/// lists equal counts with x descending. A walk of an index, a key or the
+/// rowids gives the groups forward instead, so this is `None` wherever one may
+/// deliver a GROUP BY term: the rowid, a unique column, a column an index or
+/// primary key of its table leads with (or holds anywhere when a WHERE or a
+/// join may pin the columns before it), a name no table or two tables hold, an
+/// expression where a table has an expression index. DISTINCT keeps them
+/// forward too. `tables` are the FROM's, with their labels.
+fn sorted_group_tie_directions(
+    select: &SelectStatement,
+    group_by_exprs: &[Expr],
+    tables: &[(&TableSchema, &str)],
+) -> Option<Vec<bool>> {
+    if tables.is_empty()
+        || select.order_by.len() != group_by_exprs.len()
+        || is_distinct_select(select)
+    {
+        return None;
+    }
+    let directions: Vec<bool> = select
+        .order_by
+        .iter()
+        .map(|term| matches!(term.direction, Some(SortDirection::Desc)))
+        .collect();
+    if !directions.contains(&true) {
+        return None;
+    }
+    // An expression index leaves `columns` empty.
+    let expression_index = tables
+        .iter()
+        .any(|(table, _)| table.indexes.iter().any(|index| index.columns.is_empty()));
+    let pinned = tables.len() > 1
+        || matches!(
+            &select.body.select,
+            SelectCore::Select {
+                where_clause: Some(_),
+                ..
+            }
+        );
+    let holds = |columns: &[String], name: &str| {
+        columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))
+            .is_some_and(|position| position == 0 || pinned)
+    };
+    let may_deliver = |expr: &Expr| {
+        let (column_ref, collation) = match expr {
+            Expr::Column(column_ref, _) => (column_ref, None),
+            Expr::Collate {
+                expr, collation, ..
+            } => match &**expr {
+                Expr::Column(column_ref, _) => (column_ref, Some(&collation[..])),
+                _ => return expression_index,
+            },
+            _ => return expression_index,
+        };
+        if column_ref.schema.is_some() {
+            return true;
+        }
+        let name = &*column_ref.column;
+        let mut owners = tables
+            .iter()
+            .filter(|(_, label)| {
+                column_ref
+                    .table
+                    .as_deref()
+                    .is_none_or(|qualifier| qualifier.eq_ignore_ascii_case(label))
+            })
+            .filter_map(|(table, _)| {
+                table
+                    .columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(name))
+                    .map(|column| (*table, column))
+            });
+        // Not one table's column: the rowid, or a name no table or two hold.
+        let (Some((table, column)), None) = (owners.next(), owners.next()) else {
+            return true;
+        };
+        if collation.is_some_and(|collation| {
+            !collation.eq_ignore_ascii_case(column.collation.as_deref().unwrap_or("BINARY"))
+        }) {
+            return false;
+        }
+        column.is_ipk
+            || column.unique
+            || table.indexes.iter().any(|index| holds(&index.columns, name))
+            || table
+                .primary_key_constraints
+                .iter()
+                .any(|key| holds(key, name))
+    };
+    (!group_by_exprs.iter().any(may_deliver)).then_some(directions)
 }
 
 /// bd-7td98: whether a grouped SELECT's groups come out in its ORDER BY
