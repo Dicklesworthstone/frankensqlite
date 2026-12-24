@@ -16,7 +16,7 @@
 //!    SQLite reported orphaned pages ("Page 19 is never used").
 //!
 //! This keeper reproduces each reported sequence on current main and proves:
-//! bounded (non-corpus-proportional) resident memory across an
+//! bounded (non-corpus-proportional) anonymous resident memory across an
 //! `open_existing_schema_only` registration + incremental appends, unchanged
 //! main-database page accounting (`page_count` / `freelist_count`) across
 //! TEMP DDL, and stock SQLite (`rusqlite`) `quick_check` + `integrity_check`
@@ -29,8 +29,8 @@ use std::sync::{Mutex, PoisonError};
 
 use fsqlite::{Connection, SqliteValue};
 
-/// The RSS-based memory bound is only meaningful process-wide, so the three
-/// keeper tests serialize on this guard instead of running concurrently.
+/// The memory bound is only meaningful process-wide, so the keeper tests
+/// serialize on this guard instead of running concurrently.
 static KEEPER_SERIAL: Mutex<()> = Mutex::new(());
 
 /// Seeded corpus rows. At ~1 KiB of body text per row this puts well over
@@ -39,12 +39,13 @@ static KEEPER_SERIAL: Mutex<()> = Mutex::new(());
 /// resident-memory bound below by a wide margin.
 const SEED_ROWS: i64 = 40_000;
 
-/// Maximum permitted resident-set growth (bytes) across the schema-only open
-/// plus all incremental append batches. Eager hydration of the seeded corpus
-/// would add at least the corpus size (> 40 MiB); the bound sits at half that
-/// to keep clear air between legitimate bounded allocation and regression.
+/// Maximum permitted growth of anonymous resident memory (bytes) across the
+/// schema-only open plus all incremental append batches. Eager hydration of
+/// the seeded corpus would add at least the corpus size (> 40 MiB) of heap;
+/// the bound sits at half that to keep clear air between legitimate bounded
+/// allocation and regression.
 ///
-/// Only the Linux RSS assertion (via `/proc`) consumes this bound; a bare
+/// Only the Linux assertion (via `/proc`) consumes this bound; a bare
 /// definition was dead on macOS and broke the workspace `-D warnings` gate.
 #[cfg(target_os = "linux")]
 const MAX_RESIDENT_GROWTH_BYTES: u64 = 24 * 1024 * 1024;
@@ -54,17 +55,46 @@ const MAX_RESIDENT_GROWTH_BYTES: u64 = 24 * 1024 * 1024;
 const APPEND_BATCH_ROWS: i64 = 40;
 const APPEND_BATCHES: i64 = 3;
 
+/// Resident bytes of one kind (`RssAnon` or `RssFile`) from `/proc/self/status`.
+///
+/// The bound applies to `RssAnon`: hydrating the corpus (the #290 OOM) is heap.
+/// `RssFile` is mostly this test binary's code, paged in the first time a path
+/// runs, and says nothing about the corpus. The old bound on all of RSS failed
+/// with 24.8-29.3 MB of growth against 25.2 MB. In a run the old bound would have
+/// failed too, RssAnon grew by 40 KB and RssFile by 30.9 MB.
 #[cfg(target_os = "linux")]
-fn resident_bytes() -> u64 {
-    let statm = std::fs::read_to_string("/proc/self/statm").expect("read /proc/self/statm");
-    let pages: u64 = statm
-        .split_whitespace()
-        .nth(1)
-        .expect("statm resident field")
+fn resident_bytes(kind: &str) -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    let kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix(kind)?.strip_prefix(':'))
+        .unwrap_or_else(|| panic!("/proc/self/status has no {kind} line"))
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
         .parse()
-        .expect("statm resident field parses");
-    let page_size = 4096;
-    pages * page_size
+        .unwrap_or_else(|_| panic!("{kind} parses"));
+    kib * 1024
+}
+
+/// The meter itself sees heap: without this a `RssAnon` reader that always
+/// returned the same number would let the keeper below pass on hydration.
+#[cfg(target_os = "linux")]
+#[test]
+fn gh290_anonymous_resident_meter_sees_heap_growth() {
+    let _serial = KEEPER_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = resident_bytes("RssAnon");
+    let heap = std::hint::black_box(vec![
+        1_u8;
+        usize::try_from(MAX_RESIDENT_GROWTH_BYTES * 2).unwrap()
+    ]);
+    let after = resident_bytes("RssAnon");
+    assert!(
+        after.saturating_sub(before) >= MAX_RESIDENT_GROWTH_BYTES,
+        "a touched heap buffer of {} bytes moved RssAnon by only {} bytes",
+        heap.len(),
+        after.saturating_sub(before)
+    );
 }
 
 fn seed_body(i: i64) -> String {
@@ -145,7 +175,7 @@ fn gh290_contentless_fts5_registration_appends_stay_bounded() {
         );
 
         #[cfg(target_os = "linux")]
-        let resident_before = resident_bytes();
+        let (anon_before, file_before) = (resident_bytes("RssAnon"), resident_bytes("RssFile"));
 
         // Registration: writable schema-only open of the seeded database.
         let conn = Connection::open_existing_schema_only(&db_str)
@@ -179,14 +209,17 @@ fn gh290_contentless_fts5_registration_appends_stay_bounded() {
 
         #[cfg(target_os = "linux")]
         {
-            let resident_after = resident_bytes();
-            let growth = resident_after.saturating_sub(resident_before);
+            let growth = resident_bytes("RssAnon").saturating_sub(anon_before);
+            let file_growth = resident_bytes("RssFile").saturating_sub(file_before);
+            eprintln!(
+                "gh290 registration + appends: RssAnon +{growth} bytes, RssFile +{file_growth} bytes"
+            );
             assert!(
                 growth < MAX_RESIDENT_GROWTH_BYTES,
                 "schema-only registration + appends must not hydrate the \
-                 historical corpus: resident grew by {growth} bytes \
-                 (bound {MAX_RESIDENT_GROWTH_BYTES}); this is the GH #290 OOM \
-                 mechanism"
+                 historical corpus: anonymous resident memory grew by {growth} \
+                 bytes (bound {MAX_RESIDENT_GROWTH_BYTES}); this is the GH #290 \
+                 OOM mechanism"
             );
         }
 
