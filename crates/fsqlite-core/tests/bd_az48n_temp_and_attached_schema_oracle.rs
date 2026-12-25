@@ -629,6 +629,271 @@ fn grouping_a_temp_table_reads_its_primary_key() {
     ]);
 }
 
+/// Reads of TEMP tables `p(id, k, v)` and `q(id, pid, n)`, most of them of a
+/// shape a prepared statement answers without a program, and their parameters.
+const KEY_READS: &[(&str, &[i64])] = &[
+    ("SELECT * FROM p", &[]),
+    ("SELECT id, k, v FROM p", &[]),
+    ("SELECT * FROM p ORDER BY id DESC LIMIT 2", &[]),
+    ("SELECT id, k, v FROM p ORDER BY v LIMIT 3", &[]),
+    (
+        "SELECT q.n, (SELECT p.v FROM p WHERE p.id = q.pid) FROM q LIMIT 3",
+        &[],
+    ),
+    (
+        "SELECT q.id, (SELECT p.id FROM p WHERE p.id = q.pid) FROM q LIMIT 3",
+        &[],
+    ),
+    ("SELECT count(*) FROM p", &[]),
+    ("SELECT count(*), sum(id) FROM p", &[]),
+    ("SELECT count(*) FROM p WHERE v LIKE '%a%'", &[]),
+    ("SELECT count(*) FROM p WHERE id LIKE '%1%'", &[]),
+    (
+        "SELECT count(*) FROM q WHERE pid IN (SELECT id FROM p)",
+        &[],
+    ),
+    (
+        "SELECT count(*) FROM q WHERE pid IN (SELECT id FROM p WHERE id < 3)",
+        &[],
+    ),
+    ("SELECT upper(v), length(v) FROM p", &[]),
+    ("SELECT id, substr(v, 1, 2) FROM p", &[]),
+    ("SELECT k, group_concat(id) FROM p GROUP BY k", &[]),
+    ("SELECT k, group_concat(v, '-') FROM p GROUP BY k", &[]),
+    ("SELECT id, group_concat(v) FROM p GROUP BY id", &[]),
+    ("SELECT p.v, q.n FROM p JOIN q ON q.pid = p.id", &[]),
+    ("SELECT p.id, q.id FROM p LEFT JOIN q ON q.pid = p.id", &[]),
+    ("SELECT p.id, q.n FROM q JOIN p ON p.id = q.pid", &[]),
+    (
+        "SELECT p.v, count(*), sum(q.id) FROM p JOIN q ON q.pid = p.id GROUP BY p.v",
+        &[],
+    ),
+    (
+        "SELECT p.v, count(*), sum(q.id) FROM p JOIN q ON q.pid = p.k GROUP BY p.v",
+        &[],
+    ),
+    (
+        "SELECT p.id, count(*), sum(q.n) FROM p JOIN q ON q.pid = p.id GROUP BY p.id",
+        &[],
+    ),
+    (
+        "SELECT p.v, count(*) FROM p JOIN q ON q.pid = p.id GROUP BY p.v HAVING count(*) > 1",
+        &[],
+    ),
+    (
+        "WITH top AS (SELECT k, sum(id) AS total FROM p GROUP BY k ORDER BY total DESC LIMIT 1) \
+         SELECT p.v, p.id FROM p JOIN top ON p.k = top.k",
+        &[],
+    ),
+    ("SELECT * FROM p WHERE id = ?1", &[3]),
+    ("SELECT v, id FROM p WHERE id = ?1", &[3]),
+    ("SELECT * FROM p WHERE k = ?1", &[2]),
+    ("SELECT id, v FROM p WHERE k = ?1", &[2]),
+    ("SELECT * FROM p WHERE id >= ?1 AND id < ?2", &[2, 4]),
+    ("SELECT count(*) FROM p WHERE id >= ?1 AND id < ?2", &[2, 4]),
+    ("SELECT max(id), min(id), total(id) FROM p", &[]),
+];
+
+/// Writes into the tables of [`KEY_READS`].
+const KEY_WRITES: &[(&str, &[i64])] = &[
+    ("INSERT INTO p(k, v) VALUES (?1, ?2)", &[9, 90]),
+    ("INSERT INTO p(id, k, v) VALUES (?1, ?2, ?3)", &[40, 3, 30]),
+    (
+        "INSERT OR REPLACE INTO p(id, k, v) VALUES (?1, ?2, ?3)",
+        &[2, 8, 80],
+    ),
+    ("UPDATE p SET v = ?2 WHERE id = ?1", &[3, 33]),
+    ("UPDATE p SET id = id + ?1 WHERE id = ?2", &[100, 1]),
+    ("UPDATE q SET n = n + 1 WHERE pid = ?1", &[2]),
+    ("DELETE FROM q WHERE id = ?1", &[2]),
+    ("DELETE FROM p WHERE id = ?1", &[4]),
+];
+
+/// What makes a connection read its catalog again, and whether another
+/// connection to the same file does it.
+const CATALOG_RELOADS: &[(&str, bool)] = &[
+    ("SELECT 1", false),
+    ("INSERT INTO m VALUES (1)", false),
+    ("CREATE TABLE made(z)", false),
+    (
+        "BEGIN; CREATE TABLE gone(z); INSERT INTO m VALUES (2); ROLLBACK",
+        false,
+    ),
+    (
+        "SAVEPOINT s; CREATE TABLE gone(z); ROLLBACK TO s; RELEASE s",
+        false,
+    ),
+    ("VACUUM", false),
+    ("CREATE TABLE by_a_peer(z)", true),
+];
+
+async fn run_ours(
+    statement: &fsqlite_core::connection::PreparedStatement<'_>,
+    params: &[i64],
+    writes: bool,
+) -> Vec<Vec<String>> {
+    let params: Vec<SqliteValue> = params.iter().map(|&n| SqliteValue::Integer(n)).collect();
+    let rows = if writes {
+        let changed = statement.execute_with_params(&params).await;
+        changed.map(|changed| vec![vec![changed.to_string()]])
+    } else {
+        let rows = statement.query_with_params(&params).await;
+        rows.map(|rows| {
+            rows.iter()
+                .map(|row| row.values().iter().map(tag_f).collect())
+                .collect()
+        })
+    };
+    rows.unwrap_or_else(|e| vec![vec![format!("<ERR {e}>")]])
+}
+
+fn run_stock(
+    statement: &mut rusqlite::Statement<'_>,
+    params: &[i64],
+    writes: bool,
+) -> Vec<Vec<String>> {
+    let params = rusqlite::params_from_iter(params);
+    if writes {
+        return vec![vec![statement.execute(params).expect("stock").to_string()]];
+    }
+    let width = statement.column_count();
+    statement
+        .query_map(params, |row| {
+            Ok((0..width)
+                .map(|i| tag_r(&row.get_unwrap::<_, rusqlite::types::Value>(i)))
+                .collect::<Vec<_>>())
+        })
+        .and_then(Iterator::collect)
+        .expect("stock")
+}
+
+/// The rows as they came where the statement orders them, else sorted.
+fn in_order(sql: &str, mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let after_subqueries = sql.rsplit(')').next().unwrap_or(sql);
+    if !after_subqueries.contains("ORDER BY") {
+        rows.sort();
+    }
+    rows
+}
+
+/// Prepares every statement on both engines, reloads the catalog, runs them,
+/// and runs the reads once more prepared anew.
+async fn compare_after_reload(
+    file: bool,
+    setup: &str,
+    (reload, by_a_peer): (&str, bool),
+    failures: &mut Vec<String>,
+) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = |name: &str| {
+        if file {
+            let path = dir.path().join(name);
+            path.to_str().expect("utf-8 path").to_owned()
+        } else {
+            ":memory:".to_owned()
+        }
+    };
+    let (ours_path, stock_path) = (path("ours.db"), path("stock.db"));
+    let f = Connection::open(&ours_path).await.expect("open");
+    let r = rusqlite::Connection::open(&stock_path).expect("stock open");
+    f.execute_batch(setup).await.expect("setup");
+    r.execute_batch(setup).expect("stock setup");
+
+    let mut prepared = Vec::new();
+    for (statements, writes) in [(KEY_READS, false), (KEY_WRITES, true)] {
+        for &(sql, params) in statements {
+            let ours = f.prepare(sql).await.expect(sql);
+            prepared.push((sql, params, writes, ours, r.prepare(sql).expect(sql)));
+        }
+    }
+    if by_a_peer {
+        let peer = Connection::open(&ours_path).await.expect("open a peer");
+        peer.execute_batch(reload).await.expect(reload);
+        peer.close().await.expect("close the peer");
+        let peer = rusqlite::Connection::open(&stock_path).expect("stock peer");
+        peer.execute_batch(reload).expect(reload);
+    } else {
+        f.execute_batch(reload).await.expect(reload);
+        r.execute_batch(reload).expect(reload);
+    }
+
+    let mut note = |how: &str, sql: &str, ours, theirs| {
+        let (ours, theirs) = (in_order(sql, ours), in_order(sql, theirs));
+        if ours != theirs {
+            failures.push(format!(
+                "[file={file}, {how} `{reload}`] `{sql}`:\n  frank {ours:?}\n  stock {theirs:?}"
+            ));
+        }
+    };
+    for (sql, params, writes, ours, theirs) in &mut prepared {
+        let rows = run_ours(ours, params, *writes).await;
+        let expected = run_stock(theirs, params, *writes);
+        note("prepared before", sql, rows, expected);
+        let again: &[&str] = if *writes {
+            &[
+                "SELECT id, k, v, rowid FROM p ORDER BY id",
+                "SELECT id, pid, n, rowid FROM q ORDER BY id",
+            ]
+        } else {
+            &[sql]
+        };
+        for sql in again {
+            let params: &[i64] = if *writes { &[] } else { params };
+            let ours = f.prepare(sql).await.expect(sql);
+            let rows = run_ours(&ours, params, false).await;
+            let expected = run_stock(&mut r.prepare(sql).expect(sql), params, false);
+            note("prepared after", sql, rows, expected);
+        }
+    }
+    drop(prepared);
+    f.close().await.expect("close");
+}
+
+/// bd-6u2mb: which column names a table's rowid was also kept in a map by
+/// table name, which every reload of the catalog filled again from the main
+/// schema alone. Prepared statements then read the NULL that stands for the
+/// INTEGER PRIMARY KEY in a TEMP table's rows.
+#[test]
+fn prepared_statements_read_a_temp_tables_key_after_a_reload() {
+    asupersync::test_utils::run_test(|| async {
+        let rows = "\
+            INSERT INTO temp.p(id, k, v) VALUES \
+              (1, 1, 'ann'), (2, 2, 'bob'), (3, 1, 'cat'), (4, 2, 'dan'), (7, 3, NULL);\
+            INSERT INTO temp.q(id, pid, n) VALUES \
+              (1, 1, 10), (2, 1, 11), (3, 2, 12), (4, 3, 13), (5, 3, 14), (6, 7, 15);\
+            CREATE INDEX temp.p_k ON p(k);\
+            CREATE INDEX temp.q_pid ON q(pid);";
+        let hidden = "\
+            CREATE TABLE p(x TEXT, y TEXT);\
+            CREATE TABLE q(other);\
+            INSERT INTO p VALUES ('main', 'main');\
+            INSERT INTO q VALUES ('main');";
+        let key_first = "\
+            CREATE TEMP TABLE p(id INTEGER PRIMARY KEY, k INTEGER, v TEXT);\
+            CREATE TEMP TABLE q(id INTEGER PRIMARY KEY, pid INTEGER, n INTEGER);";
+        let key_last = "\
+            CREATE TEMP TABLE p(v TEXT, k INTEGER, id INTEGER PRIMARY KEY);\
+            CREATE TEMP TABLE q(n INTEGER, pid INTEGER, id INTEGER PRIMARY KEY);";
+        let mut failures = Vec::new();
+        for tables in [key_first, key_last] {
+            for main_tables in ["", hidden] {
+                let setup = format!("CREATE TABLE m(a);{main_tables}{tables}{rows}");
+                for file in [false, true] {
+                    for &reload in CATALOG_RELOADS.iter().filter(|reload| file || !reload.1) {
+                        Box::pin(compare_after_reload(file, &setup, reload, &mut failures)).await;
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} differences from SQLite:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
 /// bd-tshix: `main.` in front of a table that a TEMP table hides.
 #[test]
 fn a_main_table_hidden_by_a_temp_table_can_be_replaced_into_and_indexed() {

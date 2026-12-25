@@ -1193,6 +1193,16 @@ impl TableSchema {
         !self.without_rowid && self.column_index(name).is_none() && is_hidden_rowid_alias_name(name)
     }
 
+    /// The INTEGER PRIMARY KEY column that is another name for the rowid. A
+    /// WITHOUT ROWID table has none, whatever its key's type.
+    #[must_use]
+    pub fn rowid_alias_column(&self) -> Option<usize> {
+        if self.without_rowid {
+            return None;
+        }
+        self.columns.iter().position(|column| column.is_ipk)
+    }
+
     /// Declared column indices in table-record order, or `None` when the
     /// record holds every declared column in declared order (bd-w4pr1.31).
     ///

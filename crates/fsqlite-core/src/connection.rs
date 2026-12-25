@@ -12424,8 +12424,8 @@ impl<'conn> PreparedStatement<'conn> {
         let current = swapped.as_deref().unwrap_or(self);
         // The prepared paths below copy the connection's statement state only
         // when they detect a use of the change counters, and several fast
-        // paths copy nothing, so it is projected here, once per call.
-        current.conn.sync_change_tracking_context();
+        // paths copy nothing, so it is projected here, once per run.
+        current.sync_statement_context();
         match op(current).await {
             Err(FrankenError::SchemaChanged)
                 if current.schema_change_is_reprepareable() && can_retry() => {}
@@ -16775,7 +16775,6 @@ struct SchemaSnapshot {
     shadowed_main_tables: Arc<HashMap<String, TableSchema>>,
     views: Arc<Vec<ViewDef>>,
     triggers: Arc<Vec<Arc<TriggerDef>>>,
-    rowid_alias_columns: Arc<HashMap<String, usize>>,
     autoincrement_tables: Arc<HashSet<String>>,
     original_ddl_sql: Arc<HashMap<String, String>>,
     next_master_rowid: i64,
@@ -18135,10 +18134,6 @@ struct TimeTravelImage {
     /// same-named TEMP table shadows. Decoding with the current schema instead
     /// would mis-shape rows after a later ALTER TABLE.
     pager_tables: Vec<TableSchema>,
-    /// IPK column per pager table, keyed like `rowid_alias_columns`. Derived
-    /// from `pager_tables` rather than copied from the connection, whose entry
-    /// for a shadowed `main` table's name describes the TEMP table instead.
-    rowid_alias_columns: HashMap<String, usize>,
     /// `(root page, IPK column)` of each TEMP rowid table in `base`. The
     /// mirror keeps a TEMP row's INTEGER PRIMARY KEY in its rowid and leaves
     /// the column slot empty, while historical reads take every column from
@@ -18160,7 +18155,6 @@ struct TimeTravelCatalog {
     temp_table_names: HashSet<String>,
     temp_table_sql: HashMap<i32, String>,
     shadowed_main_tables: HashMap<String, TableSchema>,
-    rowid_alias_columns: HashMap<String, usize>,
 }
 
 /// Installs a snapshot's catalog on the connection and restores the live one
@@ -19394,10 +19388,6 @@ pub struct Connection {
     suppress_auto_vacuum_commit: Cell<bool>,
     /// Differential-view subscriber registry for Bloodstream bootstrap/stream handoff.
     differential_registry: DifferentialRegistry,
-    /// Maps table name (lowercased) to the 0-based column index of the
-    /// `INTEGER PRIMARY KEY` column, which is an alias for `rowid`.
-    /// Used by fallback paths (GROUP BY, JOIN) to resolve rowid/\_rowid\_/oid.
-    rowid_alias_columns: TxnRestorableCell<HashMap<String, usize>>,
     /// bd-w9r11 (GH#222/#223): per-table descending flags for WITHOUT ROWID
     /// PRIMARY KEY columns, keyed by lowercase table name (one Vec<bool> per
     /// PK column, in PK order). Populated at CREATE TABLE and full schema
@@ -22145,7 +22135,6 @@ impl Connection {
             pending_page_size: Cell::new(None),
             suppress_auto_vacuum_commit: Cell::new(false),
             differential_registry: DifferentialRegistry::default(),
-            rowid_alias_columns: TxnRestorableCell::new(HashMap::new()),
             without_rowid_pk_desc: RefCell::new(HashMap::new()),
             original_ddl_sql: TxnRestorableCell::new(HashMap::new()),
             original_ddl_vtab_cache: Cell::new((u64::MAX, false)),
@@ -23452,7 +23441,6 @@ impl Connection {
             pending_page_size: Cell::new(None),
             suppress_auto_vacuum_commit: Cell::new(false),
             differential_registry: DifferentialRegistry::default(),
-            rowid_alias_columns: TxnRestorableCell::new(HashMap::new()),
             without_rowid_pk_desc: RefCell::new(HashMap::new()),
             original_ddl_sql: TxnRestorableCell::new(HashMap::new()),
             original_ddl_vtab_cache: Cell::new((u64::MAX, false)),
@@ -31962,15 +31950,10 @@ impl Connection {
             {
                 return Ok(None);
             }
-            let rowid_alias = self
-                .rowid_alias_columns
-                .borrow()
-                .get(&table.name.to_ascii_lowercase())
-                .copied();
             (
                 table.root_page,
                 col_idx,
-                rowid_alias,
+                table.rowid_alias_column(),
                 TypeAffinity::comparison_affinity(
                     Self::type_affinity_for_direct_insert(column.affinity),
                     TypeAffinity::Blob,
@@ -32252,7 +32235,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         table_name: &str,
         create_sql: &str,
     ) -> Result<Fts5PersistedContentStamp> {
@@ -32310,7 +32292,6 @@ impl Connection {
                         page_size,
                         reserved_per_page,
                         table,
-                        rowid_alias_columns,
                     )
                     .await?;
                 (Some(config_root), rows)
@@ -32985,7 +32966,6 @@ impl Connection {
         };
 
         let schema_snapshot: Vec<TableSchema> = self.schema.borrow().clone();
-        let alias_snapshot: HashMap<String, usize> = self.rowid_alias_columns.borrow().clone();
 
         // A contentless or external-content table keeps no `_content` rows: its
         // `_data` postings are the ONLY record of what was indexed. Hydrate the
@@ -33037,7 +33017,6 @@ impl Connection {
                             header.page_size,
                             header.reserved_per_page,
                             &schema_snapshot,
-                            &alias_snapshot,
                             table_name,
                             &args,
                         )
@@ -33051,7 +33030,6 @@ impl Connection {
                             header.page_size,
                             header.reserved_per_page,
                             &schema_snapshot,
-                            &alias_snapshot,
                             table_name,
                             &args,
                         )
@@ -36818,22 +36796,14 @@ impl Connection {
         }
         let _ = self.time_travel_materialized.borrow_mut().take();
         for name_lc in &temp_names {
-            self.rowid_alias_columns.borrow_mut().remove(name_lc);
             self.temp_autoincrement_tables.borrow_mut().remove(name_lc);
         }
-        let restored_main: Vec<(String, TableSchema)> = {
+        let restored_main: Vec<TableSchema> = {
             let mut shadowed = self.shadowed_main_tables.borrow_mut();
-            shadowed.drain().collect()
+            shadowed.drain().map(|(_, table)| table).collect()
         };
         if !restored_main.is_empty() {
-            let mut schema = self.schema.borrow_mut();
-            let mut aliases = self.rowid_alias_columns.borrow_mut();
-            for (name_lc, main_table) in restored_main {
-                if let Some(ipk_col) = main_table.columns.iter().position(|c| c.is_ipk) {
-                    aliases.insert(name_lc, ipk_col);
-                }
-                schema.push(main_table);
-            }
+            self.schema.borrow_mut().extend(restored_main);
         }
         self.views.borrow_mut().retain(|view| !view.temporary);
         self.triggers
@@ -38058,28 +38028,13 @@ impl Connection {
                 .cloned()
                 .collect()
         };
-        // The rule the full reload uses to build `rowid_alias_columns`.
-        let rowid_alias_columns: HashMap<String, usize> = pager_tables
-            .iter()
-            .filter(|table| !table.without_rowid)
-            .filter_map(|table| {
-                let ipk = table.columns.iter().position(|column| column.is_ipk)?;
-                Some((table.name.to_ascii_lowercase(), ipk))
-            })
-            .collect();
         let mirror_ipk_columns: Vec<(i32, usize)> = {
             let temp_table_names = self.temp_table_names.borrow();
             self.schema
                 .borrow()
                 .iter()
-                .filter(|table| {
-                    !table.without_rowid
-                        && temp_table_names.contains(&table.name.to_ascii_lowercase())
-                })
-                .filter_map(|table| {
-                    let ipk = table.columns.iter().position(|column| column.is_ipk)?;
-                    Some((table.root_page, ipk))
-                })
+                .filter(|table| temp_table_names.contains(&table.name.to_ascii_lowercase()))
+                .filter_map(|table| Some((table.root_page, table.rowid_alias_column()?)))
                 .collect()
         };
         let mut base = self.db.borrow().clone_for_snapshot(&cx)?;
@@ -38096,7 +38051,6 @@ impl Connection {
             temp_table_names: self.temp_table_names.borrow().clone(),
             temp_table_sql: self.temp_table_sql.borrow().clone(),
             shadowed_main_tables: self.shadowed_main_tables.borrow().clone(),
-            rowid_alias_columns: self.rowid_alias_columns.borrow().clone(),
         };
         Ok(TimeTravelImage {
             pages,
@@ -38107,7 +38061,6 @@ impl Connection {
             pages_read,
             base,
             pager_tables,
-            rowid_alias_columns,
             mirror_ipk_columns,
             text_encoding: self.db_text_encoding.get(),
             catalog,
@@ -38124,9 +38077,6 @@ impl Connection {
             shadowed_main_tables: self
                 .shadowed_main_tables
                 .replace(catalog.shadowed_main_tables),
-            rowid_alias_columns: self
-                .rowid_alias_columns
-                .replace(catalog.rowid_alias_columns),
         };
         self.rebuild_schema_indices();
         self.clear_compilation_reuse_caches();
@@ -38279,7 +38229,6 @@ impl Connection {
                 header.page_size,
                 header.reserved_per_page,
                 table,
-                &image.rowid_alias_columns,
                 image.text_encoding,
             )
             .await?;
@@ -55429,7 +55378,6 @@ impl Connection {
             self.shadowed_main_tables.version(),
             self.views.version(),
             self.triggers.version(),
-            self.rowid_alias_columns.version(),
             self.original_ddl_sql.version(),
             self.autoincrement_tables.version(),
         ]
@@ -63401,17 +63349,11 @@ impl Connection {
                 if let Some(main_table) =
                     self.shadowed_main_tables.borrow_mut().remove(&name_lc)
                 {
-                    if let Some(slot) = main_table.columns.iter().position(|col| col.is_ipk) {
-                        self.rowid_alias_columns
-                            .borrow_mut()
-                            .insert(name_lc.clone(), slot);
-                    }
                     schema.push(main_table);
                 }
             }
             self.temp_table_names.borrow_mut().remove(&name_lc);
             self.temp_table_sql.borrow_mut().remove(&root_page);
-            self.rowid_alias_columns.borrow_mut().remove(&name_lc);
             let in_txn_or_savepoint = self.in_transaction.get()
                 || !self.savepoints.borrow().is_empty()
                 || self.internal_statement_savepoint_depth.get() > 0;
@@ -68796,11 +68738,7 @@ impl Connection {
 
         // Determine which VALUES position maps to the INTEGER PRIMARY KEY
         // column so we can extract the user-supplied rowid.
-        let ipk_col_idx = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&table_name.to_ascii_lowercase())
-            .copied();
+        let ipk_col_idx = table_schema.rowid_alias_column();
         // Map from VALUES position to table target.
         let target_map: Vec<InsertTarget> = if insert.columns.is_empty() {
             (0..num_cols).map(InsertTarget::Column).collect()
@@ -70399,11 +70337,7 @@ impl Connection {
                     return Ok(None);
                 }
             }
-            let rowid_alias_col_idx = self
-                .rowid_alias_columns
-                .borrow()
-                .get(&table_name.to_ascii_lowercase())
-                .copied();
+            let rowid_alias_col_idx = table.rowid_alias_column();
             let mut reordered = Vec::with_capacity(table.columns.len());
             for (col_idx, column) in table.columns.iter().enumerate() {
                 if let Some(position) = listed_at[col_idx] {
@@ -70453,11 +70387,7 @@ impl Connection {
             return Ok(None);
         }
 
-        let rowid_alias_col_idx = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&table_name.to_ascii_lowercase())
-            .copied();
+        let rowid_alias_col_idx = table.rowid_alias_column();
         let compiled_row_values = row_values
             .iter()
             .map(Self::compile_prepared_direct_simple_insert_expr)
@@ -71444,11 +71374,7 @@ impl Connection {
         let Some(where_expr) = update.where_clause.as_ref() else {
             return Ok(None);
         };
-        let rowid_alias_col_idx = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&table.name.to_ascii_lowercase())
-            .copied();
+        let rowid_alias_col_idx = table.rowid_alias_column();
         let rowid_alias_name = select_table_rowid_alias_name(table, rowid_alias_col_idx);
         let table_label = update
             .table
@@ -71630,11 +71556,7 @@ impl Connection {
             // covered by the direct fast path; VDBE handles it.
             return Ok(None);
         };
-        let rowid_alias_col_idx = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&table.name.to_ascii_lowercase())
-            .copied();
+        let rowid_alias_col_idx = table.rowid_alias_column();
         let rowid_alias_name = select_table_rowid_alias_name(table, rowid_alias_col_idx);
         let table_label = delete
             .table
@@ -72013,11 +71935,7 @@ impl Connection {
             return false;
         }
 
-        let rowid_alias_column_index = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&table.name.to_ascii_lowercase())
-            .copied();
+        let rowid_alias_column_index = table.rowid_alias_column();
         let rowid_alias_name = select_table_rowid_alias_name(table, rowid_alias_column_index);
         let table_label = update
             .table
@@ -72111,11 +72029,7 @@ impl Connection {
             return false;
         }
 
-        let rowid_alias_column_index = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&table.name.to_ascii_lowercase())
-            .copied();
+        let rowid_alias_column_index = table.rowid_alias_column();
         let rowid_alias_name = select_table_rowid_alias_name(table, rowid_alias_column_index);
         let table_label = table_ref.alias.as_deref().unwrap_or(&table_ref.name.name);
         where_clause.is_some_and(|predicate| {
@@ -72610,7 +72524,6 @@ impl Connection {
         }
 
         let schema = self.schema.borrow();
-        let rowid_alias_columns = self.rowid_alias_columns.borrow();
 
         let spec = match predicate.as_ref() {
             Expr::Exists {
@@ -72658,12 +72571,8 @@ impl Connection {
                 if probe_label.eq_ignore_ascii_case(table_label) {
                     return None;
                 }
-                let probe_rowid_alias_name = select_table_rowid_alias_name(
-                    probe_table,
-                    rowid_alias_columns
-                        .get(&probe_table.name.to_ascii_lowercase())
-                        .copied(),
-                );
+                let probe_rowid_alias_name =
+                    select_table_rowid_alias_name(probe_table, probe_table.rowid_alias_column());
 
                 let mut terms = Vec::new();
                 flatten_and_terms(sub_where, &mut terms);
@@ -72776,12 +72685,8 @@ impl Connection {
                     .iter()
                     .find(|candidate| candidate.name.eq_ignore_ascii_case(&name.name))?;
                 let probe_label = alias.as_deref().unwrap_or(&name.name);
-                let probe_rowid_alias_name = select_table_rowid_alias_name(
-                    probe_table,
-                    rowid_alias_columns
-                        .get(&probe_table.name.to_ascii_lowercase())
-                        .copied(),
-                );
+                let probe_rowid_alias_name =
+                    select_table_rowid_alias_name(probe_table, probe_table.rowid_alias_column());
                 let Expr::Column(col_ref, _) = probe_expr else {
                     return None;
                 };
@@ -73204,11 +73109,7 @@ impl Connection {
             .iter()
             .find(|table| table.name.eq_ignore_ascii_case(&name.name))?;
         let table_label = alias.as_deref().unwrap_or(&name.name);
-        let rowid_alias_column_index = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&table.name.to_ascii_lowercase())
-            .copied();
+        let rowid_alias_column_index = table.rowid_alias_column();
         let rowid_alias_name = select_table_rowid_alias_name(table, rowid_alias_column_index);
         let order_source =
             select_table_value_source(table, table_label, &order_term.expr, rowid_alias_name)?;
@@ -73308,16 +73209,8 @@ impl Connection {
             .find(|table| table.name.eq_ignore_ascii_case(&right_name.name))?;
         let left_label = left_alias.as_deref().unwrap_or(&left_name.name);
         let right_label = right_alias.as_deref().unwrap_or(&right_name.name);
-        let left_rowid_alias_column_index = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&left_table.name.to_ascii_lowercase())
-            .copied();
-        let right_rowid_alias_column_index = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&right_table.name.to_ascii_lowercase())
-            .copied();
+        let left_rowid_alias_column_index = left_table.rowid_alias_column();
+        let right_rowid_alias_column_index = right_table.rowid_alias_column();
         let left_rowid_alias_name =
             select_table_rowid_alias_name(left_table, left_rowid_alias_column_index);
         let right_rowid_alias_name =
@@ -73661,16 +73554,8 @@ impl Connection {
             .find(|table| table.name.eq_ignore_ascii_case(&right_name.name))?;
         let left_label = left_alias.as_deref().unwrap_or(&left_name.name);
         let right_label = right_alias.as_deref().unwrap_or(&right_name.name);
-        let left_rowid_alias_column_index = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&left_table.name.to_ascii_lowercase())
-            .copied();
-        let right_rowid_alias_column_index = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&right_table.name.to_ascii_lowercase())
-            .copied();
+        let left_rowid_alias_column_index = left_table.rowid_alias_column();
+        let right_rowid_alias_column_index = right_table.rowid_alias_column();
         let left_rowid_alias_name =
             select_table_rowid_alias_name(left_table, left_rowid_alias_column_index);
         let right_rowid_alias_name =
@@ -73888,11 +73773,7 @@ impl Connection {
         else {
             return None;
         };
-        let rowid_alias_column_index = self
-            .rowid_alias_columns
-            .borrow()
-            .get(&table.name.to_ascii_lowercase())
-            .copied();
+        let rowid_alias_column_index = table.rowid_alias_column();
         if where_clause.is_none()
             && group_by.is_empty()
             && having.is_none()
@@ -74207,13 +74088,8 @@ impl Connection {
             return None;
         }
 
-        let rowid_alias_columns = self.rowid_alias_columns.borrow();
-        let outer_rowid_alias_name = select_table_rowid_alias_name(
-            outer_table,
-            rowid_alias_columns
-                .get(&outer_table.name.to_ascii_lowercase())
-                .copied(),
-        );
+        let outer_rowid_alias_name =
+            select_table_rowid_alias_name(outer_table, outer_table.rowid_alias_column());
         let outer_source = select_table_value_source(
             outer_table, outer_label, outer_result, outer_rowid_alias_name,
         )?;
@@ -74292,12 +74168,8 @@ impl Connection {
         {
             return None;
         }
-        let inner_rowid_alias_name = select_table_rowid_alias_name(
-            inner_table,
-            rowid_alias_columns
-                .get(&inner_table.name.to_ascii_lowercase())
-                .copied(),
-        );
+        let inner_rowid_alias_name =
+            select_table_rowid_alias_name(inner_table, inner_table.rowid_alias_column());
         let inner_source = select_table_value_source(
             inner_table, inner_label, inner_result, inner_rowid_alias_name,
         )?;
@@ -83671,7 +83543,6 @@ impl Connection {
                 header.page_size,
                 header.reserved_per_page,
                 &config_table,
-                &HashMap::new(),
                 table_name,
             )
             .await
@@ -96097,12 +95968,7 @@ impl Connection {
             if is_autoincrement {
                 autoincrement_table_name_by_root_page.insert(table.root_page, table.name.clone());
             }
-            // The rule the full reload uses for `rowid_alias_columns`, applied
-            // to this table's own columns: that map is keyed by name, which a
-            // TEMP table and the main table it shadows share.
-            if !table.without_rowid
-                && let Some(alias_idx) = table.columns.iter().position(|column| column.is_ipk)
-            {
+            if let Some(alias_idx) = table.rowid_alias_column() {
                 rowid_alias_col_by_root_page.insert(table.root_page, alias_idx);
             }
             table_column_count_by_root_page.insert(table.root_page, table.columns.len());
@@ -97058,17 +96924,6 @@ impl Connection {
                     );
                 }
                 let cx = self.op_cx()?;
-                // All validation that can reject the canonical layout must run
-                // before mutating connection-local schema maps.
-                let key = table_name.to_ascii_lowercase();
-                if target_is_temp || !self.temp_table_names.borrow().contains(&key) {
-                    let mut aliases = self.rowid_alias_columns.borrow_mut();
-                    if let Some(idx) = rowid_col_idx.filter(|_| !create.without_rowid) {
-                        aliases.insert(key, idx);
-                    } else {
-                        aliases.remove(&key);
-                    }
-                }
                 // bd-pkuz0: allocate the table's own root page before its
                 // PRIMARY KEY / UNIQUE autoindex roots, matching stock
                 // SQLite's `sqlite3StartTable` (which emits OP_CreateBtree for
@@ -97838,7 +97693,6 @@ impl Connection {
                     }
                 }
                 self.temp_table_names.borrow_mut().remove(&drop_name_lc);
-                self.rowid_alias_columns.borrow_mut().remove(&drop_name_lc);
                 self.temp_autoincrement_tables.borrow_mut().remove(&drop_name_lc);
                 // Dropping a TEMP table cascades to TEMP triggers bound to it
                 // (without touching triggers bound to a shadowed main table).
@@ -97851,9 +97705,6 @@ impl Connection {
                 if let Some(main_table) =
                     self.shadowed_main_tables.borrow_mut().remove(&drop_name_lc)
                 {
-                    if let Some(slot) = main_table.columns.iter().position(|col| col.is_ipk) {
-                        self.rowid_alias_columns.borrow_mut().insert(drop_name_lc.clone(), slot);
-                    }
                     self.schema.borrow_mut().push(main_table);
                 }
                 self.rebuild_schema_indices();
@@ -97972,9 +97823,6 @@ impl Connection {
                     self.db.borrow_mut().destroy_table(table.root_page);
                     for index in &table.indexes {
                         self.db.borrow_mut().destroy_table(index.root_page);
-                    }
-                    if !self.temp_table_names.borrow().contains(&name_key) {
-                        self.rowid_alias_columns.borrow_mut().remove(&name_key);
                     }
                     let dropped_key = name_key;
                     self.autoincrement_tables.borrow_mut().remove(&dropped_key);
@@ -98360,9 +98208,8 @@ impl Connection {
             let Some((main_root, new_key)) = self.main_rename_behind_temp(alter) else {
                 return self.execute_alter_table_impl(alter).await;
             };
-            let temp_rowid_alias = self.rowid_alias_columns.borrow().get(&new_key).copied();
             self.execute_alter_table_impl(alter).await?;
-            return self.park_renamed_main_behind_temp(main_root, new_key, temp_rowid_alias);
+            return self.park_renamed_main_behind_temp(main_root, new_key);
         }
 
         self.execute_visible_alter_drop_column(alter).await
@@ -98410,16 +98257,10 @@ impl Connection {
     /// Park the MAIN table at `root_page`, just renamed to `new_key`, behind
     /// the TEMP table of that name, as CREATE TABLE parks a new MAIN table
     /// (bd-wjrs0): unqualified references keep resolving to the TEMP table,
-    /// and `main.<name>` reaches the renamed one. The rename moved its rowid
-    /// alias to the new name over the TEMP table's, which `temp_rowid_alias`
-    /// restores. Without this both tables stayed visible under one name, both
-    /// listed as TEMP, and the main catalog read as malformed (bd-zowdu).
-    fn park_renamed_main_behind_temp(
-        &self,
-        root_page: i32,
-        new_key: String,
-        temp_rowid_alias: Option<usize>,
-    ) -> Result<()> {
+    /// and `main.<name>` reaches the renamed one. Without this both tables
+    /// stayed visible under one name, both listed as TEMP, and the main
+    /// catalog read as malformed (bd-zowdu).
+    fn park_renamed_main_behind_temp(&self, root_page: i32, new_key: String) -> Result<()> {
         {
             let mut schema = self.schema.borrow_mut();
             // TEMP roots come from their own descending namespace, so the
@@ -98437,14 +98278,7 @@ impl Connection {
             let renamed = schema.remove(position);
             self.shadowed_main_tables
                 .borrow_mut()
-                .insert(new_key.clone(), renamed);
-        }
-        {
-            let mut aliases = self.rowid_alias_columns.borrow_mut();
-            aliases.remove(&new_key);
-            if let Some(alias) = temp_rowid_alias {
-                aliases.insert(new_key, alias);
-            }
+                .insert(new_key, renamed);
         }
         self.rebuild_schema_indices();
         self.validate_schema_index();
@@ -98510,10 +98344,6 @@ impl Connection {
             table_name_lc: String,
             visible_slot: usize,
             temp_table: Option<TableSchema>,
-            temp_rowid_alias: Option<usize>,
-            /// The rowid alias registered under a RENAME TO's new name before
-            /// the rename: another TEMP table's, if one holds that name.
-            new_name_rowid_alias: Option<usize>,
         }
 
         impl Drop for ShadowedMainRestore<'_> {
@@ -98538,16 +98368,8 @@ impl Connection {
                     if self.connection.temp_table_names.borrow().contains(&new_key) {
                         // RENAME TO a name another TEMP table holds (allowed,
                         // as stock looks for a conflict in MAIN alone): the
-                        // main table stays parked, behind that TEMP table, which
-                        // gets back the rowid alias the rename moved over its
-                        // own (bd-zowdu).
-                        {
-                            let mut aliases = self.connection.rowid_alias_columns.borrow_mut();
-                            aliases.remove(&new_key);
-                            if let Some(alias) = self.new_name_rowid_alias {
-                                aliases.insert(new_key.clone(), alias);
-                            }
-                        }
+                        // main table stays parked, behind that TEMP table
+                        // (bd-zowdu).
                         self.connection
                             .shadowed_main_tables
                             .borrow_mut()
@@ -98559,16 +98381,6 @@ impl Connection {
                         // renamed main table occupies its new name.
                         self.connection.schema.borrow_mut().push(updated_main);
                     }
-                }
-                self.connection
-                    .rowid_alias_columns
-                    .borrow_mut()
-                    .remove(&self.table_name_lc);
-                if let Some(temp_alias) = self.temp_rowid_alias {
-                    self.connection
-                        .rowid_alias_columns
-                        .borrow_mut()
-                        .insert(self.table_name_lc.clone(), temp_alias);
                 }
                 self.connection
                     .temp_table_names
@@ -98598,36 +98410,14 @@ impl Connection {
             let mut schema = self.schema.borrow_mut();
             std::mem::replace(&mut schema[visible_slot], main_table)
         };
-        let temp_rowid_alias = self.rowid_alias_columns.borrow_mut().remove(&table_name_lc);
-        if let Some(main_alias) = self
-            .schema
-            .borrow()
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(&alter.table.name))
-            .and_then(|table| table.columns.iter().position(|column| column.is_ipk))
-        {
-            self.rowid_alias_columns
-                .borrow_mut()
-                .insert(table_name_lc.clone(), main_alias);
-        }
         self.temp_table_names.borrow_mut().remove(&table_name_lc);
         self.rebuild_schema_indices();
-        let new_name_rowid_alias = match &alter.action {
-            AlterTableAction::RenameTo(new_name) => self
-                .rowid_alias_columns
-                .borrow()
-                .get(&new_name.to_ascii_lowercase())
-                .copied(),
-            _ => None,
-        };
 
         let _restore = ShadowedMainRestore {
             connection: self,
             table_name_lc,
             visible_slot,
             temp_table: Some(temp_table),
-            temp_rowid_alias,
-            new_name_rowid_alias,
         };
         self.execute_visible_alter_drop_column(alter).await
     }
@@ -100149,23 +99939,9 @@ impl Connection {
                     }
                 }
 
-                // If the dropped column was the rowid alias (INTEGER PRIMARY
-                // KEY), remove the mapping so future inserts use auto-rowid.
-                let tbl_key = table.name.to_ascii_lowercase();
                 let table_clone = table.clone();
                 // Drop the schema borrow before calling delete_sqlite_master_row.
                 drop(schema);
-                let rowid_alias = self.rowid_alias_columns.borrow().get(&tbl_key).copied();
-                if let Some(alias_idx) = rowid_alias {
-                    if alias_idx == col_idx {
-                        self.rowid_alias_columns.borrow_mut().remove(&tbl_key);
-                    } else if alias_idx > col_idx {
-                        // Adjust index for the shifted column positions.
-                        self.rowid_alias_columns
-                            .borrow_mut()
-                            .insert(tbl_key, alias_idx - 1);
-                    }
-                }
                 for (root, idx_name) in &dropped_indexes {
                     if alters_temp_table {
                         self.temp_table_sql.borrow_mut().remove(root);
@@ -100195,12 +99971,6 @@ impl Connection {
         if let AlterTableAction::RenameTo(new_name) = &alter.action {
             let old_key = old_name.to_ascii_lowercase();
             let new_key = new_name.to_ascii_lowercase();
-            let removed_rowid = self.rowid_alias_columns.borrow_mut().remove(&old_key);
-            if let Some(idx) = removed_rowid {
-                self.rowid_alias_columns
-                    .borrow_mut()
-                    .insert(new_key.clone(), idx);
-            }
             // bd-w9r11: WITHOUT ROWID PK direction follows the rename. Keep
             // the old-name entry too: statement-level renames can be undone
             // by transaction rollback, which restores the schema snapshot
@@ -100298,9 +100068,6 @@ impl Connection {
                     shadowed.insert(new_key, schema.remove(position));
                 }
                 if let Some(main) = shadowed.remove(&old_key) {
-                    if let Some(column) = main.columns.iter().position(|col| col.is_ipk) {
-                        self.rowid_alias_columns.borrow_mut().insert(old_key, column);
-                    }
                     schema.push(main);
                 }
             }
@@ -100616,26 +100383,15 @@ impl Connection {
             self.note_live_vtab_renamed(&old_key, &new_key);
         }
 
-        // 4) Re-key the shadow tables' rowid-alias / WITHOUT ROWID PK maps
-        //    (keyed by lowercase name). `_data`/`_content`/`_docsize` carry an
-        //    INTEGER PRIMARY KEY rowid alias; `_idx`/`_config` are WITHOUT
-        //    ROWID. The generic rename path re-keys these for ordinary tables;
-        //    the shadows need the same treatment. The rowid-alias map is
-        //    restored by rollback; the PK-direction map is not, so, as in the
-        //    generic path (bd-w9r11), the old-name entry stays: a stale extra
-        //    entry is harmless, a missing one would read as ascending.
+        // 4) Re-key the PK-direction map (keyed by lowercase name) for the
+        //    WITHOUT ROWID shadow tables, `_idx` and `_config`, as the generic
+        //    rename path does for ordinary tables. Rollback does not restore
+        //    this map, so, as there (bd-w9r11), the old-name entry stays: a
+        //    stale extra entry is harmless, a missing one would read as
+        //    ascending.
         for (old_shadow, new_def) in old_shadow_names.iter().zip(new_shadow_defs.iter()) {
             let old_shadow_key = old_shadow.to_ascii_lowercase();
             let new_shadow_key = new_def.name.to_ascii_lowercase();
-            let removed_alias = self
-                .rowid_alias_columns
-                .borrow_mut()
-                .remove(&old_shadow_key);
-            if let Some(idx) = removed_alias {
-                self.rowid_alias_columns
-                    .borrow_mut()
-                    .insert(new_shadow_key.clone(), idx);
-            }
             let renamed_pk_desc = self
                 .without_rowid_pk_desc
                 .borrow()
@@ -103207,7 +102963,6 @@ impl Connection {
     /// Make `table` the visible table named `key`, and return the one it
     /// replaces. None is left when a schema reload found it dropped.
     fn replace_visible_table(&self, key: &str, table: TableSchema) -> Option<TableSchema> {
-        let rowid_alias = table.columns.iter().position(|column| column.is_ipk);
         let replaced = {
             let mut schema = self.schema.borrow_mut();
             let slot = schema
@@ -103221,12 +102976,6 @@ impl Connection {
                 }
             }
         };
-        let mut aliases = self.rowid_alias_columns.borrow_mut();
-        match rowid_alias {
-            Some(index) => aliases.insert(key.to_owned(), index),
-            None => aliases.remove(key),
-        };
-        drop(aliases);
         self.rebuild_schema_indices();
         replaced
     }
@@ -114252,7 +114001,6 @@ impl Connection {
                 shadowed_main_tables: self.shadowed_main_tables.share(),
                 views: self.views.share(),
                 triggers: self.triggers.share(),
-                rowid_alias_columns: self.rowid_alias_columns.share(),
                 autoincrement_tables: self.autoincrement_tables.share(),
                 original_ddl_sql: self.original_ddl_sql.share(),
                 next_master_rowid: *self.next_master_rowid.borrow(),
@@ -114291,7 +114039,6 @@ impl Connection {
         self.shadowed_main_tables.arm();
         self.views.arm();
         self.triggers.arm();
-        self.rowid_alias_columns.arm();
         self.autoincrement_tables.arm();
         self.original_ddl_sql.arm();
         self.snapshot_with_schema_state(SnapshotSchemaState::InCells {
@@ -114309,7 +114056,6 @@ impl Connection {
         self.shadowed_main_tables.end_txn();
         self.views.end_txn();
         self.triggers.end_txn();
-        self.rowid_alias_columns.end_txn();
         self.autoincrement_tables.end_txn();
         self.original_ddl_sql.end_txn();
     }
@@ -114399,7 +114145,6 @@ impl Connection {
                 let shadowed_main_tables_restored = self.shadowed_main_tables.restore_before_txn();
                 let views_restored = self.views.restore_before_txn();
                 let triggers_restored = self.triggers.restore_before_txn();
-                let rowid_alias_restored = self.rowid_alias_columns.restore_before_txn();
                 let autoincrement_restored = self.autoincrement_tables.restore_before_txn();
                 let original_ddl_restored = self.original_ddl_sql.restore_before_txn();
                 let catalog_restored = schema_restored
@@ -114408,7 +114153,6 @@ impl Connection {
                     || shadowed_main_tables_restored
                     || views_restored
                     || triggers_restored
-                    || rowid_alias_restored
                     || autoincrement_restored
                     || original_ddl_restored;
                 let schema_changed = catalog_restored
@@ -114462,8 +114206,6 @@ impl Connection {
             *self.views_by_name.borrow_mut() = new_views_by_name;
             self.triggers.restore_shared(&state.triggers);
             *self.triggers_by_name.borrow_mut() = new_triggers_by_name;
-            self.rowid_alias_columns
-                .restore_shared(&state.rowid_alias_columns);
             self.autoincrement_tables
                 .restore_shared(&state.autoincrement_tables);
             self.original_ddl_sql
@@ -137356,15 +137098,7 @@ impl Connection {
             .is_some_and(|schema| schema.eq_ignore_ascii_case("main"))
             && let Some(table) = self.shadowed_main_tables.borrow().get(&name_lc)
         {
-            // `rowid_alias_columns` is keyed by name, so under a shadow it may
-            // describe the TEMP table; derive the parked table's alias by the
-            // rule the schema reload uses.
-            let rowid_alias_column_index = if table.without_rowid {
-                None
-            } else {
-                table.columns.iter().position(|column| column.is_ipk)
-            };
-            return Some((table.clone(), rowid_alias_column_index));
+            return Some((table.clone(), table.rowid_alias_column()));
         }
         let table = self
             .schema
@@ -137372,15 +137106,9 @@ impl Connection {
             .iter()
             .find(|table| table.name.eq_ignore_ascii_case(&binding_name.name))
             .cloned()?;
-        // Materialized CTEs can shadow an INTEGER PRIMARY KEY table without
-        // owning its rowid alias. Resolve the alias from the selected schema:
-        // the name-keyed map still describes the persistent table and would
-        // replace the CTE's values with synthetic materialization rowids.
-        let rowid_alias_column_index = if table.without_rowid {
-            None
-        } else {
-            table.columns.iter().position(|column| column.is_ipk)
-        };
+        // A materialized CTE can hide an INTEGER PRIMARY KEY table without
+        // having a rowid alias itself.
+        let rowid_alias_column_index = table.rowid_alias_column();
         Some((table, rowid_alias_column_index))
     }
 
@@ -150818,13 +150546,9 @@ impl Connection {
             })?;
             Self::validate_insert_target_columns(table_schema, &insert.table, &insert.columns)?;
             self.validate_table_index_runtime_dependencies(table_schema)?;
-            // bd-rwaxp: derive the rowid-alias (INTEGER PRIMARY KEY) column from
-            // the resolved schema — the same source the SELECT read path and the
-            // shadowed-main branch already use. The connection-local
-            // `rowid_alias_columns` name map can lag the schema for TEMP tables,
-            // which made a multi-row parameterized INSERT auto-generate rowids
-            // (dropping the bound IPK, e.g. VALUES(?1),(?2) → [1,2] instead of
-            // [1,1000000]) while the read still returned rowids
+            // bd-rwaxp: the resolved table's own INTEGER PRIMARY KEY, as every
+            // read takes it. Without it a multi-row parameterized INSERT into a
+            // TEMP table numbered its rows itself and dropped the bound keys
             // (test_temp_sparse_ipk_driver_join_preserves_all_parameterized_values).
             table_schema.columns.iter().position(|column| column.is_ipk)
         };
@@ -150998,15 +150722,9 @@ impl Connection {
                 name: update.table.name.name.clone(),
             })?;
             self.validate_table_index_runtime_dependencies(table)?;
-            // bd-p8byg: resolve the rowid alias from the RESOLVED table's schema
-            // (`is_ipk`), never the connection-global `rowid_alias_columns` name-map.
-            // For a TEMP table shadowing a same-named main table, that bare-name map
-            // resolves to main.t's leading-IPK index instead of temp.t's non-leading
-            // INTEGER PRIMARY KEY, so UPDATE would treat a decoy column as the rowid
-            // -> NewRowid -> the row's rowid silently moves -> a later INSERT collides
-            // (PRIMARY KEY constraint failed). INSERT (compile_table_insert) and
-            // DELETE already resolve via `is_ipk`; this makes UPDATE consistent. For a
-            // normal table the name-map already equals the is_ipk index (no change).
+            // bd-p8byg: the RESOLVED table's own INTEGER PRIMARY KEY. A TEMP table
+            // that hides a main table of its name may have its key elsewhere; with
+            // the main table's column UPDATE moved the row to a new rowid.
             table.columns.iter().position(|column| column.is_ipk)
         };
         let mut builder = ProgramBuilder::new();
@@ -153755,7 +153473,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         table: &TableSchema,
-        rowid_alias_columns: &HashMap<String, usize>,
     ) -> Result<Vec<(i64, Vec<SqliteValue>)>> {
         Self::read_storage_table_rows_with_encoding(
             cx,
@@ -153763,7 +153480,6 @@ impl Connection {
             page_size,
             reserved_per_page,
             table,
-            rowid_alias_columns,
             self.db_text_encoding.get(),
         )
         .await
@@ -153777,7 +153493,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         table: &TableSchema,
-        rowid_alias_columns: &HashMap<String, usize>,
         text_encoding: TextEncoding,
     ) -> Result<Vec<(i64, Vec<SqliteValue>)>> {
         if table.root_page <= 0 {
@@ -153792,9 +153507,7 @@ impl Connection {
             reserved_per_page,
             !table.without_rowid,
         );
-        let ipk_col_idx = rowid_alias_columns
-            .get(&table.name.to_ascii_lowercase())
-            .copied();
+        let ipk_col_idx = table.rowid_alias_column();
         let mut rows = Vec::new();
 
         if cursor.first(cx).await? {
@@ -153859,7 +153572,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         table_name: &str,
         args: &[String],
     ) -> Result<Vec<(i64, Vec<SqliteValue>)>> {
@@ -153884,7 +153596,6 @@ impl Connection {
                     page_size,
                     reserved_per_page,
                     content_table,
-                    rowid_alias_columns,
                 )
                 .await?;
 
@@ -153921,7 +153632,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         table_name: &str,
         args: &[String],
     ) -> Result<(Fts5ShadowRows, Vec<(i64, Vec<SqliteValue>)>)> {
@@ -153951,7 +153661,6 @@ impl Connection {
                         page_size,
                         reserved_per_page,
                         table,
-                        rowid_alias_columns,
                     )
                     .await?;
             }
@@ -153964,7 +153673,6 @@ impl Connection {
                 page_size,
                 reserved_per_page,
                 schema,
-                rowid_alias_columns,
                 table_name,
                 args,
             )
@@ -153977,7 +153685,6 @@ impl Connection {
                 page_size,
                 reserved_per_page,
                 schema,
-                rowid_alias_columns,
                 table_name,
             )
             .await?;
@@ -153998,7 +153705,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         table_name: &str,
     ) -> Result<Vec<Fts5ConfigRecord>> {
         let name = format!("{table_name}_config");
@@ -154015,7 +153721,6 @@ impl Connection {
                 page_size,
                 reserved_per_page,
                 table,
-                rowid_alias_columns,
             )
             .await?;
         Ok(rows
@@ -154035,7 +153740,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         specs: &[(String, String, Vec<ColumnInfo>)],
         preserved_live_vtab_keys: &HashSet<String>,
     ) -> Result<PendingConnectedLiveVtabRegistryGuard<'a>> {
@@ -154144,7 +153848,6 @@ impl Connection {
                             page_size,
                             reserved_per_page,
                             schema,
-                            rowid_alias_columns,
                             table_name,
                         )
                         .await?;
@@ -154176,7 +153879,6 @@ impl Connection {
                         page_size,
                         reserved_per_page,
                         schema,
-                        rowid_alias_columns,
                         table_name,
                         &create_stmt.args,
                     )
@@ -154229,7 +153931,6 @@ impl Connection {
                     page_size,
                     reserved_per_page,
                     schema,
-                    rowid_alias_columns,
                     table_name,
                     &mut pending_instance,
                 )
@@ -154261,7 +153962,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         table_name: &str,
         pending_instance: &mut PendingLiveVtabGuard<'_>,
     ) -> Result<bool> {
@@ -154284,7 +153984,6 @@ impl Connection {
                     page_size,
                     reserved_per_page,
                     table,
-                    rowid_alias_columns,
                 )
                 .await?;
         }
@@ -154314,7 +154013,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         specs: &[(String, String, Vec<ColumnInfo>)],
         preserved_live_vtab_keys: &HashSet<String>,
     ) -> Result<PendingConnectedLiveVtabRegistryGuard<'a>> {
@@ -154357,7 +154055,6 @@ impl Connection {
                     page_size,
                     reserved_per_page,
                     schema,
-                    rowid_alias_columns,
                     table_name,
                     &mut pending_instance,
                 )
@@ -154377,7 +154074,6 @@ impl Connection {
         _page_size: PageSize,
         _reserved_per_page: u8,
         _schema: &[TableSchema],
-        _rowid_alias_columns: &HashMap<String, usize>,
         _specs: &[(String, String, Vec<ColumnInfo>)],
         _preserved_live_vtab_keys: &HashSet<String>,
     ) -> Result<PendingConnectedLiveVtabRegistryGuard<'a>> {
@@ -154391,7 +154087,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         specs: &[(String, String)],
         preserved_live_vtab_keys: &HashSet<String>,
     ) -> Result<PendingConnectedLiveVtabRegistryGuard<'a>> {
@@ -154539,7 +154234,6 @@ impl Connection {
                                 page_size,
                                 reserved_per_page,
                                 schema,
-                                rowid_alias_columns,
                                 table_name,
                             )
                             .await?;
@@ -154577,7 +154271,6 @@ impl Connection {
                         page_size,
                         reserved_per_page,
                         table,
-                        rowid_alias_columns,
                     )
                     .await?;
                 #[cfg(feature = "ext-fts5")]
@@ -154772,7 +154465,6 @@ impl Connection {
         // connection-local and must survive memdb reloads.
         self.triggers.borrow_mut().retain(|t| t.temporary);
         self.rebuild_schema_indices();
-        self.rowid_alias_columns.borrow_mut().clear();
         self.autoincrement_tables.borrow_mut().clear();
         self.sqlite_sequence_cache.borrow_mut().clear();
         self.original_ddl_sql.borrow_mut().clear();
@@ -154923,7 +154615,6 @@ impl Connection {
         page_size: PageSize,
         reserved_per_page: u8,
         schema: &[TableSchema],
-        rowid_alias_columns: &HashMap<String, usize>,
         tables: &CatalogVirtualTables,
         eligible_preserved: &HashSet<String>,
     ) -> Result<Option<ReloadedLiveVtabs>> {
@@ -155033,7 +154724,6 @@ impl Connection {
                     page_size,
                     reserved_per_page,
                     schema,
-                    rowid_alias_columns,
                     table_name,
                     create_sql,
                 )
@@ -155057,7 +154747,6 @@ impl Connection {
                 page_size,
                 reserved_per_page,
                 schema,
-                rowid_alias_columns,
                 &tables.materialized,
                 &preserved,
             )
@@ -155069,7 +154758,6 @@ impl Connection {
                 page_size,
                 reserved_per_page,
                 schema,
-                rowid_alias_columns,
                 &tables.rootpage_zero,
                 &preserved,
             )
@@ -155463,7 +155151,6 @@ impl Connection {
                             schema_cookie,
                         );
                     let schema = self.schema.share();
-                    let rowid_alias_columns = self.rowid_alias_columns.share();
                     displaced_live_vtabs = self
                         .reload_live_vtab_instances(
                             cx,
@@ -155471,7 +155158,6 @@ impl Connection {
                             page_size,
                             reserved_per_page,
                             &schema,
-                            &rowid_alias_columns,
                             &tables,
                             &eligible_preserved_live_vtab_keys,
                         )
@@ -155640,7 +155326,6 @@ impl Connection {
             let mut pending_indexes: Vec<(String, String, i32, fsqlite_ast::CreateIndexStatement)> =
                 Vec::new();
             let mut virtual_tables = CatalogVirtualTables::default();
-            let mut new_alias_map = HashMap::new();
             let mut new_without_rowid_pk_desc: HashMap<String, Vec<bool>> = HashMap::new();
             let mut new_autoincrement_tables = HashSet::new();
             let mut new_sqlite_sequence_cache = HashMap::new();
@@ -155938,16 +155623,13 @@ impl Connection {
                     crate::compat_persist::autoincrement_from_create_table_statement,
                 );
 
-                // Track rowid alias columns (INTEGER PRIMARY KEY). The alias value
-                // is the physical rowid; persisted records may carry a NULL
-                // placeholder, a full-width rowid slot, or a legacy omitted slot,
-                // so reloads must materialize the rowid into the logical row value.
+                // The rowid alias (INTEGER PRIMARY KEY) is the physical rowid;
+                // persisted records may carry a NULL placeholder, a full-width
+                // rowid slot, or a legacy omitted slot, so reloads must
+                // materialize the rowid into the logical row value.
                 let ipk_col_idx = columns.iter().position(|c| c.is_ipk);
-                if !without_rowid && let Some(idx) = ipk_col_idx {
-                    new_alias_map.insert(name.to_ascii_lowercase(), idx);
-                    if is_autoincrement {
-                        new_autoincrement_tables.insert(name.to_ascii_lowercase());
-                    }
+                if !without_rowid && ipk_col_idx.is_some() && is_autoincrement {
+                    new_autoincrement_tables.insert(name.to_ascii_lowercase());
                 }
 
                 let real_root_page =
@@ -156313,7 +155995,6 @@ impl Connection {
                     page_size,
                     reserved_per_page,
                     &new_schema,
-                    &new_alias_map,
                     &virtual_tables,
                     &eligible_preserved_live_vtab_keys,
                 )
@@ -156429,7 +156110,6 @@ impl Connection {
             *self.triggers.borrow_mut() = new_triggers;
             *self.triggers_by_name.borrow_mut() = new_triggers_by_name;
             self.validate_schema_index();
-            *self.rowid_alias_columns.borrow_mut() = new_alias_map;
             *self.without_rowid_pk_desc.borrow_mut() = new_without_rowid_pk_desc;
             self.optimize_maybe_reanalyze_tables
                 .borrow_mut()
@@ -276432,7 +276112,6 @@ mod tests {
                         PageSize::DEFAULT,
                         0,
                         &[],
-                        &HashMap::new(),
                         &[(
                             "reload_probe".to_owned(),
                             "CREATE VIRTUAL TABLE reload_probe USING reenter".to_owned(),
@@ -280586,6 +280265,15 @@ mod tests {
 
     #[test]
     fn test_savepoint_rollback_restores_views_aliases_and_master_rowid() {
+        /// Every visible table with its rowid alias column.
+        fn aliases(conn: &Connection) -> Vec<(String, Option<usize>)> {
+            conn.schema
+                .borrow()
+                .iter()
+                .map(|table| (table.name.clone(), table.rowid_alias_column()))
+                .collect()
+        }
+
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
             conn.execute("CREATE TABLE base (id INTEGER PRIMARY KEY, val TEXT);")
@@ -280595,7 +280283,7 @@ mod tests {
             conn.execute("BEGIN;").await.unwrap();
             conn.execute("SAVEPOINT sp;").await.unwrap();
             let before_views = conn.views.borrow().len();
-            let before_aliases = conn.rowid_alias_columns.borrow().clone();
+            let before_aliases = aliases(&conn);
             let before_next_master_rowid = *conn.next_master_rowid.borrow();
 
             conn.execute("CREATE TABLE temp_t (id INTEGER PRIMARY KEY, x TEXT);")
@@ -280605,17 +280293,16 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert!(conn.rowid_alias_columns.borrow().contains_key("temp_t"));
+            assert!(aliases(&conn).contains(&("temp_t".to_owned(), Some(0))));
             assert!(conn.views.borrow().iter().any(|v| v.name == "temp_v"));
             assert!(*conn.next_master_rowid.borrow() > before_next_master_rowid);
 
             conn.execute("ROLLBACK TO sp;").await.unwrap();
 
             assert_eq!(conn.views.borrow().len(), before_views);
-            assert_eq!(*conn.rowid_alias_columns.borrow(), before_aliases);
+            assert_eq!(aliases(&conn), before_aliases);
             assert_eq!(*conn.next_master_rowid.borrow(), before_next_master_rowid);
             assert!(!conn.views.borrow().iter().any(|v| v.name == "temp_v"));
-            assert!(!conn.rowid_alias_columns.borrow().contains_key("temp_t"));
 
             conn.execute("ROLLBACK;").await.unwrap();
         });
@@ -292575,7 +292262,6 @@ mod transaction_lifecycle_tests {
                 .unwrap();
             let before_ptr = live_vtab_instance_ptr(&conn, "keep");
             let schema = conn.schema.borrow().clone();
-            let rowid_alias_columns = conn.rowid_alias_columns.borrow().clone();
             let specs = vec![
                 (
                     "keep".to_owned(),
@@ -292603,7 +292289,6 @@ mod transaction_lifecycle_tests {
                     PageSize::DEFAULT,
                     0,
                     &schema,
-                    &rowid_alias_columns,
                     &specs,
                     &preserved,
                 )
@@ -295893,11 +295578,12 @@ mod without_rowid_runtime_tests {
                 table.columns[0].unique,
                 "WITHOUT ROWID INTEGER PRIMARY KEY must still be marked unique"
             );
-            drop(schema);
-            assert!(
-                !conn.rowid_alias_columns.borrow().contains_key("wr"),
-                "WITHOUT ROWID tables must not register rowid aliases"
+            assert_eq!(
+                table.rowid_alias_column(),
+                None,
+                "WITHOUT ROWID tables must not have a rowid alias"
             );
+            drop(schema);
 
             let cx = Cx::new();
             let txn = conn
@@ -295947,7 +295633,6 @@ mod without_rowid_runtime_tests {
                     .all(|table| !table.name.eq_ignore_ascii_case("wr")),
                 "a rejected canonical layout must not publish partial schema state"
             );
-            assert!(!conn.rowid_alias_columns.borrow().contains_key("wr"));
 
             conn.execute("CREATE TABLE wr(a TEXT PRIMARY KEY) WITHOUT ROWID;")
                 .await
@@ -296197,9 +295882,10 @@ mod without_rowid_runtime_tests {
                 .find(|table| table.name.eq_ignore_ascii_case("wr"))
                 .expect("reloaded WITHOUT ROWID table schema");
             assert!(table.without_rowid);
-            assert!(
-                !conn.rowid_alias_columns.borrow().contains_key("wr"),
-                "WITHOUT ROWID tables must not restore rowid alias metadata"
+            assert_eq!(
+                table.rowid_alias_column(),
+                None,
+                "WITHOUT ROWID tables must not have a rowid alias after a reload"
             );
 
             for alias in ["rowid", "_rowid_", "oid"] {
@@ -296461,9 +296147,15 @@ mod without_rowid_runtime_tests {
             }
 
             let conn = Connection::open(db_str).await.unwrap();
-            assert!(
-                !conn.rowid_alias_columns.borrow().contains_key("wr"),
-                "WITHOUT ROWID tables must not restore rowid aliases on reopen"
+            let schema = conn.schema.borrow();
+            let table = schema
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case("wr"))
+                .expect("reopened WITHOUT ROWID table schema");
+            assert_eq!(
+                table.rowid_alias_column(),
+                None,
+                "WITHOUT ROWID tables must not have a rowid alias after a reopen"
             );
         });
     }
@@ -297660,7 +297352,7 @@ mod autocommit_txn_tests {
         let schema = conn.schema.borrow();
         let tables = sorted(schema.iter().map(|table| {
             format!(
-                "{}@{}:{}:{}",
+                "{}@{}:{}:{:?}:{}",
                 table.name,
                 table.root_page,
                 table
@@ -297669,6 +297361,7 @@ mod autocommit_txn_tests {
                     .map(|column| column.name.clone())
                     .collect::<Vec<_>>()
                     .join(","),
+                table.rowid_alias_column(),
                 sorted(table.indexes.iter().map(|index| index.name.clone())).join(",")
             )
         }));
@@ -297681,7 +297374,7 @@ mod autocommit_txn_tests {
         drop(schema);
         format!(
             "tables={tables:?} by_name={by_name:?} temp={:?} shadowed={:?} views={:?} triggers={:?} \
-             aliases={:?} autoinc={:?} ddl={:?} master_rowid={}",
+             autoinc={:?} ddl={:?} master_rowid={}",
             sorted(conn.temp_table_names.borrow().iter().cloned()),
             sorted(conn.shadowed_main_tables.borrow().keys().cloned()),
             sorted(conn.views.borrow().iter().map(|view| view.name.clone())),
@@ -297690,12 +297383,6 @@ mod autocommit_txn_tests {
                     .borrow()
                     .iter()
                     .map(|trigger| trigger.name.clone())
-            ),
-            sorted(
-                conn.rowid_alias_columns
-                    .borrow()
-                    .iter()
-                    .map(|(name, column)| format!("{name}={column}"))
             ),
             sorted(conn.autoincrement_tables.borrow().iter().cloned()),
             sorted(
@@ -297708,7 +297395,7 @@ mod autocommit_txn_tests {
         )
     }
 
-    fn txn_catalog_cells(conn: &Connection) -> [(bool, bool); 8] {
+    fn txn_catalog_cells(conn: &Connection) -> [(bool, bool); 7] {
         [
             (conn.schema.is_armed(), conn.schema.keeps_before_txn_copy()),
             (
@@ -297723,10 +297410,6 @@ mod autocommit_txn_tests {
             (
                 conn.triggers.is_armed(),
                 conn.triggers.keeps_before_txn_copy(),
-            ),
-            (
-                conn.rowid_alias_columns.is_armed(),
-                conn.rowid_alias_columns.keeps_before_txn_copy(),
             ),
             (
                 conn.autoincrement_tables.is_armed(),
@@ -297776,7 +297459,7 @@ mod autocommit_txn_tests {
             conn.execute("BEGIN;").await.unwrap();
             assert_eq!(
                 txn_catalog_cells(&conn),
-                [(true, false); 8],
+                [(true, false); 7],
                 "BEGIN arms every catalog cell and copies none"
             );
             for sql in [
@@ -297797,7 +297480,7 @@ mod autocommit_txn_tests {
                 txn_catalog_cells(&conn)
             );
             conn.execute("COMMIT;").await.unwrap();
-            assert_eq!(txn_catalog_cells(&conn), [(false, false); 8]);
+            assert_eq!(txn_catalog_cells(&conn), [(false, false); 7]);
             assert_eq!(txn_catalog_fingerprint(&conn), before);
 
             // Every kind of catalog change, rolled back.
@@ -297843,7 +297526,7 @@ mod autocommit_txn_tests {
                 before,
                 "ROLLBACK restores the catalog BEGIN saw"
             );
-            assert_eq!(txn_catalog_cells(&conn), [(false, false); 8]);
+            assert_eq!(txn_catalog_cells(&conn), [(false, false); 7]);
             assert_eq!(master(conn.query(master_sql).await.unwrap()), master_before);
             for gone in [
                 "SELECT * FROM n1r;",
@@ -305836,6 +305519,16 @@ fts5(title, body, content=docs, content_rowid=id)'
         });
     }
 
+    /// The rowid alias column of the table an unqualified `name` resolves to.
+    fn rowid_alias_of(conn: &Connection, name: &str) -> Option<usize> {
+        conn.schema
+            .borrow()
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(name))
+            .expect("table schema")
+            .rowid_alias_column()
+    }
+
     #[test]
     fn test_table_level_integer_primary_key_registers_rowid_alias() {
         asupersync::test_utils::run_test(|| async {
@@ -305844,9 +305537,7 @@ fts5(title, body, content=docs, content_rowid=id)'
                 .await
                 .unwrap();
 
-            let alias_map = conn.rowid_alias_columns.borrow();
-            assert_eq!(alias_map.get("t"), Some(&0));
-            drop(alias_map);
+            assert_eq!(rowid_alias_of(&conn, "t"), Some(0));
 
             conn.execute("INSERT INTO t(val) VALUES ('hello');")
                 .await
@@ -305867,9 +305558,7 @@ fts5(title, body, content=docs, content_rowid=id)'
                 .await
                 .unwrap();
 
-            let alias_map = conn.rowid_alias_columns.borrow();
-            assert_eq!(alias_map.get("t"), Some(&0));
-            drop(alias_map);
+            assert_eq!(rowid_alias_of(&conn, "t"), Some(0));
 
             conn.execute("INSERT INTO t(val) VALUES ('hello');")
                 .await
@@ -305897,11 +305586,10 @@ fts5(title, body, content=docs, content_rowid=id)'
                 .expect("table schema");
             assert!(table.columns[0].unique);
             assert!(!table.columns[0].is_ipk);
-            drop(schema);
-
-            assert!(
-                !conn.rowid_alias_columns.borrow().contains_key("t"),
-                "column-level INTEGER PRIMARY KEY DESC must not register a rowid alias"
+            assert_eq!(
+                table.rowid_alias_column(),
+                None,
+                "column-level INTEGER PRIMARY KEY DESC must not be a rowid alias"
             );
         });
     }
@@ -305916,9 +305604,7 @@ fts5(title, body, content=docs, content_rowid=id)'
             .await
             .unwrap();
 
-            let alias_map = conn.rowid_alias_columns.borrow();
-            assert_eq!(alias_map.get("t"), Some(&0));
-            drop(alias_map);
+            assert_eq!(rowid_alias_of(&conn, "t"), Some(0));
 
             conn.execute("INSERT INTO t(val) VALUES ('hello');")
                 .await
@@ -305952,12 +305638,11 @@ fts5(title, body, content=docs, content_rowid=id)'
             // Reopen — rowid alias mapping should be restored.
             {
                 let conn = Connection::open(db_str).await.unwrap();
-                let alias_map = conn.rowid_alias_columns.borrow();
-                assert!(
-                    alias_map.contains_key("t1"),
+                assert_eq!(
+                    rowid_alias_of(&conn, "t1"),
+                    Some(0),
                     "rowid alias for t1 should be loaded"
                 );
-                drop(alias_map);
 
                 // INSERT with NULL id should autoincrement via rowid alias.
                 conn.execute("INSERT INTO t1 VALUES (NULL, 'world');")
@@ -326268,9 +325953,6 @@ mod pager_routing_tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
         });
-        conn.rowid_alias_columns
-            .borrow_mut()
-            .insert("t".to_owned(), 0);
         conn.rebuild_schema_indices();
         conn.original_ddl_sql
             .borrow_mut()

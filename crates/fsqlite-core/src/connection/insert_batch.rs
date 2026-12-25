@@ -3815,14 +3815,9 @@ impl Connection {
             if affected == 0 {
                 trigger_new_rows.clear();
             } else {
-                let ipk_idx = {
-                    let rowid_aliases = self.rowid_alias_columns.borrow();
-                    if table_name.bytes().any(|b| b.is_ascii_uppercase()) {
-                        rowid_aliases.get(&table_name.to_ascii_lowercase()).copied()
-                    } else {
-                        rowid_aliases.get(table_name).copied()
-                    }
-                };
+                let ipk_idx = self
+                    .local_dml_target_table(table_name, insert.table.schema.as_deref())
+                    .and_then(|table| table.rowid_alias_column());
                 if let Some(ipk_idx) = ipk_idx {
                     let last_rowid = self.current_last_insert_rowid();
                     let count = trigger_new_rows.len();
