@@ -2227,6 +2227,101 @@ fn an_ordered_join_prefers_the_range_of_a_pinned_index() {
     });
 }
 
+/// bd-w4pr1.38.38: how a program spells its parameters does not change what a
+/// join reads. The route was chosen before `?` and `:name` had their numbers,
+/// so a join filtered by one built every joined row where the same join with
+/// `?1` stopped at its LIMIT.
+#[test]
+fn a_join_reads_as_little_with_every_spelling_of_a_parameter() {
+    // Twenty joined rows, against at least an opcode for each of the 20,000
+    // orders that a join without the index reads.
+    const MAX_OPCODES: u64 = 3_000;
+    const SETUP: &str = "\
+        CREATE TABLE cust(id INTEGER PRIMARY KEY, name TEXT);\
+        CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, kind INTEGER, day INTEGER);\
+        CREATE TABLE item(id INTEGER PRIMARY KEY, ord_id INTEGER, sku TEXT);\
+        CREATE INDEX ord_kind_day ON ord(kind, day);\
+        CREATE INDEX item_ord ON item(ord_id);\
+        INSERT INTO cust WITH RECURSIVE s(i) AS \
+          (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 500) SELECT i, 'n' || i FROM s;\
+        INSERT INTO ord WITH RECURSIVE s(i) AS \
+          (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20000) \
+          SELECT i, 1 + i * 7 % 500, i % 2, i * 37 % 1000 FROM s;\
+        INSERT INTO item SELECT id, id, 's' || id FROM ord;";
+    let o_c = "SELECT o.id, c.name FROM ord o JOIN cust c ON c.id = o.cust_id";
+    let o_i = "SELECT o.id, i.sku FROM ord o LEFT JOIN item i ON i.ord_id = o.id";
+    let joins = [
+        // Without an ORDER BY the join seeks one kind and tests the day of
+        // each of its orders, so a day or a range of days would read more than
+        // it needs (bd-w4pr1.38.6).
+        format!("{o_c} WHERE o.kind = ?1 AND o.day <> ?2 LIMIT ?3"),
+        format!("{o_c} WHERE o.kind = ?1 AND o.day > ?2 ORDER BY o.day LIMIT ?3"),
+        format!("{o_c} WHERE o.kind = ?1 AND o.day < ?2 ORDER BY o.day DESC, o.id LIMIT ?3"),
+        format!("{o_i} WHERE o.kind = ?1 AND o.day <> ?2 LIMIT ?3"),
+        format!(
+            "{o_c} JOIN item i ON i.ord_id = o.id \
+             WHERE o.kind = ?1 AND o.day > ?2 ORDER BY o.day LIMIT ?3"
+        ),
+        "SELECT o.id, c.name FROM ord o, cust c \
+         WHERE c.id = o.cust_id AND o.kind = ?1 AND o.day <> ?2 LIMIT ?3"
+            .to_owned(),
+        // No LIMIT: the twenty orders of one day.
+        format!("{o_c} WHERE o.kind = ?1 AND o.day = ?2 AND o.id > ?3 ORDER BY o.id"),
+    ];
+    let spellings: [(&str, [&str; 3]); 3] = [
+        ("numbered", ["?1", "?2", "?3"]),
+        ("anonymous", ["?", "?", "?"]),
+        ("named", [":kind", "@day", "$n"]),
+    ];
+    let params = [0, 500, 20];
+    let values = params.map(SqliteValue::Integer);
+
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (conn, stock) = open_pair_with(file_backed, &dir, SETUP).await;
+            for join in &joins {
+                let expected = rq(&stock, join, &params).expect(join);
+                assert!(expected.len() >= 19, "`{join}`: {} rows", expected.len());
+                let mut numbered = [0; 2];
+                for (spelling, [kind, day, n]) in &spellings {
+                    let sql = join.replace("?1", kind).replace("?2", day).replace("?3", n);
+                    let stmt = conn.prepare(&sql).await.expect(&sql);
+                    let mut ran = [0; 2];
+                    for (path, opcodes) in ["ad hoc", "prepared"].into_iter().zip(&mut ran) {
+                        set_hot_path_profile_enabled(true);
+                        reset_hot_path_profile();
+                        let rows = if path == "prepared" {
+                            stmt.query_with_params(&values).await
+                        } else {
+                            conn.query_with_params(&sql, &values).await
+                        };
+                        *opcodes = hot_path_profile_snapshot().vdbe.opcodes_executed_total;
+                        set_hot_path_profile_enabled(false);
+                        let rows = tag_rows(&rows.expect(&sql));
+                        assert_eq!(rows, expected, "{path} `{sql}` (file={file_backed})");
+                        assert!(
+                            *opcodes > 0 && *opcodes <= MAX_OPCODES,
+                            "{path} `{sql}` (file={file_backed}) ran {opcodes} opcodes; it must \
+                             run in the VDBE and read only its rows (at most {MAX_OPCODES})"
+                        );
+                    }
+                    if *spelling == "numbered" {
+                        numbered = ran;
+                    }
+                    assert_eq!(
+                        ran, numbered,
+                        "`{sql}` (file={file_backed}): opcodes ad hoc and prepared, against \
+                         those of the numbered spelling"
+                    );
+                }
+            }
+            conn.close().await.unwrap();
+        }
+    });
+}
+
 /// bd-w4pr1.38.9: a join that stops early is still serialized with a write
 /// into what it read. One transaction reads the last days' orders and logs
 /// that it did; the other, which sees no such log entry, adds an order. If

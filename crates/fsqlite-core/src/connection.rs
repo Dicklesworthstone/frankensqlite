@@ -61423,7 +61423,14 @@ impl Connection {
         // it, so the dropped `?` took no number and the second `?` read 5.
         // Number them in text order before anything drops an operand. The
         // re-check stops the recursion if a placeholder stays unnumbered.
-        if statement_contains_expr_leaf(statement, ExprLeaf::ConstantAndOrOperand)
+        //
+        // bd-w4pr1.38.38: a SELECT is numbered whatever its operands, because
+        // the dispatcher chooses its route from this statement and the
+        // compiler numbers its own copy. `t JOIN p ON p.id = t.pid WHERE t.a =
+        // ? LIMIT 20` went to the materializing executor, which read both
+        // tables, where the same join with `?1` ran as an index lookup.
+        if (matches!(statement, Statement::Select(_))
+            || statement_contains_expr_leaf(statement, ExprLeaf::ConstantAndOrOperand))
             && statement_contains_expr_leaf(statement, ExprLeaf::UnnumberedPlaceholder)
         {
             let numbered = number_statement_placeholders(statement)?;
@@ -163648,8 +163655,8 @@ fn join_aggregate_condition_is_vdbe_candidate(expr: &Expr) -> bool {
 fn join_expr_is_vdbe_eligible(expr: &Expr) -> bool {
     match expr {
         // bd-8c68u: JOIN codegen reads a numbered parameter like a literal; an
-        // anonymous or named one needs statement-wide slot numbering it
-        // does not do.
+        // anonymous or named one needs the statement-wide slot numbering that
+        // `rewrite_subquery_statement` does before a SELECT gets here.
         Expr::Column(_, _)
         | Expr::Literal(_, _)
         | Expr::Placeholder(fsqlite_ast::PlaceholderType::Numbered(_), _) => true,
