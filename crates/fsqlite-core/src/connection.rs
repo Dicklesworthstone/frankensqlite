@@ -16716,6 +16716,9 @@ struct DbSnapshot {
     temp_autoincrement_tables: HashSet<String>,
     schema_cookie: u32,
     schema_generation: u64,
+    /// Where the TEMP root allocator stood: a root given back since may
+    /// belong to a table the restore brings back.
+    next_temp_root_page: i32,
     live_vtab_registry_undo_len: usize,
     schema_state: SnapshotSchemaState,
 }
@@ -114117,6 +114120,7 @@ impl Connection {
             temp_autoincrement_tables: self.temp_autoincrement_tables.borrow().clone(),
             schema_cookie: *self.schema_cookie.borrow(),
             schema_generation: self.schema_generation.get(),
+            next_temp_root_page: self.next_temp_root_page.get(),
             live_vtab_registry_undo_len: self.live_vtab_registry_undo.borrow().len(),
             schema_state,
         }
@@ -114219,6 +114223,11 @@ impl Connection {
     /// cleanup remains owned by the caller on that path.
     fn restore_snapshot_state(&self, snap: &DbSnapshot) {
         self.db.borrow_mut().rollback_to(snap.db_version);
+        // A TEMP table dropped since the snapshot gave its root back, and the
+        // rollback has just returned the table. Roots go out downward, so the
+        // lower position covers every root in use on either side.
+        self.next_temp_root_page
+            .set(self.next_temp_root_page.get().min(snap.next_temp_root_page));
         (*self.sqlite_sequence_cache.borrow_mut()).clone_from(&snap.sqlite_sequence_cache);
         (*self.temp_autoincrement_tables.borrow_mut()).clone_from(&snap.temp_autoincrement_tables);
         let state = match &snap.schema_state {
@@ -295232,6 +295241,31 @@ mod root_page_allocation_tests {
             let rows = conn.query("SELECT x FROM keep").await.unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].values()[0], SqliteValue::Integer(7));
+
+            // Dropping it gives the root back; ROLLBACK TO takes it again, so
+            // neither a materialized table nor a new TEMP table gets it.
+            for sql in ["BEGIN", "SAVEPOINT s", "DROP TABLE keep"] {
+                conn.execute(sql).await.unwrap();
+            }
+            assert_eq!(conn.next_temp_root_page.get(), start);
+            conn.execute("ROLLBACK TO s").await.unwrap();
+            assert_eq!(conn.next_temp_root_page.get(), with_temp);
+            for sql in queries {
+                conn.query(sql).await.unwrap();
+            }
+            conn.execute("CREATE TEMP TABLE beside(x)").await.unwrap();
+            conn.execute("INSERT INTO beside VALUES (8)").await.unwrap();
+            conn.execute("COMMIT").await.unwrap();
+            for (sql, expected) in [("SELECT x FROM keep", 7), ("SELECT x FROM beside", 8)] {
+                let rows = conn.query(sql).await.unwrap();
+                assert_eq!(rows.len(), 1, "{sql}");
+                assert_eq!(rows[0].values()[0], SqliteValue::Integer(expected), "{sql}");
+            }
+
+            // Once both are gone for good the namespace is whole again.
+            conn.execute("DROP TABLE keep").await.unwrap();
+            conn.execute("DROP TABLE beside").await.unwrap();
+            assert_eq!(conn.next_temp_root_page.get(), start);
         });
     }
 

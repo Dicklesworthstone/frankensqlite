@@ -445,6 +445,46 @@ fn corrupt(detail: impl Into<String>) -> FrankenError {
     }
 }
 
+/// The shadow rows written since a transaction began or a savepoint opened,
+/// each as it was before: `None` for a row that did not exist.
+#[derive(Debug, Clone, Default)]
+struct DisplacedRows {
+    /// The savepoint that opened the segment; `None` for the transaction.
+    savepoint: Option<i32>,
+    nodes: BTreeMap<i64, Option<Vec<u8>>>,
+    rowids: BTreeMap<i64, Option<RowidRow>>,
+    parents: BTreeMap<i64, Option<i64>>,
+    /// The writes the engine had not persisted yet at that point.
+    changes: ShadowChanges,
+}
+
+impl DisplacedRows {
+    /// Takes over the rows of the savepoint opened after this segment. A row
+    /// this segment already holds is the older image and stays.
+    fn absorb(&mut self, released: Self) {
+        for (nodeno, row) in released.nodes {
+            self.nodes.entry(nodeno).or_insert(row);
+        }
+        for (rowid, row) in released.rowids {
+            self.rowids.entry(rowid).or_insert(row);
+        }
+        for (nodeno, row) in released.parents {
+            self.parents.entry(nodeno).or_insert(row);
+        }
+    }
+}
+
+/// Puts displaced rows back into the table they came from.
+fn put_back<T>(table: &mut BTreeMap<i64, T>, displaced: BTreeMap<i64, Option<T>>) {
+    for (key, row) in displaced {
+        if let Some(row) = row {
+            table.insert(key, row);
+        } else {
+            table.remove(&key);
+        }
+    }
+}
+
 /// An R-tree held as its three stock shadow tables.
 #[derive(Debug, Clone)]
 pub struct StockTree {
@@ -457,6 +497,11 @@ pub struct StockTree {
     /// Nodes removed during the current delete, with the height of the
     /// subtree each headed, awaiting reinsertion (`Rtree.pDeleted`, LIFO).
     deleted: Vec<(Vec<u8>, usize)>,
+    /// What the open transaction displaced, one segment per savepoint, oldest
+    /// first; empty outside a transaction. The engine wraps every statement
+    /// in a savepoint, so a copy of the tree per savepoint would make each
+    /// insert cost the whole table.
+    undo: Vec<DisplacedRows>,
 }
 
 impl StockTree {
@@ -471,6 +516,7 @@ impl StockTree {
             parents: BTreeMap::new(),
             changes: ShadowChanges::default(),
             deleted: Vec::new(),
+            undo: Vec::new(),
         };
         tree.nodes.insert(1, vec![0; shape.node_size]);
         tree.changes.nodes.insert(1);
@@ -522,6 +568,7 @@ impl StockTree {
             parents: parent_rows.into_iter().collect(),
             changes: ShadowChanges::default(),
             deleted: Vec::new(),
+            undo: Vec::new(),
         };
         if tree.depth() > RTREE_MAX_DEPTH {
             return Err(corrupt(format!(
@@ -576,6 +623,123 @@ impl StockTree {
         std::mem::take(&mut self.changes)
     }
 
+    /// Starts a transaction: from here on writes keep the rows they displace.
+    /// Does nothing inside one.
+    pub fn begin_transaction(&mut self) {
+        if self.undo.is_empty() {
+            self.open_undo_segment(None);
+        }
+    }
+
+    /// Ends the transaction and keeps its writes.
+    pub fn commit_transaction(&mut self) {
+        self.undo.clear();
+    }
+
+    /// Ends the transaction and takes its writes back.
+    pub fn rollback_transaction(&mut self) {
+        self.take_back_from(0);
+    }
+
+    /// Opens savepoint `level`, closing any at that level or deeper. A table
+    /// its own transaction created never saw that transaction begin; its
+    /// first savepoint starts it.
+    pub fn open_savepoint(&mut self, level: i32) {
+        self.begin_transaction();
+        self.release_savepoint(level);
+        self.open_undo_segment(Some(level));
+    }
+
+    /// Closes savepoint `level` and deeper ones and keeps their writes.
+    pub fn release_savepoint(&mut self, level: i32) {
+        while self
+            .undo
+            .last()
+            .is_some_and(|segment| segment.savepoint.is_some_and(|open| open >= level))
+        {
+            let released = self.undo.pop();
+            if let (Some(outer), Some(released)) = (self.undo.last_mut(), released) {
+                outer.absorb(released);
+            }
+        }
+    }
+
+    /// Takes back the writes since savepoint `level`, which stays open. A
+    /// savepoint this table does not know is older than its part in the
+    /// transaction, so everything goes.
+    pub fn rollback_to_savepoint(&mut self, level: i32) {
+        if self.undo.is_empty() {
+            return;
+        }
+        let position = self
+            .undo
+            .iter()
+            .rposition(|segment| segment.savepoint == Some(level));
+        self.take_back_from(position.unwrap_or(0));
+        self.open_undo_segment(position.map(|_| level));
+    }
+
+    fn open_undo_segment(&mut self, savepoint: Option<i32>) {
+        self.undo.push(DisplacedRows {
+            savepoint,
+            changes: self.changes.clone(),
+            ..DisplacedRows::default()
+        });
+    }
+
+    /// Restores the rows displaced since undo segment `position` opened and
+    /// drops that segment and the later ones.
+    fn take_back_from(&mut self, position: usize) {
+        while self.undo.len() > position {
+            let Some(segment) = self.undo.pop() else {
+                break;
+            };
+            put_back(&mut self.nodes, segment.nodes);
+            put_back(&mut self.rowids, segment.rowids);
+            put_back(&mut self.parents, segment.parents);
+            self.changes = segment.changes;
+            self.deleted.clear();
+        }
+    }
+
+    /// Notes a write to `nodeno`'s `_node` row, before it happens.
+    fn touch_node(&mut self, nodeno: i64) {
+        if let Some(segment) = self.undo.last_mut() {
+            segment
+                .nodes
+                .entry(nodeno)
+                .or_insert_with(|| self.nodes.get(&nodeno).cloned());
+        }
+        self.changes.nodes.insert(nodeno);
+    }
+
+    /// Notes a write to `rowid`'s `_rowid` row, before it happens.
+    fn touch_rowid(&mut self, rowid: i64) {
+        if let Some(segment) = self.undo.last_mut() {
+            segment
+                .rowids
+                .entry(rowid)
+                .or_insert_with(|| self.rowids.get(&rowid).cloned());
+        }
+        self.changes.rowids.insert(rowid);
+    }
+
+    /// Keeps `nodeno`'s `_parent` row as it is, before a change to it.
+    fn keep_parent(&mut self, nodeno: i64) {
+        if let Some(segment) = self.undo.last_mut() {
+            segment
+                .parents
+                .entry(nodeno)
+                .or_insert_with(|| self.parents.get(&nodeno).copied());
+        }
+    }
+
+    /// Notes a write to `nodeno`'s `_parent` row, before it happens.
+    fn touch_parent(&mut self, nodeno: i64) {
+        self.keep_parent(nodeno);
+        self.changes.parents.insert(nodeno);
+    }
+
     /// The tree depth stored in the first two bytes of node 1.
     #[must_use]
     pub fn depth(&self) -> usize {
@@ -596,7 +760,7 @@ impl StockTree {
     }
 
     fn node_mut(&mut self, nodeno: i64) -> Result<&mut [u8]> {
-        self.changes.nodes.insert(nodeno);
+        self.touch_node(nodeno);
         self.nodes
             .get_mut(&nodeno)
             .map(Vec::as_mut_slice)
@@ -636,11 +800,12 @@ impl StockTree {
     }
 
     fn set_parent(&mut self, nodeno: i64, parent: i64) {
+        self.touch_parent(nodeno);
         self.parents.insert(nodeno, parent);
-        self.changes.parents.insert(nodeno);
     }
 
     fn set_rowid_node(&mut self, rowid: i64, nodeno: i64) {
+        self.touch_rowid(rowid);
         let aux_count = self.aux_count;
         self.rowids
             .entry(rowid)
@@ -649,15 +814,14 @@ impl StockTree {
                 aux: vec![SqliteValue::Null; aux_count],
             })
             .nodeno = Some(nodeno);
-        self.changes.rowids.insert(rowid);
     }
 
     /// `nodeWrite` of a new node: `INSERT INTO _node VALUES(NULL, ...)` takes
     /// the largest node number plus one.
     fn allocate_node(&mut self, data: Vec<u8>) -> i64 {
         let nodeno = self.nodes.keys().next_back().map_or(1, |last| last + 1);
+        self.touch_node(nodeno);
         self.nodes.insert(nodeno, data);
-        self.changes.nodes.insert(nodeno);
         nodeno
     }
 
@@ -869,6 +1033,7 @@ impl StockTree {
         };
         if !is_root {
             // nodeNew(pLeft->pParent): the new right node's in-memory parent.
+            self.keep_parent(right_no);
             self.parents.insert(right_no, right_parent);
         }
         right_box.rowid = right_no;
@@ -941,13 +1106,13 @@ impl StockTree {
     fn remove_node(&mut self, nodeno: i64, height: usize) -> Result<()> {
         let (parent, index) = self.parent_index(nodeno)?;
         self.delete_cell(parent, index, height + 1)?;
+        self.touch_node(nodeno);
         let data = self
             .nodes
             .remove(&nodeno)
             .ok_or_else(|| corrupt(format!("rtree node {nodeno} is missing")))?;
-        self.changes.nodes.insert(nodeno);
+        self.touch_parent(nodeno);
         self.parents.remove(&nodeno);
-        self.changes.parents.insert(nodeno);
         self.deleted.push((data, height));
         Ok(())
     }
@@ -972,8 +1137,9 @@ impl StockTree {
             let index = self.rowid_index(leaf, rowid)?;
             self.delete_cell(leaf, index, 0)?;
         }
-        if self.rowids.remove(&rowid).is_some() {
-            self.changes.rowids.insert(rowid);
+        if self.contains_rowid(rowid) {
+            self.touch_rowid(rowid);
+            self.rowids.remove(&rowid);
         }
 
         let depth = self.depth();
@@ -996,13 +1162,13 @@ impl StockTree {
         self.insert_cell(leaf, cell, 0)?;
         if self.aux_count > 0 {
             let aux_count = self.aux_count;
+            self.touch_rowid(cell.rowid);
             let row = self
                 .rowids
                 .get_mut(&cell.rowid)
                 .ok_or_else(|| corrupt(format!("rtree rowid {} was not mapped", cell.rowid)))?;
             row.aux = aux;
             row.aux.resize(aux_count, SqliteValue::Null);
-            self.changes.rowids.insert(cell.rowid);
         }
         Ok(())
     }
@@ -1118,6 +1284,160 @@ fn cell_passes(
                 ConstraintTest::Le | ConstraintTest::Lt => value >= lo,
                 _ => value <= hi,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+
+    /// 32 cells to a node, so a few hundred entries make a tree of levels.
+    const SHAPE: NodeShape = NodeShape {
+        dimensions: 1,
+        int32: true,
+        node_size: 516,
+    };
+
+    type Image = (
+        BTreeMap<i64, Vec<u8>>,
+        BTreeMap<i64, RowidRow>,
+        BTreeMap<i64, i64>,
+        ShadowChanges,
+    );
+
+    fn image(tree: &StockTree) -> Image {
+        (
+            tree.nodes.clone(),
+            tree.rowids.clone(),
+            tree.parents.clone(),
+            tree.changes.clone(),
+        )
+    }
+
+    fn insert(tree: &mut StockTree, rowids: std::ops::Range<i64>) {
+        for rowid in rowids {
+            let low = u32::try_from(rowid * 7919 % 1000).unwrap();
+            let mut cell = Cell::new(rowid);
+            cell.coords[0] = low;
+            cell.coords[1] = low + 3;
+            let aux = vec![SqliteValue::Integer(rowid)];
+            tree.insert_entry(&cell, aux).unwrap();
+        }
+    }
+
+    fn delete(tree: &mut StockTree, rowids: std::ops::Range<i64>) {
+        for rowid in rowids {
+            tree.delete_rowid(rowid).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_level_restores_the_rows_and_the_unsaved_writes() {
+        let mut tree = StockTree::new_empty(SHAPE, 1);
+        tree.take_changes();
+        insert(&mut tree, 0..300);
+        assert!(
+            tree.undo.is_empty(),
+            "outside a transaction nothing is kept"
+        );
+        let before = image(&tree);
+
+        tree.begin_transaction();
+        insert(&mut tree, 300..400);
+        let outer = image(&tree);
+        tree.open_savepoint(0);
+        // Condenses most nodes away and lowers the tree.
+        delete(&mut tree, 20..400);
+        let inner = image(&tree);
+        tree.open_savepoint(1);
+        insert(&mut tree, 100..350);
+        delete(&mut tree, 0..20);
+        // The engine persists what a statement wrote; going back restores
+        // what was unsaved when the savepoint opened.
+        tree.take_changes();
+
+        tree.rollback_to_savepoint(1);
+        assert_eq!(image(&tree), inner);
+        insert(&mut tree, 500..600);
+        tree.release_savepoint(1);
+        tree.rollback_to_savepoint(0);
+        assert_eq!(image(&tree), outer);
+        // A savepoint stays open after going back to it.
+        delete(&mut tree, 0..50);
+        tree.rollback_to_savepoint(0);
+        assert_eq!(image(&tree), outer);
+        delete(&mut tree, 0..50);
+        tree.rollback_transaction();
+        assert_eq!(image(&tree), before);
+        assert!(tree.undo.is_empty());
+
+        // The restored tree is whole: it goes on as one never touched does.
+        let mut untouched = StockTree::new_empty(SHAPE, 1);
+        untouched.take_changes();
+        insert(&mut untouched, 0..300);
+        for tree in [&mut tree, &mut untouched] {
+            insert(tree, 300..500);
+            delete(tree, 50..450);
+        }
+        assert_eq!(image(&tree), image(&untouched));
+    }
+
+    #[test]
+    fn a_savepoint_from_before_the_table_joined_takes_everything_back() {
+        let mut tree = StockTree::new_empty(SHAPE, 1);
+        insert(&mut tree, 0..100);
+        let before = image(&tree);
+        // The table's first savepoint is the transaction's third.
+        tree.open_savepoint(2);
+        insert(&mut tree, 100..200);
+        tree.rollback_to_savepoint(1);
+        assert_eq!(image(&tree), before);
+        // Still inside the transaction: later writes are kept track of.
+        insert(&mut tree, 100..200);
+        tree.rollback_transaction();
+        assert_eq!(image(&tree), before);
+    }
+
+    #[test]
+    fn a_commit_ends_what_can_be_taken_back() {
+        let mut tree = StockTree::new_empty(SHAPE, 1);
+        tree.open_savepoint(0);
+        insert(&mut tree, 0..100);
+        tree.commit_transaction();
+        let committed = image(&tree);
+        tree.rollback_to_savepoint(0);
+        tree.rollback_transaction();
+        assert_eq!(image(&tree), committed);
+    }
+
+    /// The engine opens and releases a savepoint around every statement, so
+    /// one must cost what the statement writes, not what the table holds.
+    #[test]
+    fn a_statement_keeps_only_the_rows_it_displaces() {
+        for entries in [300, 3_000] {
+            let mut tree = StockTree::new_empty(SHAPE, 1);
+            insert(&mut tree, 0..entries);
+            tree.take_changes();
+            tree.begin_transaction();
+            let depth = tree.depth();
+            for rowid in entries..entries + 50 {
+                tree.open_savepoint(0);
+                insert(&mut tree, rowid..rowid + 1);
+                tree.take_changes();
+                let segment = tree.undo.last().unwrap();
+                // A split moves up to a node's worth of rowids per level.
+                assert!(segment.nodes.len() <= 3 * (depth + 2));
+                assert!(segment.rowids.len() <= SHAPE.max_cells() + 1);
+                tree.release_savepoint(0);
+                assert_eq!(tree.undo.len(), 1);
+            }
+            let kept = tree.undo[0].nodes.len();
+            assert!(
+                kept < tree.nodes.len() || entries < 1_000,
+                "{kept} of {} nodes kept after 50 inserts",
+                tree.nodes.len()
+            );
         }
     }
 }

@@ -4,6 +4,7 @@
 //! and `_parent` shadow tables must hold the same rows, node blobs byte for
 //! byte, and queries must return the same rows in the same order. Halfway
 //! through, our table is reloaded from stock's shadow rows and carries on.
+//! A second round runs the writes under random nested savepoints.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -105,6 +106,14 @@ fn rtree_mut(ours: &mut dyn ErasedVtabInstance) -> &mut RtreeVirtualTable {
     ours.as_any_mut()
         .downcast_mut()
         .expect("instance is an RtreeVirtualTable")
+}
+
+/// What a savepoint restores outside our table: the shadow rows, which the
+/// engine's pager takes back, and the harness's list of ids.
+struct Outside {
+    shadow: [Rows; 3],
+    ids: Vec<i64>,
+    live: HashSet<i64>,
 }
 
 struct Pair {
@@ -541,15 +550,123 @@ impl Pair {
         self.shadow = [nodes, rowids, parents];
     }
 
+    fn write(&mut self) {
+        match self.rng.below(20) {
+            _ if self.ids.len() < 8 => self.insert(),
+            0..=12 => self.insert(),
+            13..=16 => self.delete(),
+            _ => self.update(),
+        }
+    }
+
+    fn stock_statement(&self, sql: &str) {
+        self.stock
+            .execute_batch(sql)
+            .unwrap_or_else(|error| panic!("stock {sql}: {error}"));
+    }
+
+    fn outside(&self) -> Outside {
+        Outside {
+            shadow: self.shadow.clone(),
+            ids: self.ids.clone(),
+            live: self.live.clone(),
+        }
+    }
+
+    /// After our table took writes back: restores what lives outside it and
+    /// checks that it does not ask for shadow writes of its own.
+    fn taken_back_to(&mut self, outside: &Outside, label: &str) {
+        self.shadow.clone_from(&outside.shadow);
+        self.ids.clone_from(&outside.ids);
+        self.live.clone_from(&outside.live);
+        assert!(
+            rtree_mut(self.ours.as_mut())
+                .take_shadow_writes()
+                .is_empty(),
+            "{label}: the engine takes the shadow rows back itself"
+        );
+        self.check(label);
+    }
+
+    /// Random writes in ten transactions under up to four nested savepoints,
+    /// each taken back or kept in both engines.
+    fn run_savepoints(mut self) {
+        const TRANSACTIONS: usize = 10;
+        let mut taken_back = 0;
+        let mut most_nodes = 0;
+        for transaction in 0..TRANSACTIONS {
+            self.stock_statement("BEGIN");
+            // Nothing begins a table that the transaction itself created: it
+            // hears of the transaction at its first savepoint.
+            let created_here = transaction == 0;
+            if !created_here {
+                self.ours.begin(&self.cx).expect("our xBegin");
+            }
+            let at_begin = self.outside();
+            let mut open: Vec<Outside> = Vec::new();
+            for step in 0..self.config.operations / TRANSACTIONS {
+                let depth = i32::try_from(open.len()).expect("few savepoints");
+                let choice = self.rng.below(16);
+                if choice == 0 && open.len() < 4 {
+                    self.stock_statement(&format!("SAVEPOINT s{depth}"));
+                    self.ours
+                        .savepoint(&self.cx, depth)
+                        .expect("our xSavepoint");
+                    open.push(self.outside());
+                } else if choice <= 2 && !open.is_empty() {
+                    let level = self.rng.below(open.len() as u64) as usize;
+                    let our_level = i32::try_from(level).expect("few savepoints");
+                    if choice == 1 {
+                        self.stock_statement(&format!("ROLLBACK TO s{level}"));
+                        self.ours
+                            .rollback_to(&self.cx, our_level)
+                            .expect("our xRollbackTo");
+                        open.truncate(level + 1);
+                        let label = format!("transaction {transaction} step {step} to {level}");
+                        self.taken_back_to(&open[level], &label);
+                        taken_back += 1;
+                    } else {
+                        self.stock_statement(&format!("RELEASE s{level}"));
+                        self.ours
+                            .release(&self.cx, our_level)
+                            .expect("our xRelease");
+                        open.truncate(level);
+                    }
+                } else {
+                    // The engine wraps every statement in a savepoint.
+                    self.ours
+                        .savepoint(&self.cx, depth)
+                        .expect("our statement xSavepoint");
+                    self.write();
+                    self.ours
+                        .release(&self.cx, depth)
+                        .expect("our statement xRelease");
+                }
+                most_nodes = most_nodes.max(self.shadow[0].len());
+            }
+            let label = format!("after transaction {transaction}");
+            if created_here || self.rng.one_in(2) {
+                self.stock_statement("COMMIT");
+                self.ours.commit(&self.cx).expect("our xCommit");
+                self.check(&label);
+            } else {
+                self.stock_statement("ROLLBACK");
+                self.ours.rollback(&self.cx).expect("our xRollback");
+                self.taken_back_to(&at_begin, &label);
+            }
+        }
+        assert!(taken_back >= 20, "only {taken_back} rollbacks");
+        assert!(most_nodes >= 5, "no split: {most_nodes} nodes");
+        eprintln!(
+            "{:?}: {taken_back} rollbacks, up to {most_nodes} nodes, matched stock",
+            self.config
+        );
+    }
+
     fn run(mut self) {
         let operations = self.config.operations;
         for step in 1..=operations {
-            match self.rng.below(20) {
-                _ if self.ids.len() < 8 => self.insert(),
-                0..=12 => self.insert(),
-                13..=16 => self.delete(),
-                _ => self.update(),
-            }
+            self.write();
             if step % 150 == 0 {
                 self.check(&format!("step {step}"));
             }
@@ -665,4 +782,23 @@ fn rtree_i32_4d_matches_stock() {
         seed: 0x5899_65CC_7537_4CC3,
     })
     .run();
+}
+
+#[test]
+fn savepoints_take_back_what_stock_takes_back() {
+    for (int32, dimensions, aux, seed) in [
+        (false, 2, 0, 0x2545_F491_4F6C_DD1D),
+        (false, 1, 2, 0xBF58_476D_1CE4_E5B9),
+        (true, 3, 1, 0x94D0_49BB_1331_11EB),
+    ] {
+        Pair::new(Config {
+            int32,
+            dimensions,
+            aux,
+            page_size: 1024,
+            operations: 6_000,
+            seed,
+        })
+        .run_savepoints();
+    }
 }

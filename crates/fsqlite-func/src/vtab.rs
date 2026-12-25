@@ -216,9 +216,12 @@ impl<S: Clone> TransactionalVtabState<S> {
     }
 
     /// Record the current state at savepoint `level`.
+    ///
+    /// A table that its own transaction created is enlisted without a
+    /// `begin`, as in SQLite, so its first savepoint starts the transaction.
     pub fn savepoint(&mut self, level: i32, snapshot: S) {
         if self.base_snapshot.is_none() {
-            return;
+            self.begin(snapshot.clone());
         }
         self.savepoints.retain(|(existing, _)| *existing < level);
         self.savepoints.push((level, snapshot));
@@ -1541,6 +1544,22 @@ mod tests {
 
         assert_eq!(state.rollback_to(1), Some(7));
         assert_eq!(state.rollback(), Some(7));
+    }
+
+    #[test]
+    fn test_transactional_vtab_state_opens_at_the_first_savepoint_of_a_created_table() {
+        let mut state = TransactionalVtabState::default();
+
+        // CREATE VIRTUAL TABLE inside a transaction enlists without `begin`.
+        state.savepoint(0, 5_i32);
+        state.savepoint(1, 6);
+        assert_eq!(state.rollback_to(1), Some(6));
+        assert_eq!(state.rollback_to(0), Some(5));
+
+        // The commit ends it: nothing is left for a later rollback.
+        state.commit();
+        assert_eq!(state.rollback_to(0), None);
+        assert_eq!(state.rollback(), None);
     }
 
     #[test]

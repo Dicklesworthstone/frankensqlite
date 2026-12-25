@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::vtab::{
-    ColumnContext, ConstraintOp, ErasedVtabInstance, IndexInfo, TransactionalVtabState,
-    VirtualTable, VirtualTableCursor, VtabModuleFactory, VtabModuleMetadata,
+    ColumnContext, ConstraintOp, ErasedVtabInstance, IndexInfo, VirtualTable, VirtualTableCursor,
+    VtabModuleFactory, VtabModuleMetadata,
 };
 use fsqlite_types::{SqliteValue, TypeAffinity, cx::Cx};
 
@@ -238,6 +238,8 @@ impl RtreeShadowWrites {
 /// Runtime virtual-table instance for `CREATE VIRTUAL TABLE ... USING rtree(...)`.
 #[derive(Clone)]
 pub struct RtreeVirtualTable {
+    /// Shared with open cursors, which keep reading the tree they started on.
+    /// Holds its own transaction and savepoint records.
     tree: Arc<StockTree>,
     storage: RtreeStorage,
     coord_type: RtreeCoordType,
@@ -251,7 +253,6 @@ pub struct RtreeVirtualTable {
     aux_count: usize,
     /// Geometry callbacks for `<table> MATCH '<name>'`. Not transactional.
     geometries: HashMap<String, Arc<dyn RtreeGeometry>>,
-    txn_state: TransactionalVtabState<RtreeVirtualTableSnapshot>,
 }
 
 impl std::fmt::Debug for RtreeVirtualTable {
@@ -265,11 +266,6 @@ impl std::fmt::Debug for RtreeVirtualTable {
             .field("geometry_count", &self.geometries.len())
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Debug, Clone)]
-struct RtreeVirtualTableSnapshot {
-    tree: Arc<StockTree>,
 }
 
 impl RtreeVirtualTable {
@@ -295,7 +291,6 @@ impl RtreeVirtualTable {
             column_names: parsed.column_names,
             aux_count: parsed.aux_count,
             geometries: HashMap::new(),
-            txn_state: TransactionalVtabState::default(),
         })
     }
 
@@ -449,7 +444,7 @@ impl RtreeVirtualTable {
             nodes,
             rowids,
             parents,
-        } = Arc::make_mut(&mut self.tree).take_changes();
+        } = self.tree_mut().take_changes();
         let tree = &self.tree;
         RtreeShadowWrites {
             node: nodes
@@ -585,14 +580,8 @@ impl RtreeVirtualTable {
         Ok(cell)
     }
 
-    fn snapshot_state(&self) -> RtreeVirtualTableSnapshot {
-        RtreeVirtualTableSnapshot {
-            tree: Arc::clone(&self.tree),
-        }
-    }
-
-    fn restore_state(&mut self, snapshot: RtreeVirtualTableSnapshot) {
-        self.tree = snapshot.tree;
+    fn tree_mut(&mut self) -> &mut StockTree {
+        Arc::make_mut(&mut self.tree)
     }
 }
 
@@ -680,7 +669,7 @@ impl VirtualTable for RtreeVirtualTable {
     }
 
     fn begin(&mut self, _cx: &Cx) -> Result<()> {
-        self.txn_state.begin(self.snapshot_state());
+        self.tree_mut().begin_transaction();
         Ok(())
     }
 
@@ -698,7 +687,7 @@ impl VirtualTable for RtreeVirtualTable {
         let old_rowid = (!old.is_null()).then(|| old.to_integer());
         if args.len() == 1 {
             if let Some(rowid) = old_rowid {
-                Arc::make_mut(&mut self.tree).delete_rowid(rowid)?;
+                self.tree_mut().delete_rowid(rowid)?;
             }
             return Ok(None);
         }
@@ -727,7 +716,7 @@ impl VirtualTable for RtreeVirtualTable {
             });
         }
 
-        let tree = Arc::make_mut(&mut self.tree);
+        let tree = self.tree_mut();
         if let Some(rowid) = old_rowid {
             tree.delete_rowid(rowid)?;
         }
@@ -747,31 +736,27 @@ impl VirtualTable for RtreeVirtualTable {
     }
 
     fn commit(&mut self, _cx: &Cx) -> Result<()> {
-        self.txn_state.commit();
+        self.tree_mut().commit_transaction();
         Ok(())
     }
 
     fn rollback(&mut self, _cx: &Cx) -> Result<()> {
-        if let Some(snapshot) = self.txn_state.rollback() {
-            self.restore_state(snapshot);
-        }
+        self.tree_mut().rollback_transaction();
         Ok(())
     }
 
     fn savepoint(&mut self, _cx: &Cx, n: i32) -> Result<()> {
-        self.txn_state.savepoint(n, self.snapshot_state());
+        self.tree_mut().open_savepoint(n);
         Ok(())
     }
 
     fn release(&mut self, _cx: &Cx, n: i32) -> Result<()> {
-        self.txn_state.release(n);
+        self.tree_mut().release_savepoint(n);
         Ok(())
     }
 
     fn rollback_to(&mut self, _cx: &Cx, n: i32) -> Result<()> {
-        if let Some(snapshot) = self.txn_state.rollback_to(n) {
-            self.restore_state(snapshot);
-        }
+        self.tree_mut().rollback_to_savepoint(n);
         Ok(())
     }
 }

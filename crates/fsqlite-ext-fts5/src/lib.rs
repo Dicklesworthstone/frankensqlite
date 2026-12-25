@@ -10467,9 +10467,12 @@ impl Fts5UndoLog {
         }
     }
 
+    /// Opens savepoint `level`. A table that its own transaction created is
+    /// enlisted without a `begin`, as in SQLite, so its first savepoint
+    /// starts the log.
     fn savepoint(&mut self, level: i32, header: Fts5TableHeader) {
         if self.base.is_none() {
-            return;
+            self.begin(header.clone());
         }
         self.savepoints.retain(|(existing, _, _)| *existing < level);
         self.savepoints.push((level, self.ops.len(), header));
@@ -24421,6 +24424,44 @@ mod tests {
         table.commit(&cx).map_err(|err| err.to_string())?;
         assert_eq!(table.txn_state.recorded_ops(), 0);
         assert_eq!(table.all_rows().len(), 40);
+        Ok(())
+    }
+
+    /// A table created inside a transaction never gets a `begin`; its rows
+    /// must follow the savepoints opened after the CREATE all the same.
+    #[test]
+    fn savepoints_take_back_rows_of_a_table_its_transaction_created()
+    -> std::result::Result<(), String> {
+        let cx = Cx::new();
+        let insert = |table: &mut Fts5Table, rowid: i64, text: &str| {
+            table
+                .update(
+                    &cx,
+                    &[
+                        SqliteValue::Null,
+                        SqliteValue::Integer(rowid),
+                        SqliteValue::Text(SmallText::from_string(text)),
+                    ],
+                )
+                .map(drop)
+                .map_err(|err| err.to_string())
+        };
+        let mut table = Fts5Table::create(&cx, &["fts5", "main", "docs", "body"])
+            .map_err(|err| err.to_string())?;
+        insert(&mut table, 1, "shared first")?;
+        table.savepoint(&cx, 0).map_err(|err| err.to_string())?;
+        insert(&mut table, 2, "shared second")?;
+        table.savepoint(&cx, 1).map_err(|err| err.to_string())?;
+        insert(&mut table, 3, "shared third")?;
+        assert_eq!(search_rowids(&table, "shared")?, vec![1, 2, 3]);
+        table.rollback_to(&cx, 1).map_err(|err| err.to_string())?;
+        assert_eq!(search_rowids(&table, "shared")?, vec![1, 2]);
+        table.release(&cx, 1).map_err(|err| err.to_string())?;
+        table.rollback_to(&cx, 0).map_err(|err| err.to_string())?;
+        assert_eq!(search_rowids(&table, "shared")?, vec![1]);
+        table.commit(&cx).map_err(|err| err.to_string())?;
+        assert!(!table.txn_state.is_active());
+        assert_eq!(table.all_rows().len(), 1);
         Ok(())
     }
 
