@@ -7,6 +7,10 @@
 //!   columns read NULL in INSERT triggers and kept the OLD values in UPDATE
 //!   triggers. Stock computes them from the new base columns, VIRTUAL and
 //!   STORED alike, before any trigger reads NEW.
+//! - bd-qcjpc: an UPDATE or DELETE went back to its WHERE after its BEFORE
+//!   triggers, so a trigger that changed the row, or a table the WHERE reads,
+//!   made it lose the row, and one that moved the row made it change that row
+//!   under its new key. Stock finds the row again by its old key alone.
 //!
 //! Every case is compared against stock SQLite (rusqlite), in memory and
 //! file-backed.
@@ -321,13 +325,25 @@ const RETURNING_AND_TRIGGER_SCENARIOS: &[Scenario] = &[
     },
 ];
 
-fn run_stock_scenario(scenario: &Scenario) -> Vec<String> {
+/// The values of a scenario statement: its parameter `?N` is bound to N.
+fn bound_values(sql: &str) -> std::ops::RangeInclusive<i64> {
+    let highest = sql
+        .split('?')
+        .skip(1)
+        .filter_map(|rest| rest.chars().next()?.to_digit(10))
+        .max();
+    1..=i64::from(highest.unwrap_or(0))
+}
+
+fn run_stock_scenario(scenario: &Scenario, setup: &str) -> Vec<String> {
     let conn = rusqlite::Connection::open_in_memory().expect("stock open");
-    conn.execute_batch(scenario.setup).expect("stock setup");
+    conn.execute_batch(setup).expect("stock setup");
     let query = |sql: &str| -> Result<Vec<String>, String> {
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
         let width = stmt.column_count();
-        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(bound_values(sql)))
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             out.push(
@@ -356,20 +372,23 @@ fn run_stock_scenario(scenario: &Scenario) -> Vec<String> {
 async fn run_fsqlite_scenario(
     conn: &Connection,
     scenario: &Scenario,
+    setup: &str,
     prepared: bool,
 ) -> Vec<String> {
-    conn.execute_batch(scenario.setup)
-        .await
-        .expect("fsqlite setup");
+    conn.execute_batch(setup).await.expect("fsqlite setup");
     let mut out = Vec::new();
     for sql in scenario.statements {
+        let params: Vec<SqliteValue> = bound_values(sql).map(SqliteValue::Integer).collect();
         let result = if prepared {
             match conn.prepare(sql).await {
-                Ok(stmt) => stmt.query().await,
+                Ok(stmt) if params.is_empty() => stmt.query().await,
+                Ok(stmt) => stmt.query_with_params(&params).await,
                 Err(err) => Err(err),
             }
-        } else {
+        } else if params.is_empty() {
             conn.query(sql).await
+        } else {
+            conn.query_with_params(sql, &params).await
         };
         let res = match result {
             Ok(rows) => format!("ok {:?}", render_rows(&rows)),
@@ -384,36 +403,312 @@ async fn run_fsqlite_scenario(
     out
 }
 
+/// Where `scenario`, made by `setup`, answers unlike stock: in memory and on a
+/// file, ad hoc and prepared.
+async fn scenario_differences(scenario: &Scenario, setup: &str) -> Vec<String> {
+    let expected = run_stock_scenario(scenario, setup);
+    let mut diffs = Vec::new();
+    for file_backed in [false, true] {
+        let mode = if file_backed { "file" } else { "mem" };
+        for prepared in [false, true] {
+            let dir = file_backed.then(|| tempfile::tempdir().expect("tempdir"));
+            let conn = if let Some(ref d) = dir {
+                let p = d.path().join(format!("{}.db", scenario.name));
+                Connection::open(p.to_str().unwrap()).await.expect("open")
+            } else {
+                Connection::open(":memory:").await.expect("open")
+            };
+            let got = run_fsqlite_scenario(&conn, scenario, setup, prepared).await;
+            for (got, expected) in got.iter().zip(&expected) {
+                if got != expected {
+                    diffs.push(format!(
+                        "[{}/{mode}/prepared={prepared}]\n  stock:   {expected}\n  fsqlite: {got}",
+                        scenario.name
+                    ));
+                }
+            }
+            conn.close().await.expect("close");
+        }
+    }
+    diffs
+}
+
 #[test]
 fn trigger_and_returning_subquery_matrix_matches_stock() {
     asupersync::test_utils::run_test(|| async {
         let mut diffs = Vec::new();
         for scenario in RETURNING_AND_TRIGGER_SCENARIOS {
-            let expected = run_stock_scenario(scenario);
-            for file_backed in [false, true] {
-                let mode = if file_backed { "file" } else { "mem" };
-                for prepared in [false, true] {
-                    let dir = file_backed.then(|| tempfile::tempdir().expect("tempdir"));
-                    let conn = if let Some(ref d) = dir {
-                        let p = d.path().join(format!("{}.db", scenario.name));
-                        Connection::open(p.to_str().unwrap()).await.expect("open")
-                    } else {
-                        Connection::open(":memory:").await.expect("open")
-                    };
-                    let got = run_fsqlite_scenario(&conn, scenario, prepared).await;
-                    if got != expected {
-                        diffs.push(format!(
-                            "[{}/{mode}/prepared={prepared}]\n  stock:   {expected:?}\n  fsqlite: {got:?}",
-                            scenario.name
-                        ));
+            diffs.extend(scenario_differences(scenario, scenario.setup).await);
+        }
+        assert!(
+            diffs.is_empty(),
+            "bd-u7sv8 trigger/RETURNING subquery mismatches ({}):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    });
+}
+
+/// How the table `t` of a scenario below names its rows: by an INTEGER PRIMARY
+/// KEY, by a hidden rowid (its `id` is a plain column), by a PRIMARY KEY.
+const ROW_KEYS: &[&str] = &[
+    "id INTEGER PRIMARY KEY, n INTEGER, v TEXT, note TEXT)",
+    "id INTEGER, n INTEGER, v TEXT, note TEXT)",
+    "id INTEGER, n INTEGER, v TEXT, note TEXT, PRIMARY KEY(id)) WITHOUT ROWID",
+];
+
+/// bd-qcjpc: statements whose BEFORE triggers write the very row, or a table
+/// the statement picks its rows by. `@` stands for nothing or for `TEMP `, `#`
+/// for one of [`ROW_KEYS`].
+const TOUCHED_ROW_SCENARIOS: &[Scenario] = &[
+    // `v` says what the triggers do to a row: make the WHERE false, delete the
+    // row, change its id (which finds it no more, unless `id` is no key), or
+    // nothing. All take the row's id out of `q`.
+    Scenario {
+        name: "the_row_or_what_the_where_reads",
+        setup: "\
+            CREATE @TABLE log(w, a, b, c);\
+            CREATE @TABLE q(x INTEGER);\
+            INSERT INTO q VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12);\
+            CREATE @TABLE t(#;\
+            INSERT INTO t VALUES (1, 1, 'bump', 'a'), (2, 2, 'gone', 'b'), (3, 3, 'move', 'c'), \
+                (4, 4, 'bump', 'd'), (5, 5, 'bump', 'e'), (6, 6, 'gone', 'f'), (7, 7, 'move', 'g'), \
+                (8, 8, 'read', 'h'), (9, 9, 'read', 'i'), (10, 10, 'read', 'j'), \
+                (11, 11, 'read', 'k'), (12, 12, 'bump', 'l');\
+            CREATE @TRIGGER bd1 BEFORE DELETE ON t WHEN OLD.v = 'bump' BEGIN \
+                UPDATE t SET n = n + 100, v = 'bumped' WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bd2 BEFORE DELETE ON t WHEN OLD.v = 'gone' BEGIN \
+                DELETE FROM t WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bd3 BEFORE DELETE ON t WHEN OLD.v = 'move' BEGIN \
+                UPDATE t SET id = id + 100 WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bd4 BEFORE DELETE ON t BEGIN DELETE FROM q WHERE x = OLD.id; END;\
+            CREATE @TRIGGER ad AFTER DELETE ON t BEGIN \
+                INSERT INTO log VALUES ('ad', OLD.id, OLD.n, OLD.v || OLD.note); END;\
+            CREATE @TRIGGER bu1 BEFORE UPDATE OF note ON t WHEN OLD.v = 'bump' BEGIN \
+                UPDATE t SET n = n + 100, v = 'bumped' WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu2 BEFORE UPDATE OF note ON t WHEN OLD.v = 'gone' BEGIN \
+                DELETE FROM t WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu3 BEFORE UPDATE OF note ON t WHEN OLD.v = 'move' BEGIN \
+                UPDATE t SET id = id + 100 WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu4 BEFORE UPDATE OF note ON t BEGIN \
+                DELETE FROM q WHERE x = OLD.id; END;\
+            CREATE @TRIGGER au AFTER UPDATE OF note ON t BEGIN INSERT INTO log VALUES \
+                ('au', OLD.id || '>' || NEW.id, OLD.n || '>' || NEW.n, \
+                 OLD.v || OLD.note || '>' || NEW.v || NEW.note); END;",
+        statements: &[
+            "DELETE FROM t WHERE id = 1 AND n = 1",
+            "SELECT changes()",
+            "DELETE FROM t WHERE id = 2 RETURNING id",
+            "SELECT changes()",
+            "DELETE FROM t WHERE v = 'move' AND n = 3",
+            "SELECT changes()",
+            "DELETE FROM t AS x WHERE x.n = ?4 AND x.v = 'bump' RETURNING id, n, v, note, ?2",
+            "SELECT changes()",
+            "UPDATE t SET note = note || n WHERE id = ?5 AND n = 5 RETURNING id, n, v, note, ?1",
+            "SELECT changes()",
+            "UPDATE t SET note = 'x' WHERE v = 'gone'",
+            "SELECT changes()",
+            "UPDATE t SET note = 'y' || ?3 WHERE n = ?7",
+            "SELECT changes()",
+            "DELETE FROM t WHERE id IN (SELECT x FROM q WHERE x = 8)",
+            "SELECT changes()",
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM q WHERE x = t.id AND x BETWEEN 9 AND 10) \
+             RETURNING id, n",
+            "SELECT changes()",
+            "UPDATE t SET note = note || '+' WHERE n IN (SELECT x FROM q WHERE x = 11)",
+            "SELECT changes()",
+            "INSERT INTO q VALUES (5), (11)",
+            "UPDATE t SET note = note || '*' WHERE id IN (SELECT x FROM q WHERE x <> 12)",
+            "SELECT changes()",
+            "UPDATE t SET note = q.x || 'from' FROM q WHERE q.x = t.id AND t.id = 12 \
+             RETURNING n, note",
+            "SELECT changes()",
+        ],
+        dumps: &[
+            "SELECT * FROM t ORDER BY id",
+            "SELECT * FROM q ORDER BY x",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+    // The new values are those from before the trigger, except in the columns
+    // the UPDATE does not assign, which AFTER triggers, RETURNING and the
+    // constraints see as the trigger left them.
+    Scenario {
+        name: "columns_the_update_does_not_assign",
+        setup: "\
+            CREATE @TABLE log(w, a, b, c);\
+            CREATE @TABLE t(#;\
+            CREATE @TABLE u(id INTEGER PRIMARY KEY, a INTEGER NOT NULL DEFAULT 5, \
+                b INTEGER CHECK (b > 0), c INTEGER UNIQUE, g AS (a + b));\
+            INSERT INTO t VALUES (1, 1, 'a', 'x'), (2, 2, 'b', 'y'), (3, 3, 'c', 'z');\
+            INSERT INTO u VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (5, 5, 5, 5);\
+            CREATE @TRIGGER bu BEFORE UPDATE OF n ON t BEGIN \
+                UPDATE t SET v = v || 'T', note = note || n WHERE id = OLD.id; END;\
+            CREATE @TRIGGER au AFTER UPDATE OF n ON t BEGIN INSERT INTO log VALUES \
+                ('au', OLD.n || '>' || NEW.n, OLD.v || '>' || NEW.v, OLD.note || '>' || NEW.note); END;\
+            CREATE @TRIGGER ubu BEFORE UPDATE OF a ON u BEGIN \
+                UPDATE u SET b = b + 10, c = c + 10 WHERE id = OLD.id; END;\
+            CREATE @TRIGGER uau AFTER UPDATE OF a ON u BEGIN INSERT INTO log VALUES \
+                ('uau', OLD.a || '>' || NEW.a, OLD.b || '>' || NEW.b || ' ' || NEW.g, \
+                 OLD.c || '>' || NEW.c); END;",
+        statements: &[
+            "UPDATE t SET n = n * 10 + length(v || note) WHERE id = 1 AND v = 'a'",
+            "UPDATE t SET (n, note) = (n + 7, note || '!') WHERE v IN ('b', 'c') RETURNING *",
+            "UPDATE OR REPLACE u SET a = NULL WHERE b = 1",
+            "SELECT changes()",
+            "UPDATE OR IGNORE u SET a = 7, c = 11 WHERE b = 2",
+            "SELECT changes()",
+            "UPDATE u SET a = 8 WHERE b = 3 AND c IN (SELECT c FROM u WHERE c = 3) RETURNING *",
+            "UPDATE u SET a = 9 WHERE id = 5 AND c = 5 RETURNING b, g",
+        ],
+        dumps: &[
+            "SELECT * FROM t ORDER BY id",
+            "SELECT * FROM u ORDER BY id",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+    // Foreign keys work with the row from before the triggers, for a row that
+    // is still there under its key.
+    Scenario {
+        name: "foreign_key_parents",
+        setup: "\
+            PRAGMA foreign_keys = ON;\
+            CREATE @TABLE log(w, a, b, c);\
+            CREATE @TABLE p(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT);\
+            CREATE @TABLE c(id INTEGER PRIMARY KEY, \
+                pk INTEGER REFERENCES p(k) ON DELETE CASCADE ON UPDATE CASCADE);\
+            CREATE @TABLE r(id INTEGER PRIMARY KEY, pk INTEGER REFERENCES p(k) \
+                ON DELETE RESTRICT ON UPDATE RESTRICT);\
+            INSERT INTO p VALUES (1, 10, 'bump'), (2, 20, 'move'), (3, 30, 'gone'), (4, 40, 'key'), \
+                (5, 50, 'bump'), (6, 60, 'move'), (7, 70, 'move'), (8, 80, 'move'), (9, 90, 'plain');\
+            INSERT INTO c VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60);\
+            INSERT INTO r VALUES (7, 70), (8, 80), (9, 90);\
+            CREATE @TRIGGER bu1 BEFORE UPDATE OF k ON p WHEN OLD.v = 'bump' BEGIN \
+                UPDATE p SET v = 'bumped' WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu2 BEFORE UPDATE OF k ON p WHEN OLD.v = 'move' BEGIN \
+                UPDATE p SET id = id + 100 WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu3 BEFORE UPDATE OF k ON p WHEN OLD.v = 'gone' BEGIN \
+                DELETE FROM p WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu4 BEFORE UPDATE OF k ON p WHEN OLD.v = 'key' BEGIN \
+                UPDATE p SET k = 41, v = 'keyed' WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bd1 BEFORE DELETE ON p WHEN OLD.v = 'bumped' BEGIN \
+                UPDATE p SET v = 'twice' WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bd2 BEFORE DELETE ON p WHEN OLD.v = 'move' BEGIN \
+                UPDATE p SET id = id + 100 WHERE id = OLD.id; END;\
+            CREATE @TRIGGER pau AFTER UPDATE OF k ON p BEGIN INSERT INTO log VALUES \
+                ('pau', OLD.id || '>' || NEW.id, OLD.k || '>' || NEW.k, OLD.v || '>' || NEW.v); END;\
+            CREATE @TRIGGER pad AFTER DELETE ON p BEGIN \
+                INSERT INTO log VALUES ('pad', OLD.id, OLD.k, OLD.v); END;\
+            CREATE @TRIGGER cau AFTER UPDATE ON c BEGIN \
+                INSERT INTO log VALUES ('cau', OLD.id, OLD.pk, NEW.pk); END;\
+            CREATE @TRIGGER cad AFTER DELETE ON c BEGIN \
+                INSERT INTO log VALUES ('cad', OLD.id, OLD.pk, NULL); END;",
+        statements: &[
+            "UPDATE p SET k = 11 WHERE v = 'bump' AND id = 1",
+            "SELECT changes()",
+            "UPDATE p SET k = 21 WHERE id = 2",
+            "SELECT changes()",
+            "UPDATE p SET k = 31 WHERE k = 30",
+            "SELECT changes()",
+            "UPDATE p SET k = 44 WHERE id = 4",
+            "SELECT changes()",
+            "DELETE FROM p WHERE v = 'bumped'",
+            "SELECT changes()",
+            "DELETE FROM p WHERE id = 6",
+            "SELECT changes()",
+            "DELETE FROM p WHERE k = 70",
+            "SELECT changes()",
+            "UPDATE p SET k = 81 WHERE k = 80",
+            "SELECT changes()",
+            "DELETE FROM p WHERE k = 90",
+            "UPDATE p SET k = 91 WHERE k = 90",
+            "UPDATE p SET k = k + 1000 WHERE id IN (5, 102)",
+        ],
+        dumps: &[
+            "SELECT * FROM p ORDER BY id",
+            "SELECT * FROM c ORDER BY id",
+            "SELECT * FROM r ORDER BY id",
+            "SELECT * FROM log ORDER BY rowid",
+            "SELECT count(*) FROM c WHERE pk NOT IN (SELECT k FROM p)",
+        ],
+    },
+    // `SET rowid` on a table without an INTEGER PRIMARY KEY, under triggers.
+    Scenario {
+        name: "assigned_hidden_rowids",
+        setup: "\
+            CREATE @TABLE log(w, a, b, c);\
+            CREATE @TABLE h(k INTEGER UNIQUE, n);\
+            INSERT INTO h(rowid, k, n) VALUES (3, 1, 'a'), (4, 2, 'b'), (5, 3, 'c'), (6, 4, 'd');\
+            CREATE @TRIGGER hb BEFORE UPDATE ON h BEGIN \
+                INSERT INTO log VALUES ('hb', OLD.rowid, NEW.rowid, OLD.n || '>' || NEW.n); END;\
+            CREATE @TRIGGER ha AFTER UPDATE ON h BEGIN \
+                INSERT INTO log VALUES ('ha', OLD.oid, NEW._rowid_, OLD.n || '>' || NEW.n); END;",
+        statements: &[
+            "UPDATE h SET rowid = 40 WHERE k = 1",
+            "SELECT changes()",
+            "UPDATE h SET (n, _rowid_) = ('q', oid + 100) WHERE k BETWEEN 2 AND 3 RETURNING rowid, *",
+            "SELECT changes()",
+            "UPDATE h SET rowid = 40 WHERE k = 2",
+            "UPDATE OR REPLACE h SET rowid = 40, n = 'r' WHERE k = 2",
+            "UPDATE h SET rowid = NULL WHERE k = 3",
+            "UPDATE h SET rowid = 'abc' WHERE k = 3",
+            "UPDATE h SET rowid = '77' WHERE k = 3",
+            "UPDATE h SET oid = ?9 WHERE k = ?4",
+        ],
+        dumps: &[
+            "SELECT rowid, * FROM h ORDER BY rowid",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+    // SET values with an uncorrelated IN, which triggers and foreign keys
+    // need before the program runs.
+    Scenario {
+        name: "in_subqueries_in_the_new_values",
+        setup: "\
+            CREATE @TABLE log(w, a, b, c);\
+            CREATE @TABLE o(x INTEGER, z INTEGER);\
+            CREATE @TABLE oz(z INTEGER);\
+            CREATE @TABLE t(#;\
+            INSERT INTO o VALUES (1, 7), (2, 8);\
+            INSERT INTO oz VALUES (7);\
+            INSERT INTO t VALUES (1, 1, 'a', 'x'), (2, 2, 'b', 'y');\
+            CREATE @TRIGGER bu BEFORE UPDATE ON t BEGIN \
+                INSERT INTO log VALUES ('bu', OLD.id, OLD.n, NEW.n); DELETE FROM oz; END;",
+        statements: &[
+            "UPDATE t SET n = 7 IN (SELECT z FROM o) WHERE id = 1",
+            "UPDATE t SET n = 10 + (7 IN (SELECT z FROM o WHERE o.x = t.id)) WHERE v < 'c'",
+            "UPDATE t SET n = 20 + (7 IN oz) WHERE id = 2",
+            "UPDATE t SET n = 30 + (7 NOT IN (SELECT z FROM oz)) RETURNING id, n",
+        ],
+        dumps: &[
+            "SELECT * FROM t ORDER BY id",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+];
+
+#[test]
+fn a_row_its_before_trigger_touched_is_found_by_its_key_like_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let mut diffs = Vec::new();
+        for scenario in TOUCHED_ROW_SCENARIOS {
+            let row_keys = if scenario.setup.contains('#') {
+                ROW_KEYS
+            } else {
+                &ROW_KEYS[..1]
+            };
+            for row_key in row_keys {
+                for kind in ["", "TEMP "] {
+                    let setup = scenario.setup.replace('@', kind).replace('#', row_key);
+                    for diff in scenario_differences(scenario, &setup).await {
+                        diffs.push(format!("{kind}t({row_key} {diff}"));
                     }
-                    conn.close().await.expect("close");
                 }
             }
         }
         assert!(
             diffs.is_empty(),
-            "bd-u7sv8 trigger/RETURNING subquery mismatches ({}):\n{}",
+            "bd-qcjpc: {} answers differ from stock:\n{}",
             diffs.len(),
             diffs.join("\n")
         );

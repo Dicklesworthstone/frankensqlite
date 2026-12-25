@@ -322,7 +322,7 @@ fn frozen_statement_params(
 /// bd-newim: an expression that reads `value`: a parameter added to `params`,
 /// so that every execution runs one SQL text, or a literal past the variable
 /// limit.
-fn freeze_value(value: SqliteValue, params: &mut Vec<SqliteValue>) -> Expr {
+pub(super) fn freeze_value(value: SqliteValue, params: &mut Vec<SqliteValue>) -> Expr {
     match u32::try_from(params.len() + 1) {
         Ok(slot) if slot <= MAX_VARIABLE_NUMBER => {
             params.push(value);
@@ -4106,6 +4106,7 @@ impl Connection {
                     false,
                     assignments,
                     new_values,
+                    None,
                     Some(&frozen_params),
                     Some(frozen_params.len()),
                 )?

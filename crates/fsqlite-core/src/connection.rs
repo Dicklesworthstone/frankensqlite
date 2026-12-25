@@ -60033,23 +60033,6 @@ impl Connection {
                     fsqlite_ast::TriggerTiming::After,
                     &update_event,
                 );
-                // bd-p1h2r: the compiled lane rewrites the hidden rowid
-                // (`SET rowid = <expr>` on a rowid table without an INTEGER
-                // PRIMARY KEY alias), but the trigger OLD/NEW snapshot carries
-                // one rowid per row, so a trigger body would read a stale
-                // NEW.rowid. Refuse that shape cleanly before any row is
-                // touched rather than fire triggers against wrong values.
-                if (has_before_update || has_after_update)
-                    && let Some(alias) = self.hidden_rowid_update_target(
-                        table_name,
-                        targets_shadowed_main,
-                        &effective_update.assignments,
-                    )
-                {
-                    return Err(FrankenError::NotImplemented(format!(
-                        "UPDATE of the implicit rowid ({alias}) on a table with UPDATE triggers"
-                    )));
-                }
                 if let Some(MaterializedUpdateFromLimitReplay {
                     locator_columns,
                     set_columns,
@@ -60072,10 +60055,11 @@ impl Connection {
                 // bd-h7hox: the codegen compiles a SET subquery it cannot
                 // answer to a wrong value, so such an UPDATE runs row by row,
                 // each row's SET values read through the SELECT path. With
-                // triggers or FKs, every correlated SET subquery does: those
-                // lanes compute each row's NEW image with an evaluator that
-                // cannot run one. A SET list that does not flatten to columns
-                // keeps the old lane.
+                // triggers or FKs, every SET subquery not folded to its value
+                // yet does, also an uncorrelated `x IN (SELECT ...)` or
+                // `x IN tab` (bd-qcjpc): those lanes compute each row's NEW
+                // image with an evaluator that cannot run one. A SET list that
+                // does not flatten to columns keeps the old lane.
                 let has_foreign_key_work = self.fk_cascade_propagation_enabled()
                     && self.update_modifies_foreign_keys(
                         &effective_update.table.name,
@@ -60089,8 +60073,7 @@ impl Connection {
                     .is_ok_and(|set_pairs| {
                         set_pairs.iter().any(|(_, value)| {
                             dml_expr_has_uncompiled_correlated_subquery(value, self)
-                                || (computes_new_images
-                                    && expr_has_correlated_subquery_deep(value, self))
+                                || (computes_new_images && expr_has_subquery_or_in_table(value))
                                 // bd-mqsc4: UPDATE ... FROM with an aggregate or window
                                 // function in SET is compiled by stock as an aggregate/window
                                 // SELECT over the join; route it through the SELECT-backed
@@ -60287,16 +60270,9 @@ impl Connection {
                         "update_row_by_row_correlated_returning_fallback",
                     )?;
                 }
-                // Trigger rows carry the matched rowid so OLD.rowid/NEW.rowid
-                // resolve on tables without an INTEGER PRIMARY KEY column. An
-                // ordinary UPDATE leaves the rowid unchanged, so the same rowid is
-                // passed as both OLD and NEW. (GH #205)
-                let mut trigger_rows = if has_before_update || has_after_update || set_is_volatile
-                {
-                    lean_future(|| {
-                        self.collect_update_trigger_rows_with_rowids(&effective_update, params)
-                    })
-                    .await?
+                let mut trigger_rows = if has_before_update || has_after_update || set_is_volatile {
+                    lean_future(|| self.collect_update_row_images(&effective_update, params))
+                        .await?
                 } else {
                     Vec::new()
                 };
@@ -60315,20 +60291,22 @@ impl Connection {
                 // key the rewrite on, so they retain the historical statement-level
                 // skip semantics.
                 let mut update_where_rewritten = false;
+                let mut row_key = None;
                 if has_before_update {
                     let is_rowid_table = !trigger_rows.is_empty()
-                        && trigger_rows.iter().all(|(rowid, _, _)| rowid.is_some());
+                        && trigger_rows.iter().all(|row| row.old_rowid.is_some());
+                    let changes_before = self.total_changes.get();
                     let mut non_ignored_rows = Vec::with_capacity(trigger_rows.len());
                     let mut ignored_any = false;
-                    for (row_rowid, old_values, new_values) in &trigger_rows {
+                    for row in trigger_rows {
                         if boxed_future(|| {
                             self.fire_before_triggers(
                                 &effective_update.table.name,
                                 &update_event,
-                                Some(old_values),
-                                Some(new_values),
-                                *row_rowid,
-                                *row_rowid,
+                                Some(&row.old_values),
+                                Some(&row.new_values),
+                                row.old_rowid,
+                                row.new_rowid,
                             )
                         })
                         .await?
@@ -60341,23 +60319,20 @@ impl Connection {
                                 return Ok(Vec::new());
                             }
                         } else {
-                            non_ignored_rows.push((
-                                *row_rowid,
-                                old_values.clone(),
-                                new_values.clone(),
-                            ));
+                            non_ignored_rows.push(row);
                         }
                     }
+                    trigger_rows = non_ignored_rows;
                     if ignored_any {
-                        if non_ignored_rows.is_empty() {
+                        if trigger_rows.is_empty() {
                             // Every row raised IGNORE: the whole UPDATE is a no-op.
                             self.reset_statement_change_count();
                             return Ok(Vec::new());
                         }
-                        let rowid_literals: Vec<Expr> = non_ignored_rows
+                        let rowid_literals: Vec<Expr> = trigger_rows
                             .iter()
-                            .filter_map(|(rowid, _, _)| {
-                                rowid.as_ref().map(|&i| {
+                            .filter_map(|row| {
+                                row.old_rowid.map(|i| {
                                     Expr::Literal(Literal::Integer(i), fsqlite_ast::Span::new(0, 0))
                                 })
                             })
@@ -60373,8 +60348,46 @@ impl Connection {
                             set: fsqlite_ast::InSet::List(rowid_literals),
                             span: fsqlite_ast::Span::new(0, 0),
                         });
-                        trigger_rows = non_ignored_rows;
                         update_where_rewritten = true;
+                    }
+                    // bd-qcjpc: rows of a multi-row UPDATE come here one at a
+                    // time, so this is the row the triggers just ran for.
+                    if let [row] = trigger_rows.as_mut_slice() {
+                        let reads_other_tables = effective_update.from.is_some()
+                            || effective_update
+                                .where_clause
+                                .as_ref()
+                                .is_some_and(expr_has_subquery_or_in_table);
+                        let row_now = boxed_future(|| {
+                            self.row_after_before_triggers(
+                                &effective_update.table,
+                                &update_event,
+                                reads_other_tables,
+                                row.old_rowid,
+                                &row.old_values,
+                                changes_before,
+                                has_after_update || has_foreign_key_work,
+                            )
+                        })
+                        .await?;
+                        match row_now {
+                            RowAfterTriggers::AsBefore => {}
+                            RowAfterTriggers::Gone => {
+                                self.reset_statement_change_count();
+                                return Ok(Vec::new());
+                            }
+                            RowAfterTriggers::ByKey { key, image } => {
+                                if let Some(image) = image {
+                                    self.take_unassigned_columns(
+                                        &effective_update,
+                                        image,
+                                        &mut row.new_values,
+                                    )?;
+                                }
+                                row_key = Some(key);
+                                update_where_rewritten = true;
+                            }
+                        }
                     }
                 }
 
@@ -60391,10 +60404,11 @@ impl Connection {
                 };
                 let mut stored_volatile_default = false;
                 if !stored_defaults.is_empty() {
-                    for (_, _, new_values) in &mut trigger_rows {
-                        stored_volatile_default |=
-                            Box::pin(self.store_not_null_defaults(&stored_defaults, new_values))
-                                .await?;
+                    for row in &mut trigger_rows {
+                        stored_volatile_default |= Box::pin(
+                            self.store_not_null_defaults(&stored_defaults, &mut row.new_values),
+                        )
+                        .await?;
                     }
                 }
 
@@ -60407,8 +60421,13 @@ impl Connection {
                 let froze_update_assignments =
                     (has_before_update || set_is_volatile || stored_volatile_default)
                         && trigger_rows.len() == 1;
-                let frozen_params;
+                let mut frozen_params;
                 let params = if froze_update_assignments {
+                    if row_key.is_some() {
+                        // Its key and its new values say all the UPDATE needs.
+                        effective_update.from = None;
+                        effective_update.where_clause = None;
+                    }
                     let parameter_base = if update_contains_rewritable_subquery(&effective_update)
                     {
                         None
@@ -60424,10 +60443,18 @@ impl Connection {
                         table_name,
                         targets_shadowed_main,
                         &mut effective_update.assignments,
-                        &trigger_rows[0].2,
+                        &trigger_rows[0].new_values,
+                        trigger_rows[0].new_rowid,
                         params,
                         parameter_base,
                     )?;
+                    if let Some(key) = row_key {
+                        effective_update.where_clause = Some(self.dml_row_key_filter(
+                            &effective_update.table,
+                            key,
+                            frozen_params.as_mut(),
+                        )?);
+                    }
                     frozen_params.as_deref().or(params)
                 } else {
                     params
@@ -60440,29 +60467,34 @@ impl Connection {
                 //    (uses strict gate — not needed during cascade operations)
                 let mut pending_fk_actions = Vec::new();
                 if has_foreign_key_work {
+                    let matched_rows;
                     let rows_to_check = if !trigger_rows.is_empty() {
-                        trigger_rows
-                            .iter()
-                            .map(|(_rowid, old, new)| (old.clone(), new.clone()))
-                            .collect::<Vec<_>>()
+                        &trigger_rows
                     } else {
                         let mut rows = lean_future(|| {
-                            self.collect_update_trigger_rows(&effective_update, params)
+                            self.collect_update_row_images(&effective_update, params)
                         })
                         .await?;
                         if !stored_defaults.is_empty() {
-                            for (_, new_values) in &mut rows {
-                                Box::pin(
-                                    self.store_not_null_defaults(&stored_defaults, new_values),
-                                )
+                            for row in &mut rows {
+                                Box::pin(self.store_not_null_defaults(
+                                    &stored_defaults,
+                                    &mut row.new_values,
+                                ))
                                 .await?;
                             }
                         }
-                        rows
+                        matched_rows = rows;
+                        &matched_rows
                     };
                     let modified_child_keys =
                         self.fk_keys_modified_by_update(table_name, &effective_update.assignments);
-                    for (old_values, new_values) in &rows_to_check {
+                    for UpdateRowImage {
+                        old_values,
+                        new_values,
+                        ..
+                    } in rows_to_check
+                    {
                         // Parent-side: if this table is referenced by children,
                         // check that changing FK-referenced values doesn't orphan them.
                         // Use ON UPDATE actions (not ON DELETE) for UPDATE statements.
@@ -60577,15 +60609,15 @@ impl Connection {
 
                 // Phase 5G.3: Fire AFTER UPDATE triggers.
                 if has_after_update && !no_row_updated {
-                    for (row_rowid, old_values, new_values) in &trigger_rows {
+                    for row in &trigger_rows {
                         if let Err(error) = boxed_future(|| {
                             self.fire_after_triggers(
                                 &effective_update.table.name,
                                 &update_event,
-                                Some(old_values),
-                                Some(new_values),
-                                *row_rowid,
-                                *row_rowid,
+                                Some(&row.old_values),
+                                Some(&row.new_values),
+                                row.old_rowid,
+                                row.new_rowid,
                             )
                         })
                         .await
@@ -60757,7 +60789,7 @@ impl Connection {
                             || self.fk_cascade_propagation_enabled())
                             && self
                                 .returning_has_correlated_subquery(&effective_delete.returning)));
-                let returning_projection = if returning_needs_select_path {
+                let mut returning_projection = if returning_needs_select_path {
                     Some(self.prepare_dml_returning_projection(
                         &effective_delete.table,
                         &effective_delete.returning,
@@ -60900,7 +60932,10 @@ impl Connection {
                 // A WITHOUT ROWID table has no rowid to key the rewrite on, so its
                 // rows arrive here one at a time (bd-wrign).
                 let mut delete_where_rewritten = false;
+                let mut deletes_row_by_key = false;
+                let mut key_params: Option<Vec<SqliteValue>> = None;
                 if has_before_delete {
+                    let changes_before = self.total_changes.get();
                     self.note_counted_rows(trigger_old_rows.len());
                     let is_rowid_table = !trigger_old_rows.is_empty()
                         && trigger_old_rows.iter().all(|(rowid, _)| rowid.is_some());
@@ -60959,6 +60994,106 @@ impl Connection {
                         // effect (mirrors the UPDATE froze-assignments guard).
                         delete_where_rewritten = true;
                     }
+                    let reads_other_tables = effective_delete
+                        .where_clause
+                        .as_ref()
+                        .is_some_and(expr_has_subquery_or_in_table);
+                    if let [(old_rowid, old_values)] = trigger_old_rows.as_slice() {
+                        let row_now = boxed_future(|| {
+                            self.row_after_before_triggers(
+                                &effective_delete.table,
+                                &delete_event,
+                                reads_other_tables,
+                                *old_rowid,
+                                old_values,
+                                changes_before,
+                                self.fk_cascade_propagation_enabled()
+                                    && self.table_is_foreign_key_parent(table_name),
+                            )
+                        })
+                        .await?;
+                        match row_now {
+                            RowAfterTriggers::AsBefore => {}
+                            RowAfterTriggers::Gone => {
+                                self.reset_statement_change_count();
+                                return Ok(Vec::new());
+                            }
+                            RowAfterTriggers::ByKey { key, .. } => {
+                                effective_delete.where_clause = None;
+                                if !delete_contains_rewritable_subquery(&effective_delete) {
+                                    let slots = Self::dml_replay_statement_parameter_slots(
+                                        DmlRowReplay::Delete(&effective_delete),
+                                    )?;
+                                    let mut bound =
+                                        params.map(<[SqliteValue]>::to_vec).unwrap_or_default();
+                                    bound.resize(slots.max(bound.len()), SqliteValue::Null);
+                                    key_params = Some(bound);
+                                }
+                                effective_delete.where_clause = Some(self.dml_row_key_filter(
+                                    &effective_delete.table,
+                                    key,
+                                    key_params.as_mut(),
+                                )?);
+                                delete_where_rewritten = true;
+                                deletes_row_by_key = true;
+                            }
+                        }
+                    } else if reads_other_tables && self.total_changes.get() != changes_before {
+                        // bd-qcjpc: these triggers leave the target alone
+                        // (`delete_trigger_order_is_observable`), but may have
+                        // written what the WHERE reads: delete the rows they
+                        // ran for.
+                        let keys = trigger_old_rows
+                            .iter()
+                            .map(|(rowid, row)| {
+                                self.dml_row_key(&effective_delete.table, *rowid, row)
+                            })
+                            .collect::<Result<Option<Vec<_>>>>()?;
+                        if let Some(columns) = keys
+                            .as_ref()
+                            .and_then(|keys| keys.first())
+                            .map(|key| key.columns.clone())
+                        {
+                            effective_delete.where_clause = Some(self.locator_rows_filter(
+                                &effective_delete.table,
+                                &columns,
+                                keys.into_iter().flatten().map(|key| key.values).collect(),
+                                LocatorCollation::PrimaryKey,
+                            )?);
+                            delete_where_rewritten = true;
+                        }
+                    }
+                }
+                let params = key_params.as_deref().or(params);
+
+                // bd-qcjpc: RETURNING shows the row as it was before the
+                // triggers, which its columns may no longer hold.
+                let mut returned_row = None;
+                if deletes_row_by_key && !effective_delete.returning.is_empty() {
+                    let projection = match returning_projection.take() {
+                        Some(projection) => projection,
+                        None => {
+                            self.log_mem_execution_fallback(
+                                "delete",
+                                "delete_row_by_row_correlated_returning_fallback",
+                            )?;
+                            let projection = self.prepare_dml_returning_projection(
+                                &effective_delete.table,
+                                &effective_delete.returning,
+                            )?;
+                            effective_delete
+                                .returning
+                                .clone_from(&projection.snapshot_columns);
+                            projection
+                        }
+                    };
+                    let (old_rowid, old_values) = &trigger_old_rows[0];
+                    let mut values = old_values.clone();
+                    if projection.hidden_rowid.is_some() {
+                        values.push(old_rowid.map_or(SqliteValue::Null, SqliteValue::Integer));
+                    }
+                    returned_row = Some(Row { values });
+                    returning_projection = Some(projection);
                 }
 
                 // Validate FK constraints and retain the required actions before
@@ -61083,20 +61218,27 @@ impl Connection {
                 })
                 .await?;
 
-                if !pending_fk_actions.is_empty() {
+                // A lone target row that its own BEFORE trigger already removed
+                // is not deleted again: as in stock, no foreign key action runs
+                // for it and no AFTER trigger fires.
+                let no_row_deleted = affected == 0 && trigger_old_rows.len() == 1;
+                if !pending_fk_actions.is_empty() && !no_row_deleted {
                     boxed_future(|| self.run_fk_delete_actions(pending_fk_actions)).await?;
                 }
 
                 let rows = if let Some(projection) = &returning_projection {
+                    let rows = match returned_row {
+                        Some(row) if affected > 0 => vec![row],
+                        Some(_) => Vec::new(),
+                        None => rows,
+                    };
                     boxed_future(|| self.project_dml_returning(projection, rows, params)).await?
                 } else {
                     rows
                 };
 
-                // Phase 5G.3: Fire AFTER DELETE triggers. A lone target row that
-                // its own BEFORE trigger already removed is not deleted again
-                // and, as in stock, fires no AFTER trigger.
-                if has_after_delete && !(affected == 0 && trigger_old_rows.len() == 1) {
+                // Phase 5G.3: Fire AFTER DELETE triggers.
+                if has_after_delete && !no_row_deleted {
                     for (old_rowid, old_values) in &trigger_old_rows {
                         if let Err(error) = boxed_future(|| {
                             self.fire_after_triggers(
@@ -79036,11 +79178,7 @@ impl Connection {
     ) -> Result<Option<Vec<String>>> {
         self.with_dml_target_table(table_ref, |table| {
             let locator_columns = if table.without_rowid {
-                let indices = without_rowid_pk_indices(table).map_err(codegen_error_to_franken)?;
-                indices
-                    .into_iter()
-                    .filter_map(|index| table.columns.get(index).map(|column| column.name.clone()))
-                    .collect::<Vec<_>>()
+                without_rowid_key_names(table)?
             } else if let Some(hidden_rowid) = unshadowed_hidden_rowid_alias(table) {
                 vec![hidden_rowid.to_owned()]
             } else if let Some(ipk_column) = table.columns.iter().find(|column| column.is_ipk) {
@@ -79050,6 +79188,195 @@ impl Connection {
             };
             Ok((!locator_columns.is_empty()).then_some(locator_columns))
         })?
+    }
+
+    /// The key of one row of `table_ref`, taken from its rowid and its columns
+    /// `row`; `None` when nothing names the row (see
+    /// [`Self::dml_replay_locator_columns`]). A TEMP table declared WITHOUT
+    /// ROWID is stored with rowids, but its rows too are known by their PRIMARY
+    /// KEY: a row given another key is another row.
+    fn dml_row_key(
+        &self,
+        table_ref: &fsqlite_ast::QualifiedTableRef,
+        rowid: Option<i64>,
+        row: &[SqliteValue],
+    ) -> Result<Option<DmlRowKey>> {
+        let primary_key = self.with_dml_target_table(table_ref, |table| {
+            table
+                .declared_without_rowid()
+                .then(|| without_rowid_key_names(table))
+                .transpose()
+        })??;
+        let Some(columns) = (match primary_key {
+            Some(columns) => Some(columns),
+            None => self.dml_replay_locator_columns(table_ref)?,
+        }) else {
+            return Ok(None);
+        };
+        let values: Option<Vec<SqliteValue>> = self.with_dml_target_table(table_ref, |table| {
+            columns
+                .iter()
+                .map(|name| match table.column_index(name) {
+                    Some(index) => row.get(index).cloned(),
+                    None => rowid.map(SqliteValue::Integer),
+                })
+                .collect()
+        })?;
+        Ok(values.map(|values| DmlRowKey { columns, values }))
+    }
+
+    /// The WHERE that finds the row of `key` alone. Its values become
+    /// parameters added to `params`, so that every row runs one SQL text, or
+    /// literals without `params` or past the variable limit.
+    fn dml_row_key_filter(
+        &self,
+        table_ref: &fsqlite_ast::QualifiedTableRef,
+        key: DmlRowKey,
+        mut params: Option<&mut Vec<SqliteValue>>,
+    ) -> Result<Expr> {
+        let values = key
+            .values
+            .into_iter()
+            .map(|value| match params.as_deref_mut() {
+                Some(params) => insert_batch::freeze_value(value, params),
+                None => value_to_literal_expr(value),
+            })
+            .collect();
+        self.build_update_replay_locator_filter(
+            table_ref,
+            &key.columns,
+            values,
+            LocatorCollation::PrimaryKey,
+        )
+    }
+
+    /// bd-qcjpc: look again at the one row of an UPDATE or DELETE after its
+    /// BEFORE triggers ran. Stock then finds the row by its rowid or PRIMARY
+    /// KEY alone, so a trigger may have changed any other column, or a table
+    /// the WHERE reads, and this row is still the one to change; when no row
+    /// has the key any more, the statement does nothing.
+    ///
+    /// `row` is the row as it was before the triggers, `changes_before` the
+    /// `total_changes()` from then: when it did not move, no trigger wrote
+    /// anything. `reads_other_tables` says that the statement also picks its
+    /// rows by what other tables hold. With `reads_image` the row's columns
+    /// are read again if a trigger may have written them; without, a lost row
+    /// shows when the statement finds none.
+    #[allow(clippy::too_many_arguments)]
+    async fn row_after_before_triggers(
+        &self,
+        table_ref: &fsqlite_ast::QualifiedTableRef,
+        event: &fsqlite_ast::TriggerEvent,
+        reads_other_tables: bool,
+        rowid: Option<i64>,
+        row: &[SqliteValue],
+        changes_before: usize,
+        reads_image: bool,
+    ) -> Result<RowAfterTriggers> {
+        if self.total_changes.get() == changes_before {
+            return Ok(RowAfterTriggers::AsBefore);
+        }
+        let may_write_row = self.before_triggers_may_write_target(&table_ref.name, event);
+        if !may_write_row && !reads_other_tables {
+            return Ok(RowAfterTriggers::AsBefore);
+        }
+        let Some(key) = self.dml_row_key(table_ref, rowid, row)? else {
+            return Ok(RowAfterTriggers::AsBefore);
+        };
+        if !(may_write_row && reads_image) {
+            return Ok(RowAfterTriggers::ByKey { key, image: None });
+        }
+        let mut source = table_ref.clone();
+        source.index_hint = None;
+        let filter = self.build_update_replay_locator_filter(
+            &source,
+            &key.columns,
+            (1u32..)
+                .take(key.values.len())
+                .map(|slot| Expr::Placeholder(PlaceholderType::Numbered(slot), Span::ZERO))
+                .collect(),
+            LocatorCollation::PrimaryKey,
+        )?;
+        let select = Self::build_single_table_select(
+            &source,
+            vec![ResultColumn::Star],
+            Some(&filter),
+            &[],
+            None,
+        );
+        let current = self
+            .execute_statement(&Statement::Select(select), Some(&key.values))
+            .await?
+            .into_iter()
+            .next();
+        Ok(match current {
+            Some(current) => RowAfterTriggers::ByKey {
+                key,
+                image: Some(current.values().to_vec()),
+            },
+            None => RowAfterTriggers::Gone,
+        })
+    }
+
+    /// Whether a BEFORE trigger that `event` fires on `target` may write
+    /// `target`: a statement of its body names the table, or writes a view or
+    /// a table whose own triggers or foreign key actions may reach it.
+    fn before_triggers_may_write_target(
+        &self,
+        target: &QualifiedName,
+        event: &fsqlite_ast::TriggerEvent,
+    ) -> bool {
+        let triggers = self.triggers.borrow();
+        let views = self.views.borrow();
+        triggers
+            .iter()
+            .filter(|trigger| {
+                trigger.timing == fsqlite_ast::TriggerTiming::Before
+                    && trigger.table_name.eq_ignore_ascii_case(&target.name)
+                    && trigger_event_matches(&trigger.event, event)
+            })
+            .flat_map(|trigger| &trigger.body)
+            .any(|statement| {
+                let written = match statement {
+                    Statement::Insert(insert) => &insert.table.name,
+                    Statement::Update(update) => &update.table.name.name,
+                    Statement::Delete(delete) => &delete.table.name.name,
+                    _ => return false,
+                };
+                written.eq_ignore_ascii_case(&target.name)
+                    || views
+                        .iter()
+                        .any(|view| view.name.eq_ignore_ascii_case(written))
+                    || triggers
+                        .iter()
+                        .any(|trigger| trigger.table_name.eq_ignore_ascii_case(written))
+                    || self.table_is_foreign_key_parent(written)
+            })
+    }
+
+    /// Give `new_values` what `current` holds in every column `update` does
+    /// not assign: stock reads those after the BEFORE triggers.
+    fn take_unassigned_columns(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+        current: Vec<SqliteValue>,
+        new_values: &mut [SqliteValue],
+    ) -> Result<()> {
+        let assigned = Self::assignment_target_column_names(&update.assignments);
+        self.with_dml_target_table(&update.table, |table| {
+            let columns = table.columns.iter().zip(current).zip(new_values);
+            for ((column, value), new_value) in columns {
+                let is_assigned = assigned.iter().any(|name| {
+                    column.name.eq_ignore_ascii_case(name)
+                        || (column.is_ipk
+                            && is_rowid_alias(name)
+                            && table.column_index(name).is_none())
+                });
+                if !is_assigned {
+                    *new_value = value;
+                }
+            }
+        })
     }
 
     /// bd-so2el: whether `where_clause` can match at most one row of the DML
@@ -79863,7 +80190,7 @@ impl Connection {
         column: usize,
         expr: Expr,
     ) -> Expr {
-        if table.without_rowid && !table.without_rowid_pk_matches_column(slot, column) {
+        if table.declared_without_rowid() && !table.without_rowid_pk_matches_column(slot, column) {
             Expr::Collate {
                 expr: Box::new(expr),
                 collation: table
@@ -82597,7 +82924,6 @@ impl Connection {
 
         // Take the rowid and its new values from the same scan. A second
         // evaluation of a volatile WHERE clause may select different rows.
-        let mut destinations = HashMap::new();
         #[cfg(feature = "ext-fts5")]
         let stored = self.fts5_stored_unindexed_columns(&table_name);
         #[cfg(feature = "ext-fts5")]
@@ -82613,12 +82939,7 @@ impl Connection {
         // row-image evaluator can run no subquery and knows no rowid, and stock
         // also computes every new row before the first xUpdate.
         let images = self
-            .collect_projected_update_rows(
-                update,
-                params,
-                true,
-                moves_rowid.then_some(&mut destinations),
-            )
+            .collect_projected_update_rows(update, params, true, moves_rowid)
             .await?;
         if images.is_empty() {
             return Ok(0);
@@ -82629,14 +82950,16 @@ impl Connection {
         }
         let mut old_rowids = Vec::with_capacity(images.len());
         let mut new_rows = Vec::with_capacity(images.len());
-        for (rowid, _, values) in images {
-            let rowid = rowid.ok_or_else(|| FrankenError::Internal(format!(
-                "live virtual-table UPDATE on {table_name} produced a row without a rowid"
-            )))?;
-            old_rowids.push(rowid);
+        for image in images {
+            let (Some(old_rowid), Some(new_rowid)) = (image.old_rowid, image.new_rowid) else {
+                return Err(FrankenError::Internal(format!(
+                    "live virtual-table UPDATE on {table_name} produced a row without a rowid"
+                )));
+            };
+            old_rowids.push(old_rowid);
             new_rows.push(LiveVtabInsertRow {
-                explicit_rowid: Some(SqliteValue::Integer(destinations.remove(&rowid).unwrap_or(rowid))),
-                values,
+                explicit_rowid: Some(SqliteValue::Integer(new_rowid)),
+                values: image.new_values,
             });
         }
 
@@ -85803,31 +86126,15 @@ impl Connection {
                 .is_ok_and(|expr| self.expr_is_volatile(&expr))
     }
 
-    async fn collect_update_trigger_rows(
+    /// The rows `update` matches, each as its triggers and foreign key checks
+    /// see it. The rowids let `OLD.rowid` / `NEW.rowid` (and the `oid` /
+    /// `_rowid_` aliases) resolve in UPDATE trigger bodies on tables that have
+    /// no INTEGER PRIMARY KEY column to carry the rowid (GH #205).
+    async fn collect_update_row_images(
         &self,
         update: &fsqlite_ast::UpdateStatement,
         params: Option<&[SqliteValue]>,
-    ) -> Result<Vec<(Vec<SqliteValue>, Vec<SqliteValue>)>> {
-        Ok(self
-            .collect_update_trigger_rows_with_rowids(update, params)
-            .await?
-            .into_iter()
-            .map(|(_rowid, old_values, new_values)| (old_values, new_values))
-            .collect())
-    }
-
-    /// Like [`Self::collect_update_trigger_rows`] but also captures each matched
-    /// row's rowid so `OLD.rowid` / `NEW.rowid` (and the `oid` / `_rowid_`
-    /// aliases) resolve in UPDATE trigger bodies on tables that have no INTEGER
-    /// PRIMARY KEY column to carry the rowid (GH #205). For an ordinary UPDATE the
-    /// rowid is unchanged, so the same rowid serves as both OLD and NEW; a
-    /// statement that rewrites the rowid does so through the INTEGER PRIMARY KEY
-    /// column, whose snapshotted value the alias already resolves.
-    async fn collect_update_trigger_rows_with_rowids(
-        &self,
-        update: &fsqlite_ast::UpdateStatement,
-        params: Option<&[SqliteValue]>,
-    ) -> Result<Vec<(Option<i64>, Vec<SqliteValue>, Vec<SqliteValue>)>> {
+    ) -> Result<Vec<UpdateRowImage>> {
         // Project the rowid alongside the row (rowid tables only; WITHOUT ROWID
         // tables and views have no rowid) so the aliases resolve without an
         // INTEGER PRIMARY KEY column, mirroring `collect_delete_trigger_rows`.
@@ -85835,7 +86142,7 @@ impl Connection {
         let is_rowid_table = !targets_view && self.dml_target_has_rowid(&update.table.name);
         if update.from.is_some() {
             return self
-                .collect_projected_update_rows(update, params, is_rowid_table, None)
+                .collect_projected_update_rows(update, params, is_rowid_table, true)
                 .await;
         }
         let projected_columns = if is_rowid_table {
@@ -85893,11 +86200,8 @@ impl Connection {
         let column_names: Vec<String> = table.columns.iter().map(|col| col.name.clone()).collect();
         // bd-p1h2r: SET targets resolve like stock — a declared column, the
         // INTEGER PRIMARY KEY column for a `rowid`/`_rowid_`/`oid` spelling on
-        // an alias table, or the hidden rowid of a plain rowid table. The
-        // hidden rowid is not a column of this image (FK checks compare column
-        // values only), so that target is skipped and the tuple's rowid stays
-        // the OLD one; the trigger dispatch refuses that shape up front because
-        // a trigger body's NEW.rowid would otherwise be stale.
+        // an alias table, or the hidden rowid of a plain rowid table, which is
+        // no column of this image and becomes its `new_rowid`.
         let set_target_shape = UpdateSetTargetShape {
             ipk_idx: table.columns.iter().position(|col| col.is_ipk),
             without_rowid: table.without_rowid,
@@ -85935,7 +86239,7 @@ impl Connection {
         // evaluate them.  Without this, numbered placeholders (`?1`, `?2`, ...)
         // would reach the catch-all arm and fail with "unsupported expression
         // type: Placeholder".  This is particularly triggered when
-        // PRAGMA foreign_keys=ON causes collect_update_trigger_rows to be
+        // PRAGMA foreign_keys=ON causes collect_update_row_images to be
         // called for FK constraint checking.
         let bound_assignments = if let Some(p) = params {
             let mut cloned = update.assignments.clone();
@@ -85971,56 +86275,39 @@ impl Connection {
                 (None, values.to_vec())
             };
             let mut new_values = old_values.clone();
+            let mut new_rowid = row_rowid;
             if hidden_rowid_alias.is_some() {
                 old_values.push(row_rowid.map_or(SqliteValue::Null, SqliteValue::Integer));
             }
+            let mut assign = |column_name: &str, value_expr: &Expr| -> Result<()> {
+                let target = set_target_shape.snapshot_index(&column_names, column_name)?;
+                let value = self.eval_join_expr_with_registry(value_expr, &old_values, &col_map)?;
+                match target {
+                    Some(index) => new_values[index] = value,
+                    None => new_rowid = Some(Self::assigned_rowid(&value)?),
+                }
+                Ok(())
+            };
 
             for assignment in &bound_assignments {
                 match &assignment.target {
                     fsqlite_ast::AssignmentTarget::Column(column_name) => {
-                        let Some(target_index) =
-                            set_target_shape.snapshot_index(&column_names, column_name)?
-                        else {
-                            continue;
-                        };
-                        new_values[target_index] = self.eval_join_expr_with_registry(
-                            &assignment.value,
-                            &old_values,
-                            &col_map,
-                        )?;
+                        assign(column_name, &assignment.value)?;
                     }
                     fsqlite_ast::AssignmentTarget::ColumnList(columns) => {
                         if columns.len() == 1 {
-                            let Some(target_index) =
-                                set_target_shape.snapshot_index(&column_names, &columns[0])?
-                            else {
-                                continue;
-                            };
                             let value_expr = match &assignment.value {
                                 Expr::RowValue(values, _) if values.len() == 1 => &values[0],
                                 other => other,
                             };
-                            new_values[target_index] = self.eval_join_expr_with_registry(
-                                value_expr,
-                                &old_values,
-                                &col_map,
-                            )?;
+                            assign(&columns[0], value_expr)?;
                             continue;
                         }
 
                         match &assignment.value {
                             Expr::RowValue(values, _) if values.len() == columns.len() => {
                                 for (column_name, value_expr) in columns.iter().zip(values) {
-                                    let Some(target_index) = set_target_shape
-                                        .snapshot_index(&column_names, column_name)?
-                                    else {
-                                        continue;
-                                    };
-                                    new_values[target_index] = self.eval_join_expr_with_registry(
-                                        value_expr,
-                                        &old_values,
-                                        &col_map,
-                                    )?;
+                                    assign(column_name, value_expr)?;
                                 }
                             }
                             _ => {
@@ -86036,9 +86323,20 @@ impl Connection {
             if hidden_rowid_alias.is_some() {
                 old_values.pop();
             }
-            trigger_rows.push((row_rowid, old_values, new_values));
+            trigger_rows.push(UpdateRowImage {
+                old_rowid: row_rowid,
+                new_rowid,
+                old_values,
+                new_values,
+            });
         }
         Ok(trigger_rows)
+    }
+
+    /// The rowid a SET stores through one of the hidden rowid's names. As in
+    /// stock, NULL and a value that is no integer are a datatype mismatch.
+    fn assigned_rowid(value: &SqliteValue) -> Result<i64> {
+        Self::coerce_insert_rowid_value(value)?.ok_or(FrankenError::DatatypeMismatch)
     }
 
     /// bd-2jbl5: OLD/NEW images for `UPDATE ... FROM`. The WHERE and the SET
@@ -86046,14 +86344,15 @@ impl Connection {
     /// target joined with them and the SET values are projected by that same
     /// SELECT instead of being evaluated against the target row alone. A target
     /// row several FROM rows match is updated once, from its LAST match, as in
-    /// stock and in `materialize_update_from_replay_locators`.
+    /// stock and in `materialize_update_from_replay_locators`. Without
+    /// `moves_rowid` an assignment to the hidden rowid is passed over.
     async fn collect_projected_update_rows(
         &self,
         update: &fsqlite_ast::UpdateStatement,
         params: Option<&[SqliteValue]>,
         is_rowid_table: bool,
-        mut destinations: Option<&mut HashMap<i64, i64>>,
-    ) -> Result<Vec<(Option<i64>, Vec<SqliteValue>, Vec<SqliteValue>)>> {
+        moves_rowid: bool,
+    ) -> Result<Vec<UpdateRowImage>> {
         let table_name = &update.table.name.name;
         let (column_names, set_target_shape) = {
             let targets_shadowed_main = self.targets_shadowed_main(&update.table.name);
@@ -86126,26 +86425,29 @@ impl Connection {
                 old_values.clone()
             };
             let mut new_values = old_values.clone();
+            let mut new_rowid = row_rowid;
             for ((column_name, _), value) in set_pairs.iter().zip(&values[lead + n_cols..]) {
                 if let Some(target_index) =
                     set_target_shape.snapshot_index(&column_names, column_name)?
                 {
                     new_values[target_index] = value.clone();
-                } else if let (Some(old), Some(moved)) = (row_rowid, destinations.as_deref_mut()) {
-                    let new = Self::coerce_insert_rowid_value(value)?.ok_or_else(|| FrankenError::TypeMismatch {
-                        expected: "integer rowid".to_owned(),
-                        actual: "null".to_owned(),
-                    })?;
-                    moved.insert(old, new);
+                } else if moves_rowid {
+                    new_rowid = Some(Self::assigned_rowid(value)?);
                 }
             }
+            let image = UpdateRowImage {
+                old_rowid: row_rowid,
+                new_rowid,
+                old_values,
+                new_values,
+            };
             match position_by_key.entry(key) {
                 std::collections::btree_map::Entry::Occupied(slot) => {
-                    trigger_rows[*slot.get()] = (row_rowid, old_values, new_values);
+                    trigger_rows[*slot.get()] = image;
                 }
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(trigger_rows.len());
-                    trigger_rows.push((row_rowid, old_values, new_values));
+                    trigger_rows.push(image);
                 }
             }
         }
@@ -86834,8 +87136,9 @@ impl Connection {
 
     /// Replace each SET value of a single-row UPDATE with the NEW value its
     /// triggers and foreign key checks are given, so the UPDATE applies that
-    /// precomputed row. A target the row image has no column for, the rowid
-    /// of a table without an INTEGER PRIMARY KEY, keeps its expression.
+    /// precomputed row. The rowid of a table without an INTEGER PRIMARY KEY is
+    /// no column of the row image: it becomes `new_rowid`, or keeps its
+    /// expression when the caller has none.
     ///
     /// bd-l9j27: the values bind as parameters numbered after
     /// `parameter_base`, every slot the statement already uses, so a replay
@@ -86845,12 +87148,14 @@ impl Connection {
     /// apply): when `parameter_base` is `None` (the caller's statement has a
     /// subquery, see `bind_trigger_body_statement`) or the parameters would
     /// exceed the variable limit.
+    #[allow(clippy::too_many_arguments)]
     fn freeze_update_assignments_to_trigger_new_values(
         &self,
         table_name: &str,
         targets_shadowed_main: bool,
         assignments: &mut [fsqlite_ast::Assignment],
         new_values: &[SqliteValue],
+        new_rowid: Option<i64>,
         params: Option<&[SqliteValue]>,
         parameter_base: Option<usize>,
     ) -> Result<Option<Vec<SqliteValue>>> {
@@ -86899,15 +87204,19 @@ impl Connection {
                     .flatten()
             })
         };
-        let keeps_expression =
+        let is_hidden_rowid =
             |column: &str| column_slot(column).is_none() && is_hidden_rowid_alias_name(column);
+        let keeps_expression = |column: &str| new_rowid.is_none() && is_hidden_rowid(column);
         let mut frozen_value = |column: &str| -> Result<Expr> {
-            let index = column_slot(column).ok_or_else(|| {
-                FrankenError::Internal(format!(
-                    "UPDATE trigger snapshot: unknown column `{column}`"
-                ))
-            })?;
-            let value = new_values[index].clone();
+            let value = match (column_slot(column), new_rowid) {
+                (Some(index), _) => new_values[index].clone(),
+                (None, Some(rowid)) if is_hidden_rowid(column) => SqliteValue::Integer(rowid),
+                _ => {
+                    return Err(FrankenError::Internal(format!(
+                        "UPDATE trigger snapshot: unknown column `{column}`"
+                    )));
+                }
+            };
             Ok(match frozen_params.as_mut() {
                 Some(frozen) => {
                     frozen.push(value);
@@ -224126,6 +224435,41 @@ struct LiveVtabInsertRow {
     values: Vec<SqliteValue>,
 }
 
+/// One row an UPDATE is about to change, as its triggers and foreign key
+/// checks see it.
+struct UpdateRowImage {
+    /// The row's rowid; `None` for a target without one.
+    old_rowid: Option<i64>,
+    /// The rowid the UPDATE gives it. Only an assignment to the hidden rowid of
+    /// a table without an INTEGER PRIMARY KEY makes it another one; an INTEGER
+    /// PRIMARY KEY changes in `new_values`, where `NEW.rowid` reads it.
+    new_rowid: Option<i64>,
+    old_values: Vec<SqliteValue>,
+    new_values: Vec<SqliteValue>,
+}
+
+/// bd-qcjpc: the one row an UPDATE or DELETE is about to change, looked at
+/// again after its BEFORE triggers ran.
+enum RowAfterTriggers {
+    /// No trigger wrote anything the statement still reads.
+    AsBefore,
+    /// To be found by its row key, whatever the statement's WHERE says now.
+    /// `image` holds the row's columns as the triggers left them, when the
+    /// caller asked for them and a trigger may have written the table.
+    ByKey {
+        key: DmlRowKey,
+        image: Option<Vec<SqliteValue>>,
+    },
+    /// A trigger removed the row or gave it another key.
+    Gone,
+}
+
+/// The columns that name one row of a DML target, and their values.
+struct DmlRowKey {
+    columns: Vec<String>,
+    values: Vec<SqliteValue>,
+}
+
 #[cfg(feature = "ext-fts5")]
 #[derive(Debug, Clone)]
 struct Fts5ShadowTableDef {
@@ -224157,6 +224501,16 @@ struct DirectLiveVtabInsertProjection {
 enum InsertTarget {
     Column(usize),
     HiddenRowid,
+}
+
+/// The names of the PRIMARY KEY columns of a table declared WITHOUT ROWID, in
+/// key order.
+fn without_rowid_key_names(table: &TableSchema) -> Result<Vec<String>> {
+    let indices = without_rowid_pk_indices(table).map_err(codegen_error_to_franken)?;
+    Ok(indices
+        .into_iter()
+        .filter_map(|index| table.columns.get(index).map(|column| column.name.clone()))
+        .collect())
 }
 
 /// The first hidden rowid alias (`rowid`, `_rowid_`, `oid`) that no declared
@@ -381555,7 +381909,7 @@ mod pager_routing_tests {
     /// 2. A table-level UNIQUE constraint exists
     /// 3. The schema includes ALTER TABLE ADD COLUMN history
     ///
-    /// The root cause was `collect_update_trigger_rows` passing raw AST
+    /// The root cause was `collect_update_row_images` passing raw AST
     /// assignment expressions (still containing `Placeholder` nodes) to
     /// `eval_join_expr`, which had no arm for `Placeholder`.
     /// See: https://github.com/.../frankensqlite/issues/22

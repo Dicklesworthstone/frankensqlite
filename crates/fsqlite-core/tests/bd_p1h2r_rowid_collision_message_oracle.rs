@@ -25,11 +25,10 @@
 //!    register, gated by `MustBeInt` ("datatype mismatch"), and used as the
 //!    re-insertion key with every index re-keyed.
 //!
-//! Boundary (stated, not covered): a table with UPDATE triggers takes the
-//! trigger-snapshot lane in connection.rs, which cannot carry a rewritten
-//! hidden rowid yet; it reports a clean "not implemented" instead of an
-//! internal error. WITHOUT ROWID tables have no rowid, so `SET rowid =` is
-//! "no such column: rowid" on both engines.
+//! A table with UPDATE triggers takes the trigger-snapshot lane in
+//! connection.rs, which used to refuse a rewritten hidden rowid as "not
+//! implemented" and carries it since bd-qcjpc. WITHOUT ROWID tables have no
+//! rowid, so `SET rowid =` is "no such column: rowid" on both engines.
 //!
 //! Oracle: the bundled rusqlite (the message text is compared to stock at run
 //! time AND pinned to the literal wording, which has been stable across the
@@ -438,29 +437,59 @@ fn update_set_hidden_rowid_matches_stock_p1h2r() {
         .await;
         assert_eq!(got, "no such column: rowid");
 
-        // Boundary: a table with an UPDATE trigger takes the trigger-snapshot
-        // lane, which cannot carry a rewritten hidden rowid yet. The refusal
-        // must be a clean not-implemented error (never Internal) and must not
-        // mutate the table.
-        {
-            let f = Connection::open(":memory:").await.unwrap();
-            for s in [
+        // Under UPDATE triggers the row moves as well, and they see both rowids
+        // (bd-qcjpc). A statement that fails leaves no trace in the log.
+        let fires = |time: &str| {
+            format!(
+                "CREATE TRIGGER t_{time} {time} UPDATE ON t BEGIN \
+                 INSERT INTO log VALUES('{time}', old.rowid, new.rowid, new.a, \
+                 (SELECT group_concat(rowid) FROM (SELECT rowid FROM t ORDER BY rowid))); END"
+            )
+        };
+        let (before, after) = (fires("BEFORE"), fires("AFTER"));
+        let moves_first = "CREATE TRIGGER t_mv BEFORE UPDATE ON t \
+             WHEN old.rowid = 1 AND new.rowid <> 77 BEGIN \
+             UPDATE t SET rowid = 77 WHERE rowid = old.rowid; END";
+        for triggers in [
+            vec![after.as_str()],
+            vec![before.as_str()],
+            vec![before.as_str(), after.as_str()],
+            vec![moves_first],
+        ] {
+            let mut setup = vec![
                 "CREATE TABLE t(a, b)",
-                "INSERT INTO t(rowid,a,b) VALUES(1,'x','y'),(2,'p','q')",
-                "CREATE TABLE log(n)",
-                "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(new.a); END",
+                "CREATE INDEX t_a ON t(a)",
+                "CREATE UNIQUE INDEX t_b ON t(b)",
+                "INSERT INTO t(rowid,a,b) VALUES(1,'x','y'),(2,'p','q'),(5,'m','n')",
+                "CREATE TABLE log(at, o, n, a, present)",
+            ];
+            setup.extend(triggers);
+            for dml in [
+                "UPDATE t SET rowid=7 WHERE rowid=1",
+                "UPDATE t SET _rowid_=7, a='z' WHERE a='x'",
+                "UPDATE t SET oid=rowid+10",
+                "UPDATE t SET rowid=rowid+1",
+                "UPDATE t SET rowid=2 WHERE rowid=1",
+                "UPDATE OR IGNORE t SET rowid=2 WHERE rowid=1",
+                "UPDATE OR REPLACE t SET rowid=2 WHERE rowid=1",
+                "UPDATE t SET rowid=9, b='q' WHERE rowid=1",
+                "UPDATE t SET rowid=NULL WHERE rowid=1",
+                "UPDATE t SET rowid='8' WHERE rowid=1",
+                "UPDATE t SET (a, rowid) = (SELECT 'w', 9) WHERE rowid=2",
             ] {
-                f.execute(s).await.unwrap();
+                agree_dml(
+                    &setup,
+                    dml,
+                    &[
+                        ROWS,
+                        "SELECT a, rowid FROM t INDEXED BY t_a WHERE a > '' ORDER BY a",
+                        "SELECT b, rowid FROM t INDEXED BY t_b WHERE b > '' ORDER BY b",
+                        "SELECT * FROM log ORDER BY rowid",
+                    ],
+                    "re-key under UPDATE triggers",
+                )
+                .await;
             }
-            let got = frank_exec(&f, "UPDATE t SET rowid=7 WHERE rowid=1").await;
-            assert!(
-                got.starts_with("not implemented:") && got.contains("rowid"),
-                "trigger-lane boundary must be a clean not-implemented error (was: {got:?})"
-            );
-            let rows = frank_rows(&f, ROWS).await;
-            assert_eq!(rows[0][0], "1", "refused UPDATE must not mutate (rows: {rows:?})");
-            let log = frank_rows(&f, "SELECT count(*) FROM log").await;
-            assert_eq!(log, vec![vec!["0".to_owned()]]);
         }
     });
 }
