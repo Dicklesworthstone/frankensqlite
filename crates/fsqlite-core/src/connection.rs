@@ -16766,6 +16766,29 @@ struct PendingLocalLiveVtabPreservation {
     table_keys: HashSet<String>,
 }
 
+/// The virtual tables a mirror reload connects, with their DDL.
+#[derive(Debug, Default)]
+struct CatalogVirtualTables {
+    /// Those with a b-tree of their own.
+    materialized: Vec<(String, String)>,
+    /// Those stock stores with root page 0, with their columns.
+    rootpage_zero: Vec<(String, String, Vec<ColumnInfo>)>,
+}
+
+/// The live virtual-table instances a mirror reload publishes, under their
+/// UPPERCASE names.
+struct ReloadedLiveVtabs {
+    rebuilt: HashMap<String, Box<dyn ErasedVtabInstance>>,
+    /// The registered instances that stay.
+    preserved: HashSet<String>,
+}
+
+/// The instances a mirror reload replaced, still to be disconnected.
+struct DisplacedLiveVtabs {
+    live: HashMap<String, Box<dyn ErasedVtabInstance>>,
+    dropped: BTreeMap<u64, StagedDroppedLiveVtab>,
+}
+
 /// GH#408: a content-addressed proof that a live FTS5 instance is still
 /// consistent with the persisted image it was built from.
 ///
@@ -19720,6 +19743,12 @@ pub struct Connection {
     /// in a validated local commit. The receipt is tied to that commit sequence;
     /// any other committed write clears it before a later reload can reuse it.
     pending_local_live_vtab_preservation: RefCell<Option<PendingLocalLiveVtabPreservation>>,
+    /// Whether the open transaction wrote rows a live virtual-table instance
+    /// may be built from without going through the instance: SQL that names one
+    /// of its shadow tables, or a write the engine made outside a compiled
+    /// program (bd-w4pr1.38.3). The transaction's commit consumes it; a
+    /// rollback may leave it set, which costs the next commit one reload.
+    txn_may_outdate_live_vtabs: Cell<bool>,
     /// GH#408: the persisted content stamp each live FTS5 instance was
     /// (re)built from, keyed by UPPERCASE table name. A later reload preserves
     /// the instance instead of re-deriving the index when the table's current
@@ -22175,6 +22204,7 @@ impl Connection {
             last_pager_commit_seq: Cell::new(None),
             data_version_own_commits: Cell::new(0),
             pending_local_live_vtab_preservation: RefCell::new(None),
+            txn_may_outdate_live_vtabs: Cell::new(false),
             #[cfg(feature = "ext-fts5")]
             fts5_instance_content_stamp: RefCell::new(HashMap::new()),
             fts5_reload_rebuild_count: Cell::new(0),
@@ -23483,6 +23513,7 @@ impl Connection {
             last_pager_commit_seq: Cell::new(None),
             data_version_own_commits: Cell::new(0),
             pending_local_live_vtab_preservation: RefCell::new(None),
+            txn_may_outdate_live_vtabs: Cell::new(false),
             #[cfg(feature = "ext-fts5")]
             fts5_instance_content_stamp: RefCell::new(HashMap::new()),
             fts5_reload_rebuild_count: Cell::new(0),
@@ -30013,6 +30044,57 @@ impl Connection {
 
     fn clear_pending_local_live_vtab_preservation(&self) {
         *self.pending_local_live_vtab_preservation.borrow_mut() = None;
+    }
+
+    /// Whether every live virtual-table instance is current after this
+    /// connection's own commit, so that the commit leaves nothing to read back
+    /// for them (bd-w4pr1.38.3). `enlisted` says that the transaction wrote
+    /// through an instance: its commit receipt then has the next statement
+    /// check the instance against the committed shadow tables. Consumes the
+    /// transaction's note of writes that passed the instances by.
+    fn live_vtabs_followed_commit(&self, enlisted: bool) -> bool {
+        !self.txn_may_outdate_live_vtabs.take() && !enlisted
+    }
+
+    /// Whether the live virtual tables leave the synchronous lanes for ordinary
+    /// tables alone: the open transaction neither wrote through one nor dropped
+    /// one, and no commit receipt waits for the next reload (bd-w4pr1.38.3).
+    #[inline]
+    fn live_vtabs_are_at_rest(&self) -> bool {
+        self.live_vtab_transactions.borrow().is_empty()
+            && self.dropped_vtab_instances.borrow().is_empty()
+            && self.pending_local_live_vtab_preservation.borrow().is_none()
+    }
+
+    /// Whether `table_name` is a shadow table of a virtual table this
+    /// connection holds an instance of. The catalog decides; it is read only
+    /// for the name of an instance with a shadow table's suffix.
+    fn is_live_vtab_shadow_table(&self, table_name: &str) -> bool {
+        let named_like_one = {
+            let instances = self.vtab_instances.borrow();
+            !instances.is_empty()
+                && table_name.rsplit_once('_').is_some_and(|(owner, suffix)| {
+                    VIRTUAL_TABLE_SHADOW_SUFFIXES
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(suffix))
+                        && instances.contains_key(&owner.to_ascii_uppercase())
+                })
+        };
+        named_like_one && self.catalog_shadow_owner_for_table(table_name).is_some()
+    }
+
+    /// Note SQL that writes a shadow table of a live virtual table by its own
+    /// name, as a restored `.dump` does (bd-w4pr1.38.3). The statement
+    /// dispatcher and the compiled row replays call this for each statement
+    /// they run; a prepared write with such a target always runs through the
+    /// dispatcher.
+    fn note_live_vtab_shadow_write(&self, statement: &Statement) {
+        if !self.txn_may_outdate_live_vtabs.get()
+            && Self::extract_written_table_name(statement)
+                .is_some_and(|table_name| self.is_live_vtab_shadow_table(table_name))
+        {
+            self.txn_may_outdate_live_vtabs.set(true);
+        }
     }
 
     /// GH#408 test hook: this connection's count of full live-vtab content
@@ -42152,7 +42234,7 @@ impl Connection {
                 return false;
             }
         }
-        self.vtab_instances.borrow().is_empty()
+        self.live_vtabs_are_at_rest()
             && self.attached_connections.borrow().is_empty()
             && self.attached_schemas.borrow().count() == 0
             && self
@@ -42443,10 +42525,7 @@ impl Connection {
             || self.retained_autocommit_txn.borrow().is_some()
             || self.cached_write_txn.borrow().is_some()
             || self.cached_read_snapshot.borrow().is_some()
-            || !self.vtab_instances.borrow().is_empty()
-            || !self.live_vtab_transactions.borrow().is_empty()
-            || !self.dropped_vtab_instances.borrow().is_empty()
-            || self.pending_local_live_vtab_preservation.borrow().is_some()
+            || !self.live_vtabs_are_at_rest()
             || !self.autoincrement_tables.borrow().is_empty()
             || self.memdb_rows_loaded.get()
             || self.has_differential_subscribers()
@@ -43145,9 +43224,9 @@ impl Connection {
     /// `execute_commit_with_attached_participants`, `execute_commit_with_cx`,
     /// `commit_attached_participants`). Falls back cleanly, with no
     /// transaction state changed, on any schema change, attached DB, live
-    /// virtual table, deferred FK, read-only commit, contention, or
-    /// non-sole-writer path; only the prepared-DML micro-batch memo, which the
-    /// async COMMIT clears first as well, may already be gone.
+    /// virtual table the transaction wrote, deferred FK, read-only commit,
+    /// contention, or non-sole-writer path; only the prepared-DML micro-batch
+    /// memo, which the async COMMIT clears first as well, may already be gone.
     #[allow(clippy::too_many_lines)]
     fn try_execute_commit_sync(&self) -> SyncExplicitCommitOutcome {
         use SyncExplicitCommitOutcome as Outcome;
@@ -43167,12 +43246,11 @@ impl Connection {
             || self.memdb_rows_owed.get()
             || self.memdb_rows_loaded.get()
             || !self.deferred_fk_checks.borrow().is_empty()
-            || !self.live_vtab_transactions.borrow().is_empty()
-            || !self.dropped_vtab_instances.borrow().is_empty()
+            || !self.live_vtabs_are_at_rest()
+            || (self.txn_may_outdate_live_vtabs.get() && !self.vtab_instances.borrow().is_empty())
             || !self.attached_connections.borrow().is_empty()
             || !self.pending_memdb_direct_upserts.borrow().is_empty()
             || !self.autoincrement_tables.borrow().is_empty()
-            || !self.vtab_instances.borrow().is_empty()
             || self.has_differential_subscribers()
         {
             return Outcome::Fallback;
@@ -43747,7 +43825,6 @@ impl Connection {
         // (`bd-ih8ak` Lever 5 v2).
         let defer_schema_refresh_to_begin = !self.pager.is_memory()
             && self.committed_pager_refresh_allowed()
-            && self.vtab_instances.borrow().is_empty()
             && *self.concurrent_mode_default.borrow()
             && self.concurrent_begin_reloads_mirror_in_its_own_txn();
         let prebound_publication = if !self.pager.is_memory() && !defer_schema_refresh_to_begin {
@@ -44053,7 +44130,7 @@ impl Connection {
                 .borrow()
                 .as_ref()
                 .is_some_and(|(ver, cached_table)| *ver == catalog_ver && cached_table == table)
-                && self.vtab_instances.borrow().is_empty()
+                && self.live_vtabs_are_at_rest()
                 && self.attached_connections.borrow().is_empty()
                 && self.attached_schemas.borrow().count() == 0
                 && self
@@ -58335,7 +58412,10 @@ impl Connection {
             )
             .await;
         if armed_full_schema_reload && resolve_result.is_ok() {
-            self.force_full_schema_reload_once.set(false);
+            // A raw catalog edit keeps it armed for the virtual tables, as at
+            // the explicit COMMIT: the parsed catalog does not hold the edit.
+            self.force_full_schema_reload_once
+                .set(ok && writable_schema_dml && !self.vtab_instances.borrow().is_empty());
         }
         if armed_full_schema_reload && !writable_schema_dml {
             // bd-f5sh5: count consecutive losses to concurrent committers;
@@ -58525,6 +58605,7 @@ impl Connection {
         // bytes). Every statement — including trigger/cascade recursion —
         // funnels through here, so this is the authoritative mutation gate.
         self.guard_mutation_encoding_supported(statement)?;
+        self.note_live_vtab_shadow_write(statement);
         if matches!(
             statement,
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
@@ -70812,7 +70893,10 @@ impl Connection {
         // bd-vtvdt: TEMP tables suppress index B-trees during codegen because
         // `MemTable` enforces uniqueness directly; TEMP UPSERTs therefore run
         // through the dispatcher's `MemTable`-backed conflict path.
+        // bd-w4pr1.38.3: the dispatcher also notes a write to a virtual
+        // table's shadow table.
         Ok(self.targets_shadowed_main(&insert.table)
+            || self.is_live_vtab_shadow_table(&insert.table.name)
             || self.foreign_keys_need_a_database()
             || self.main_target_is_temp_only(&insert.table)
             || self.temp_target_is_missing(&insert.table).is_some()
@@ -70849,6 +70933,7 @@ impl Connection {
             // no auxiliary function: a virtual table's rows are found by the
             // dispatcher (bd-ftswr).
             || self.has_live_vtab_instance(&update.table.name.name)
+            || self.is_live_vtab_shadow_table(&update.table.name.name)
             || self.update_from_needs_select_path(update)
             || attached_dml_usage_requires_dispatch(determine_attached_update_schema(
                 update, &registry,
@@ -70939,6 +71024,7 @@ impl Connection {
             || self.view_index_of(&delete.table.name.name).is_some()
             // As for UPDATE.
             || self.has_live_vtab_instance(&delete.table.name.name)
+            || self.is_live_vtab_shadow_table(&delete.table.name.name)
             || attached_dml_usage_requires_dispatch(determine_attached_delete_schema(
                 delete, &registry,
             ))?)
@@ -92251,6 +92337,8 @@ impl Connection {
             &FSQLITE_COMMIT_HANDLE_FINALIZE_TIME_NS,
             commit_handle_finalize_start,
         );
+        let live_vtabs_followed =
+            committed_write && self.live_vtabs_followed_commit(has_live_vtab_txns);
         if committed_write && !self.pager.is_memory() {
             let committed_seq = self.sync_filebacked_post_commit_visibility_floor();
             // When no other commit landed between this transaction's snapshot
@@ -92258,13 +92346,14 @@ impl Connection {
             // this connection just wrote; only the sequence lags (concurrent
             // mode leaves it behind). Advance it so the next statement does
             // not begin a read transaction to re-derive unchanged metadata.
-            // Mirrored rows, AUTOINCREMENT counters and live virtual tables
-            // are refreshed by that reload, so their presence keeps it.
+            // Mirrored rows and AUTOINCREMENT counters are refreshed by that
+            // reload, so their presence keeps it, as does a live virtual table
+            // that did not follow this commit.
             let mirror_seq = *self.memdb_visible_commit_seq.borrow();
             if !schema_change_boundary
                 && !self.memdb_rows_loaded.get()
                 && self.autoincrement_tables.borrow().is_empty()
-                && self.vtab_instances.borrow().is_empty()
+                && live_vtabs_followed
                 && txn_begin_visible_commit_seq
                     .is_some_and(|begin| begin == mirror_seq && begin.next() == committed_seq)
             {
@@ -93185,6 +93274,7 @@ impl Connection {
     where
         F: std::ops::AsyncFnOnce(&Cx, &mut TransactionKind) -> Result<R>,
     {
+        self.txn_may_outdate_live_vtabs.set(true);
         let cx = self.op_cx()?;
         let auto = self.active_txn.borrow().is_none();
         let mut auto_commit_succeeded = false;
@@ -116052,7 +116142,8 @@ impl Connection {
         self.recheck_deferred_fk_at_commit().await?;
         let commit_pre_txn_start = hot_path_profile_enabled().then(Instant::now);
         let live_vtab_commit_keys = self.active_live_vtab_commit_preservation_names();
-        if !self.live_vtab_transactions.borrow().is_empty()
+        let wrote_through_live_vtab = !self.live_vtab_transactions.borrow().is_empty();
+        if wrote_through_live_vtab
             && let Err(sync_error) = self.live_vtab_sync_all(cx)
         {
             let txn_has_pending_writes = self
@@ -116778,6 +116869,8 @@ impl Connection {
             self.live_vtab_commit_all_best_effort(cx);
         let committed_dropped_live_vtabs = self.take_committed_dropped_live_vtabs();
         let _ = self.txn_metrics_mark_finished_at(commit_guard_finished_at);
+        let live_vtabs_followed =
+            committed_write && self.live_vtabs_followed_commit(wrote_through_live_vtab);
         if committed_write && !self.pager.is_memory() {
             let committed_seq = self.sync_filebacked_post_commit_visibility_floor();
             // As at the autocommit tail: when no other commit landed between
@@ -116786,15 +116879,16 @@ impl Connection {
             // only the sequence lags. Advance it, so the next statement
             // boundary (the next BEGIN) takes the clean-mirror fast path
             // instead of beginning a whole read transaction to re-derive them
-            // (bd-w4pr1.7). DDL, mirrored rows, AUTOINCREMENT counters, live
-            // virtual tables and deferred mirror upserts keep that reload.
+            // (bd-w4pr1.7). DDL, mirrored rows, AUTOINCREMENT counters,
+            // deferred mirror upserts and a live virtual table that did not
+            // follow this commit keep that reload.
             let mirror_seq = *self.memdb_visible_commit_seq.borrow();
             if schema_cookie_to_publish.is_none()
                 && txn_begin_schema_generation == Some(self.schema_generation())
                 && !self.memdb_rows_loaded.get()
                 && self.pending_memdb_direct_upserts.borrow().is_empty()
                 && self.autoincrement_tables.borrow().is_empty()
-                && self.vtab_instances.borrow().is_empty()
+                && live_vtabs_followed
                 && txn_begin_visible_commit_seq
                     .is_some_and(|begin| begin == mirror_seq && begin.next() == committed_seq)
             {
@@ -116819,6 +116913,15 @@ impl Connection {
                 );
             } else if self.pending_local_live_vtab_preservation.borrow().is_some() {
                 *self.pending_local_live_vtab_preservation.borrow_mut() = None;
+            }
+            // A raw `writable_schema` edit is not in the parsed catalog, and the
+            // transaction may have set the old schema cookie back, which the
+            // reload that keeps that catalog goes by. The instances are built
+            // from the catalog's DDL, so read it again after a schema change.
+            if txn_begin_schema_generation != Some(self.schema_generation())
+                && !self.vtab_instances.borrow().is_empty()
+            {
+                self.force_full_schema_reload_once.set(true);
             }
         }
         if committed_write && let Some(schema_cookie) = schema_cookie_to_publish {
@@ -154605,14 +154708,14 @@ impl Connection {
         )
     }
 
-    /// Whether a mirror reload at `bound_visible_commit_seq` may take the
-    /// schema-only path of `reload_memdb_from_txn_with_mode`: the schema the
-    /// connection holds is the committed one (`schema_cookie` from page 1)
-    /// and nothing the reload carries beyond the schema is owed.
+    /// Whether a mirror reload may take the schema-only path of
+    /// `reload_memdb_from_txn_with_mode`: the schema the connection holds is
+    /// the committed one (`schema_cookie` from page 1), and no row the reload
+    /// would bring in is asked for or owed. Live virtual tables may still owe
+    /// a refresh ([`Self::live_vtabs_owe_refresh`]).
     fn schema_only_reload_applies(
         &self,
         schema_cookie: u32,
-        bound_visible_commit_seq: CommitSeq,
         hydrate_rows: bool,
         force_full_schema_reload: bool,
         allow_dirty_schema_only_fast_path: bool,
@@ -154623,15 +154726,309 @@ impl Connection {
             && schema_cookie == *self.schema_cookie.borrow()
             && (!self.memdb_requires_active_txn_reload.get() || allow_dirty_schema_only_fast_path)
             && self.pending_memdb_direct_upserts.borrow().is_empty()
-            && self.pending_local_live_vtab_preservation.borrow().is_none()
-            // A same-cookie peer commit can still change a virtual table's
-            // persisted content. If visibility advanced while any live
-            // instance exists, take the full rebuild path so the instance
-            // cannot survive with a stale in-memory index. The exact local
-            // preservation receipt above already forces this path too.
-            && (self.vtab_instances.borrow().is_empty()
-                || (bound_visible_commit_seq == *self.memdb_visible_commit_seq.borrow()
-                    && !self.memdb_image_epoch_moved()))
+    }
+
+    /// Whether a reload at `bound_visible_commit_seq` has to check the live
+    /// virtual tables. A same-cookie peer commit can still change a virtual
+    /// table's persisted content, so once visibility advanced no instance may
+    /// survive unchecked with a stale in-memory index. A receipt for this
+    /// connection's own commit asks for the same check, which then keeps the
+    /// instances that made the commit.
+    fn live_vtabs_owe_refresh(&self, bound_visible_commit_seq: CommitSeq) -> bool {
+        self.pending_local_live_vtab_preservation.borrow().is_some()
+            || (!self.vtab_instances.borrow().is_empty()
+                && (bound_visible_commit_seq != *self.memdb_visible_commit_seq.borrow()
+                    || self.memdb_image_epoch_moved()))
+    }
+
+    /// What the parsed catalog holds on the virtual tables with a live
+    /// instance, in catalog order. `None` when it does not account for each of
+    /// them, or a TEMP table hides a table of its name: then the stored catalog
+    /// has to be read. A table without an instance waits for its module, whose
+    /// registration forces that read.
+    fn live_virtual_tables_of_catalog(&self) -> Option<CatalogVirtualTables> {
+        if !self.shadowed_main_tables.borrow().is_empty() {
+            return None;
+        }
+        let mut positions = {
+            let by_name = self.schema_by_name.borrow();
+            self.vtab_instances
+                .borrow()
+                .keys()
+                .map(|key| by_name.get(&key.to_ascii_lowercase()).copied())
+                .collect::<Option<Vec<usize>>>()?
+        };
+        positions.sort_unstable();
+        let schema = self.schema.borrow();
+        let ddl = self.original_ddl_sql.borrow();
+        let mut tables = CatalogVirtualTables::default();
+        for position in positions {
+            let table = schema.get(position)?;
+            let create_sql = ddl
+                .get(&table.name.to_ascii_lowercase())
+                .filter(|sql| is_virtual_table_sql(sql))?;
+            if table.root_page == 0 {
+                tables.rootpage_zero.push((
+                    table.name.clone(),
+                    create_sql.clone(),
+                    table.columns.clone(),
+                ));
+            } else {
+                tables
+                    .materialized
+                    .push((table.name.clone(), create_sql.clone()));
+            }
+        }
+        Some(tables)
+    }
+
+    /// Connect the live instances of `tables` as `txn` sees them, keeping the
+    /// instances that a commit receipt (`eligible_preserved`) or an unchanged
+    /// content stamp proves current. `None` inside a transaction, whose
+    /// instances hold its own uncommitted changes.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn reload_live_vtab_instances(
+        &self,
+        cx: &Cx,
+        txn: &mut TransactionKind,
+        page_size: PageSize,
+        reserved_per_page: u8,
+        schema: &[TableSchema],
+        rowid_alias_columns: &HashMap<String, usize>,
+        tables: &CatalogVirtualTables,
+        eligible_preserved: &HashSet<String>,
+    ) -> Result<Option<ReloadedLiveVtabs>> {
+        if self.transactional_live_vtab_registry_active() {
+            return Ok(None);
+        }
+        let existing_live_vtabs = self.vtab_instances.borrow();
+        let mut preserved: HashSet<String> = tables
+            .materialized
+            .iter()
+            .map(|(table_name, _)| table_name.to_ascii_uppercase())
+            .filter(|key| eligible_preserved.contains(key) && existing_live_vtabs.contains_key(key))
+            .collect();
+        #[cfg(any(feature = "ext-fts5", feature = "ext-rtree"))]
+        preserved.extend(
+            tables
+                .rootpage_zero
+                .iter()
+                .map(|(table_name, _, _)| table_name.to_ascii_uppercase())
+                .filter(|key| {
+                    eligible_preserved.contains(key) && existing_live_vtabs.contains_key(key)
+                }),
+        );
+        // A custom materialized vtab may have no persisted-row hydrator,
+        // so its rows live only inside the in-process instance rather
+        // than in the pager. Rebuilding such a table from disk would
+        // silently discard those rows, and dropping it entirely (the
+        // former file-backed behavior) loses the connection's own live
+        // table across an unrelated reload — e.g. an autocommit
+        // `CREATE VIRTUAL TABLE` followed by opening a transaction.
+        // Record exact SQL-identity candidates now, restricted to
+        // instances THIS connection already holds; supported FTS/RTree
+        // hydrators still rebuild first (the `!reloaded.contains_key`
+        // filter below), so only truly unsupported keys fall back to
+        // their old object. This is safe on a file-backed pager too: a
+        // no-hydrator vtab persists nothing, so no peer writer can make
+        // the in-process object stale, and the DDL-identity guard forces
+        // a rebuild if the definition changed.
+        let no_hydrator_fallback_keys = {
+            let original_ddl_sql = self.original_ddl_sql.borrow();
+            tables
+                .materialized
+                .iter()
+                .filter_map(|(table_name, create_sql)| {
+                    let key = table_name.to_ascii_uppercase();
+                    (existing_live_vtabs.contains_key(&key)
+                        && original_ddl_sql
+                            .get(&table_name.to_ascii_lowercase())
+                            .is_some_and(|old_sql| old_sql == create_sql))
+                    .then_some(key)
+                })
+                .collect::<HashSet<_>>()
+        };
+        // GH#408: every FTS5 table in this schema that this connection
+        // already holds a live instance for, as `(key, name, ddl)`. A
+        // deferred-hydration open is excluded outright: it deliberately
+        // keeps a bare, empty instance that does NOT reflect `%_data`,
+        // so its content must never be stamped or preserved.
+        #[cfg(feature = "ext-fts5")]
+        let fts5_live_tables: Vec<(String, String, String)> = if self.defer_fts5_hydration {
+            Vec::new()
+        } else {
+            tables
+                .rootpage_zero
+                .iter()
+                .map(|(table_name, create_sql, _)| (table_name, create_sql))
+                .chain(
+                    tables
+                        .materialized
+                        .iter()
+                        .map(|(table_name, create_sql)| (table_name, create_sql)),
+                )
+                .filter_map(|(table_name, create_sql)| {
+                    let key = table_name.to_ascii_uppercase();
+                    existing_live_vtabs
+                        .get(&key)
+                        .filter(|instance| instance.as_any().downcast_ref::<Fts5Table>().is_some())
+                        .map(|_| (key, table_name.clone(), create_sql.clone()))
+                })
+                .collect()
+        };
+        drop(existing_live_vtabs);
+
+        // GH#408: read each live FTS5 table's persisted content stamp
+        // from THIS reload's transaction. When it is byte-identical to
+        // the stamp the live instance was built from, the persisted
+        // posting-list image has not changed — by any writer, in this
+        // process or another — so the instance is still exactly what a
+        // rebuild would produce, and re-deriving it would be pure
+        // O(index) waste at every statement boundary (the GH#408
+        // runaway). Anything else falls through to the full rebuild.
+        //
+        // Runtime escape hatch, mirroring FSQLITE_DISABLE_LAZY_FTS5_REBIND:
+        // fall back to rebuilding on every reload.
+        #[cfg(feature = "ext-fts5")]
+        let fts5_preserve_enabled =
+            std::env::var_os("FSQLITE_DISABLE_FTS5_RELOAD_PRESERVE").is_none();
+        #[cfg(feature = "ext-fts5")]
+        let mut fts5_stamps: Vec<(String, Fts5PersistedContentStamp)> =
+            Vec::with_capacity(fts5_live_tables.len());
+        #[cfg(feature = "ext-fts5")]
+        for (key, table_name, create_sql) in &fts5_live_tables {
+            let stamp = self
+                .read_fts5_persisted_content_stamp(
+                    cx,
+                    txn,
+                    page_size,
+                    reserved_per_page,
+                    schema,
+                    rowid_alias_columns,
+                    table_name,
+                    create_sql,
+                )
+                .await?;
+            if fts5_preserve_enabled
+                && self
+                    .fts5_instance_content_stamp
+                    .borrow()
+                    .get(key)
+                    .is_some_and(|recorded| *recorded == stamp)
+            {
+                preserved.insert(key.clone());
+            }
+            fts5_stamps.push((key.clone(), stamp));
+        }
+
+        let mut reloaded = self
+            .rebuild_materialized_live_vtab_instances_from_reload(
+                cx,
+                txn,
+                page_size,
+                reserved_per_page,
+                schema,
+                rowid_alias_columns,
+                &tables.materialized,
+                &preserved,
+            )
+            .await?;
+        let rootpage_zero_live_vtabs = self
+            .rebuild_rootpage_zero_live_vtab_instances_from_reload(
+                cx,
+                txn,
+                page_size,
+                reserved_per_page,
+                schema,
+                rowid_alias_columns,
+                &tables.rootpage_zero,
+                &preserved,
+            )
+            .await?;
+        reloaded.merge(rootpage_zero_live_vtabs)?;
+        preserved.extend(
+            no_hydrator_fallback_keys
+                .into_iter()
+                .filter(|key| !reloaded.contains_key(key)),
+        );
+        // GH#408: every FTS5 instance that survives this reload —
+        // rebuilt from the shadow, lazily rebound, or preserved because
+        // its stamp matched — is now consistent with the persisted image
+        // `fts5_stamps` was read from a moment ago, inside this same
+        // transaction. Record that so the NEXT reload can preserve it.
+        // A key that produced no live instance loses its stamp, so a
+        // stale entry can never outlive its object.
+        #[cfg(feature = "ext-fts5")]
+        {
+            let mut recorded = self.fts5_instance_content_stamp.borrow_mut();
+            for (key, stamp) in fts5_stamps {
+                // Rebuilt from (or lazily bound to) the shadow this
+                // stamp was read from, or preserved because it already
+                // matched. Anything else — a module that vanished, a
+                // table the rebuild skipped — has no instance we can
+                // vouch for, so it must not carry a stamp forward.
+                if reloaded.contains_key(&key) || preserved.contains(&key) {
+                    recorded.insert(key, stamp);
+                } else {
+                    recorded.remove(&key);
+                }
+            }
+        }
+        Ok(Some(ReloadedLiveVtabs {
+            rebuilt: reloaded.into_instances(),
+            preserved,
+        }))
+    }
+
+    /// Publish the instances [`Self::reload_live_vtab_instances`] connected,
+    /// next to the ones it kept, and hand back what they replace. The caller
+    /// disconnects those once the rest of the reload is published.
+    fn install_reloaded_live_vtabs(&self, reloaded: ReloadedLiveVtabs) -> DisplacedLiveVtabs {
+        let ReloadedLiveVtabs {
+            mut rebuilt,
+            preserved,
+        } = reloaded;
+        let live = {
+            let mut existing_live_vtabs = self.vtab_instances.borrow_mut();
+            for key in preserved {
+                debug_assert!(!rebuilt.contains_key(&key));
+                let instance = existing_live_vtabs
+                    .remove(&key)
+                    .expect("preserved live-vtab key must remain present until publication");
+                rebuilt.insert(key, instance);
+            }
+            std::mem::replace(&mut *existing_live_vtabs, rebuilt)
+        };
+        let dropped = std::mem::take(&mut *self.dropped_vtab_instances.borrow_mut());
+        self.live_vtab_transactions.borrow_mut().clear();
+        self.live_vtab_registry_undo.borrow_mut().clear();
+        self.live_vtab_failed_begin_cleanup.borrow_mut().clear();
+        DisplacedLiveVtabs { live, dropped }
+    }
+
+    /// Disconnect the instances a reload replaced.
+    ///
+    /// User-defined vtab callbacks and destructors may re-enter the
+    /// connection. Disconnect displaced xConnect instances only after
+    /// every replacement schema/registry/cookie field is published and
+    /// no live-vtab RefCell borrow is held. Durably committed DROP
+    /// instances are consumed by the commit finalizer before reload;
+    /// any staged entry still present here is therefore disconnected,
+    /// never destroyed, so a rollback/recovery reload cannot erase its
+    /// backing storage.
+    fn disconnect_displaced_live_vtabs(&self, cx: &Cx, displaced: DisplacedLiveVtabs) {
+        self.cleanup_live_vtab_instances_best_effort(
+            cx,
+            displaced.live,
+            LiveVtabCleanupAction::Disconnect,
+            "schema reload displacement",
+        );
+        self.cleanup_staged_dropped_live_vtabs_best_effort(
+            cx,
+            displaced.dropped,
+            LiveVtabCleanupAction::Disconnect,
+            "schema reload staged-drop displacement",
+        );
     }
 
     /// The state a schema-only mirror reload sets once any `sqlite_sequence`
@@ -154676,7 +155073,8 @@ impl Connection {
     /// synchronous explicit `BEGIN` (bd-3wop3.9). `false`, with nothing but
     /// the transaction's own read cache changed, when that reload would take
     /// another path or await: page 1 not answerable synchronously, an empty or
-    /// unreadable header, a schema change, or `sqlite_sequence` to refresh.
+    /// unreadable header, a schema change, or `sqlite_sequence` or live
+    /// virtual tables to refresh.
     fn try_reload_memdb_schema_only_sync(
         &self,
         cx: &Cx,
@@ -154700,11 +155098,11 @@ impl Connection {
         if !header.text_encoding.is_read_supported()
             || !self.schema_only_reload_applies(
                 header.schema_cookie,
-                bound_visible_commit_seq,
                 false,
                 self.force_full_schema_reload_once.get(),
                 true,
             )
+            || self.live_vtabs_owe_refresh(bound_visible_commit_seq)
         {
             return false;
         }
@@ -154867,11 +155265,14 @@ impl Connection {
             // visibility tracking so the next read boundary still observes the
             // refreshed pager snapshot.
             //
-            // Guarded by: no pending direct upserts, no pending live vtab
-            // preservation, and not the "database is empty" zero-header path
-            // (which has its own early return above). Schema changes always bump
-            // schema_cookie so any CREATE/ALTER/DROP will take the full scan path
-            // below.
+            // Guarded by: no pending direct upserts, and not the "database is
+            // empty" zero-header path (which has its own early return above).
+            // Schema changes always bump schema_cookie so any CREATE/ALTER/DROP
+            // will take the full scan path below.
+            //
+            // Live virtual tables are checked against the same transaction
+            // (bd-w4pr1.38.3): the catalog tells where their content is stored,
+            // so an unchanged one is no reason to read it again either.
             //
             // A dirty row mirror is not a blocker for pager-bound schema-only
             // reloads. In schema-only mode this function is explicitly not
@@ -154888,13 +155289,18 @@ impl Connection {
             // fire only on the first ever reload (after which the flag is set
             // unconditionally at the bottom of this function), which defeats
             // the purpose on long-lived connections.
-            if self.schema_only_reload_applies(
+            let keeps_schema = self.schema_only_reload_applies(
                 schema_cookie,
-                bound_visible_commit_seq,
                 hydrate_rows,
                 force_full_schema_reload,
                 allow_dirty_schema_only_fast_path,
-            ) {
+            );
+            let checks_live_vtabs =
+                keeps_schema && self.live_vtabs_owe_refresh(bound_visible_commit_seq);
+            let live_virtual_tables = checks_live_vtabs
+                .then(|| self.live_virtual_tables_of_catalog())
+                .flatten();
+            if keeps_schema && checks_live_vtabs == live_virtual_tables.is_some() {
                 // Autoincrement tables track their next-rowid high-water-mark in
                 // sqlite_sequence. `INSERT` on an AUTOINCREMENT column doesn't bump
                 // schema_cookie, so if we only relied on the cookie match we would
@@ -154920,12 +155326,39 @@ impl Connection {
                     let cache = self.read_sqlite_sequence_cache_in_txn(cx, txn).await?;
                     *self.sqlite_sequence_cache.borrow_mut() = cache;
                 }
+                let mut displaced_live_vtabs = None;
+                if let Some(tables) = live_virtual_tables {
+                    let eligible_preserved_live_vtab_keys = self
+                        .pending_local_live_vtab_keys_for_reload(
+                            bound_visible_commit_seq,
+                            schema_cookie,
+                        );
+                    let schema = self.schema.share();
+                    let rowid_alias_columns = self.rowid_alias_columns.share();
+                    displaced_live_vtabs = self
+                        .reload_live_vtab_instances(
+                            cx,
+                            txn,
+                            page_size,
+                            reserved_per_page,
+                            &schema,
+                            &rowid_alias_columns,
+                            &tables,
+                            &eligible_preserved_live_vtab_keys,
+                        )
+                        .await?
+                        .map(|reloaded| self.install_reloaded_live_vtabs(reloaded));
+                    self.clear_pending_local_live_vtab_preservation();
+                }
                 self.finish_schema_only_reload(
                     &header,
                     bound_visible_commit_seq,
                     change_counter,
                     mirror_row_image_is_stale,
                 );
+                if let Some(displaced) = displaced_live_vtabs {
+                    self.disconnect_displaced_live_vtabs(cx, displaced);
+                }
                 return Ok(Some(header));
             }
             let user_version = if page1_bytes.len() >= 64 {
@@ -155077,9 +155510,7 @@ impl Connection {
             let mut new_views: Vec<ViewDef> = Vec::new();
             let mut pending_indexes: Vec<(String, String, i32, fsqlite_ast::CreateIndexStatement)> =
                 Vec::new();
-            let mut pending_rootpage_zero_virtual_tables: Vec<(String, String, Vec<ColumnInfo>)> =
-                Vec::new();
-            let mut pending_materialized_live_vtabs: Vec<(String, String)> = Vec::new();
+            let mut virtual_tables = CatalogVirtualTables::default();
             let mut new_alias_map = HashMap::new();
             let mut new_without_rowid_pk_desc: HashMap<String, Vec<bool>> = HashMap::new();
             let mut new_autoincrement_tables = HashSet::new();
@@ -155309,7 +155740,7 @@ impl Connection {
                             crate::compat_persist::parse_columns_from_sqlite_master_sql(&create_sql)
                         }
                     };
-                    pending_rootpage_zero_virtual_tables.push((
+                    virtual_tables.rootpage_zero.push((
                         name.to_string(),
                         create_sql.to_string(),
                         columns,
@@ -155317,7 +155748,8 @@ impl Connection {
                     continue;
                 }
                 if is_virtual_sql {
-                    pending_materialized_live_vtabs
+                    virtual_tables
+                        .materialized
                         .push((name.to_string(), create_sql.to_string()));
                 }
                 let root_page_u32 =
@@ -155720,7 +156152,7 @@ impl Connection {
                 }
             }
 
-            for (table_name, _, columns) in &pending_rootpage_zero_virtual_tables {
+            for (table_name, _, columns) in &virtual_tables.rootpage_zero {
                 if new_schema
                     .iter()
                     .any(|table| table.name.eq_ignore_ascii_case(table_name))
@@ -155745,185 +156177,18 @@ impl Connection {
             // Stage TEMP spill I/O before rebuilding live vtabs or publishing any
             // schema changes. A read or write error leaves the live tables intact.
             let captured_temp_tables = self.restore_temp_table_storage(cx, &mut new_db)?;
-            let reloaded_live_vtabs = if self.transactional_live_vtab_registry_active() {
-                None
-            } else {
-                let existing_live_vtabs = self.vtab_instances.borrow();
-                let mut preserved_live_vtab_keys: HashSet<String> = pending_materialized_live_vtabs
-                    .iter()
-                    .map(|(table_name, _)| table_name.to_ascii_uppercase())
-                    .filter(|key| {
-                        eligible_preserved_live_vtab_keys.contains(key)
-                            && existing_live_vtabs.contains_key(key)
-                    })
-                    .collect();
-                #[cfg(any(feature = "ext-fts5", feature = "ext-rtree"))]
-                preserved_live_vtab_keys.extend(
-                    pending_rootpage_zero_virtual_tables
-                        .iter()
-                        .map(|(table_name, _, _)| table_name.to_ascii_uppercase())
-                        .filter(|key| {
-                            eligible_preserved_live_vtab_keys.contains(key)
-                                && existing_live_vtabs.contains_key(key)
-                        }),
-                );
-                // A custom materialized vtab may have no persisted-row hydrator,
-                // so its rows live only inside the in-process instance rather
-                // than in the pager. Rebuilding such a table from disk would
-                // silently discard those rows, and dropping it entirely (the
-                // former file-backed behavior) loses the connection's own live
-                // table across an unrelated reload — e.g. an autocommit
-                // `CREATE VIRTUAL TABLE` followed by opening a transaction.
-                // Record exact SQL-identity candidates now, restricted to
-                // instances THIS connection already holds; supported FTS/RTree
-                // hydrators still rebuild first (the `!reloaded.contains_key`
-                // filter below), so only truly unsupported keys fall back to
-                // their old object. This is safe on a file-backed pager too: a
-                // no-hydrator vtab persists nothing, so no peer writer can make
-                // the in-process object stale, and the DDL-identity guard forces
-                // a rebuild if the definition changed.
-                let no_hydrator_fallback_keys = {
-                    let original_ddl_sql = self.original_ddl_sql.borrow();
-                    pending_materialized_live_vtabs
-                        .iter()
-                        .filter_map(|(table_name, create_sql)| {
-                            let key = table_name.to_ascii_uppercase();
-                            (existing_live_vtabs.contains_key(&key)
-                                && original_ddl_sql
-                                    .get(&table_name.to_ascii_lowercase())
-                                    .is_some_and(|old_sql| old_sql == create_sql))
-                            .then_some(key)
-                        })
-                        .collect::<HashSet<_>>()
-                };
-                // GH#408: every FTS5 table in this schema that this connection
-                // already holds a live instance for, as `(key, name, ddl)`. A
-                // deferred-hydration open is excluded outright: it deliberately
-                // keeps a bare, empty instance that does NOT reflect `%_data`,
-                // so its content must never be stamped or preserved.
-                #[cfg(feature = "ext-fts5")]
-                let fts5_live_tables: Vec<(String, String, String)> = if self.defer_fts5_hydration {
-                    Vec::new()
-                } else {
-                    pending_rootpage_zero_virtual_tables
-                        .iter()
-                        .map(|(table_name, create_sql, _)| (table_name, create_sql))
-                        .chain(
-                            pending_materialized_live_vtabs
-                                .iter()
-                                .map(|(table_name, create_sql)| (table_name, create_sql)),
-                        )
-                        .filter_map(|(table_name, create_sql)| {
-                            let key = table_name.to_ascii_uppercase();
-                            existing_live_vtabs
-                                .get(&key)
-                                .filter(|instance| {
-                                    instance.as_any().downcast_ref::<Fts5Table>().is_some()
-                                })
-                                .map(|_| (key, table_name.clone(), create_sql.clone()))
-                        })
-                        .collect()
-                };
-                drop(existing_live_vtabs);
-
-                // GH#408: read each live FTS5 table's persisted content stamp
-                // from THIS reload's transaction. When it is byte-identical to
-                // the stamp the live instance was built from, the persisted
-                // posting-list image has not changed — by any writer, in this
-                // process or another — so the instance is still exactly what a
-                // rebuild would produce, and re-deriving it would be pure
-                // O(index) waste at every statement boundary (the GH#408
-                // runaway). Anything else falls through to the full rebuild.
-                //
-                // Runtime escape hatch, mirroring FSQLITE_DISABLE_LAZY_FTS5_REBIND:
-                // fall back to rebuilding on every reload.
-                #[cfg(feature = "ext-fts5")]
-                let fts5_preserve_enabled =
-                    std::env::var_os("FSQLITE_DISABLE_FTS5_RELOAD_PRESERVE").is_none();
-                #[cfg(feature = "ext-fts5")]
-                let mut fts5_stamps: Vec<(String, Fts5PersistedContentStamp)> =
-                    Vec::with_capacity(fts5_live_tables.len());
-                #[cfg(feature = "ext-fts5")]
-                for (key, table_name, create_sql) in &fts5_live_tables {
-                    let stamp = self
-                        .read_fts5_persisted_content_stamp(
-                            cx,
-                            txn,
-                            page_size,
-                            reserved_per_page,
-                            &new_schema,
-                            &new_alias_map,
-                            table_name,
-                            create_sql,
-                        )
-                        .await?;
-                    if fts5_preserve_enabled
-                        && self
-                            .fts5_instance_content_stamp
-                            .borrow()
-                            .get(key)
-                            .is_some_and(|recorded| *recorded == stamp)
-                    {
-                        preserved_live_vtab_keys.insert(key.clone());
-                    }
-                    fts5_stamps.push((key.clone(), stamp));
-                }
-
-                let mut reloaded = self
-                    .rebuild_materialized_live_vtab_instances_from_reload(
-                        cx,
-                        txn,
-                        page_size,
-                        reserved_per_page,
-                        &new_schema,
-                        &new_alias_map,
-                        &pending_materialized_live_vtabs,
-                        &preserved_live_vtab_keys,
-                    )
-                    .await?;
-                let rootpage_zero_live_vtabs = self
-                    .rebuild_rootpage_zero_live_vtab_instances_from_reload(
-                        cx,
-                        txn,
-                        page_size,
-                        reserved_per_page,
-                        &new_schema,
-                        &new_alias_map,
-                        &pending_rootpage_zero_virtual_tables,
-                        &preserved_live_vtab_keys,
-                    )
-                    .await?;
-                reloaded.merge(rootpage_zero_live_vtabs)?;
-                preserved_live_vtab_keys.extend(
-                    no_hydrator_fallback_keys
-                        .into_iter()
-                        .filter(|key| !reloaded.contains_key(key)),
-                );
-                // GH#408: every FTS5 instance that survives this reload —
-                // rebuilt from the shadow, lazily rebound, or preserved because
-                // its stamp matched — is now consistent with the persisted image
-                // `fts5_stamps` was read from a moment ago, inside this same
-                // transaction. Record that so the NEXT reload can preserve it.
-                // A key that produced no live instance loses its stamp, so a
-                // stale entry can never outlive its object.
-                #[cfg(feature = "ext-fts5")]
-                {
-                    let mut recorded = self.fts5_instance_content_stamp.borrow_mut();
-                    for (key, stamp) in fts5_stamps {
-                        // Rebuilt from (or lazily bound to) the shadow this
-                        // stamp was read from, or preserved because it already
-                        // matched. Anything else — a module that vanished, a
-                        // table the rebuild skipped — has no instance we can
-                        // vouch for, so it must not carry a stamp forward.
-                        if reloaded.contains_key(&key) || preserved_live_vtab_keys.contains(&key) {
-                            recorded.insert(key, stamp);
-                        } else {
-                            recorded.remove(&key);
-                        }
-                    }
-                }
-                Some((reloaded.into_instances(), preserved_live_vtab_keys))
-            };
+            let reloaded_live_vtabs = self
+                .reload_live_vtab_instances(
+                    cx,
+                    txn,
+                    page_size,
+                    reserved_per_page,
+                    &new_schema,
+                    &new_alias_map,
+                    &virtual_tables,
+                    &eligible_preserved_live_vtab_keys,
+                )
+                .await?;
 
             // Capture structural fingerprints of old and new schemas BEFORE the
             // move so we can tell whether a schema_cookie change reflects a real
@@ -156049,37 +156314,13 @@ impl Connection {
             *self.autoincrement_tables.borrow_mut() = new_autoincrement_tables;
             *self.sqlite_sequence_cache.borrow_mut() = new_sqlite_sequence_cache;
             *self.original_ddl_sql.borrow_mut() = new_original_ddl_sql;
-            let displaced_vtab_instances =
-                if let Some((mut reloaded_live_vtabs, preserved_live_vtab_keys)) =
-                    reloaded_live_vtabs
-                {
-                    let mut existing_live_vtabs = self.vtab_instances.borrow_mut();
-                    for key in preserved_live_vtab_keys {
-                        debug_assert!(!reloaded_live_vtabs.contains_key(&key));
-                        let instance = existing_live_vtabs.remove(&key).expect(
-                            "preserved live-vtab key must remain present until publication",
-                        );
-                        reloaded_live_vtabs.insert(key, instance);
-                    }
-                    let displaced =
-                        std::mem::replace(&mut *existing_live_vtabs, reloaded_live_vtabs);
-                    drop(existing_live_vtabs);
-                    let displaced_dropped = {
-                        let mut registry = self.dropped_vtab_instances.borrow_mut();
-                        std::mem::take(&mut *registry)
-                    };
-                    self.live_vtab_transactions.borrow_mut().clear();
-                    self.live_vtab_registry_undo.borrow_mut().clear();
-                    self.live_vtab_failed_begin_cleanup.borrow_mut().clear();
-                    Some((displaced, displaced_dropped))
-                } else {
-                    None
-                };
-            let displaced_any_live_vtab = displaced_vtab_instances.as_ref().is_some_and(
-                |(displaced_live, displaced_dropped)| {
-                    !displaced_live.is_empty() || !displaced_dropped.is_empty()
-                },
-            );
+            let displaced_live_vtabs =
+                reloaded_live_vtabs.map(|reloaded| self.install_reloaded_live_vtabs(reloaded));
+            let displaced_any_live_vtab = displaced_live_vtabs
+                .as_ref()
+                .is_some_and(|displaced| {
+                    !displaced.live.is_empty() || !displaced.dropped.is_empty()
+                });
             #[allow(clippy::cast_possible_wrap)]
             {
                 *self.next_master_rowid.borrow_mut() = max_master_rowid.saturating_add(1).max(1);
@@ -156123,27 +156364,8 @@ impl Connection {
                 self.force_full_schema_reload_once.set(false);
             }
 
-            // User-defined vtab callbacks and destructors may re-enter the
-            // connection. Disconnect displaced xConnect instances only after
-            // every replacement schema/registry/cookie field is published and
-            // no live-vtab RefCell borrow is held. Durably committed DROP
-            // instances are consumed by the commit finalizer before reload;
-            // any staged entry still present here is therefore disconnected,
-            // never destroyed, so a rollback/recovery reload cannot erase its
-            // backing storage.
-            if let Some((displaced_live, displaced_dropped)) = displaced_vtab_instances {
-                self.cleanup_live_vtab_instances_best_effort(
-                    cx,
-                    displaced_live,
-                    LiveVtabCleanupAction::Disconnect,
-                    "schema reload displacement",
-                );
-                self.cleanup_staged_dropped_live_vtabs_best_effort(
-                    cx,
-                    displaced_dropped,
-                    LiveVtabCleanupAction::Disconnect,
-                    "schema reload staged-drop displacement",
-                );
+            if let Some(displaced) = displaced_live_vtabs {
+                self.disconnect_displaced_live_vtabs(cx, displaced);
             }
 
             Ok(Some(header))
@@ -215830,6 +216052,13 @@ pub fn catalog_virtual_table_shadow_names<S: std::hash::BuildHasher>(
     names
 }
 
+/// What follows the virtual table's name and an underscore in every name
+/// [`virtual_table_shadow_names`] gives.
+const VIRTUAL_TABLE_SHADOW_SUFFIXES: [&str; 11] = [
+    "data", "idx", "config", "content", "docsize", "segments", "segdir", "stat", "node", "rowid",
+    "parent",
+];
+
 /// Backing tables owned by a built-in virtual table with this definition.
 /// Module options matter: for example, an external-content FTS5 table does
 /// not own a table named `<name>_content`.
@@ -215839,7 +216068,7 @@ pub fn virtual_table_shadow_names(
     stmt: &fsqlite_ast::CreateVirtualTableStatement,
 ) -> Vec<String> {
     let module = stmt.module.to_ascii_lowercase();
-    match module.as_str() {
+    let names = match module.as_str() {
         "fts5" => fts5_shadow_drop_names(table_name, &stmt.args),
         "fts4" => fts4_shadow_drop_names(table_name, &stmt.args),
         "fts3" => vec![
@@ -215853,7 +216082,12 @@ pub fn virtual_table_shadow_names(
             format!("{table_name}_parent"),
         ],
         _ => Vec::new(),
-    }
+    };
+    debug_assert!(names.iter().all(|name| {
+        name.rsplit_once('_')
+            .is_some_and(|(_, suffix)| VIRTUAL_TABLE_SHADOW_SUFFIXES.contains(&suffix))
+    }));
+    names
 }
 
 /// Give a reopened table the settings its `%_config` holds. Rows that do not

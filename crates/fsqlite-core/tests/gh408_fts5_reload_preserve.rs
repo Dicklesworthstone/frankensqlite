@@ -45,6 +45,264 @@ async fn match_rowids(conn: &Connection, term: &str) -> Vec<i64> {
     rows.iter().map(|r| rowid(&r.values()[0])).collect()
 }
 
+async fn run(conn: &Connection, sql: &str) {
+    conn.execute(sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+async fn ids(conn: &Connection, sql: &str) -> Vec<i64> {
+    conn.query(sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        .iter()
+        .map(|row| rowid(&row.values()[0]))
+        .collect()
+}
+
+/// bd-w4pr1.38.3: a commit to ordinary tables no longer has the next statement
+/// check the live virtual tables. SQL that writes a shadow table by its own
+/// name changes one without going through its instance, so such a commit still
+/// must, by whichever route the statement runs. `alt1`..`alt6` hold other boxes
+/// for the rows of `geo`; each step gives `geo` the node of the next one, and
+/// a SELECT has to answer from it.
+#[cfg(feature = "ext-rtree")]
+#[test]
+fn direct_shadow_writes_reach_the_live_instance() {
+    async fn alt_node(conn: &Connection, alt: usize) -> SqliteValue {
+        let rows = conn
+            .query(&format!("SELECT data FROM alt{alt}_node WHERE nodeno = 1"))
+            .await
+            .expect("node of the other table");
+        rows[0].values()[0].clone()
+    }
+    async fn assert_geo_is(conn: &Connection, alt: usize, route: &str) {
+        for low in [100, 200, 300, 400, 500, 600] {
+            let there = format!("WHERE x0 >= {low} AND x1 <= {} ORDER BY id", low + 50);
+            assert_eq!(
+                ids(conn, &format!("SELECT id FROM geo {there}")).await,
+                ids(conn, &format!("SELECT id FROM alt{alt} {there}")).await,
+                "{route}: boxes of geo between {low} and {}",
+                low + 50
+            );
+        }
+    }
+
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("shadow_writes.db").to_string_lossy().into_owned();
+        let conn = Connection::open(&db).await.expect("open");
+        run(&conn, "CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT)").await;
+        run(&conn, "CREATE TABLE moves(id INTEGER PRIMARY KEY, node BLOB)").await;
+        run(&conn, "CREATE VIRTUAL TABLE geo USING rtree(id, x0, x1)").await;
+        run(&conn, "INSERT INTO geo VALUES (1, 0, 1), (2, 2, 3), (3, 4, 5)").await;
+        for alt in 1..=6 {
+            let x = alt * 100;
+            run(&conn, &format!("CREATE VIRTUAL TABLE alt{alt} USING rtree(id, x0, x1)")).await;
+            run(
+                &conn,
+                &format!(
+                    "INSERT INTO alt{alt} VALUES (1, {x}, {}), (2, {}, {}), (3, 7, 8)",
+                    x + 1,
+                    x + 10,
+                    x + 11
+                ),
+            )
+            .await;
+        }
+        run(
+            &conn,
+            "CREATE TRIGGER move_geo AFTER INSERT ON moves BEGIN \
+             UPDATE geo_node SET data = new.node WHERE nodeno = 1; END",
+        )
+        .await;
+        run(&conn, "INSERT INTO other(v) VALUES ('warm')").await;
+        assert_eq!(ids(&conn, "SELECT id FROM geo ORDER BY id").await, [1, 2, 3]);
+
+        run(
+            &conn,
+            "UPDATE geo_node SET data = (SELECT data FROM alt1_node WHERE nodeno = 1) \
+             WHERE nodeno = 1",
+        )
+        .await;
+        assert_geo_is(&conn, 1, "autocommit UPDATE").await;
+
+        let update = conn
+            .prepare("UPDATE geo_node SET data = ?1 WHERE nodeno = 1")
+            .await
+            .expect("prepare the UPDATE");
+        update
+            .execute_with_params(&[alt_node(&conn, 2).await])
+            .await
+            .expect("prepared UPDATE");
+        assert_geo_is(&conn, 2, "prepared UPDATE").await;
+
+        let replace = conn
+            .prepare("REPLACE INTO geo_node(nodeno, data) VALUES (1, ?1)")
+            .await
+            .expect("prepare the REPLACE");
+        replace
+            .execute_with_params(&[alt_node(&conn, 3).await])
+            .await
+            .expect("prepared REPLACE");
+        assert_geo_is(&conn, 3, "prepared REPLACE").await;
+
+        run(&conn, "BEGIN").await;
+        run(&conn, "INSERT INTO other(v) VALUES ('before')").await;
+        run(&conn, "DELETE FROM geo_node WHERE nodeno = 1").await;
+        run(
+            &conn,
+            "INSERT INTO geo_node(nodeno, data) SELECT nodeno, data FROM alt4_node",
+        )
+        .await;
+        run(&conn, "INSERT INTO other(v) VALUES ('after')").await;
+        run(&conn, "COMMIT").await;
+        assert_geo_is(&conn, 4, "DELETE and INSERT in a transaction").await;
+
+        conn.execute_with_params(
+            "INSERT INTO moves(node) VALUES (?1)",
+            &[alt_node(&conn, 5).await],
+        )
+        .await
+        .expect("INSERT with a trigger");
+        assert_geo_is(&conn, 5, "trigger").await;
+
+        // A rolled-back write counts for nothing, and hides no later one.
+        run(&conn, "BEGIN").await;
+        run(&conn, "DELETE FROM geo_node").await;
+        run(&conn, "ROLLBACK").await;
+        assert_geo_is(&conn, 5, "rolled-back DELETE").await;
+        run(&conn, "SAVEPOINT s").await;
+        run(
+            &conn,
+            "UPDATE \"GEO_Node\" SET data = (SELECT data FROM alt6_node WHERE nodeno = 1)",
+        )
+        .await;
+        run(&conn, "RELEASE s").await;
+        run(&conn, "INSERT INTO other(v) VALUES ('later')").await;
+        assert_geo_is(&conn, 6, "UPDATE in a savepoint").await;
+        conn.close().await.expect("close");
+    });
+}
+
+/// The same for FTS5: `ft` takes over the whole index of `src`, as a restored
+/// `.dump` writes one.
+#[test]
+fn a_replaced_fts5_index_is_observed() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("replaced_index.db").to_string_lossy().into_owned();
+        let conn = Connection::open(&db).await.expect("open");
+        run(&conn, "CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT)").await;
+        for table in ["ft", "src"] {
+            run(&conn, &format!("CREATE VIRTUAL TABLE {table} USING fts5(content)")).await;
+        }
+        run(&conn, "INSERT INTO ft(rowid, content) VALUES (1, 'alpha'), (2, 'beta')").await;
+        run(
+            &conn,
+            "INSERT INTO src(rowid, content) VALUES (4, 'alpha gamma'), (5, 'gamma'), (6, 'beta')",
+        )
+        .await;
+        run(&conn, "INSERT INTO other(v) VALUES ('warm')").await;
+        assert_eq!(match_rowids(&conn, "alpha").await, [1]);
+
+        run(&conn, "BEGIN").await;
+        for shadow in ["data", "idx", "content", "docsize"] {
+            run(&conn, &format!("DELETE FROM ft_{shadow}")).await;
+            run(&conn, &format!("INSERT INTO ft_{shadow} SELECT * FROM src_{shadow}")).await;
+        }
+        run(&conn, "COMMIT").await;
+        run(&conn, "INSERT INTO other(v) VALUES ('after')").await;
+
+        assert_eq!(match_rowids(&conn, "alpha").await, [4]);
+        assert_eq!(match_rowids(&conn, "gamma").await, [4, 5]);
+        assert_eq!(match_rowids(&conn, "beta").await, [6]);
+        conn.close().await.expect("close");
+    });
+}
+
+/// Rollbacks of writes through the instances, each followed by a commit that
+/// touches ordinary tables only, and transactions that write both.
+#[test]
+fn instances_stay_current_across_mixed_and_rolled_back_transactions() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("mixed.db").to_string_lossy().into_owned();
+        let conn = Connection::open(&db).await.expect("open");
+        for sql in [
+            "CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT)",
+            "CREATE VIRTUAL TABLE ft USING fts5(content)",
+            "INSERT INTO ft(rowid, content) VALUES (1, 'alpha')",
+            "INSERT INTO other(v) VALUES ('warm')",
+            "BEGIN",
+            "INSERT INTO ft(rowid, content) VALUES (2, 'alpha')",
+            "INSERT INTO other(v) VALUES ('undone')",
+            "ROLLBACK",
+            "INSERT INTO other(v) VALUES ('kept')",
+        ] {
+            run(&conn, sql).await;
+        }
+        assert_eq!(match_rowids(&conn, "alpha").await, [1]);
+
+        for sql in [
+            "BEGIN",
+            "INSERT INTO ft(rowid, content) VALUES (3, 'alpha')",
+            "SAVEPOINT s",
+            "INSERT INTO ft(rowid, content) VALUES (4, 'alpha')",
+            "INSERT INTO other(v) VALUES ('undone')",
+            "ROLLBACK TO s",
+            "INSERT INTO other(v) VALUES ('kept')",
+            "COMMIT",
+            "INSERT INTO other(v) VALUES ('after')",
+        ] {
+            run(&conn, sql).await;
+        }
+        assert_eq!(match_rowids(&conn, "alpha").await, [1, 3]);
+        assert_eq!(ids(&conn, "SELECT count(*) FROM other").await, [4]);
+
+        let peer = Connection::open(&db).await.expect("open peer");
+        assert_eq!(match_rowids(&peer, "alpha").await, [1, 3]);
+        for id in 10..14 {
+            run(&conn, &format!("INSERT INTO other(v) VALUES ('own {id}')")).await;
+            run(&peer, &format!("INSERT INTO ft(rowid, content) VALUES ({id}, 'alpha')")).await;
+            run(&conn, &format!("INSERT INTO other(v) VALUES ('next {id}')")).await;
+            let seen: Vec<i64> = [1, 3].into_iter().chain(10..=id).collect();
+            assert_eq!(match_rowids(&conn, "alpha").await, seen, "after the peer's row {id}");
+        }
+    });
+}
+
+/// A TEMP table that hides a virtual table takes it out of the parsed catalog
+/// for as long; what a peer writes meanwhile has to be there afterwards.
+#[test]
+fn a_virtual_table_behind_a_temp_table_stays_current() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("hidden.db").to_string_lossy().into_owned();
+        let conn = Connection::open(&db).await.expect("open");
+        for sql in [
+            "CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT)",
+            "CREATE VIRTUAL TABLE ft USING fts5(content)",
+            "INSERT INTO ft(rowid, content) VALUES (1, 'alpha')",
+            "INSERT INTO other(v) VALUES ('warm')",
+        ] {
+            run(&conn, sql).await;
+        }
+        assert_eq!(match_rowids(&conn, "alpha").await, [1]);
+        // What `ft` answers while it is hidden is bd-temp-hides-vtab-wv3xs.
+        run(&conn, "CREATE TEMP TABLE ft(content TEXT)").await;
+
+        let peer = Connection::open(&db).await.expect("open peer");
+        run(&peer, "INSERT INTO ft(rowid, content) VALUES (2, 'alpha')").await;
+        run(&conn, "INSERT INTO other(v) VALUES ('meanwhile')").await;
+
+        run(&conn, "DROP TABLE temp.ft").await;
+        assert_eq!(match_rowids(&conn, "alpha").await, [1, 2]);
+        run(&conn, "INSERT INTO ft(rowid, content) VALUES (3, 'alpha')").await;
+        assert_eq!(match_rowids(&conn, "alpha").await, [1, 2, 3]);
+    });
+}
+
 #[test]
 fn peer_write_is_observed_after_reload_preserve_gh408() {
     asupersync::test_utils::run_test(|| async {

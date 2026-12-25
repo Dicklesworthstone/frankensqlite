@@ -787,6 +787,7 @@ impl Connection {
             COMPILED_INSERT_REPLAY_ROWS.with(|rows| rows.set(rows.get() + 1));
             COMPILED_INSERT_REPLAY_DIRECT_ROWS.with(|rows| rows.set(rows.get() + 1));
         }
+        self.note_live_vtab_shadow_write(&plan.statement);
         self.clear_table_program_error_state();
         self.reset_top_level_statement_tracking();
         self.sync_change_tracking_context();
@@ -1938,6 +1939,7 @@ impl Connection {
             return Err(FrankenError::ReadOnly);
         }
         self.guard_mutation_encoding_supported(&plan.statement)?;
+        self.note_live_vtab_shadow_write(&plan.statement);
         if self.statement_may_invalidate_fk_parent_cache(&plan.statement) {
             self.clear_fk_parent_validation_cache();
         }
@@ -2507,6 +2509,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
     ) -> Result<()> {
         self.guard_mutation_encoding_supported(statement)?;
+        self.note_live_vtab_shadow_write(statement);
         if self.pager.is_readonly() {
             return Err(FrankenError::ReadOnly);
         }
