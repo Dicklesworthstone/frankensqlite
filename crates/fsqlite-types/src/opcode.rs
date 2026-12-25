@@ -655,14 +655,17 @@ pub enum Opcode {
     /// P3 = the first of the accumulator registers the output's `AggFinal`s
     /// name, P5 = the number of key registers, P4 = `Str` of the aggregates in
     /// accumulator order, comma-separated, each
-    /// `NAME/ARGC/ARGUMENT_REGISTER/DISTINCT[/COLLATION]`.
+    /// `NAME/ARGC/ARGUMENT_REGISTER/FLAGS[/COLLATION]`. FLAGS: 1 = DISTINCT;
+    /// 2 = a sum whose rows the sorted plan steps in another order, which the
+    /// table may take only while the order cannot show.
     HashAggOpen = 202,
 
     /// Step the aggregates of table P1's group of the key registers P3..
     /// (P5 of them) on this row's argument registers, creating the group
-    /// when new. When the table stops (its memory, or groups averaging under
-    /// two rows at a check) it drops its groups and jumps to P2, the sorted
-    /// plan's scan, which reads the table again from its first row.
+    /// when new. When the table stops (its memory, groups averaging under two
+    /// rows at a check, or a sum of FLAGS 2 past small integers) it drops its
+    /// groups and jumps to P2, the sorted plan's scan, which reads the table
+    /// again from its first row.
     HashAggStep = 203,
 
     /// Order the groups of table P1 as the sorter orders their keys and make

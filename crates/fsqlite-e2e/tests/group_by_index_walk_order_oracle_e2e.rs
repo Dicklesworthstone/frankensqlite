@@ -347,6 +347,77 @@ fn sorter_layout_behind_walk_sort_keys_matches_stock() {
     assert_queries_match_stock(WALK_SCHEMAS, LAYOUT_QUERIES);
 }
 
+/// `m` and, in `shown`, an index past the GROUP BY key: in group `a` its walk
+/// reads rows 3, 5, 2, 4, 1.
+const SHOWN_TABLE: &str = "CREATE TABLE m(id INTEGER PRIMARY KEY, g TEXT, v INTEGER, w INTEGER, \
+                           n INTEGER, r REAL, x, y, s TEXT COLLATE NOCASE)";
+const SHOWN_ROWS: &str = "INSERT INTO m VALUES \
+     (1, 'a', 5, 3, 2, 1.0, 1, 7, 'Zed'), \
+     (2, 'a', 3, NULL, 1, 1e150, 1e150, 1, 'a'), \
+     (3, 'a', 1, -4, 9223372036854775807, 1e300, 1e300, 7.0, 'ZED'), \
+     (4, 'a', 4, 3, -7, -1e150, -1e150, 2, 'b'), \
+     (5, 'a', 2, 9, -5, -1e300, -1e300, 3, 'c'), \
+     (6, 'b', 2, 1, 1, 0.5, 2, 1, 'x'), \
+     (7, 'b', 1, 1, 2, 0.25, 3, 2, 'y')";
+const SHOWN_INDEX: &str = "CREATE INDEX mgv ON m(g, v)";
+
+/// Aggregates the hash grouping admits whose value shows the order of the
+/// rows: sums that round (a REAL column, REALs in an untyped one) or overflow,
+/// and max() of values that are equal and differ (7 and 7.0; 'Zed' and 'ZED'
+/// under NOCASE).
+const SHOWN_QUERIES: &[&str] = &[
+    "SELECT g, count(*), sum(r) FROM m GROUP BY g",
+    "SELECT g, sum(x), total(x), avg(x) FROM m GROUP BY g",
+    "SELECT g, max(y) FROM m GROUP BY g",
+    "SELECT g, max(s) FROM m GROUP BY g",
+    "SELECT g, sum(n) FROM m GROUP BY g",
+];
+
+/// The hash grouping steps a group's rows in rowid order. Behind an index
+/// stock walks, it may answer only what does not show that: the last query
+/// here, and none of `SHOWN_QUERIES`.
+#[test]
+fn hash_grouping_behind_a_walk_does_not_show_the_scan_order() {
+    let walked: &[&str] = &[TABLE, SHOWN_TABLE, SHOWN_ROWS, SHOWN_INDEX];
+    let scanned: &[&str] = &[TABLE, SHOWN_TABLE, SHOWN_ROWS];
+    // Stock premises: the walk's order shows in every one of them. In rowid
+    // order the last overflows.
+    let (walk, scan) = (stock_open(walked), stock_open(scanned));
+    for query in &SHOWN_QUERIES[..4] {
+        assert_ne!(
+            stock_rows(&walk, query)[0],
+            stock_rows(&scan, query)[0],
+            "stock premise: {query}"
+        );
+    }
+    assert_eq!(
+        stock_rows(&walk, SHOWN_QUERIES[4])[0],
+        ["text:a", "int:9223372036854775798"],
+        "stock premise: the walk's integer sum does not overflow"
+    );
+    let overflow = scan
+        .prepare(SHOWN_QUERIES[4])
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, rusqlite::types::Value>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect_err("stock premise: the scan's integer sum overflows");
+    assert!(
+        overflow.to_string().contains("integer overflow"),
+        "stock premise: {overflow}"
+    );
+    assert_queries_match_stock(&[("shown", walked)], SHOWN_QUERIES);
+    assert_queries_match_stock(&[("scanned", scanned)], &SHOWN_QUERIES[..4]);
+    assert_queries_match_stock(
+        &[("shown", walked), ("scanned", scanned)],
+        &[
+            "SELECT g, count(*), sum(w), total(w), avg(w), min(w), max(w), count(DISTINCT w), \
+             sum(DISTINCT w), min(id), max(rowid), count(s) FROM m GROUP BY g",
+        ],
+    );
+}
+
 #[test]
 fn bare_columns_read_the_row_stock_reads() {
     // Stock premises: under tgv(g, v) group `b` starts at its row of least v,

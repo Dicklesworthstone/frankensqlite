@@ -14547,6 +14547,8 @@ struct HashAggregate {
     arg_reg: i32,
     arg_count: usize,
     distinct: bool,
+    /// One of [`HashGroupTable::integer_args`].
+    small_integers_only: bool,
     step_mode: HashAggStepMode,
     typed_step: Option<TypedAggregateStep>,
 }
@@ -14573,17 +14575,30 @@ struct HashGroupEntry {
 /// sorter orders their keys, and the output loop finalizes them one at a
 /// time.
 ///
+/// Where the sorted plan steps a group's rows in the order of an index
+/// (bd-af27p), this table steps them in rowid order, and may only while no
+/// result can tell: [`Self::integer_args`] are the sums that could.
+///
 /// At [`HASH_GROUP_FIRST_CHECK`] rows and every doubling after, a table whose
 /// groups average fewer than two rows stops, and so does one past its memory
-/// estimate: it drops its groups and the program scans the table again
-/// through the sorted plan. `HashAggOpen` opens a table only for a program
-/// whose functions are all deterministic built-ins, so that second scan reads
-/// what the first read and calls nothing that could tell the difference.
+/// estimate or whose sums could show the order: it drops its groups and the
+/// program scans the table again through the sorted plan. `HashAggOpen` opens
+/// a table only for a program whose functions are all deterministic built-ins,
+/// so that second scan reads what the first read and calls nothing that could
+/// tell the difference.
 struct HashGroupTable {
     aggregates: Vec<HashAggregate>,
     key_count: usize,
     /// The accumulator registers whose slots the output's `AggFinal`s read.
     accum_base: i32,
+    /// The argument registers of the sums whose result shows the order of
+    /// their rows once an argument is not an INTEGER or NULL, or the sum
+    /// overflows.
+    integer_args: smallvec::SmallVec<[usize; 2]>,
+    /// The sum of the absolute values of the integers those registers held.
+    /// No sum over part of them, in any order, leaves the i64 range before
+    /// this does.
+    integer_magnitude: u64,
     rows_taken: usize,
     next_check: usize,
     seed: u64,
@@ -14612,10 +14627,17 @@ impl HashGroupTable {
         use std::hash::BuildHasher;
         let hasher = hashbrown::DefaultHashBuilder::default();
         let seed = hasher.hash_one(HASH_GROUP_MEMORY_LIMIT);
+        let integer_args = aggregates
+            .iter()
+            .filter(|aggregate| aggregate.small_integers_only)
+            .map(|aggregate| usize::try_from(aggregate.arg_reg).unwrap_or(usize::MAX))
+            .collect();
         Self {
             aggregates,
             key_count: key_count.max(1),
             accum_base,
+            integer_args,
+            integer_magnitude: 0,
             rows_taken: 0,
             next_check: hash_group_first_check(),
             seed,
@@ -14637,6 +14659,23 @@ impl HashGroupTable {
     fn groups_repeat(&mut self) -> bool {
         self.next_check = self.next_check.saturating_mul(2).max(1);
         self.group_count.saturating_mul(2) <= self.rows_taken
+    }
+
+    /// Take this row's arguments of [`Self::integer_args`]: whether the sums
+    /// still hide the order of their rows.
+    #[inline]
+    fn sums_hide_order(&mut self, registers: &[SqliteValue]) -> bool {
+        for &register in &self.integer_args {
+            match registers.get(register) {
+                Some(SqliteValue::Integer(n)) => {
+                    self.integer_magnitude =
+                        self.integer_magnitude.saturating_add(n.unsigned_abs());
+                }
+                Some(SqliteValue::Null) => {}
+                _ => return false,
+            }
+        }
+        self.integer_magnitude <= i64::MAX.unsigned_abs()
     }
 
     /// The group of `keys`, created when new; `None` when a new group would
@@ -27788,7 +27827,7 @@ impl VdbeEngine {
     }
 
     /// The aggregates of a `HashAggOpen` list, each
-    /// `NAME/ARGC/ARGUMENT_REGISTER/DISTINCT[/COLLATION]`, or `None` when one
+    /// `NAME/ARGC/ARGUMENT_REGISTER/FLAGS[/COLLATION]`, or `None` when one
     /// does not resolve to a function whose step is pure or when `BINARY`
     /// collation has been overridden.
     fn resolve_hash_aggregates(&self, spec: &str) -> Result<Option<Vec<HashAggregate>>> {
@@ -27815,7 +27854,12 @@ impl VdbeEngine {
                 .next()
                 .and_then(|field| field.parse().ok())
                 .ok_or_else(malformed)?;
-            let distinct = fields.next().ok_or_else(malformed)? == "1";
+            let flags: u8 = fields
+                .next()
+                .and_then(|field| field.parse().ok())
+                .ok_or_else(malformed)?;
+            let distinct = flags & 1 != 0;
+            let small_integers_only = flags & 2 != 0;
             let collation = fields.next().map(str::to_owned);
             let Some(func) = registry.find_aggregate(name, arg_count) else {
                 return Ok(None);
@@ -27874,6 +27918,7 @@ impl VdbeEngine {
                 arg_reg,
                 arg_count,
                 distinct,
+                small_integers_only,
                 step_mode,
                 typed_step,
             });
@@ -27925,7 +27970,9 @@ impl VdbeEngine {
         let Some(table) = cold_state.hash_groups.get_mut(&op.p1) else {
             return Err(FrankenError::internal("HashAggStep before HashAggOpen"));
         };
-        let group = if table.rows_taken == table.next_check && !table.groups_repeat() {
+        let group = if (table.rows_taken == table.next_check && !table.groups_repeat())
+            || !table.sums_hide_order(&self.registers)
+        {
             None
         } else {
             let Some(keys) = self

@@ -14622,6 +14622,50 @@ fn admits_hash_grouping(agg: &AggColumn) -> bool {
             .is_none_or(|name| !name.contains('/') && !name.contains(','))
 }
 
+/// Whether two values `column` stores that compare equal are the same value,
+/// so that no result can show which of them was read: 1 and 1.0, or 'a' and
+/// 'A' under NOCASE, are equal and differ.
+fn stores_one_spelling(column: &ColumnInfo) -> bool {
+    column.generated_expr.is_none()
+        && matches!(column.affinity.to_ascii_uppercase(), 'B' | 'C' | 'D')
+        && column
+            .collation
+            .as_deref()
+            .is_none_or(|name| name.eq_ignore_ascii_case("BINARY"))
+}
+
+/// When the result of an aggregate that [`admits_hash_grouping`] shows the
+/// order its rows were stepped in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepOrderShows {
+    Never,
+    /// A sum rounds, or overflows, in an order: once an argument is not an
+    /// INTEGER or NULL, or the integers are large enough to overflow.
+    PastSmallIntegers,
+    Always,
+}
+
+/// See [`StepOrderShows`]. A min() or max() keeps the first of equal values,
+/// so it shows the order unless its column stores one spelling of each.
+fn step_order_shows(agg: &AggColumn, table: &TableSchema) -> StepOrderShows {
+    let column = agg.arg_col_index.and_then(|index| table.columns.get(index));
+    match agg.name.as_str() {
+        "COUNT" => StepOrderShows::Never,
+        "SUM" | "TOTAL" | "AVG"
+            if !column.is_some_and(|column| column.affinity.eq_ignore_ascii_case(&'E')) =>
+        {
+            StepOrderShows::PastSmallIntegers
+        }
+        "MIN" | "MAX"
+            if agg.collation.is_none()
+                && (agg.arg_is_rowid || column.is_some_and(stores_one_spelling)) =>
+        {
+            StepOrderShows::Never
+        }
+        _ => StepOrderShows::Always,
+    }
+}
+
 /// Build the P4 payload for an AggStep opcode, including collation if present.
 fn agg_func_p4(name: &str, collation: Option<&String>) -> P4 {
     if let Some(coll) = collation {
@@ -35579,15 +35623,7 @@ fn codegen_select_group_by_aggregate(
     // (bd-6hoc8): SQLite lets a row repeating its value keep the register as
     // the row before left it, which the engine's DISTINCT step cannot report.
     let key_spellings_may_differ = group_by_keys.iter().any(|key| match key {
-        GroupByKey::Column(column) => {
-            let column = &table.columns[*column];
-            column.generated_expr.is_some()
-                || !matches!(column.affinity.to_ascii_uppercase(), 'B' | 'C' | 'D')
-                || column
-                    .collation
-                    .as_deref()
-                    .is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
-        }
+        GroupByKey::Column(column) => !stores_one_spelling(&table.columns[*column]),
         GroupByKey::Expression(_) => true,
     });
     let mut minmax_aggregates = agg_columns
@@ -36135,8 +36171,12 @@ fn codegen_select_group_by_aggregate(
     // `HashAggOpen` checks again on the functions the program runs. No HAVING,
     // bare column, FILTER, DESC order or collated key; no min()/max() beside
     // a key whose spellings can differ (bd-36aed's tracking is the sorted
-    // plan's); and no sort-only key of a walk's order (bd-af27p), since the
-    // hash scan steps each group's rows in rowid order.
+    // plan's). The hash scan steps each group's rows in rowid order, so where
+    // sort-only keys give them a walk's order (bd-af27p), no result may show
+    // it: not a key's spelling, and not an aggregate. A sum shows it once it
+    // rounds or overflows, which only its values tell, so its table stops
+    // there.
+    let steps_out_of_order = !walk_sort_keys.is_empty();
     let hash_groups = !streams_groups
         && input_index.is_none()
         && having.is_none()
@@ -36144,7 +36184,11 @@ fn codegen_select_group_by_aggregate(
         && agg_columns.iter().all(admits_hash_grouping)
         && !key_spelling_tracked
         && !group_key_desc.contains(&true)
-        && walk_sort_keys.is_empty()
+        && (!steps_out_of_order
+            || (!key_spellings_may_differ
+                && agg_columns
+                    .iter()
+                    .all(|agg| step_order_shows(agg, table) != StepOrderShows::Always)))
         && group_by_keys.iter().all(|key| {
             match key {
                 GroupByKey::Column(column) => table.columns[*column].collation.as_deref(),
@@ -36181,11 +36225,13 @@ fn codegen_select_group_by_aggregate(
                     .collation
                     .as_ref()
                     .map_or_else(String::new, |name| format!("/{name}"));
+                let small_integers = steps_out_of_order
+                    && step_order_shows(agg, table) == StepOrderShows::PastSmallIntegers;
                 format!(
                     "{}/{}/{arg_reg}/{}{collation}",
                     agg.name,
                     agg.num_args,
-                    u8::from(agg.distinct)
+                    u8::from(agg.distinct) | (u8::from(small_integers) << 1)
                 )
             })
             .collect::<Vec<_>>()
@@ -36260,7 +36306,8 @@ fn codegen_select_group_by_aggregate(
     // Read group-key values + agg-arg columns into consecutive registers.
     // For column-based keys, use Opcode::Column; for expression-based keys,
     // evaluate the expression via emit_expr. A hash-grouped program's hash
-    // scan emits the same reads into the same registers.
+    // scan emits the same reads into the same registers, but for the sort-only
+    // keys, which only a sorter needs.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let sorter_base =
         hash_registers.map_or_else(|| b.alloc_regs(total_sorter_cols as i32), |regs| regs.0);
@@ -36272,7 +36319,7 @@ fn codegen_select_group_by_aggregate(
         register_base: None,
         secondaries: &[],
     };
-    let emit_row_values = |b: &mut ProgramBuilder, sorter_base: i32| {
+    let emit_row_values = |b: &mut ProgramBuilder, sorter_base: i32, for_sorter: bool| {
         let mut reg = sorter_base;
         for key in &group_by_keys {
             match key {
@@ -36311,6 +36358,7 @@ fn codegen_select_group_by_aggregate(
         // sorter that takes a walk's order has no index input).
         for &(key, _, _) in &walk_sort_keys {
             match key {
+                _ if !for_sorter => {}
                 GroupWalkSortKey::Column(col_idx) => {
                     emit_table_column_read(
                         b,
@@ -36409,7 +36457,7 @@ fn codegen_select_group_by_aggregate(
             }
         }
     };
-    emit_row_values(b, sorter_base);
+    emit_row_values(b, sorter_base, true);
 
     if streams_groups {
         // The row's values in `sorter_base` go straight to its group.
@@ -36651,7 +36699,7 @@ fn codegen_select_group_by_aggregate(
                 hash_skip_row,
             );
         }
-        emit_row_values(b, row_base);
+        emit_row_values(b, row_base, false);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         b.emit_op(
             Opcode::HashAggStep,
@@ -63564,6 +63612,138 @@ mod tests {
         );
         let (sorted, _) = run_hash_grouped(&stmt, &schema, seed(&drifting), Some(0), None);
         assert_eq!(hashed, sorted);
+    }
+
+    /// Where stock walks an index whose keys go past the GROUP BY's (bd-af27p),
+    /// the sorted plan steps a group's rows in that index's order and the hash
+    /// table in rowid order. The table takes the statement only while no result
+    /// shows the difference: counts, min() and max() of a column with one
+    /// spelling per value, and sums while their arguments are integers too
+    /// small to overflow. A REAL argument or large integers stop it, and
+    /// aggregates that always show the order never open it.
+    #[test]
+    fn test_hash_grouping_behind_a_walked_index_stops_where_its_order_would_show() {
+        let mut schema = hash_group_schema();
+        let table = &mut schema[0];
+        table.columns = vec![
+            ColumnInfo::basic("id", 'D', true),
+            ColumnInfo::basic("k", 'D', false),
+            ColumnInfo::basic("v", 'D', false),
+            ColumnInfo::basic("w", 'D', false),
+            ColumnInfo::basic("x", 'A', false),
+            ColumnInfo::basic("r", 'E', false),
+        ];
+        table.indexes = vec![IndexSchema {
+            name: "gkv".to_owned(),
+            root_page: 3,
+            columns: vec!["k".to_owned(), "v".to_owned()],
+            key_expressions: vec!["k".to_owned(), "v".to_owned()],
+            key_sort_directions: vec![],
+            where_clause: None,
+            is_unique: false,
+            key_collations: vec![],
+            conflict_action: None,
+        }];
+        // Ten groups; `v` falls as the rowid rises, so the walk reads a group
+        // backward.
+        let seed = |w: &dyn Fn(i64) -> SqliteValue| {
+            let mut db = MemDatabase::new();
+            db.create_table_at(2, 6);
+            let table = db.get_table_mut(2).expect("group table should exist");
+            for id in 1..=1_000_i64 {
+                table.insert_row(
+                    id,
+                    vec![
+                        SqliteValue::Integer(id),
+                        SqliteValue::Integer(id % 10),
+                        SqliteValue::Integer(-id),
+                        w(id),
+                        SqliteValue::Integer(id % 7),
+                        SqliteValue::Float(0.5),
+                    ],
+                );
+            }
+            db
+        };
+        let small = |id: i64| match id % 9 {
+            0 => SqliteValue::Null,
+            _ => SqliteValue::Integer(id % 50 - 25),
+        };
+        let hashed_sql = "SELECT k, count(*), sum(w), total(w), avg(w), min(w), max(w), \
+                          count(DISTINCT w), sum(DISTINCT w), sum(x + 1), min(id) \
+                          FROM g GROUP BY k";
+        let stmt = select_sql(hashed_sql);
+        let (hashed, counts) = run_hash_grouped(&stmt, &schema, seed(&small), None, None);
+        assert_eq!(counts, (1_000, 0), "integer sums keep hashing");
+        let (sorted, counts) = run_hash_grouped(&stmt, &schema, seed(&small), Some(0), None);
+        assert_eq!(counts, (0, 1));
+        assert_eq!(hashed, sorted);
+
+        // REALs from row 500 on, in group 0: in rowid order their sum leaves
+        // the REAL range at row 510, and in the walk's it never does.
+        let real_at_500 = |id: i64| match id {
+            500 | 510 => SqliteValue::Float(1e308),
+            520 => SqliteValue::Float(-1e308),
+            _ => SqliteValue::Null,
+        };
+        let sum = select_sql("SELECT k, count(*), sum(w) FROM g GROUP BY k");
+        let (stopped, counts) = run_hash_grouped(&sum, &schema, seed(&real_at_500), None, None);
+        assert_eq!(counts, (499, 1), "a REAL argument stops the table");
+        assert_eq!(
+            stopped[0],
+            format!(
+                "{:?}",
+                [
+                    SqliteValue::Integer(0),
+                    SqliteValue::Integer(100),
+                    SqliteValue::Float(1e308),
+                ]
+            )
+        );
+
+        // In rowid order group 0 overflows at row 20; the walk reads its rows
+        // backward and never does.
+        let large = |id: i64| match id {
+            10 => SqliteValue::Integer(1),
+            20 => SqliteValue::Integer(i64::MAX),
+            30 => SqliteValue::Integer(-5),
+            _ => SqliteValue::Null,
+        };
+        let (stopped, counts) = run_hash_grouped(&sum, &schema, seed(&large), None, None);
+        assert_eq!(counts, (19, 1), "integers that could overflow stop the table");
+        assert_eq!(
+            stopped[0],
+            format!(
+                "{:?}",
+                [
+                    SqliteValue::Integer(0),
+                    SqliteValue::Integer(100),
+                    SqliteValue::Integer(i64::MAX - 4),
+                ]
+            )
+        );
+
+        // These always show it, or may: equal values of `x` can differ in
+        // class, and a REAL column's sum rounds.
+        for sql in [
+            "SELECT k, max(x), sum(w) FROM g GROUP BY k",
+            "SELECT k, min(w + 0) FROM g GROUP BY k",
+            "SELECT k, sum(r) FROM g GROUP BY k",
+            "SELECT x, count(*) FROM g GROUP BY x, k, v",
+        ] {
+            let mut builder = ProgramBuilder::new();
+            codegen_select(
+                &mut builder,
+                &select_sql(sql),
+                &schema,
+                &CodegenContext::default(),
+            )
+            .expect("GROUP BY should codegen");
+            let program = builder.finish().expect("program should build");
+            let hashes = opcode_sequence(&program).contains(&Opcode::HashAggStep);
+            // No index groups `x`: nothing gives those rows a walk's order.
+            assert_eq!(hashes, sql.contains("GROUP BY x"), "{sql}");
+        }
     }
 
     /// An application aggregate under a built-in's name may fail or have

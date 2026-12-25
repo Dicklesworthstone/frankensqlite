@@ -942,6 +942,44 @@ fn hash_grouped_aggregates_match_sqlite_on_a_strict_file_database() {
             &mut failures,
         )
         .await;
+        // An index stock walks for GROUP BY k, whose keys go past k: a group's
+        // rows step in the walk's order (bd-af27p). Integer sums cannot show
+        // that and keep hashing; a REAL sum can and sorts.
+        let index = "CREATE INDEX hkd ON h(k, d)";
+        frank.execute(index).await.expect("frank index");
+        stock.execute_batch(index).expect("stock index");
+        for (query, hashes) in [
+            (
+                "SELECT k, count(*), sum(id), avg(id), min(t), max(big) FROM h GROUP BY k",
+                true,
+            ),
+            (HASH_GROUP_QUERIES[0], false),
+        ] {
+            let program = frank_rows(&frank, &format!("EXPLAIN {query}")).await;
+            assert_eq!(
+                program
+                    .iter()
+                    .any(|row| row.iter().any(|value| value.contains("HashAggStep"))),
+                hashes,
+                "hash grouping behind an index walk, {query}: {program:?}"
+            );
+            compare(
+                "[file] hash groups behind an index",
+                &frank,
+                &stock,
+                &[query],
+                &mut failures,
+            )
+            .await;
+        }
+        compare(
+            "[file] hash groups behind an index",
+            &frank,
+            &stock,
+            &HASH_GROUP_QUERIES,
+            &mut failures,
+        )
+        .await;
         frank.close().await.expect("close");
         assert!(
             failures.is_empty(),
