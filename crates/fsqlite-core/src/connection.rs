@@ -147388,6 +147388,15 @@ impl Connection {
             .joins
             .iter()
             .any(|j| matches!(j.join_type.kind, JoinKind::Right | JoinKind::Full));
+        // SQLite scans what LEFT or CROSS JOIN adds once per row on its left,
+        // so a query that such a scan refuses is no error without a row.
+        let scan_needs_left_row = |source: usize| {
+            source > 0
+                && matches!(
+                    from.joins[source - 1].join_type.kind,
+                    JoinKind::Left | JoinKind::Cross
+                )
+        };
         let on_match_terms = |source: usize| {
             let mut terms = Vec::new();
             for (added, join) in (1..).zip(&from.joins) {
@@ -147497,7 +147506,9 @@ impl Connection {
             #[cfg(feature = "ext-fts5")]
             {
                 let mut context = Fts5AuxContext::default();
-                for (src, plan) in table_sources.iter().zip(&live_vtab_scan_plans) {
+                for (i, (src, plan)) in
+                    table_sources.iter().zip(&live_vtab_scan_plans).enumerate()
+                {
                     let Some(plan) = plan.as_ref().filter(|plan| {
                         plan.idx_num == 1 && self.is_live_fts5_instance(&src.table_name)
                     }) else {
@@ -147540,12 +147551,18 @@ impl Connection {
                             .iter()
                             .find_map(|term| fts5_rank_directive_weights(term, &fts5_source_names))
                     });
-                    if let Some(aux_table) = lean_future(|| {
+                    let built = lean_future(|| {
                         self.build_fts5_aux_context_for_source(src, &queries, rank_weights)
                     })
-                    .await?
-                    {
-                        context.insert(src.table_name.clone(), aux_table);
+                    .await;
+                    match built {
+                        // The scan below refuses the query too.
+                        Err(FrankenError::FunctionError(_)) if scan_needs_left_row(i) => {}
+                        built => {
+                            if let Some(aux_table) = built? {
+                                context.insert(src.table_name.clone(), aux_table);
+                            }
+                        }
                     }
                 }
                 context
@@ -147622,6 +147639,8 @@ impl Connection {
         // `main.t` and `aux.t` alias each other.
         let mut scanned_cache: HashMap<String, Vec<Vec<SqliteValue>>> = HashMap::new();
         let mut table_rows: Vec<Vec<Vec<SqliteValue>>> = Vec::with_capacity(table_sources.len());
+        // What the scan of a source refused, until its join has a left row.
+        let mut refused_scans: HashMap<usize, FrankenError> = HashMap::new();
         #[cfg(feature = "ext-fts5")]
         let mut fts5_aux_context = fts5_aux_context;
         // GH#527: keep only the columns the statement can name.
@@ -147691,7 +147710,7 @@ impl Connection {
                     let later_alias = table_sources[i + 1..]
                         .iter()
                         .any(|later| later.scan_cache_key.eq(&src.scan_cache_key));
-                    let row_data = lean_future(|| {
+                    let scanned = lean_future(|| {
                         self.scan_live_vtab_rows(
                             src,
                             plan,
@@ -147703,7 +147722,14 @@ impl Connection {
                             &mut fts5_aux_context.missing,
                         )
                     })
-                    .await?;
+                    .await;
+                    let row_data = match scanned {
+                        Err(error @ FrankenError::FunctionError(_)) if scan_needs_left_row(i) => {
+                            refused_scans.insert(i, error);
+                            Vec::new()
+                        }
+                        scanned => scanned?,
+                    };
                     // A scan narrowed by its own terms holds only this alias's
                     // rows: `r a JOIN r b ... WHERE a.x0 = 5` reads all of `b`.
                     if plan.args.is_empty() && later_alias {
@@ -148080,6 +148106,11 @@ impl Connection {
                 // GH#386 / bd-ct8zm: join already applied by the streaming
                 // keyset lane or bypassed by LIMIT 0.
                 break;
+            }
+            if !combined.is_empty()
+                && let Some(error) = refused_scans.remove(&(join_idx + 1))
+            {
+                return Err(error);
             }
             let join_row_limit = if join_idx + 1 == from.joins.len()
                 && select.order_by.is_empty()

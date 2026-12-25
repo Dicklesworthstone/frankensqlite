@@ -112,6 +112,9 @@ const STATEMENTS: &[&str] = &[
     // A bad query that no row reaches is not reported.
     "SELECT bad.id, @T@.rowid FROM bad JOIN @T@ ON @T@ MATCH bad.term WHERE bad.id < 3 ORDER BY 1, 2",
     "SELECT none.id, a.rowid FROM none LEFT JOIN @T@ a ON @T@ MATCH '('",
+    "SELECT none.id, @T@.rank FROM none LEFT JOIN @T@ ON @T@ MATCH '('",
+    "SELECT none.id, @T@.rowid FROM none CROSS JOIN @T@ WHERE @T@ MATCH '('",
+    "SELECT q.id, @T@.rowid FROM q JOIN none ON none.id = q.id LEFT JOIN @T@ ON @T@ MATCH '('",
 ];
 
 /// Both engines must refuse these; the text is compared where it is not the
@@ -142,6 +145,10 @@ const REFUSED: &[(&str, Option<&str>)] = &[
     ("SELECT bad.id, @T@.rowid FROM bad JOIN @T@ ON @T@ MATCH bad.term ORDER BY 1", None),
     ("SELECT bad.id, a.rowid FROM bad LEFT JOIN @T@ a ON @T@ MATCH bad.term WHERE bad.id = 4", None),
     ("SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'hello AND'", None),
+    ("SELECT q.id, a.rowid FROM q LEFT JOIN @T@ a ON @T@ MATCH '('", None),
+    ("SELECT q.id, @T@.rank FROM q LEFT JOIN @T@ ON @T@ MATCH '('", None),
+    ("SELECT q.id, @T@.rowid FROM q CROSS JOIN @T@ WHERE @T@ MATCH '('", None),
+    ("SELECT none.id, @T@.rowid FROM none JOIN @T@ ON @T@ MATCH '('", None),
 ];
 
 /// Statements whose pattern is a parameter, with its values.
