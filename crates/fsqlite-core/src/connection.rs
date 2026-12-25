@@ -130294,6 +130294,10 @@ impl Connection {
     /// joined row, never by its column values (sorting by those reordered the
     /// left rows by BINARY value, which changed `min()` ties under NOCASE,
     /// `group_concat` order and the bare-column row).
+    ///
+    /// bd-jnord: when stock reads the right table first and seeks the left
+    /// one ([`Self::stock_reads_right_table_first`]), the rows are visited in
+    /// the right table's rowid order instead.
     fn reorder_grouped_join_rows_as_automatic_index(
         &self,
         select: &SelectStatement,
@@ -130453,6 +130457,28 @@ impl Connection {
             let is_base_table =
                 matches!(&join.table, TableOrSubquery::Table { .. }) && right_hidden_rowid;
 
+            // bd-jnord: stock scans the right table and finds each left row by
+            // its key, so the rows come in the right table's rowid order; ties,
+            // the left rows of one right row, keep their scan order, which is
+            // stock's index order for one key.
+            if from.joins.len() == 1
+                && is_base_table
+                && self.stock_reads_right_table_first(
+                    from,
+                    join,
+                    where_clause.as_deref(),
+                    group_by.iter().chain(select.order_by.iter().map(|term| &term.expr)),
+                    &visible_ctes,
+                    col_map,
+                    &referenced_indices,
+                    &(0..primary_width),
+                    &(right_start..right_start + visible_width),
+                )
+            {
+                order_keys = vec![JoinRowOrderKey::Columns(vec![right_start + visible_width])];
+                break;
+            }
+
             // Join-key column names for this join.
             let key_names: Vec<String> = if join.join_type.natural {
                 right_names
@@ -130575,6 +130601,245 @@ impl Connection {
         for (slot, source) in join_rows.iter_mut().zip(order) {
             std::mem::swap(slot, &mut taken[source]);
         }
+    }
+
+    /// bd-jnord: whether stock reads a two-table inner join's right table first,
+    /// in rowid order, and finds each left row through the left table's rowid
+    /// or an index that leads with the column the join compares.
+    ///
+    /// Stock's planner costs both loop orders. When an expression of right
+    /// columns equals the left table's INTEGER PRIMARY KEY, or the leading
+    /// column of one of its indexes, the left table is the cheaper inner loop:
+    /// `ord JOIN item ON item.ord = ord.id GROUP BY cust` scans item and seeks
+    /// ord, so `group_concat(qty)` sees item in rowid order (10,1), where the
+    /// automatic index on item of the written order gives 1,10. It does so
+    /// whether or not item has an index on `ord`, and for a comma join with
+    /// the equality in WHERE.
+    ///
+    /// False whenever the choice depends on more than that, and the caller
+    /// keeps the automatic-index order: another ON or WHERE term on a column
+    /// either table can seek by (stock may start from it), a right index that
+    /// covers the columns the statement reads or leads with a GROUP BY or
+    /// ORDER BY column (stock then reads the right table in that index's
+    /// order), a collation other than BINARY in the join term, ANALYZE
+    /// statistics, an index hint, and anything but two plain rowid tables.
+    #[allow(clippy::too_many_arguments)]
+    fn stock_reads_right_table_first<'e>(
+        &self,
+        from: &FromClause,
+        join: &JoinClause,
+        where_clause: Option<&Expr>,
+        group_and_order: impl Iterator<Item = &'e Expr>,
+        visible_ctes: &[fsqlite_ast::Cte],
+        col_map: &[(String, String, bool)],
+        referenced: &HashSet<usize>,
+        left_columns: &std::ops::Range<usize>,
+        right_columns: &std::ops::Range<usize>,
+    ) -> bool {
+        /// Which table a column of the statement belongs to (true: the left
+        /// one), and its name there.
+        fn column_side<'c>(
+            col_map: &'c [(String, String, bool)],
+            left_columns: &std::ops::Range<usize>,
+            right_columns: &std::ops::Range<usize>,
+            column: &ColumnRef,
+        ) -> Option<(bool, &'c str)> {
+            let index =
+                find_col_in_map(col_map, column.table.as_deref(), &column.column, None).ok()?;
+            let name = col_map.get(index)?.1.as_str();
+            if left_columns.contains(&index) {
+                Some((true, name))
+            } else if right_columns.contains(&index) {
+                Some((false, name))
+            } else {
+                None
+            }
+        }
+        fn column_of<'t>(table: &'t TableSchema, name: &str) -> Option<&'t ColumnInfo> {
+            table
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+        }
+
+        if join.join_type.kind != JoinKind::Inner
+            || join.join_type.natural
+            || matches!(join.constraint, Some(JoinConstraint::Using(_)))
+            || self.sqlite_stat1_root_page().is_some()
+        {
+            return false;
+        }
+        let (
+            TableOrSubquery::Table {
+                name: left_name,
+                index_hint: None,
+                time_travel: None,
+                ..
+            },
+            TableOrSubquery::Table {
+                name: right_name,
+                index_hint: None,
+                time_travel: None,
+                ..
+            },
+        ) = (&from.source, &join.table)
+        else {
+            return false;
+        };
+        let plain_rowid_table = |name: &QualifiedName| {
+            name.schema
+                .as_deref()
+                .is_none_or(is_builtin_schema)
+                && (name.schema.is_some()
+                    || !visible_ctes
+                        .iter()
+                        .any(|cte| cte.name.eq_ignore_ascii_case(&name.name)))
+                && !self.table_binding_has_live_vtab(name)
+                && self.join_table_supports_hidden_rowid_for_binding(name)
+        };
+        if !plain_rowid_table(left_name) || !plain_rowid_table(right_name) {
+            return false;
+        }
+        let (Some(left_table), Some(right_table)) = (
+            self.local_dml_target_table(&left_name.name, left_name.schema.as_deref()),
+            self.local_dml_target_table(&right_name.name, right_name.schema.as_deref()),
+        ) else {
+            return false;
+        };
+        let (left, right): (&TableSchema, &TableSchema) = (&left_table, &right_table);
+
+        let side_of = |column: &ColumnRef| column_side(col_map, left_columns, right_columns, column);
+        let is_rowid = |table: &TableSchema, name: &str| match column_of(table, name) {
+            Some(column) => column.is_ipk,
+            None => is_rowid_alias(name),
+        };
+        let binary = |collation: Option<&str>| {
+            collation.is_none_or(|collation| collation.eq_ignore_ascii_case("BINARY"))
+        };
+        let leads_an_index = |table: &TableSchema, name: &str| {
+            table.indexes.iter().any(|index| {
+                index.where_clause.is_none()
+                    && index
+                        .columns
+                        .first()
+                        .is_some_and(|first| first.eq_ignore_ascii_case(name))
+            })
+        };
+        // A column the table can be sought by.
+        let keyed = |table: &TableSchema, name: &str| {
+            is_rowid(table, name) || leads_an_index(table, name)
+        };
+        // A left column the join can seek by under BINARY comparison.
+        let left_key = |name: &str| {
+            is_rowid(left, name)
+                || (column_of(left, name)
+                    .is_some_and(|column| binary(column.collation.as_deref()))
+                    && left.indexes.iter().any(|index| {
+                        index.where_clause.is_none()
+                            && index
+                                .columns
+                                .first()
+                                .is_some_and(|first| first.eq_ignore_ascii_case(name))
+                            && binary(index.key_collations.first().and_then(Option::as_deref))
+                    }))
+        };
+        // `key = other`: key a bare seekable left column, other an expression of
+        // BINARY right columns other than the right table's rowid.
+        let seeks_left = |key: &Expr, other: &Expr| {
+            let Expr::Column(key_ref, _) = key else {
+                return false;
+            };
+            if !matches!(side_of(key_ref), Some((true, name)) if left_key(name)) {
+                return false;
+            }
+            let mut right_refs = 0usize;
+            let mut only_right = true;
+            for_each_column_ref_in_expr(other, &mut |column| match side_of(column) {
+                Some((false, name))
+                    if !is_rowid(right, name)
+                        && column_of(right, name)
+                            .is_some_and(|column| binary(column.collation.as_deref())) =>
+                {
+                    right_refs += 1;
+                }
+                _ => only_right = false,
+            });
+            only_right && right_refs > 0 && !expr_has_any_subquery(other)
+        };
+
+        let mut terms: Vec<&Expr> = Vec::new();
+        if let Some(JoinConstraint::On(on)) = &join.constraint {
+            flatten_and_terms(on, &mut terms);
+        }
+        if let Some(where_clause) = where_clause {
+            flatten_and_terms(where_clause, &mut terms);
+        }
+        let Some(join_term) = terms.iter().position(|term| match term {
+            Expr::BinaryOp {
+                left: lhs,
+                op: BinaryOp::Eq,
+                right: rhs,
+                ..
+            } => !expr_contains_explicit_collate(term) && (seeks_left(lhs, rhs) || seeks_left(rhs, lhs)),
+            _ => false,
+        }) else {
+            return false;
+        };
+        // No other term gives either table a key to start from.
+        for (position, term) in terms.iter().enumerate() {
+            if position == join_term {
+                continue;
+            }
+            if expr_has_any_subquery(term) {
+                return false;
+            }
+            let mut seekable = false;
+            for_each_column_ref_in_expr(term, &mut |column| match side_of(column) {
+                Some((true, name)) => seekable |= keyed(left, name),
+                Some((false, name)) => seekable |= keyed(right, name),
+                None => seekable = true,
+            });
+            if seekable {
+                return false;
+            }
+        }
+        // No right index the grouping or the ordering can read in its order.
+        for expr in group_and_order {
+            let mut leads = false;
+            for_each_column_ref_in_expr(expr, &mut |column| {
+                if let Some((false, name)) = side_of(column) {
+                    leads |= leads_an_index(right, name);
+                }
+            });
+            if leads {
+                return false;
+            }
+        }
+        // No right index covering what the statement reads of the right table:
+        // stock scans that index instead, in its order.
+        let mut read: Vec<&str> = referenced
+            .iter()
+            .filter(|index| right_columns.contains(*index))
+            .filter_map(|&index| col_map.get(index).map(|entry| entry.1.as_str()))
+            .collect();
+        for term in &terms {
+            for_each_column_ref_in_expr(term, &mut |column| {
+                if let Some((false, name)) = side_of(column) {
+                    read.push(name);
+                }
+            });
+        }
+        !right.indexes.iter().any(|index| {
+            index.where_clause.is_none()
+                && index.has_plain_column_key()
+                && read.iter().all(|name| {
+                    is_rowid(right, name)
+                        || index
+                            .columns
+                            .iter()
+                            .any(|column| column.eq_ignore_ascii_case(name))
+                })
+        })
     }
 
     /// Build a col_map with original table labels for a SELECT with JOINs.
