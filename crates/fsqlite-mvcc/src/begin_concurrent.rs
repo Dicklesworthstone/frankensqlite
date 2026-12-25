@@ -1168,14 +1168,17 @@ impl ConcurrentHandle {
         {
             return;
         }
-        match &key {
-            WitnessKey::Page(page) => {
-                self.explicit_page_reads.insert(*page);
-            }
-            WitnessKey::Cell { leaf_page, .. } => {
-                self.cell_read_leaves.insert(*leaf_page);
-            }
-            _ => {}
+        // The first explicit or cell read of a page changes whether its implicit
+        // read counts (`is_superseded_implicit_page_read`), so it changes the
+        // summaries even where `key` itself is a duplicate: a scan of a leaf
+        // whose rows were looked up before.
+        let is_first_of_its_kind = match &key {
+            WitnessKey::Page(page) => self.explicit_page_reads.insert(*page),
+            WitnessKey::Cell { leaf_page, .. } => self.cell_read_leaves.insert(*leaf_page),
+            _ => false,
+        };
+        if is_first_of_its_kind {
+            self.invalidate_witness_summaries();
         }
         if let Some(p) = witness_key_page(&key) {
             if self.read_set.insert(p) {
@@ -11565,6 +11568,85 @@ mod tests {
             0,
             "bd-umf4y: the peer's commit reuses the summaries its view cached"
         );
+    }
+
+    /// The summaries a transaction keeps are those of its witnesses, whenever
+    /// a peer's commit asked for them and whatever is recorded afterwards. An
+    /// explicit read of a page (a scan) is news even where the page itself has
+    /// been recorded: until then a cell read of the page stood for it.
+    #[test]
+    fn test_kept_summaries_are_those_of_the_witnesses() {
+        let (root, leaf) = (test_page(2), test_page(7));
+        let row = |tag| WitnessKey::Cell {
+            btree_root: root,
+            leaf_page: leaf,
+            tag,
+        };
+        let mut scanner = ConcurrentHandle::new(test_snapshot(10), test_token(9301));
+        scanner.record_read(leaf);
+        scanner.record_read_witness(row(5));
+        let other_row = summarize_witness_keys(&[row(6)]);
+        assert!(!HandleView::new(&mut scanner).may_have_read(&other_row));
+        scanner.record_read_witness(WitnessKey::Page(leaf));
+        assert!(
+            HandleView::new(&mut scanner).may_have_read(&other_row),
+            "a scan of the leaf has read its other rows"
+        );
+
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state % u64::from(bound)).expect("below a u32 bound")
+        };
+        let mut covered_pages = 0;
+        for case in 0..400 {
+            let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(9302));
+            for step in 0..24 {
+                let page = test_page(1 + below(4));
+                let cell = WitnessKey::Cell {
+                    btree_root: test_page(1 + below(2)),
+                    leaf_page: page,
+                    tag: u64::from(below(3)),
+                };
+                match below(9) {
+                    0 | 1 => handle.record_read(page),
+                    2 => handle.record_read_witness(WitnessKey::Page(page)),
+                    3 | 4 => handle.record_read_witness(cell),
+                    5 => handle.record_write_witness(WitnessKey::Page(page)),
+                    6 => handle.record_write_witness(cell),
+                    7 => handle.refine_leaf_table_write_witnesses([(
+                        page,
+                        test_page(1 + below(2)),
+                        [u64::from(below(3))].as_slice(),
+                    )]),
+                    // A peer's commit asks for the summaries.
+                    _ => drop(HandleView::new(&mut handle)),
+                }
+                let read_keys = handle.read_witness_keys();
+                covered_pages += usize::from(
+                    handle
+                        .read_set()
+                        .iter()
+                        .any(|&page| !read_keys.contains(&WitnessKey::Page(page))),
+                );
+                // Look at what is kept: asking for it could build it anew.
+                if let Some(kept) = &handle.witness_summaries_cache {
+                    assert_eq!(
+                        *kept.read,
+                        summarize_witness_keys(&read_keys),
+                        "case {case}, step {step}: the reads"
+                    );
+                    assert_eq!(
+                        *kept.write,
+                        summarize_witness_keys(&handle.write_witness_keys()),
+                        "case {case}, step {step}: the writes"
+                    );
+                }
+            }
+        }
+        assert!(covered_pages > 400, "{covered_pages}");
     }
 
     /// bd-emim5 (b) step 1 keeper: a private end-of-file page belongs to one

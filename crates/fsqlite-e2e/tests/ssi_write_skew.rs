@@ -771,6 +771,141 @@ fn overlapping_write_skew_is_refused_for_every_read_shape() {
     });
 }
 
+/// Whether both transactions of one schedule committed. `scanner` changes
+/// `seen` by `own_write`, reads a row of `t` by `point` and then more rows of
+/// the same leaf by `scan`; `updater` changes another row of `t` and, with
+/// `cycle`, has read `seen` before. Between the point read and the scan a third
+/// connection commits `looks` times: its conflict check looks at what the other
+/// two have read so far.
+async fn scan_after_a_look(
+    (own_write, point, scan): (&str, &str, &str),
+    looks: usize,
+    scanner_first: bool,
+    cycle: bool,
+) -> bool {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("look.db");
+    let path = path.to_str().expect("utf-8 path");
+    let third = fsqlite::Connection::open(path).await.expect("open third");
+    for sql in [
+        "PRAGMA journal_mode = WAL",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+        "CREATE INDEX tk ON t (k)",
+        "CREATE TABLE seen (id INTEGER PRIMARY KEY, n INTEGER, pad BLOB)",
+        "CREATE TABLE other (n INTEGER)",
+        "INSERT INTO t VALUES (1, 1, 10), (5, 5, 10), (7, 7, 10), (9, 9, 10)",
+        "INSERT INTO seen VALUES (1, 0, NULL)",
+    ] {
+        third.execute(sql).await.expect("seed");
+    }
+    let scanner = fsqlite::Connection::open(path).await.expect("open scanner");
+    let updater = fsqlite::Connection::open(path).await.expect("open updater");
+    for conn in [&scanner, &updater] {
+        conn.execute("BEGIN CONCURRENT").await.expect("begin");
+    }
+    if cycle {
+        skew_read(&updater, "SELECT n FROM seen WHERE id = 1", false).await;
+    }
+    scanner
+        .execute(own_write)
+        .await
+        .expect("change what the updater read");
+    skew_read(&scanner, point, false).await;
+    for look in 0..looks {
+        third
+            .execute(&format!("INSERT INTO other VALUES ({look})"))
+            .await
+            .expect("the third connection's commit");
+    }
+    let saw = skew_read(&scanner, scan, false).await;
+    updater
+        .execute("UPDATE t SET v = v + 100 WHERE id = 7")
+        .await
+        .expect("change what the scanner read");
+    let mut committers = [&scanner, &updater];
+    if !scanner_first {
+        committers.reverse();
+    }
+    let mut committed = 0;
+    for conn in committers {
+        match conn.execute("COMMIT").await {
+            Ok(_) => committed += 1,
+            Err(error) => {
+                assert!(error.is_transient(), "refused for another reason: {error}");
+                let _ = conn.execute("ROLLBACK").await;
+            }
+        }
+    }
+    if committed == 2 {
+        assert_ne!(
+            skew_read(&third, scan, false).await,
+            saw,
+            "the update must alter what the scan read"
+        );
+    }
+    scanner.close().await.expect("close scanner");
+    updater.close().await.expect("close updater");
+    third.close().await.expect("close third");
+    committed == 2
+}
+
+/// A scan counts in full, whatever its transaction read of the same leaf
+/// before and whoever's commit looked at those reads in between: that look is
+/// kept until the transaction reads something else.
+#[test]
+fn a_scan_after_a_peers_look_at_the_point_reads_still_conflicts() {
+    const OWN_WRITES: &[&str] = &[
+        // COMMIT narrows this to the changed row, which by itself drops a
+        // summary made before the scan.
+        "UPDATE seen SET n = n + 1 WHERE id = 1",
+        // This takes overflow pages, so COMMIT narrows nothing and judges the
+        // transaction by the summary it finds.
+        "UPDATE seen SET n = n + 1, pad = zeroblob(9000) WHERE id = 1",
+    ];
+    const POINT_READS: &[&str] = &[
+        "SELECT v FROM t WHERE id = 5",
+        "SELECT v FROM t WHERE id IN (1, 5)",
+        "SELECT v FROM t WHERE id = 6",
+    ];
+    const SCANS: &[&str] = &[
+        "SELECT sum(v) FROM t",
+        "SELECT id, v FROM t",
+        "SELECT v FROM t WHERE id > 1",
+        "SELECT v FROM t WHERE id BETWEEN 2 AND 8 ORDER BY id DESC",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let (mut committed_skews, mut refused_controls) = (Vec::new(), Vec::new());
+        let schedules = OWN_WRITES.iter().flat_map(|&own_write| {
+            POINT_READS
+                .iter()
+                .flat_map(move |&point| SCANS.iter().map(move |&scan| (own_write, point, scan)))
+        });
+        for sql in schedules {
+            for looks in 0..3 {
+                for scanner_first in [true, false] {
+                    let case = format!("{sql:?} looks={looks} scanner_first={scanner_first}");
+                    if scan_after_a_look(sql, looks, scanner_first, true).await {
+                        committed_skews.push(case.clone());
+                    }
+                    if !scan_after_a_look(sql, looks, scanner_first, false).await {
+                        refused_controls.push(case);
+                    }
+                }
+            }
+        }
+        assert!(
+            committed_skews.is_empty(),
+            "both transactions of a write skew committed:\n{}",
+            committed_skews.join("\n")
+        );
+        assert!(
+            refused_controls.is_empty(),
+            "refused without a cycle, so the refusals above prove nothing:\n{}",
+            refused_controls.join("\n")
+        );
+    });
+}
+
 // ─── No Cycle, No Refusal: Different Rows of One Table ──────────────────
 
 /// `(name, the first transaction, its peer)` over rows 10, 20, ... 4000 of a
