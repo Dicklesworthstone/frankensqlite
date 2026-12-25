@@ -87,7 +87,82 @@ CREATE TABLE p(k TEXT, v INTEGER);\
 INSERT INTO p VALUES ('a', 1), ('a', 2), ('b', 3);\
 CREATE TABLE m(id INTEGER PRIMARY KEY, s TEXT, n INTEGER);\
 INSERT INTO m VALUES (1, 'x', 2), (2, 'y', 3), (3, 'z', 1), (4, 'w', NULL);\
-CREATE VIEW vw AS SELECT (SELECT sum(n)) AS x FROM g;";
+CREATE VIEW vw AS SELECT (SELECT sum(n)) AS x FROM g;\
+CREATE TABLE o(id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER, s TEXT COLLATE NOCASE);\
+INSERT INTO o VALUES (1, 1, 1, 'a'), (2, 1, 4, 'B'), (3, 2, 9, 'b'), (4, 2, 2, 'C'),\
+ (5, 1, NULL, 'A');\
+CREATE TABLE d(x INTEGER, y INTEGER, t TEXT);\
+INSERT INTO d VALUES (1, 1, 'one'), (2, 1, 'two'), (3, 2, 'three'), (4, 2, 'four'),\
+ (5, 1, 'five'), (5, 2, 'other');\
+CREATE VIEW ov AS SELECT * FROM o;";
+
+/// bd-lgrcp: aggregates over a subquery that reads two columns of the
+/// aggregated row (`@x` and `@t`: `d.x` and `d.t` for the row's id and grp),
+/// inside a larger expression, HAVING or ORDER BY. The grouped evaluator
+/// inlined the subquery with the group's first row before it aggregated, so
+/// every row counted as the first: `coalesce(sum(@x), 0)` was 5, not 15.
+const OVER_SUBQUERIES: &[&str] = &[
+    "SELECT coalesce(sum(@x), 0) FROM o",
+    "SELECT grp, coalesce(sum(@x), 0) FROM o GROUP BY grp ORDER BY grp",
+    "SELECT ifnull(max(@x), 0), ifnull(min(@x), 0), 1 + count(@x) FROM o",
+    "SELECT grp, total(@x) + 0, avg(@x) * 2 FROM o GROUP BY grp ORDER BY grp",
+    "SELECT sum(@x) - sum(n), -sum(@x), sum(@x) BETWEEN 14 AND 16 FROM o",
+    "SELECT CASE WHEN count(@x) > 1 THEN 'many' ELSE 'one' END FROM o WHERE id > 1",
+    "SELECT group_concat(@t) || '!', group_concat(@t, '-') || '!' FROM o",
+    "SELECT group_concat(@t ORDER BY id DESC) || '!', upper(group_concat(s ORDER BY @t)) FROM o",
+    "SELECT group_concat(s, @t) || '!' FROM o",
+    "SELECT coalesce(sum(DISTINCT @x % 2), 0), 0 + count(DISTINCT @x % 3) FROM o",
+    "SELECT coalesce(sum(n) FILTER (WHERE @x > 2), 0) FROM o",
+    "SELECT coalesce(sum(@x) FILTER (WHERE @x > 2), 0), 0 + count(*) FILTER (WHERE @x > 2) FROM o",
+    "SELECT 0 + sum(EXISTS (SELECT 1 FROM d WHERE x = o.id AND y = o.grp AND x > 2)) FROM o",
+    "SELECT 0 + sum(n IN (SELECT x FROM d WHERE x = o.n AND y = o.grp)) FROM o",
+    // A term keeps the collation of the column beside its subquery.
+    "SELECT 0 + sum((SELECT 'B' FROM d WHERE x = o.id AND y = o.grp) = s) FROM o",
+    "SELECT max(coalesce(@t, '') || s) || '!', max(s COLLATE BINARY) || '!' FROM o",
+    // Short-circuiting operands, and a CASE that does not reach its subquery.
+    "SELECT coalesce(sum(id > 3 AND @x > 4), 0), coalesce(sum(id > 3 OR @x > 1), 0) FROM o",
+    "SELECT coalesce(sum(CASE WHEN id > 3 THEN @x ELSE -1 END), 0) FROM o",
+    // HAVING and ORDER BY.
+    "SELECT grp FROM o GROUP BY grp HAVING sum(@x) > 7 ORDER BY grp",
+    "SELECT grp FROM o GROUP BY grp HAVING coalesce(max(@x), 0) = 4",
+    "SELECT grp, coalesce(sum(@x), 0) AS t FROM o GROUP BY grp HAVING t > 7",
+    "SELECT grp FROM o GROUP BY grp HAVING sum(@x) > (SELECT max(x) FROM d WHERE y = o.grp) \
+     ORDER BY grp",
+    "SELECT grp FROM o GROUP BY grp ORDER BY sum(@x) DESC",
+    "SELECT grp FROM o GROUP BY grp ORDER BY coalesce(count(@x), 0) DESC, grp LIMIT 1",
+    // The rest of the expression reads the group's representative row, which
+    // a min() / max() picks.
+    "SELECT max(n) + 0, s, coalesce(sum(@x), 0) FROM o",
+    "SELECT max(@x) || s, @t FROM o",
+    "SELECT coalesce(sum(@x), 0) + @x FROM o",
+    "SELECT coalesce(sum(@x), 0) + (SELECT max(o.id)) FROM o",
+    // JSON aggregates, wrapped or not. A subquery's value is text; json()
+    // around it makes it JSON.
+    "SELECT json_group_array(@t) FROM o",
+    "SELECT json_group_array(json('[' || @x || ']')) FROM o",
+    "SELECT json_array(json_group_array(@t)), json_array(json_group_array(DISTINCT @x % 2)) FROM o",
+    "SELECT json_group_object(id, @t), json_object('v', json_group_object(id, json(@x))) FROM o",
+    "SELECT json_group_array(@t ORDER BY @x DESC) FILTER (WHERE @x <> 2) FROM o",
+    // No row, and no group.
+    "SELECT coalesce(sum(@x), 0), json_group_array(@t) FROM o WHERE 0",
+    "SELECT coalesce(sum(@x), 0) FROM o WHERE 0 GROUP BY grp",
+    // Joins, views, derived tables, CTEs, compounds and window queries.
+    "SELECT coalesce(sum(@x), 0) FROM o JOIN g ON g.id = o.id",
+    "SELECT p.k, coalesce(sum(@x), 0), json_group_array(@t) FROM o JOIN p ON p.v = o.id \
+     GROUP BY p.k ORDER BY p.k",
+    "SELECT o.grp FROM o LEFT JOIN g ON g.id = o.id GROUP BY o.grp HAVING sum(@x) > 7 \
+     ORDER BY coalesce(sum(@x), 0) DESC",
+    "SELECT coalesce(sum(@x), 0) FROM ov AS o",
+    "SELECT coalesce(sum(@x), 0) FROM (SELECT * FROM o) AS o",
+    "WITH q AS (SELECT * FROM o) SELECT coalesce(sum(@x), 0) FROM q AS o",
+    "SELECT coalesce(sum(value + (SELECT x FROM d WHERE x = e.value AND y = e.key + 1)), 0) \
+     FROM json_each('[1,4]') AS e",
+    "SELECT coalesce(sum(@x), 0) FROM o UNION ALL SELECT coalesce(max(@x), 0) FROM o",
+    "SELECT DISTINCT coalesce(sum(@x), 0) > 0 FROM o GROUP BY grp",
+    "SELECT grp, coalesce(sum(@x), 0), row_number() OVER (ORDER BY grp) FROM o GROUP BY grp",
+    "SELECT (SELECT coalesce(sum(@x), 0)) FROM o",
+    "SELECT v, (SELECT coalesce(sum(@x), 0) FROM o WHERE o.id > p.v) FROM p ORDER BY v",
+];
 
 const STATEMENTS: &[&str] = &[
     // The bead's six shapes.
@@ -215,7 +290,38 @@ fn same_outcome(frank: &Rows, stock: &Rows) -> bool {
     }
 }
 
-async fn compare(file_backed: bool) -> (Vec<String>, usize) {
+/// Every statement of the owner-aggregate lists, with its parameters.
+fn owner_cases() -> Vec<(String, &'static [i64])> {
+    STATEMENTS
+        .iter()
+        .map(|sql| ((*sql).to_owned(), &[][..]))
+        .chain(
+            STATEMENTS_WITH_PARAMS
+                .iter()
+                .map(|(sql, params)| ((*sql).to_owned(), *params)),
+        )
+        .collect()
+}
+
+/// [`OVER_SUBQUERIES`] with `@x` and `@t` written out, and one statement with
+/// a parameter inside the subquery.
+fn over_subquery_cases() -> Vec<(String, &'static [i64])> {
+    let expand = |sql: &str| {
+        sql.replace("@x", "(SELECT x FROM d WHERE x = o.id AND y = o.grp)")
+            .replace("@t", "(SELECT t FROM d WHERE x = o.id AND y = o.grp)")
+    };
+    OVER_SUBQUERIES
+        .iter()
+        .map(|sql| (expand(sql), &[][..]))
+        .chain([(
+            "SELECT coalesce(sum((SELECT x * ?1 FROM d WHERE x = o.id AND y = o.grp)), 0) FROM o"
+                .to_owned(),
+            &[3][..],
+        )])
+        .collect()
+}
+
+async fn compare(file_backed: bool, cases: &[(String, &[i64])]) -> (Vec<String>, usize) {
     let dir = tempfile::tempdir().unwrap();
     let (f, r) = if file_backed {
         (
@@ -235,11 +341,8 @@ async fn compare(file_backed: bool) -> (Vec<String>, usize) {
     let label = if file_backed { "file" } else { "memory" };
     let mut diffs = Vec::new();
     let mut statements = 0usize;
-    let cases = STATEMENTS
-        .iter()
-        .map(|sql| (*sql, &[][..]))
-        .chain(STATEMENTS_WITH_PARAMS.iter().copied());
     for (sql, params) in cases {
+        let (sql, params) = (sql.as_str(), *params);
         let values: Vec<SqliteValue> = params.iter().copied().map(SqliteValue::Integer).collect();
         statements += 1;
         let rr = rq(&r, sql, params);
@@ -371,8 +474,9 @@ fn outer_column_aggregates_in_dml_subqueries_match_stock() {
 #[test]
 fn outer_column_aggregates_in_subqueries_match_stock() {
     asupersync::test_utils::run_test(|| async {
-        let (mut diffs, mut statements) = compare(false).await;
-        let (file_diffs, file_statements) = compare(true).await;
+        let cases = owner_cases();
+        let (mut diffs, mut statements) = compare(false, &cases).await;
+        let (file_diffs, file_statements) = compare(true, &cases).await;
         diffs.extend(file_diffs);
         statements += file_statements;
         assert!(
@@ -381,5 +485,45 @@ fn outer_column_aggregates_in_subqueries_match_stock() {
             diffs.len(),
             diffs.join("\n")
         );
+    });
+}
+
+/// bd-lgrcp. Every statement must run on stock, so that no case passes because
+/// both sides refuse it, and the bead's two statements are pinned to 6.
+#[test]
+fn aggregates_over_correlated_subqueries_read_each_row() {
+    let stock = rusqlite::Connection::open_in_memory().unwrap();
+    stock.execute_batch(SCHEMA).unwrap();
+    let cases = over_subquery_cases();
+    for (sql, params) in &cases {
+        let rows = rq(&stock, sql, params);
+        assert!(rows.is_ok(), "stock refuses `{sql}`: {rows:?}");
+    }
+    asupersync::test_utils::run_test(|| async {
+        let (mut diffs, statements) = compare(false, &cases).await;
+        diffs.extend(compare(true, &cases).await.0);
+        assert!(
+            diffs.is_empty(),
+            "{} divergence(s) over 2 x {statements} statement(s) from rusqlite:\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+
+        let f = Connection::open(":memory:").await.unwrap();
+        f.execute_batch(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY, g, name);\
+             INSERT INTO p VALUES (1,1,'a'),(2,1,'bb'),(3,1,'ccc');\
+             CREATE TABLE c(id INTEGER PRIMARY KEY, g, pid);\
+             INSERT INTO c VALUES (1,1,1),(2,1,2),(3,1,3);",
+        )
+        .await
+        .unwrap();
+        let sum = "SELECT COALESCE(SUM((SELECT length(p.name) FROM p \
+                   WHERE p.id=c.pid AND p.g=c.g)),0) FROM c";
+        for sql in [sum.to_owned(), format!("{sum} GROUP BY g")] {
+            let rows = f.query(&sql).await.unwrap();
+            assert_eq!(tag_rows(&rows), [["int:6"]], "{sql}");
+        }
+        f.close().await.unwrap();
     });
 }
