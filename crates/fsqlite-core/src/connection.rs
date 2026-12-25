@@ -194864,17 +194864,9 @@ fn evaluate_single_row_window_lifecycle(
         }
         function.value(&state)
     })();
-    let finalize_result = function.finalize(state);
-    match evaluation {
-        Ok(value) => {
-            finalize_result?;
-            Ok(value)
-        }
-        Err(error) => {
-            let _ = finalize_result;
-            Err(error)
-        }
-    }
+    // SQLite drops the accumulator here, and an error of its xFinal with it.
+    let _ = function.finalize(state);
+    evaluation
 }
 
 /// Evaluate one window function over one non-empty partition with SQLite's
@@ -195223,19 +195215,10 @@ fn evaluate_window_partition_lifecycle(
     })();
 
     // Finalization is part of the observable application lifecycle even when
-    // a preceding callback failed.  Preserve the first execution error, but
-    // propagate a lone finalize failure.
-    let finalize_result = function.finalize(state);
-    match evaluation {
-        Ok(values) => {
-            finalize_result?;
-            Ok(values)
-        }
-        Err(error) => {
-            let _ = finalize_result;
-            Err(error)
-        }
-    }
+    // a preceding callback failed. The values come from `value`, so SQLite
+    // only drops the accumulator here, and an error of its xFinal with it.
+    let _ = function.finalize(state);
+    evaluation
 }
 
 /// How a builtin window function whose value depends on its frame evaluates

@@ -6875,6 +6875,66 @@ mod tests {
                     .unwrap();
                 assert_eq!(rows, expected, "{sql}");
             }
+
+            // The rows of a frame without EXCLUDE come from xValue, so an
+            // error of xFinal has nowhere to go. An EXCLUDE frame and an
+            // aggregate call take their values from xFinal.
+            struct FailsAtTheEnd;
+
+            impl Aggregate<i64, i64> for FailsAtTheEnd {
+                fn init(&self, _: &mut Context<'_>) -> $m::Result<i64> {
+                    Ok(0)
+                }
+
+                fn step(&self, ctx: &mut Context<'_>, sum: &mut i64) -> $m::Result<()> {
+                    *sum += ctx.get::<i64>(0)?;
+                    Ok(())
+                }
+
+                fn finalize(&self, _: &mut Context<'_>, _: Option<i64>) -> $m::Result<i64> {
+                    Err($m::Error::UserFunctionError("no last value".into()))
+                }
+            }
+
+            impl WindowAggregate<i64, i64> for FailsAtTheEnd {
+                fn value(&self, sum: Option<&mut i64>) -> $m::Result<i64> {
+                    Ok(sum.map_or(0, |sum| *sum))
+                }
+
+                fn inverse(&self, ctx: &mut Context<'_>, sum: &mut i64) -> $m::Result<()> {
+                    *sum -= ctx.get::<i64>(0)?;
+                    Ok(())
+                }
+            }
+
+            conn.create_window_function("ending", 1, FunctionFlags::SQLITE_UTF8, FailsAtTheEnd)
+                .unwrap();
+            for (sql, expected) in [
+                (
+                    "SELECT ending(x) OVER (ORDER BY x ROWS 1 PRECEDING) FROM points",
+                    Some(vec![1, 3, 6, 12]),
+                ),
+                (
+                    "SELECT ending(x) OVER (PARTITION BY g) FROM points",
+                    Some(vec![7, 7, 7, 8]),
+                ),
+                ("SELECT ending(8) OVER ()", Some(vec![8])),
+                (
+                    "SELECT ending(x) OVER (ORDER BY x ROWS 1 PRECEDING EXCLUDE CURRENT ROW) FROM points",
+                    None,
+                ),
+                ("SELECT ending(x) FROM points", None),
+            ] {
+                let rows = conn.prepare(sql).and_then(|mut statement| {
+                    statement
+                        .query_map([], |r| r.get::<_, i64>(0))?
+                        .collect::<$m::Result<Vec<_>>>()
+                });
+                match expected {
+                    Some(expected) => assert_eq!(rows.unwrap(), expected, "{sql}"),
+                    None => assert_eq!(rows.unwrap_err().to_string(), "no last value", "{sql}"),
+                }
+            }
         }};
     }
 
