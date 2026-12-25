@@ -1,6 +1,7 @@
 //! Regression for cass GH #368 defect 3: a database whose FTS5 `%_data` shadow
-//! structure record is corrupt cannot be opened even to repair it, because the
-//! schema reload eagerly reads + validates that record on every open. The
+//! structure record is corrupt could not be opened even to repair it, because
+//! the schema reload read + validated that record on every open. Ordinary opens
+//! now leave the record of a contentless table to the first query. The
 //! `open_existing_schema_only_deferred_fts5` family keeps the bare (empty) FTS5
 //! vtab and skips the `%_data` read, so a repair path can drop+recreate the
 //! corrupt shadow.
@@ -21,7 +22,7 @@ fn deferred_fts5_open_survives_corrupt_shadow_structure() {
         let path = tmp.path().to_str().unwrap().to_owned();
 
         // Build a valid FTS5 table with data, then corrupt its structure record so
-        // any decode at open fails.
+        // any decode fails.
         {
             let conn = Connection::open(&path).await.unwrap();
             conn.execute("PRAGMA journal_mode = WAL;").await.unwrap();
@@ -51,20 +52,23 @@ fn deferred_fts5_open_survives_corrupt_shadow_structure() {
             .expect("overwrite fts5 structure record");
         }
 
-        // A normal existing-schema open must FAIL: the reload reads + decodes the
-        // now-corrupt structure record before any query touches the table.
-        let normal = Connection::open_existing_schema_only(&path).await;
-        assert!(
-            normal.is_err(),
-            "normal existing-schema open must fail on a corrupt FTS5 structure record"
-        );
-        let message = format!("{:#}", normal.err().unwrap());
-        assert!(
-            message.contains("%_data")
-                || message.to_ascii_lowercase().contains("fts5")
-                || message.contains("segment"),
-            "expected an FTS5 %_data corruption error, got: {message}"
-        );
+        // A normal existing-schema open binds the table without reading it, as
+        // stock does (1e4db3c69). The first query to read the corrupt record
+        // reports it: no rows would be a wrong answer.
+        {
+            let normal = Connection::open_existing_schema_only(&path)
+                .await
+                .expect("an open reads no FTS5 structure record");
+            let error = normal
+                .query("SELECT rowid FROM idx WHERE idx MATCH 'hello'")
+                .await
+                .expect_err("a MATCH must not answer from a corrupt FTS5 structure record");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("%_data"),
+                "expected an FTS5 %_data corruption error, got: {message}"
+            );
+        }
 
         // The deferred-hydration repair open must SUCCEED: it keeps the bare FTS5
         // vtab and never reads %_data (#368 defect 3), so a repair path can now
