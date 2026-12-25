@@ -41842,6 +41842,12 @@ impl Connection {
                 continue;
             }
             structure_result?;
+            // An aggregate or window call where none may stand: the direct
+            // path refuses it after the same checks, and the bytecode compiled
+            // below would answer it.
+            if let Statement::Select(select) = statement_snapshot.as_ref() {
+                self.validate_select_aggregate_window_misuse(select)?;
+            }
             // bd-w78tx: preparing a DML statement compiles its triggers in
             // stock, which refuses one that names a missing relation.
             self.validate_dml_trigger_relations(statement_snapshot.as_ref())?;
@@ -44964,14 +44970,6 @@ impl Connection {
         if statements.len() == 1
             && self.ad_hoc_query_supports_prepared_reuse(statements[0].as_ref())
         {
-            // The prepared/VDBE fast lane skips the interpreted-path prepare-time
-            // misuse checks, so an aggregate/window misuse (e.g. `SELECT max(x)
-            // FROM t WHERE max(x)>0`) would run without the "misuse of aggregate:
-            // max()" error that stock and frank's query()/execute() paths raise.
-            // Mirror execute()'s fix so query_with_params matches. bd-w39k0.
-            if let Statement::Select(select) = statements[0].as_ref() {
-                self.validate_select_aggregate_window_misuse(select)?;
-            }
             let prepared = self.prepare_after_background_status(sql).await?;
             return prepared
                 .with_same_connection_schema_reprepare(async |stmt| {
@@ -45029,13 +45027,6 @@ impl Connection {
         if statements.len() == 1
             && self.ad_hoc_query_supports_prepared_reuse(statements[0].as_ref())
         {
-            // The prepared/VDBE fast lane skips the interpreted-path aggregate/
-            // window misuse check; mirror query_with_params/execute() so this
-            // entry point also rejects e.g. `SELECT max(x) FROM t WHERE max(x)>0`
-            // instead of silently accepting it. bd-w39k0.
-            if let Statement::Select(select) = statements[0].as_ref() {
-                self.validate_select_aggregate_window_misuse(select)?;
-            }
             let prepared = self.prepare_after_background_status(sql).await?;
             // As in `PreparedStatement::query_with_params_for_each`: re-prepare
             // only while no row has reached `f` (bd-bzd19 L12).
@@ -45104,13 +45095,6 @@ impl Connection {
         if statements.len() == 1
             && self.ad_hoc_query_supports_prepared_reuse(statements[0].as_ref())
         {
-            // The prepared/VDBE fast lane skips the interpreted-path aggregate/
-            // window misuse check; mirror query_with_params/execute() so this
-            // entry point also rejects e.g. `SELECT max(x) FROM t WHERE max(x)>0`
-            // instead of silently accepting it. bd-w39k0.
-            if let Statement::Select(select) = statements[0].as_ref() {
-                self.validate_select_aggregate_window_misuse(select)?;
-            }
             let prepared = self.prepare_after_background_status(sql).await?;
             return prepared
                 .with_same_connection_schema_reprepare(async |stmt| {
@@ -45169,13 +45153,6 @@ impl Connection {
         if statements.len() == 1
             && self.ad_hoc_query_supports_prepared_reuse(statements[0].as_ref())
         {
-            // The prepared/VDBE fast lane skips the interpreted-path aggregate/
-            // window misuse check; mirror query_with_params/execute() so this
-            // entry point also rejects e.g. `SELECT max(x) FROM t WHERE max(x)>0`
-            // instead of silently accepting it. bd-w39k0.
-            if let Statement::Select(select) = statements[0].as_ref() {
-                self.validate_select_aggregate_window_misuse(select)?;
-            }
             let prepared = self.prepare_after_background_status(sql).await?;
             return prepared
                 .with_same_connection_schema_reprepare(async |stmt| {
@@ -45543,15 +45520,6 @@ impl Connection {
         if statements.len() == 1
             && self.ad_hoc_execute_supports_prepared_reuse(statements[0].as_ref())?
         {
-            // The prepared/VDBE fast lane skips the interpreted-path prepare-time
-            // semantic checks that execute_statement_dispatch_impl performs, so an
-            // aggregate/window misuse (e.g. `SELECT max(x) FROM t WHERE max(x)>0`)
-            // ran without the "misuse of aggregate: max()" prepare error that stock
-            // and frank's `query()` path raise. Run the SELECT misuse validation
-            // here so `execute()` matches. bd-prepare-time-validation-bypass.
-            if let Statement::Select(select) = statements[0].as_ref() {
-                self.validate_select_aggregate_window_misuse(select)?;
-            }
             let prepared = Box::pin(self.prepare_after_background_status(sql)).await?;
             // A peer's DDL can land between this prepare and the execution's
             // schema refresh; re-prepare like `PreparedStatement::execute` and
@@ -45900,13 +45868,6 @@ impl Connection {
         if statements.len() == 1
             && self.ad_hoc_execute_supports_prepared_reuse(statements[0].as_ref())?
         {
-            // The prepared/VDBE fast lane skips the interpreted-path aggregate/
-            // window misuse check; mirror query_with_params/execute() so the
-            // row-discarding parameterized path also rejects e.g. `SELECT max(x)
-            // FROM t WHERE max(x)>0` instead of silently accepting it. bd-w39k0.
-            if let Statement::Select(select) = statements[0].as_ref() {
-                self.validate_select_aggregate_window_misuse(select)?;
-            }
             let prepared = self.prepare_after_background_status(sql).await?;
             return prepared
                 .with_same_connection_schema_reprepare(async |stmt| {
@@ -160980,6 +160941,15 @@ fn select_core_is_aggregate(core: &SelectCore) -> bool {
 /// compares frank-vs-rusqlite and treats both-error as agreement).
 fn validate_aggregate_window_misuse(select: &SelectStatement) -> Result<()> {
     validate_function_call_modifiers_in_select(select)?;
+
+    // SQLite resolves LIMIT and OFFSET before the rest of the query.
+    if let Some(limit) = &select.limit {
+        for expr in std::iter::once(&limit.limit).chain(&limit.offset) {
+            if let Some((name, window)) = dml_misused_aggregate_call(expr) {
+                return Err(dml_aggregate_misuse_error(&name, window));
+            }
+        }
+    }
 
     // Recursive-CTE: an aggregate in the recursive term is unsupported.
     if let Some(with) = &select.with

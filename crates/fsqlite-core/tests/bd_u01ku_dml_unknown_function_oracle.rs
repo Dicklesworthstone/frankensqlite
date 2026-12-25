@@ -159,18 +159,12 @@ const OPERATORS: &[(&str, &str)] = &[
     ("SELECT x REGEXP 'a' FROM w", NO_REGEXP),
     ("SELECT x FROM w WHERE x NOT REGEXP 'a'", NO_REGEXP),
     ("SELECT x FROM w WHERE 0 AND x REGEXP 'a'", NO_REGEXP),
-    (
-        "SELECT CASE WHEN 0 THEN x REGEXP 'a' END FROM w",
-        NO_REGEXP,
-    ),
+    ("SELECT CASE WHEN 0 THEN x REGEXP 'a' END FROM w", NO_REGEXP),
     ("SELECT max(x REGEXP 'a') FROM w GROUP BY y", NO_REGEXP),
     ("SELECT x FROM w GROUP BY y HAVING x REGEXP 'a'", NO_REGEXP),
     ("SELECT x FROM w ORDER BY x REGEXP 'a'", NO_REGEXP),
     ("SELECT w.x FROM w JOIN u ON w.x REGEXP u.v", NO_REGEXP),
-    (
-        "SELECT x, (SELECT v REGEXP w.x FROM u) FROM w",
-        NO_REGEXP,
-    ),
+    ("SELECT x, (SELECT v REGEXP w.x FROM u) FROM w", NO_REGEXP),
     (
         "SELECT sum(x) OVER (ORDER BY x REGEXP 'a') FROM w",
         NO_REGEXP,
@@ -195,7 +189,10 @@ const OPERATORS: &[(&str, &str)] = &[
     ("CREATE INDEX wi ON w(x REGEXP 'a')", NO_REGEXP),
     ("CREATE INDEX wi ON w(x) WHERE x REGEXP 'a'", NO_REGEXP),
     // A view or trigger may name it; using them may not.
-    ("CREATE VIEW wr AS SELECT x REGEXP 'a' AS r FROM w", "rows=[]"),
+    (
+        "CREATE VIEW wr AS SELECT x REGEXP 'a' AS r FROM w",
+        "rows=[]",
+    ),
     ("SELECT r FROM wr", NO_REGEXP),
     ("SELECT count(*) FROM wr", NO_REGEXP),
     (
@@ -209,10 +206,7 @@ const OPERATORS: &[(&str, &str)] = &[
     ("SELECT nope REGEXP 'a' FROM w", NO_REGEXP),
     ("SELECT nofunc(1) REGEXP 'a' FROM w", NO_REGEXP),
     ("SELECT x REGEXP nofunc(1) FROM w", NO_SUCH),
-    (
-        "SELECT x REGEXP nope FROM w",
-        "error: no such column: nope",
-    ),
+    ("SELECT x REGEXP nope FROM w", "error: no such column: nope"),
     ("SELECT nofunc(1) LIKE 'a' FROM w", NO_SUCH),
     ("SELECT nofunc(1) LIKE nofunc2(1) FROM w", NO_SUCH),
     ("UPDATE w SET y = nofunc(1) LIKE nofunc2(1)", NO_SUCH),
@@ -239,6 +233,72 @@ const OPERATORS: &[(&str, &str)] = &[
     ),
     ("SELECT 0 AND 'x' MATCH 'x'", "rows=[[\"0\"]]"),
 ];
+
+const COUNT_MISUSE: &str = "error: misuse of aggregate function count()";
+
+/// An aggregate or window call where none may stand is refused at prepare too:
+/// a prepared `SELECT count(count(x)) FROM w` answered a row.
+const MISPLACED: &[(&str, &str)] = &[
+    ("SELECT x FROM w WHERE count(x)", COUNT_MISUSE),
+    ("SELECT x FROM w WHERE 0 AND count(x)", COUNT_MISUSE),
+    ("SELECT x FROM w WHERE count(x) AND 0", COUNT_MISUSE),
+    ("SELECT x FROM w WHERE x = 1 AND count(x) > 1", COUNT_MISUSE),
+    (
+        "SELECT x FROM w WHERE 0 AND sum(x) OVER ()",
+        "error: misuse of window function sum()",
+    ),
+    (
+        "SELECT x FROM w WHERE 0 AND row_number() OVER ()",
+        "error: misuse of window function row_number()",
+    ),
+    (
+        "SELECT max(x) FROM w WHERE max(x) > 0",
+        "error: misuse of aggregate: max()",
+    ),
+    (
+        "SELECT x FROM w GROUP BY count(x)",
+        "error: aggregate functions are not allowed in the GROUP BY clause",
+    ),
+    ("SELECT count(count(x)) FROM w", COUNT_MISUSE),
+    (
+        "SELECT * FROM (SELECT x FROM w WHERE 0 AND count(x))",
+        COUNT_MISUSE,
+    ),
+    ("SELECT x FROM w LIMIT count(1)", COUNT_MISUSE),
+    ("SELECT x FROM w LIMIT 1 OFFSET count(1)", COUNT_MISUSE),
+    (
+        "SELECT x FROM w ORDER BY count(x)",
+        "error: misuse of aggregate: count()",
+    ),
+    // A name that does not resolve is the error reported first.
+    (
+        "SELECT nope FROM w WHERE count(x)",
+        "error: no such column: nope",
+    ),
+    // Where they may stand, prepared or not.
+    (
+        "SELECT x FROM w GROUP BY x HAVING 0 AND count(x)",
+        "rows=[]",
+    ),
+    (
+        "SELECT x FROM w GROUP BY x HAVING count(x) = 1",
+        "rows=[[\"1\"]]",
+    ),
+    (
+        "SELECT x FROM w LIMIT (SELECT count(*) FROM u)",
+        "rows=[[\"1\"]]",
+    ),
+    (
+        "SELECT x FROM w WHERE 1 = (SELECT count(*) FROM u)",
+        "rows=[[\"1\"]]",
+    ),
+    ("SELECT sum(count(*)) OVER () FROM w", "rows=[[\"1\"]]"),
+];
+
+#[test]
+fn a_misplaced_aggregate_is_refused_at_prepare() {
+    outcomes_match_stock(MISPLACED);
+}
 
 #[test]
 fn dml_naming_an_unknown_function_is_refused_with_stocks_text() {
