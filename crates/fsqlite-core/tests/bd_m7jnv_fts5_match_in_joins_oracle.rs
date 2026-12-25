@@ -224,6 +224,21 @@ const STATEMENTS: &[&str] = &[
      FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
     "SELECT DISTINCT highlight(@T@, 0, '[', ']') FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
     "SELECT rowid FROM @T@ WHERE @T@ MATCH 'one' AND highlight(@T@, 0, '[', ']') LIKE '[%' ORDER BY 1",
+    // An alias may qualify the name by which the functions know the table, but
+    // does not replace it. `rank` is a column like any other.
+    "SELECT rowid FROM @T@ AS a WHERE @T@ MATCH 'hello' ORDER BY bm25(@T@, 1.0, 5.0), 1",
+    "SELECT \"a\".\"rowid\" FROM \"@T@\" AS \"a\" WHERE (\"@T@\" MATCH 'hello') ORDER BY bm25(\"@T@\", 5.0, 1.0), 1",
+    "SELECT rowid, bm25(a.@T@) < 0, highlight(a.@T@, 0, '[', ']'), snippet(a.@T@, 1, '[', ']', '~', 2) \
+     FROM @T@ a WHERE a.@T@ MATCH 'hello' ORDER BY -bm25(a.@T@), a.rank, 1",
+    "SELECT rowid FROM @T@ WHERE @T@ MATCH 'hello' ORDER BY highlight(@T@.@T@, 0, '<', '>'), 1",
+    "SELECT rowid FROM @T@ a WHERE @T@ MATCH 'one' AND bm25(a.@T@) < 0 ORDER BY highlight(@T@, 1, '<', '>'), 1",
+    "SELECT rowid AS r FROM @T@ a WHERE @T@ MATCH 'hello' ORDER BY round(bm25(@T@), 9) * r, 1",
+    "SELECT d.id FROM docs d JOIN @T@ a ON a.rowid = d.id WHERE @T@ MATCH 'hello' ORDER BY bm25(@T@) * d.id, 1",
+    "SELECT a.rowid FROM @T@ a JOIN @T@ b ON a.rowid = b.rowid \
+     WHERE a.@T@ MATCH 'hello' AND b.@T@ MATCH 'one' ORDER BY bm25(b.@T@), highlight(a.@T@, 0, '[', ']')",
+    "SELECT rowid, row_number() OVER (ORDER BY bm25(a.@T@), rowid) FROM @T@ a WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT a.title AS f, a.body AS g FROM @T@ a WHERE @T@ MATCH 'one' ORDER BY a.rowid",
+    "SELECT a.rowid FROM @T@ b JOIN @T@ a ON a.rowid = b.rowid WHERE b.@T@ MATCH 'hello' ORDER BY b.rank, 1",
 ];
 
 const NO_MATCH: &str = "unable to use function MATCH in the requested context";
@@ -297,6 +312,18 @@ const REFUSED: &[(&str, &str)] = &[
         "SELECT snippet(@T@, 7, '[', ']', '~', 3) FROM @T@ WHERE @T@ MATCH 'one'",
         "column index out of range",
     ),
+    ("SELECT rowid FROM @T@ a WHERE @T@ MATCH 'hello' ORDER BY bm25(a)", "no such column: a"),
+    ("SELECT highlight(a, 0, '[', ']') FROM @T@ a WHERE @T@ MATCH 'hello'", "no such column: a"),
+    ("SELECT rowid FROM @T@ a WHERE @T@ MATCH 'hello' ORDER BY bm25(@T@.@T@)", "no such column: @T@.@T@"),
+    ("SELECT @T@.rank FROM @T@ a WHERE @T@ MATCH 'hello'", "no such column: @T@.rank"),
+    ("SELECT rowid FROM @T@ a WHERE @T@ MATCH 'hello' ORDER BY @T@.rank", "no such column: @T@.rank"),
+    (
+        "SELECT a.rowid FROM @T@ a JOIN @T@ b ON a.rowid = b.rowid WHERE a.@T@ MATCH 'hello' ORDER BY bm25(@T@)",
+        "ambiguous column name: @T@",
+    ),
+    ("SELECT rowid FROM @T@ WHERE @T@ MATCH 'hello' ORDER BY bm25(@T@) + nosuch", "no such column: nosuch"),
+    ("SELECT id FROM docs ORDER BY bm25(docs)", "no such column: docs"),
+    ("SELECT rowid FROM @T@ WHERE @T@ MATCH 'hello' ORDER BY @T@ MATCH 'one'", NO_MATCH),
 ];
 
 /// Statements whose pattern is a parameter, with its values.

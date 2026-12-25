@@ -62629,7 +62629,6 @@ impl Connection {
         columns: &[ResultColumn],
         col_map: &[(String, String, bool)],
         table_sources: &[JoinTableSource],
-        fts5_rank_table_names: &[&str],
     ) -> Option<Expr> {
         let has_alias = columns
             .iter()
@@ -62659,10 +62658,10 @@ impl Connection {
         {
             from_columns.extend(["rowid", "oid", "_rowid_"].map(str::to_owned));
         }
-        if !fts5_rank_table_names.is_empty() {
-            from_columns.insert("rank".to_owned());
-            for name in fts5_rank_table_names {
-                from_columns.insert(name.to_ascii_lowercase());
+        for src in table_sources {
+            if src.local_table_binding().is_some() && self.has_live_fts5_instance(&src.table_name) {
+                from_columns.insert("rank".to_owned());
+                from_columns.insert(src.table_name.to_ascii_lowercase());
             }
         }
         let mut expanded = where_expr.clone();
@@ -146830,10 +146829,7 @@ impl Connection {
         let mut fts5_rank_table_names = Vec::new();
         for src in &table_sources {
             if src.local_table_binding().is_some() && self.has_live_fts5_instance(&src.table_name) {
-                fts5_rank_table_names.push(src.table_name.as_str());
-                if let Some(alias) = src.alias.as_deref() {
-                    fts5_rank_table_names.push(alias);
-                }
+                fts5_rank_table_names.push(src.alias.as_deref().unwrap_or(&src.table_name));
             }
         }
         validate_join_select_column_references(
@@ -147716,20 +147712,11 @@ impl Connection {
         let mut fts5_rank_table_names = Vec::new();
         for src in &table_sources {
             if src.local_table_binding().is_some() && self.has_live_fts5_instance(&src.table_name) {
-                fts5_rank_table_names.push(src.table_name.as_str());
-                if let Some(alias) = src.alias.as_deref() {
-                    fts5_rank_table_names.push(alias);
-                }
+                fts5_rank_table_names.push(src.alias.as_deref().unwrap_or(&src.table_name));
             }
         }
         let expanded_where_storage = where_clause.as_deref().and_then(|expr| {
-            self.expand_join_where_result_aliases(
-                expr,
-                columns,
-                &col_map,
-                &table_sources,
-                &fts5_rank_table_names,
-            )
+            self.expand_join_where_result_aliases(expr, columns, &col_map, &table_sources)
         });
         let resolved_where_clause: Option<&Expr> = expanded_where_storage
             .as_ref()
@@ -167921,10 +167908,8 @@ fn fts5_aux_function_targets_source(args: &FunctionArgs, table_names: &[&str]) -
     let Some(Expr::Column(col_ref, _)) = exprs.first() else {
         return false;
     };
-    col_ref.table.is_none()
-        && table_names
-            .iter()
-            .any(|table_name| col_ref.column.eq_ignore_ascii_case(table_name))
+    let is_named = |name: &str| table_names.iter().any(|table| name.eq_ignore_ascii_case(table));
+    is_named(&col_ref.column) && col_ref.table.as_deref().is_none_or(is_named)
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -224394,18 +224379,23 @@ struct Fts5AuxContext;
 
 #[cfg(feature = "ext-fts5")]
 impl Fts5AuxContext {
-    /// The table a qualifier means: its alias, or its name if no other source
-    /// reads the same table.
-    fn table(&self, name: &str) -> Option<&Fts5AuxTableContext> {
-        let labelled = |table: &&Fts5AuxTableContext| {
-            table.row_table_label.eq_ignore_ascii_case(name)
-        };
-        self.tables.iter().find(labelled).or_else(|| {
-            let mut named = self
-                .tables
-                .iter()
-                .filter(|table| table.table_name.eq_ignore_ascii_case(name));
-            named.next().filter(|_| named.next().is_none())
+    /// The table a qualifier means: its alias, or its name if it has none.
+    fn table(&self, label: &str) -> Option<&Fts5AuxTableContext> {
+        self.tables
+            .iter()
+            .find(|table| table.row_table_label.eq_ignore_ascii_case(label))
+    }
+
+    /// The table that the first argument of an auxiliary function names. SQLite
+    /// declares the table's own name as a hidden column of it, which an alias
+    /// may qualify but does not rename.
+    fn operand_table(&self, operand: &ColumnRef) -> Option<&Fts5AuxTableContext> {
+        self.tables.iter().find(|table| {
+            table.table_name.eq_ignore_ascii_case(&operand.column)
+                && operand
+                    .table
+                    .as_deref()
+                    .is_none_or(|label| table.row_table_label.eq_ignore_ascii_case(label))
         })
     }
 
@@ -228195,17 +228185,14 @@ fn eval_join_predicate(
 }
 
 #[cfg(feature = "ext-fts5")]
-fn fts5_table_label_from_args(args: &FunctionArgs) -> Option<&str> {
+fn fts5_table_operand(args: &FunctionArgs) -> Option<&ColumnRef> {
     let FunctionArgs::List(arguments) = args else {
         return None;
     };
-    let Some(Expr::Column(col_ref, _)) = arguments.first() else {
+    let Some(Expr::Column(operand, _)) = arguments.first() else {
         return None;
     };
-    if col_ref.table.is_some() {
-        return None;
-    }
-    Some(col_ref.column.as_ref())
+    Some(operand)
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -228214,15 +228201,13 @@ fn fts5_aux_function_targets_current_source(
     row: &[SqliteValue],
     col_map: &[(String, String, bool)],
 ) -> bool {
-    let Some(table_label) = fts5_table_label_from_args(args) else {
+    let Some(operand) = fts5_table_operand(args) else {
         return false;
     };
-    if current_fts5_rowid(table_label, row, col_map).is_some() {
-        return true;
-    }
-    with_current_fts5_aux_context(|ctx_opt| {
-        ctx_opt.is_some_and(|ctx| ctx.table(table_label).is_some())
-    })
+    (operand.table.is_none() && current_fts5_rowid(&operand.column, row, col_map).is_some())
+        || with_current_fts5_aux_context(|ctx_opt| {
+            ctx_opt.is_some_and(|ctx| ctx.operand_table(operand).is_some())
+        })
 }
 
 /// The rowid of the table's part of a row, NULL where an outer join found none.
@@ -228334,7 +228319,7 @@ fn eval_fts5_aux_function(
     row: &[SqliteValue],
     col_map: &[(String, String, bool)],
 ) -> Result<SqliteValue> {
-    let table_label = fts5_table_label_from_args(args).ok_or_else(|| {
+    let operand = fts5_table_operand(args).ok_or_else(|| {
         FrankenError::function_error(format!(
             "unable to use function {name} in the requested context"
         ))
@@ -228351,7 +228336,7 @@ fn eval_fts5_aux_function(
                 "unable to use function {name} in the requested context",
             ))
         })?;
-        let table_ctx = ctx.table(table_label).ok_or_else(|| {
+        let table_ctx = ctx.operand_table(operand).ok_or_else(|| {
             FrankenError::function_error(format!(
                 "unable to use function {name} in the requested context",
             ))

@@ -3443,6 +3443,10 @@ struct OrderExprContext<'a> {
     col_map: Vec<(String, String, bool)>,
     using_skip: Option<HashSet<usize>>,
     output_aliases: HashSet<String>,
+    /// The FTS5 tables the SELECT reads: a MATCH or an auxiliary function
+    /// names them by a hidden column, and each label qualifies a `rank`.
+    fts5_tables: Vec<MatchTableName>,
+    fts5_labels: Vec<&'a str>,
 }
 
 enum StructTask<'a> {
@@ -3553,8 +3557,6 @@ enum StructTask<'a> {
         index: usize,
         output_width: usize,
         columns: Option<&'a [ResultColumn]>,
-        #[cfg(feature = "ext-fts5")]
-        fts5_rank_names: Option<Rc<Vec<&'a str>>>,
         ctx: Option<Rc<OrderExprContext<'a>>>,
         named_windows: &'a [fsqlite_ast::WindowDef],
     },
@@ -4498,8 +4500,6 @@ impl<'a> SelectStructureResolver<'a> {
                         index,
                         output_width,
                         columns,
-                        #[cfg(feature = "ext-fts5")]
-                        fts5_rank_names,
                         ctx,
                         named_windows,
                     } => {
@@ -4508,12 +4508,6 @@ impl<'a> SelectStructureResolver<'a> {
                         }
                         if let Some(cols) = columns
                             && resolve_order_term_idx(&term.expr, cols).is_some()
-                        {
-                            continue;
-                        }
-                        #[cfg(feature = "ext-fts5")]
-                        if let Some(names) = fts5_rank_names.as_deref()
-                            && expr_needs_fts5_aux_context(&term.expr, names)
                         {
                             continue;
                         }
@@ -4548,7 +4542,7 @@ impl<'a> SelectStructureResolver<'a> {
                                     &ctx.col_map,
                                     ctx.using_skip.as_ref(),
                                     &[],
-                                    &[],
+                                    &ctx.fts5_labels,
                                 ) {
                                     Ok(()) => {}
                                     Err(error @ FrankenError::AmbiguousColumn { .. }) => {
@@ -4637,7 +4631,11 @@ impl<'a> SelectStructureResolver<'a> {
                                     continue;
                                 }
                                 push(&mut stack, pattern);
-                                push(&mut stack, expr);
+                                if *op != LikeOp::Match
+                                    || !names_match_table(expr, &ctx.fts5_tables)?
+                                {
+                                    push(&mut stack, expr);
+                                }
                                 if let Some(escape) = escape {
                                     push(&mut stack, escape);
                                 }
@@ -4728,7 +4726,16 @@ impl<'a> SelectStructureResolver<'a> {
                                     });
                                 }
                                 if let FunctionArgs::List(values) = args {
-                                    for value in values.iter().rev() {
+                                    let names_table = is_fts5_aux_function_name(name)
+                                        && match values.first() {
+                                            Some(first) => {
+                                                names_match_table(first, &ctx.fts5_tables)?
+                                            }
+                                            None => false,
+                                        };
+                                    for value in
+                                        values.iter().skip(usize::from(names_table)).rev()
+                                    {
                                         stack.push(StructTask::OrderExpr {
                                             expr: value,
                                             ctx: Rc::clone(&ctx),
@@ -4839,8 +4846,6 @@ impl<'a> SelectStructureResolver<'a> {
                     index,
                     output_width,
                     columns: None,
-                    #[cfg(feature = "ext-fts5")]
-                    fts5_rank_names: None,
                     ctx: None,
                     named_windows,
                 });
@@ -4907,24 +4912,9 @@ impl<'a> SelectStructureResolver<'a> {
             }
         }
 
-        #[cfg(feature = "ext-fts5")]
-        let fts5_rank_names: Rc<Vec<&'a str>> = Rc::new(
-            from.as_ref()
-                .map(|from_clause| {
-                    std::iter::once(&from_clause.source)
-                        .chain(from_clause.joins.iter().map(|join| &join.table))
-                        .filter_map(|source| match source {
-                            TableOrSubquery::Table { name, alias, .. }
-                                if self.connection.has_live_fts5_instance(&name.name) =>
-                            {
-                                Some(alias.as_deref().unwrap_or(&name.name))
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-        );
+        let fts5_sources = from
+            .as_ref()
+            .map_or_else(Vec::new, |from| self.connection.fts5_sources(from));
 
         stack.push(StructTask::SimpleOrderFinishOrdinals {
             select,
@@ -4936,6 +4926,14 @@ impl<'a> SelectStructureResolver<'a> {
             col_map,
             using_skip,
             output_aliases,
+            fts5_labels: fts5_sources.iter().map(|(_, label)| *label).collect(),
+            fts5_tables: fts5_sources
+                .into_iter()
+                .map(|(table, label)| MatchTableName {
+                    table: table.to_owned(),
+                    label: label.to_owned(),
+                })
+                .collect(),
         });
         for (index, term) in select.order_by.iter().enumerate().rev() {
             stack.push(StructTask::OrderTermCheck {
@@ -4943,8 +4941,6 @@ impl<'a> SelectStructureResolver<'a> {
                 index,
                 output_width,
                 columns: Some(columns),
-                #[cfg(feature = "ext-fts5")]
-                fts5_rank_names: Some(Rc::clone(&fts5_rank_names)),
                 ctx: Some(Rc::clone(&ctx)),
                 named_windows,
             });
