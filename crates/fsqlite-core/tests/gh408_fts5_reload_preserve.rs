@@ -90,15 +90,31 @@ fn direct_shadow_writes_reach_the_live_instance() {
 
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db = dir.path().join("shadow_writes.db").to_string_lossy().into_owned();
+        let db = dir
+            .path()
+            .join("shadow_writes.db")
+            .to_string_lossy()
+            .into_owned();
         let conn = Connection::open(&db).await.expect("open");
         run(&conn, "CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT)").await;
-        run(&conn, "CREATE TABLE moves(id INTEGER PRIMARY KEY, node BLOB)").await;
+        run(
+            &conn,
+            "CREATE TABLE moves(id INTEGER PRIMARY KEY, node BLOB)",
+        )
+        .await;
         run(&conn, "CREATE VIRTUAL TABLE geo USING rtree(id, x0, x1)").await;
-        run(&conn, "INSERT INTO geo VALUES (1, 0, 1), (2, 2, 3), (3, 4, 5)").await;
+        run(
+            &conn,
+            "INSERT INTO geo VALUES (1, 0, 1), (2, 2, 3), (3, 4, 5)",
+        )
+        .await;
         for alt in 1..=6 {
             let x = alt * 100;
-            run(&conn, &format!("CREATE VIRTUAL TABLE alt{alt} USING rtree(id, x0, x1)")).await;
+            run(
+                &conn,
+                &format!("CREATE VIRTUAL TABLE alt{alt} USING rtree(id, x0, x1)"),
+            )
+            .await;
             run(
                 &conn,
                 &format!(
@@ -117,7 +133,10 @@ fn direct_shadow_writes_reach_the_live_instance() {
         )
         .await;
         run(&conn, "INSERT INTO other(v) VALUES ('warm')").await;
-        assert_eq!(ids(&conn, "SELECT id FROM geo ORDER BY id").await, [1, 2, 3]);
+        assert_eq!(
+            ids(&conn, "SELECT id FROM geo ORDER BY id").await,
+            [1, 2, 3]
+        );
 
         run(
             &conn,
@@ -191,13 +210,25 @@ fn direct_shadow_writes_reach_the_live_instance() {
 fn a_replaced_fts5_index_is_observed() {
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db = dir.path().join("replaced_index.db").to_string_lossy().into_owned();
+        let db = dir
+            .path()
+            .join("replaced_index.db")
+            .to_string_lossy()
+            .into_owned();
         let conn = Connection::open(&db).await.expect("open");
         run(&conn, "CREATE TABLE other(id INTEGER PRIMARY KEY, v TEXT)").await;
         for table in ["ft", "src"] {
-            run(&conn, &format!("CREATE VIRTUAL TABLE {table} USING fts5(content)")).await;
+            run(
+                &conn,
+                &format!("CREATE VIRTUAL TABLE {table} USING fts5(content)"),
+            )
+            .await;
         }
-        run(&conn, "INSERT INTO ft(rowid, content) VALUES (1, 'alpha'), (2, 'beta')").await;
+        run(
+            &conn,
+            "INSERT INTO ft(rowid, content) VALUES (1, 'alpha'), (2, 'beta')",
+        )
+        .await;
         run(
             &conn,
             "INSERT INTO src(rowid, content) VALUES (4, 'alpha gamma'), (5, 'gamma'), (6, 'beta')",
@@ -209,7 +240,11 @@ fn a_replaced_fts5_index_is_observed() {
         run(&conn, "BEGIN").await;
         for shadow in ["data", "idx", "content", "docsize"] {
             run(&conn, &format!("DELETE FROM ft_{shadow}")).await;
-            run(&conn, &format!("INSERT INTO ft_{shadow} SELECT * FROM src_{shadow}")).await;
+            run(
+                &conn,
+                &format!("INSERT INTO ft_{shadow} SELECT * FROM src_{shadow}"),
+            )
+            .await;
         }
         run(&conn, "COMMIT").await;
         run(&conn, "INSERT INTO other(v) VALUES ('after')").await;
@@ -264,10 +299,18 @@ fn instances_stay_current_across_mixed_and_rolled_back_transactions() {
         assert_eq!(match_rowids(&peer, "alpha").await, [1, 3]);
         for id in 10..14 {
             run(&conn, &format!("INSERT INTO other(v) VALUES ('own {id}')")).await;
-            run(&peer, &format!("INSERT INTO ft(rowid, content) VALUES ({id}, 'alpha')")).await;
+            run(
+                &peer,
+                &format!("INSERT INTO ft(rowid, content) VALUES ({id}, 'alpha')"),
+            )
+            .await;
             run(&conn, &format!("INSERT INTO other(v) VALUES ('next {id}')")).await;
             let seen: Vec<i64> = [1, 3].into_iter().chain(10..=id).collect();
-            assert_eq!(match_rowids(&conn, "alpha").await, seen, "after the peer's row {id}");
+            assert_eq!(
+                match_rowids(&conn, "alpha").await,
+                seen,
+                "after the peer's row {id}"
+            );
         }
     });
 }

@@ -62,7 +62,11 @@ const MAX_OPCODES: u64 = 2_000;
 
 const CASES: &[Case] = &[
     // The rowid range beside a term no index serves.
-    case("SELECT id, s FROM t WHERE id > ?1 AND n <> 3", "SeekGT", &[3_980]),
+    case(
+        "SELECT id, s FROM t WHERE id > ?1 AND n <> 3",
+        "SeekGT",
+        &[3_980],
+    ),
     case(
         "SELECT id, s FROM t WHERE id >= ?1 AND id < ?2 AND n <> 3",
         "SeekGE +stop",
@@ -110,8 +114,16 @@ const CASES: &[Case] = &[
         "SeekGE +stop",
         &[100, 120],
     ),
-    case("SELECT max(id) FROM t WHERE id < ?1 AND n = 2", "SeekLT", &[2_000]),
-    case("SELECT min(id) FROM t WHERE id > ?1 AND n = 2", "SeekGT", &[2_000]),
+    case(
+        "SELECT max(id) FROM t WHERE id < ?1 AND n = 2",
+        "SeekLT",
+        &[2_000],
+    ),
+    case(
+        "SELECT min(id) FROM t WHERE id > ?1 AND n = 2",
+        "SeekGT",
+        &[2_000],
+    ),
     case(
         "SELECT max(id) FROM t WHERE id > ?1 AND id < ?2 AND n = 2",
         "SeekLT +stop",
@@ -119,7 +131,11 @@ const CASES: &[Case] = &[
     ),
     // An index equality whose entries the rowid bounds cut short. The row at the bound itself is
     // left to the filter.
-    case("SELECT id, s FROM t WHERE a = 5 AND id > ?1", "SeekGE SeekRowid", &[3_900]),
+    case(
+        "SELECT id, s FROM t WHERE a = 5 AND id > ?1",
+        "SeekGE SeekRowid",
+        &[3_900],
+    ),
     case(
         "SELECT id, s FROM t WHERE a = 5 AND id > ?1 AND id <= ?2 AND n <> 3",
         "SeekGE SeekRowid +stop",
@@ -130,7 +146,11 @@ const CASES: &[Case] = &[
         "SeekLE",
         &[2_000],
     ),
-    case("SELECT count(*) FROM t WHERE a = 5 AND id > ?1", "SeekGT", &[3_900]),
+    case(
+        "SELECT count(*) FROM t WHERE a = 5 AND id > ?1",
+        "SeekGT",
+        &[3_900],
+    ),
     case(
         "SELECT count(*) FROM t WHERE a = 5 AND id >= ?1 AND id < ?2",
         "SeekGE",
@@ -376,7 +396,13 @@ async fn plan_of(conn: &Connection, sql: &str) -> String {
     let positions = ops.iter().map(String::as_str).filter(|op| {
         matches!(
             *op,
-            "Rewind" | "Last" | "SeekGE" | "SeekGT" | "SeekLE" | "SeekLT" | "SeekRowid"
+            "Rewind"
+                | "Last"
+                | "SeekGE"
+                | "SeekGT"
+                | "SeekLE"
+                | "SeekLT"
+                | "SeekRowid"
                 | "SorterSort"
         )
     });
@@ -470,8 +496,11 @@ fn a_parameter_seeks_where_its_literal_seeks() {
             .map(|case| (case, true))
             .chain(ROWID_LISTS.iter().map(|case| (case, false)))
         {
-            let params: Vec<SqliteValue> =
-                case.narrow.iter().map(|&n| SqliteValue::Integer(n)).collect();
+            let params: Vec<SqliteValue> = case
+                .narrow
+                .iter()
+                .map(|&n| SqliteValue::Integer(n))
+                .collect();
             let written = with_literals(case.sql, &params);
             let plan = plan_of(&ours, case.sql).await;
             if plan != case.plan {
@@ -480,7 +509,10 @@ fn a_parameter_seeks_where_its_literal_seeks() {
             if same_program {
                 let literal_plan = plan_of(&ours, &written).await;
                 if literal_plan != case.plan {
-                    wrong.push(format!("`{written}`: `{literal_plan}`, not `{}`", case.plan));
+                    wrong.push(format!(
+                        "`{written}`: `{literal_plan}`, not `{}`",
+                        case.plan
+                    ));
                 }
             }
             let expected = sorted_if(case.any_order, stock_rows(&stock, case.sql, &params));
@@ -626,7 +658,11 @@ fn a_range_does_not_displace_a_better_index() {
             let expected = stock_rows(&stock, sql, &params);
             assert_eq!(expected.len(), 7, "`{sql}` must fill its page");
             assert_eq!(our_rows(&ours, sql, &params).await, expected, "`{sql}`");
-            assert_eq!(our_rows(&ours, &written, &[]).await, expected, "`{written}`");
+            assert_eq!(
+                our_rows(&ours, &written, &[]).await,
+                expected,
+                "`{written}`"
+            );
         }
     });
 }

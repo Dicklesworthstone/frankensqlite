@@ -59501,9 +59501,7 @@ impl Connection {
                         vec_bound.limit = None;
                         if let Some((mut rows, offset_left)) = boxed_future(|| {
                             self.try_execute_vectorized_single_table_group_by(
-                                &vec_bound,
-                                None,
-                                window,
+                                &vec_bound, None, window,
                             )
                         })
                         .await?
@@ -116195,9 +116193,7 @@ impl Connection {
         let commit_pre_txn_start = hot_path_profile_enabled().then(Instant::now);
         let live_vtab_commit_keys = self.active_live_vtab_commit_preservation_names();
         let wrote_through_live_vtab = !self.live_vtab_transactions.borrow().is_empty();
-        if wrote_through_live_vtab
-            && let Err(sync_error) = self.live_vtab_sync_all(cx)
-        {
+        if wrote_through_live_vtab && let Err(sync_error) = self.live_vtab_sync_all(cx) {
             let txn_has_pending_writes = self
                 .active_txn
                 .borrow()
@@ -129739,8 +129735,8 @@ impl Connection {
         // bd-7td98: as in `execute_group_by_select`, groups in output order
         // when stock needs no sorter, OFFSET groups skipped before their
         // result columns and nothing computed past the LIMIT.
-        let early_window = output_window
-            .filter(|_| group_order.is_output_order && !is_distinct_select(select));
+        let early_window =
+            output_window.filter(|_| group_order.is_output_order && !is_distinct_select(select));
         group_order.apply(&mut groups, &group_collations, &coll_snap);
         let mut offset_groups_left = early_window.map_or(0, |window| {
             usize::try_from(window.offset.max(0)).unwrap_or(usize::MAX)
@@ -136058,8 +136054,8 @@ impl Connection {
         // columns. Every lane below walks the groups in that order and does
         // the same. Otherwise a sorter orders the computed rows, and the window
         // applies after it.
-        let early_window = output_window
-            .filter(|_| group_order.is_output_order && !is_distinct_select(select));
+        let early_window =
+            output_window.filter(|_| group_order.is_output_order && !is_distinct_select(select));
         // The streaming lanes walk their groups in the order of the terms, or
         // reversed. A sort puts their rows right where the ORDER BY names every
         // term; in any other order they do not run.
@@ -156321,11 +156317,9 @@ impl Connection {
             *self.original_ddl_sql.borrow_mut() = new_original_ddl_sql;
             let displaced_live_vtabs =
                 reloaded_live_vtabs.map(|reloaded| self.install_reloaded_live_vtabs(reloaded));
-            let displaced_any_live_vtab = displaced_live_vtabs
-                .as_ref()
-                .is_some_and(|displaced| {
-                    !displaced.live.is_empty() || !displaced.dropped.is_empty()
-                });
+            let displaced_any_live_vtab = displaced_live_vtabs.as_ref().is_some_and(|displaced| {
+                !displaced.live.is_empty() || !displaced.dropped.is_empty()
+            });
             #[allow(clippy::cast_possible_wrap)]
             {
                 *self.next_master_rowid.borrow_mut() = max_master_rowid.saturating_add(1).max(1);
@@ -297853,7 +297847,12 @@ mod autocommit_txn_tests {
             conn.execute("CREATE TABLE late (a);").await.unwrap();
             assert!(!Arc::ptr_eq(&tables, &conn.schema.share()));
             assert!(!tables.iter().any(|table| table.name == "late"));
-            assert!(conn.schema.borrow().iter().any(|table| table.name == "late"));
+            assert!(
+                conn.schema
+                    .borrow()
+                    .iter()
+                    .any(|table| table.name == "late")
+            );
             conn.execute("ROLLBACK TO s;").await.unwrap();
             assert_eq!(*conn.schema.borrow(), *tables);
             conn.execute("CREATE TABLE late (a);").await.unwrap();

@@ -131,10 +131,7 @@ const SHAPES: &[(&str, bool)] = &[
     // No index on q.x: a nested loop, which keeps the materializing executor.
     ("SELECT t.id, q.y FROM t JOIN q ON q.x = t.n", true),
     // bd-w4pr1.38.5: CROSS JOIN ... ON, whose written order stock keeps.
-    (
-        "SELECT t.id, u.w FROM t CROSS JOIN u ON u.tid = t.id",
-        true,
-    ),
+    ("SELECT t.id, u.w FROM t CROSS JOIN u ON u.tid = t.id", true),
     (
         "SELECT * FROM t CROSS JOIN k ON t.g = k.g WHERE t.n > 1",
         true,

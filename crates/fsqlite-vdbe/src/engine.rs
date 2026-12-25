@@ -14940,10 +14940,7 @@ impl HashGroupTable {
             };
             // No two groups have one key.
             order.sort_unstable_by_key(|&group| integer(group));
-            if matches!(
-                orders[0],
-                SortKeyOrder::Desc | SortKeyOrder::DescNullsFirst
-            ) {
+            if matches!(orders[0], SortKeyOrder::Desc | SortKeyOrder::DescNullsFirst) {
                 order.reverse();
             }
         } else {
@@ -17891,9 +17888,7 @@ impl VdbeEngine {
         }
         let pk_root_page = new_inserts[0].0;
         for (cid, key) in entries.into_iter().rev() {
-            if self
-                .storage_cursor_find_exact_index_key(cid, &key)
-                .await?
+            if self.storage_cursor_find_exact_index_key(cid, &key).await?
                 && let Some(sc) = self.storage_cursors.get_mut(&cid)
             {
                 sc.cursor.delete(&sc.cx).await?;
@@ -52364,14 +52359,20 @@ mod tests {
         let decodes = |lookup: &str, i: i64| {
             let profile = fsqlite_types::record::record_profile_snapshot();
             let calls = profile.parse_record_calls + profile.parse_record_into_calls;
-            assert!(calls <= MOST_DECODES, "{lookup} of {i} decoded {calls} records");
+            assert!(
+                calls <= MOST_DECODES,
+                "{lookup} of {i} decoded {calls} records"
+            );
         };
         for i in [0, 1, ENTRIES / 2, ENTRIES - 1] {
             for (record, there) in [
                 (encode_record(&[text(i), SqliteValue::Integer(i)]), true),
                 (encode_record(&[upper(i), SqliteValue::Integer(i)]), true),
                 (encode_record(&[text(i), SqliteValue::Integer(-1)]), false),
-                (encode_record(&[text(i + ENTRIES), SqliteValue::Integer(i)]), false),
+                (
+                    encode_record(&[text(i + ENTRIES), SqliteValue::Integer(i)]),
+                    false,
+                ),
             ] {
                 fsqlite_types::record::reset_record_profile();
                 let found = run_async(engine.storage_cursor_find_exact_index_key(0, &record))

@@ -7094,11 +7094,7 @@ impl EntryRowidBound {
     /// with a rowid applies, after which its order as the last field of a key
     /// record is the order of that comparison: `'7'` bounds as 7, 7.5 falls
     /// between two rowids, and other text or a blob sorts after every rowid.
-    fn emit(
-        b: &mut ProgramBuilder,
-        bound: RowidRangeBound<'_>,
-        null_label: crate::Label,
-    ) -> Self {
+    fn emit(b: &mut ProgramBuilder, bound: RowidRangeBound<'_>, null_label: crate::Label) -> Self {
         let value = if let Expr::Literal(Literal::Integer(value), _) = bound.expr {
             EntryRowidBoundValue::Literal(*value)
         } else {
@@ -17317,18 +17313,21 @@ fn single_join_lookup_select<'a>(
     ) else {
         return None;
     };
-    let (on_expr, join_kind, joined_by_where) =
-        match (&join.constraint, join.join_type.kind, where_clause.as_deref()) {
-            (Some(fsqlite_ast::JoinConstraint::On(on_expr)), kind, _) => {
-                (on_expr, cross_join_as_inner(kind), false)
-            }
-            (
-                None,
-                fsqlite_ast::JoinKind::Inner | fsqlite_ast::JoinKind::Cross,
-                Some(join_condition),
-            ) if !join.join_type.natural => (join_condition, fsqlite_ast::JoinKind::Inner, true),
-            _ => return None,
-        };
+    let (on_expr, join_kind, joined_by_where) = match (
+        &join.constraint,
+        join.join_type.kind,
+        where_clause.as_deref(),
+    ) {
+        (Some(fsqlite_ast::JoinConstraint::On(on_expr)), kind, _) => {
+            (on_expr, cross_join_as_inner(kind), false)
+        }
+        (
+            None,
+            fsqlite_ast::JoinKind::Inner | fsqlite_ast::JoinKind::Cross,
+            Some(join_condition),
+        ) if !join.join_type.natural => (join_condition, fsqlite_ast::JoinKind::Inner, true),
+        _ => return None,
+    };
     let (left_alias, right_alias) = (left_alias.as_deref(), right_alias.as_deref());
     let plan = resolve_single_join_lookup_plan_or_autoindex(
         left_table,
@@ -19686,11 +19685,13 @@ fn connected_inner_join_order<'a>(
         .iter()
         .map(|&(table, alias)| {
             eq_terms.iter().any(|(left, right)| {
-                [(left, right), (right, left)].iter().any(|(column, value)| {
-                    is_rowid_expr(column, Some(table), alias)
-                        && is_rowid_range_constant(value)
-                        && !expr_contains_non_numbered_placeholder(value)
-                })
+                [(left, right), (right, left)]
+                    .iter()
+                    .any(|(column, value)| {
+                        is_rowid_expr(column, Some(table), alias)
+                            && is_rowid_range_constant(value)
+                            && !expr_contains_non_numbered_placeholder(value)
+                    })
             })
         })
         .collect();
@@ -20132,8 +20133,7 @@ fn extract_multi_join_driver_rowid_range<'a>(
                 op: fsqlite_ast::BinaryOp::Eq,
                 right,
                 ..
-            } if is_unambiguous_driver_rowid(left) && is_rowid_range_constant(right) =>
-            {
+            } if is_unambiguous_driver_rowid(left) && is_rowid_range_constant(right) => {
                 let exact_lower = target.lower.is_none();
                 let exact_upper = target.upper.is_none();
                 let bound = RowidRangeBound {
@@ -20152,8 +20152,7 @@ fn extract_multi_join_driver_rowid_range<'a>(
                 op: fsqlite_ast::BinaryOp::Eq,
                 right,
                 ..
-            } if is_unambiguous_driver_rowid(right) && is_rowid_range_constant(left) =>
-            {
+            } if is_unambiguous_driver_rowid(right) && is_rowid_range_constant(left) => {
                 let exact_lower = target.lower.is_none();
                 let exact_upper = target.upper.is_none();
                 let bound = RowidRangeBound {
@@ -20844,14 +20843,7 @@ fn codegen_multi_join_lookup_select(
                             0,
                         );
                     }
-                    emit_join_on_residual(
-                        b,
-                        on_residual,
-                        match_advance,
-                        &all_tables,
-                        ctx,
-                        None,
-                    )?;
+                    emit_join_on_residual(b, on_residual, match_advance, &all_tables, ctx, None)?;
                     final_where_placeholder_base = b.current_anon_placeholder();
                     b.emit_op(Opcode::Integer, 1, left_matched_reg, 0, P4::None, 0);
                     for &term in table_where_terms {
@@ -20957,14 +20949,7 @@ fn codegen_multi_join_lookup_select(
                     P4::None,
                     0,
                 );
-                emit_join_on_residual(
-                    b,
-                    on_residual,
-                    current_advance,
-                    &all_tables,
-                    ctx,
-                    None,
-                )?;
+                emit_join_on_residual(b, on_residual, current_advance, &all_tables, ctx, None)?;
                 for &term in table_where_terms {
                     let cond_reg = b.alloc_reg();
                     emit_join_expr(b, term, cond_reg, &all_tables, ctx, None)?;
@@ -27460,9 +27445,8 @@ fn stock_index_scan_cost(
     covering: bool,
     rows: i16,
 ) -> i16 {
-    let scan = rows
-        + 1
-        + (15 * stock_index_row_log_est(index, table)) / stock_table_row_log_est(table);
+    let scan =
+        rows + 1 + (15 * stock_index_row_log_est(index, table)) / stock_table_row_log_est(table);
     if covering {
         scan
     } else {
@@ -27893,7 +27877,11 @@ fn stock_key_seek(
                 high,
                 not: false,
                 ..
-            } if is_key(expr) && is_value(low) && is_value(high) && compares_in_order(expr, low) => {
+            } if is_key(expr)
+                && is_value(low)
+                && is_value(high)
+                && compares_in_order(expr, low) =>
+            {
                 StockKeySeek::Range
             }
             _ => StockKeySeek::Weak,
@@ -31259,14 +31247,28 @@ fn emit_index_prefix_rows_directed<R>(
     }
     match next_key {
         Some(NextKeyRegs::Null) => {
-            b.emit_op(Opcode::Column, idx_cursor, prefix_len, idx_key_reg, P4::None, 0);
+            b.emit_op(
+                Opcode::Column,
+                idx_cursor,
+                prefix_len,
+                idx_key_reg,
+                P4::None,
+                0,
+            );
             b.emit_jump_to_label(Opcode::NotNull, idx_key_reg, 0, next_value, P4::None, 0);
         }
         Some(NextKeyRegs::Range {
             upper: Some((upper_reg, inclusive)),
             ..
         }) => {
-            b.emit_op(Opcode::Column, idx_cursor, prefix_len, idx_key_reg, P4::None, 0);
+            b.emit_op(
+                Opcode::Column,
+                idx_cursor,
+                prefix_len,
+                idx_key_reg,
+                P4::None,
+                0,
+            );
             let past = if *inclusive { Opcode::Gt } else { Opcode::Ge };
             b.emit_jump_to_label(past, *upper_reg, idx_key_reg, next_value, P4::None, 0);
         }
@@ -33859,7 +33861,9 @@ fn codegen_select_aggregate(
             P4::None,
             0,
         );
-        if target.has_residual && let Some(where_expr) = where_clause {
+        if target.has_residual
+            && let Some(where_expr) = where_clause
+        {
             b.set_next_anon_placeholder(where_placeholder_base);
             emit_where_filter(
                 b,
@@ -36665,9 +36669,8 @@ fn codegen_select_group_by_aggregate(
     let group_by = &resolve_group_by_terms(group_by, columns, table).ok_or_else(|| {
         CodegenError::Unsupported("GROUP BY term names no result expression".to_owned())
     })?[..];
-    let grouped_order =
-        plan_grouped_order(order_by, group_by, columns, table, table_alias, schema)
-            .ok_or_else(|| CodegenError::Unsupported("ORDER BY of a GROUP BY".to_owned()))?;
+    let grouped_order = plan_grouped_order(order_by, group_by, columns, table, table_alias, schema)
+        .ok_or_else(|| CodegenError::Unsupported("ORDER BY of a GROUP BY".to_owned()))?;
     let (named_keys, finished_group_keys): (&[bool], &[FinishedGroupKey]) = match &grouped_order {
         GroupedOrder::ByKeys(descending) => (descending, &[]),
         GroupedOrder::Sorted(keys) => (&[], keys),
@@ -37724,14 +37727,7 @@ fn codegen_select_group_by_aggregate(
                 P4::None,
                 OPFLAG_PROBE_MEMBERSHIP_ONLY,
             );
-            b.emit_op(
-                Opcode::IdxInsert,
-                distinct_cursor,
-                record,
-                0,
-                P4::None,
-                0,
-            );
+            b.emit_op(Opcode::IdxInsert, distinct_cursor, record, 0, P4::None, 0);
             b.free_temp(record);
         }
         if sorts_groups {
@@ -38053,7 +38049,12 @@ fn codegen_select_group_by_aggregate(
             hash_key_base,
             done_label,
             if group_key_desc.contains(&true) {
-                P4::Str(group_key_desc.iter().map(|&desc| direction_char(desc)).collect())
+                P4::Str(
+                    group_key_desc
+                        .iter()
+                        .map(|&desc| direction_char(desc))
+                        .collect(),
+                )
             } else {
                 P4::None
             },
@@ -38479,14 +38480,7 @@ fn codegen_select_group_by_aggregate(
             b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_group, P4::None, 0);
         }
         let record = b.alloc_reg();
-        b.emit_op(
-            Opcode::SorterData,
-            finished_sorter,
-            record,
-            0,
-            P4::None,
-            0,
-        );
+        b.emit_op(Opcode::SorterData, finished_sorter, record, 0, P4::None, 0);
         for column in 0..out_col_count {
             b.emit_op(
                 Opcode::Column,
@@ -41693,13 +41687,14 @@ pub fn codegen_update(
             // whose own row was collected and rejected, or let a subquery
             // read the rows it changed.
             let pass_one_filter;
-            (pass_one_filter, pass_two_filter) = if update_moves_rows(table, &assignment_targets, ctx)
-                || filter.is_some_and(|row| expr_contains_nested_subquery(row.filter))
-            {
-                (filter, None)
-            } else {
-                (None, filter)
-            };
+            (pass_one_filter, pass_two_filter) =
+                if update_moves_rows(table, &assignment_targets, ctx)
+                    || filter.is_some_and(|row| expr_contains_nested_subquery(row.filter))
+                {
+                    (filter, None)
+                } else {
+                    (None, filter)
+                };
             // Fresh read cursors beyond the table + registered index-maintenance cursors.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let read_cursor = table_cursor + 1 + table.indexes.len() as i32;
@@ -43299,10 +43294,16 @@ fn emit_dml_scan_start(
         }
         reg
     };
-    let lower = range.lower.map(|bound| (bound.inclusive, emit_bound(bound)));
+    let lower = range
+        .lower
+        .map(|bound| (bound.inclusive, emit_bound(bound)));
     let stop = range.upper.map(|bound| DmlScanStop {
         bound_reg: emit_bound(bound),
-        past: if bound.inclusive { Opcode::Gt } else { Opcode::Ge },
+        past: if bound.inclusive {
+            Opcode::Gt
+        } else {
+            Opcode::Ge
+        },
         comparison: resolved_rowid_range_comparison(table, table_alias, schema, bound),
     });
     let (start, key_reg) = match lower {
@@ -43420,9 +43421,9 @@ fn dml_index_run<'a, 't>(
         let is_seekable = |range: &ColumnRangeTarget<'_>| {
             index_range_fast_path_is_safe(table, table_alias, schema, index, position, range)
         };
-        if let Some(term) = conjuncts.iter().position(|term| {
-            matches!(term, Expr::IsNull { expr, not: false, .. } if is_next_column(expr))
-        }) {
+        if let Some(term) = conjuncts.iter().position(
+            |term| matches!(term, Expr::IsNull { expr, not: false, .. } if is_next_column(expr)),
+        ) {
             enforced.push(term);
             return Some(DmlNextKey::Null);
         }
@@ -43519,7 +43520,11 @@ fn dml_index_run<'a, 't>(
         walks,
         has_residual,
     };
-    let rank = (points, !has_residual, std::cmp::Reverse(index.key_term_count()));
+    let rank = (
+        points,
+        !has_residual,
+        std::cmp::Reverse(index.key_term_count()),
+    );
     Some((seek, rank))
 }
 
@@ -43614,8 +43619,7 @@ fn dml_index_seek<'a, 't>(
         (seek, rank)
     });
     let disjunctions = conjuncts.iter().filter_map(|conjunct| {
-        let (mut seek, rank) =
-            dml_or_seek(conjunct, table, table_alias, schema, required_index)?;
+        let (mut seek, rank) = dml_or_seek(conjunct, table, table_alias, schema, required_index)?;
         seek.has_residual |= conjuncts.len() > 1;
         Some((seek, rank))
     });
@@ -43798,7 +43802,14 @@ fn emit_dml_index_collect(
                         .and_then(|column| table.columns.get(column))
                         .map_or('A', |column| index_key_affinity(column.affinity));
                     if affinity != 'A' && !bound_matches_affinity(affinity, value) {
-                        b.emit_op(Opcode::Affinity, reg, 1, 0, P4::Affinity(affinity.to_string()), 0);
+                        b.emit_op(
+                            Opcode::Affinity,
+                            reg,
+                            1,
+                            0,
+                            P4::Affinity(affinity.to_string()),
+                            0,
+                        );
                     }
                 };
                 for ((position, value), reg) in pins.iter().enumerate().zip(keys..) {
@@ -43922,11 +43933,8 @@ pub fn codegen_delete(
     let rowid_reg = b.alloc_reg();
     let collect_done_label = b.emit_label();
     let rowid_where = dml_rowid_filter(&stmt.table, stmt.where_clause.as_ref());
-    let rowid_target = extract_rowid_target_expr(
-        rowid_where,
-        Some(table),
-        stmt.table.alias.as_deref(),
-    );
+    let rowid_target =
+        extract_rowid_target_expr(rowid_where, Some(table), stmt.table.alias.as_deref());
     // `WHERE rowid = <constant>` names at most one row, so it is deleted where
     // its seek lands, as stock does (ONEPASS_SINGLE): there is no second pass to
     // protect, since the constant is evaluated once before the seek. RETURNING
@@ -44013,10 +44021,8 @@ pub fn codegen_delete(
     // RETURNING stays on the two passes as in stock. The Delete leaves the
     // cursor on the next row and the Next after it does not move it. The
     // second pass cost a re-seek per deleted row (3,800 instructions).
-    let scan_deletes_in_one_pass = !names_rowids
-        && index_seek.is_none()
-        && stmt.returning.is_empty()
-        && !where_reads_a_table;
+    let scan_deletes_in_one_pass =
+        !names_rowids && index_seek.is_none() && stmt.returning.is_empty() && !where_reads_a_table;
     // The filter of the rows an index seek reaches, when pass 2 tests it: it
     // seeks each of them anyway, and in rowid order.
     let mut pass_two_filter = None;
@@ -44217,7 +44223,10 @@ pub fn codegen_delete(
     } else {
         // The bounds of a range that is the whole WHERE enforce it.
         let (rowid_range, has_residual) = rowid_range.unzip();
-        let filter = stmt.where_clause.as_ref().filter(|_| has_residual != Some(false));
+        let filter = stmt
+            .where_clause
+            .as_ref()
+            .filter(|_| has_residual != Some(false));
         // bd-w4pr1.13.22: a constant-false term deletes no row.
         let per_row_where = emit_loop_invariant_where_terms(b, filter, collect_done_label);
         let stop = emit_dml_scan_start(
@@ -44275,7 +44284,15 @@ pub fn codegen_delete(
     b.resolve_label(collect_done_label);
 
     if !scan_deletes_in_one_pass && !rowid_deletes_in_one_pass {
-        emit_delete_collected_rowids(b, stmt, &scan, schema, rowset_reg, rowid_reg, pass_two_filter)?;
+        emit_delete_collected_rowids(
+            b,
+            stmt,
+            &scan,
+            schema,
+            rowset_reg,
+            rowid_reg,
+            pass_two_filter,
+        )?;
     }
 
     // Close table cursor.
@@ -54350,7 +54367,10 @@ fn extract_rowid_range_residual_target<'a>(
     let is_literal =
         |bound: RowidRangeBound<'_>| matches!(bound.expr, Expr::Literal(Literal::Integer(_), _));
     (!has_residual
-        || [target.lower, target.upper].into_iter().flatten().all(is_literal)
+        || [target.lower, target.upper]
+            .into_iter()
+            .flatten()
+            .all(is_literal)
         || !where_clause.is_some_and(expr_contains_non_numbered_placeholder))
     .then_some((target, has_residual))
 }
@@ -65140,7 +65160,11 @@ mod tests {
             _ => SqliteValue::Null,
         };
         let (stopped, counts) = run_hash_grouped(&sum, &schema, seed(&large), None, None);
-        assert_eq!(counts, (19, 1), "integers that could overflow stop the table");
+        assert_eq!(
+            counts,
+            (19, 1),
+            "integers that could overflow stop the table"
+        );
         assert_eq!(
             stopped[0],
             format!(

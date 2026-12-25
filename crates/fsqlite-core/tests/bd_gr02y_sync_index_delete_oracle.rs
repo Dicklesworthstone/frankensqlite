@@ -133,7 +133,10 @@ fn script(begin: &str) -> Vec<Op> {
         // An UPDATE moving t_a keys, then deletes and reinserts over them.
         sql("UPDATE t SET a = a + 1000 WHERE id % 5 = 0"),
         sql(begin),
-        Op::DeleteT { ids: scattered(2_001, 2_600), reinsert: true },
+        Op::DeleteT {
+            ids: scattered(2_001, 2_600),
+            reinsert: true,
+        },
         Op::DeleteA((500..560).collect()),
         sql("COMMIT"),
         // An UPDATE and a REPLACE whose new `t_bn` key equals the old one but
@@ -141,7 +144,10 @@ fn script(begin: &str) -> Vec<Op> {
         sql("UPDATE t SET b = upper(b) WHERE id % 7 = 0"),
         sql("INSERT OR REPLACE INTO t SELECT id, a, lower(b), c FROM t WHERE id % 11 = 0"),
         sql(begin),
-        Op::DeleteT { ids: scattered(2_601, 2_800), reinsert: false },
+        Op::DeleteT {
+            ids: scattered(2_601, 2_800),
+            reinsert: false,
+        },
         sql("COMMIT"),
     ]
 }

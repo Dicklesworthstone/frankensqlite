@@ -2713,9 +2713,7 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                     } else {
                         alias_use
                     };
-                    if resolved_aggregate_or_window
-                        && let FunctionArgs::List(arguments) = args
-                    {
+                    if resolved_aggregate_or_window && let FunctionArgs::List(arguments) = args {
                         for (index, argument) in arguments.iter().enumerate().rev() {
                             if index == 0
                                 && is_fts5_aux_function_name(name)

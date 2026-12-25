@@ -163,10 +163,7 @@ fn commits_beside_virtual_tables_do_not_rescan_the_schema() {
             .await
             .unwrap();
         for _ in 0..20 {
-            prepared
-                .execute_with_params(&["tag".into()])
-                .await
-                .unwrap();
+            prepared.execute_with_params(&["tag".into()]).await.unwrap();
         }
         for id in 0..10 {
             run(&conn, "BEGIN").await;
@@ -206,7 +203,11 @@ fn commits_beside_virtual_tables_do_not_rescan_the_schema() {
             .await;
             run(
                 &conn,
-                &format!("INSERT INTO geo VALUES ({id}, {}, {})", 1000 + id, 1001 + id),
+                &format!(
+                    "INSERT INTO geo VALUES ({id}, {}, {})",
+                    1000 + id,
+                    1001 + id
+                ),
             )
             .await;
             run(&conn, &format!("INSERT INTO t VALUES ({}, 'x')", 300 + id)).await;
@@ -215,7 +216,11 @@ fn commits_beside_virtual_tables_do_not_rescan_the_schema() {
         let far = [&[2][..], &(10..20).collect::<Vec<i64>>()].concat();
         assert_eq!(ids(&conn, MATCH_FOX).await, fox);
         assert_eq!(ids(&conn, FAR_BOXES).await, far);
-        assert_eq!(full_scans(), 0, "writes to virtual tables read the schema again");
+        assert_eq!(
+            full_scans(),
+            0,
+            "writes to virtual tables read the schema again"
+        );
 
         // A peer's commits reach the instances without a scan on either side.
         let peer = Connection::open(path).await.unwrap();
@@ -234,7 +239,11 @@ fn commits_beside_virtual_tables_do_not_rescan_the_schema() {
         let far = [&far[1..], &[50]].concat();
         assert_eq!(ids(&conn, MATCH_FOX).await, fox);
         assert_eq!(ids(&conn, FAR_BOXES).await, far);
-        assert_eq!(full_scans(), 0, "a peer's commits had the schema read again");
+        assert_eq!(
+            full_scans(),
+            0,
+            "a peer's commits had the schema read again"
+        );
 
         // Control: the counter counts, and a changed schema is still read.
         run(&peer, "CREATE TABLE late(x)").await;
