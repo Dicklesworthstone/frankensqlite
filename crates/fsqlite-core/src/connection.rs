@@ -2441,13 +2441,19 @@ static FSQLITE_BACKGROUND_COMPILE_INTERFERENCE_TIME_NS: AtomicU64 = AtomicU64::n
 /// cooperative cancellation, which every round checks.
 /// Cancellation is polled at this stride inside the tight integer-series sum
 /// loop so an enormous bound stays interruptible without a per-step check.
-const RECURSIVE_CTE_CANCEL_CHECK_STRIDE: u32 = 1 << 16;
+const RECURSIVE_CTE_CANCEL_CHECK_STRIDE: u32 = 1 << 12;
 
-/// The cancellation check of a loop that has handled `rows` rows since its
-/// last one, which a progress handler hears about.
+/// The steps a progress handler hears of for one row of a recursion run
+/// outside the VM: about the opcodes stock SQLite runs for it.
+const RECURSIVE_CTE_ROW_STEPS: u32 = 16;
+
+/// The cancellation check of a recursion that has handled `rows` rows since
+/// its last one, which a progress handler hears about.
 fn checkpoint_after_rows(cx: &Cx, rows: usize) -> Result<()> {
-    cx.checkpoint_after(u32::try_from(rows).unwrap_or(u32::MAX))
-        .map_err(|_| FrankenError::Abort)
+    let steps = u32::try_from(rows)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(RECURSIVE_CTE_ROW_STEPS);
+    cx.checkpoint_after(steps).map_err(|_| FrankenError::Abort)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -142327,8 +142333,7 @@ impl Connection {
                 .ok_or(FrankenError::IntegerOverflow)?;
             steps = steps.wrapping_add(1);
             if steps.is_multiple_of(u64::from(RECURSIVE_CTE_CANCEL_CHECK_STRIDE)) {
-                cx.checkpoint_after(RECURSIVE_CTE_CANCEL_CHECK_STRIDE)
-                    .map_err(|_| FrankenError::Abort)?;
+                checkpoint_after_rows(cx, RECURSIVE_CTE_CANCEL_CHECK_STRIDE as usize)?;
             }
         }
         FSQLITE_RECURSIVE_CTE_INTEGER_SERIES_SUM_HITS.fetch_add(1, AtomicOrdering::Relaxed);

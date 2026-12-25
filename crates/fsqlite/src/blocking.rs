@@ -5534,7 +5534,7 @@ mod tests {
         "SELECT count(*) FROM t a LEFT JOIN t b ON a.id * b.id < 0 \
          JOIN t c ON c.id * a.id > 0 JOIN t d ON d.id * c.id < 0 WHERE a.v * c.v * d.v < 0",
         "SELECT count(*) FROM t a WHERE NOT EXISTS \
-         (SELECT 1 FROM t b, t c, t d WHERE b.id * c.id * d.id = -a.id)",
+         (SELECT 1 FROM t b, t c, t d WHERE b.id * c.id * d.id = a.id + 0.5)",
         "UPDATE t SET v = (SELECT count(*) FROM t b, t c, t d WHERE b.id * c.id * d.id > t.id)",
         "INSERT INTO t(v) SELECT a.id * b.id FROM t a, t b, t c, t d WHERE a.id * b.id * c.id = -d.id",
     ];
