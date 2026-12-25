@@ -13121,6 +13121,18 @@ impl PreparedStatement<'_> {
         }
     }
 
+    /// The INSERT, UPDATE or DELETE of this statement if it has a RETURNING
+    /// clause. Such a statement is never precompiled.
+    fn returning_dml_statement(&self) -> Option<&Statement> {
+        self.deferred_dml_statement()
+            .filter(|statement| match statement {
+                Statement::Insert(insert) => !insert.returning.is_empty(),
+                Statement::Update(update) => !update.returning.is_empty(),
+                Statement::Delete(delete) => !delete.returning.is_empty(),
+                _ => false,
+            })
+    }
+
     fn precompiled_dml(&self) -> Option<&PreparedPrecompiledDml> {
         match self.dml_dispatch.as_ref() {
             Some(PreparedDmlDispatch::Precompiled(dispatch)) => Some(dispatch.as_ref()),
@@ -46538,8 +46550,11 @@ impl Connection {
     /// rows to the caller, so re-running it on a fresh snapshot is safe. Two
     /// exceptions surface the transient instead: a statement that may call an
     /// application function (`prepared_retry_is_idempotent`), and a streaming
-    /// read that already delivered rows (`can_retry`). DML and schema
-    /// statements keep their own paths and are passed straight through.
+    /// read that already delivered rows (`can_retry`). Schema statements and
+    /// DML without rows keep their own paths and are passed straight through.
+    ///
+    /// DML with a RETURNING clause is retried here (bd-retbz). It computes all
+    /// of its rows before it commits, and hands out none if that fails.
     async fn query_prepared_with_autocommit_conflict_retry<T, Op, Guard>(
         &self,
         stmt: &PreparedStatement<'_>,
@@ -46550,7 +46565,7 @@ impl Connection {
         Op: std::ops::AsyncFnMut() -> Result<T>,
         Guard: Fn() -> bool,
     {
-        if stmt.dml_dispatch.is_some()
+        if (stmt.dml_dispatch.is_some() && stmt.returning_dml_statement().is_none())
             || stmt.prepared_schema_statement().is_some()
             || !self.autocommit_conflict_retry_boundary()
         {
@@ -46959,22 +46974,12 @@ impl Connection {
                 return self.run_prepared_schema_statement(stmt, params).await;
             }
             if stmt.dml_dispatch.is_some() {
-                if let Some(dml) = stmt.deferred_dml_statement()
-                    && match dml {
-                        Statement::Insert(ins) => !ins.returning.is_empty(),
-                        Statement::Update(upd) => !upd.returning.is_empty(),
-                        Statement::Delete(del) => !del.returning.is_empty(),
-                        _ => false,
-                    }
-                {
+                if let Some(dml) = stmt.returning_dml_statement() {
                     if stmt.may_observe_change_tracking {
                         self.sync_change_tracking_context();
                     }
                     let op_cx = self.op_cx_after_background_status();
                     lean_future(|| stmt.ensure_schema_unchanged(&op_cx)).await?;
-                    let dml = stmt
-                        .deferred_dml_statement()
-                        .expect("checked RETURNING DML statement above");
                     let _source_sql = self.enter_source_sql_rc_if_needed(&stmt.original_sql, dml);
                     let rows_result = lean_future(|| {
                         self.execute_statement_impl_after_background_status(dml, params, Some(stmt), false)
@@ -47322,14 +47327,7 @@ impl Connection {
                 return Ok(());
             }
             if stmt.dml_dispatch.is_some() {
-                if let Some(dml) = stmt.deferred_dml_statement()
-                    && match dml {
-                        Statement::Insert(ins) => !ins.returning.is_empty(),
-                        Statement::Update(upd) => !upd.returning.is_empty(),
-                        Statement::Delete(del) => !del.returning.is_empty(),
-                        _ => false,
-                    }
-                {
+                if stmt.returning_dml_statement().is_some() {
                     let rows = self
                         .query_prepared_with_params_after_background_status(stmt, Some(params))
                         .await?;
@@ -47473,14 +47471,7 @@ impl Connection {
                 );
             }
             if stmt.dml_dispatch.is_some() {
-                if let Some(dml) = stmt.deferred_dml_statement()
-                    && match dml {
-                        Statement::Insert(ins) => !ins.returning.is_empty(),
-                        Statement::Update(upd) => !upd.returning.is_empty(),
-                        Statement::Delete(del) => !del.returning.is_empty(),
-                        _ => false,
-                    }
-                {
+                if stmt.returning_dml_statement().is_some() {
                     let rows = self
                         .query_prepared_with_params_after_background_status(stmt, params)
                         .await?;
@@ -330086,6 +330077,84 @@ mod pager_routing_tests {
                         [1, 3, stock.query_row("SELECT id FROM t WHERE v='once'", [], |r| r.get(0)).unwrap()]
                             .map(SqliteValue::Integer)
                     );
+                }
+            }
+        });
+    }
+
+    /// bd-retbz: DML with a RETURNING clause whose commit loses against another
+    /// writer runs again within the busy timeout, as DML without one does, and
+    /// takes effect once.
+    #[cfg(feature = "native")]
+    #[test]
+    fn returning_dml_runs_again_after_a_refused_commit() {
+        const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO t(v) VALUES('a'),('b')";
+        const CONTENT: &str = "SELECT group_concat(id || v) FROM t";
+        const COUNTERS: &str =
+            "SELECT changes() || '/' || total_changes() || '/' || last_insert_rowid()";
+        fn text(row: &Row) -> String {
+            match row.values() {
+                [SqliteValue::Text(text)] => text.to_string(),
+                other => panic!("one text value, not {other:?}"),
+            }
+        }
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            for sql in [
+                "INSERT INTO t(v) VALUES('once') RETURNING id || v",
+                "UPDATE t SET v = v || '!' WHERE id = 2 RETURNING id || v",
+                "DELETE FROM t WHERE id = 1 RETURNING id || v",
+            ] {
+                let reference = rusqlite::Connection::open_in_memory().unwrap();
+                reference.execute_batch(SETUP).unwrap();
+                let ask = |stock: &rusqlite::Connection, sql: &str| -> String {
+                    stock.query_row(sql, [], |row| row.get(0)).unwrap()
+                };
+                let returned = ask(&reference, sql);
+                let counters = ask(&reference, COUNTERS);
+                let content = ask(&reference, CONTENT);
+                for route in ["text", "query", "with_params", "row", "for_each"] {
+                    for timeout in [2000, 0] {
+                        let label = format!("{sql}, {route}, timeout {timeout}");
+                        let path = dir.path().join(format!("{}-{route}-{timeout}.db", &sql[..6]));
+                        let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+                        conn.execute_batch(&format!("PRAGMA busy_timeout={timeout}; {SETUP}"))
+                            .await
+                            .unwrap();
+                        let stmt = conn.prepare(sql).await.unwrap();
+                        // The rows are staged when this fails, and nothing of
+                        // them is written yet.
+                        conn.fail_autocommit_commit_once.set(true);
+                        let result = match route {
+                            "text" => conn.query(sql).await,
+                            "query" => stmt.query().await,
+                            "with_params" => stmt.query_with_params(&[]).await,
+                            "row" => stmt.query_row().await.map(|row| vec![row]),
+                            _ => {
+                                let mut rows = Vec::new();
+                                stmt.query_with_params_for_each(&[], |row| {
+                                    rows.push(row.clone());
+                                    Ok(())
+                                })
+                                .await
+                                .map(|()| rows)
+                            }
+                        };
+                        assert!(!conn.fail_autocommit_commit_once.get(), "{label}");
+                        assert!(conn.autocommit_conflict_retry_boundary(), "{label}");
+                        let stock = rusqlite::Connection::open(&path).unwrap();
+                        if timeout == 0 {
+                            assert!(matches!(result, Err(FrankenError::Busy)), "{label}: {result:?}");
+                            assert_eq!(ask(&stock, CONTENT), "1a,2b", "{label}");
+                            assert_eq!(conn.total_change_count(), 2, "{label}");
+                            continue;
+                        }
+                        let rows = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                        assert_eq!(rows.iter().map(text).collect::<Vec<_>>(), [returned.as_str()], "{label}");
+                        assert_eq!(text(&conn.query_row(COUNTERS).await.unwrap()), counters, "{label}");
+                        assert_eq!(ask(&stock, CONTENT), content, "{label}");
+                    }
                 }
             }
         });

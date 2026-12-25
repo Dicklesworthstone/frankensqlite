@@ -42,6 +42,7 @@
 //! next person asking this about a shape not listed here.
 
 use fsqlite_core::connection::Connection;
+use fsqlite_types::value::SqliteValue;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -356,6 +357,88 @@ fn retried_create_index_persists_verbatim_sql_and_leaves_no_residue() {
         assert_eq!(format!("{:?}", rows[0].values()[0]), "Text(\"ok\")");
         conn.close().await.expect("close");
     });
+}
+
+/// bd-retbz: what an ORM sends. Several threads insert through a prepared
+/// statement with a RETURNING clause, each on a connection of its own. All of
+/// them append to the same page, so most commits meet a newer one; every such
+/// statement has the whole busy timeout to run again, and none may surface a
+/// conflict instead. Each row is stored once, under the id it returned.
+#[test]
+fn prepared_returning_inserts_of_many_threads_all_succeed() {
+    const THREADS: i64 = 4;
+    const ROWS: i64 = 10;
+
+    for mode in ["WAL", "DELETE"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("retbz.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(&path).await.expect("open seed");
+            conn.execute_batch(&format!(
+                "PRAGMA journal_mode={mode}; CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);"
+            ))
+            .await
+            .expect("seed");
+            conn.close().await.expect("close seed");
+        });
+
+        let start = Arc::new(std::sync::Barrier::new(usize::try_from(THREADS).expect("small")));
+        let writers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let (path, start) = (path.clone(), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    let returned = Arc::new(Mutex::new(Vec::new()));
+                    let kept = Arc::clone(&returned);
+                    asupersync::test_utils::run_test(|| async move {
+                        let conn = Connection::open(&path).await.expect("open writer");
+                        conn.execute("PRAGMA busy_timeout=30000").await.expect("timeout");
+                        let insert = conn
+                            .prepare("INSERT INTO t(v) VALUES (?1) RETURNING id")
+                            .await
+                            .expect("prepare");
+                        start.wait();
+                        for row in 0..ROWS {
+                            let value = thread * ROWS + row;
+                            let rows = insert
+                                .query_with_params(&[SqliteValue::Integer(value)])
+                                .await
+                                .unwrap_or_else(|error| panic!("{mode}, row {value}: {error}"));
+                            let [SqliteValue::Integer(id)] = rows[0].values() else {
+                                panic!("{mode}: one id, not {rows:?}");
+                            };
+                            kept.lock().expect("kept").push((*id, value));
+                        }
+                        conn.close().await.expect("close writer");
+                    });
+                    Arc::into_inner(returned)
+                        .expect("the writer is done")
+                        .into_inner()
+                        .expect("returned")
+                })
+            })
+            .collect();
+        let mut returned: Vec<(i64, i64)> = writers
+            .into_iter()
+            .flat_map(|writer| writer.join().expect("writer"))
+            .collect();
+        returned.sort_unstable();
+
+        let stock = rusqlite::Connection::open(&path).expect("stock open");
+        let stored = stock
+            .prepare("SELECT id, v FROM t ORDER BY id")
+            .and_then(|mut rows| {
+                rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<(i64, i64)>, _>>()
+            })
+            .expect("stock read");
+        assert_eq!(stored, returned, "{mode}");
+        assert_eq!(i64::try_from(stored.len()), Ok(THREADS * ROWS), "{mode}");
+        let check: String = stock
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity_check");
+        assert_eq!(check, "ok", "{mode}");
+    }
 }
 
 /// bd-qmhlu: a schema change holds the commit registry guard while its commit
