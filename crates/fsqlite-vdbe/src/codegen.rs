@@ -21513,6 +21513,64 @@ fn resolve_join_output_count(
         .sum()
 }
 
+/// Read column `col_idx` of a join's table `cursor` into `target`. A column a
+/// statement names and the columns a star stands for all come through here.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn emit_join_column(
+    b: &mut ProgramBuilder,
+    cursor: i32,
+    col_idx: usize,
+    target: i32,
+    tables: &[(&TableSchema, Option<&str>)],
+    outer_row: Option<RegisterRow>,
+) {
+    let (table, table_alias) = tables[cursor as usize];
+    if cursor == 0
+        && let Some(row) = outer_row
+    {
+        let source = if table.columns[col_idx].is_ipk {
+            row.rowid
+                .expect("covering outer index row always has a rowid register")
+        } else {
+            row.columns + col_idx as i32
+        };
+        b.emit_op(Opcode::SCopy, source, target, 0, P4::None, 0);
+    } else if table.columns[col_idx].is_ipk {
+        // bd-ghiey: an INTEGER PRIMARY KEY is stored as the b-tree rowid, not
+        // in the record, so read it via Rowid (mirroring single-table
+        // `emit_table_column_read`). The join path's plain `Column` read relies
+        // on the engine's `rowid_alias_col_by_root_page` map to substitute the
+        // rowid, but that map is keyed by pre-routing root pages built from
+        // `self.schema` — it misses TEMP tables (whose roots are routed to the
+        // temp database) and shadowed main tables (parked out of
+        // `self.schema`), so their IPK projected as NULL through a join.
+        // Emitting `Rowid` directly is what stock does and needs no runtime map.
+        b.emit_op(Opcode::Rowid, cursor, target, 0, P4::None, 0);
+    } else if virtual_generated_column_expr(&table.columns[col_idx], table).is_some() {
+        // GH#227 (bd-gh-virtual-generated-columns-5e0u1): a VIRTUAL generated
+        // column is not materialized in the record — the slot holds a NULL
+        // placeholder. Reading it raw here made a JOIN predicate/projection on
+        // the column compare NULL and drop every row. Route through the
+        // canonical table-column reader so the generating expression is
+        // computed (and affinity-coerced) on read, exactly as single-table
+        // projection does.
+        //
+        // bd-3radn H1: in an OUTER JOIN the cursor can be on a NULL-extended
+        // (unmatched) row. Computing the generating expression there yields a
+        // bogus non-NULL value (e.g. COALESCE(base, 99) => 99 instead of NULL)
+        // and breaks anti-joins (`WHERE g IS NULL`). Guard with IfNullRow (C
+        // SQLite's OP_IfNullRow): a null-row leaves the column NULL and skips
+        // the computation. A REAL row whose base value happens to be NULL is
+        // NOT a null-row, so its generating expression is still evaluated.
+        let skip = b.emit_label();
+        b.emit_jump_to_label(Opcode::IfNullRow, cursor, target, skip, P4::None, 0);
+        emit_table_column_read(b, cursor, table, table_alias, None, col_idx, target);
+        b.resolve_label(skip);
+    } else {
+        b.emit_op(Opcode::Column, cursor, col_idx as i32, target, P4::None, 0);
+    }
+}
+
 /// Emit a single expression for a JOIN context (multi-table column resolution).
 ///
 /// This is a simplified expression emitter that handles the common cases:
@@ -21541,73 +21599,7 @@ fn emit_join_expr(
                     }
                 }
                 JoinColumnResolution::Column(cursor, col_idx) => {
-                    let (table, table_alias) = tables[cursor as usize];
-                    if cursor == 0
-                        && let Some(row) = outer_row
-                    {
-                        if table.columns[col_idx].is_ipk {
-                            let rowid_reg = row
-                                .rowid
-                                .expect("covering outer index row always has a rowid register");
-                            b.emit_op(Opcode::SCopy, rowid_reg, target, 0, P4::None, 0);
-                        } else {
-                            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                            b.emit_op(
-                                Opcode::SCopy,
-                                row.columns + col_idx as i32,
-                                target,
-                                0,
-                                P4::None,
-                                0,
-                            );
-                        }
-                    } else if table.columns[col_idx].is_ipk {
-                        // bd-ghiey: an INTEGER PRIMARY KEY is stored as the
-                        // b-tree rowid, not in the record, so read it via Rowid
-                        // (mirroring single-table `emit_table_column_read`). The
-                        // join path's plain `Column` read relies on the engine's
-                        // `rowid_alias_col_by_root_page` map to substitute the
-                        // rowid, but that map is keyed by pre-routing root pages
-                        // built from `self.schema` — it misses TEMP tables (whose
-                        // roots are routed to the temp database) and shadowed main
-                        // tables (parked out of `self.schema`), so their IPK
-                        // projected as NULL through a join. Emitting `Rowid`
-                        // directly is what stock does and needs no runtime map.
-                        b.emit_op(Opcode::Rowid, cursor, target, 0, P4::None, 0);
-                    } else if virtual_generated_column_expr(&table.columns[col_idx], table).is_some() {
-                        // GH#227 (bd-gh-virtual-generated-columns-5e0u1): a
-                        // VIRTUAL generated column is not materialized in the
-                        // record — the slot holds a NULL placeholder. Reading it
-                        // raw here made a JOIN predicate/projection on the column
-                        // compare NULL and drop every row. Route through the
-                        // canonical table-column reader so the generating
-                        // expression is computed (and affinity-coerced) on read,
-                        // exactly as single-table projection does.
-                        //
-                        // bd-3radn H1: in an OUTER JOIN the cursor can be on a
-                        // NULL-extended (unmatched) row. Computing the generating
-                        // expression there yields a bogus non-NULL value
-                        // (e.g. COALESCE(base, 99) => 99 instead of NULL) and
-                        // breaks anti-joins (`WHERE g IS NULL`). Guard with
-                        // IfNullRow (C SQLite's OP_IfNullRow): a null-row leaves
-                        // the column NULL and skips the computation. A REAL row
-                        // whose base value happens to be NULL is NOT a null-row,
-                        // so its generating expression is still evaluated.
-                        let skip = b.emit_label();
-                        b.emit_jump_to_label(Opcode::IfNullRow, cursor, target, skip, P4::None, 0);
-                        emit_table_column_read(
-                            b,
-                            cursor,
-                            table,
-                            table_alias,
-                            None,
-                            col_idx,
-                            target,
-                        );
-                        b.resolve_label(skip);
-                    } else {
-                        b.emit_op(Opcode::Column, cursor, col_idx as i32, target, P4::None, 0);
-                    }
+                    emit_join_column(b, cursor, col_idx, target, tables, outer_row);
                 }
             }
             Ok(())
@@ -22306,85 +22298,22 @@ fn emit_join_result_columns(
         match col {
             ResultColumn::Star => {
                 // Emit all columns from all tables.
-                for (cursor_idx, (table, _)) in tables.iter().enumerate() {
-                    for (col_idx, column) in table.columns.iter().enumerate() {
+                for (cursor, (table, _)) in (0_i32..).zip(tables) {
+                    for col_idx in 0..table.columns.len() {
                         let dst = out_regs + reg_offset;
-                        // bd-ghiey: an INTEGER PRIMARY KEY lives in the b-tree
-                        // rowid, not the record — read it via Rowid (see the
-                        // Expr-path note in `emit_join_expr`), so a `SELECT *`
-                        // over a TEMP/shadowed table in a join projects the id
-                        // instead of NULL.
-                        if cursor_idx == 0
-                            && let Some(row) = outer_row
-                        {
-                            if column.is_ipk {
-                                let rowid_reg = row
-                                    .rowid
-                                    .expect("covering outer index row always has a rowid register");
-                                b.emit_op(Opcode::SCopy, rowid_reg, dst, 0, P4::None, 0);
-                            } else {
-                                b.emit_op(
-                                    Opcode::SCopy,
-                                    row.columns + col_idx as i32,
-                                    dst,
-                                    0,
-                                    P4::None,
-                                    0,
-                                );
-                            }
-                        } else if column.is_ipk {
-                            b.emit_op(Opcode::Rowid, cursor_idx as i32, dst, 0, P4::None, 0);
-                        } else {
-                            b.emit_op(
-                                Opcode::Column,
-                                cursor_idx as i32,
-                                col_idx as i32,
-                                dst,
-                                P4::None,
-                                0,
-                            );
-                        }
+                        emit_join_column(b, cursor, col_idx, dst, tables, outer_row);
                         reg_offset += 1;
                     }
                 }
             }
             ResultColumn::TableStar(table_name) => {
                 let mut matched = false;
-                for (cursor_idx, (table, alias)) in tables.iter().enumerate() {
+                for (cursor, (table, alias)) in (0_i32..).zip(tables) {
                     if join_qualifier_matches(Some(&table_name.name), table, *alias) {
                         matched = true;
-                        for (col_idx, column) in table.columns.iter().enumerate() {
+                        for col_idx in 0..table.columns.len() {
                             let dst = out_regs + reg_offset;
-                            if cursor_idx == 0
-                                && let Some(row) = outer_row
-                            {
-                                if column.is_ipk {
-                                    let rowid_reg = row.rowid.expect(
-                                        "covering outer index row always has a rowid register",
-                                    );
-                                    b.emit_op(Opcode::SCopy, rowid_reg, dst, 0, P4::None, 0);
-                                } else {
-                                    b.emit_op(
-                                        Opcode::SCopy,
-                                        row.columns + col_idx as i32,
-                                        dst,
-                                        0,
-                                        P4::None,
-                                        0,
-                                    );
-                                }
-                            } else if column.is_ipk {
-                                b.emit_op(Opcode::Rowid, cursor_idx as i32, dst, 0, P4::None, 0);
-                            } else {
-                                b.emit_op(
-                                    Opcode::Column,
-                                    cursor_idx as i32,
-                                    col_idx as i32,
-                                    dst,
-                                    P4::None,
-                                    0,
-                                );
-                            }
+                            emit_join_column(b, cursor, col_idx, dst, tables, outer_row);
                             reg_offset += 1;
                         }
                         break;
@@ -39326,7 +39255,7 @@ fn emit_upsert_do_update_apply(
         cursor,
         table,
         table_alias: Some("excluded"),
-        register_base: Some(val_regs),
+        register_base: Some(RegisterRow::with_rowid(val_regs, rowid_reg)),
     }];
     let excluded_ctx = ScanCtx {
         cursor,
@@ -42600,50 +42529,27 @@ fn update_must_maintain_index(
 // UPDATE ... FROM codegen
 // ---------------------------------------------------------------------------
 
-/// Emit a Column or Rowid opcode for a column reference against a specific cursor.
-fn emit_column_from_cursor(
-    b: &mut ProgramBuilder,
-    col_name: &str,
-    cursor: i32,
-    table: &TableSchema,
-    reg: i32,
-) {
-    if let Some(col_idx) = table.column_index(col_name) {
-        if table.columns[col_idx].is_ipk {
-            b.emit_op(Opcode::Rowid, cursor, reg, 0, P4::None, 0);
-        } else {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            b.emit_op(Opcode::Column, cursor, col_idx as i32, reg, P4::None, 0);
-        }
-    } else if table.resolves_to_hidden_rowid(col_name) {
-        b.emit_op(Opcode::Rowid, cursor, reg, 0, P4::None, 0);
-    } else {
-        b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
-    }
-}
-
-/// Emit a column read against a [`SecondaryScan`], honoring a register-backed
-/// source when present. A cursor-backed secondary (UPDATE ... FROM) reads the
-/// B-tree; a register-backed secondary (the UPSERT `excluded.*` pseudo-row,
-/// bd-xjfrt) copies the attempted-insert value from `register_base + col_idx`.
-/// The IPK column register is kept in sync with the rowid at INSERT codegen, so
-/// a plain copy is correct for it too.
+/// Emit `column`, a reference to a column of the [`SecondaryScan`] `sec`, the
+/// way a column of a scan's own table is read: a cursor-backed secondary
+/// (UPDATE ... FROM) reads the B-tree, a register-backed one (the UPSERT
+/// `excluded.*` pseudo-row, bd-xjfrt) its registers, and a VIRTUAL generated
+/// column, which neither of them holds, is computed (bd-fi7ch).
 fn emit_secondary_column(
     b: &mut ProgramBuilder,
-    col_name: &str,
+    column: &Expr,
     sec: &SecondaryScan<'_>,
+    schema: Option<&[TableSchema]>,
     reg: i32,
 ) {
-    if let Some(base) = sec.register_base {
-        if let Some(col_idx) = sec.table.column_index(col_name) {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            b.emit_op(Opcode::Copy, base + col_idx as i32, reg, 0, P4::None, 0);
-        } else {
-            b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
-        }
-    } else {
-        emit_column_from_cursor(b, col_name, sec.cursor, sec.table, reg);
-    }
+    let scan = ScanCtx {
+        cursor: sec.cursor,
+        table: sec.table,
+        table_alias: sec.table_alias,
+        schema,
+        register_base: sec.register_base,
+        secondaries: &[],
+    };
+    emit_expr(b, column, reg, Some(&scan));
 }
 
 /// Generate VDBE bytecode for `UPDATE target SET ... FROM source WHERE ...`.
@@ -46120,7 +46026,7 @@ fn emit_without_rowid_upsert_do_update_apply(
         cursor: table_cursor,
         table,
         table_alias: Some("excluded"),
-        register_base: Some(val_regs),
+        register_base: Some(RegisterRow::columns(val_regs)),
     }];
     let excluded_ctx = ScanCtx {
         cursor: table_cursor,
@@ -56576,11 +56482,11 @@ struct SecondaryScan<'a> {
     cursor: i32,
     table: &'a TableSchema,
     table_alias: Option<&'a str>,
-    /// When set, a qualified reference to this secondary resolves by copying
-    /// from `register_base + col_index` instead of reading the B-tree cursor.
-    /// Used for the UPSERT `excluded.*` pseudo-row, whose attempted-insert
-    /// values live in registers (`val_regs`), not on a cursor (bd-xjfrt).
-    register_base: Option<i32>,
+    /// When set, a reference to this secondary reads this row image instead of
+    /// the B-tree cursor. Used for the UPSERT `excluded.*` pseudo-row, whose
+    /// attempted-insert values live in registers (`val_regs`), not on a cursor
+    /// (bd-xjfrt).
+    register_base: Option<RegisterRow>,
 }
 
 fn literal_integer_value(expr: &Expr) -> Option<i64> {
@@ -56588,6 +56494,15 @@ fn literal_integer_value(expr: &Expr) -> Option<i64> {
         Expr::Literal(Literal::Integer(value), _) => Some(*value),
         _ => None,
     }
+}
+
+/// Whether a row's record holds the value of column `col_idx`. It holds neither
+/// the rowid behind an INTEGER PRIMARY KEY nor a VIRTUAL generated column.
+fn record_holds_column(table: &TableSchema, col_idx: usize) -> bool {
+    table
+        .columns
+        .get(col_idx)
+        .is_some_and(|column| !column.is_ipk && column.generated_stored != Some(false))
 }
 
 fn try_emit_column_substr_prefix(
@@ -56611,9 +56526,7 @@ fn try_emit_column_substr_prefix(
     let Some(col_idx) = resolve_column_in_ctx(col_ref, ctx) else {
         return false;
     };
-    if ctx.table.columns.get(col_idx).is_some_and(|col| col.is_ipk)
-        || literal_integer_value(&arg_list[1]) != Some(1)
-    {
+    if !record_holds_column(ctx.table, col_idx) || literal_integer_value(&arg_list[1]) != Some(1) {
         return false;
     }
     let Ok(col_idx) = i32::try_from(col_idx) else {
@@ -56685,12 +56598,7 @@ fn try_emit_column_octet_length(
     let Some(col_idx) = resolve_column_in_ctx(col_ref, ctx) else {
         return false;
     };
-    if ctx
-        .table
-        .columns
-        .get(col_idx)
-        .is_some_and(|column| column.generated_stored == Some(false))
-    {
+    if !record_holds_column(ctx.table, col_idx) {
         return false;
     }
     let Ok(col_idx) = i32::try_from(col_idx) else {
@@ -59055,7 +58963,7 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                     .iter()
                     .find(|sec| matches_table_or_alias(qualifier, sec.table, sec.table_alias))
                 {
-                    emit_secondary_column(b, &col_ref.column, sec, reg);
+                    emit_secondary_column(b, expr, sec, sc.schema, reg);
                     return;
                 }
                 b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
@@ -59133,7 +59041,7 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
             {
                 // Unqualified declared column in a secondary FROM source takes
                 // precedence over the primary table's hidden rowid (bd-257yl).
-                emit_secondary_column(b, &col_ref.column, sec, reg);
+                emit_secondary_column(b, expr, sec, sc.schema, reg);
             } else if sc.table.resolves_to_hidden_rowid(&col_ref.column) {
                 b.emit_op(Opcode::Rowid, sc.cursor, reg, 0, P4::None, 0);
             } else if let Some(sec) = sc
@@ -59141,7 +59049,7 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                 .iter()
                 .find(|sec| sec.table.resolves_to_hidden_rowid(&col_ref.column))
             {
-                emit_secondary_column(b, &col_ref.column, sec, reg);
+                emit_secondary_column(b, expr, sec, sc.schema, reg);
             } else {
                 // Unknown column — emit Null.
                 b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);

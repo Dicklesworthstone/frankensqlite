@@ -136115,6 +136115,7 @@ impl Connection {
                     table_schema.root_page,
                     projection_source_indices.as_deref(),
                     hidden_rowid_projection.is_some(),
+                    rowid_alias_col_idx,
                     &group_by_exprs,
                     simple_streaming_outputs,
                     &col_map,
@@ -137009,6 +137010,7 @@ impl Connection {
         root_page: i32,
         projected_source_indices: Option<&[usize]>,
         include_hidden_rowid: bool,
+        rowid_alias_col_idx: Option<usize>,
         group_by_exprs: &[Expr],
         outputs: &[SimpleStreamingGroupByOutput],
         col_map: &[(String, String, bool)],
@@ -137029,14 +137031,20 @@ impl Connection {
             };
             execute_simple_streaming_group_by_rows(
                 table.iter_rows().map(|(rowid, values)| {
+                    // A row an INSERT stored holds NULL where its INTEGER
+                    // PRIMARY KEY belongs: that value is the rowid.
+                    let value = |idx: usize| {
+                        if rowid_alias_col_idx == Some(idx) {
+                            SqliteValue::Integer(rowid)
+                        } else {
+                            values.get(idx).cloned().unwrap_or(SqliteValue::Null)
+                        }
+                    };
                     let mut row: Vec<SqliteValue> = if let Some(indices) = projected_source_indices
                     {
-                        indices
-                            .iter()
-                            .map(|&idx| values.get(idx).cloned().unwrap_or(SqliteValue::Null))
-                            .collect()
+                        indices.iter().map(|&idx| value(idx)).collect()
                     } else {
-                        values.to_vec()
+                        (0..values.len()).map(value).collect()
                     };
                     if use_hidden_rowid {
                         row.push(SqliteValue::Integer(rowid));

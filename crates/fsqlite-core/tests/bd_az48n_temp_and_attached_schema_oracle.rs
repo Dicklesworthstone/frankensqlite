@@ -580,6 +580,55 @@ fn temp_without_rowid_tables_hold_their_rows() {
     ]);
 }
 
+/// bd-cdvz7: a TEMP table's rows hold NULL where its INTEGER PRIMARY KEY
+/// belongs, and grouping one in a `:memory:` database read that NULL.
+#[test]
+fn grouping_a_temp_table_reads_its_primary_key() {
+    assert_scripts_match_stock(&[
+        (
+            "the key first",
+            &[
+                "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, z INTEGER, n TEXT)",
+                "INSERT INTO t VALUES (1, 5, 'a'), (2, 5, 'b'), (7, 6, 'c'), (200, 6, NULL)",
+                "SELECT id, count(*) FROM t GROUP BY id",
+                "SELECT id % 2, count(*), sum(z) FROM t GROUP BY id % 2",
+                "SELECT rowid / 5, max(n) FROM t GROUP BY rowid / 5",
+                "SELECT z, count(id), sum(id), total(id), avg(id), min(id), max(id) FROM t GROUP BY z",
+                "SELECT z, group_concat(id), count(DISTINCT id) FROM t GROUP BY z",
+                "SELECT z, sum(id * 2), max(id + z), max(n) FROM t GROUP BY z",
+                "SELECT z, max(id) FROM t GROUP BY z HAVING min(id) > 1",
+                "SELECT z, max(id) AS m FROM t GROUP BY z ORDER BY m DESC LIMIT 1",
+                "SELECT DISTINCT id > 5 FROM t GROUP BY id",
+                "SELECT m FROM (SELECT z, max(id) AS m FROM t GROUP BY z) WHERE m > 5",
+                "SELECT octet_length(id), octet_length(n) FROM t ORDER BY id",
+                "SELECT id FROM t WHERE octet_length(id) > 1",
+                "CREATE TEMP VIEW v AS SELECT z, sum(id) AS s FROM t GROUP BY z",
+                "SELECT * FROM v",
+                "CREATE TABLE made AS SELECT z, max(id) AS m FROM t GROUP BY z",
+                "SELECT * FROM made",
+                "INSERT INTO made SELECT z, min(id) FROM t GROUP BY z",
+                "SELECT * FROM made",
+                "CREATE TEMP TRIGGER g AFTER DELETE ON t BEGIN INSERT INTO made SELECT z, sum(id) FROM t GROUP BY z; END",
+                "DELETE FROM t WHERE id = 200",
+                "SELECT * FROM made",
+            ],
+        ),
+        (
+            "the key last, and a column that is no key",
+            &[
+                "CREATE TEMP TABLE t(n TEXT, z INTEGER, id INTEGER PRIMARY KEY)",
+                "INSERT INTO t(n, z) VALUES ('a', 5), ('b', 5), (NULL, 6)",
+                "SELECT z, sum(id), max(n) FROM t GROUP BY z",
+                "SELECT n, id, z, count(*) FROM t GROUP BY id",
+                "CREATE TEMP TABLE p(id INTEGER, z INTEGER)",
+                "INSERT INTO p VALUES (NULL, 5), (4, 5), (NULL, 6)",
+                "SELECT z, sum(id), count(id), max(rowid) FROM p GROUP BY z",
+                "SELECT id, count(*) FROM p GROUP BY id",
+            ],
+        ),
+    ]);
+}
+
 /// bd-tshix: `main.` in front of a table that a TEMP table hides.
 #[test]
 fn a_main_table_hidden_by_a_temp_table_can_be_replaced_into_and_indexed() {
