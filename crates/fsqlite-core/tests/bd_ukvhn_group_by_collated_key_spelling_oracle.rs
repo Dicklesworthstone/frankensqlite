@@ -123,6 +123,24 @@ const STATEMENTS: &[&str] = &[
     "SELECT DISTINCT s FROM @T@ ORDER BY s",
     "SELECT DISTINCT r FROM @T@ ORDER BY r",
     "SELECT b, max(n) FROM @T@ GROUP BY b ORDER BY b",
+    // bd-ga1cl: a key qualified by its table's alias groups under the column's
+    // collation too, as do the aggregate arguments and the sort keys.
+    "SELECT count(a.id) FROM @T@ AS a GROUP BY a.s",
+    "SELECT a.s, sum(a.n) FROM @T@ AS a GROUP BY a.s",
+    "SELECT a.s, group_concat(a.id) FROM @T@ AS a WHERE a.n > 1 GROUP BY a.s",
+    "SELECT a.s, count(*) FROM @T@ AS a GROUP BY a.s HAVING count(*) > 2",
+    "SELECT a.s AS k, sum(a.n) FROM @T@ AS a GROUP BY k",
+    "SELECT a.s, sum(a.n) FROM @T@ AS a GROUP BY 1 ORDER BY 2 DESC",
+    "SELECT a.r, a.s, count(*) FROM @T@ AS a GROUP BY a.r, a.s ORDER BY a.r, a.s",
+    "SELECT a.s, max(a.n), a.b FROM @T@ AS a GROUP BY a.s ORDER BY a.s",
+    "SELECT a.n > 3, min(a.s), max(a.s) FROM @T@ AS a GROUP BY a.n > 3",
+    "SELECT a.n > 3, count(DISTINCT a.s) FROM @T@ AS a GROUP BY a.n > 3",
+    "SELECT a.id, count(*) FROM @T@ AS a GROUP BY a.id ORDER BY a.s, a.id",
+    "WITH c AS (SELECT s, n FROM @T@) SELECT q.s, count(*) FROM c AS q GROUP BY q.s",
+    "SELECT q.s, count(*) FROM (SELECT s, n FROM @T@) AS q GROUP BY q.s",
+    // An aliased BINARY key keeps its spellings apart.
+    "SELECT a.b, count(*) FROM @T@ AS a GROUP BY a.b",
+    "SELECT count(*) FROM @T@ AS a GROUP BY a.s COLLATE BINARY",
 ];
 
 fn same_outcome(frank: &Rows, stock: &Rows) -> bool {

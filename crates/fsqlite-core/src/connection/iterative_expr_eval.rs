@@ -482,7 +482,6 @@ enum EvalCont<'a> {
 
     // --- Like ---
     LikeAfterVal {
-        inner_meta: Expr,
         pattern: ExprNode<'a>,
         escape: Option<ExprNode<'a>>,
         op: LikeOp,
@@ -490,7 +489,6 @@ enum EvalCont<'a> {
         pattern_collation: Option<String>,
     },
     LikeAfterPat {
-        inner_meta: Expr,
         val: SqliteValue,
         escape: Option<ExprNode<'a>>,
         op: LikeOp,
@@ -498,7 +496,6 @@ enum EvalCont<'a> {
         pattern_collation: Option<String>,
     },
     LikeApply {
-        inner_meta: Expr,
         val: SqliteValue,
         pat: SqliteValue,
         op: LikeOp,
@@ -1897,9 +1894,19 @@ impl Connection {
                                 ),
                                 _ => unreachable!(),
                             };
-                            let inner_meta = shallow_expr_meta(inner_node.as_expr());
+                            if op == LikeOp::Match
+                                && let Some(result) = eval_vtab_match(
+                                    inner_node.as_expr(),
+                                    pattern_node.as_expr(),
+                                    not,
+                                    active_row,
+                                    active_col_map,
+                                )
+                            {
+                                work = EvalWork::DeliverValue(result?);
+                                continue;
+                            }
                             conts.push(EvalCont::LikeAfterVal {
-                                inner_meta,
                                 pattern: pattern_node,
                                 escape: escape_node,
                                 op,
@@ -2948,7 +2955,6 @@ impl Connection {
                             }
                         }
                         EvalCont::LikeAfterVal {
-                            inner_meta,
                             pattern,
                             escape,
                             op,
@@ -2956,7 +2962,6 @@ impl Connection {
                             pattern_collation,
                         } => {
                             conts.push(EvalCont::LikeAfterPat {
-                                inner_meta,
                                 val,
                                 escape,
                                 op,
@@ -2966,7 +2971,6 @@ impl Connection {
                             work = EvalWork::EvalExpr(pattern);
                         }
                         EvalCont::LikeAfterPat {
-                            inner_meta,
                             val: target_val,
                             escape,
                             op,
@@ -2975,7 +2979,6 @@ impl Connection {
                         } => {
                             if let Some(esc_expr) = escape {
                                 conts.push(EvalCont::LikeApply {
-                                    inner_meta,
                                     val: target_val,
                                     pat: val,
                                     op,
@@ -2985,21 +2988,17 @@ impl Connection {
                                 work = EvalWork::EvalExpr(esc_expr);
                             } else {
                                 let out = self.finish_like_eval(
-                                    &inner_meta,
                                     &target_val,
                                     &val,
                                     None,
                                     op,
                                     not,
                                     pattern_collation.as_deref(),
-                                    active_row,
-                                    active_col_map,
                                 )?;
                                 work = EvalWork::DeliverValue(out);
                             }
                         }
                         EvalCont::LikeApply {
-                            inner_meta,
                             val: target_val,
                             pat,
                             op,
@@ -3007,15 +3006,12 @@ impl Connection {
                             pattern_collation,
                         } => {
                             let out = self.finish_like_eval(
-                                &inner_meta,
                                 &target_val,
                                 &pat,
                                 Some(&val),
                                 op,
                                 not,
                                 pattern_collation.as_deref(),
-                                active_row,
-                                active_col_map,
                             )?;
                             work = EvalWork::DeliverValue(out);
                         }
@@ -3641,18 +3637,14 @@ impl Connection {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_like_eval(
         &self,
-        inner_meta: &Expr,
         val: &SqliteValue,
         pat: &SqliteValue,
         escape_value: Option<&SqliteValue>,
         op: LikeOp,
         not: bool,
         pattern_collation: Option<&str>,
-        row: &[SqliteValue],
-        col_map: &[(String, String, bool)],
     ) -> Result<SqliteValue> {
         let function_registry = Arc::clone(&self.func_registry.borrow());
         if let Some(resolved) = resolve_registered_pattern_operator(
@@ -3675,28 +3667,7 @@ impl Connection {
                 collation.as_deref(),
             );
         }
-        if let Some(result) = builtin_like_or_glob(op, pat, val, escape_value, not) {
-            return result;
-        }
-        if val.is_null() || pat.is_null() || escape_value.is_some_and(SqliteValue::is_null) {
-            return Ok(SqliteValue::Null);
-        }
-        let source = val.to_text();
-        let pattern_text = pat.to_text();
-        let matched = match op {
-            LikeOp::Like | LikeOp::Glob => {
-                unreachable!("builtin_like_or_glob answers LIKE and GLOB")
-            }
-            LikeOp::Match => {
-                match_query_with_table_columns(inner_meta, &pattern_text, &source, row, col_map)
-            }
-            LikeOp::Regexp => {
-                return Err(FrankenError::Internal(
-                    "no such function: regexp".to_owned(),
-                ));
-            }
-        };
-        Ok(SqliteValue::Integer(i64::from(not != matched)))
+        builtin_pattern_operator(op, pat, val, escape_value, not)
     }
 
     fn finish_json_access_eval(

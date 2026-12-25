@@ -138,15 +138,15 @@ use fsqlite_error::{
 #[cfg(feature = "ext-fts5")]
 use fsqlite_ext_fts5::{
     FTS5_AVERAGES_ROWID, FTS5_STRUCTURE_ROWID, Fts5AuxiliaryQuery, Fts5AveragesRecord,
-    Fts5ConfigMetadata, Fts5ConfigRecord, Fts5DataRowid, Fts5DeletedDoc, Fts5DocsizeRow, Fts5Expr,
+    Fts5ConfigMetadata, Fts5ConfigRecord, Fts5DataRowid, Fts5DeletedDoc, Fts5DocsizeRow,
     Fts5HighlightFunc, Fts5IdxRow, Fts5IncrementalInsertFlush, Fts5MergeScheduler, Fts5OnDiskReader,
     Fts5ScoreSnapshot, Fts5ShadowRows, Fts5SnippetFunc, Fts5StructureLevel,
     Fts5StructureRecord,
-    Fts5StructureSegment, Fts5Table, Fts5TombstonePage, Fts5VocabTable, Fts5VocabType, build_expr,
+    Fts5StructureSegment, Fts5Table, Fts5TombstonePage, Fts5VocabTable, Fts5VocabType,
     build_fts5vocab_rows, collect_merged_term_groups_for_detail, decode_docsize_blob,
     digest_live_postings, encode_contentless_delete_all_flush, encode_incremental_delete_flush,
     encode_merged_segment_for_detail,
-    fts5vocab_module_factory, main_index_term_groups, parse_fts5_query, resolve_tombstone_target_segment,
+    fts5vocab_module_factory, main_index_term_groups, resolve_tombstone_target_segment,
 };
 #[cfg(feature = "ext-json")]
 use fsqlite_ext_json::{JSON_TABLE_COLUMN_NAMES, JsonEachVtab, JsonTreeVtab};
@@ -8657,6 +8657,8 @@ fn shared_builtin_function_registry() -> &'static Arc<FunctionRegistry> {
         // their functions the way an extension does, which `PRAGMA
         // function_list` reports with `builtin = 0`.
         registry.mark_registered_functions_builtin();
+        // SQLite lists its placeholder for MATCH among these too.
+        registry.register_scalar(fsqlite_func::builtins::MatchFunc);
         #[cfg(feature = "ext-fts5")]
         fsqlite_ext_fts5::register_fts5_scalars(&mut registry);
         #[cfg(feature = "ext-icu")]
@@ -31548,11 +31550,15 @@ impl Connection {
     ///
     /// `source_slots` are the columns of `src` in the join's `col_map`. When a
     /// RIGHT or FULL join can NULL-extend `src`, the residual keeps the
-    /// comparisons the scan consumes, for the rows the join adds after it.
+    /// terms the scan consumes, for the rows the join adds after it.
+    ///
+    /// `on_matches` are the MATCH terms of the ON clauses that may narrow
+    /// `src` (see [`join_on_prunes_source`]); its module can take them too.
     fn plan_live_vtab_scan(
         &self,
         src: &JoinTableSource,
         where_clause: Option<&Expr>,
+        on_matches: &[&Expr],
         col_map: &[(String, String, bool)],
         source_slots: &std::ops::Range<usize>,
         null_extendable: bool,
@@ -31565,21 +31571,24 @@ impl Connection {
         // the end can force a document read before a rowid test rejects it.
         let mut residual_terms = Vec::new();
 
+        let mut terms: Vec<&Expr> = Vec::new();
         if let Some(where_expr) = where_clause {
-            let mut terms: Vec<&Expr> = Vec::new();
             flatten_and_terms(where_expr, &mut terms);
-            for (index, term) in terms.into_iter().enumerate() {
-                residual_terms.push(Some(term));
-                if let Some(candidate) = extract_live_vtab_constraint_candidate(
-                    term,
-                    col_map,
-                    source_slots,
-                    &src.table_name,
-                ) {
+        }
+        let where_terms = terms.len();
+        terms.extend(on_matches);
+        self.with_fallback_function_registry(|| {
+            for (index, term) in terms.iter().copied().enumerate() {
+                if index < where_terms {
+                    residual_terms.push(Some(term));
+                }
+                if let Some(candidate) =
+                    extract_live_vtab_constraint_candidate(term, col_map, source_slots, src)
+                {
                     candidates.push((index, candidate));
                 }
             }
-        }
+        });
 
         // Build IndexInfo and call best_index on the vtab instance.
         let constraints: Vec<IndexConstraint> =
@@ -31630,20 +31639,27 @@ impl Connection {
         let is_fts5 = false;
 
         let mut indexed_args: Vec<(i32, SqliteValue)> = Vec::new();
+        let mut matched = Vec::new();
         for ((index, candidate), usage) in candidates.iter().zip(&info.constraint_usage) {
             if usage.argv_index > 0 {
                 let arg = match candidate.column_name.as_deref() {
-                    Some(col) if is_fts5 => {
-                        SqliteValue::Text(format!("{col} : ({})", candidate.value.to_text()).into())
-                    }
+                    Some(col) if is_fts5 => fts5_column_match_query(col, &candidate.value),
                     _ => candidate.value.clone(),
                 };
                 indexed_args.push((usage.argv_index, arg));
-                // Only the module can evaluate a MATCH, so it leaves either way.
-                if usage.omit
-                    && (!null_extendable || candidate.constraint.op == ConstraintOp::Match)
-                {
-                    residual_terms[*index] = None;
+                if usage.omit {
+                    if let Expr::Like {
+                        expr: operand,
+                        pattern,
+                        op: LikeOp::Match,
+                        ..
+                    } = terms[*index]
+                    {
+                        matched.push((operand.as_ref().clone(), pattern.as_ref().clone()));
+                    }
+                    if !null_extendable && let Some(term) = residual_terms.get_mut(*index) {
+                        *term = None;
+                    }
                 }
             }
         }
@@ -31674,7 +31690,164 @@ impl Connection {
             idx_str: info.idx_str,
             args,
             residual_where,
+            matched,
         })
+    }
+
+    /// bd-m7jnv: answer the MATCH terms of `exprs` that no scan of the running
+    /// join enforces, such as one under OR, one in the ON of an outer join or
+    /// one whose pattern reads another table. Each is looked up in its FTS5
+    /// table's index and recorded for [`eval_vtab_match`]. Terms already
+    /// recorded are left alone, and one that no FTS5 table of the join can
+    /// answer stays out, which makes evaluating it SQLite's error.
+    ///
+    /// Without `table_rows`, the loaded rows of `sources`, only the patterns
+    /// that read no table are answered.
+    #[cfg(feature = "ext-fts5")]
+    async fn resolve_fts5_match_terms(
+        &self,
+        exprs: &[&Expr],
+        sources: &[JoinTableSource],
+        col_map: &[(String, String, bool)],
+        table_rows: Option<&[Vec<Vec<SqliteValue>>]>,
+    ) -> Result<()> {
+        let mut terms = Vec::new();
+        for expr in exprs {
+            collect_match_terms(expr, &mut terms);
+        }
+        for (operand, pattern) in terms {
+            if VtabMatchTermsGuard::find(operand, pattern).is_some() {
+                continue;
+            }
+            let Some((source_index, column)) =
+                self.fts5_match_operand_source(operand, sources, col_map)?
+            else {
+                continue;
+            };
+            let table_name = &sources[source_index].table_name;
+            let query_for = |value: &SqliteValue| {
+                column
+                    .as_deref()
+                    .map_or_else(|| value.clone(), |column| fts5_column_match_query(column, value))
+                    .to_text()
+            };
+            let constant =
+                self.with_fallback_function_registry(|| constant_match_pattern(pattern));
+            let rows = if let Some(value) = constant {
+                VtabMatchRows::Fixed(self.fts5_match_rowids(table_name, &query_for(&value?)).await?)
+            } else if let Some(table_rows) = table_rows
+                && let Some(texts) = self.with_fallback_function_registry(|| {
+                    match_pattern_texts(pattern, source_index, sources, col_map, table_rows)
+                })
+            {
+                let mut rowids_by_text = HashMap::with_capacity(texts.len());
+                for text in texts {
+                    let query = query_for(&SqliteValue::Text(text.as_str().into()));
+                    let rowids = self.fts5_match_rowids(table_name, &query).await?;
+                    rowids_by_text.insert(text, rowids);
+                }
+                VtabMatchRows::PerText(rowids_by_text)
+            } else {
+                continue;
+            };
+            VtabMatchTermsGuard::record(VtabMatchTerm {
+                operand: operand.clone(),
+                pattern: pattern.clone(),
+                slots: join_source_slots(sources, source_index),
+                rows,
+            });
+        }
+        Ok(())
+    }
+
+    /// The FTS5 source of a join that `operand MATCH ...` searches, and the
+    /// column it is restricted to, or `None` when it names no such source.
+    #[cfg(feature = "ext-fts5")]
+    fn fts5_match_operand_source(
+        &self,
+        operand: &Expr,
+        sources: &[JoinTableSource],
+        col_map: &[(String, String, bool)],
+    ) -> Result<Option<(usize, Option<String>)>> {
+        let Expr::Column(col_ref, _) = operand else {
+            return Ok(None);
+        };
+        let is_fts5 = |source: &JoinTableSource| {
+            source.local_table_binding().is_some() && self.has_live_fts5_instance(&source.table_name)
+        };
+        let mut whole_table = sources.iter().enumerate().filter(|(_, source)| {
+            is_fts5(source) && is_vtab_table_match_operand(operand, source)
+        });
+        if let Some((index, _)) = whole_table.next() {
+            if whole_table.next().is_some() {
+                return Err(FrankenError::AmbiguousColumn {
+                    name: col_ref.column.to_string(),
+                });
+            }
+            return Ok(Some((index, None)));
+        }
+        let Ok(slot) = resolve_join_expr_column_index(col_ref, col_map) else {
+            return Ok(None);
+        };
+        Ok(sources
+            .iter()
+            .enumerate()
+            .find(|(index, _)| join_source_slots(sources, *index).contains(&slot))
+            .filter(|(_, source)| is_fts5(source))
+            .and_then(|(index, _)| {
+                let (_, name, hidden_rowid) = col_map.get(slot)?;
+                (!hidden_rowid).then(|| (index, Some(name.clone())))
+            }))
+    }
+
+    /// The rowids of `table_name` that `query` matches, or the message with
+    /// which FTS5 refuses `query`. SQLite reports that one when a row reaches
+    /// the MATCH, and the join may have dropped every row before that.
+    #[cfg(feature = "ext-fts5")]
+    async fn fts5_match_rowids(&self, table_name: &str, query: &str) -> Result<MatchedRowids> {
+        match self.fts5_query_rowids(table_name, query).await {
+            Ok(rowids) => Ok(Ok(rowids)),
+            Err(FrankenError::FunctionError(message)) => Ok(Err(message)),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(feature = "ext-fts5")]
+    async fn fts5_query_rowids(&self, table_name: &str, query: &str) -> Result<HashSet<i64>> {
+        let query_error =
+            |error| FrankenError::function_error(format!("fts5 query failed: {error}"));
+        let lazy = {
+            let instances = self.vtab_instances.borrow();
+            let fts5 = instances
+                .get(&table_name.to_ascii_uppercase())
+                .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
+                .ok_or_else(|| {
+                    FrankenError::Internal(format!("virtual table not found: {table_name}"))
+                })?;
+            if !fts5.is_lazy_on_disk() {
+                return fts5
+                    .matched_rowids_for_queries(&[query])
+                    .map(|rowids| rowids.into_iter().collect())
+                    .map_err(query_error);
+            }
+            fts5.clone()
+        };
+        self.with_lazy_fts5_reader(table_name, async |reader| {
+            let tokenizer = lazy.create_tokenizer_instance();
+            fsqlite_ext_fts5::Fts5LazyQuery::new(
+                reader,
+                lazy.columns(),
+                tokenizer.as_ref(),
+                lazy.config().detail_mode(),
+            )
+            .await
+            .map_err(query_error)?
+            .matched_rowids(&[query])
+            .await
+            .map(|rowids| rowids.into_iter().collect())
+            .map_err(query_error)
+        })
+        .await
     }
 
     /// Execute a scan against a live virtual-table instance using a
@@ -35909,7 +36082,8 @@ impl Connection {
                 !self.having_subqueries_use_storage_tables_only(predicate, &schema)
                     || !compiles_over_groups(predicate, columns)
             }) || group_by.iter().any(|expr| {
-                expr_effective_collation_for_table(expr, table_schema)
+                let label = table_alias.as_deref().unwrap_or(&table_name.name);
+                expr_effective_collation_for_table(expr, table_schema, label)
                     .is_some_and(|coll| !coll.eq_ignore_ascii_case("BINARY"))
             }) || !fsqlite_vdbe::codegen::grouped_order_by_is_supported(
                 &select.order_by,
@@ -126406,7 +126580,7 @@ impl Connection {
 
         let group_collations: Vec<Option<String>> = group_by_rewritten
             .iter()
-            .map(|expr| expr_effective_collation_for_table(expr, &table_schema))
+            .map(|expr| expr_effective_collation_for_table(expr, &table_schema, effective_label))
             .collect();
         if group_collations
             .iter()
@@ -126455,7 +126629,11 @@ impl Connection {
                             let Some(idx) = table_schema.column_index(col_name) else {
                                 return Ok(None);
                             };
-                            let coll = expr_effective_collation_for_table(&e, &table_schema);
+                            let coll = expr_effective_collation_for_table(
+                                &e,
+                                &table_schema,
+                                effective_label,
+                            );
                             (Some(idx), coll)
                         }
                         _ => return Ok(None),
@@ -126531,7 +126709,7 @@ impl Connection {
             .iter()
             .map(|col| match col {
                 ResultColumn::Expr { expr, .. } => {
-                    expr_effective_collation_for_table(expr, &table_schema)
+                    expr_effective_collation_for_table(expr, &table_schema, effective_label)
                 }
                 ResultColumn::Star | ResultColumn::TableStar(_) => None,
             })
@@ -135642,7 +135820,7 @@ impl Connection {
             .iter()
             .map(|col| {
                 if let ResultColumn::Expr { expr, .. } = col {
-                    expr_effective_collation_for_table(expr, &table_schema)
+                    expr_effective_collation_for_table(expr, &table_schema, effective_label)
                 } else {
                     None
                 }
@@ -135786,7 +135964,11 @@ impl Connection {
                     // Determine collation for the aggregate argument.
                     let agg_collation = match args {
                         FunctionArgs::List(exprs) if !exprs.is_empty() => {
-                            expr_effective_collation_for_table(&exprs[0], &table_schema)
+                            expr_effective_collation_for_table(
+                                &exprs[0],
+                                &table_schema,
+                                effective_label,
+                            )
                         }
                         _ => None,
                     };
@@ -136032,7 +136214,7 @@ impl Connection {
         // Build per-GROUP-BY-key collation info for collation-aware grouping.
         let group_collations: Vec<Option<String>> = group_by_exprs
             .iter()
-            .map(|expr| expr_effective_collation_for_table(expr, &table_schema))
+            .map(|expr| expr_effective_collation_for_table(expr, &table_schema, effective_label))
             .collect();
 
         // bd-xplxa: when a single min()/max() with bare columns must track the
@@ -136924,11 +137106,9 @@ impl Connection {
                     });
                 }
                 let mut ext_collations = result_col_collations.clone();
-                ext_collations.extend(
-                    extra_order_terms
-                        .iter()
-                        .map(|(_, expr)| expr_effective_collation_for_table(expr, &table_schema)),
-                );
+                ext_collations.extend(extra_order_terms.iter().map(|(_, expr)| {
+                    expr_effective_collation_for_table(expr, &table_schema, effective_label)
+                }));
                 sort_rows_by_order_terms_with_table(
                     &mut result,
                     &select.order_by,
@@ -146111,6 +146291,30 @@ impl Connection {
             }
         }
 
+        // These scans are never narrowed by a MATCH, so the index answers
+        // each one an ON clause of the parenthesized join holds.
+        let _vtab_match_terms = VtabMatchTermsGuard::push();
+        #[cfg(feature = "ext-fts5")]
+        {
+            let on_exprs: Vec<&Expr> = effective
+                .joins
+                .iter()
+                .filter_map(|join| match &join.constraint {
+                    Some(JoinConstraint::On(on_expr)) => Some(on_expr),
+                    _ => None,
+                })
+                .collect();
+            lean_future(|| {
+                self.resolve_fts5_match_terms(
+                    &on_exprs,
+                    &table_sources,
+                    &col_map,
+                    Some(&table_rows),
+                )
+            })
+            .await?;
+        }
+
         let primary_width = table_sources[0].scan_width();
         let mut combined: Vec<Vec<SqliteValue>> = std::mem::take(&mut table_rows[0])
             .into_iter()
@@ -146161,6 +146365,15 @@ impl Connection {
                         self.pre_resolve_non_correlated_subqueries_in_expr(on_expr, params)
                     })
                     .await?;
+                    // A MATCH pattern that held a subquery is a value now.
+                    #[cfg(feature = "ext-fts5")]
+                    {
+                        let exprs = [&resolved];
+                        lean_future(|| {
+                            self.resolve_fts5_match_terms(&exprs, &table_sources, &col_map, None)
+                        })
+                        .await?;
+                    }
                     resolved_on_constraint = JoinConstraint::On(resolved);
                     Some(&resolved_on_constraint)
                 } else {
@@ -146947,22 +147160,43 @@ impl Connection {
             .joins
             .iter()
             .any(|j| matches!(j.join_type.kind, JoinKind::Right | JoinKind::Full));
+        let on_match_terms = |source: usize| {
+            let mut terms = Vec::new();
+            for (added, join) in (1..).zip(&from.joins) {
+                if let Some(JoinConstraint::On(on_expr)) = &join.constraint
+                    && join_on_prunes_source(join.join_type.kind, added, source)
+                {
+                    flatten_and_terms(on_expr, &mut terms);
+                }
+            }
+            terms.retain(|term| matches!(term, Expr::Like { op: LikeOp::Match, .. }));
+            terms
+        };
+        let _vtab_match_terms = VtabMatchTermsGuard::push();
         let mut live_vtab_scan_plans = Vec::with_capacity(table_sources.len());
-        let mut next_slot = 0;
         for (src_idx, src) in table_sources.iter().enumerate() {
-            let source_slots = next_slot..next_slot + src.scan_width();
-            next_slot = source_slots.end;
             if !limit_is_zero
                 && src.local_table_binding().is_some()
                 && self.has_live_vtab_instance(&src.table_name)
             {
-                live_vtab_scan_plans.push(Some(self.plan_live_vtab_scan(
+                let slots = join_source_slots(&table_sources, src_idx);
+                let plan = self.plan_live_vtab_scan(
                     src,
                     resolved_where_clause,
+                    &on_match_terms(src_idx),
                     &col_map,
-                    &source_slots,
+                    &slots,
                     src_idx == 0 && primary_null_extendable,
-                )?));
+                )?;
+                for (operand, pattern) in &plan.matched {
+                    VtabMatchTermsGuard::record(VtabMatchTerm {
+                        operand: operand.clone(),
+                        pattern: pattern.clone(),
+                        slots: slots.clone(),
+                        rows: VtabMatchRows::Scanned,
+                    });
+                }
+                live_vtab_scan_plans.push(Some(plan));
             } else {
                 live_vtab_scan_plans.push(None);
             }
@@ -147035,56 +147269,39 @@ impl Connection {
             #[cfg(feature = "ext-fts5")]
             {
                 let mut context = Fts5AuxContext::default();
-                for (src_idx, src) in table_sources.iter().enumerate() {
-                    if src.local_table_binding().is_none() {
+                for (src, plan) in table_sources.iter().zip(&live_vtab_scan_plans) {
+                    let Some(plan) = plan.as_ref().filter(|plan| {
+                        plan.idx_num == 1 && self.is_live_fts5_instance(&src.table_name)
+                    }) else {
                         continue;
-                    }
+                    };
                     let mut fts5_source_names = vec![src.table_name.as_str()];
                     if let Some(alias) = src.alias.as_deref() {
                         fts5_source_names.push(alias);
                     }
-                    let needs_projected_fts5_aux_context =
-                        columns.iter().any(|column| {
-                            result_column_needs_fts5_aux_context(column, &fts5_source_names)
-                        }) || select.order_by.iter().any(|ordering| {
-                            expr_needs_fts5_aux_context(&ordering.expr, &fts5_source_names)
-                        }) || where_clause.as_deref().is_some_and(|clause| {
-                            // A `rank`/aux-function reference in the WHERE clause (e.g.
-                            // `WHERE t MATCH '...' AND rank < 0`) also needs the aux
-                            // context built from the FULL WHERE — otherwise the MATCH
-                            // query, already claimed out of the residual by the vtab
-                            // scan plan, is invisible here and `rank` fails to resolve.
-                            expr_needs_fts5_aux_context(clause, &fts5_source_names)
-                        });
-                    let residual_where = live_vtab_scan_plans
-                        .get(src_idx)
-                        .and_then(Option::as_ref)
-                        .and_then(|plan| plan.residual_where.as_ref());
-                    // Only the PRIMARY source's scan plan rewrites the
-                    // effective WHERE evaluated against joined rows. A MATCH
-                    // claimed by a NON-primary source's own plan therefore
-                    // still reaches the generic join filter, which can only
-                    // evaluate the table-label operand through this aux
-                    // context — so non-primary sources must collect from the
-                    // full WHERE clause, not their residual.
-                    let match_query_source = if needs_projected_fts5_aux_context || src_idx > 0 {
-                        where_clause.as_deref()
-                    } else {
-                        residual_where
-                    };
+                    // Scoring reads every hit's statistics, so only a query
+                    // that asks for `rank` or an auxiliary function pays for
+                    // it, wherever it does so.
+                    let needs_context =
+                        |expr: &Expr| expr_needs_fts5_aux_context(expr, &fts5_source_names);
+                    if !(columns.iter().any(|column| {
+                        result_column_needs_fts5_aux_context(column, &fts5_source_names)
+                    }) || select.order_by.iter().any(|term| needs_context(&term.expr))
+                        || where_clause.as_deref().is_some_and(needs_context)
+                        || group_by.iter().any(needs_context)
+                        || having.as_deref().is_some_and(needs_context)
+                        || from.joins.iter().any(|join| {
+                            matches!(&join.constraint, Some(JoinConstraint::On(on_expr))
+                                if needs_context(on_expr))
+                        }))
+                    {
+                        continue;
+                    }
                     // xBestIndex already bound and rewrote column MATCH as
                     // "column : (query)". Use exactly those arguments for
                     // scoring and markup, including multiple AND constraints.
-                    // Plain primary scans must stay lazy and skip scoring.
-                    let queries = if (needs_projected_fts5_aux_context || src_idx > 0)
-                        && let Some(plan) = live_vtab_scan_plans.get(src_idx).and_then(Option::as_ref)
-                        && plan.idx_num == 1
-                        && self.is_live_fts5_instance(&src.table_name)
-                    {
-                        plan.args.iter().map(SqliteValue::to_text).collect()
-                    } else {
-                        collect_fts5_match_queries_for_source(match_query_source, &src.table_name)
-                    };
+                    let queries: Vec<String> =
+                        plan.args.iter().map(SqliteValue::to_text).collect();
                     // bd-pulz6: capture any `rank MATCH '<bm25(...)>'` directive's
                     // column weights so `rank` (in SELECT / ORDER BY) re-ranks with
                     // them instead of the default all-ones weighting.
@@ -147124,6 +147341,25 @@ impl Connection {
                 expr_references_only_col_map(expr, &col_map[..primary_width]).then_some(expr)
             })
         };
+        // The filter pushed into the primary scan needs the MATCH terms whose
+        // pattern is fixed; the others wait for the rows their pattern reads.
+        #[cfg(feature = "ext-fts5")]
+        let match_term_exprs = live_vtab_scan_plans.iter().any(Option::is_some).then(|| {
+            effective_where_clause_for_eval
+                .into_iter()
+                .chain(from.joins.iter().filter_map(|join| match &join.constraint {
+                    Some(JoinConstraint::On(on_expr)) => Some(on_expr),
+                    _ => None,
+                }))
+                .collect::<Vec<&Expr>>()
+        });
+        #[cfg(feature = "ext-fts5")]
+        if let Some(exprs) = &match_term_exprs {
+            lean_future(|| {
+                self.resolve_fts5_match_terms(exprs, &table_sources, &col_map, None)
+            })
+            .await?;
+        }
 
         // GH#386: two-table INNER JOIN outer-IPK keyset LIMIT pushdown. When
         // the ORDER BY is exactly the outer scan key, stream the outer scan
@@ -147354,6 +147590,13 @@ impl Connection {
         } else {
             Some(Fts5AuxContextGuard::push(fts5_aux_context))
         };
+        #[cfg(feature = "ext-fts5")]
+        if let Some(exprs) = &match_term_exprs {
+            lean_future(|| {
+                self.resolve_fts5_match_terms(exprs, &table_sources, &col_map, Some(&table_rows))
+            })
+            .await?;
+        }
 
         // ── 4. Perform joins ──
         // Start with primary table rows as "left" side.
@@ -147661,6 +147904,15 @@ impl Connection {
                         self.pre_resolve_non_correlated_subqueries_in_expr(on_expr, params)
                     })
                     .await?;
+                    // A MATCH pattern that held a subquery is a value now.
+                    #[cfg(feature = "ext-fts5")]
+                    {
+                        let exprs = [&resolved];
+                        lean_future(|| {
+                            self.resolve_fts5_match_terms(&exprs, &table_sources, &col_map, None)
+                        })
+                        .await?;
+                    }
                     resolved_on_constraint = JoinConstraint::On(resolved);
                     Some(&resolved_on_constraint)
                 } else {
@@ -195502,66 +195754,14 @@ fn evaluate_having_value(
             not,
             escape,
             ..
-        } => {
-            let val = evaluate_having_value(inner, values, columns, group_rows, col_map)?;
-            let pat = evaluate_having_value(pattern, values, columns, group_rows, col_map)?;
-            let escape_value = if let Some(escape_expr) = escape.as_deref() {
-                Some(evaluate_having_value(
-                    escape_expr,
-                    values,
-                    columns,
-                    group_rows,
-                    col_map,
-                )?)
-            } else {
-                None
-            };
-            if let Some(result) = invoke_current_registered_pattern_operator(
-                *op,
-                pattern,
-                inner,
-                escape.as_deref(),
-                &pat,
-                &val,
-                escape_value.as_ref(),
-                *not,
-                col_map,
-            ) {
-                return result;
-            }
-            if let Some(result) = builtin_like_or_glob(*op, &pat, &val, escape_value.as_ref(), *not)
-            {
-                return result;
-            }
-            if val.is_null()
-                || pat.is_null()
-                || escape_value.as_ref().is_some_and(SqliteValue::is_null)
-            {
-                return Ok(SqliteValue::Null);
-            }
-            let s = val.to_text();
-            let p = pat.to_text();
-            let matched = match op {
-                LikeOp::Like | LikeOp::Glob => {
-                    unreachable!("builtin_like_or_glob answers LIKE and GLOB")
-                }
-                LikeOp::Match => {
-                    let match_row = group_rows
-                        .bare_row()
-                        .map_or(&[][..], |row| row.as_slice());
-                    match_query_with_table_columns(inner, &p, &s, match_row, col_map)
-                }
-                // A registered regexp() was dispatched above; without one,
-                // SQLite refuses the statement, so fail rather than drop the
-                // group (bd-rz27h; same as `eval_join_expr`).
-                LikeOp::Regexp => {
-                    return Err(FrankenError::Internal(
-                        "no such function: regexp".to_owned(),
-                    ));
-                }
-            };
-            Ok(SqliteValue::Integer(i64::from(*not != matched)))
-        }
+        } => eval_join_like(
+            (inner, pattern, escape.as_deref()),
+            *op,
+            *not,
+            |e| evaluate_having_value(e, values, columns, group_rows, col_map),
+            group_rows.bare_row().map_or(&[][..], |row| row.as_slice()),
+            col_map,
+        ),
 
         // `->` / `->>` dispatch to the registered JSON operators, as in
         // `eval_join_expr` (bd-rz27h: they used to fall to the NULL arm).
@@ -199003,7 +199203,13 @@ fn group_keys_support_hash_grouping(collations: &[Option<String>]) -> bool {
 /// Determine the effective collation for a GROUP BY expression.
 /// Explicit COLLATE in the expression takes priority, otherwise
 /// inherit the column's declared collation from the table schema.
-fn expr_effective_collation_for_table(expr: &Expr, schema: &TableSchema) -> Option<String> {
+/// `label` is the name the query knows the source by, its alias if it has
+/// one: `GROUP BY t.name` names a column of `FROM words AS t` (bd-ga1cl).
+fn expr_effective_collation_for_table(
+    expr: &Expr,
+    schema: &TableSchema,
+    label: &str,
+) -> Option<String> {
     if let Some(collation) = first_explicit_collation_name(expr) {
         return Some(collation.to_owned());
     }
@@ -199016,11 +199222,9 @@ fn expr_effective_collation_for_table(expr: &Expr, schema: &TableSchema) -> Opti
         };
     }
     if let Expr::Column(cr, _) = source {
-        if cr
-            .table
-            .as_deref()
-            .is_some_and(|table| !table.eq_ignore_ascii_case(&schema.name))
-        {
+        if cr.table.as_deref().is_some_and(|table| {
+            !table.eq_ignore_ascii_case(label) && !table.eq_ignore_ascii_case(&schema.name)
+        }) {
             return None;
         }
         return schema
@@ -211790,7 +211994,7 @@ struct SelectColumnReferenceScope {
     output_aliases: Vec<SelectOutputAlias>,
     nested_alias_use: SelectOutputAliasUse,
     valid_qualifiers: Vec<String>,
-    match_table_names: Vec<String>,
+    match_table_names: Vec<MatchTableName>,
     fts5_rank_table_names: Vec<String>,
     approximate_col_map: Vec<SelectApproximateColumn>,
 }
@@ -212160,7 +212364,7 @@ impl SelectColumnReferenceScope {
         source_column_names: &mut F,
         col_map: &mut Vec<(String, String, bool)>,
         using_skip: &mut HashSet<usize>,
-        match_table_names: &mut Vec<String>,
+        match_table_names: &mut Vec<MatchTableName>,
         fts5_rank_table_names: &mut Vec<String>,
         approximate_col_map: &mut Vec<SelectApproximateColumn>,
         layout_width_is_exact: &mut bool,
@@ -212296,7 +212500,7 @@ impl SelectColumnReferenceScope {
         source_column_names: &mut F,
         col_map: &mut Vec<(String, String, bool)>,
         using_skip: &mut HashSet<usize>,
-        match_table_names: &mut Vec<String>,
+        match_table_names: &mut Vec<MatchTableName>,
         fts5_rank_table_names: &mut Vec<String>,
         approximate_col_map: &mut Vec<SelectApproximateColumn>,
         layout_width_is_exact: &mut bool,
@@ -212342,7 +212546,7 @@ impl SelectColumnReferenceScope {
             width_is_exact,
         } = source_column_names(source)?;
         if is_live_fts5 && let TableOrSubquery::Table { name, alias, .. } = source {
-            match_table_names.push(name.name.clone());
+            match_table_names.push(MatchTableName::new(name, alias.as_deref()));
             fts5_rank_table_names.push(alias.as_ref().unwrap_or(&name.name).clone());
         }
         *layout_width_is_exact &= width_is_exact;
@@ -212435,11 +212639,7 @@ impl SelectColumnReferenceScope {
         matches!(
             expr,
             Expr::Column(column, _)
-                if column.table.is_none()
-                    && self
-                        .match_table_names
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(&column.column))
+                if self.match_table_names.iter().any(|table| table.is_named_by(column))
         )
     }
 
@@ -222996,6 +223196,8 @@ struct LiveVtabScanPlan {
     idx_str: Option<String>,
     args: Vec<SqliteValue>,
     residual_where: Option<Expr>,
+    /// Operand and pattern of each MATCH the scan enforces.
+    matched: Vec<(Expr, Expr)>,
 }
 
 /// Fold only fixed operands. A bound can be evaluated again as a residual,
@@ -223301,6 +223503,299 @@ fn with_current_fts5_aux_context<T>(f: impl FnOnce(Option<&Fts5AuxContext>) -> T
         let stack = stack.borrow();
         f(stack.last())
     })
+}
+
+/// bd-m7jnv: one `operand MATCH pattern` of the running SELECT over a virtual
+/// table. Only the table's module can evaluate a MATCH, so its answer is taken
+/// from the module once and looked up here for each joined row.
+struct VtabMatchTerm {
+    operand: Expr,
+    pattern: Expr,
+    /// The slots of the table's row in the joined row; an outer join that
+    /// extends the table leaves them all NULL.
+    slots: std::ops::Range<usize>,
+    rows: VtabMatchRows,
+}
+
+/// The rowids that match a query, or the message with which FTS5 refuses it.
+#[cfg(feature = "ext-fts5")]
+type MatchedRowids = std::result::Result<HashSet<i64>, String>;
+
+enum VtabMatchRows {
+    /// The table's scan returned only rows the module matched.
+    Scanned,
+    /// The pattern is fixed for the statement.
+    #[cfg(feature = "ext-fts5")]
+    Fixed(MatchedRowids),
+    /// The pattern reads another table's row: the answer for each text it
+    /// takes there.
+    #[cfg(feature = "ext-fts5")]
+    PerText(HashMap<String, MatchedRowids>),
+}
+
+impl VtabMatchTerm {
+    /// Whether `row` matches, or `None` for a row extended with NULLs.
+    fn matches(
+        &self,
+        row: &[SqliteValue],
+        #[cfg_attr(not(feature = "ext-fts5"), allow(unused_variables))]
+        col_map: &[(String, String, bool)],
+    ) -> Result<Option<bool>> {
+        let Some(table_row) = row.get(self.slots.clone()) else {
+            return Err(match_out_of_context_error());
+        };
+        if table_row.iter().all(SqliteValue::is_null) {
+            return Ok(None);
+        }
+        #[cfg(feature = "ext-fts5")]
+        let contains = |rowids: &MatchedRowids| match rowids {
+            // The rowid follows the declared columns of an FTS5 source.
+            Ok(rowids) => Ok(Some(
+                table_row
+                    .last()
+                    .is_some_and(|rowid| rowids.contains(&rowid.to_integer())),
+            )),
+            Err(message) => Err(FrankenError::function_error(message.clone())),
+        };
+        match &self.rows {
+            VtabMatchRows::Scanned => Ok(Some(true)),
+            #[cfg(feature = "ext-fts5")]
+            VtabMatchRows::Fixed(rowids) => contains(rowids),
+            #[cfg(feature = "ext-fts5")]
+            VtabMatchRows::PerText(rowids_by_text) => rowids_by_text
+                .get(&eval_join_expr(&self.pattern, row, col_map)?.to_text())
+                .map_or_else(|| Err(match_out_of_context_error()), contains),
+        }
+    }
+}
+
+thread_local! {
+    /// The MATCH terms of each join being executed, the innermost last.
+    static CURRENT_VTAB_MATCH_TERMS: RefCell<Vec<Vec<Arc<VtabMatchTerm>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Scopes the MATCH terms of one join. A nested SELECT opens its own scope, so
+/// it never takes an equal term of the join around it for its own.
+struct VtabMatchTermsGuard;
+
+impl VtabMatchTermsGuard {
+    fn push() -> Self {
+        CURRENT_VTAB_MATCH_TERMS.with(|stack| stack.borrow_mut().push(Vec::new()));
+        Self
+    }
+
+    fn record(term: VtabMatchTerm) {
+        CURRENT_VTAB_MATCH_TERMS.with(|stack| {
+            if let Some(terms) = stack.borrow_mut().last_mut() {
+                terms.push(Arc::new(term));
+            }
+        });
+    }
+
+    fn find(operand: &Expr, pattern: &Expr) -> Option<Arc<VtabMatchTerm>> {
+        CURRENT_VTAB_MATCH_TERMS.with(|stack| {
+            stack
+                .borrow()
+                .last()?
+                .iter()
+                .find(|term| term.operand == *operand && term.pattern == *pattern)
+                .cloned()
+        })
+    }
+}
+
+impl Drop for VtabMatchTermsGuard {
+    fn drop(&mut self) {
+        let popped = CURRENT_VTAB_MATCH_TERMS.with(|stack| stack.borrow_mut().pop());
+        drop(popped);
+    }
+}
+
+/// SQLite's `match()` is a placeholder that only reports this, for a MATCH
+/// that no virtual table took as a constraint.
+fn match_out_of_context_error() -> FrankenError {
+    FrankenError::function_error("unable to use function MATCH in the requested context")
+}
+
+/// Whether the ON of a `kind` join that adds source `added` may keep a row of
+/// `source` that fails one of its terms out of the join altogether, when the
+/// term also fails for `source` extended with NULLs, as a MATCH does. The rows
+/// an outer join preserves must stay.
+const fn join_on_prunes_source(kind: JoinKind, added: usize, source: usize) -> bool {
+    match kind {
+        JoinKind::Inner | JoinKind::Cross => source <= added,
+        JoinKind::Left => source == added,
+        JoinKind::Right => source < added,
+        JoinKind::Full => false,
+    }
+}
+
+/// The slots of one source's row in the joined row.
+fn join_source_slots(sources: &[JoinTableSource], index: usize) -> std::ops::Range<usize> {
+    let start = sources[..index].iter().map(JoinTableSource::scan_width).sum();
+    start..start + sources[index].scan_width()
+}
+
+/// Collect operand and pattern of every MATCH that evaluating `expr` can
+/// reach. A subquery's MATCH belongs to the subquery's own FROM.
+#[cfg(feature = "ext-fts5")]
+fn collect_match_terms<'a>(expr: &'a Expr, terms: &mut Vec<(&'a Expr, &'a Expr)>) {
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::Like {
+                expr: operand,
+                pattern,
+                op,
+                escape,
+                ..
+            } => {
+                if *op == LikeOp::Match && escape.is_none() {
+                    terms.push((operand, pattern));
+                }
+                pending.extend([operand.as_ref(), pattern.as_ref()]);
+                pending.extend(escape.as_deref());
+            }
+            Expr::BinaryOp { left, right, .. }
+            | Expr::JsonAccess {
+                expr: left,
+                path: right,
+                ..
+            } => pending.extend([left.as_ref(), right.as_ref()]),
+            Expr::UnaryOp { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::IsNull { expr, .. } => pending.push(expr),
+            Expr::Between {
+                expr, low, high, ..
+            } => pending.extend([expr.as_ref(), low.as_ref(), high.as_ref()]),
+            Expr::In { expr, set, .. } => {
+                pending.push(expr);
+                if let InSet::List(items) = set {
+                    pending.extend(items);
+                }
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                pending.extend(operand.as_deref());
+                pending.extend(whens.iter().flat_map(|(when, then)| [when, then]));
+                pending.extend(else_expr.as_deref());
+            }
+            Expr::FunctionCall {
+                args: FunctionArgs::List(args),
+                ..
+            } => pending.extend(args),
+            Expr::RowValue(values, _) => pending.extend(values),
+            _ => {}
+        }
+    }
+}
+
+/// Each text that `pattern` takes over the loaded rows of the sources it
+/// reads, any of which an outer join may also extend with NULLs. `None` when
+/// it reads the row of `target`, the table it is to be matched against, or
+/// needs a subquery.
+#[cfg(feature = "ext-fts5")]
+fn match_pattern_texts(
+    pattern: &Expr,
+    target: usize,
+    sources: &[JoinTableSource],
+    col_map: &[(String, String, bool)],
+    table_rows: &[Vec<Vec<SqliteValue>>],
+) -> Option<HashSet<String>> {
+    type SourceRows<'a> = (std::ops::Range<usize>, &'a [Vec<SqliteValue>]);
+
+    fn visit(
+        pattern: &Expr,
+        col_map: &[(String, String, bool)],
+        reads: &[SourceRows<'_>],
+        row: &mut [SqliteValue],
+        texts: &mut HashSet<String>,
+    ) {
+        let Some(((slots, source_rows), rest)) = reads.split_first() else {
+            // A pattern that fails here fails again for the row that reaches
+            // it, which reports the error.
+            if let Ok(value) = eval_join_expr(pattern, row, col_map) {
+                texts.insert(value.to_text());
+            }
+            return;
+        };
+        for source_row in *source_rows {
+            for (slot, value) in row[slots.clone()].iter_mut().zip(source_row) {
+                slot.clone_from(value);
+            }
+            visit(pattern, col_map, rest, row, texts);
+        }
+        row[slots.clone()].fill(SqliteValue::Null);
+        visit(pattern, col_map, rest, row, texts);
+    }
+
+    if expr_has_any_subquery(pattern) {
+        return None;
+    }
+    let mut read_slots = BTreeSet::new();
+    visit_expr_column_refs(pattern, &mut |col_ref| {
+        read_slots.insert(resolve_join_expr_column_index(col_ref, col_map)?);
+        Ok(())
+    })
+    .ok()?;
+    let mut reads: Vec<SourceRows<'_>> = Vec::new();
+    for (index, rows) in table_rows.iter().enumerate() {
+        let slots = join_source_slots(sources, index);
+        if read_slots.range(slots.clone()).next().is_none() {
+            continue;
+        }
+        if index == target {
+            return None;
+        }
+        reads.push((slots, rows));
+    }
+    let mut row = vec![SqliteValue::Null; col_map.len()];
+    let mut texts = HashSet::new();
+    visit(pattern, col_map, &reads, &mut row, &mut texts);
+    Some(texts)
+}
+
+/// The FTS5 query that restricts `query` to `column`, for `column MATCH query`.
+#[cfg_attr(not(feature = "ext-fts5"), allow(dead_code))]
+fn fts5_column_match_query(column: &str, query: &SqliteValue) -> SqliteValue {
+    SqliteValue::Text(format!("{column} : ({})", query.to_text()).into())
+}
+
+/// The value of a MATCH pattern that reads no table, or `None` when it does.
+fn constant_match_pattern(pattern: &Expr) -> Option<Result<SqliteValue>> {
+    eval_live_vtab_constant_expr(pattern).map(Ok).or_else(|| {
+        (!expr_references_any_column(pattern)).then(|| eval_join_expr(pattern, &[], &[]))
+    })
+}
+
+/// The answer to `operand [NOT] MATCH pattern` for `row` when a virtual table
+/// of the running SELECT supplied it (bd-m7jnv). `None` leaves the operator to
+/// a registered `match()`, except that a table name is no value to pass to it.
+fn eval_vtab_match(
+    operand: &Expr,
+    pattern: &Expr,
+    not: bool,
+    row: &[SqliteValue],
+    col_map: &[(String, String, bool)],
+) -> Option<Result<SqliteValue>> {
+    if let Some(term) = VtabMatchTermsGuard::find(operand, pattern) {
+        return Some(term.matches(row, col_map).map(|matched| {
+            matched.map_or(SqliteValue::Null, |matched| {
+                SqliteValue::Integer(i64::from(matched != not))
+            })
+        }));
+    }
+    match operand {
+        Expr::Column(col_ref, _) if resolve_join_expr_column_index(col_ref, col_map).is_err() => {
+            Some(Err(match_out_of_context_error()))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -226233,11 +226728,19 @@ fn eval_live_vtab_constant_expr(expr: &Expr) -> Option<SqliteValue> {
     }
 }
 
-fn is_vtab_table_match_operand(expr: &Expr, table_name: &str) -> bool {
+/// Whether a MATCH operand names the whole virtual table of `source`: the
+/// table's own name, alone or qualified with the source's label. SQLite
+/// declares it as a hidden column of the table, so an alias does not replace it.
+fn is_vtab_table_match_operand(expr: &Expr, source: &JoinTableSource) -> bool {
     matches!(
         expr,
         Expr::Column(col_ref, _)
-            if col_ref.table.is_none() && col_ref.column.eq_ignore_ascii_case(table_name)
+            if col_ref.column.eq_ignore_ascii_case(&source.table_name)
+                && col_ref.table.as_deref().is_none_or(|qualifier| {
+                    qualifier.eq_ignore_ascii_case(
+                        source.alias.as_deref().unwrap_or(&source.table_name),
+                    )
+                })
     )
 }
 
@@ -226265,7 +226768,7 @@ fn extract_live_vtab_constraint_candidate(
     expr: &Expr,
     col_map: &[(String, String, bool)],
     source_slots: &std::ops::Range<usize>,
-    table_name: &str,
+    source: &JoinTableSource,
 ) -> Option<LiveVtabConstraintCandidate> {
     match expr {
         Expr::BinaryOp {
@@ -226312,13 +226815,13 @@ fn extract_live_vtab_constraint_candidate(
             not: false,
             ..
         } => {
-            let value = eval_live_vtab_constant_expr(pattern)?;
+            let value = constant_match_pattern(pattern)?.ok()?;
             // Whole-table `<table> MATCH` and first-column `<col0> MATCH` both
             // map to constraint column 0, so the column index alone cannot
             // distinguish them. Carry the column *name* separately for the
             // column-restricted case so the fts5 planner can rewrite the query
             // to `<col> : (<q>)` without that ambiguity. (GH #249)
-            let (column, column_name) = if is_vtab_table_match_operand(inner, table_name) {
+            let (column, column_name) = if is_vtab_table_match_operand(inner, source) {
                 (0, None)
             } else if let Expr::Column(col_ref, _) = inner.as_ref() {
                 (
@@ -226340,47 +226843,6 @@ fn extract_live_vtab_constraint_candidate(
         }
         _ => None,
     }
-}
-
-#[cfg(feature = "ext-fts5")]
-fn is_fts5_table_label_match(expr: &Expr, table_name: &str) -> bool {
-    matches!(
-        expr,
-        Expr::Column(col_ref, _)
-            if col_ref.table.is_none() && col_ref.column.eq_ignore_ascii_case(table_name)
-    )
-}
-
-#[cfg(feature = "ext-fts5")]
-fn collect_fts5_match_queries_for_source(
-    where_clause: Option<&Expr>,
-    table_name: &str,
-) -> Vec<String> {
-    let Some(where_clause) = where_clause else {
-        return Vec::new();
-    };
-
-    let mut terms = Vec::new();
-    flatten_and_terms(where_clause, &mut terms);
-
-    let mut queries = Vec::new();
-    for term in terms {
-        if let Expr::Like {
-            expr,
-            pattern,
-            op: LikeOp::Match,
-            not: false,
-            ..
-        } = term
-            && is_fts5_table_label_match(expr, table_name)
-            && let Some(query) = eval_live_vtab_constant_expr(pattern)
-            && !query.is_null()
-        {
-            queries.push(query.to_text());
-        }
-    }
-
-    queries
 }
 
 fn maybe_filter_primary_join_rows(
@@ -226907,27 +227369,6 @@ fn try_eval_fts5_rank_column(
     _col_map: &[(String, String, bool)],
 ) -> Result<Option<SqliteValue>> {
     Ok(None)
-}
-
-#[cfg(feature = "ext-fts5")]
-fn resolve_fts5_row_table_label(
-    table_label: &str,
-    _col_map: &[(String, String, bool)],
-) -> Option<String> {
-    with_current_fts5_aux_context(|ctx_opt| {
-        ctx_opt.and_then(|ctx| {
-            ctx.table(table_label)
-                .map(|table_ctx| table_ctx.row_table_label.clone())
-        })
-    })
-}
-
-#[cfg(not(feature = "ext-fts5"))]
-fn resolve_fts5_row_table_label(
-    _table_label: &str,
-    _col_map: &[(String, String, bool)],
-) -> Option<String> {
-    None
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -228360,7 +228801,8 @@ fn invoke_current_registered_pattern_operator(
 }
 
 /// `inner [NOT] LIKE pattern [ESCAPE escape]` and its siblings, with `eval`
-/// giving the value of each operand.
+/// giving the value of each operand. A MATCH that the full-text index of a
+/// source answers is looked up for `row`.
 fn eval_join_like(
     (inner, pattern, escape): (&Expr, &Expr, Option<&Expr>),
     op: LikeOp,
@@ -228369,6 +228811,11 @@ fn eval_join_like(
     row: &[SqliteValue],
     col_map: &[(String, String, bool)],
 ) -> Result<SqliteValue> {
+    if op == LikeOp::Match
+        && let Some(result) = eval_vtab_match(inner, pattern, not, row, col_map)
+    {
+        return result;
+    }
     let val = eval(inner)?;
     let pat = eval(pattern)?;
     let escape_value = escape.map(eval).transpose()?;
@@ -228385,26 +228832,7 @@ fn eval_join_like(
     ) {
         return result;
     }
-    if let Some(result) = builtin_like_or_glob(op, &pat, &val, escape_value.as_ref(), not) {
-        return result;
-    }
-    if val.is_null() || pat.is_null() || escape_value.as_ref().is_some_and(SqliteValue::is_null) {
-        return Ok(SqliteValue::Null);
-    }
-    let s = val.to_text();
-    let p = pat.to_text();
-    let matched = match op {
-        LikeOp::Like | LikeOp::Glob => {
-            unreachable!("builtin_like_or_glob answers LIKE and GLOB")
-        }
-        LikeOp::Match => match_query_with_table_columns(inner, &p, &s, row, col_map),
-        LikeOp::Regexp => {
-            return Err(FrankenError::Internal(
-                "no such function: regexp".to_owned(),
-            ));
-        }
-    };
-    Ok(SqliteValue::Integer(i64::from(not != matched)))
+    builtin_pattern_operator(op, &pat, &val, escape_value.as_ref(), not)
 }
 
 /// `source -> path` or `source ->> path`, given both operands' values.
@@ -228455,19 +228883,6 @@ pub(crate) fn eval_join_expr(
             }
             if let Some(rank) = try_eval_fts5_rank_column(col_ref, row, col_map)? {
                 return Ok(rank);
-            }
-
-            // FTS-style shorthand: `<table_name> MATCH 'query'` uses the table
-            // identifier as an implicit document-text operand.
-            if table_prefix.is_none()
-                && let Some(row_table_label) = resolve_fts5_row_table_label(col_name, col_map)
-            {
-                let text = collect_match_columns(&row_table_label, row, col_map)
-                    .into_iter()
-                    .map(|(_, value)| value)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                return Ok(SqliteValue::Text(text.into()));
             }
 
             Err(FrankenError::Internal(format!(
@@ -230133,210 +230548,26 @@ fn eval_join_row_value_comparison(
 
 /// `value LIKE pattern [ESCAPE escape]` or `value GLOB pattern`, with `NOT`
 /// applied, as the builtin `like()` / `glob()` answer it (bd-6lhtj): the
-/// pattern's length limit, then the ESCAPE check, then NULL. `None` for MATCH
-/// and REGEXP, which the caller evaluates. GLOB has no ESCAPE operand.
-fn builtin_like_or_glob(
+/// pattern's length limit, then the ESCAPE check, then NULL. GLOB has no
+/// ESCAPE operand. No builtin answers MATCH, which only a virtual table can,
+/// or REGEXP, so either is the error SQLite gives without a registered one.
+fn builtin_pattern_operator(
     op: LikeOp,
     pattern: &SqliteValue,
     value: &SqliteValue,
     escape: Option<&SqliteValue>,
     not: bool,
-) -> Option<Result<SqliteValue>> {
-    let result = match op {
+) -> Result<SqliteValue> {
+    let answer = match op {
         LikeOp::Like => fsqlite_func::evaluate_like(pattern, value, escape),
         LikeOp::Glob => fsqlite_func::evaluate_glob(pattern, value),
-        LikeOp::Match | LikeOp::Regexp => return None,
-    };
-    Some(result.map(|answer| match answer {
+        LikeOp::Match => Err(match_out_of_context_error()),
+        LikeOp::Regexp => Err(FrankenError::function_error("no such function: REGEXP")),
+    }?;
+    Ok(match answer {
         SqliteValue::Integer(matched) => SqliteValue::Integer(i64::from((matched != 0) != not)),
         other => other,
-    }))
-}
-
-/// Lightweight MATCH predicate for fallback paths.
-///
-/// Supports single-term search, quoted phrases, `AND`/`OR`, and `prefix*`.
-fn simple_match_query(query: &str, document: &str) -> bool {
-    fn eval_clause(clause: &str, text_lower: &str) -> bool {
-        let trimmed = clause.trim();
-        if trimmed.contains(" OR ") {
-            return trimmed
-                .split(" OR ")
-                .any(|part| eval_clause(part, text_lower));
-        }
-        if trimmed.contains(" AND ") {
-            return trimmed
-                .split(" AND ")
-                .all(|part| eval_clause(part, text_lower));
-        }
-        simple_match_term(trimmed, text_lower)
-    }
-
-    let text_lower = document.to_ascii_lowercase();
-    eval_clause(query, &text_lower)
-}
-
-fn match_query_with_table_columns(
-    operand_expr: &Expr,
-    query: &str,
-    document: &str,
-    row: &[SqliteValue],
-    col_map: &[(String, String, bool)],
-) -> bool {
-    if let Expr::Column(col_ref, _) = operand_expr
-        && col_ref.table.is_none()
-        && let Some(row_table_label) = resolve_fts5_row_table_label(&col_ref.column, col_map)
-    {
-        let columns = collect_match_columns(&row_table_label, row, col_map);
-        return simple_match_query_with_columns(query, document, &columns);
-    }
-
-    simple_match_query(query, document)
-}
-
-fn collect_match_columns(
-    table_name: &str,
-    row: &[SqliteValue],
-    col_map: &[(String, String, bool)],
-) -> Vec<(String, String)> {
-    col_map
-        .iter()
-        .enumerate()
-        .filter(|(_, (table, _, hidden))| table.eq_ignore_ascii_case(table_name) && !hidden)
-        .filter_map(|(idx, (_, column, _))| {
-            let value = row.get(idx)?;
-            if matches!(value, SqliteValue::Null) {
-                return None;
-            }
-            Some((column.clone(), sqlite_value_to_text(value)))
-        })
-        .collect()
-}
-
-#[cfg(feature = "ext-fts5")]
-fn simple_match_query_with_columns(
-    query: &str,
-    document: &str,
-    columns: &[(String, String)],
-) -> bool {
-    let Ok(tokens) = parse_fts5_query(query) else {
-        return simple_match_query(query, document);
-    };
-    let Ok(expr) = build_expr(&tokens) else {
-        return simple_match_query(query, document);
-    };
-    simple_match_fts5_expr(&expr, document, columns)
-}
-
-#[cfg(not(feature = "ext-fts5"))]
-fn simple_match_query_with_columns(
-    query: &str,
-    document: &str,
-    _columns: &[(String, String)],
-) -> bool {
-    simple_match_query(query, document)
-}
-
-#[cfg(feature = "ext-fts5")]
-fn simple_match_fts5_expr(expr: &Fts5Expr, document: &str, columns: &[(String, String)]) -> bool {
-    match expr {
-        Fts5Expr::Term(term) => simple_match_term(term, &document.to_lowercase()),
-        Fts5Expr::Prefix(prefix) => simple_match_prefix(prefix, &document.to_lowercase()),
-        Fts5Expr::Phrase(words) => simple_match_phrase(words, &document.to_lowercase()),
-        Fts5Expr::And(left, right) => {
-            simple_match_fts5_expr(left, document, columns)
-                && simple_match_fts5_expr(right, document, columns)
-        }
-        Fts5Expr::Or(left, right) => {
-            simple_match_fts5_expr(left, document, columns)
-                || simple_match_fts5_expr(right, document, columns)
-        }
-        Fts5Expr::Not(left, right) => {
-            simple_match_fts5_expr(left, document, columns)
-                && !simple_match_fts5_expr(right, document, columns)
-        }
-        Fts5Expr::Near(operands, _) => operands.iter().all(|operand| {
-            simple_match_fts5_expr(&Fts5Expr::from(operand.clone()), document, columns)
-        }),
-        Fts5Expr::ColumnFilter(column_name, inner) => {
-            let filtered_columns: Vec<(String, String)> = columns
-                .iter()
-                .filter(|(column, _)| column.eq_ignore_ascii_case(column_name))
-                .cloned()
-                .collect();
-            if filtered_columns.is_empty() {
-                return false;
-            }
-            let filtered_document = filtered_columns
-                .iter()
-                .map(|(_, text)| text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            simple_match_fts5_expr(inner, &filtered_document, &filtered_columns)
-        }
-        Fts5Expr::InitialToken(inner) => match inner.as_ref() {
-            Fts5Expr::Term(term) => document
-                .split_whitespace()
-                .next()
-                .is_some_and(|word| word.to_lowercase().contains(&term.to_lowercase())),
-            Fts5Expr::Prefix(prefix) => document
-                .split_whitespace()
-                .next()
-                .is_some_and(|word| word.to_lowercase().starts_with(&prefix.to_lowercase())),
-            Fts5Expr::Phrase(words) => document
-                .to_lowercase()
-                .starts_with(&words.join(" ").to_lowercase()),
-            _ => simple_match_fts5_expr(inner, document, columns),
-        },
-        Fts5Expr::PhrasePrefix(words, prefix) => {
-            let doc_lower = document.to_lowercase();
-            let phrase = words.join(" ").to_lowercase();
-            if !phrase.is_empty() && !doc_lower.contains(&phrase) {
-                return false;
-            }
-            simple_match_prefix(prefix, &doc_lower)
-        }
-    }
-}
-
-fn simple_match_term(term: &str, text_lower: &str) -> bool {
-    let mut normalized = term
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .to_lowercase();
-    if normalized.is_empty() {
-        return false;
-    }
-    if normalized.ends_with('*') {
-        normalized.pop();
-        if normalized.is_empty() {
-            return true;
-        }
-        return text_lower
-            .split_whitespace()
-            .any(|word| word.starts_with(&normalized));
-    }
-    text_lower.contains(&normalized)
-}
-
-#[cfg(feature = "ext-fts5")]
-fn simple_match_prefix(prefix: &str, text_lower: &str) -> bool {
-    let normalized = prefix.trim().to_lowercase();
-    if normalized.is_empty() {
-        return false;
-    }
-    text_lower
-        .split_whitespace()
-        .any(|word| word.starts_with(&normalized))
-}
-
-#[cfg(feature = "ext-fts5")]
-fn simple_match_phrase(words: &[String], text_lower: &str) -> bool {
-    if words.is_empty() {
-        return false;
-    }
-    text_lower.contains(&words.join(" ").to_lowercase())
+    })
 }
 
 /// Parse leading integer from a string, matching SQLite's prefix extraction.
@@ -231119,7 +231350,7 @@ fn validate_join_column_references(
     expr: &Expr,
     col_map: &[(String, String, bool)],
     using_skip: Option<&HashSet<usize>>,
-    match_table_names: &[&str],
+    match_table_names: &[MatchTableName],
     fts5_rank_table_names: &[&str],
 ) -> Result<()> {
     match expr {
@@ -231243,9 +231474,7 @@ fn validate_join_column_references(
             escape,
             ..
         } => {
-            if !matches!(op, LikeOp::Match)
-                || !is_join_match_table_operand(inner, match_table_names)
-            {
+            if !matches!(op, LikeOp::Match) || !names_match_table(inner, match_table_names)? {
                 validate_join_column_references(
                     inner,
                     col_map,
@@ -231326,7 +231555,7 @@ fn validate_join_column_references(
                 for (index, argument) in arguments.iter().enumerate() {
                     if index == 0
                         && is_fts5_aux_function_name(name)
-                        && is_join_match_table_operand(argument, match_table_names)
+                        && names_match_table(argument, match_table_names)?
                     {
                         continue;
                     }
@@ -231404,7 +231633,7 @@ fn validate_join_ordering_terms_column_references(
     order_by: &[OrderingTerm],
     col_map: &[(String, String, bool)],
     using_skip: Option<&HashSet<usize>>,
-    match_table_names: &[&str],
+    match_table_names: &[MatchTableName],
     fts5_rank_table_names: &[&str],
 ) -> Result<()> {
     for term in order_by {
@@ -231423,7 +231652,7 @@ fn validate_join_window_spec_column_references(
     window: &WindowSpec,
     col_map: &[(String, String, bool)],
     using_skip: Option<&HashSet<usize>>,
-    match_table_names: &[&str],
+    match_table_names: &[MatchTableName],
     fts5_rank_table_names: &[&str],
 ) -> Result<()> {
     for expr in &window.partition_by {
@@ -231467,7 +231696,7 @@ fn validate_join_frame_bound_column_references(
     bound: &FrameBound,
     col_map: &[(String, String, bool)],
     using_skip: Option<&HashSet<usize>>,
-    match_table_names: &[&str],
+    match_table_names: &[MatchTableName],
     fts5_rank_table_names: &[&str],
 ) -> Result<()> {
     match bound {
@@ -231486,13 +231715,56 @@ fn validate_join_frame_bound_column_references(
     }
 }
 
-/// The table names a MATCH operand or an FTS5 auxiliary function's first
-/// argument may name: each FROM table's own name, as stock's hidden column is
-/// named after the table (an alias does not rename it).
-fn join_match_table_names<'a>(sources: &[&'a TableOrSubquery]) -> Vec<&'a str> {
-    fn collect<'a>(source: &'a TableOrSubquery, out: &mut Vec<&'a str>) {
+/// A FROM table that a MATCH operand or an FTS5 auxiliary function's first
+/// argument may name.
+#[derive(Debug, Clone)]
+struct MatchTableName {
+    /// The table's own name: SQLite declares it as a hidden column of the
+    /// table, which an alias does not rename.
+    table: String,
+    /// The alias, or else the table name, which may qualify that column.
+    label: String,
+}
+
+impl MatchTableName {
+    fn new(name: &QualifiedName, alias: Option<&str>) -> Self {
+        Self {
+            table: name.name.clone(),
+            label: alias.unwrap_or(&name.name).to_owned(),
+        }
+    }
+
+    fn is_named_by(&self, operand: &ColumnRef) -> bool {
+        operand.column.eq_ignore_ascii_case(&self.table)
+            && operand
+                .table
+                .as_deref()
+                .is_none_or(|qualifier| qualifier.eq_ignore_ascii_case(&self.label))
+    }
+}
+
+/// Whether `expr` names one of `tables`; naming two is ambiguous, as naming
+/// any other column that two tables have.
+fn names_match_table(expr: &Expr, tables: &[MatchTableName]) -> Result<bool> {
+    let Expr::Column(operand, _) = expr else {
+        return Ok(false);
+    };
+    match tables.iter().filter(|table| table.is_named_by(operand)).count() {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(FrankenError::AmbiguousColumn {
+            name: operand.column.to_string(),
+        }),
+    }
+}
+
+/// The tables of `sources` that a MATCH operand may name.
+fn join_match_table_names(sources: &[&TableOrSubquery]) -> Vec<MatchTableName> {
+    fn collect(source: &TableOrSubquery, out: &mut Vec<MatchTableName>) {
         match source {
-            TableOrSubquery::Table { name, .. } => out.push(name.name.as_str()),
+            TableOrSubquery::Table { name, alias, .. } => {
+                out.push(MatchTableName::new(name, alias.as_deref()));
+            }
             TableOrSubquery::ParenJoin(from) => {
                 collect(&from.source, out);
                 for join in &from.joins {
@@ -231507,17 +231779,6 @@ fn join_match_table_names<'a>(sources: &[&'a TableOrSubquery]) -> Vec<&'a str> {
         collect(source, &mut names);
     }
     names
-}
-
-fn is_join_match_table_operand(expr: &Expr, table_names: &[&str]) -> bool {
-    matches!(
-        expr,
-        Expr::Column(col_ref, _)
-            if col_ref.table.is_none()
-                && table_names
-                    .iter()
-                    .any(|table_name| col_ref.column.eq_ignore_ascii_case(table_name))
-    )
 }
 
 fn is_fts5_rank_column_reference(col_ref: &ColumnRef, table_names: &[&str]) -> bool {

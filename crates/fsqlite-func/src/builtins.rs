@@ -2426,6 +2426,31 @@ impl ScalarFunction for GlobFunc {
     }
 }
 
+/// `match(PATTERN, VALUE)`, which SQLite registers for virtual tables: a table
+/// whose module takes a MATCH constraint never calls it, and any other MATCH
+/// is this error.
+pub struct MatchFunc;
+
+impl ScalarFunction for MatchFunc {
+    fn invoke(&self, _args: &[SqliteValue]) -> Result<SqliteValue> {
+        Err(FrankenError::function_error(
+            "unable to use function MATCH in the requested context",
+        ))
+    }
+
+    fn is_deterministic(&self) -> bool {
+        false
+    }
+
+    fn num_args(&self) -> i32 {
+        2
+    }
+
+    fn name(&self) -> &str {
+        "match"
+    }
+}
+
 fn text_arg(value: &SqliteValue) -> Cow<'_, str> {
     match value.as_text_str() {
         Some(text) => Cow::Borrowed(text),
