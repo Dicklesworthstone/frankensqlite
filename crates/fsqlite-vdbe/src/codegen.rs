@@ -31,6 +31,8 @@ use fsqlite_types::{
     without_rowid_pk_is_leading,
 };
 
+mod join_order;
+
 // ---------------------------------------------------------------------------
 // Thread-local custom aggregate keys for UDF support (bd-2wt.3)
 // ---------------------------------------------------------------------------
@@ -12555,113 +12557,67 @@ fn emit_key_past_far_bound_exit(
     b.emit_jump_to_label(past, far_reg, key_reg, done_label, P4::None, 0);
 }
 
-/// Generate VDBE bytecode for an ORDER BY scan that can stream rows directly
-/// from an index in sorted order (no sorter temp B-tree).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn codegen_select_index_ordered_scan(
+/// Position `index_cursor` at the first entry of an ordered walk of `index`
+/// that `where_clause` can match, and leave the walk for `done_label` once no
+/// further entry can. `prefix` holds the values the WHERE pins the leading key
+/// columns to. With an empty prefix, a range on the first key column bounds
+/// the walk, and without one it covers the whole index.
+///
+/// Returns the address the walk's `Next` or `Prev` jumps back to, and the
+/// range on the first key column if it is what bounds the walk. The bounds
+/// cover every matching row, so the caller still filters the rows.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+fn emit_ordered_index_walk_start<'e>(
     b: &mut ProgramBuilder,
-    cursor: i32,
+    index_cursor: i32,
+    index: &IndexSchema,
+    prefix: &[&Expr],
+    descending: bool,
     table: &TableSchema,
     table_alias: Option<&str>,
     schema: &[TableSchema],
-    columns: &[ResultColumn],
-    where_clause: Option<&Expr>,
-    limit_clause: Option<&LimitClause>,
-    out_regs: i32,
-    out_col_count: i32,
+    where_clause: Option<&'e Expr>,
     done_label: crate::Label,
-    end_label: crate::Label,
-    index_plan: &OrderByIndexPlan,
-    explicit_prefix: Option<&[&Expr]>,
-) -> Result<(), CodegenError> {
-    let index_cursor = cursor + 1;
-    let needs_table_lookup = index_plan.covering_output.is_none();
-    let where_placeholder_base = b.current_anon_placeholder();
-    let equality_prefix_exprs = if let Some(targets) = explicit_prefix {
-        targets.to_vec()
-    } else if index_plan.equality_prefix_len == 0 {
-        Vec::new()
+) -> (i32, Option<KeyRange<'e>>) {
+    let leading_key_bounds = if prefix.is_empty() {
+        ordered_scan_key_bounds(where_clause, table, table_alias, index, 0)
     } else {
-        extract_index_equality_prefix_exprs(&index_plan.index, table, table_alias, where_clause)
-    };
-    let use_bounded_prefix_scan = index_plan.equality_prefix_len > 0
-        && equality_prefix_exprs.len() >= index_plan.equality_prefix_len;
-
-    // Allocate LIMIT/OFFSET counter registers (if present).
-    let (limit_reg, offset_reg) = emit_limit_offset_registers(b, limit_clause, done_label);
-
-    if needs_table_lookup {
-        b.emit_op(
-            Opcode::OpenRead,
-            cursor,
-            table.root_page,
-            0,
-            P4::Table(table.name.clone()),
-            0,
-        );
-    }
-
-    b.emit_op(
-        Opcode::OpenRead,
-        index_cursor,
-        index_plan.index.root_page,
-        0,
-        P4::Index(index_plan.index.name.clone()),
-        0,
-    );
-
-    let leading_key_bounds = if use_bounded_prefix_scan {
         None
-    } else {
-        ordered_scan_key_bounds(where_clause, table, table_alias, &index_plan.index, 0)
     };
     // The affinity the comparison applies to a bound on key column `key_pos`.
     let key_column_affinity = |key_pos: usize| {
-        index_plan
-            .index
+        index
             .columns
             .get(key_pos)
             .and_then(|name| table.column_index(name))
             .and_then(|position| table.columns.get(position))
             .map_or('A', |column| column.affinity)
     };
-    let loop_start = if use_bounded_prefix_scan {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let prefix_len = index_plan.equality_prefix_len as i32;
+    let body = if !prefix.is_empty() {
+        let prefix_len = prefix.len() as i32;
         // bd-z3a05: when the prefix pins every key column of a rowid table's
         // index, the next record field is the rowid, so a rowid bound in the
         // WHERE (keyset pagination: `a = ? AND id > ? ORDER BY id`) starts the
         // seek at `(prefix, bound)` instead of the start of the prefix block.
         // The block-end check below still compares the prefix fields only, and
         // the residual filter re-applies the exact predicate.
-        let rowid_start_bound = (!table.without_rowid
-            && index_plan.equality_prefix_len == index_plan.index.key_term_count())
-        .then(|| {
-            ordered_scan_rowid_start_bound(
-                where_clause,
-                table,
-                table_alias,
-                index_plan.descending,
-            )
-        })
-        .flatten();
+        let rowid_start_bound = (!table.without_rowid && prefix.len() == index.key_term_count())
+            .then(|| ordered_scan_rowid_start_bound(where_clause, table, table_alias, descending))
+            .flatten();
         // A range on the key column after the prefix (`a = ? AND b > ? ORDER BY
         // b LIMIT n`): the probe takes its near bound as the next field, and the
         // walk leaves the block once that column passes its far bound.
         let next_key_bounds = (rowid_start_bound.is_none()
-            && index_plan.equality_prefix_len < index_plan.index.key_term_count())
-        .then(|| {
-            ordered_scan_key_bounds(
-                where_clause,
-                table,
-                table_alias,
-                &index_plan.index,
-                index_plan.equality_prefix_len,
-            )
-        })
+            && prefix.len() < index.key_term_count())
+        .then(|| ordered_scan_key_bounds(where_clause, table, table_alias, index, prefix.len()))
         .flatten()
         .map(|range| {
-            if index_plan.descending {
+            if descending {
                 (range.upper, range.lower)
             } else {
                 (range.lower, range.upper)
@@ -12671,18 +12627,13 @@ fn codegen_select_index_ordered_scan(
         let next_key_far = next_key_bounds.and_then(|(_, far)| far);
         // The block's NULL keys come first and match no bound, so an ascending
         // walk bounded only above starts past them.
-        let skip_next_key_nulls =
-            !index_plan.descending && next_key_near.is_none() && next_key_far.is_some();
+        let skip_next_key_nulls = !descending && next_key_near.is_none() && next_key_far.is_some();
         let probe_field_count = prefix_len
             + i32::from(
                 rowid_start_bound.is_some() || next_key_near.is_some() || skip_next_key_nulls,
             );
         let probe_key_regs = b.alloc_regs(probe_field_count);
-        for (offset, expr) in equality_prefix_exprs
-            .iter()
-            .take(index_plan.equality_prefix_len)
-            .enumerate()
-        {
+        for (offset, expr) in prefix.iter().enumerate() {
             let reg = probe_key_regs + offset as i32;
             emit_expr(b, expr, reg, None);
             b.emit_jump_to_label(Opcode::IsNull, reg, 0, done_label, P4::None, 0);
@@ -12690,7 +12641,7 @@ fn codegen_select_index_ordered_scan(
             // `col = value` applies, as SQLite's index seeks do: the TEXT '1' probing a NUMERIC,
             // INTEGER or REAL column becomes the number 1, the integer 1 probing a TEXT column
             // becomes '1', and a bound parameter is converted at run time.
-            if let Some(column) = index_plan.index.columns.get(offset) {
+            if let Some(column) = index.columns.get(offset) {
                 let affinity =
                     resolved_index_range_comparison(table, table_alias, schema, column, expr)
                         .cmp_p5
@@ -12725,7 +12676,7 @@ fn codegen_select_index_ordered_scan(
             );
         }
         // A NULL bound matches no row, so the walk ends before it starts.
-        let next_key_affinity = key_column_affinity(index_plan.equality_prefix_len);
+        let next_key_affinity = key_column_affinity(prefix.len());
         if let Some(bound) = next_key_near {
             let reg = probe_key_regs + prefix_len;
             emit_leading_key_bound(b, bound, next_key_affinity, reg);
@@ -12753,16 +12704,16 @@ fn codegen_select_index_ordered_scan(
         let seek_past_probe =
             skip_next_key_nulls || next_key_near.is_some_and(|bound| !bound.inclusive);
         b.emit_jump_to_label(
-            ordered_scan_seek_opcode(index_plan.descending, seek_past_probe),
+            ordered_scan_seek_opcode(descending, seek_past_probe),
             index_cursor,
             probe_record_reg,
             done_label,
             P4::None,
             0,
         );
-        let loop_start = b.current_addr();
+        let body = b.current_addr();
         b.emit_jump_to_label(
-            if index_plan.descending {
+            if descending {
                 Opcode::IdxLT
             } else {
                 Opcode::IdxGT
@@ -12771,20 +12722,20 @@ fn codegen_select_index_ordered_scan(
             probe_record_reg,
             done_label,
             P4::None,
-            index_plan.equality_prefix_len as u16,
+            prefix.len() as u16,
         );
         if let Some((far_reg, inclusive)) = next_key_far {
             emit_key_past_far_bound_exit(
                 b,
                 index_cursor,
-                index_plan.equality_prefix_len,
+                prefix.len(),
                 far_reg,
                 inclusive,
-                index_plan.descending,
+                descending,
                 done_label,
             );
         }
-        loop_start
+        body
     } else if let Some(KeyRange { lower, upper, .. }) = leading_key_bounds {
         // A range on the leading key with no equality prefix (`s > ? ORDER BY s
         // LIMIT n`): seek past the near bound instead of walking the index from
@@ -12793,7 +12744,7 @@ fn codegen_select_index_ordered_scan(
         // Index NULLs sort first and match no bound: an ascending walk starts
         // past them, and a descending one leaves when it reaches them.
         let key_affinity = key_column_affinity(0);
-        let (near, far) = if index_plan.descending {
+        let (near, far) = if descending {
             (upper, lower)
         } else {
             (lower, upper)
@@ -12808,8 +12759,8 @@ fn codegen_select_index_ordered_scan(
         let seek = if let Some(bound) = near {
             emit_leading_key_bound(b, bound, key_affinity, probe_reg);
             b.emit_jump_to_label(Opcode::IsNull, probe_reg, 0, done_label, P4::None, 0);
-            Some(ordered_scan_seek_opcode(index_plan.descending, !bound.inclusive))
-        } else if !index_plan.descending {
+            Some(ordered_scan_seek_opcode(descending, !bound.inclusive))
+        } else if !descending {
             b.emit_op(Opcode::Null, 0, probe_reg, 0, P4::None, 0);
             Some(Opcode::SeekGT)
         } else {
@@ -12830,7 +12781,7 @@ fn codegen_select_index_ordered_scan(
             // Descending with no upper bound.
             b.emit_jump_to_label(Opcode::Last, index_cursor, 0, done_label, P4::None, 0);
         }
-        let loop_start = b.current_addr();
+        let body = b.current_addr();
         if let Some((far_reg, inclusive)) = far_reg {
             emit_key_past_far_bound_exit(
                 b,
@@ -12838,10 +12789,10 @@ fn codegen_select_index_ordered_scan(
                 0,
                 far_reg,
                 inclusive,
-                index_plan.descending,
+                descending,
                 done_label,
             );
-        } else if index_plan.descending {
+        } else if descending {
             // Descending range with no lower bound (`k <= c ORDER BY k DESC`):
             // NULL keys sort before every non-NULL key and match no bound, so
             // stop immediately upon reaching NULLs rather than walking them.
@@ -12849,17 +12800,88 @@ fn codegen_select_index_ordered_scan(
             b.emit_op(Opcode::Column, index_cursor, 0, key_reg, P4::None, 0);
             b.emit_jump_to_label(Opcode::IsNull, key_reg, 0, done_label, P4::None, 0);
         }
-        loop_start
+        body
     } else {
-        let loop_start = b.current_addr();
-        if index_plan.descending {
-            b.emit_jump_to_label(Opcode::Last, index_cursor, 0, done_label, P4::None, 0);
+        let start = if descending {
+            Opcode::Last
         } else {
-            b.emit_jump_to_label(Opcode::Rewind, index_cursor, 0, done_label, P4::None, 0);
-        }
-        loop_start
+            Opcode::Rewind
+        };
+        b.emit_jump_to_label(start, index_cursor, 0, done_label, P4::None, 0);
+        b.current_addr()
     };
-    let loops_back_to_start = use_bounded_prefix_scan || leading_key_bounds.is_some();
+    (body as i32, leading_key_bounds)
+}
+
+/// Generate VDBE bytecode for an ORDER BY scan that can stream rows directly
+/// from an index in sorted order (no sorter temp B-tree).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn codegen_select_index_ordered_scan(
+    b: &mut ProgramBuilder,
+    cursor: i32,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+    columns: &[ResultColumn],
+    where_clause: Option<&Expr>,
+    limit_clause: Option<&LimitClause>,
+    out_regs: i32,
+    out_col_count: i32,
+    done_label: crate::Label,
+    end_label: crate::Label,
+    index_plan: &OrderByIndexPlan,
+    explicit_prefix: Option<&[&Expr]>,
+) -> Result<(), CodegenError> {
+    let index_cursor = cursor + 1;
+    let needs_table_lookup = index_plan.covering_output.is_none();
+    let where_placeholder_base = b.current_anon_placeholder();
+    let equality_prefix_exprs = if let Some(targets) = explicit_prefix {
+        targets.to_vec()
+    } else if index_plan.equality_prefix_len == 0 {
+        Vec::new()
+    } else {
+        extract_index_equality_prefix_exprs(&index_plan.index, table, table_alias, where_clause)
+    };
+    // The walk is bounded by the prefix the plan names, or by none.
+    let walk_prefix = equality_prefix_exprs
+        .get(..index_plan.equality_prefix_len)
+        .unwrap_or_default();
+
+    // Allocate LIMIT/OFFSET counter registers (if present).
+    let (limit_reg, offset_reg) = emit_limit_offset_registers(b, limit_clause, done_label);
+
+    if needs_table_lookup {
+        b.emit_op(
+            Opcode::OpenRead,
+            cursor,
+            table.root_page,
+            0,
+            P4::Table(table.name.clone()),
+            0,
+        );
+    }
+
+    b.emit_op(
+        Opcode::OpenRead,
+        index_cursor,
+        index_plan.index.root_page,
+        0,
+        P4::Index(index_plan.index.name.clone()),
+        0,
+    );
+
+    let (loop_body, leading_key_bounds) = emit_ordered_index_walk_start(
+        b,
+        index_cursor,
+        &index_plan.index,
+        walk_prefix,
+        index_plan.descending,
+        table,
+        table_alias,
+        schema,
+        where_clause,
+        done_label,
+    );
     // bd-kr65j: when `leading_key_bounds` consumed every WHERE conjunct on a
     // seek-safe leading key (no affinity mismatch, NULLs excluded at entry/exit),
     // the seek + far-bound exit already enforces the entire WHERE, so a covering
@@ -12965,12 +12987,6 @@ fn codegen_select_index_ordered_scan(
 
     b.resolve_label(skip_row);
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let loop_body = if loops_back_to_start {
-        loop_start as i32
-    } else {
-        (loop_start + 1) as i32
-    };
     if index_plan.descending {
         b.emit_op(Opcode::Prev, index_cursor, loop_body, 0, P4::None, 0);
     } else {
@@ -13983,8 +13999,14 @@ fn codegen_select_ordered_scan(
             };
             let (seek_loop, scan_body) = if let Some(seek) = eq_seek {
                 let seek_row = b.emit_label();
-                let outer_loop =
-                    emit_outer_loop_start(b, Some(seek), cursor, scan_done, None, None);
+                let outer_loop = emit_outer_loop_start(
+                    b,
+                    Some(seek),
+                    OuterScan::default(),
+                    cursor,
+                    scan_done,
+                    None,
+                );
                 b.resolve_label(seek_row);
                 (Some((outer_loop, seek_row)), 0)
             } else {
@@ -14015,7 +14037,7 @@ fn codegen_select_ordered_scan(
 
             // Next row in scan (or in the seek's run).
             if let Some((outer_loop, seek_row)) = &seek_loop {
-                emit_outer_loop_advance(b, outer_loop, cursor, *seek_row, scan_done);
+                emit_outer_loop_advance(b, outer_loop, cursor, *seek_row);
             } else {
                 b.emit_op(Opcode::Next, cursor, scan_body, 0, P4::None, 0);
             }
@@ -16777,9 +16799,7 @@ fn join_output_slot_collation<'a>(
 
 /// The SorterOpen P4 of a join: one direction character per ORDER BY key and,
 /// when any key sorts under a non-BINARY collation, `|` plus the per-key
-/// collation names (the same encoding as the single-table ordered scan). A key
-/// takes its explicit COLLATE, else the collation of the result column it names,
-/// else the declared collation of the column it reads.
+/// collation names (the same encoding as the single-table ordered scan).
 fn join_sorter_open_p4(
     order_by: &[OrderingTerm],
     columns: &[ResultColumn],
@@ -16789,22 +16809,36 @@ fn join_sorter_open_p4(
     let sort_order: String = order_by.iter().map(sorter_order_char).collect();
     let collations: Vec<&str> = order_by
         .iter()
-        .map(|term| {
-            extract_collation(&term.expr)
-                .or_else(|| {
-                    join_order_output_slot(&term.expr, columns, out_col_count, tables)
-                        .and_then(|slot| join_output_slot_collation(slot, columns, tables))
-                })
-                .or_else(|| join_declared_collation(&term.expr, tables))
-                .filter(|collation| !collation.eq_ignore_ascii_case("BINARY"))
-                .unwrap_or("")
-        })
+        .map(
+            |term| match join_order_term_collation(term, columns, out_col_count, tables) {
+                collation if collation.eq_ignore_ascii_case("BINARY") => "",
+                collation => collation,
+            },
+        )
         .collect();
     if collations.iter().all(|collation| collation.is_empty()) {
         P4::Str(sort_order)
     } else {
         P4::Str(format!("{sort_order}|{}", collations.join(",")))
     }
+}
+
+/// The collation a join's ORDER BY term sorts under: its explicit COLLATE,
+/// else the collation of the result column it names, else the declared
+/// collation of the column it reads.
+fn join_order_term_collation<'a>(
+    term: &'a OrderingTerm,
+    columns: &'a [ResultColumn],
+    out_col_count: usize,
+    tables: &[(&'a TableSchema, Option<&str>)],
+) -> &'a str {
+    extract_collation(&term.expr)
+        .or_else(|| {
+            join_order_output_slot(&term.expr, columns, out_col_count, tables)
+                .and_then(|slot| join_output_slot_collation(slot, columns, tables))
+        })
+        .or_else(|| join_declared_collation(&term.expr, tables))
+        .unwrap_or("BINARY")
 }
 
 /// Emit one ORDER BY key of a join. A term naming a result column (see
@@ -16831,16 +16865,68 @@ fn emit_join_order_key(
     emit_join_expr(b, order_expr, target, tables, ctx, outer_row)
 }
 
-/// A join's LIMIT and OFFSET registers (bd-9gl3w). Without ORDER BY they apply
+/// A join's LIMIT and OFFSET registers (bd-9gl3w). Without a sorter they apply
 /// where the join emits each row, as SQLite's `selectInnerLoop` does: OFFSET
-/// skips the row before its columns are computed, and LIMIT jumps to `done`,
-/// the loop exit, after the last row. Under ORDER BY they apply to the
-/// sorter's output instead (see [`emit_join_sorter_output`]).
+/// skips the row before its columns are computed. With one they apply to the
+/// sorter's output instead (see [`emit_join_sorter_output`]). After the last
+/// row LIMIT jumps to `done`, past everything that still outputs rows.
 #[derive(Clone, Copy)]
 struct JoinOutputLimit {
     limit_reg: i32,
     offset_reg: Option<i32>,
     done: Label,
+}
+
+/// The sorter that orders a join's rows by the ORDER BY terms its loops do
+/// not deliver. A record holds a value for each term, then the result columns.
+#[derive(Clone, Copy)]
+struct JoinSorter<'a> {
+    cursor: i32,
+    terms: &'a [OrderingTerm],
+    /// The registers a record is built from, and the record.
+    regs: i32,
+    record_reg: i32,
+    /// It keeps no more rows than the LIMIT and OFFSET can reach.
+    top_n: bool,
+}
+
+/// Open the sorter of a join for `terms` on `cursor`; without terms the join
+/// needs none.
+#[allow(clippy::too_many_arguments)]
+fn emit_join_sorter_open<'a>(
+    b: &mut ProgramBuilder,
+    cursor: i32,
+    terms: &'a [OrderingTerm],
+    columns: &[ResultColumn],
+    out_col_count: usize,
+    tables: &[(&TableSchema, Option<&str>)],
+    limit_clause: Option<&LimitClause>,
+    limit: Option<JoinOutputLimit>,
+) -> Option<JoinSorter<'a>> {
+    if terms.is_empty() {
+        return None;
+    }
+    let regs = b.alloc_regs((terms.len() + out_col_count) as i32);
+    let record_reg = b.alloc_reg();
+    let bound_reg = limit
+        .filter(|_| limit_clause_can_enable_top_n(limit_clause))
+        .and_then(|limit| emit_top_n_bound_register(b, Some(limit.limit_reg), limit.offset_reg));
+    // P2 counts the key columns; the output columns ride along unsorted.
+    b.emit_op(
+        Opcode::SorterOpen,
+        cursor,
+        terms.len() as i32,
+        bound_reg.unwrap_or(0),
+        join_sorter_open_p4(terms, columns, out_col_count, tables),
+        bound_reg.map_or(0, |_| SORTER_OPEN_TOP_N_REGISTER),
+    );
+    Some(JoinSorter {
+        cursor,
+        terms,
+        regs,
+        record_reg,
+        top_n: bound_reg.is_some(),
+    })
 }
 
 /// Evaluate a join's LIMIT and OFFSET ahead of its loops; a zero LIMIT jumps
@@ -16876,7 +16962,7 @@ fn emit_join_output_limit(
 /// LIMIT.
 fn emit_join_sorter_output(
     b: &mut ProgramBuilder,
-    (sort_cursor, sort_regs, sort_key_count): (i32, i32, usize),
+    sorter: &JoinSorter<'_>,
     out_regs: i32,
     out_col_count: usize,
     limit: Option<JoinOutputLimit>,
@@ -16884,19 +16970,26 @@ fn emit_join_sorter_output(
     let sort_loop = b.emit_label();
     let sort_next = b.emit_label();
     let sort_done = b.emit_label();
-    b.emit_jump_to_label(Opcode::SorterSort, sort_cursor, 0, sort_done, P4::None, 0);
+    b.emit_jump_to_label(Opcode::SorterSort, sorter.cursor, 0, sort_done, P4::None, 0);
     b.resolve_label(sort_loop);
     if let Some(offset_reg) = limit.and_then(|limit| limit.offset_reg) {
         b.emit_jump_to_label(Opcode::IfPos, offset_reg, 1, sort_next, P4::None, 0);
     }
-    b.emit_op(Opcode::SorterData, sort_cursor, sort_regs, 0, P4::None, 0);
+    b.emit_op(
+        Opcode::SorterData,
+        sorter.cursor,
+        sorter.regs,
+        0,
+        P4::None,
+        0,
+    );
     // Extract output columns from sorter data.
     for i in 0..out_col_count {
         let dst = out_regs + i as i32;
         b.emit_op(
             Opcode::Column,
-            sort_cursor,
-            (sort_key_count + i) as i32,
+            sorter.cursor,
+            (sorter.terms.len() + i) as i32,
             dst,
             P4::None,
             0,
@@ -16911,10 +17004,17 @@ fn emit_join_sorter_output(
         0,
     );
     if let Some(limit) = limit {
-        b.emit_jump_to_label(Opcode::DecrJumpZero, limit.limit_reg, 0, sort_done, P4::None, 0);
+        b.emit_jump_to_label(
+            Opcode::DecrJumpZero,
+            limit.limit_reg,
+            0,
+            limit.done,
+            P4::None,
+            0,
+        );
     }
     b.resolve_label(sort_next);
-    b.emit_jump_to_label(Opcode::SorterNext, sort_cursor, 0, sort_loop, P4::None, 0);
+    b.emit_jump_to_label(Opcode::SorterNext, sorter.cursor, 0, sort_loop, P4::None, 0);
     b.resolve_label(sort_done);
 }
 
@@ -16925,26 +17025,34 @@ fn emit_join_output_or_sort(
     out_regs: i32,
     tables: &[(&TableSchema, Option<&str>)],
     ctx: &CodegenContext,
-    sorter: Option<(i32, i32, usize, i32)>,
-    order_by: &[OrderingTerm],
+    sorter: Option<JoinSorter<'_>>,
     limit: Option<JoinOutputLimit>,
     outer_row: Option<RegisterRow>,
 ) -> Result<(), CodegenError> {
     let out_col_count = resolve_join_output_count(columns, tables);
-    let offset_skip = b.emit_label();
+    let skip_row = b.emit_label();
     if sorter.is_none()
         && let Some(offset_reg) = limit.and_then(|limit| limit.offset_reg)
     {
-        b.emit_jump_to_label(Opcode::IfPos, offset_reg, 1, offset_skip, P4::None, 0);
+        b.emit_jump_to_label(Opcode::IfPos, offset_reg, 1, skip_row, P4::None, 0);
     }
-    emit_join_result_columns(b, columns, out_regs, tables, ctx, outer_row)?;
-    if let Some((sort_cursor, sort_regs, sort_key_count, sort_record_reg)) = sorter {
-        for (i, term) in order_by.iter().enumerate() {
-            let sort_reg = sort_regs + i as i32;
+    // A top-N sorter turns most rows away by their keys. Those need no result
+    // columns, unless a key is one.
+    let keys_first = sorter.is_some_and(|sorter| {
+        sorter.top_n
+            && !sorter.terms.iter().any(|term| {
+                join_order_output_slot(&term.expr, columns, out_col_count, tables).is_some()
+            })
+    });
+    if !keys_first {
+        emit_join_result_columns(b, columns, out_regs, tables, ctx, outer_row)?;
+    }
+    if let Some(sorter) = sorter {
+        for (i, term) in sorter.terms.iter().enumerate() {
             emit_join_order_key(
                 b,
                 &term.expr,
-                sort_reg,
+                sorter.regs + i as i32,
                 out_regs,
                 columns,
                 out_col_count,
@@ -16953,23 +17061,36 @@ fn emit_join_output_or_sort(
                 outer_row,
             )?;
         }
+        if sorter.top_n {
+            b.emit_jump_to_label(
+                Opcode::SorterCompare,
+                sorter.cursor,
+                sorter.regs,
+                skip_row,
+                P4::Int(sorter.terms.len() as i32),
+                SORTER_COMPARE_TOP_N_PREFLIGHT,
+            );
+        }
+        if keys_first {
+            emit_join_result_columns(b, columns, out_regs, tables, ctx, outer_row)?;
+        }
         for i in 0..out_col_count {
             let src = out_regs + i as i32;
-            let dst = sort_regs + (sort_key_count + i) as i32;
+            let dst = sorter.regs + (sorter.terms.len() + i) as i32;
             b.emit_op(Opcode::SCopy, src, dst, 0, P4::None, 0);
         }
         b.emit_op(
             Opcode::MakeRecord,
-            sort_regs,
-            (sort_key_count + out_col_count) as i32,
-            sort_record_reg,
+            sorter.regs,
+            (sorter.terms.len() + out_col_count) as i32,
+            sorter.record_reg,
             P4::None,
             0,
         );
         b.emit_op(
             Opcode::SorterInsert,
-            sort_cursor,
-            sort_record_reg,
+            sorter.cursor,
+            sorter.record_reg,
             0,
             P4::None,
             0,
@@ -16987,7 +17108,7 @@ fn emit_join_output_or_sort(
             b.emit_jump_to_label(Opcode::DecrJumpZero, limit.limit_reg, 0, limit.done, P4::None, 0);
         }
     }
-    b.resolve_label(offset_skip);
+    b.resolve_label(skip_row);
     Ok(())
 }
 
@@ -17024,8 +17145,7 @@ fn emit_join_lookup_match(
     out_regs: i32,
     tables: &[(&TableSchema, Option<&str>)],
     ctx: &CodegenContext,
-    sorter: Option<(i32, i32, usize, i32)>,
-    order_by: &[OrderingTerm],
+    sorter: Option<JoinSorter<'_>>,
     aggregates: &[JoinAggregateTerm<'_>],
     accum_base: Option<i32>,
     limit: Option<JoinOutputLimit>,
@@ -17033,9 +17153,9 @@ fn emit_join_lookup_match(
 ) -> Result<(), CodegenError> {
     match accum_base {
         Some(base) => emit_join_aggregate_steps(b, aggregates, base, tables, ctx, outer_row),
-        None => emit_join_output_or_sort(
-            b, columns, out_regs, tables, ctx, sorter, order_by, limit, outer_row,
-        ),
+        None => {
+            emit_join_output_or_sort(b, columns, out_regs, tables, ctx, sorter, limit, outer_row)
+        }
     }
 }
 
@@ -17069,6 +17189,9 @@ enum OuterEqualitySeek<'a> {
 /// WHERE clause (`joined_by_where`, bd-w4pr1.13.16). A CROSS JOIN fixes the
 /// order of its tables (`keeps_written_order`), as in stock.
 struct SingleJoinLookupSelect<'a> {
+    stmt: &'a SelectStatement,
+    columns: &'a [ResultColumn],
+    where_clause: Option<&'a Expr>,
     left_table: &'a TableSchema,
     left_alias: Option<&'a str>,
     right_table: &'a TableSchema,
@@ -17079,11 +17202,90 @@ struct SingleJoinLookupSelect<'a> {
     keeps_written_order: bool,
 }
 
+/// A two-table lookup join as its loops run: `tables[0]` drives, and `plan`
+/// looks the rows of `tables[1]` up.
+struct DrivenJoinLookup<'a> {
+    tables: [(&'a TableSchema, Option<&'a str>); 2],
+    plan: SingleJoinLookupPlan<'a>,
+    /// The WHERE, unless it is the join condition `plan` was made from.
+    where_clause: Option<&'a Expr>,
+}
+
+impl<'a> SingleJoinLookupSelect<'a> {
+    /// Choose the table that drives the join: the first one written, unless
+    /// driving from the other avoids walking an index's TEXT keys, reads far
+    /// fewer rows by `estimates`, or delivers the ORDER BY.
+    fn choose_driver(self, estimates: Option<&Stat1RowEstimates>) -> DrivenJoinLookup<'a> {
+        let where_clause = self.where_clause.filter(|_| !self.joined_by_where);
+        let left = (self.left_table, self.left_alias);
+        let right = (self.right_table, self.right_alias);
+        // `*` lists columns in cursor order, so it keeps the written order;
+        // so does a CROSS JOIN (bd-w4pr1.38.5).
+        let may_swap = !self.keeps_written_order
+            && !self
+                .columns
+                .iter()
+                .any(|column| matches!(column, ResultColumn::Star));
+        let swapped = if may_swap {
+            let reads_less = if self.joined_by_where {
+                None
+            } else {
+                swapped_join_lookup_plan_avoiding_text_walk(
+                    &self.plan,
+                    left.0,
+                    left.1,
+                    right.0,
+                    right.1,
+                    Some(self.on_expr),
+                )
+                .or_else(|| {
+                    swapped_join_lookup_plan_driving_filtered_side(
+                        &self.plan,
+                        where_clause,
+                        left.0,
+                        left.1,
+                        right.0,
+                        right.1,
+                        self.on_expr,
+                        estimates,
+                    )
+                })
+            };
+            reads_less.or_else(|| {
+                join_order::swapped_lookup_plan_in_order(
+                    self.stmt,
+                    self.columns,
+                    where_clause,
+                    left,
+                    right,
+                    self.on_expr,
+                    &self.plan,
+                )
+            })
+        } else {
+            None
+        };
+        match swapped {
+            Some(plan) => DrivenJoinLookup {
+                tables: [right, left],
+                plan,
+                where_clause,
+            },
+            None => DrivenJoinLookup {
+                tables: [left, right],
+                plan: self.plan,
+                where_clause,
+            },
+        }
+    }
+}
+
 fn single_join_lookup_select<'a>(
     stmt: &'a SelectStatement,
     schema: &'a [TableSchema],
 ) -> Option<SingleJoinLookupSelect<'a>> {
     let SelectCore::Select {
+        columns,
         from: Some(from),
         where_clause,
         ..
@@ -17137,6 +17339,9 @@ fn single_join_lookup_select<'a>(
         Some(on_expr),
     )?;
     Some(SingleJoinLookupSelect {
+        stmt,
+        columns,
+        where_clause: where_clause.as_deref(),
         left_table,
         left_alias,
         right_table,
@@ -17167,6 +17372,19 @@ const fn cross_join_as_inner(kind: fsqlite_ast::JoinKind) -> fsqlite_ast::JoinKi
 #[must_use]
 pub fn join_select_uses_lookup(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
     single_join_lookup_select(stmt, schema).is_some()
+}
+
+/// Whether `codegen_join_select` first builds an index of the inner table to
+/// look its rows up, because no index of the schema holds the join key.
+///
+/// That reads the whole inner table and sorts it. A caller that holds both
+/// tables in memory joins them for less by hashing one.
+#[must_use]
+pub fn join_select_builds_its_index(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
+    single_join_lookup_select(stmt, schema).is_some_and(|join| {
+        let plan = join.choose_driver(None).plan;
+        matches!(plan.lookup_target, SingleJoinLookupTarget::Auto { .. })
+    })
 }
 
 /// The FROM clause of a join of base tables as the join codegen takes it.
@@ -17248,73 +17466,48 @@ pub fn join_select_is_lookup_chain(stmt: &SelectStatement, schema: &[TableSchema
 /// reads both tables in full (the in-memory hash join) should take it.
 #[must_use]
 pub fn join_select_seeks_outer_table(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
-    let SelectCore::Select {
-        columns,
-        where_clause,
-        ..
-    } = &stmt.body.select
-    else {
-        return false;
-    };
-    let Some(SingleJoinLookupSelect {
-        left_table,
-        left_alias,
-        right_table,
-        right_alias,
-        on_expr,
-        plan,
-        joined_by_where,
-        keeps_written_order,
-    }) = single_join_lookup_select(stmt, schema)
-    else {
-        return false;
-    };
-    // A join joined by its WHERE clause hands that clause to the lookup as
-    // the join condition, keeps its written table order, and seeks the outer
-    // table by the terms the lookup leaves (`t.a = 5`), as codegen does.
-    if joined_by_where {
-        return resolve_outer_equality_seek_terms(
-            join_outer_filter_terms(None, &plan),
-            left_table,
-            left_alias,
-            Some((right_table, right_alias)),
+    single_join_lookup_select(stmt, schema).is_some_and(|join| {
+        let DrivenJoinLookup {
+            tables: [(outer, outer_alias), inner],
+            plan,
+            where_clause,
+        } = join.choose_driver(None);
+        resolve_outer_equality_seek_terms(
+            join_outer_filter_terms(where_clause, &plan),
+            outer,
+            outer_alias,
+            Some(inner),
             None,
-        )
-        .is_some();
-    }
-    let where_clause = where_clause.as_deref();
-    // Mirror codegen_join_select's choice of the driving table.
-    if !keeps_written_order
-        && !columns
-            .iter()
-            .any(|column| matches!(column, ResultColumn::Star))
-        && swapped_join_lookup_plan_avoiding_text_walk(
-            &plan,
-            left_table,
-            left_alias,
-            right_table,
-            right_alias,
-            Some(on_expr),
         )
         .is_some()
-    {
-        return resolve_outer_equality_seek(
-            where_clause,
-            right_table,
-            right_alias,
-            Some((left_table, left_alias)),
-            None,
+    })
+}
+
+/// bd-w4pr1.38.9: whether `codegen_join_select` walks the driving table of a
+/// two-table join in the order of its ORDER BY, or of the first terms of it.
+///
+/// A LIMIT then ends the join after the rows it asks for (and the ones they
+/// tie with on those terms), so a strategy that reads the tables in full and
+/// sorts should leave such a join to it.
+#[must_use]
+pub fn join_select_walks_in_order(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
+    if stmt.order_by.is_empty() {
+        return false;
+    }
+    if let Some(join) = single_join_lookup_select(stmt, schema) {
+        let columns = join.columns;
+        let driven = join.choose_driver(None);
+        return join_order::order_lookup_join(
+            stmt,
+            columns,
+            driven.where_clause,
+            &driven.tables,
+            &driven.plan,
         )
+        .driver
         .is_some();
     }
-    resolve_outer_equality_seek_terms(
-        join_outer_filter_terms(where_clause, &plan),
-        left_table,
-        left_alias,
-        Some((right_table, right_alias)),
-        None,
-    )
-    .is_some()
+    false
 }
 
 /// The [`OuterEqualitySeek`] that reaches every row of `left_table` the WHERE
@@ -17740,10 +17933,11 @@ fn outer_index_covering_columns(
     Some(needed)
 }
 
-/// How the outer loop emitted by [`emit_outer_loop_start`] advances.
+/// How the outer loop emitted by [`emit_outer_loop_start`] or
+/// [`join_order::emit_ordered_driver_start`] advances.
 enum OuterLoop {
-    /// Rewind/Next over the outer table.
-    Scan,
+    /// A walk of the outer table by rowid.
+    Scan { backwards: bool },
     /// The one row a rowid seek found.
     RowidSeek,
     /// The equal-key run of an index.
@@ -17753,51 +17947,81 @@ enum OuterLoop {
         idx_advance: crate::Label,
         covering_row: Option<RegisterRow>,
     },
+    /// A walk of an index in the order it delivers. Its step goes back to
+    /// `body`, the address of the checks that end it.
+    IndexWalk {
+        cursor: i32,
+        body: i32,
+        advance: crate::Label,
+        backwards: bool,
+        covering_row: Option<RegisterRow>,
+    },
 }
 
 impl OuterLoop {
     const fn covering_row(&self) -> Option<RegisterRow> {
         match self {
-            Self::IndexSeek { covering_row, .. } => *covering_row,
-            Self::Scan | Self::RowidSeek => None,
+            Self::IndexSeek { covering_row, .. } | Self::IndexWalk { covering_row, .. } => {
+                *covering_row
+            }
+            Self::Scan { .. } | Self::RowidSeek => None,
+        }
+    }
+
+    /// The index cursor the loop opened.
+    const fn index_cursor(&self) -> Option<i32> {
+        match self {
+            Self::IndexSeek { idx_cursor, .. } => Some(*idx_cursor),
+            Self::IndexWalk { cursor, .. } => Some(*cursor),
+            Self::Scan { .. } | Self::RowidSeek => None,
         }
     }
 }
 
-/// Open the outer loop of a single-join lookup: position `left_cursor` on its
-/// first row (through `seek` when there is one) and fall through to the loop
+/// A walk of the outer table by rowid.
+#[derive(Clone, Copy, Default)]
+struct OuterScan<'a> {
+    backwards: bool,
+    /// The rowid the WHERE lets it start at, and whether that one is
+    /// included ([`outer_scan_start`]).
+    start: Option<(&'a Expr, bool)>,
+}
+
+/// Open the outer loop of a lookup join: position `left_cursor` on its first
+/// row, through `seek` or by `scan` without one, and fall through to the loop
 /// body; `done` ends the loop. When `covering_outer` is `Some`, an index seek
 /// populates a register row image from the index entry (and its rowid) and
 /// skips `SeekRowid` into `left_cursor`.
 fn emit_outer_loop_start(
     b: &mut ProgramBuilder,
     seek: Option<&OuterEqualitySeek<'_>>,
+    scan: OuterScan<'_>,
     left_cursor: i32,
     done: crate::Label,
-    scan_floor: Option<(&Expr, bool)>,
     covering_outer: Option<(&TableSchema, &[usize])>,
 ) -> OuterLoop {
     match seek {
         None => {
-            // A scan the WHERE bounds from below starts at the bound: the
-            // first rowid at or after it (inclusive) or after it. No rowid
-            // compares with a NULL parameter.
-            if let Some((floor, inclusive)) = scan_floor {
-                let floor_reg = b.alloc_reg();
-                emit_expr(b, floor, floor_reg, None);
-                if !matches!(floor, Expr::Literal(..)) {
-                    b.emit_jump_to_label(Opcode::IsNull, floor_reg, 0, done, P4::None, 0);
+            // No rowid compares with a NULL parameter.
+            if let Some((bound, inclusive)) = scan.start {
+                let bound_reg = b.alloc_reg();
+                emit_expr(b, bound, bound_reg, None);
+                if !matches!(bound, Expr::Literal(..)) {
+                    b.emit_jump_to_label(Opcode::IsNull, bound_reg, 0, done, P4::None, 0);
                 }
-                let seek_opcode = if inclusive {
-                    Opcode::SeekGE
-                } else {
-                    Opcode::SeekGT
-                };
-                b.emit_jump_to_label(seek_opcode, left_cursor, floor_reg, done, P4::None, 0);
+                let seek_opcode = ordered_scan_seek_opcode(scan.backwards, !inclusive);
+                b.emit_jump_to_label(seek_opcode, left_cursor, bound_reg, done, P4::None, 0);
             } else {
-                b.emit_jump_to_label(Opcode::Rewind, left_cursor, 0, done, P4::None, 0);
+                let start = if scan.backwards {
+                    Opcode::Last
+                } else {
+                    Opcode::Rewind
+                };
+                b.emit_jump_to_label(start, left_cursor, 0, done, P4::None, 0);
             }
-            OuterLoop::Scan
+            OuterLoop::Scan {
+                backwards: scan.backwards,
+            }
         }
         Some(OuterEqualitySeek::Rowid { probe }) => {
             let probe_reg = b.alloc_reg();
@@ -17929,20 +18153,36 @@ fn emit_outer_loop_start(
     }
 }
 
-/// Advance the outer loop opened by [`emit_outer_loop_start`]; control
-/// reaches `done` when the outer rows are exhausted.
+/// Advance the outer loop; control falls through when the outer rows are
+/// exhausted.
 fn emit_outer_loop_advance(
     b: &mut ProgramBuilder,
     outer_loop: &OuterLoop,
     left_cursor: i32,
     next_left: crate::Label,
-    _done: crate::Label,
 ) {
+    let step = |backwards| {
+        if backwards {
+            Opcode::Prev
+        } else {
+            Opcode::Next
+        }
+    };
     match outer_loop {
-        OuterLoop::Scan => {
-            b.emit_jump_to_label(Opcode::Next, left_cursor, 0, next_left, P4::None, 0);
+        OuterLoop::Scan { backwards } => {
+            b.emit_jump_to_label(step(*backwards), left_cursor, 0, next_left, P4::None, 0);
         }
         OuterLoop::RowidSeek => {}
+        OuterLoop::IndexWalk {
+            cursor,
+            body,
+            advance,
+            backwards,
+            ..
+        } => {
+            b.resolve_label(*advance);
+            b.emit_op(step(*backwards), *cursor, *body, 0, P4::None, 0);
+        }
         OuterLoop::IndexSeek {
             idx_cursor,
             idx_row,
@@ -18084,30 +18324,10 @@ fn codegen_single_join_lookup_select(
     // An inner join's ON terms the lookup does not consume filter the outer
     // row as WHERE terms do, so they can seek it too. That covers a join
     // written as `FROM t, u WHERE u.k = t.id AND t.a = 5`, whose whole WHERE
-    // is its join condition. Prefer an outer index that covers every outer
-    // column the statement reads (bd-obpoh).
-    let outer_seek = resolve_outer_equality_seek_terms_preferring(
-        join_outer_filter_terms(where_clause, plan),
-        left_table,
-        left_alias,
-        Some((right_table, right_alias)),
-        None,
-        |index| {
-            outer_index_covering_columns(
-                stmt,
-                columns,
-                out_col_count,
-                where_clause,
-                &tables,
-                plan,
-                aggregates,
-                index,
-            )
-            .is_some()
-        },
-    );
-    let outer_covering_cols = match outer_seek {
-        Some(OuterEqualitySeek::Index { index, .. }) => outer_index_covering_columns(
+    // is its join condition.
+    let outer_filter_terms = join_outer_filter_terms(where_clause, plan);
+    let covering_columns = |index: &IndexSchema| {
+        outer_index_covering_columns(
             stmt,
             columns,
             out_col_count,
@@ -18116,9 +18336,34 @@ fn codegen_single_join_lookup_select(
             plan,
             aggregates,
             index,
-        ),
-        _ => None,
+        )
     };
+    // bd-w4pr1.38.9: what the loops deliver of the ORDER BY needs no sorting.
+    let ordered = if aggregates.is_empty() {
+        join_order::order_lookup_join(stmt, columns, where_clause, &tables, plan)
+    } else {
+        join_order::OrderedJoin::of_one_row(stmt.order_by.len())
+    };
+    // Prefer an outer index that covers every outer column the statement
+    // reads (bd-obpoh).
+    let outer_seek = if ordered.driver.is_some() {
+        None
+    } else {
+        resolve_outer_equality_seek_terms_preferring(
+            outer_filter_terms.clone(),
+            left_table,
+            left_alias,
+            Some((right_table, right_alias)),
+            None,
+            |index| covering_columns(index).is_some(),
+        )
+    };
+    let outer_index = match (&ordered.driver, &outer_seek) {
+        (Some(walk), _) => walk.index.map(|(index, _)| index),
+        (None, Some(OuterEqualitySeek::Index { index, .. })) => Some(*index),
+        (None, _) => None,
+    };
+    let outer_covering_cols = outer_index.and_then(covering_columns);
     let open_left_table = outer_covering_cols.is_none();
     let open_right_table = seek_right_row
         || !matches!(plan.lookup_target, SingleJoinLookupTarget::Index(_))
@@ -18171,27 +18416,26 @@ fn codegen_single_join_lookup_select(
         SingleJoinLookupTarget::Rowid => None,
     };
 
-    let sorter = if !stmt.order_by.is_empty() {
-        let sort_cursor = if index_cursor.is_some() { 3_i32 } else { 2_i32 };
-        let sort_key_count = stmt.order_by.len();
-        let total_sort_cols = sort_key_count + out_col_count;
-        let sort_regs = b.alloc_regs(total_sort_cols as i32);
-        let sort_record_reg = b.alloc_reg();
-        // P2 counts the key columns; the output columns ride along unsorted.
-        let sorter_p4 = join_sorter_open_p4(&stmt.order_by, columns, out_col_count, &tables);
-        b.emit_op(
-            Opcode::SorterOpen,
-            sort_cursor,
-            sort_key_count as i32,
-            0,
-            sorter_p4,
-            0,
-        );
-        Some((sort_cursor, sort_regs, sort_key_count, sort_record_reg))
+    let sort_terms = &stmt.order_by[ordered.delivered..];
+    // The end of the output: past the sorter's rows if there is one.
+    let finish_label = if sort_terms.is_empty() {
+        done_label
     } else {
-        None
+        b.emit_label()
     };
-    let limit = emit_join_output_limit(b, stmt, done_label);
+    let limit = emit_join_output_limit(b, stmt, finish_label);
+    let sorter = emit_join_sorter_open(
+        b,
+        if index_cursor.is_some() { 3 } else { 2 },
+        sort_terms,
+        columns,
+        out_col_count,
+        &tables,
+        stmt.limit.as_ref(),
+        limit,
+    );
+    let runs =
+        (!ordered.run_keys.is_empty()).then(|| join_order::JoinRuns::new(b, &ordered.run_keys));
 
     // bd-673gw / bd-k8ebx: a numeric probe into a typeless index also matches
     // the TEXT keys NUMERIC affinity makes equal to it. Walking the TEXT keys
@@ -18330,32 +18574,59 @@ fn codegen_single_join_lookup_select(
         collect_conjunctive_terms(comparisons, &mut outer_row_terms);
     }
     outer_row_terms.retain(|term| !expr_references_scan(term, right_table, right_alias));
-    let scan_floor = outer_scan_floor(&outer_row_terms, &tables);
-    let outer_loop = emit_outer_loop_start(
-        b,
-        outer_seek.as_ref(),
-        left_cursor,
-        done_label,
-        scan_floor,
-        outer_covering_cols.as_deref().map(|cols| (left_table, cols)),
-    );
+    let scans_backwards = ordered.driver.as_ref().is_some_and(|walk| walk.backwards);
+    let outer_scan = OuterScan {
+        backwards: scans_backwards,
+        start: outer_scan_start(&outer_row_terms, &tables, scans_backwards),
+    };
+    let outer_loop = if let Some(join_order::DriverWalk {
+        index: Some(walked),
+        backwards,
+    }) = ordered.driver
+    {
+        let filter =
+            join_order::conjunction_without(&outer_filter_terms, (right_table, right_alias));
+        join_order::emit_ordered_driver_start(
+            b,
+            walked,
+            backwards,
+            (left_table, left_alias),
+            filter.as_ref(),
+            left_cursor,
+            outer_covering_cols.as_deref(),
+            done_label,
+        )
+    } else {
+        emit_outer_loop_start(
+            b,
+            outer_seek.as_ref(),
+            outer_scan,
+            left_cursor,
+            done_label,
+            outer_covering_cols
+                .as_deref()
+                .map(|cols| (left_table, cols)),
+        )
+    };
     let outer_row = outer_loop.covering_row();
     b.resolve_label(next_left_label);
     let outer_row_rejected = b.emit_label();
     for term in outer_row_terms {
-        // A table scan hands out rowids in ascending order, so a term that
-        // bounds the outer rowid from above by a value fixed for the
-        // statement ends the scan the first time it fails.
-        let failed = if matches!(outer_loop, OuterLoop::Scan)
-            && is_outer_rowid_upper_bound(term, &tables)
-        {
-            done_label
-        } else {
-            outer_row_rejected
+        // A table scan hands out rowids in order, so a term that bounds the
+        // outer rowid on its far side by a value fixed for the statement
+        // ends the scan the first time it fails.
+        let failed = match outer_loop {
+            OuterLoop::Scan { backwards } if is_outer_rowid_far_bound(term, &tables, backwards) => {
+                done_label
+            }
+            _ => outer_row_rejected,
         };
         let cond_reg = b.alloc_reg();
         emit_join_expr(b, term, cond_reg, &tables, ctx, outer_row)?;
         b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, failed, P4::None, 0);
+    }
+    if let (Some(runs), Some(sorter)) = (&runs, &sorter) {
+        runs.emit_driver_row(b, sorter, left_cursor, (left_table, left_alias), outer_row);
     }
     let left_join_match_reg = if matches!(plan.join_kind, fsqlite_ast::JoinKind::Left) {
         let reg = b.alloc_temp();
@@ -18412,7 +18683,6 @@ fn codegen_single_join_lookup_select(
                 &tables,
                 ctx,
                 sorter,
-                &stmt.order_by,
                 aggregates,
                 accum_base,
                 limit,
@@ -18424,14 +18694,20 @@ fn codegen_single_join_lookup_select(
         SingleJoinLookupTarget::Index(_) | SingleJoinLookupTarget::Auto { .. } => {
             let idx_cursor = index_cursor.expect("index lookup join must open index cursor");
             // The pinned key terms; a single-key probe of a one-term index
-            // also carries a rowid floor.
+            // also carries a rowid floor. A run read backwards starts at the
+            // last entry with these terms, which the terms alone find.
             let key_count = 1 + plan.extra_keys.len();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let probe_fields = if plan.prefix_probe {
-                key_count as i32
+            let has_rowid_floor = !plan.prefix_probe && !ordered.inner_backwards;
+            // NULL keys lie below every other key: only a run read backwards
+            // can step from its keys onto them, and `<>` alone would let them
+            // pass, so there it leaves the run on NULL too (0x10).
+            let (seek_run, step_run, run_end_p5) = if ordered.inner_backwards {
+                (Opcode::SeekLE, Opcode::Prev, 0x10)
             } else {
-                2
+                (Opcode::SeekGE, Opcode::Next, 0)
             };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let probe_fields = if has_rowid_floor { 2 } else { key_count as i32 };
             let probe_base = b.alloc_regs(probe_fields);
             let probe_reg = probe_base;
             let comparison_p4 = lookup_term_comparison_p4(&plan.lookup_target, 0);
@@ -18489,7 +18765,7 @@ fn codegen_single_join_lookup_select(
                 }
                 b.emit_jump_to_label(Opcode::IsNull, key_reg, 0, no_match, P4::None, 0);
             }
-            if !plan.prefix_probe {
+            if has_rowid_floor {
                 b.emit_op(Opcode::Int64, 0, probe_base + 1, 0, P4::Int64(i64::MIN), 0);
             }
             let probe_record_reg = b.alloc_reg();
@@ -18502,7 +18778,7 @@ fn codegen_single_join_lookup_select(
                 0,
             );
             b.emit_jump_to_label(
-                Opcode::SeekGE,
+                seek_run,
                 idx_cursor,
                 probe_record_reg,
                 no_match,
@@ -18540,7 +18816,6 @@ fn codegen_single_join_lookup_select(
                     &tables,
                     ctx,
                     sorter,
-                    &stmt.order_by,
                     aggregates,
                     accum_base,
                     limit,
@@ -18556,7 +18831,7 @@ fn codegen_single_join_lookup_select(
                 idx_key_reg,
                 duplicate_run_done,
                 comparison_p4,
-                0,
+                run_end_p5,
             );
             // The run of a composite prefix ends when any pinned term changes.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -18569,7 +18844,7 @@ fn codegen_single_join_lookup_select(
                     term_reg,
                     duplicate_run_done,
                     lookup_term_comparison_p4(&plan.lookup_target, term),
-                    0,
+                    run_end_p5,
                 );
             }
             let idx_advance = b.emit_label();
@@ -18577,7 +18852,7 @@ fn codegen_single_join_lookup_select(
             b.resolve_label(idx_advance);
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let idx_loop_body = idx_loop_top as i32;
-            b.emit_op(Opcode::Next, idx_cursor, idx_loop_body, 0, P4::None, 0);
+            b.emit_op(step_run, idx_cursor, idx_loop_body, 0, P4::None, 0);
             b.resolve_label(duplicate_run_done);
             if let Some((has_text_reg, map_cursor)) = numeric_text_map {
                 // bd-kr6hf: SQLite compares a numeric probe with a typeless
@@ -18668,7 +18943,6 @@ fn codegen_single_join_lookup_select(
             &tables,
             ctx,
             sorter,
-            &stmt.order_by,
             aggregates,
             accum_base,
             limit,
@@ -18678,10 +18952,10 @@ fn codegen_single_join_lookup_select(
     }
 
     b.resolve_label(outer_row_rejected);
-    emit_outer_loop_advance(b, &outer_loop, left_cursor, next_left_label, done_label);
+    emit_outer_loop_advance(b, &outer_loop, left_cursor, next_left_label);
     b.resolve_label(done_label);
-    if let OuterLoop::IndexSeek { idx_cursor, .. } = outer_loop {
-        b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+    if let Some(cursor) = outer_loop.index_cursor() {
+        b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
     }
 
     if let Some(base) = accum_base {
@@ -18712,8 +18986,8 @@ fn codegen_single_join_lookup_select(
         if open_left_table
             && open_right_table
             && outer_seek.is_none()
-            && scan_floor.is_none()
-            && matches!(outer_loop, OuterLoop::Scan)
+            && outer_scan.start.is_none()
+            && matches!(outer_loop, OuterLoop::Scan { backwards: false })
             && sorter.is_none()
             && where_clause.is_none()
             && plan.on_residual.is_empty()
@@ -18734,15 +19008,14 @@ fn codegen_single_join_lookup_select(
         }
     }
 
-    if let Some((sort_cursor, sort_regs, sort_key_count, _sort_record_reg)) = sorter {
-        emit_join_sorter_output(
-            b,
-            (sort_cursor, sort_regs, sort_key_count),
-            out_regs,
-            out_col_count,
-            limit,
-        );
-        b.emit_op(Opcode::Close, sort_cursor, 0, 0, P4::None, 0);
+    if let Some(sorter) = &sorter {
+        if let Some(runs) = &runs {
+            runs.emit_last_run(b, sorter, out_regs, out_col_count, limit, finish_label);
+        } else {
+            emit_join_sorter_output(b, sorter, out_regs, out_col_count, limit);
+        }
+        b.resolve_label(finish_label);
+        b.emit_op(Opcode::Close, sorter.cursor, 0, 0, P4::None, 0);
     }
 
     if let Some((_, map_cursor)) = numeric_text_map {
@@ -20157,29 +20430,70 @@ fn codegen_multi_join_lookup_select(
         }
     }
 
-    // Optional sorter for ORDER BY.  The sorter is the last cursor we
-    // allocate, so we do not bump `next_aux_cursor` after consuming it.
-    let sorter = if !stmt.order_by.is_empty() {
-        let sort_cursor = next_aux_cursor;
-        let sort_key_count = stmt.order_by.len();
-        let total_sort_cols = sort_key_count + out_col_count;
-        let sort_regs = b.alloc_regs(total_sort_cols as i32);
-        let sort_record_reg = b.alloc_reg();
-        // P2 counts the key columns; the output columns ride along unsorted.
-        let sorter_p4 = join_sorter_open_p4(&stmt.order_by, columns, out_col_count, &all_tables);
-        b.emit_op(
-            Opcode::SorterOpen,
-            sort_cursor,
-            sort_key_count as i32,
-            0,
-            sorter_p4,
-            0,
-        );
-        Some((sort_cursor, sort_regs, sort_key_count, sort_record_reg))
+    // An optional driving-table rowid range (`WHERE c.id <= 2000`,
+    // `WHERE c.id BETWEEN ... AND ...`, `WHERE c.id = <int>`) lets the outer
+    // loop seek directly to one bound and exit immediately past the other
+    // instead of scanning the full driving table.
+    let driver_rowid_range = if can_hoist_where {
+        extract_multi_join_driver_rowid_range(&where_at_table[0], &all_tables, true)
+    } else {
+        extract_multi_join_driver_rowid_range(&plan.where_terms, &all_tables, false)
+    };
+    // Without a rowid range, a term that pins an indexed driver column (`WHERE
+    // c.region = 5`) seeks its rows, as the two-table lookup does
+    // (bd-w4pr1.38.4). Every column these terms read resolved to the driver
+    // alone when they were partitioned.
+    let driver_seek = if driver_rowid_range.is_none() {
+        resolve_outer_equality_seek_terms(
+            where_at_table[0].clone(),
+            left_table,
+            left_alias,
+            None,
+            None,
+        )
     } else {
         None
     };
-    let limit = emit_join_output_limit(b, stmt, done_label);
+    // bd-w4pr1.38.9: what the loops deliver of the ORDER BY needs no sorting.
+    let ordered = if aggregates.is_empty() {
+        join_order::order_lookup_chain(
+            stmt,
+            columns,
+            &all_tables,
+            plan,
+            &where_at_table[0],
+            driver_seek.is_some(),
+        )
+    } else {
+        join_order::OrderedJoin::of_one_row(stmt.order_by.len())
+    };
+    let scans_backwards = ordered.driver.as_ref().is_some_and(|walk| walk.backwards);
+    let walked_index = ordered.driver.as_ref().and_then(|walk| walk.index);
+    // An index walk filters its rows by the rowid range as by any term.
+    let driver_rowid_range = driver_rowid_range.filter(|_| walked_index.is_none());
+
+    // Optional sorter for ORDER BY.  The sorter is the last cursor we
+    // allocate, so we do not bump `next_aux_cursor` after consuming it.
+    let sort_terms = &stmt.order_by[ordered.delivered..];
+    // The end of the output: past the sorter's rows if there is one.
+    let finish_label = if sort_terms.is_empty() {
+        done_label
+    } else {
+        b.emit_label()
+    };
+    let limit = emit_join_output_limit(b, stmt, finish_label);
+    let sorter = emit_join_sorter_open(
+        b,
+        next_aux_cursor,
+        sort_terms,
+        columns,
+        out_col_count,
+        &all_tables,
+        stmt.limit.as_ref(),
+        limit,
+    );
+    let runs =
+        (!ordered.run_keys.is_empty()).then(|| join_order::JoinRuns::new(b, &ordered.run_keys));
 
     // Pre-allocate each lookup step's probe register block outside the loops
     // and hoist the constant `i64::MIN` rowid floor for 2-field single-column
@@ -20205,102 +20519,80 @@ fn codegen_multi_join_lookup_select(
         step_probe_bases.push(Some(probe_base));
     }
 
-    // Extract an optional driving-table rowid range (`WHERE c.id <= 2000`,
-    // `WHERE c.id BETWEEN ... AND ...`, `WHERE c.id = <int>`) so the outer
-    // loop seeks directly to the lower bound and exits immediately past the
-    // upper bound instead of scanning the full driving table.
-    let driver_rowid_range = if can_hoist_where {
-        extract_multi_join_driver_rowid_range(&where_at_table[0], &all_tables, true)
-    } else {
-        extract_multi_join_driver_rowid_range(&plan.where_terms, &all_tables, false)
+    // The scan starts at one end of the rowid range and stops past the other.
+    let (near_bound, far_bound) = match driver_rowid_range {
+        Some((range, _)) if scans_backwards => (range.upper, range.lower),
+        Some((range, _)) => (range.lower, range.upper),
+        None => (None, None),
     };
-    let (driver_lower_reg, driver_upper_reg, driver_upper_cmp) =
-        if let Some((range, _)) = driver_rowid_range {
-            let lower_reg = range.lower.map(|bound| {
-                let reg = b.alloc_reg();
-                emit_expr(b, bound.expr, reg, None);
-                b.emit_jump_to_label(Opcode::IsNull, reg, 0, done_label, P4::None, 0);
-                reg
-            });
-            let upper_reg = range.upper.map(|bound| {
-                let reg = b.alloc_reg();
-                emit_expr(b, bound.expr, reg, None);
-                b.emit_jump_to_label(Opcode::IsNull, reg, 0, done_label, P4::None, 0);
-                reg
-            });
-            let upper_cmp = range.upper.map(|bound| {
-                resolved_rowid_range_comparison(
-                    left_table,
-                    left_alias,
-                    std::slice::from_ref(left_table),
-                    bound,
-                )
-            });
-            (lower_reg, upper_reg, upper_cmp)
-        } else {
-            (None, None, None)
-        };
-
-    // Without a rowid range, a term that pins an indexed driver column (`WHERE
-    // c.region = 5`) seeks its rows, as the two-table lookup does
-    // (bd-w4pr1.38.4). Every column these terms read resolved to the driver
-    // alone when they were partitioned.
-    let driver_seek = if driver_rowid_range.is_none() {
-        resolve_outer_equality_seek_terms(
-            where_at_table[0].clone(),
-            left_table,
-            left_alias,
-            None,
-            None,
-        )
-    } else {
-        None
+    let mut emit_bound = |expr: &Expr| {
+        let reg = b.alloc_reg();
+        emit_expr(b, expr, reg, None);
+        b.emit_jump_to_label(Opcode::IsNull, reg, 0, done_label, P4::None, 0);
+        reg
     };
+    let near_bound = near_bound.map(|bound| (bound, emit_bound(bound.expr)));
+    let far_bound = far_bound.map(|bound| (bound, emit_bound(bound.expr)));
 
     // Single outer seek/rewind over the driver.
     let next_left_label = b.emit_label();
     let outer_advance_label = b.emit_label();
-    let driver_loop = if let Some((range, _)) = driver_rowid_range
-        && let Some(bound) = range.lower
-    {
-        let seek_opcode = if bound.inclusive {
-            Opcode::SeekGE
-        } else {
-            Opcode::SeekGT
-        };
-        b.emit_jump_to_label(
-            seek_opcode,
+    let driver_loop = if let Some(walked) = walked_index {
+        let filter = join_order::conjunction(where_at_table[0].iter().copied());
+        join_order::emit_ordered_driver_start(
+            b,
+            walked,
+            scans_backwards,
+            (left_table, left_alias),
+            filter.as_ref(),
             left_cursor,
-            driver_lower_reg.expect("driver lower bound register exists"),
+            None,
+            done_label,
+        )
+    } else if let Some((bound, bound_reg)) = near_bound {
+        b.emit_jump_to_label(
+            ordered_scan_seek_opcode(scans_backwards, !bound.inclusive),
+            left_cursor,
+            bound_reg,
             done_label,
             P4::None,
             0,
         );
-        OuterLoop::Scan
+        OuterLoop::Scan {
+            backwards: scans_backwards,
+        }
     } else {
-        emit_outer_loop_start(b, driver_seek.as_ref(), left_cursor, done_label, None, None)
+        // `driver_seek` only where the scan delivers nothing of the ORDER BY.
+        let scan = OuterScan {
+            backwards: scans_backwards,
+            start: None,
+        };
+        emit_outer_loop_start(b, driver_seek.as_ref(), scan, left_cursor, done_label, None)
     };
     b.resolve_label(next_left_label);
 
-    if let Some((range, _)) = driver_rowid_range
-        && let Some(bound) = range.upper
-    {
+    if let Some((bound, bound_reg)) = far_bound {
+        let comparison = resolved_rowid_range_comparison(
+            left_table,
+            left_alias,
+            std::slice::from_ref(left_table),
+            bound,
+        );
         let current_rowid_reg = b.alloc_reg();
-        let stop_opcode = if bound.inclusive {
-            Opcode::Gt
-        } else {
-            Opcode::Ge
+        let stop_opcode = match (scans_backwards, bound.inclusive) {
+            (false, true) => Opcode::Gt,
+            (false, false) => Opcode::Ge,
+            (true, true) => Opcode::Lt,
+            (true, false) => Opcode::Le,
         };
         b.emit_op(Opcode::Rowid, left_cursor, current_rowid_reg, 0, P4::None, 0);
         b.emit_jump_to_label(
             stop_opcode,
-            driver_upper_reg.expect("driver upper bound register exists"),
+            bound_reg,
             current_rowid_reg,
             done_label,
-            driver_upper_cmp
-                .as_ref()
-                .map_or(P4::None, |c| c.collation_p4.clone()),
-            driver_upper_cmp.as_ref().map_or(0, |c| c.cmp_p5),
+            comparison.collation_p4,
+            comparison.cmp_p5,
         );
     }
 
@@ -20313,6 +20605,9 @@ fn codegen_multi_join_lookup_select(
             emit_join_expr(b, term, cond_reg, &all_tables, ctx, None)?;
             b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, outer_advance_label, P4::None, 0);
         }
+    }
+    if let (Some(runs), Some(sorter)) = (&runs, &sorter) {
+        runs.emit_driver_row(b, sorter, left_cursor, (left_table, left_alias), None);
     }
 
     let mut current_advance = outer_advance_label;
@@ -20474,7 +20769,6 @@ fn codegen_multi_join_lookup_select(
                         &all_tables,
                         ctx,
                         sorter,
-                        &stmt.order_by,
                         aggregates,
                         accum_base,
                         limit,
@@ -20579,7 +20873,6 @@ fn codegen_multi_join_lookup_select(
                         &all_tables,
                         ctx,
                         sorter,
-                        &stmt.order_by,
                         aggregates,
                         accum_base,
                         limit,
@@ -20617,7 +20910,6 @@ fn codegen_multi_join_lookup_select(
                 &all_tables,
                 ctx,
                 sorter,
-                &stmt.order_by,
                 aggregates,
                 accum_base,
                 limit,
@@ -20766,7 +21058,6 @@ fn codegen_multi_join_lookup_select(
             &all_tables,
             ctx,
             sorter,
-            &stmt.order_by,
             aggregates,
             accum_base,
             limit,
@@ -20790,11 +21081,11 @@ fn codegen_multi_join_lookup_select(
     }
 
     b.resolve_label(outer_advance_label);
-    emit_outer_loop_advance(b, &driver_loop, left_cursor, next_left_label, done_label);
+    emit_outer_loop_advance(b, &driver_loop, left_cursor, next_left_label);
 
     b.resolve_label(done_label);
-    if let OuterLoop::IndexSeek { idx_cursor, .. } = driver_loop {
-        b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+    if let Some(cursor) = driver_loop.index_cursor() {
+        b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
     }
 
     if let Some(base) = accum_base {
@@ -20818,15 +21109,14 @@ fn codegen_multi_join_lookup_select(
         );
     }
 
-    if let Some((sort_cursor, sort_regs, sort_key_count, _sort_record_reg)) = sorter {
-        emit_join_sorter_output(
-            b,
-            (sort_cursor, sort_regs, sort_key_count),
-            out_regs,
-            out_col_count,
-            limit,
-        );
-        b.emit_op(Opcode::Close, sort_cursor, 0, 0, P4::None, 0);
+    if let Some(sorter) = &sorter {
+        if let Some(runs) = &runs {
+            runs.emit_last_run(b, sorter, out_regs, out_col_count, limit, finish_label);
+        } else {
+            emit_join_sorter_output(b, sorter, out_regs, out_col_count, limit);
+        }
+        b.resolve_label(finish_label);
+        b.emit_op(Opcode::Close, sorter.cursor, 0, 0, P4::None, 0);
     }
 
     for cursor in index_cursors.iter().flatten() {
@@ -20900,117 +21190,25 @@ fn codegen_join_select(
         return Err(CodegenError::Unsupported("empty join list".to_owned()));
     }
 
-    // bd-w4pr1.13.16: an inner or cross join written without a constraint
-    // (`FROM t, u WHERE u.a = t.a`) is joined by its WHERE clause, which is
-    // then the whole join condition: the lookup is planned from it, and the
-    // conjuncts the lookup does not consume are checked for every row it
-    // reaches, as ON residuals are. The tables keep their written order.
-    // This is the plan `join_select_uses_lookup` reports.
-    if let [(right_table, right_alias, JoinKind::Inner | JoinKind::Cross, None)] =
-        join_tables.as_slice()
-        && !from.joins[0].join_type.natural
-        && let Some(join_condition) = where_clause
-        && let Some(plan) = resolve_single_join_lookup_plan_or_autoindex(
-            left_table,
-            left_alias,
-            right_table,
-            right_alias.as_deref(),
-            JoinKind::Inner,
-            Some(join_condition),
-        )
-    {
-        return codegen_single_join_lookup_select(
-            b,
-            stmt,
-            columns,
-            None,
-            left_table,
-            left_alias,
-            right_table,
-            right_alias.as_deref(),
-            &plan,
-            ctx,
-            &[],
-        );
-    }
-
-    // bd-w4pr1.10: with no usable index on the join column this builds an
-    // automatic index rather than falling to the nested loop below (the
-    // same plan `join_select_uses_lookup` routes here on).
-    if let [(right_table, right_alias, join_kind, on_expr)] = join_tables.as_slice()
-        && let Some(plan) = resolve_single_join_lookup_plan_or_autoindex(
-            left_table,
-            left_alias,
-            right_table,
-            right_alias.as_deref(),
-            cross_join_as_inner(*join_kind),
-            *on_expr,
-        )
-    {
-        // `*` lists columns in cursor order, so it keeps the written order;
-        // so does a CROSS JOIN (bd-w4pr1.38.5).
-        let may_swap = *join_kind != JoinKind::Cross
-            && !columns.iter().any(|column| matches!(column, ResultColumn::Star));
-        if may_swap
-            && let Some(swapped) = swapped_join_lookup_plan_avoiding_text_walk(
-                &plan,
-                left_table,
-                left_alias,
-                right_table,
-                right_alias.as_deref(),
-                *on_expr,
-            )
-        {
-            return codegen_single_join_lookup_select(
-                b,
-                stmt,
-                columns,
-                where_clause,
-                right_table,
-                right_alias.as_deref(),
-                left_table,
-                left_alias,
-                &swapped,
-                ctx,
-                &[],
-            );
-        }
-        if may_swap
-            && let Some(on_expr) = *on_expr
-            && let Some(swapped) = swapped_join_lookup_plan_driving_filtered_side(
-                &plan,
-                where_clause,
-                left_table,
-                left_alias,
-                right_table,
-                right_alias.as_deref(),
-                on_expr,
-                ctx.stat1_row_estimates.as_deref(),
-            )
-        {
-            return codegen_single_join_lookup_select(
-                b,
-                stmt,
-                columns,
-                where_clause,
-                right_table,
-                right_alias.as_deref(),
-                left_table,
-                left_alias,
-                &swapped,
-                ctx,
-                &[],
-            );
-        }
+    // A two-table join that seeks its inner rows (the joins
+    // `join_select_uses_lookup` reports). With no usable index on the join
+    // column it builds an automatic one rather than falling to the nested
+    // loop below (bd-w4pr1.10).
+    if let Some(join) = single_join_lookup_select(stmt, schema) {
+        let DrivenJoinLookup {
+            tables: [(outer, outer_alias), (inner, inner_alias)],
+            plan,
+            where_clause,
+        } = join.choose_driver(ctx.stat1_row_estimates.as_deref());
         return codegen_single_join_lookup_select(
             b,
             stmt,
             columns,
             where_clause,
-            left_table,
-            left_alias,
-            right_table,
-            right_alias.as_deref(),
+            outer,
+            outer_alias,
+            inner,
+            inner_alias,
             &plan,
             ctx,
             &[],
@@ -21119,28 +21317,23 @@ fn codegen_join_select(
         right_cursors.push(cursor_id);
     }
 
-    // Sorter for ORDER BY (if present).
-    let sorter = if !stmt.order_by.is_empty() {
-        let sort_cursor = (join_tables.len() + 1) as i32;
-        let sort_key_count = stmt.order_by.len();
-        let total_sort_cols = sort_key_count + out_col_count;
-        let sort_regs = b.alloc_regs(total_sort_cols as i32);
-        let sort_record_reg = b.alloc_reg();
-        // P2 counts the key columns; the output columns ride along unsorted.
-        let sorter_p4 = join_sorter_open_p4(&stmt.order_by, columns, out_col_count, &all_tables);
-        b.emit_op(
-            Opcode::SorterOpen,
-            sort_cursor,
-            sort_key_count as i32,
-            0,
-            sorter_p4,
-            0,
-        );
-        Some((sort_cursor, sort_regs, sort_key_count, sort_record_reg))
+    // Sorter for ORDER BY (if present). LIMIT ends the output past its rows.
+    let finish_label = if stmt.order_by.is_empty() {
+        done_label
     } else {
-        None
+        b.emit_label()
     };
-    let limit = emit_join_output_limit(b, stmt, done_label);
+    let limit = emit_join_output_limit(b, stmt, finish_label);
+    let sorter = emit_join_sorter_open(
+        b,
+        (join_tables.len() + 1) as i32,
+        &stmt.order_by,
+        columns,
+        out_col_count,
+        &all_tables,
+        stmt.limit.as_ref(),
+        limit,
+    );
 
     // Nested loop: Rewind left, for each row rewind right, check ON + WHERE, emit.
     let next_left_label = b.emit_label();
@@ -21194,7 +21387,6 @@ fn codegen_join_select(
         &all_tables,
         ctx,
         sorter,
-        &stmt.order_by,
         limit,
         None,
     )?;
@@ -21237,7 +21429,6 @@ fn codegen_join_select(
             &all_tables,
             ctx,
             sorter,
-            &stmt.order_by,
             limit,
             None,
         )?;
@@ -21248,14 +21439,9 @@ fn codegen_join_select(
     b.resolve_label(done_label);
 
     // If sorting, emit sorter output.
-    if let Some((sort_cursor, sort_regs, sort_key_count, _sort_record_reg)) = sorter {
-        emit_join_sorter_output(
-            b,
-            (sort_cursor, sort_regs, sort_key_count),
-            out_regs,
-            out_col_count,
-            limit,
-        );
+    if let Some(sorter) = &sorter {
+        emit_join_sorter_output(b, sorter, out_regs, out_col_count, limit);
+        b.resolve_label(finish_label);
     }
 
     // Close cursors.
@@ -21881,15 +22067,20 @@ fn between_as_comparisons(operand: &Expr, low: &Expr, high: &Expr, not: bool, sp
     }
 }
 
-/// Whether `term` bounds the rowid of the outer table (`tables[0]`) from above
-/// by a value fixed for the statement: `t.id <= 100000`, `?1 > t.rowid`
-/// (bd-w4pr1.13.16).
+/// Whether `term` bounds the rowid of the outer table (`tables[0]`) on the
+/// far side of a rowid walk by a value fixed for the statement: from above,
+/// or from below if it goes backwards. `t.id <= 100000` and `?1 > t.rowid`
+/// bound from above (bd-w4pr1.13.16).
 ///
 /// For a fixed right-hand value the comparison is monotone in the rowid: a
-/// number orders the integers, every integer sorts before any text or blob
-/// (always true), and NULL makes it NULL for every row. So once the term is
-/// false or NULL for one rowid it is for every larger one.
-fn is_outer_rowid_upper_bound(term: &Expr, tables: &[(&TableSchema, Option<&str>)]) -> bool {
+/// number orders the integers, every integer sorts before any text or blob,
+/// and NULL makes it NULL for every row. So once the term is false or NULL
+/// for one rowid it is for every later one.
+fn is_outer_rowid_far_bound(
+    term: &Expr,
+    tables: &[(&TableSchema, Option<&str>)],
+    backwards: bool,
+) -> bool {
     use fsqlite_ast::{BinaryOp, PlaceholderType};
 
     let Expr::BinaryOp {
@@ -21904,11 +22095,12 @@ fn is_outer_rowid_upper_bound(term: &Expr, tables: &[(&TableSchema, Option<&str>
             Expr::Literal(..) | Expr::Placeholder(PlaceholderType::Numbered(_), _)
         )
     };
-    match op {
-        BinaryOp::Lt | BinaryOp::Le => is_outer_rowid_column(left, tables) && fixed(right),
-        BinaryOp::Gt | BinaryOp::Ge => fixed(left) && is_outer_rowid_column(right, tables),
-        _ => false,
-    }
+    let (rowid, bound) = match (op, backwards) {
+        (BinaryOp::Lt | BinaryOp::Le, false) | (BinaryOp::Gt | BinaryOp::Ge, true) => (left, right),
+        (BinaryOp::Gt | BinaryOp::Ge, false) | (BinaryOp::Lt | BinaryOp::Le, true) => (right, left),
+        _ => return false,
+    };
+    is_outer_rowid_column(rowid, tables) && fixed(bound)
 }
 
 /// Whether `expr` names the rowid of the outer table (`tables[0]`): its
@@ -21925,11 +22117,13 @@ fn is_outer_rowid_column(expr: &Expr, tables: &[(&TableSchema, Option<&str>)]) -
 }
 
 /// The integer literal or the parameter `term` bounds the outer table's rowid
-/// from below by, and whether the bound is inclusive: `t.id > 5`, `t.id >= ?1`,
-/// `5 < t.id`, `?1 <= t.id` (bd-w4pr1.13.16). The outer scan can start there.
-fn outer_rowid_floor<'a>(
+/// by on the near side of a rowid walk, and whether the bound is inclusive:
+/// from below, as `t.id > 5`, `t.id >= ?1`, `5 < t.id` and `?1 <= t.id` do
+/// (bd-w4pr1.13.16), or from above if the walk goes backwards.
+fn outer_rowid_near_bound<'a>(
     term: &'a Expr,
     tables: &[(&TableSchema, Option<&str>)],
+    backwards: bool,
 ) -> Option<(&'a Expr, bool)> {
     use fsqlite_ast::{BinaryOp, PlaceholderType};
 
@@ -21939,13 +22133,12 @@ fn outer_rowid_floor<'a>(
     else {
         return None;
     };
-    let (bound, rowid, inclusive) = match op {
-        BinaryOp::Gt => (right, left, false),
-        BinaryOp::Ge => (right, left, true),
-        BinaryOp::Lt => (left, right, false),
-        BinaryOp::Le => (left, right, true),
+    let (rowid, bound) = match (op, backwards) {
+        (BinaryOp::Gt | BinaryOp::Ge, false) | (BinaryOp::Lt | BinaryOp::Le, true) => (left, right),
+        (BinaryOp::Lt | BinaryOp::Le, false) | (BinaryOp::Gt | BinaryOp::Ge, true) => (right, left),
         _ => return None,
     };
+    let inclusive = matches!(op, BinaryOp::Ge | BinaryOp::Le);
     (matches!(
         bound.as_ref(),
         Expr::Literal(Literal::Integer(_), _) | Expr::Placeholder(PlaceholderType::Numbered(_), _)
@@ -21953,27 +22146,33 @@ fn outer_rowid_floor<'a>(
     .then_some((bound.as_ref(), inclusive))
 }
 
-/// Where the outer scan starts, of the lower bounds `terms` put on its rowid:
-/// the tightest integer (the larger, and of two equal ones the exclusive), or
-/// without one the first parameter. The terms still filter each row.
-fn outer_scan_floor<'a>(
+/// Where a rowid walk of the outer table starts, of the bounds `terms` put on
+/// its near side: at the tightest integer (of two equal ones the exclusive),
+/// or without one at the first parameter. The terms still filter each row.
+fn outer_scan_start<'a>(
     terms: &[&'a Expr],
     tables: &[(&TableSchema, Option<&str>)],
+    backwards: bool,
 ) -> Option<(&'a Expr, bool)> {
-    let floors = || {
+    let bounds = || {
         terms
             .iter()
-            .filter_map(|term| outer_rowid_floor(term, tables))
+            .filter_map(|term| outer_rowid_near_bound(term, tables, backwards))
     };
-    let tightest = floors()
+    let tightest = bounds()
         .filter_map(|(bound, inclusive)| match bound {
-            Expr::Literal(Literal::Integer(value), _) => Some((*value, !inclusive, bound)),
+            // Backwards the smaller bound is the tighter one, and `!` orders
+            // the integers the other way round.
+            Expr::Literal(Literal::Integer(value), _) => {
+                let along_walk = if backwards { !*value } else { *value };
+                Some((along_walk, !inclusive, bound))
+            }
             _ => None,
         })
-        .max_by_key(|(value, exclusive, _)| (*value, *exclusive));
+        .max_by_key(|(along_walk, exclusive, _)| (*along_walk, *exclusive));
     tightest
         .map(|(_, exclusive, bound)| (bound, !exclusive))
-        .or_else(|| floors().next())
+        .or_else(|| bounds().next())
 }
 
 fn resolve_join_column_ref(
@@ -27490,6 +27689,16 @@ fn stock_covering_scan_index<'t>(
     best.map(|(_, index)| index)
 }
 
+/// Whether stock counts `index` as storing every column of `table` (see
+/// [`index_stores_expr_columns`]).
+fn index_stores_every_column(index: &IndexSchema, table: &TableSchema) -> bool {
+    table.columns.iter().enumerate().all(|(position, info)| {
+        info.is_ipk
+            || (info.generated_expr.is_none()
+                && index_key_position_of(index, table, position).is_some())
+    })
+}
+
 /// Whether stock counts `index` as storing every column a single-table SELECT
 /// reads. The GROUP BY terms are the resolved ones
 /// ([`resolve_group_by_terms`]).
@@ -27509,13 +27718,7 @@ fn stock_index_covers_select(
         |expr: &Expr| stores(&rewrite_having_select_aliases(expr, columns, table));
     columns.iter().all(|column| match column {
         ResultColumn::Expr { expr, .. } => stores(expr),
-        ResultColumn::Star | ResultColumn::TableStar(_) => {
-            table.columns.iter().enumerate().all(|(position, info)| {
-                info.is_ipk
-                    || (info.generated_expr.is_none()
-                        && index_key_position_of(index, table, position).is_some())
-            })
-        }
+        ResultColumn::Star | ResultColumn::TableStar(_) => index_stores_every_column(index, table),
     }) && group_by.iter().all(stores)
         && having.is_none_or(stores_unaliased)
         && where_clause.is_none_or(stores)

@@ -18,7 +18,9 @@
 //! The opcode keeper pins the early exit: the hot-path profile counters are
 //! process-global, so the tests here run one at a time. Chains of three or
 //! more tables in their written order (bd-w4pr1.38.4) and `CROSS JOIN ... ON`
-//! (bd-w4pr1.38.5) take the same lanes and are covered with them.
+//! (bd-w4pr1.38.5) take the same lanes and are covered with them. A join whose
+//! loops deliver its ORDER BY, or the first terms of it, ends with its LIMIT
+//! as well (bd-w4pr1.38.9).
 //!
 //! Left out, each diverging the same way before this change: a correlated
 //! EXISTS with a WHERE term on the joined table (bd-jf4s4) or with an OFFSET
@@ -29,6 +31,7 @@ use fsqlite_core::connection::{
     Connection, hot_path_profile_snapshot, reset_hot_path_profile, set_hot_path_profile_enabled,
 };
 use fsqlite_types::value::SqliteValue;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -184,6 +187,14 @@ async fn open_pair(
     file_backed: bool,
     dir: &tempfile::TempDir,
 ) -> (Connection, rusqlite::Connection) {
+    open_pair_with(file_backed, dir, SCHEMA).await
+}
+
+async fn open_pair_with(
+    file_backed: bool,
+    dir: &tempfile::TempDir,
+    schema: &str,
+) -> (Connection, rusqlite::Connection) {
     let (f, r) = if file_backed {
         (
             Connection::open(dir.path().join("f.db").to_str().unwrap())
@@ -197,8 +208,8 @@ async fn open_pair(
             rusqlite::Connection::open_in_memory().unwrap(),
         )
     };
-    f.execute_batch(SCHEMA).await.unwrap();
-    r.execute_batch(SCHEMA).unwrap();
+    f.execute_batch(schema).await.unwrap();
+    r.execute_batch(schema).unwrap();
     (f, r)
 }
 
@@ -294,46 +305,50 @@ fn join_limit_parameters_match_stock() {
         ),
     ];
     let _serial = serial();
-    asupersync::test_utils::run_test(|| async {
-        let mut diffs = Vec::new();
-        for file_backed in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let (f, r) = open_pair(file_backed, &dir).await;
-            for (sql, params) in &cases {
-                let values: Vec<SqliteValue> =
-                    params.iter().copied().map(SqliteValue::Integer).collect();
-                let rr = rq(&r, sql, params);
-                let adhoc = f
-                    .query_with_params(sql, &values)
+    asupersync::test_utils::run_test(|| assert_parameters_match_stock(SCHEMA, &cases));
+}
+
+/// Every statement with its parameters, ad hoc and prepared, in memory and on
+/// a file.
+async fn assert_parameters_match_stock(schema: &str, cases: &[(&str, &[i64])]) {
+    let mut diffs = Vec::new();
+    for file_backed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, r) = open_pair_with(file_backed, &dir, schema).await;
+        for (sql, params) in cases {
+            let values: Vec<SqliteValue> =
+                params.iter().copied().map(SqliteValue::Integer).collect();
+            let rr = rq(&r, sql, params);
+            let adhoc = f
+                .query_with_params(sql, &values)
+                .await
+                .map(|rows| tag_rows(&rows))
+                .map_err(|e| e.to_string());
+            let prepared = match f.prepare(sql).await {
+                Ok(stmt) => stmt
+                    .query_with_params(&values)
                     .await
                     .map(|rows| tag_rows(&rows))
-                    .map_err(|e| e.to_string());
-                let prepared = match f.prepare(sql).await {
-                    Ok(stmt) => stmt
-                        .query_with_params(&values)
-                        .await
-                        .map(|rows| tag_rows(&rows))
-                        .map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
-                for (path, fr) in [("ad hoc", adhoc), ("prepared", prepared)] {
-                    if fr != rr {
-                        diffs.push(format!(
-                            "  [file={file_backed}, {path}] `{sql}` {params:?}\n     \
-                             frank= {fr:?}\n     stock= {rr:?}"
-                        ));
-                    }
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            for (path, fr) in [("ad hoc", adhoc), ("prepared", prepared)] {
+                if fr != rr {
+                    diffs.push(format!(
+                        "  [file={file_backed}, {path}] `{sql}` {params:?}\n     \
+                         frank= {fr:?}\n     stock= {rr:?}"
+                    ));
                 }
             }
-            f.close().await.unwrap();
         }
-        assert!(
-            diffs.is_empty(),
-            "{} divergence(s) from rusqlite:\n{}",
-            diffs.len(),
-            diffs.join("\n")
-        );
-    });
+        f.close().await.unwrap();
+    }
+    assert!(
+        diffs.is_empty(),
+        "{} divergence(s) from rusqlite:\n{}",
+        diffs.len(),
+        diffs.join("\n")
+    );
 }
 
 /// bd-ct8zm: a LIMIT constrains execution, not just the returned vector.
@@ -1304,9 +1319,9 @@ fn a_filtered_chain_reads_only_the_driving_rows_it_needs() {
 /// sorted, then the LIMIT/OFFSET applies (it cost 1.5G instructions in the
 /// materializing executor for `t JOIN p ON p.tid = t.id WHERE t.a = 5 ORDER BY
 /// t.id LIMIT 5`, against 8M here). Every ORDER BY is a total order, so stock's
-/// rows are the only answer. A nested-loop join and a statement the GH#386
-/// keyset lane may take keep the materializing executor; their rows must still
-/// match.
+/// rows are the only answer. A nested-loop join and a statement only the GH#386
+/// keyset lane can stop early keep the materializing executor; their rows must
+/// still match.
 const ORDERED_SHAPES: &[&str] = &[
     "SELECT t.id, k.label FROM t JOIN k ON t.g = k.g ORDER BY t.id DESC",
     "SELECT t.id, k.label FROM t JOIN k ON t.g = k.g ORDER BY k.label, t.id",
@@ -1323,8 +1338,10 @@ const ORDERED_SHAPES: &[&str] = &[
     "SELECT t.id, q.y FROM t JOIN q ON q.x = t.n ORDER BY t.id, q.y",
     // No lookup at all: keeps the materializing executor.
     "SELECT t.id, q.y FROM t JOIN q ON q.x < t.n ORDER BY t.id, q.y",
-    // A GH#386 keyset candidate: keeps the materializing executor.
+    // GH#386 keyset candidates: the first walks `t` in the VDBE
+    // (bd-w4pr1.38.9), the second would sort and keeps the executor.
     "SELECT t.id, k.label FROM t JOIN k ON t.g = k.g WHERE t.id > 10 ORDER BY t.id",
+    "SELECT t.id, u.w FROM t JOIN u ON u.tid = t.id WHERE u.id > 10 ORDER BY u.w",
     // bd-w4pr1.38.4: chains of lookups.
     "SELECT t.id, k.label, u.w FROM t JOIN k ON t.g = k.g JOIN u ON u.tid = t.id ORDER BY u.id DESC",
     "SELECT t.id, k.label, u.w FROM t JOIN k ON t.g = k.g LEFT JOIN u ON u.tid = t.id \
@@ -1377,10 +1394,10 @@ fn join_order_by_limit_matches_stock_in_order() {
 
 /// Strict parity-cert mode refuses the materializing executor, so a lookup
 /// join with ORDER BY + LIMIT must now run in the VDBE, while a join with no
-/// lookup and a GH#386 keyset candidate (both still the executor's) are
-/// refused: the check tells the routes apart. In memory, because a file
-/// database may run the executor's join on the real backend without asking
-/// strict mode.
+/// lookup and a GH#386 keyset candidate the VDBE would sort (both still the
+/// executor's) are refused: the check tells the routes apart. In memory,
+/// because a file database may run the executor's join on the real backend
+/// without asking strict mode.
 #[test]
 fn join_order_by_limit_runs_in_the_vdbe() {
     let _serial = serial();
@@ -1403,6 +1420,10 @@ fn join_order_by_limit_runs_in_the_vdbe() {
             "SELECT t.id, k.label, p.note FROM t JOIN k ON t.g = k.g JOIN p ON p.code = t.v \
              WHERE t.id > 10 ORDER BY t.id LIMIT 3",
             "SELECT t.id, u.w FROM t CROSS JOIN u ON u.tid = t.id LIMIT 3",
+            // bd-w4pr1.38.9: walks of `t`, with and without a LIMIT.
+            "SELECT t.id, k.label FROM t JOIN k ON t.g = k.g WHERE t.id > 10 ORDER BY t.id \
+             LIMIT 3",
+            "SELECT t.id, k.label FROM t JOIN k ON t.g = k.g ORDER BY t.id DESC",
         ] {
             let rows = f.query(sql).await;
             assert!(
@@ -1413,8 +1434,7 @@ fn join_order_by_limit_runs_in_the_vdbe() {
         }
         for sql in [
             "SELECT t.id, q.y FROM t JOIN q ON q.x < t.n ORDER BY t.id, q.y LIMIT 3",
-            "SELECT t.id, k.label FROM t JOIN k ON t.g = k.g WHERE t.id > 10 ORDER BY t.id \
-             LIMIT 3",
+            "SELECT t.id, u.w FROM t JOIN u ON u.tid = t.id WHERE u.id > 10 ORDER BY u.w LIMIT 3",
             "SELECT t.id, k.label, q.y FROM t JOIN k ON t.g = k.g JOIN q ON q.x = t.n \
              ORDER BY t.id, q.y LIMIT 3",
         ] {
@@ -1424,6 +1444,657 @@ fn join_order_by_limit_runs_in_the_vdbe() {
             );
         }
         f.close().await.unwrap();
+    });
+}
+
+/// bd-w4pr1.38.9: tables whose indexes can deliver an ORDER BY on a join.
+/// Days, amounts and priorities tie often, a day in eleven is NULL, some
+/// orders have no customer and some no item. `ord_prio` and `item_ord` have a
+/// descending term, `cust_name` a collation its column lacks.
+const WALK_SCHEMA: &str = "\
+CREATE TABLE cust(id INTEGER PRIMARY KEY, name TEXT, region TEXT);\
+CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, status TEXT, day INTEGER, \
+  amount REAL, prio INTEGER);\
+CREATE TABLE item(id INTEGER PRIMARY KEY, ord_id INTEGER, sku TEXT, qty INTEGER);\
+CREATE INDEX cust_name ON cust(name COLLATE NOCASE);\
+CREATE INDEX ord_cust ON ord(cust_id);\
+CREATE INDEX ord_status_day ON ord(status, day);\
+CREATE INDEX ord_day ON ord(day);\
+CREATE INDEX ord_prio ON ord(prio DESC, day);\
+CREATE INDEX item_ord ON item(ord_id, qty DESC);\
+INSERT INTO cust WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 40) \
+  SELECT i, CASE i % 3 WHEN 0 THEN 'Name' ELSE 'name' END || (i * 7 % 20), \
+    CASE i % 4 WHEN 0 THEN 'east' WHEN 1 THEN 'west' WHEN 2 THEN 'north' END FROM s;\
+INSERT INTO ord WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 240) \
+  SELECT i, 1 + i * 7 % 45, CASE i % 3 WHEN 0 THEN 'open' WHEN 1 THEN 'paid' ELSE 'sent' END, \
+    CASE WHEN i % 11 = 0 THEN NULL ELSE i * 37 % 17 END, (i * 7 % 50) * 1.5, i % 4 FROM s;\
+INSERT INTO item WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 400) \
+  SELECT i, 1 + i * 13 % 260, 'sku' || (i % 9), i % 5 FROM s;";
+
+/// The joins the tails below are put to; each has `o`, and says whether it
+/// has `c` and `i`.
+const WALK_JOINS: &[(&str, bool, bool)] = &[
+    (
+        "SELECT o.id, c.name FROM ord o JOIN cust c ON c.id = o.cust_id",
+        true,
+        false,
+    ),
+    (
+        "SELECT o.id, c.name FROM ord o LEFT JOIN cust c ON c.id = o.cust_id",
+        true,
+        false,
+    ),
+    // Stock drives this one from `ord` where that delivers the order.
+    (
+        "SELECT o.id, c.name FROM cust c JOIN ord o ON c.id = o.cust_id",
+        true,
+        false,
+    ),
+    (
+        "SELECT o.id, c.name FROM ord o CROSS JOIN cust c ON c.id = o.cust_id",
+        true,
+        false,
+    ),
+    (
+        "SELECT * FROM ord o JOIN cust c ON c.id = o.cust_id",
+        true,
+        false,
+    ),
+    (
+        "SELECT o.id, i.id, i.sku FROM ord o JOIN item i ON i.ord_id = o.id",
+        false,
+        true,
+    ),
+    (
+        "SELECT o.id, i.id, i.sku FROM ord o LEFT JOIN item i ON i.ord_id = o.id",
+        false,
+        true,
+    ),
+    (
+        "SELECT o.id, i.id, c.name FROM ord o JOIN cust c ON c.id = o.cust_id \
+         JOIN item i ON i.ord_id = o.id",
+        true,
+        true,
+    ),
+    (
+        "SELECT o.id, i.id, c.name FROM ord o LEFT JOIN cust c ON c.id = o.cust_id \
+         LEFT JOIN item i ON i.ord_id = o.id",
+        true,
+        true,
+    ),
+];
+
+const ORD_TAILS: &[&str] = &[
+    "ORDER BY o.day DESC",
+    "ORDER BY o.day",
+    "ORDER BY o.day DESC, o.id",
+    "ORDER BY o.day, o.id DESC",
+    "ORDER BY o.day DESC, o.id DESC",
+    "ORDER BY o.id",
+    "ORDER BY o.id DESC",
+    "ORDER BY o.day NULLS LAST",
+    "ORDER BY o.day NULLS LAST, o.id",
+    "ORDER BY o.day DESC NULLS LAST",
+    "ORDER BY o.day DESC NULLS FIRST, o.id",
+    "ORDER BY o.status, o.day DESC",
+    "ORDER BY o.status DESC, o.day DESC, o.id",
+    "ORDER BY o.status, o.amount",
+    "ORDER BY o.prio DESC, o.day",
+    "ORDER BY o.prio, o.day DESC",
+    "ORDER BY o.prio, o.day",
+    "ORDER BY o.amount DESC",
+    "ORDER BY o.amount DESC, o.id",
+    "ORDER BY o.day + 0",
+    "ORDER BY abs(o.day), o.id",
+    "ORDER BY 1 DESC",
+    "WHERE o.status = 'open' ORDER BY o.day DESC",
+    "WHERE o.status = 'open' ORDER BY o.day DESC, o.id",
+    "WHERE o.status = 'open' ORDER BY o.day, o.id",
+    "WHERE o.status = 'open' ORDER BY o.status, o.day",
+    "WHERE o.status = 'open' ORDER BY o.id DESC",
+    "WHERE o.status = 'open' ORDER BY o.amount",
+    "WHERE o.status = 'open' AND o.day < 12 ORDER BY o.day DESC",
+    "WHERE o.status = 'open' AND o.day = 5 ORDER BY o.id DESC",
+    "WHERE o.status IN ('open', 'paid') ORDER BY o.day DESC",
+    "WHERE o.day > 8 ORDER BY o.day",
+    "WHERE o.day > 8 ORDER BY o.day DESC",
+    "WHERE o.day > 8 ORDER BY o.id",
+    "WHERE o.day >= 8 AND o.status <> 'paid' ORDER BY o.day, o.id",
+    "WHERE o.day BETWEEN 4 AND 9 ORDER BY o.day DESC",
+    "WHERE o.day BETWEEN 4 AND 9 ORDER BY o.id DESC",
+    "WHERE o.day = 5 ORDER BY o.id DESC",
+    "WHERE o.day = 5 ORDER BY o.status DESC",
+    "WHERE o.day IS NULL ORDER BY o.id DESC",
+    "WHERE o.id > 30 ORDER BY o.day",
+    "WHERE o.id > 30 AND o.id < 90 ORDER BY o.day",
+    "WHERE o.id > 30 ORDER BY o.id DESC",
+    "WHERE o.id >= 30 AND o.id < 60 ORDER BY o.id DESC",
+    "WHERE o.id < 60 ORDER BY o.id",
+    "WHERE o.cust_id = 5 ORDER BY o.id DESC",
+    "WHERE o.cust_id = 5 ORDER BY o.day DESC",
+    "WHERE o.amount > 20 ORDER BY o.id DESC",
+    "WHERE o.amount > 20 ORDER BY o.day DESC",
+    "WHERE o.day = 5 OR o.cust_id = 7 ORDER BY o.day",
+    "WHERE o.id IN (7, 3, 90, 33) ORDER BY o.id DESC",
+    "WHERE o.day IN (3, 9) ORDER BY o.day DESC",
+];
+
+const CUST_TAILS: &[&str] = &[
+    "ORDER BY o.day DESC, c.name",
+    "ORDER BY o.day DESC, c.name, o.id",
+    "ORDER BY o.id, c.name",
+    "ORDER BY o.day, o.id, c.name DESC",
+    "ORDER BY o.cust_id DESC, c.name",
+    "ORDER BY o.cust_id, c.id, o.id DESC",
+    "ORDER BY c.name, o.id",
+    "ORDER BY c.name COLLATE NOCASE, o.id",
+    "ORDER BY c.id DESC",
+    "ORDER BY c.id, o.id DESC",
+    "ORDER BY c.id DESC, o.day",
+    "WHERE c.id = 5 ORDER BY o.day DESC",
+    "WHERE c.region = 'east' ORDER BY o.day DESC",
+    "WHERE c.region = 'east' ORDER BY o.id DESC",
+    "WHERE o.status = 'open' ORDER BY o.day DESC, c.name",
+];
+
+const ITEM_TAILS: &[&str] = &[
+    "ORDER BY o.id DESC, i.id",
+    "ORDER BY o.id DESC, i.id DESC",
+    "ORDER BY o.id, i.qty DESC",
+    "ORDER BY o.id, i.qty",
+    "ORDER BY o.id DESC, i.qty, i.id DESC",
+    "ORDER BY o.id, i.qty DESC, i.id",
+    "ORDER BY o.day DESC, i.id",
+    "ORDER BY o.day DESC, o.id DESC, i.id DESC",
+    "ORDER BY o.day DESC, o.id DESC, i.sku",
+    "ORDER BY o.day, o.id, i.qty DESC, i.id",
+    "WHERE o.status = 'open' ORDER BY o.day DESC, i.id",
+    "WHERE i.qty > 1 ORDER BY o.day DESC, o.id",
+    "ORDER BY i.id DESC",
+    "ORDER BY i.sku, i.id",
+];
+
+/// Limits that end inside a run of equal keys, between runs, and past the end.
+const WALK_LIMITS: &[&str] = &[
+    "",
+    "LIMIT 1",
+    "LIMIT 20",
+    "LIMIT 7 OFFSET 5",
+    "LIMIT 0",
+    "LIMIT 1000",
+];
+
+/// Where stock reads the tables another way than fsqlite does, and so puts
+/// rows the ORDER BY ties in another order: joins, by their position in
+/// [`WALK_JOINS`], with the tails they differ on.
+const TIES_APART: &[(&[usize], &[&str])] = &[
+    // For the smaller limits stock scans the table and keeps the first rows
+    // in a sorter; fsqlite walks the index for any limit.
+    (
+        &[0, 1, 2, 3, 4],
+        &["ORDER BY o.status, o.amount", "ORDER BY o.prio, o.day"],
+    ),
+    (&[5], &["ORDER BY o.day", "ORDER BY o.id, i.qty"]),
+    // Stock seeks the members of an IN list in the driving table's index
+    // (bd-w4pr1.38.6).
+    (
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+        &[
+            "WHERE o.status IN ('open', 'paid') ORDER BY o.day DESC",
+            "WHERE o.day IN (3, 9) ORDER BY o.day DESC",
+        ],
+    ),
+    // Stock drives from the second table though that spares it no sort
+    // (bd-w4pr1.38.30).
+    (
+        &[2],
+        &[
+            "ORDER BY o.day NULLS LAST",
+            "ORDER BY o.amount DESC",
+            "ORDER BY o.day + 0",
+            "WHERE o.status = 'open' ORDER BY o.amount",
+            "WHERE o.day = 5 ORDER BY o.status DESC",
+            "WHERE o.id > 30 AND o.id < 90 ORDER BY o.day",
+        ],
+    ),
+    (&[5], &["ORDER BY o.day + 0"]),
+    // Stock scans a covering index of the driving table (bd-w4pr1.38.6).
+    (&[1], &["ORDER BY c.id DESC"]),
+    (&[6], &["ORDER BY i.id DESC", "ORDER BY i.sku, i.id"]),
+    // Stock walks the index of a chain's last table backwards; fsqlite does
+    // so for two tables only.
+    (&[7], &["ORDER BY o.id, i.qty"]),
+    // Two LEFT JOINs in a row are not compiled (bd-w4pr1.38.7).
+    (
+        &[8],
+        &[
+            "ORDER BY o.day DESC",
+            "ORDER BY o.day DESC NULLS LAST",
+            "ORDER BY o.status, o.amount",
+            "ORDER BY o.prio, o.day DESC",
+            "ORDER BY o.prio, o.day",
+            "WHERE o.status = 'open' ORDER BY o.day DESC",
+            "WHERE o.status = 'open' ORDER BY o.amount",
+            "WHERE o.status = 'open' AND o.day < 12 ORDER BY o.day DESC",
+            "WHERE o.day > 8 ORDER BY o.day DESC",
+            "WHERE o.day BETWEEN 4 AND 9 ORDER BY o.day DESC",
+            "WHERE o.amount > 20 ORDER BY o.day DESC",
+            "ORDER BY o.day DESC, c.name",
+            "ORDER BY o.cust_id DESC, c.name",
+            "ORDER BY c.id DESC",
+            "WHERE c.region = 'east' ORDER BY o.day DESC",
+            "ORDER BY o.id, i.qty",
+            "ORDER BY o.day DESC, i.id",
+            "WHERE o.status = 'open' ORDER BY o.day DESC, i.id",
+            "ORDER BY i.id DESC",
+            "ORDER BY i.sku, i.id",
+        ],
+    ),
+];
+
+/// Every row of a join, each of which its ids set apart, with the values the
+/// ORDER BY terms of `tail` have there.
+fn order_keys_by_row(
+    stock: &rusqlite::Connection,
+    join: &str,
+    tail: &str,
+) -> HashMap<Vec<String>, Vec<String>> {
+    let (columns, tables) = join.split_once(" FROM ").unwrap();
+    let (filter, order) = tail.split_once("ORDER BY ").unwrap();
+    let terms: Vec<&str> = order
+        .split(", ")
+        .map(|term| {
+            let term = term.split(" NULLS ").next().unwrap();
+            match term.strip_suffix(" DESC").unwrap_or(term) {
+                "1" => "o.id",
+                term => term,
+            }
+        })
+        .collect();
+    let sql = format!("{columns}, {} FROM {tables} {filter}", terms.join(", "));
+    let rows = rq(stock, &sql, &[]).expect(&sql);
+    let count = rows.len();
+    let keys: HashMap<_, _> = rows
+        .into_iter()
+        .map(|mut row| {
+            let keys = row.split_off(row.len() - terms.len());
+            (row, keys)
+        })
+        .collect();
+    assert_eq!(keys.len(), count, "`{join}` repeats a row");
+    keys
+}
+
+/// Whether two answers differ only in which of the rows an ORDER BY ties they
+/// have, and in what order.
+fn differ_in_ties_alone(
+    ours: &[Vec<String>],
+    stock: &[Vec<String>],
+    keys: &HashMap<Vec<String>, Vec<String>>,
+) -> bool {
+    let distinct: HashSet<_> = ours.iter().collect();
+    distinct.len() == ours.len()
+        && ours.len() == stock.len()
+        && ours
+            .iter()
+            .zip(stock)
+            .all(|(ours, stock)| keys.contains_key(ours) && keys.get(ours) == keys.get(stock))
+}
+
+/// bd-w4pr1.38.9: which of several rows an ORDER BY ties comes first follows
+/// from the loops of the join, so rows are compared in order, ties included.
+/// In [`TIES_APART`] the ties may fall otherwise, and must in one statement at
+/// least, so that no shape stays listed once it follows stock.
+#[test]
+fn an_ordered_join_delivers_the_rows_of_stock_in_order() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let mut listed: HashSet<(usize, &str)> = HashSet::new();
+        for &(joins, tails) in TIES_APART {
+            for &tail in tails {
+                listed.extend(joins.iter().map(|&number| (number, tail)));
+            }
+        }
+        let mut apart: HashSet<(usize, &str)> = HashSet::new();
+        let mut diffs = Vec::new();
+        let mut statements = 0usize;
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, r) = open_pair_with(file_backed, &dir, WALK_SCHEMA).await;
+            for (number, &(join, has_cust, has_item)) in WALK_JOINS.iter().enumerate() {
+                let tails = ORD_TAILS
+                    .iter()
+                    .chain(CUST_TAILS.iter().filter(|_| has_cust))
+                    .chain(ITEM_TAILS.iter().filter(|_| has_item));
+                for &tail in tails {
+                    let mut keys = None;
+                    for limit in WALK_LIMITS {
+                        let sql = format!("{join} {tail} {limit}");
+                        statements += 1;
+                        let ours = f.query(&sql).await.map(|rows| tag_rows(&rows));
+                        let ours = ours.unwrap_or_else(|error| panic!("`{sql}`: {error}"));
+                        let stock = rq(&r, &sql, &[]).expect(&sql);
+                        if ours == stock {
+                            continue;
+                        }
+                        let keys = keys.get_or_insert_with(|| order_keys_by_row(&r, join, tail));
+                        let ties_alone = differ_in_ties_alone(&ours, &stock, keys);
+                        if ties_alone && listed.contains(&(number, tail)) {
+                            apart.insert((number, tail));
+                        } else {
+                            diffs.push(format!(
+                                "  [file={file_backed}] `{sql}` (ties alone: {ties_alone})"
+                            ));
+                        }
+                    }
+                }
+            }
+            f.close().await.unwrap();
+        }
+        assert!(
+            diffs.is_empty(),
+            "{} of {statements} statement(s) diverge from rusqlite:\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+        let now_as_stock: Vec<_> = listed.difference(&apart).collect();
+        assert!(
+            now_as_stock.is_empty(),
+            "these order ties as stock does and belong off the list: {now_as_stock:?}"
+        );
+    });
+}
+
+/// bd-w4pr1.38.9: the rows with an equal key end where the key does, whichever
+/// way the join reads them. NULL keys lie right below the smallest one, and a
+/// read backwards from it that let them pass joined them to it.
+#[test]
+fn a_join_read_backwards_ends_at_the_smallest_key() {
+    const INDEXES: &[&str] = &[
+        "u(a)",
+        "u(a DESC)",
+        "u(a, b)",
+        "u(a, b DESC)",
+        "u(a DESC, b)",
+        "u(a, b, c)",
+        "u(b, a)",
+    ];
+    const KEYS: &[&str] = &[
+        "u.a = t.a",
+        "u.a = t.a + 0",
+        "u.a = t.a AND u.b = t.b",
+        "u.a = t.a AND u.b = -1",
+        "u.a = t.a AND u.b = t.b AND u.c = t.c",
+        "u.b = t.a AND u.a > -5",
+    ];
+    const TAILS: &[&str] = &[
+        "ORDER BY t.id, u.id DESC",
+        "ORDER BY t.id DESC, u.id DESC",
+        "ORDER BY t.id, u.b DESC, u.id DESC",
+        "ORDER BY t.id DESC, u.b DESC, u.c DESC, u.id DESC",
+        "ORDER BY t.id, u.id DESC LIMIT 9 OFFSET 2",
+        "ORDER BY u.a DESC, u.b DESC, u.id DESC, t.id",
+        "ORDER BY t.id, u.b, u.c, u.id",
+    ];
+    // Read as a, b and c in turn, so that -1, the smallest, has NULLs beside
+    // it in every key column.
+    const VALUES: &[&str] = &["NULL", "-1", "0", "2", "NULL", "-1", "2", "5"];
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let count = VALUES.len();
+        let (mut joined, mut statements, mut diffs) = (0, 0, Vec::new());
+        for (index, affinity) in INDEXES
+            .iter()
+            .flat_map(|index| ["INTEGER", "TEXT", ""].map(|affinity| (index, affinity)))
+        {
+            let columns =
+                format!("(id INTEGER PRIMARY KEY, a {affinity}, b {affinity}, c {affinity})");
+            let mut schema = format!(
+                "CREATE TABLE u{columns}; CREATE TABLE t{columns}; CREATE INDEX u_key ON {index};"
+            );
+            for at in 0..count * count {
+                let (a, b) = (at / count, at % count);
+                schema.push_str(&format!(
+                    "INSERT INTO u VALUES ({at}, {}, {}, {});",
+                    VALUES[a],
+                    VALUES[b],
+                    VALUES[(a + 3 * b) % count]
+                ));
+            }
+            for at in 0..count {
+                schema.push_str(&format!(
+                    "INSERT INTO t VALUES ({at}, {}, {}, {});",
+                    VALUES[at],
+                    VALUES[(at + 5) % count],
+                    VALUES[(at + 2) % count]
+                ));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (f, r) = open_pair_with(false, &dir, &schema).await;
+            for join in ["JOIN", "LEFT JOIN", "CROSS JOIN"] {
+                for (key, tail) in KEYS
+                    .iter()
+                    .flat_map(|key| TAILS.iter().map(move |tail| (key, tail)))
+                {
+                    let sql = format!("SELECT t.id, u.id FROM t {join} u ON {key} {tail}");
+                    let ours = f.query(&sql).await.map(|rows| tag_rows(&rows));
+                    let ours = ours.unwrap_or_else(|error| panic!("`{sql}`: {error}"));
+                    let stock = rq(&r, &sql, &[]).expect(&sql);
+                    statements += 1;
+                    joined += stock.len();
+                    if ours != stock {
+                        diffs.push(format!("  [{index} {affinity}] `{sql}`"));
+                    }
+                }
+            }
+            f.close().await.unwrap();
+        }
+        assert!(
+            joined > 50_000,
+            "{joined} rows from {statements} statements"
+        );
+        assert!(
+            diffs.is_empty(),
+            "{} of {statements} statement(s) diverge from rusqlite:\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    });
+}
+
+/// bd-w4pr1.38.9: a parameter pins a key, bounds the walk or limits it as the
+/// literal does, for a plan made before its value is known.
+#[test]
+fn an_ordered_join_takes_parameters_as_stock_does() {
+    let o_c = "SELECT o.id, c.name FROM ord o JOIN cust c ON c.id = o.cust_id";
+    let o_i = "SELECT o.id, i.id FROM ord o LEFT JOIN item i ON i.ord_id = o.id";
+    let statements = [
+        (
+            format!("{o_c} WHERE o.day = ? ORDER BY o.id DESC LIMIT ? OFFSET ?"),
+            vec![vec![5_i64, 4, 2], vec![99, 4, 0], vec![5, 0, 0]],
+        ),
+        (
+            format!("{o_c} WHERE o.day > ? ORDER BY o.day, o.id LIMIT ?"),
+            vec![vec![8, 20], vec![-1, 3], vec![40, 3], vec![8, -1]],
+        ),
+        (
+            format!("{o_c} WHERE o.day >= ?1 AND o.day < ?2 ORDER BY o.day DESC LIMIT ?3"),
+            vec![vec![4, 9, 11], vec![9, 4, 11], vec![4, 4, 11]],
+        ),
+        (
+            format!("{o_c} WHERE o.id < ? ORDER BY o.id DESC LIMIT ?"),
+            vec![vec![60, 7], vec![0, 7], vec![i64::MIN, 7]],
+        ),
+        (
+            format!(
+                "{o_c} WHERE o.status = 'open' AND o.id <> ? ORDER BY o.day DESC, o.id LIMIT ?"
+            ),
+            vec![vec![33, 9]],
+        ),
+        (
+            format!("{o_i} WHERE o.prio = ? AND o.day <= ? ORDER BY o.day DESC, i.id LIMIT ?"),
+            vec![vec![3, 9, 9], vec![7, 9, 9]],
+        ),
+        (
+            format!("{o_i} ORDER BY o.day DESC, o.id DESC, i.id DESC LIMIT ?2 OFFSET ?1"),
+            vec![vec![5, 13], vec![1000, 13]],
+        ),
+    ];
+    let cases: Vec<(&str, &[i64])> = statements
+        .iter()
+        .flat_map(|(sql, sets)| sets.iter().map(|set| (sql.as_str(), set.as_slice())))
+        .collect();
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| assert_parameters_match_stock(WALK_SCHEMA, &cases));
+}
+
+/// bd-w4pr1.38.9: a LIMIT on an ordered join ends it after the rows it asks
+/// for, so four times the orders must cost no more. An ORDER BY on the joined
+/// table's column, which no loop delivers, is the control that reads them all.
+#[test]
+fn an_ordered_join_reads_only_the_rows_a_limit_needs() {
+    // Twenty rows a day and the lookups they take; reading 20,000 orders
+    // costs at least an opcode each.
+    const MAX_OPCODES: u64 = 3_000;
+
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let o_c = "SELECT o.id, c.name FROM ord o JOIN cust c ON c.id = o.cust_id";
+        let o_i = "SELECT o.id, i.id FROM ord o LEFT JOIN item i ON i.ord_id = o.id";
+        let o_c_i = "SELECT o.id, i.id FROM ord o JOIN cust c ON c.id = o.cust_id \
+                     JOIN item i ON i.ord_id = o.id";
+        let walking = [
+            // The bead's own statement: runs of one day, sorted by id.
+            format!("{o_c} WHERE o.status = 'open' ORDER BY o.day DESC, o.id LIMIT 20"),
+            format!("{o_c} WHERE o.status = 'open' ORDER BY o.day DESC LIMIT 20"),
+            format!("{o_c} ORDER BY o.day DESC, c.name LIMIT 20"),
+            format!("{o_c} ORDER BY o.id DESC LIMIT 20 OFFSET 7"),
+            format!("{o_c} WHERE o.day > 300 ORDER BY o.day LIMIT 20"),
+            // A late page by the key of the driving table (GH#386).
+            format!("{o_c} WHERE o.id > 19500 ORDER BY o.id LIMIT 20"),
+            format!("{o_c} WHERE o.id >= 19500 ORDER BY o.id LIMIT 20"),
+            "SELECT o.id, c.name FROM cust c JOIN ord o ON c.id = o.cust_id \
+             ORDER BY o.day DESC LIMIT 20"
+                .to_owned(),
+            format!("{o_i} ORDER BY o.id DESC, i.id DESC LIMIT 20"),
+            format!("{o_c_i} WHERE o.status = 'open' ORDER BY o.day DESC LIMIT 20"),
+            format!("{o_c_i} ORDER BY o.day, o.id, i.sku LIMIT 20"),
+        ];
+        let sorting = format!("{o_c} ORDER BY c.name, o.id LIMIT 20");
+        for file_backed in [false, true] {
+            let mut ran: Vec<Vec<u64>> = Vec::new();
+            for orders in [20_000, 80_000] {
+                let dir = tempfile::tempdir().unwrap();
+                // Twenty orders to a day and one status to a day at either
+                // size, so a LIMIT needs as many of them.
+                let setup = format!(
+                    "CREATE TABLE cust(id INTEGER PRIMARY KEY, name TEXT);\
+                     CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, status TEXT, \
+                       day INTEGER);\
+                     CREATE TABLE item(id INTEGER PRIMARY KEY, ord_id INTEGER, sku TEXT);\
+                     CREATE INDEX ord_status_day ON ord(status, day);\
+                     CREATE INDEX ord_day ON ord(day);\
+                     CREATE INDEX item_ord ON item(ord_id);\
+                     INSERT INTO cust WITH RECURSIVE s(i) AS \
+                       (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 500) \
+                       SELECT i, 'n' || i FROM s;\
+                     INSERT INTO ord WITH RECURSIVE s(i) AS \
+                       (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {orders}) \
+                       SELECT i, 1 + i * 7 % 500, CASE i % 2 WHEN 0 THEN 'open' ELSE 'paid' END, \
+                         i * 37 % ({orders} / 20) FROM s;\
+                     INSERT INTO item SELECT id, id, 's' || id FROM ord;"
+                );
+                let (conn, stock) = open_pair_with(file_backed, &dir, &setup).await;
+                let mut counts = Vec::new();
+                for sql in walking.iter().chain([&sorting]) {
+                    let (rows, opcodes) = count_opcodes(&conn, sql).await;
+                    let expected = rq(&stock, sql, &[]).expect(sql);
+                    assert_eq!(expected.len(), 20, "`{sql}`");
+                    assert_eq!(rows, expected, "`{sql}` (file={file_backed}, {orders})");
+                    counts.push(opcodes);
+                }
+                ran.push(counts);
+                conn.close().await.unwrap();
+            }
+            for (n, sql) in walking.iter().enumerate() {
+                let (small, large) = (ran[0][n], ran[1][n]);
+                assert!(
+                    small > 0 && small <= MAX_OPCODES && large <= MAX_OPCODES,
+                    "`{sql}` (file={file_backed}) ran {small} opcodes over 20,000 orders and \
+                     {large} over 80,000; it must run in the VDBE and end with its LIMIT (at \
+                     most {MAX_OPCODES})"
+                );
+            }
+            let control = walking.len();
+            assert!(
+                ran[0][control] >= 20_000 && ran[1][control] >= 3 * ran[0][control],
+                "`{sorting}` (file={file_backed}) ran {} and {} opcodes; the counter does not \
+                 see a full read",
+                ran[0][control],
+                ran[1][control]
+            );
+        }
+    });
+}
+
+/// bd-w4pr1.38.9: a join that stops early is still serialized with a write
+/// into what it read. One transaction reads the last days' orders and logs
+/// that it did; the other, which sees no such log entry, adds an order. If
+/// that order belongs among the ones read, no serial order explains both and
+/// one of them must fail. If it lies far from them, both commit, which reading
+/// every order would not allow.
+#[test]
+fn an_ordered_join_is_serialized_with_writes_into_what_it_read() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        for (day, both_may_commit) in [(1_000_000, false), (10_001, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("f.db");
+            let path = path.to_str().unwrap();
+            let reader = Connection::open(path).await.unwrap();
+            reader
+                .execute_batch(
+                    "CREATE TABLE cust(id INTEGER PRIMARY KEY, name TEXT);\
+                     CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, day INTEGER);\
+                     CREATE INDEX ord_day ON ord(day);\
+                     CREATE TABLE log(id INTEGER PRIMARY KEY, note TEXT);\
+                     INSERT INTO cust VALUES (1, 'a'), (2, 'b');\
+                     INSERT INTO ord WITH RECURSIVE s(i) AS \
+                       (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20000) \
+                       SELECT i * 2, 1 + i % 2, i * 2 FROM s;",
+                )
+                .await
+                .expect("schema");
+            let writer = Connection::open(path).await.unwrap();
+            reader.execute("BEGIN").await.expect("begin");
+            writer.execute("BEGIN").await.expect("begin");
+            let latest = reader
+                .query(
+                    "SELECT o.id, c.name FROM ord o JOIN cust c ON c.id = o.cust_id \
+                     ORDER BY o.day DESC LIMIT 5",
+                )
+                .await
+                .expect("ordered join");
+            assert_eq!(latest.len(), 5);
+            let logged = writer.query("SELECT count(*) FROM log").await.expect("log");
+            assert_eq!(tag_rows(&logged), [["int:0"]]);
+            let run = async |conn: &Connection, write: &str| {
+                conn.execute(write).await?;
+                conn.execute("COMMIT").await
+            };
+            let read_and_logged = run(&reader, "INSERT INTO log(note) VALUES ('read')").await;
+            // An id beside its day: the row, too, lies among the rows read or
+            // far from them.
+            let insert = format!("INSERT INTO ord(id, cust_id, day) VALUES ({day}, 1, {day})");
+            let added = run(&writer, &insert).await;
+            assert_eq!(
+                read_and_logged.is_ok() && added.is_ok(),
+                both_may_commit,
+                "day {day}: the reader ended with {read_and_logged:?}, the writer with {added:?}"
+            );
+            reader.close().await.unwrap();
+            writer.close().await.unwrap();
+        }
     });
 }
 

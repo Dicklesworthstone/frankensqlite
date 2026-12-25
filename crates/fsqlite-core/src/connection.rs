@@ -292,9 +292,10 @@ use fsqlite_vdbe::codegen::{
     SelectPlannerDirective, Stat1RowEstimates, TableSchema, bind_explicit_index, codegen_delete,
     codegen_insert,
     codegen_select, codegen_update, emit_backfill_column_read, emit_backfill_key_expr,
-    emit_scan_filter, join_select_is_lookup_chain, join_select_seeks_outer_table,
-    join_select_uses_lookup, parse_autoindex_ordinal, without_rowid_index_appended_pk,
-    without_rowid_index_appended_pk_slots,
+    emit_scan_filter, join_select_builds_its_index, join_select_is_lookup_chain,
+    join_select_seeks_outer_table,
+    join_select_uses_lookup, join_select_walks_in_order, parse_autoindex_ordinal,
+    without_rowid_index_appended_pk, without_rowid_index_appended_pk_slots,
     without_rowid_pk_indices,
     without_rowid_pk_ordinal,
 };
@@ -36109,12 +36110,17 @@ impl Connection {
         let eligible = !self.time_travel_active.get()
             && !*self.reject_mem_fallback_strict.borrow()
             && join_prefers_memdb_hash_dispatch(select)
+            // bd-9gl3w: a LIMIT join the VDBE runs stops after its last row.
+            && select.limit.is_none()
             // bd-8c68u: the hash join reads both tables in full; a VDBE join
             // that seeks its outer table to the rows the WHERE pins reads a
             // handful (a trigger guard's join probe runs once per row).
             && !join_select_seeks_outer_table(select, &self.schema.borrow())
-            // bd-9gl3w: a LIMIT join the VDBE runs stops after its last row.
-            && select.limit.is_none();
+            // bd-w4pr1.38.9: nor does it order rows that tie as the walk of
+            // an index does. Where the VDBE join would have to build an index
+            // of the inner table, hashing the rows costs less than half.
+            && (!join_select_walks_in_order(select, &self.schema.borrow())
+                || join_select_builds_its_index(select, &self.schema.borrow()));
         if !eligible {
             return false;
         }
@@ -163136,13 +163142,14 @@ fn select_join_is_vdbe_eligible(select: &SelectStatement) -> bool {
 /// A constant negative LIMIT with no rows to skip keeps the old route: it
 /// needs no early exit, so the materializing executor may use its hash join.
 ///
-/// With an ORDER BY the LIMIT is applied to the sorted rows, so nothing stops
-/// early, but a lookup join is still cheaper than the materializing executor,
-/// which builds every joined row before sorting: `t JOIN p ON p.tid = t.id
-/// WHERE t.a = 5 ORDER BY t.id LIMIT 5` cost 1.5G instructions there against
-/// 8M for the same join with no LIMIT here. A statement that may take the
-/// executor's GH#386 keyset lane once its parameters are bound, which does
-/// stop early, keeps the executor.
+/// With an ORDER BY the join stops early where its loops deliver that order
+/// (bd-w4pr1.38.9). Where a sorter does, nothing stops early, but a lookup
+/// join is still cheaper than the materializing executor, which builds every
+/// joined row before sorting: `t JOIN p ON p.tid = t.id WHERE t.a = 5 ORDER BY
+/// t.id LIMIT 5` cost 1.5G instructions there against 8M for the same join
+/// with no LIMIT here. A statement that has to be sorted here, but may take
+/// the executor's GH#386 keyset lane once its parameters are bound, which
+/// does stop early, keeps the executor.
 fn select_limited_join_is_vdbe_eligible(select: &SelectStatement, schema: &[TableSchema]) -> bool {
     let may_stop_or_skip_rows = select.limit.as_ref().is_some_and(|clause| {
         eval_constant_limit_integer(&clause.limit).is_none_or(|value| value >= 0)
@@ -163150,7 +163157,7 @@ fn select_limited_join_is_vdbe_eligible(select: &SelectStatement, schema: &[Tabl
                 eval_constant_limit_integer(offset).is_none_or(|value| value > 0)
             })
     });
-    (select.order_by.is_empty() || !join_keyset_limit_pushdown_candidate(select))
+    !join_keyset_limit_pushdown_candidate(select, schema)
         && select.limit.as_ref().is_some_and(|clause| {
             !expr_has_any_subquery(&clause.limit)
                 && clause
@@ -163172,8 +163179,8 @@ fn select_join_shape_is_vdbe_eligible(select: &SelectStatement) -> bool {
 /// parameters are bound: one ascending column ORDER BY with no NULLS order, a
 /// literal or parameter LIMIT with no OFFSET, and a WHERE that is a single
 /// comparison. A superset of the lane's shape, so no statement that could
-/// stream there is moved to the VDBE.
-fn join_keyset_limit_pushdown_candidate(select: &SelectStatement) -> bool {
+/// stream only there is moved to the VDBE.
+fn join_keyset_limit_pushdown_candidate(select: &SelectStatement, schema: &[TableSchema]) -> bool {
     let Some(limit) = select.limit.as_ref() else {
         return false;
     };
@@ -163202,6 +163209,7 @@ fn join_keyset_limit_pushdown_candidate(select: &SelectStatement) -> bool {
                 ..
             }
         )
+        && !join_select_walks_in_order(select, schema)
 }
 
 /// bd-w4pr1.13.16: a two-table inner or cross join written without a
@@ -163216,7 +163224,7 @@ fn select_where_joined_lookup_is_vdbe_eligible(
     schema: &[TableSchema],
 ) -> bool {
     select.limit.as_ref().is_none_or(|clause| {
-        (select.order_by.is_empty() || !join_keyset_limit_pushdown_candidate(select))
+        !join_keyset_limit_pushdown_candidate(select, schema)
             && !expr_has_any_subquery(&clause.limit)
             && clause
                 .offset
@@ -384490,6 +384498,68 @@ mod join_keyset_stream_tests {
         )
     }
 
+    /// The rows of `sql` as the dispatch runs it. A two-table join on plain
+    /// columns that walks its outer table in order is compiled (bd-w4pr1.38.9):
+    /// it reads what its LIMIT needs, seeks the inner table where the lane
+    /// reads all of it, and must leave the materializing executor alone. What
+    /// it reads is counted by `an_ordered_join_reads_only_the_rows_a_limit_needs`.
+    async fn compiled_rows(
+        conn: &Connection,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Vec<Vec<SqliteValue>> {
+        let hits = lane_hits();
+        let hydrated = conn.memdb_row_hydration_count();
+        conn.reset_fallback_decision_evidence();
+        conn.join_materialization_profile
+            .replace(Default::default());
+        let rows = conn.query_with_params(sql, params).await.unwrap();
+        assert!(
+            conn.fallback_decision_snapshot().decisions.is_empty(),
+            "{sql}"
+        );
+        assert_eq!(conn.memdb_row_hydration_count(), hydrated, "{sql}");
+        assert_eq!(
+            (
+                lane_hits() - hits,
+                conn.join_materialization_profile
+                    .borrow()
+                    .generic_route_hits
+            ),
+            (0, 0),
+            "must be compiled: {sql}"
+        );
+        values_of(&rows)
+    }
+
+    /// The rows of `sql` from the materializing executor, called as the
+    /// dispatch calls it for a join no program is compiled for (one that
+    /// outputs a function, say). The lane under test is part of it. Call it
+    /// after the dispatch has run a query, which leaves no write transaction
+    /// parked.
+    async fn executor_rows(
+        conn: &Connection,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Vec<Vec<SqliteValue>> {
+        let super::Statement::Select(select) =
+            super::parse_single_statement(sql.trim_end_matches(';')).unwrap()
+        else {
+            panic!("expected SELECT: {sql}");
+        };
+        if !conn.can_execute_join_select_on_real_backend(&select) {
+            let cx = conn.op_cx().unwrap();
+            conn.admit_select_mem_fallback(&cx, "join_or_subquery_fallback")
+                .await
+                .unwrap();
+        }
+        let rows = conn
+            .execute_join_select(&select, Some(params))
+            .await
+            .unwrap();
+        values_of(&rows)
+    }
+
     /// Q2 through the lane at start/middle/end cursors on a file-backed
     /// database: lane engages, visits only the outer rows needed for LIMIT,
     /// and the rows are byte-identical to the generic materializing path.
@@ -384512,28 +384582,25 @@ mod join_keyset_stream_tests {
                 (3995, 100, 5),
                 (4000, 7, 0),
             ] {
+                let params = [SqliteValue::Integer(cursor), SqliteValue::Integer(limit)];
+                let compiled = compiled_rows(&conn, Q2_PARAMS, &params).await;
                 let hits_before = lane_hits();
                 let visited_before = visited_outer();
                 let hydrated_before = conn.memdb_row_hydration_count();
                 conn.reset_fallback_decision_evidence();
-                let fast = conn
-                    .query_with_params(
-                        Q2_PARAMS,
-                        &[SqliteValue::Integer(cursor), SqliteValue::Integer(limit)],
-                    )
-                    .await
-                    .unwrap();
+                let fast = executor_rows(&conn, Q2_PARAMS, &params).await;
                 let hits_after = lane_hits();
                 let visited_after = visited_outer();
                 assert!(conn.fallback_decision_snapshot().decisions.is_empty());
                 assert_eq!(conn.memdb_row_hydration_count(), hydrated_before);
                 assert_eq!(
-                    values_of(&fast),
+                    fast,
                     stock_rows(&stock, Q2_PARAMS, rusqlite::params![cursor, limit])
                 );
+                assert_eq!(compiled, fast, "cursor={cursor} limit={limit}");
                 let generic = conn.query(&q2_generic(cursor, limit)).await.unwrap();
                 assert_eq!(
-                    values_of(&fast),
+                    fast,
                     values_of(&generic),
                     "keyset lane must be byte-identical to the generic path \
                      (cursor={cursor} limit={limit})"
@@ -384618,20 +384685,21 @@ mod join_keyset_stream_tests {
                      CREATE TABLE m (id INTEGER PRIMARY KEY, fk);
                      INSERT INTO m VALUES (1, NULL), (2, 'junk'), (3, 999), (4, 1), (5, 1), (6, 2);"
                 ).unwrap();
-                let hits_before = lane_hits();
-                let rows = conn
-                    .query(
-                        "SELECT m.id, m.fk FROM m JOIN c ON m.fk = c.id \
-                         WHERE m.id > 0 ORDER BY m.id ASC LIMIT 2;",
-                    )
-                    .await
-                    .unwrap();
+                let sql = "SELECT m.id, m.fk FROM m JOIN c ON m.fk = c.id \
+                    WHERE m.id > 0 ORDER BY m.id ASC LIMIT 2;";
+                let expected = vec![
+                    vec![SqliteValue::Integer(4), SqliteValue::Integer(1)],
+                    vec![SqliteValue::Integer(5), SqliteValue::Integer(1)],
+                ];
                 assert_eq!(
-                    values_of(&rows),
-                    vec![
-                        vec![SqliteValue::Integer(4), SqliteValue::Integer(1)],
-                        vec![SqliteValue::Integer(5), SqliteValue::Integer(1)],
-                    ],
+                    compiled_rows(&conn, sql, &[]).await,
+                    expected,
+                    "file_backed={file_backed}"
+                );
+                let hits_before = lane_hits();
+                assert_eq!(
+                    executor_rows(&conn, sql, &[]).await,
+                    expected,
                     "NULL/'junk'/missing-parent outers must not consume LIMIT \
                      (file_backed={file_backed})"
                 );
@@ -384644,29 +384712,18 @@ mod join_keyset_stream_tests {
                 let sql = "SELECT m.id, m.fk FROM m JOIN c ON m.fk = c.id \
                     WHERE m.id > ?1 ORDER BY m.id ASC LIMIT ?2;";
                 for (cursor, limit) in [(0, 2), (4, 2), (6, 2)] {
-                    let rows = conn
-                        .query_with_params(
-                            sql,
-                            &[SqliteValue::Integer(cursor), SqliteValue::Integer(limit)],
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        values_of(&rows),
-                        stock_rows(&stock, sql, rusqlite::params![cursor, limit])
-                    );
+                    let params = [SqliteValue::Integer(cursor), SqliteValue::Integer(limit)];
+                    let expected = stock_rows(&stock, sql, rusqlite::params![cursor, limit]);
+                    assert_eq!(compiled_rows(&conn, sql, &params).await, expected);
+                    assert_eq!(executor_rows(&conn, sql, &params).await, expected);
                 }
                 conn.execute("DELETE FROM c;").await.unwrap();
                 stock.execute("DELETE FROM c;", []).unwrap();
+                let params = [SqliteValue::Integer(0), SqliteValue::Integer(2)];
+                assert!(compiled_rows(&conn, sql, &params).await.is_empty());
                 let visits = visited_outer();
-                let rows = conn
-                    .query_with_params(sql, &[SqliteValue::Integer(0), SqliteValue::Integer(2)])
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    values_of(&rows),
-                    stock_rows(&stock, sql, rusqlite::params![0, 2])
-                );
+                let rows = executor_rows(&conn, sql, &params).await;
+                assert_eq!(rows, stock_rows(&stock, sql, rusqlite::params![0, 2]));
                 assert!(rows.is_empty());
                 assert_eq!(
                     visited_outer(),
@@ -384702,15 +384759,13 @@ mod join_keyset_stream_tests {
             conn.execute("INSERT INTO m (id, fk) VALUES (1, 10), (2, 20), (3, 10), (4, 30);")
                 .await
                 .unwrap();
+            let sql = "SELECT m.id, c.id, c.tag FROM m JOIN c ON m.fk = c.k \
+                WHERE m.id > 0 ORDER BY m.id ASC LIMIT 3;";
+            let compiled = compiled_rows(&conn, sql, &[]).await;
             let hits_before = lane_hits();
-            let fast = conn
-                .query(
-                    "SELECT m.id, c.id, c.tag FROM m JOIN c ON m.fk = c.k \
-                     WHERE m.id > 0 ORDER BY m.id ASC LIMIT 3;",
-                )
-                .await
-                .unwrap();
+            let fast = executor_rows(&conn, sql, &[]).await;
             assert_eq!(lane_hits() - hits_before, 1, "lane must engage");
+            assert_eq!(compiled, fast);
             let generic = conn
                 .query(
                     "SELECT m.id, c.id, c.tag FROM m JOIN c ON m.fk = c.k \
@@ -384719,14 +384774,14 @@ mod join_keyset_stream_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                values_of(&fast),
+                fast,
                 values_of(&generic),
                 "duplicate inner matches must keep the generic tie order"
             );
             // Outer row 1 matches parents 1 and 3 (in inner scan order),
             // outer row 2 matches parent 2 first; LIMIT 3 cuts there.
             assert_eq!(
-                values_of(&fast),
+                fast,
                 vec![
                     vec![
                         SqliteValue::Integer(1),
@@ -384763,22 +384818,16 @@ mod join_keyset_stream_tests {
 
             // `>=` IS eligible: boundary parity against `>` on the
             // predecessor cursor.
+            let ge_sql = "SELECT m.id FROM messages m JOIN conversations c \
+                ON m.conversation_id = c.id WHERE m.id >= 51 ORDER BY m.id ASC LIMIT 5;";
+            let compiled = compiled_rows(&conn, ge_sql, &[]).await;
             let hits_before = lane_hits();
-            let ge_rows = conn
-                .query(
-                    "SELECT m.id FROM messages m JOIN conversations c \
-                     ON m.conversation_id = c.id WHERE m.id >= 51 \
-                     ORDER BY m.id ASC LIMIT 5;",
-                )
-                .await
-                .unwrap();
+            let ge_rows = executor_rows(&conn, ge_sql, &[]).await;
             assert_eq!(lane_hits() - hits_before, 1, ">= bound must stream");
+            assert_eq!(compiled, ge_rows);
             let gt_rows = conn.query(&q2(50, 5)).await.unwrap();
             assert_eq!(
-                values_of(&ge_rows)
-                    .iter()
-                    .map(|row| row[0].clone())
-                    .collect::<Vec<_>>(),
+                ge_rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
                 values_of(&gt_rows)
                     .iter()
                     .map(|row| row[0].clone())
@@ -384830,6 +384879,15 @@ mod join_keyset_stream_tests {
                     stock_rows(&stock, sql, []),
                     "near-miss stock parity: {sql}"
                 );
+                // The dispatch compiles most of these, so ask the lane too.
+                let hits_before = lane_hits();
+                let generic = executor_rows(&conn, sql, &[]).await;
+                assert_eq!(
+                    lane_hits(),
+                    hits_before,
+                    "near-miss shape must refuse the keyset lane: {sql}"
+                );
+                assert_eq!(generic.len(), rows.len(), "{sql}");
             }
 
             // OFFSET parity: rows [3..8) of the no-offset ordering.
@@ -384958,6 +385016,8 @@ mod join_keyset_stream_tests {
                 conn.close().await.unwrap();
                 let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
                 let stock = stock_fixture(outer_rows, 30);
+                let params = [SqliteValue::Integer(500), SqliteValue::Integer(20)];
+                let compiled = compiled_rows(&conn, Q2_PARAMS, &params).await;
                 conn.reset_fallback_decision_evidence();
                 conn.join_materialization_profile.replace(Default::default());
                 let hydrated_before = conn.memdb_row_hydration_count();
@@ -384965,13 +385025,7 @@ mod join_keyset_stream_tests {
                 let visited_before = visited_outer();
                 let rss = RssSampler::start();
                 let started = std::time::Instant::now();
-                let fast = conn
-                    .query_with_params(
-                        Q2_PARAMS,
-                        &[SqliteValue::Integer(500), SqliteValue::Integer(20)],
-                    )
-                    .await
-                    .unwrap();
+                let fast = executor_rows(&conn, Q2_PARAMS, &params).await;
                 let fast_elapsed = started.elapsed();
                 let fast_rss = rss.finish();
                 let fast_profile = conn.join_materialization_profile.replace(Default::default());
@@ -384989,9 +385043,10 @@ mod join_keyset_stream_tests {
                 let hydration_delta = conn.memdb_row_hydration_count() - hydrated_before;
                 assert_eq!(hydration_delta, 0);
                 assert_eq!(
-                    values_of(&fast),
+                    fast,
                     stock_rows(&stock, Q2_PARAMS, rusqlite::params![500, 20])
                 );
+                assert_eq!(compiled, fast);
                 let visited = visited_outer() - visited_before;
                 // bd-9gl3w: a join with ORDER BY + LIMIT that the lane cannot
                 // take now runs in the VDBE, outside the generic route. Check
@@ -385004,7 +385059,7 @@ mod join_keyset_stream_tests {
                     conn.join_materialization_profile.borrow().generic_route_hits,
                     0
                 );
-                assert_eq!(values_of(&vdbe), values_of(&fast));
+                assert_eq!(values_of(&vdbe), fast);
                 let super::Statement::Select(mut generic_select) =
                     super::parse_single_statement(generic_sql.trim_end_matches(';')).unwrap()
                 else {
@@ -385028,7 +385083,7 @@ mod join_keyset_stream_tests {
                 assert!(
                     generic_profile.generic_source_payload_bytes > fast_profile.outer_payload_bytes
                 );
-                assert_eq!(values_of(&fast), values_of(&generic));
+                assert_eq!(fast, values_of(&generic));
                 println!(
                     "GH#386 scaling: N={outer_rows} visited_outer={visited} hydration_delta={hydration_delta} \
                      lane={fast_elapsed:?} generic_materialize={generic_elapsed:?} \
@@ -385064,48 +385119,36 @@ mod join_keyset_stream_tests {
             let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
             populate_fixture(&conn, 300, 10).await;
             let stock = stock_fixture(300, 10);
+            let sql = "SELECT m.id, m.conversation_id, c.title FROM messages m \
+                JOIN conversations c ON m.conversation_id = c.id \
+                WHERE m.id > ?1 ORDER BY m.id LIMIT ?2;";
+            let params = [SqliteValue::Integer(120), SqliteValue::Integer(9)];
+            let compiled = compiled_rows(&conn, sql, &params).await;
             let hits_before = lane_hits();
-            let rows = conn
-                .query_with_params(
-                    "SELECT m.id, m.conversation_id, c.title FROM messages m \
-                     JOIN conversations c ON m.conversation_id = c.id \
-                     WHERE m.id > ?1 ORDER BY m.id LIMIT ?2;",
-                    &[SqliteValue::Integer(120), SqliteValue::Integer(9)],
-                )
-                .await
-                .unwrap();
+            let rows = executor_rows(&conn, sql, &params).await;
             assert_eq!(lane_hits() - hits_before, 1, "parameterized Q2 must stream");
+            assert_eq!(compiled, rows);
             let generic = conn.query(&q2_generic(120, 9)).await.unwrap();
-            assert_eq!(values_of(&rows), values_of(&generic));
-            assert_eq!(
-                values_of(&rows),
-                stock_rows(&stock, Q2_PARAMS, rusqlite::params![120, 9])
-            );
+            assert_eq!(rows, values_of(&generic));
+            assert_eq!(rows, stock_rows(&stock, sql, rusqlite::params![120, 9]));
 
+            let sql = "SELECT m.id FROM messages m \
+                JOIN conversations c ON m.conversation_id = c.id \
+                WHERE m.id > ?1 ORDER BY m.id LIMIT ?2;";
+            let params = [SqliteValue::Null, SqliteValue::Integer(9)];
+            let compiled = compiled_rows(&conn, sql, &params).await;
             let hits_before = lane_hits();
-            let rows = conn
-                .query_with_params(
-                    "SELECT m.id FROM messages m \
-                     JOIN conversations c ON m.conversation_id = c.id \
-                     WHERE m.id > ?1 ORDER BY m.id LIMIT ?2;",
-                    &[SqliteValue::Null, SqliteValue::Integer(9)],
-                )
-                .await
-                .unwrap();
+            let rows = executor_rows(&conn, sql, &params).await;
             assert_eq!(
                 lane_hits() - hits_before,
                 0,
                 "a NULL cursor bound must refuse the lane"
             );
             assert!(rows.is_empty(), "a NULL comparison matches nothing");
+            assert_eq!(compiled, rows);
             assert_eq!(
-                values_of(&rows),
-                stock_rows(
-                    &stock,
-                    "SELECT m.id FROM messages m JOIN conversations c ON m.conversation_id = c.id \
-                     WHERE m.id > ?1 ORDER BY m.id LIMIT ?2;",
-                    rusqlite::params![Option::<i64>::None, 9]
-                )
+                rows,
+                stock_rows(&stock, sql, rusqlite::params![Option::<i64>::None, 9])
             );
         });
     }
