@@ -184,6 +184,133 @@ const ORDERED: &[&str] = &[
     "SELECT n, count(*) FROM @ WHERE id < 23 GROUP BY n ORDER BY length(group_concat(b, s)), n",
 ];
 
+/// The same rows in a table and a TEMP table whose indexes serve a WHERE in several ways.
+const SOUGHT: &str = "\
+    CREATE TABLE o(id INTEGER PRIMARY KEY, c INTEGER, s TEXT, d INTEGER, x REAL);\
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120) \
+    INSERT INTO o SELECT i, i * 7 % 5, CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'abc' END, \
+    CASE WHEN i % 17 = 0 THEN NULL ELSE i * 11 % 13 END, i * 0.25 FROM n;\
+    CREATE INDEX o_c ON o(c);\
+    CREATE INDEX o_sd ON o(s, d);\
+    CREATE INDEX o_d ON o(d);\
+    CREATE TEMP TABLE q(id INTEGER PRIMARY KEY, c INTEGER, s TEXT, d INTEGER, x REAL);\
+    INSERT INTO q SELECT * FROM o;\
+    CREATE INDEX temp.q_c ON q(c);\
+    CREATE INDEX temp.q_sd ON q(s, d);\
+    CREATE INDEX temp.q_d ON q(d);";
+
+/// WHERE clauses that name rowids or seek an index, in SQLite too, whose order the rows of a group
+/// then come in.
+const SEEKING: &[&str] = &[
+    // Rowids: one, a list, a range.
+    "id = 9",
+    "id = 9.0",
+    "id = 9.5",
+    "id = '9'",
+    "id = NULL",
+    "id = 500",
+    "id = 9 AND c = 3",
+    "id = 9 AND c = 2",
+    "id IN (9, 3, 30, 3, 17, 20)",
+    "id IN (9, '3', 2.0, 2.5, 'x', NULL)",
+    "id IN (9, 3, 30) AND x > 1",
+    "id IN (9, 3, 30) AND c = 1",
+    "id IN (NULL)",
+    "id BETWEEN 5 AND 15",
+    "id BETWEEN 15 AND 5",
+    "id BETWEEN 5 AND 60 AND x < 3",
+    "id > 4 AND id <= 12",
+    "id >= 2.5 AND id < '7'",
+    "id > NULL",
+    "id > 'x'",
+    // One value of an index, or a list of them.
+    "c = 2",
+    "c = '2'",
+    "c = 2.0",
+    "c = NULL",
+    "c = 9",
+    "c = 2 AND x < 3",
+    "c IN (4, 1, 4)",
+    "c IN (4, 1) AND x > 2",
+    "c IN (1, NULL)",
+    // A range, alone or behind a pinned column.
+    "d BETWEEN 3 AND 5",
+    "d BETWEEN 5 AND 3",
+    "d > 2.5 AND d < '6'",
+    "d BETWEEN 3 AND 5 AND x < 9",
+    "s = 'a' AND d BETWEEN 3 AND 9",
+    "s = 'a' AND d > 8",
+    "s = 'a' AND d < 4",
+    "s = 'b' AND d > 8 AND x < 9",
+    "s = 'a' AND d IS NULL",
+    "s = 'a' AND d = 5",
+    "s = 'a' AND d IN (5, 3)",
+    "d IS NULL",
+    "d IS NULL AND c = 1",
+    // An OR: the rows of each term in turn, one that several accept with the first.
+    "c = 2 OR d = 5",
+    "d = 5 OR c = 2 OR d = 3",
+    "(s = 'a' AND d = 8) OR id IN (4, 2)",
+    "id = 7 OR id = 3 OR c = 4",
+    "id IN (30, 3, 17) OR c = 4 AND x < 9 OR id = 3 AND x < 0.5",
+    "c = 2 OR s = 'a' AND d = 3",
+    "c = 1 OR (c = 2 AND d = 3)",
+    "c IN (1, 2) OR d = 3",
+    "d IS NULL OR c = 1",
+    "(c = 2 OR d = 5) AND x < 9",
+];
+
+/// WHERE clauses SQLite may answer from the index that forms the groups, or by reading the table
+/// in another way: the order of a group's rows is left out (bd-group-row-order-9nfpv).
+const NARROWING: &[&str] = &[
+    "id > 100",
+    "id < 20 AND x > 1",
+    "id < 9.5 AND id > 3.5",
+    "d >= 11",
+    "d > 9 AND id > 60",
+    "d BETWEEN 3 AND 5 AND id BETWEEN 10 AND 90",
+    "s = 'a' AND id > 60",
+    "s IN ('b', 'a')",
+    "s IN ('a', 'b') AND d BETWEEN 3 AND 5",
+    "s GLOB 'a*'",
+    "s GLOB 'ab*' AND d > 3",
+    "s GLOB 'a?c'",
+    "s GLOB 'b'",
+    "s GLOB '[ab]*'",
+    "s GLOB '9*'",
+    "s LIKE 'a%'",
+    "c IS 2",
+    "c = 2 OR d > 11",
+    "c = 2 OR d BETWEEN 3 AND 4",
+    "c = 2 OR d = 5 OR x > 28",
+    "c = 2 OR NULL",
+    "(c = 2 OR d = 5) AND d BETWEEN 3 AND 9",
+    "x > 25",
+    "NOT c = 2",
+];
+
+/// Grouped statements over table `@` under the filter `#`, whatever the order of a group's rows.
+const SOUGHT_SHAPES: [&str; 8] = [
+    "SELECT id, count(*) FROM @ WHERE # GROUP BY id",
+    "SELECT id, max(x) FROM @ WHERE # GROUP BY id ORDER BY id DESC LIMIT 5",
+    "SELECT c, count(*), sum(id) FROM @ WHERE # GROUP BY c ORDER BY 1 = 1 DESC",
+    "SELECT s, d, count(*) FROM @ WHERE # GROUP BY s, d ORDER BY count(*) DESC LIMIT 6",
+    "SELECT d, s, count(*), sum(c) FROM @ WHERE # GROUP BY d, s HAVING count(*) > 1",
+    "SELECT DISTINCT count(*) FROM @ WHERE # GROUP BY c, s ORDER BY 1",
+    "SELECT c, count(DISTINCT s) FROM @ WHERE # GROUP BY c ORDER BY 2, 1 DESC",
+    "SELECT round(avg(x), 3), min(id) || '-' || max(id) FROM @ WHERE # GROUP BY c % 2",
+];
+
+/// Those of [`SOUGHT_SHAPES`] that show the order the groups were formed in.
+const UNORDERED_GROUPS: [&str; 2] = [SOUGHT_SHAPES[2], SOUGHT_SHAPES[4]];
+
+/// Grouped statements that show the order of a group's rows.
+const ROW_ORDER_SHAPES: [&str; 3] = [
+    "SELECT s, group_concat(id), count(*) FROM @ WHERE # GROUP BY s",
+    "SELECT c, group_concat(id), sum(x) FROM @ WHERE # GROUP BY c ORDER BY 3 DESC, c",
+    "SELECT s || count(*), group_concat(d) FROM @ WHERE # GROUP BY s",
+];
+
 /// Shapes the row evaluator keeps.
 const EVALUATED: &[&str] = &[
     // A bare column inside an expression, and as a sort key.
@@ -461,6 +588,7 @@ fn stock_rows(
 ) -> Result<Vec<String>, String> {
     use rusqlite::types::Value;
     let params = params.iter().map(|value| match value {
+        SqliteValue::Null => Value::Null,
         SqliteValue::Integer(n) => Value::Integer(*n),
         SqliteValue::Float(f) => Value::Real(*f),
         SqliteValue::Text(s) => Value::Text(s.to_string()),
@@ -706,6 +834,105 @@ fn groups_form_in_the_order_of_stocks_plan() {
     });
 }
 
+/// A WHERE that names rowids or seeks an index gives the program its rows, in the order it gives
+/// them to SQLite.
+#[test]
+fn a_selective_filter_feeds_the_groups_as_in_stock() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let engines = Engines::open(SOUGHT).await;
+        let (mut wrong, mut ran, mut apart) = (Vec::new(), 0_usize, 0_usize);
+        for table in ["q", "o"] {
+            // The row evaluator groups a TEMP table, whose rows it reads in the order of the
+            // table (bd-group-row-order-9nfpv).
+            let compiled = table == "o";
+            engines.strict(compiled).await;
+            for (filters, ordered) in [(SEEKING, compiled), (NARROWING, false)] {
+                for filter in filters {
+                    let row_order = ROW_ORDER_SHAPES.iter().filter(|_| ordered);
+                    for shape in SOUGHT_SHAPES.iter().chain(row_order) {
+                        let sql = shape.replace('@', table).replace('#', filter);
+                        ran += 1;
+                        let mut found = engines.differences(&sql, &[]).await;
+                        // Prepared on a file, such a statement is compiled, without the indexes
+                        // of a TEMP table. Which of them SQLite walks sets the order of groups
+                        // that no ORDER BY tells apart, so there it may differ (bd-w4pr1.38.51).
+                        if !compiled && UNORDERED_GROUPS.contains(shape) {
+                            let all = found.len();
+                            found.retain(|found| !found.starts_with("file, prepared"));
+                            apart += all - found.len();
+                        }
+                        wrong.extend(found);
+                    }
+                }
+            }
+        }
+        assert!(
+            apart > 0,
+            "a compiled TEMP grouping follows stock: drop its exception"
+        );
+        // An index named or ruled out by the statement.
+        for hint in ["NOT INDEXED", "INDEXED BY o_sd"] {
+            for filter in ["s = 'a' AND d > 8 AND id > 60", "s = 'b' AND d = 5"] {
+                for shape in SOUGHT_SHAPES {
+                    let sql = shape
+                        .replace('@', &format!("o {hint}"))
+                        .replace('#', filter);
+                    ran += 1;
+                    wrong.extend(engines.differences(&sql, &[]).await);
+                }
+            }
+        }
+        assert_none(&wrong, ran);
+    });
+}
+
+/// The same with parameters, whose values and types are known only when the program runs.
+#[test]
+fn a_selective_filter_takes_parameters_as_in_stock() {
+    let filters = [
+        "id = ?1",
+        "id = ?1 AND c <> ?2",
+        "id IN (?1, ?2, ?1)",
+        "id BETWEEN ?1 AND ?2",
+        "c = ?1",
+        "c IN (?1, ?2)",
+        "c = ?1 AND id < ?2",
+        "d BETWEEN ?1 AND ?2 AND x > 1",
+        "s = 'a' AND d > ?1 AND d < ?2",
+        "c = ?1 OR d = ?2",
+        "id = ?1 OR c = ?2 OR id = ?2",
+    ];
+    let number = SqliteValue::Integer;
+    let sets = [
+        [number(3), number(9)],
+        [number(9), number(3)],
+        [number(4), number(4)],
+        [SqliteValue::Text("3".into()), SqliteValue::Float(9.0)],
+        [SqliteValue::Float(2.5), SqliteValue::Text("x".into())],
+        [SqliteValue::Null, number(5)],
+        [number(i64::MIN), number(i64::MAX)],
+    ];
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let engines = Engines::open(SOUGHT).await;
+        engines.strict(true).await;
+        let (mut wrong, mut ran) = (Vec::new(), 0_usize);
+        for filter in filters {
+            for shape in SOUGHT_SHAPES {
+                let sql = shape.replace('@', "o").replace('#', filter);
+                for params in &sets {
+                    // Stock refuses a value for which the statement has no parameter.
+                    let params = &params[..if filter.contains("?2") { 2 } else { 1 }];
+                    ran += 1;
+                    wrong.extend(engines.differences(&sql, params).await);
+                }
+            }
+        }
+        assert_none(&wrong, ran);
+    });
+}
+
 #[test]
 fn names_resolve_and_misuse_fails_as_in_stock() {
     let _serial = serial();
@@ -806,6 +1033,154 @@ fn parameters_reach_expressions_and_sort_keys() {
             }
         }
         assert_none(&wrong, TABLES.len() * sets.len());
+    });
+}
+
+/// Groups are collected in a hash table that gives up after its first 4,096 rows when hardly two of
+/// them share a group. The statement then reads its rows a second time and sorts them. However the
+/// WHERE is served, the second reading must find what the first would have: a seek repeated from
+/// the middle of a leaf page ended at that page's last row, which left 192 of 19,550 groups.
+#[test]
+fn rows_read_again_after_the_hash_table_gives_up_match_stock() {
+    let filters = [
+        "1",
+        "x > 100",
+        "id > 450",
+        "id >= 6000",
+        "id < 11000",
+        "id BETWEEN 450 AND 11000",
+        "id > 450 AND x > 200",
+        "d > 5",
+        "d BETWEEN 3 AND 40",
+        "d IN (1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43)",
+        "d < 20 OR id BETWEEN 5 AND 9000",
+        "id < 3000 OR id > 8000",
+    ];
+    let shapes = [
+        "SELECT k, count(*), sum(id), min(x) FROM t WHERE # GROUP BY k",
+        "SELECT k, count(*), sum(id) FROM t WHERE # GROUP BY k ORDER BY 2 DESC, k DESC LIMIT 50",
+        "SELECT count(*), sum(n), sum(s) FROM (SELECT k, count(*) n, sum(id) s FROM t WHERE # \
+         GROUP BY k)",
+    ];
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let engines = Engines::open(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, d INTEGER, x REAL);\
+             WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 12000) \
+             INSERT INTO t SELECT i, i * 7919 % 9001, i % 50, i * 0.25 FROM i;\
+             CREATE INDEX t_d ON t(d);",
+        )
+        .await;
+        let mut wrong = Vec::new();
+        for filter in filters {
+            for shape in shapes {
+                let sql = shape.replace('#', filter);
+                // Thousands of rows say little in a message: how many differ, and where first.
+                let expected = stock_rows(&engines.stock, &sql, &[]).expect("stock runs");
+                for (name, conn) in [("file", &engines.file), ("memory", &engines.memory)] {
+                    let got = our_rows(conn, &sql, Some(&[])).await.expect("runs");
+                    if got != expected {
+                        let at = got
+                            .iter()
+                            .zip(&expected)
+                            .position(|(got, expected)| got != expected);
+                        wrong.push(format!(
+                            "{name}: `{sql}`: {} rows for {}, the first that differs at {at:?}",
+                            got.len(),
+                            expected.len()
+                        ));
+                    }
+                }
+            }
+        }
+        assert_none(&wrong, 2 * filters.len() * shapes.len());
+    });
+}
+
+/// Beside a selective WHERE a grouped statement costs what its rows cost, not what the table does,
+/// also where only the sort of the finished groups or an expression sets it apart from the plain
+/// form.
+#[test]
+fn a_selective_filter_reads_only_its_rows() {
+    // Some forty rows at most, a sort of them and of their groups.
+    const MAX_OPCODES: u64 = 2_500;
+    let filters = [
+        "id IN (5, 50, 500, 5000)",
+        "id = 5",
+        "id BETWEEN 5000 AND 5020",
+        "id <= 20",
+        "c = 77",
+        "c IN (5, 77)",
+        "d BETWEEN 100 AND 101",
+        "s = 'k1' AND d BETWEEN 100 AND 110",
+        "d BETWEEN 100 AND 101 AND n > 2",
+        "c = 77 OR d = 100",
+        "c = 77 OR id = 3",
+        "id IN (3, 4000) OR c = 77",
+    ];
+    let shapes = [
+        "SELECT n, count(*), sum(id) FROM t WHERE # GROUP BY n",
+        "SELECT n, count(*), sum(id) FROM t WHERE # GROUP BY n ORDER BY 2 DESC, 1 LIMIT 3",
+        "SELECT n, round(avg(id), 2) FROM t WHERE # GROUP BY n",
+        "SELECT n, count(DISTINCT c) FROM t WHERE # GROUP BY n ORDER BY 2, 1",
+        "SELECT d, count(*) FROM t WHERE # GROUP BY d ORDER BY d DESC LIMIT 5",
+    ];
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let mut ran: Vec<Vec<(String, u64)>> = Vec::new();
+        for rows in [10_000_u32, 40_000] {
+            // Twenty rows to a value of `c` and to a value of `d` at either size.
+            let schema = format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, c INTEGER, d INTEGER, n INTEGER, s TEXT);\
+                 WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < {rows}) \
+                 INSERT INTO t SELECT i, i * 7 % ({rows} / 20), i * 11 % ({rows} / 20), i % 5, \
+                 'k' || (i % 4) FROM i;\
+                 CREATE INDEX t_c ON t(c);\
+                 CREATE INDEX t_d ON t(d);\
+                 CREATE INDEX t_sd ON t(s, d);"
+            );
+            let engines = Engines::open(&schema).await;
+            engines.strict(true).await;
+            let mut counts = Vec::new();
+            // The last one reads the table.
+            for filter in filters.into_iter().chain(["n > 2"]) {
+                for shape in shapes {
+                    // Beside one end of a range of rowids stock walks an index that holds the
+                    // groups in order, and so does fsqlite. Beside the control's filter the LIMIT
+                    // ends such a walk early.
+                    if ["id <= 20", "n > 2"].contains(&filter) && shape.contains("GROUP BY d") {
+                        continue;
+                    }
+                    let sql = shape.replace('#', filter);
+                    set_hot_path_profile_enabled(true);
+                    reset_hot_path_profile();
+                    let ours = our_rows(&engines.file, &sql, Some(&[])).await;
+                    let opcodes = hot_path_profile_snapshot().vdbe.opcodes_executed_total;
+                    set_hot_path_profile_enabled(false);
+                    assert_eq!(ours, stock_rows(&engines.stock, &sql, &[]), "`{sql}`");
+                    counts.push((sql, opcodes));
+                }
+            }
+            ran.push(counts);
+        }
+        let (small, large) = (&ran[0], &ran[1]);
+        let sought = small
+            .iter()
+            .position(|(sql, _)| sql.contains("WHERE n > 2 "))
+            .expect("the control ran");
+        assert_eq!(small.len() - sought, shapes.len() - 1, "the control");
+        for ((sql, small), (_, large)) in small.iter().zip(large).take(sought) {
+            assert!(
+                *small > 0 && *small <= MAX_OPCODES && *large <= MAX_OPCODES,
+                "`{sql}` ran {small} opcodes over 10,000 rows and {large} over 40,000"
+            );
+        }
+        for (sql, large) in &large[sought..] {
+            assert!(
+                *large > 40_000,
+                "the counter saw no scan in `{sql}`: {large}"
+            );
+        }
     });
 }
 

@@ -9143,6 +9143,14 @@ struct RowidRangeTarget<'a> {
     upper: Option<RowidRangeBound<'a>>,
 }
 
+impl RowidRangeTarget<'_> {
+    /// How well the range narrows the rows, in the points of a
+    /// [`RowSeekRank`].
+    fn points(&self) -> usize {
+        range_points(usize::from(self.lower.is_some()) + usize::from(self.upper.is_some()))
+    }
+}
+
 #[derive(Clone)]
 enum ColumnRangeExpr<'a> {
     Borrowed(&'a Expr),
@@ -12351,6 +12359,14 @@ struct KeyRange<'e> {
     /// Every WHERE conjunct is one of these bounds, so the range alone decides
     /// which keys match.
     exact: bool,
+}
+
+impl KeyRange<'_> {
+    /// How well the range narrows the rows, in the points of a
+    /// [`RowSeekRank`].
+    fn points(&self) -> usize {
+        range_points(usize::from(self.lower.is_some()) + usize::from(self.upper.is_some()))
+    }
 }
 
 /// The range an ordered index scan can seek and stop on in key column
@@ -27459,12 +27475,24 @@ const fn stock_table_scan_cost(rows: i16) -> i16 {
     rows + 16
 }
 
+/// Whether stock's planner counts `column` of `table` as stored in `index`: a
+/// key column of the index, the INTEGER PRIMARY KEY, or a PRIMARY KEY column of
+/// a WITHOUT ROWID table, whose index entries all end with that key. A
+/// generated column counts as reading every column, as `sqlite3ExprColUsed`
+/// reports it.
+fn stock_index_stores_column(index: &IndexSchema, table: &TableSchema, column: usize) -> bool {
+    let info = &table.columns[column];
+    info.is_ipk
+        || (info.generated_expr.is_none()
+            && (index_key_position_of(index, table, column).is_some()
+                || (table.without_rowid
+                    && without_rowid_pk_indices(table).is_ok_and(|key| key.contains(&column)))))
+}
+
 /// Whether every column of `table` that `expr` reads is one stock's planner
-/// counts as stored in `index`: a key column of the index, the rowid, or the
-/// INTEGER PRIMARY KEY. A generated column counts as reading every column, as
-/// `sqlite3ExprColUsed` reports it. A name that is not a column of `table` is
-/// not this scan's to cover. A subquery or a window counts as reading columns
-/// the index lacks.
+/// counts as stored in `index` ([`stock_index_stores_column`]), or its rowid. A
+/// name that is not a column of `table` is not this scan's to cover. A subquery
+/// or a window counts as reading columns the index lacks.
 fn index_stores_expr_columns(
     expr: &Expr,
     table: &TableSchema,
@@ -27481,12 +27509,9 @@ fn index_stores_expr_columns(
             {
                 return true;
             }
-            table.column_index(&col_ref.column).is_none_or(|column| {
-                let info = &table.columns[column];
-                info.is_ipk
-                    || (info.generated_expr.is_none()
-                        && index_key_position_of(index, table, column).is_some())
-            })
+            table
+                .column_index(&col_ref.column)
+                .is_none_or(|column| stock_index_stores_column(index, table, column))
         }
         Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
@@ -27673,14 +27698,10 @@ fn stock_covering_scan_index<'t>(
     best.map(|(_, index)| index)
 }
 
-/// Whether stock counts `index` as storing every column of `table` (see
-/// [`index_stores_expr_columns`]).
+/// Whether stock counts `index` as storing every column of `table`
+/// ([`stock_index_stores_column`]).
 fn index_stores_every_column(index: &IndexSchema, table: &TableSchema) -> bool {
-    table.columns.iter().enumerate().all(|(position, info)| {
-        info.is_ipk
-            || (info.generated_expr.is_none()
-                && index_key_position_of(index, table, position).is_some())
-    })
+    (0..table.columns.len()).all(|column| stock_index_stores_column(index, table, column))
 }
 
 /// Whether stock counts `index` as storing every column a single-table SELECT
@@ -27728,6 +27749,26 @@ enum StockKeySeek {
     Is,
     /// An equality.
     Equal,
+}
+
+impl StockKeySeek {
+    /// What the seek of a walk's leading term counts for in the choice among
+    /// walks. One end of a range counts in the walk's cost alone.
+    const fn rank(self) -> Self {
+        match self {
+            Self::HalfRange => Self::Weak,
+            decisive => decisive,
+        }
+    }
+
+    /// The rows stock expects a walk to read whose leading term is sought like
+    /// this and not looked up: one end of a range leaves it a quarter of them.
+    const fn rows_read(self) -> i16 {
+        match self {
+            Self::HalfRange => STOCK_TABLE_ROWS - 20,
+            _ => STOCK_TABLE_ROWS,
+        }
+    }
 }
 
 /// A term of a GROUP BY, or of the order an index's entries are in.
@@ -27789,6 +27830,35 @@ fn stock_same_key(
         }
         _ => false,
     }
+}
+
+/// Whether stock limits an index's key `term` to the texts that begin as the
+/// GLOB or LIKE `pattern` does, up to its first wildcard: a GLOB on a BINARY
+/// term, a LIKE, which ignores case, on a NOCASE one. Beyond a TEXT column it
+/// wants a beginning that no number has.
+fn stock_pattern_bounds_key(
+    pattern: &Expr,
+    op: fsqlite_ast::LikeOp,
+    term: &StockKeyTerm<'_>,
+    table: &TableSchema,
+) -> bool {
+    let (wildcards, collation) = match op {
+        fsqlite_ast::LikeOp::Glob => (['*', '?', '['].as_slice(), "BINARY"),
+        fsqlite_ast::LikeOp::Like => (['%', '_'].as_slice(), "NOCASE"),
+        fsqlite_ast::LikeOp::Match | fsqlite_ast::LikeOp::Regexp => return false,
+    };
+    let Expr::Literal(Literal::String(pattern), _) = pattern else {
+        return false;
+    };
+    let SortKeySource::Column(column) = term.key else {
+        return false;
+    };
+    use_builtin_like_glob_semantics()
+        && term.collation.eq_ignore_ascii_case(collation)
+        && pattern.chars().next().is_some_and(|first| {
+            !wildcards.contains(&first)
+                && (table.columns[column].affinity == 'B' || first.is_alphabetic())
+        })
 }
 
 /// What the WHERE's `conjuncts` offer stock to seek `term` with.
@@ -27882,6 +27952,15 @@ fn stock_key_seek(
                 && is_value(high)
                 && compares_in_order(expr, low) =>
             {
+                StockKeySeek::Range
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                op,
+                not: false,
+                ..
+            } if is_key(expr) && stock_pattern_bounds_key(pattern, *op, term, table) => {
                 StockKeySeek::Range
             }
             _ => StockKeySeek::Weak,
@@ -27988,9 +28067,6 @@ pub fn stock_group_order(
     table_alias: Option<&str>,
     index_hint: Option<&fsqlite_ast::IndexHint>,
 ) -> Vec<(usize, bool)> {
-    /// One end of a range leaves stock a quarter of the rows.
-    const HALF_RANGE_ROWS: i16 = STOCK_TABLE_ROWS - 20;
-
     let mut conjuncts = Vec::new();
     if let Some(where_clause) = where_clause {
         collect_conjunctive_terms(where_clause, &mut conjuncts);
@@ -28020,13 +28096,7 @@ pub fn stock_group_order(
             .first()
             .map_or(StockKeySeek::Weak, |term| seek(term, &conjuncts))
     };
-    let rows_read = |terms: &[StockKeyTerm<'_>]| {
-        if leading_seek(terms) == StockKeySeek::HalfRange {
-            HALF_RANGE_ROWS
-        } else {
-            STOCK_TABLE_ROWS
-        }
-    };
+    let rows_read = |terms: &[StockKeyTerm<'_>]| leading_seek(terms).rows_read();
     let mut walks: Vec<(Vec<StockKeyTerm<'_>>, Option<usize>, i16)> = Vec::new();
     if hint.required_index().is_none() && (table.without_rowid || !table.declared_without_rowid()) {
         let terms = if table.without_rowid {
@@ -28106,11 +28176,7 @@ pub fn stock_group_order(
             .iter()
             .take_while(|term| seek(term, &conjuncts) >= StockKeySeek::Members)
             .count();
-        // One end of a range counts in the cost alone.
-        let leading = match leading_seek(terms) {
-            StockKeySeek::HalfRange => StockKeySeek::Weak,
-            decisive => decisive,
-        };
+        let leading = leading_seek(terms).rank();
         let order = group_order(terms, *unique);
         let rank = (leading, sought, order.is_some());
         if rank > best.0 || (rank == best.0 && *cost < best.1) {
@@ -28518,11 +28584,6 @@ impl IndexConstInList<'_, '_> {
     /// The key terms pinned by equalities or IN lists (excluding any trailing range).
     const fn pinned_width(&self) -> usize {
         self.prefix.len() + 1 + self.suffix.len()
-    }
-
-    /// The key terms the probe constrains, its range term included.
-    fn width(&self) -> usize {
-        self.pinned_width() + usize::from(self.range.is_some())
     }
 
     /// Total probe combinations enumerated by the probe set.
@@ -37040,82 +37101,117 @@ fn codegen_select_group_by_aggregate(
     // Sorter cursor.
     let sorter_cursor = cursor + 1;
 
-    // GROUP BY changes the consumer of rows, not the validity of an indexed
-    // WHERE. Feed the existing grouping sorter from equality-prefix and
-    // bind-time IN seeks instead of unrelated table rows (GH#531).
-    // bd-hyoms: an IN probe pinning at least as many key terms (`a = 5 AND
-    // b IN (1, 2)` on `(a, b)`) visits fewer rows than the equality prefix.
-    let composite_in_width = allow_index_seek
-        .then(|| {
-            index_const_in_list_composite_target(
-                where_clause,
-                table,
-                table_alias,
-                schema,
-                required_index,
-            )
-        })
-        .flatten()
-        .map_or(0, |target| target.width());
-    let index_eq_seek = allow_index_seek
-        .then(|| index_equality_prefix_target(where_clause, table, table_alias, required_index))
-        .flatten()
-        .filter(|target| target.values.len() > composite_in_width);
-    let index_in_seek = if allow_index_seek && !table.without_rowid && index_eq_seek.is_none() {
-        index_const_in_list_residual_target(
-            where_clause,
-            table,
-            table_alias,
-            schema,
-            required_index,
-        )
-    } else {
-        None
+    // GROUP BY changes the consumer of rows, not the validity of a seek for
+    // its WHERE (GH#531), so it takes the rowids or index entries a DELETE of
+    // the same rows would, and in the same order of preference. Between seeks
+    // that narrow the rows alike, it takes one that delivers its groups, or
+    // whose index holds all it reads (bd-w4pr1.38.40).
+    let seeks_indexes = allow_index_seek && !table.without_rowid;
+    let seeks_rowids = !forced_indexed_by && !table.without_rowid;
+    let gain = |index: &IndexSchema, pinned: usize| {
+        2 * u8::from(groups_in_index_order_dir(index, pinned, false))
+            + u8::from(covers_grouping(index))
+    };
+    let rowid_seek = seeks_rowids
+        .then(|| rowid_row_seek(where_clause, table, table_alias))
+        .flatten();
+    let index_seek = where_clause.filter(|_| seeks_indexes).and_then(|filter| {
+        if expr_contains_non_numbered_placeholder(filter) {
+            return source_order_row_seek(filter, table, table_alias, schema, required_index);
+        }
+        best_row_seek(filter, table, table_alias, schema, required_index, &gain)
+            .map(|(seek, (points, ..))| (seek, points))
+            // An OR with a term that bounds an index at one end only reaches
+            // most rows, one lookup each. A scan can hash them.
+            .filter(|&(_, points)| points > 0)
+    });
+    let row_seek = match (rowid_seek, index_seek) {
+        (Some(rowids), Some(entries)) if entries.1 > rowids.1 => Some(entries),
+        (Some(rowids), _) => Some(rowids),
+        (None, entries) => entries,
     };
     // A range on an index's leading key (`WHERE a < 20`, `created > ?1`)
     // walks that range instead of the whole table, as stock's `SEARCH t USING
-    // INDEX (a<?)` does. The rows feed the same grouping sorter and the whole
-    // WHERE still filters each one, so the range need only cover every
-    // matching row. An exact range lets a grouping the index covers skip the
-    // table, so such an index wins over the others.
-    let index_range_input = if allow_index_seek
-        && !table.without_rowid
-        && index_eq_seek.is_none()
-        && index_in_seek.is_none()
-    {
-        let ranges: Vec<(&IndexSchema, KeyRange<'_>)> = table
-            .indexes
-            .iter()
-            .filter(|index| {
-                index_matches_required(index, required_index)
-                    && index.supports_direct_column_lookup()
-            })
-            .filter_map(|index| {
-                ordered_scan_key_bounds(where_clause, table, table_alias, index, 0)
-                    .map(|range| (index, range))
-            })
-            .collect();
-        ranges
-            .iter()
-            .copied()
-            .find(|(index, range)| {
-                range.exact && covers_grouping(index) && groups_in_index_order(index, 0).is_some()
-            })
-            .or_else(|| {
-                ranges
-                    .iter()
-                    .copied()
-                    .find(|(index, range)| range.exact && covers_grouping(index))
-            })
-            .or_else(|| {
-                ranges
-                    .iter()
-                    .copied()
-                    .find(|(index, _)| groups_in_index_order(index, 0).is_some())
-            })
-            .or_else(|| ranges.first().copied())
+    // INDEX (a<?)` does, forward or backward. An exact range lets a grouping
+    // the index covers skip the table, so of the ranges that narrow the rows
+    // alike such an index wins over the others, and the first over the rest.
+    let index_range = table
+        .indexes
+        .iter()
+        .rev()
+        .filter(|index| {
+            seeks_indexes
+                && index_matches_required(index, required_index)
+                && index.supports_direct_column_lookup()
+        })
+        .filter_map(|index| {
+            ordered_scan_key_bounds(where_clause, table, table_alias, index, 0)
+                .map(|range| (index, range))
+        })
+        .max_by_key(|(index, range)| {
+            (
+                range.points(),
+                range.exact && covers_grouping(index),
+                groups_in_index_order(index, 0).is_some(),
+            )
+        });
+    let (row_seek, index_range_input) = match (row_seek, index_range) {
+        (Some((seek, points)), Some((_, range)))
+            if points > range.points()
+                || (points == range.points() && !seek.is_leading_range()) =>
+        {
+            (Some((seek, points)), None)
+        }
+        (_, Some(range)) => (None, Some(range)),
+        (seek, None) => (seek, None),
+    };
+    let seek_delivers_groups = |seek: &RowSeek<'_, '_>| match seek.walks.as_slice() {
+        [RowWalk::Rowid(_) | RowWalk::RowidList(_)] => {
+            groups_by_rowid && !key_spelling_tracked && group_key_desc.first() != Some(&true)
+        }
+        // IN probes run once per distinct value in ascending order, each over
+        // its block in index order, and their index's first key is ASC.
+        [RowWalk::InList(target)] => groups_in_index_order_dir(target.index, 0, false),
+        // The runs of a LIKE prefix, text before BLOBs, are ranges of one
+        // index in its order.
+        [
+            RowWalk::Run {
+                index,
+                pins,
+                next_key,
+            },
+            ..,
+        ] if !seek.can_repeat_rows => {
+            let pinned = pins.len() + usize::from(matches!(next_key, Some(NextKey::Null)));
+            groups_in_index_order_dir(index, pinned, false)
+        }
+        _ => false,
+    };
+    // Bounds on the rowid start and stop the scan of the table. Reading the
+    // rows in place costs less than looking each up from an index entry, so
+    // they give way only to a seek that narrows the rows more, or alike and
+    // forms the groups. One bound gives way as well where a LIMIT ends the walk
+    // of an index after a few groups.
+    let rowid_range = rowid_scan_range(where_clause, table, table_alias)
+        .filter(|_| seeks_rowids)
+        .filter(|(range, _)| {
+            let (points, forms_groups) = match (&row_seek, index_range_input) {
+                (Some((seek, points)), _) => (*points, seek_delivers_groups(seek)),
+                (None, Some((index, range))) => {
+                    let forms_groups = groups_in_index_order(index, 0).is_some();
+                    (range.points(), forms_groups)
+                }
+                (None, None) => {
+                    let walk = grouping_limit.is_some() && stock_walk.is_some();
+                    (usize::from(walk) * range_points(1), walk)
+                }
+            };
+            range.points() > points || (range.points() == points && !forms_groups)
+        });
+    let (row_seek, index_range_input) = if rowid_range.is_some() {
+        (None, None)
     } else {
-        None
+        (row_seek.map(|(seek, _)| seek), index_range_input)
     };
     let index_range_stream_dir =
         index_range_input.and_then(|(index, _)| groups_in_index_order(index, 0));
@@ -37125,11 +37221,10 @@ fn codegen_select_group_by_aggregate(
     // the query (no table read at all) or a LIMIT ends the walk after its last
     // group. Under `INDEXED BY`, walk the forced index when it groups in order.
     // The whole WHERE filters each row.
-    let index_walk_input = if allow_index_seek
-        && !table.without_rowid
-        && index_eq_seek.is_none()
-        && index_in_seek.is_none()
+    let index_walk_input = if seeks_indexes
+        && row_seek.is_none()
         && index_range_input.is_none()
+        && rowid_range.is_none()
     {
         stock_walk.filter(|(index, _)| {
             (where_clause.is_none() && covers_grouping(index))
@@ -37141,49 +37236,35 @@ fn codegen_select_group_by_aggregate(
     };
     let index_walk_reverse = index_walk_input.is_some_and(|(_, reverse)| reverse);
     let index_walk_index = index_walk_input.map(|(index, _)| index);
-    let covering_index = index_eq_seek
+    // Whether the row source reaches only rows the WHERE accepts, so that none
+    // is tested again.
+    let source_enforces_where = where_clause.is_none()
+        || row_seek.as_ref().is_some_and(|seek| !seek.has_residual)
+        || index_range_input.is_some_and(|(_, range)| range.exact)
+        || rowid_range.is_some_and(|(_, has_residual)| !has_residual);
+    let covering_index = row_seek
         .as_ref()
-        .filter(|target| !target.has_residual)
-        .map(|target| target.index)
-        .or_else(|| {
-            index_in_seek
-                .as_ref()
-                .filter(|target| !target.has_residual)
-                .map(|target| target.index)
-        })
-        .or_else(|| {
-            index_range_input
-                .filter(|(_, range)| range.exact)
-                .map(|(index, _)| index)
-        })
-        .or_else(|| index_walk_index.filter(|_| where_clause.is_none()))
-        .filter(|index| covers_grouping(index));
+        .and_then(RowSeek::only_index)
+        .or_else(|| index_range_input.map(|(index, _)| index))
+        .or(index_walk_index)
+        .filter(|index| source_enforces_where && covers_grouping(index));
     // bd-w4pr1.12 (lever GR) / bd-vbqub: with no index input the table is
     // scanned in rowid order (`Rewind`/`Next` ascending, `Last`/`Prev`
     // descending), so a GROUP BY on the rowid alone (the INTEGER PRIMARY KEY,
     // or `rowid` itself, which `resolve_column_ref` resolves to the rowid) gets
     // one row per group in key order and exits early on LIMIT. A grouping that
     // tracks its keys' spellings for a min() or max() keeps the sorter.
-    let rowid_reverse = group_key_desc.first() == Some(&true);
-    let groups_in_rowid_order = !forced_indexed_by
-        && index_eq_seek.is_none()
-        && index_in_seek.is_none()
+    let groups_in_rowid_order = seeks_rowids
+        && row_seek.is_none()
         && index_range_input.is_none()
         && index_walk_index.is_none()
-        && covering_index.is_none()
-        && !table.without_rowid
         && !key_spelling_tracked
         && groups_by_rowid;
+    let scans_backwards = groups_in_rowid_order && group_key_desc.first() == Some(&true);
     // Rows that arrive grouped skip the sorter: each one goes straight to the
     // group accumulation below, and a LIMIT ends the walk after its last
-    // group. IN probes run once per distinct value in ascending order, each
-    // over its block in index order, and their index's first key is ASC.
-    let streams_groups = index_eq_seek
-        .as_ref()
-        .is_some_and(|target| groups_in_index_order_dir(target.index, target.values.len(), false))
-        || index_in_seek
-            .as_ref()
-            .is_some_and(|target| groups_in_index_order_dir(target.index, 0, false))
+    // group.
+    let streams_groups = row_seek.as_ref().is_some_and(seek_delivers_groups)
         || index_range_stream_dir.is_some()
         || index_walk_index.is_some()
         || groups_in_rowid_order;
@@ -37220,7 +37301,7 @@ fn codegen_select_group_by_aggregate(
         );
     }
     let idx_cursor = sorter_cursor + 1;
-    // `idx_cursor + 1` holds the probes of an IN list (`index_in_seek`).
+    // `idx_cursor + 1` sorts the members of an IN list (`emit_row_seek`).
     //
     // The sorter of the finished groups, whose records are the ORDER BY keys
     // followed by the output row. It keeps no more rows than the LIMIT can
@@ -37293,10 +37374,8 @@ fn codegen_select_group_by_aggregate(
     // read before its open in program order makes the program need the
     // MemDatabase, and the storage substrate then hands the statement to the
     // in-memory evaluator (every covering GROUP BY input did, GH#531's too).
-    let input_index = index_eq_seek
-        .as_ref()
-        .map(|target| target.index)
-        .or_else(|| index_in_seek.as_ref().map(|target| target.index))
+    // The walks of a seek that also reads the table open their own indexes.
+    let input_index = covering_index
         .or_else(|| index_range_input.map(|(index, _)| index))
         .or(index_walk_index);
     if let Some(index) = input_index {
@@ -37309,10 +37388,10 @@ fn codegen_select_group_by_aggregate(
             0,
         );
     }
-    let indexed_input = input_index.is_some();
+    let has_driver = input_index.is_some() || row_seek.is_some();
     let input_driver = b.emit_label();
     let input_row = b.emit_label();
-    let input_return = indexed_input.then(|| b.alloc_reg());
+    let input_return = has_driver.then(|| b.alloc_reg());
     let where_placeholder_base = b.current_anon_placeholder();
 
     // Group state: current and previous group keys, accumulators, and
@@ -37359,8 +37438,8 @@ fn codegen_select_group_by_aggregate(
     // the rows. `HashAggOpen` jumps to that hash scan, emitted after the
     // sorted plan's scan, when its table opens; otherwise it falls through to
     // the sorted plan below, unchanged. A table that stops (too many groups, or
-    // its memory) leaves the hash scan with one jump to the sorted plan's
-    // Rewind, so the sorted plan pays nothing per row for the fallback.
+    // its memory) leaves the hash scan with one jump to the start of the sorted
+    // plan's scan, so the sorted plan pays nothing per row for the fallback.
     // Aggregates step during the scan instead of after the sort, so only those
     // whose step cannot fail or reach outside its state qualify, which
     // `HashAggOpen` checks again on the functions the program runs. No HAVING,
@@ -37373,7 +37452,7 @@ fn codegen_select_group_by_aggregate(
     // there.
     let steps_out_of_order = !walk_sort_keys.is_empty();
     let hash_groups = !streams_groups
-        && input_index.is_none()
+        && !has_driver
         && having.is_none()
         && num_nongrouped == 0
         && agg_columns.iter().all(admits_hash_grouping)
@@ -37441,37 +37520,51 @@ fn codegen_select_group_by_aggregate(
         );
     }
 
+    // Start a scan of the table, or of its rowid range, and return the address
+    // of the scan's loop, which begins by leaving it past the last row.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let emit_scan_start = |b: &mut ProgramBuilder, done: crate::Label| {
+        let range = rowid_range.map(|(range, _)| range);
+        let stop = emit_rowid_scan_start(
+            b,
+            table,
+            table_alias,
+            schema,
+            cursor,
+            range,
+            scans_backwards,
+            done,
+        );
+        let scan_body = b.current_addr() as i32;
+        emit_rowid_scan_stop(b, stop, cursor, done);
+        scan_body
+    };
+
     // === Pass 1: Feed qualifying rows into the sorter, or to the groups ===
     let scan_start = b.current_addr();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let scan_body = (scan_start + 1) as i32;
     let scan_done = b.emit_label();
-    if indexed_input {
+    let scan_body = if has_driver {
         b.emit_jump_to_label(Opcode::Goto, 0, 0, input_driver, P4::None, 0);
+        None
     } else {
-        b.emit_jump_to_label(
-            if groups_in_rowid_order && rowid_reverse {
-                Opcode::Last
-            } else {
-                Opcode::Rewind
-            },
-            cursor,
-            0,
-            scan_done,
-            P4::None,
-            0,
-        );
-    }
+        Some(emit_scan_start(b, scan_done))
+    };
     b.resolve_label(input_row);
 
     // IN probes enforce their membership conjunct; emitting it again would
     // build a second membership index for a long list and disqualify
     // storage-only execution. Retain every residual and its bind position.
     let skip_label = b.emit_label();
-    if covering_index.is_some() {
+    let in_list = row_seek
+        .as_ref()
+        .and_then(|seek| match seek.walks.as_slice() {
+            [RowWalk::InList(target)] => Some(target),
+            _ => None,
+        });
+    if source_enforces_where {
         b.set_next_anon_placeholder(where_placeholder_base
             + where_clause.map_or(0, count_anon_placeholders));
-    } else if let Some(target) = index_in_seek.as_ref() {
+    } else if let Some(target) = in_list {
         let mut conjuncts = Vec::new();
         if let Some(where_expr) = where_clause {
             collect_conjunctive_terms(where_expr, &mut conjuncts);
@@ -37830,29 +37923,41 @@ fn codegen_select_group_by_aggregate(
             }
             b.emit_jump_to_label(Opcode::Gosub, return_reg, 0, input_row, P4::None, 0);
         };
-        if let Some(target) = index_eq_seek {
-            let index = target.index;
-            let prefix_len = i32::try_from(target.values.len()).map_err(|_| {
-                CodegenError::Unsupported("index equality prefix too wide".to_owned())
-            })?;
-            let keys = b.alloc_regs(prefix_len);
+        if let Some(seek) = &row_seek {
+            let seen_rowids = seek.can_repeat_rows.then(|| b.alloc_reg());
             b.set_next_anon_placeholder(where_placeholder_base);
-            for (offset, expr) in target.values.iter().enumerate() {
-                let key = keys + i32::try_from(offset).expect("prefix width checked");
-                emit_expr(b, expr, key, None);
-                if let Some(affinity) = index.columns.get(offset)
-                    .and_then(|name| table.column_index(name))
-                    .map(|column| table.columns[column].affinity)
-                    .filter(|affinity| matches!(affinity, 'B' | 'C' | 'D' | 'E'))
-                {
-                    b.emit_op(Opcode::Affinity, key, 1, 0, P4::Affinity(affinity.to_string()), 0);
-                }
-            }
-            emit_index_prefix_rows(b, idx_cursor, index, keys, prefix_len, None, emit_row);
-        } else if let Some(target) = index_in_seek {
-            let probe_cursor = idx_cursor + 1;
-            emit_index_const_list_rows(
-                b, idx_cursor, probe_cursor, &target, where_placeholder_base, emit_row,
+            emit_row_seek(
+                b,
+                seek,
+                table,
+                idx_cursor,
+                covering_index.is_none().then_some(rowid_reg),
+                where_placeholder_base,
+                |b, skip_row| {
+                    if let Some(seen) = seen_rowids {
+                        // Jumps when an earlier walk reached the row;
+                        // otherwise records it.
+                        b.emit_jump_to_label(
+                            Opcode::RowSetTest,
+                            seen,
+                            rowid_reg,
+                            skip_row,
+                            P4::None,
+                            0,
+                        );
+                    }
+                    if covering_index.is_none() {
+                        b.emit_jump_to_label(
+                            Opcode::SeekRowid,
+                            cursor,
+                            rowid_reg,
+                            skip_row,
+                            P4::None,
+                            0,
+                        );
+                    }
+                    b.emit_jump_to_label(Opcode::Gosub, return_reg, 0, input_row, P4::None, 0);
+                },
             );
         } else if let Some((index, range)) = index_range_input {
             let range_done = b.emit_label();
@@ -37970,22 +38075,24 @@ fn codegen_select_group_by_aggregate(
             );
             b.resolve_label(walk_done);
         }
-        b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+        if row_seek.is_none() {
+            b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+        }
         b.set_next_anon_placeholder(after_body_placeholder);
     } else {
         b.resolve_label(input_driver);
-        b.emit_op(
-            if groups_in_rowid_order && rowid_reverse {
-                Opcode::Prev
-            } else {
-                Opcode::Next
-            },
-            cursor,
-            scan_body,
-            0,
-            P4::None,
-            0,
-        );
+    }
+    // Steps the scan to its next row (`Prev` when streaming rowids DESC).
+    let emit_scan_step = |b: &mut ProgramBuilder, scan_body: i32| {
+        let step = if scans_backwards {
+            Opcode::Prev
+        } else {
+            Opcode::Next
+        };
+        b.emit_op(step, cursor, scan_body, 0, P4::None, 0);
+    };
+    if let Some(scan_body) = scan_body {
+        emit_scan_step(b, scan_body);
     }
 
     // End of pass 1. A streamed table scan steps its cursor from the group
@@ -38001,9 +38108,9 @@ fn codegen_select_group_by_aggregate(
     // the table cursor's Close, as a read of a closed cursor would need the
     // MemDatabase. Its row reads the WHERE and the row values exactly as pass
     // 1 does, into the same registers with the same parameter numbers, and
-    // `HashAggStep` steps the row's group; a stop jumps to the sorted plan's
-    // Rewind, which reads the table again. The groups then come out in the
-    // sorter's key order through the output each group of pass 2 gets.
+    // `HashAggStep` steps the row's group; a stop jumps to the start of the
+    // sorted plan's scan, which reads the table again. The groups then come out
+    // in the sorter's key order through the output each group of pass 2 gets.
     if let Some((row_base, hash_accum_base, hash_key_base)) = hash_registers {
         #[allow(clippy::cast_possible_truncation)]
         let key_count = num_group_keys as u16;
@@ -38013,11 +38120,9 @@ fn codegen_select_group_by_aggregate(
         let after_placeholder = b.current_anon_placeholder();
         b.set_next_anon_placeholder(where_placeholder_base);
         let hash_scan_done = b.emit_label();
-        b.emit_jump_to_label(Opcode::Rewind, cursor, 0, hash_scan_done, P4::None, 0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let hash_row = b.current_addr() as i32;
+        let hash_row = emit_scan_start(b, hash_scan_done);
         let hash_skip_row = b.emit_label();
-        if let Some(where_expr) = where_clause {
+        if let Some(where_expr) = where_clause.filter(|_| !source_enforces_where) {
             emit_where_filter(
                 b,
                 where_expr,
@@ -38102,7 +38207,7 @@ fn codegen_select_group_by_aggregate(
         b.resolve_label(after_hash_scan);
     }
 
-    if covering_index.is_none() && (indexed_input || !streams_groups) {
+    if covering_index.is_none() && (has_driver || !streams_groups) {
         b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
     }
 
@@ -38384,22 +38489,10 @@ fn codegen_select_group_by_aggregate(
     if let Some(return_reg) = group_row_return {
         // Back to the index driver for the next row.
         b.emit_op(Opcode::Return, return_reg, 0, 0, P4::None, 0);
-    } else if streams_groups {
-        // The next row of the table scan (`Prev` when streaming rowids DESC).
+    } else if let Some(scan_body) = scan_body.filter(|_| streams_groups) {
         // Past its last row this falls through to the final group, as the
         // scan's own end does.
-        b.emit_op(
-            if groups_in_rowid_order && rowid_reverse {
-                Opcode::Prev
-            } else {
-                Opcode::Next
-            },
-            cursor,
-            scan_body,
-            0,
-            P4::None,
-            0,
-        );
+        emit_scan_step(b, scan_body);
     } else if let Some(sort_loop_body) = sort_loop_body {
         // SorterNext: advance to next sorted row.
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -41410,7 +41503,7 @@ pub fn codegen_update(
     let rowid_range = if names_rowids {
         None
     } else {
-        dml_rowid_range(rowid_where, table, stmt.table.alias.as_deref())
+        rowid_scan_range(rowid_where, table, stmt.table.alias.as_deref())
     };
     // TEMP tables back their DML-maintained indexes in `MemDatabase` (which
     // supports point probes/writes, not ordered index-range scans), so never
@@ -41500,13 +41593,14 @@ pub fn codegen_update(
         let scan_skip_label = b.emit_label();
         // bd-w4pr1.13.22: a constant-false term rewrites no row.
         let per_row_where = emit_loop_invariant_where_terms(b, scan_filter, scan_done_label);
-        let stop = emit_dml_scan_start(
+        let stop = emit_rowid_scan_start(
             b,
             table,
             stmt.table.alias.as_deref(),
             schema,
             table_cursor,
             rowid_range.map(|(range, _)| range),
+            false,
             scan_done_label,
         );
         let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
@@ -41517,7 +41611,7 @@ pub fn codegen_update(
         );
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let scan_body = b.current_addr() as i32;
-        emit_dml_scan_stop(b, stop, table_cursor, scan_done_label);
+        emit_rowid_scan_stop(b, stop, table_cursor, scan_done_label);
         emit_hoisted_where_comparison_checks(b, &hoisted_comparisons, &scan, scan_skip_label);
         if let Some(where_expr) = per_row_where.as_deref() {
             b.set_next_anon_placeholder(set_placeholder_count + 1);
@@ -41710,13 +41804,14 @@ pub fn codegen_update(
         } else {
             // bd-w4pr1.13.22: a constant-false term collects no row.
             let per_row_where = emit_loop_invariant_where_terms(b, scan_filter, collect_done_label);
-            let stop = emit_dml_scan_start(
+            let stop = emit_rowid_scan_start(
                 b,
                 table,
                 stmt.table.alias.as_deref(),
                 schema,
                 table_cursor,
                 rowid_range.map(|(range, _)| range),
+                false,
                 collect_done_label,
             );
             let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
@@ -41727,7 +41822,7 @@ pub fn codegen_update(
             );
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let collect_body = b.current_addr() as i32;
-            emit_dml_scan_stop(b, stop, table_cursor, collect_done_label);
+            emit_rowid_scan_stop(b, stop, table_cursor, collect_done_label);
 
             let collect_skip_label = b.emit_label();
             emit_hoisted_where_comparison_checks(
@@ -43250,12 +43345,12 @@ fn codegen_update_from(
 // DELETE codegen
 // ---------------------------------------------------------------------------
 
-/// The rowid bounds a DELETE or UPDATE scan of `table` can start and stop at,
-/// and whether the WHERE holds other terms to test on each row.
+/// The rowid bounds a scan of `table` can start and stop at, and whether the
+/// WHERE holds other terms to test on each row.
 ///
 /// The bounds are evaluated before any row is read, so a filter whose
 /// parameters are numbered by emission order keeps the plain scan.
-fn dml_rowid_range<'a>(
+fn rowid_scan_range<'a>(
     filter: Option<&'a Expr>,
     table: &TableSchema,
     table_alias: Option<&str>,
@@ -43266,25 +43361,28 @@ fn dml_rowid_range<'a>(
     rowid_range_and_residual(filter, table, table_alias)
 }
 
-/// The upper rowid bound of a scan [`emit_dml_scan_start`] started.
-struct DmlScanStop {
+/// The far rowid bound of a scan [`emit_rowid_scan_start`] started.
+struct RowidScanStop {
     bound_reg: i32,
     past: Opcode,
     comparison: ResolvedComparisonInfo,
 }
 
-/// Position a DELETE or UPDATE scan on its first row: the first rowid within
-/// `range`, or the first of the table. `done_label` is taken when there is
-/// none, and for a NULL bound, which no rowid satisfies.
-fn emit_dml_scan_start(
+/// Position a scan in rowid order on its first row: the first rowid within
+/// `range`, or the first of the table; with `backwards` the last.
+/// `done_label` is taken when there is none, and for a NULL bound, which no
+/// rowid satisfies.
+#[allow(clippy::too_many_arguments)]
+fn emit_rowid_scan_start(
     b: &mut ProgramBuilder,
     table: &TableSchema,
     table_alias: Option<&str>,
     schema: &[TableSchema],
     table_cursor: i32,
     range: Option<RowidRangeTarget<'_>>,
+    backwards: bool,
     done_label: crate::Label,
-) -> Option<DmlScanStop> {
+) -> Option<RowidScanStop> {
     let range = range.unwrap_or_default();
     let mut emit_bound = |bound: RowidRangeBound<'_>| {
         let reg = b.alloc_reg();
@@ -43294,32 +43392,36 @@ fn emit_dml_scan_start(
         }
         reg
     };
-    let lower = range
-        .lower
-        .map(|bound| (bound.inclusive, emit_bound(bound)));
-    let stop = range.upper.map(|bound| DmlScanStop {
+    let (near, far) = if backwards {
+        (range.upper, range.lower)
+    } else {
+        (range.lower, range.upper)
+    };
+    let near = near.map(|bound| (bound.inclusive, emit_bound(bound)));
+    let stop = far.map(|bound| RowidScanStop {
         bound_reg: emit_bound(bound),
-        past: if bound.inclusive {
-            Opcode::Gt
-        } else {
-            Opcode::Ge
+        past: match (backwards, bound.inclusive) {
+            (false, true) => Opcode::Gt,
+            (false, false) => Opcode::Ge,
+            (true, true) => Opcode::Lt,
+            (true, false) => Opcode::Le,
         },
         comparison: resolved_rowid_range_comparison(table, table_alias, schema, bound),
     });
-    let (start, key_reg) = match lower {
-        Some((true, reg)) => (Opcode::SeekGE, reg),
-        Some((false, reg)) => (Opcode::SeekGT, reg),
+    let (start, key_reg) = match near {
+        Some((inclusive, reg)) => (ordered_scan_seek_opcode(backwards, !inclusive), reg),
+        None if backwards => (Opcode::Last, 0),
         None => (Opcode::Rewind, 0),
     };
     b.emit_jump_to_label(start, table_cursor, key_reg, done_label, P4::None, 0);
     stop
 }
 
-/// End a DELETE or UPDATE scan at the first row past its upper bound. Goes
-/// first in the body of the scan's loop.
-fn emit_dml_scan_stop(
+/// End a scan in rowid order at the first row past its far bound. Goes first
+/// in the body of the scan's loop.
+fn emit_rowid_scan_stop(
     b: &mut ProgramBuilder,
-    stop: Option<DmlScanStop>,
+    stop: Option<RowidScanStop>,
     table_cursor: i32,
     done_label: crate::Label,
 ) {
@@ -43338,18 +43440,50 @@ fn emit_dml_scan_stop(
     );
 }
 
-/// How a DELETE or UPDATE reaches, through the indexes of its table, every row
-/// its filter can accept. Pass 1 collects their rowids in a RowSet before
-/// anything is written, so changing an indexed key cannot revisit a row or
-/// skip the next one, and a row that several walks reach counts once.
-struct DmlIndexSeek<'a, 't> {
-    walks: Vec<DmlIndexWalk<'a, 't>>,
+/// How a statement reaches, through the indexes and rowids of its table, every
+/// row its filter can accept: by the walks, one after the other.
+///
+/// A DELETE or UPDATE collects their rowids in a RowSet before anything is
+/// written, so changing an indexed key cannot revisit a row or skip the next
+/// one, and a row that several walks reach counts once. A GROUP BY reads the
+/// rows as the walks reach them.
+struct RowSeek<'a, 't> {
+    walks: Vec<RowWalk<'a, 't>>,
     /// Whether the walks also reach rows the filter rejects.
     has_residual: bool,
+    /// Whether two of the walks can reach one row (the terms of an OR).
+    can_repeat_rows: bool,
 }
 
-/// One of the walks of a [`DmlIndexSeek`].
-enum DmlIndexWalk<'a, 't> {
+impl<'a, 't> RowSeek<'a, 't> {
+    fn one(walk: RowWalk<'a, 't>, has_residual: bool) -> Self {
+        Self {
+            walks: vec![walk],
+            has_residual,
+            can_repeat_rows: false,
+        }
+    }
+
+    /// The index of a single walk through one.
+    fn only_index(&self) -> Option<&'t IndexSchema> {
+        match self.walks.as_slice() {
+            [RowWalk::All(index) | RowWalk::Run { index, .. }] => Some(index),
+            [RowWalk::InList(target)] => Some(target.index),
+            _ => None,
+        }
+    }
+
+    /// Whether this is one range on an index's leading key.
+    fn is_leading_range(&self) -> bool {
+        matches!(
+            self.walks.as_slice(),
+            [RowWalk::Run { pins, next_key: Some(NextKey::Range(_)), .. }] if pins.is_empty()
+        )
+    }
+}
+
+/// One of the walks of a [`RowSeek`].
+enum RowWalk<'a, 't> {
     /// Every entry of an `INDEXED BY` index that no term of the filter seeks.
     All(&'t IndexSchema),
     /// The entries whose leading keys equal `pins`, limited by `next_key` on
@@ -43357,28 +43491,33 @@ enum DmlIndexWalk<'a, 't> {
     Run {
         index: &'t IndexSchema,
         pins: Vec<&'a Expr>,
-        next_key: Option<DmlNextKey<'a>>,
+        next_key: Option<NextKey<'a>>,
     },
     /// One run per member of an IN list.
     InList(Box<IndexConstInList<'t, 'a>>),
-    /// The row with this rowid (a term of an OR).
+    /// The row with this rowid.
     Rowid(&'a Expr),
+    /// The rows with these rowids, each once and ascending.
+    RowidList(RowidConstInList<'a>),
 }
 
-/// What a [`DmlIndexWalk::Run`] admits on the key term after its pins.
-enum DmlNextKey<'a> {
+/// What a [`RowWalk::Run`] admits on the key term after its pins.
+enum NextKey<'a> {
     Null,
     Range(ColumnRangeTarget<'a>),
 }
 
-/// How well a [`DmlIndexSeek`] narrows the rows, compared in order: the points
+/// How well a [`RowSeek`] narrows the rows, compared in order: the points
 /// of its pinned and bounded key terms ([`EQUAL_KEY_POINTS`]), whether it
-/// needs no residual filter, and the fewest key terms. This is stock's order
+/// needs no residual filter, what else the statement gains from the index
+/// (see [`best_row_seek`]), and the fewest key terms. This is stock's order
 /// without `sqlite_stat1`: an equality beats any range, each further key term
 /// narrows more, a range with two ends beats one with a single end.
-type DmlSeekRank = (usize, bool, std::cmp::Reverse<usize>);
+type RowSeekRank = (usize, bool, u8, std::cmp::Reverse<usize>);
 
 const UNIQUE_KEY_POINTS: usize = 100;
+/// A list of rowids: below the one row a unique key names, above the rest.
+const ROWID_LIST_POINTS: usize = 99;
 const EQUAL_KEY_POINTS: usize = 4;
 const IN_LIST_POINTS: usize = 3;
 /// `IS NULL`, `BETWEEN`, or a LIKE or GLOB prefix.
@@ -43398,14 +43537,15 @@ const fn range_points(ends: usize) -> usize {
 /// LIKE or GLOB prefix on the key term after it. `None` when they do not even
 /// limit the first key term. A LIKE or GLOB prefix is two runs, since it also
 /// matches BLOBs, which an index keeps after all text (bd-likeb).
-fn dml_index_run<'a, 't>(
+fn index_run_seek<'a, 't>(
     index: &'t IndexSchema,
     filter: &'a Expr,
     conjuncts: &[&'a Expr],
     table: &TableSchema,
     table_alias: Option<&str>,
     schema: &[TableSchema],
-) -> Option<(DmlIndexSeek<'a, 't>, DmlSeekRank)> {
+    gain: &dyn Fn(&IndexSchema, usize) -> u8,
+) -> Option<(RowSeek<'a, 't>, RowSeekRank)> {
     let (pins, mut enforced) =
         extract_index_equality_prefix_with_consumed(index, table, table_alias, conjuncts);
     let position = pins.len();
@@ -43425,7 +43565,7 @@ fn dml_index_run<'a, 't>(
             |term| matches!(term, Expr::IsNull { expr, not: false, .. } if is_next_column(expr)),
         ) {
             enforced.push(term);
-            return Some(DmlNextKey::Null);
+            return Some(NextKey::Null);
         }
         if let Some(range) =
             extract_named_column_range(filter, table, table_alias, column).filter(is_seekable)
@@ -43434,7 +43574,7 @@ fn dml_index_run<'a, 't>(
                 conjunct_is_range_bound_on_column(conjunct, column, table, table_alias)
                     .then_some(term)
             }));
-            return Some(DmlNextKey::Range(range));
+            return Some(NextKey::Range(range));
         }
         // The filter tests the pattern itself on each row between its bounds.
         conjuncts.iter().find_map(|conjunct| {
@@ -43464,7 +43604,7 @@ fn dml_index_run<'a, 't>(
                 like_retest: None,
             };
             (name.eq_ignore_ascii_case(column) && is_seekable(&range))
-                .then_some(DmlNextKey::Range(range))
+                .then_some(NextKey::Range(range))
         })
     });
     if pins.is_empty() && next_key.is_none() {
@@ -43472,8 +43612,8 @@ fn dml_index_run<'a, 't>(
     }
     let next_key_points = match &next_key {
         None => 0,
-        Some(DmlNextKey::Null) => TWO_ENDED_RANGE_POINTS,
-        Some(DmlNextKey::Range(range)) => {
+        Some(NextKey::Null) => TWO_ENDED_RANGE_POINTS,
+        Some(NextKey::Range(range)) => {
             range_points(usize::from(range.lower.is_some()) + usize::from(range.upper.is_some()))
         }
     };
@@ -43486,8 +43626,7 @@ fn dml_index_run<'a, 't>(
         !enforced.contains(&term)
             && !where_conjunct_is_discharged_by_partial_index(conjunct, index, table, table_alias)
     });
-    let mut walks = Vec::new();
-    if let Some(DmlNextKey::Range(ColumnRangeTarget {
+    let blob_run = if let Some(NextKey::Range(ColumnRangeTarget {
         lower: Some(lower),
         upper: Some(upper),
         like_prefix: true,
@@ -43500,29 +43639,33 @@ fn dml_index_run<'a, 't>(
                 inclusive: bound.inclusive,
             })
         };
-        walks.push(DmlIndexWalk::Run {
+        Some(RowWalk::Run {
             index,
             pins: pins.clone(),
-            next_key: Some(DmlNextKey::Range(ColumnRangeTarget {
+            next_key: Some(NextKey::Range(ColumnRangeTarget {
                 lower: Some(blob_bound(lower)?),
                 upper: Some(blob_bound(upper)?),
                 like_prefix: true,
                 like_retest: None,
             })),
-        });
-    }
-    walks.push(DmlIndexWalk::Run {
+        })
+    } else {
+        None
+    };
+    let run = RowWalk::Run {
         index,
         pins,
         next_key,
-    });
-    let seek = DmlIndexSeek {
-        walks,
+    };
+    let seek = RowSeek {
+        walks: std::iter::once(run).chain(blob_run).collect(),
         has_residual,
+        can_repeat_rows: false,
     };
     let rank = (
         points,
         !has_residual,
+        gain(index, position),
         std::cmp::Reverse(index.key_term_count()),
     );
     Some((seek, rank))
@@ -43531,13 +43674,13 @@ fn dml_index_run<'a, 't>(
 /// The walks that reach every row an OR accepts, as stock's MULTI-INDEX OR
 /// does: one per term, each of which must name rowids or seek an index. It
 /// ranks as its least selective term.
-fn dml_or_seek<'a, 't>(
+fn or_seek<'a, 't>(
     disjunction: &'a Expr,
     table: &'t TableSchema,
     table_alias: Option<&str>,
     schema: &[TableSchema],
     required_index: Option<&str>,
-) -> Option<(DmlIndexSeek<'a, 't>, DmlSeekRank)> {
+) -> Option<(RowSeek<'a, 't>, RowSeekRank)> {
     let mut terms = Vec::new();
     collect_disjunctive_terms(disjunction, &mut terms);
     if terms.len() < 2 {
@@ -43547,35 +43690,92 @@ fn dml_or_seek<'a, 't>(
     let mut has_residual = false;
     let mut points = UNIQUE_KEY_POINTS;
     for term in terms {
-        let rowid = extract_rowid_target_expr(Some(term), Some(table), table_alias)
-            .filter(|_| required_index.is_none());
-        if let Some(rowid) = rowid {
-            walks.push(DmlIndexWalk::Rowid(rowid));
-            continue;
-        }
-        let (seek, (term_points, ..)) =
-            dml_index_seek(term, table, table_alias, schema, required_index)?;
+        let rowids =
+            rowid_row_seek(Some(term), table, table_alias).filter(|_| required_index.is_none());
+        let (seek, term_points) = if let Some(rowids) = rowids {
+            rowids
+        } else {
+            // The rows of an OR come in no index's order.
+            let no_gain = |_: &IndexSchema, _: usize| 0;
+            let (seek, (points, ..)) =
+                best_row_seek(term, table, table_alias, schema, required_index, &no_gain)?;
+            (seek, points)
+        };
         walks.extend(seek.walks);
         has_residual |= seek.has_residual;
         points = points.min(term_points);
     }
-    let seek = DmlIndexSeek {
+    let seek = RowSeek {
         walks,
         has_residual,
+        can_repeat_rows: true,
     };
     // Below a single walk of that kind, and below the IN list that
     // `a = 1 OR a = 2` also is.
-    Some((seek, (points - 1, false, std::cmp::Reverse(usize::MAX))))
+    Some((seek, (points - 1, false, 0, std::cmp::Reverse(usize::MAX))))
 }
 
-/// The best [`DmlIndexSeek`] for `filter`, through `required_index` if given.
-fn dml_index_seek<'a, 't>(
+/// The rows whose rowids a term of `filter` names, one or a list of them, with
+/// the points of a [`RowSeekRank`].
+fn rowid_row_seek<'a, 't>(
+    filter: Option<&'a Expr>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> Option<(RowSeek<'a, 't>, usize)> {
+    let one_row = |rowid, has_residual| {
+        let seek = RowSeek::one(RowWalk::Rowid(rowid), has_residual);
+        (seek, UNIQUE_KEY_POINTS)
+    };
+    if let Some(rowid) = extract_rowid_target_expr(filter, Some(table), table_alias) {
+        return Some(one_row(rowid, false));
+    }
+    if let Some(rowid) = extract_rowid_eq_residual_target(filter, table, table_alias) {
+        return Some(one_row(rowid, true));
+    }
+    let list = extract_rowid_in_const_list_residual_target(filter, table, table_alias)?;
+    let has_residual = list.has_residual;
+    let seek = RowSeek::one(RowWalk::RowidList(list), has_residual);
+    Some((seek, ROWID_LIST_POINTS))
+}
+
+/// The index seek for a filter whose parameters are numbered as they are
+/// emitted, with the points of a [`RowSeekRank`]: an equality that is all of
+/// it, or an IN list, whose emitter numbers its members by their place.
+/// Another seek could evaluate a term ahead of an earlier one's parameters.
+fn source_order_row_seek<'a, 't>(
     filter: &'a Expr,
     table: &'t TableSchema,
     table_alias: Option<&str>,
     schema: &[TableSchema],
     required_index: Option<&str>,
-) -> Option<(DmlIndexSeek<'a, 't>, DmlSeekRank)> {
+) -> Option<(RowSeek<'a, 't>, usize)> {
+    let filter = Some(filter);
+    if let Some(target) = index_equality_prefix_target(filter, table, table_alias, required_index) {
+        let run = RowWalk::Run {
+            index: target.index,
+            pins: target.values,
+            next_key: None,
+        };
+        return Some((RowSeek::one(run, target.has_residual), EQUAL_KEY_POINTS));
+    }
+    let target =
+        index_const_in_list_residual_target(filter, table, table_alias, schema, required_index)?;
+    let has_residual = target.has_residual;
+    let walk = RowWalk::InList(Box::new(target));
+    Some((RowSeek::one(walk, has_residual), IN_LIST_POINTS))
+}
+
+/// The best [`RowSeek`] for `filter`, through `required_index` if given.
+/// Between seeks that narrow the rows alike, `gain` tells what the statement
+/// has from one through this index, with so many of its key terms pinned.
+fn best_row_seek<'a, 't>(
+    filter: &'a Expr,
+    table: &'t TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+    required_index: Option<&str>,
+    gain: &dyn Fn(&IndexSchema, usize) -> u8,
+) -> Option<(RowSeek<'a, 't>, RowSeekRank)> {
     let mut conjuncts = Vec::new();
     collect_conjunctive_terms(filter, &mut conjuncts);
     let runs = table
@@ -43585,7 +43785,9 @@ fn dml_index_seek<'a, 't>(
             index_matches_required(index, required_index)
                 && index_supports_direct_lookup_for_conjuncts(index, &conjuncts, table, table_alias)
         })
-        .filter_map(|index| dml_index_run(index, filter, &conjuncts, table, table_alias, schema));
+        .filter_map(|index| {
+            index_run_seek(index, filter, &conjuncts, table, table_alias, schema, gain)
+        });
     let in_list = index_const_in_list_residual_target(
         Some(filter),
         table,
@@ -43607,23 +43809,22 @@ fn dml_index_seek<'a, 't>(
             let ends = [&range.bounds.lower, &range.bounds.upper];
             range_points(ends.into_iter().flatten().count())
         });
+        let has_residual = target.has_residual;
         let rank = (
             pin_points + IN_LIST_POINTS + next_key_points,
-            !target.has_residual,
+            !has_residual,
+            gain(target.index, 0),
             std::cmp::Reverse(target.index.key_term_count()),
         );
-        let seek = DmlIndexSeek {
-            has_residual: target.has_residual,
-            walks: vec![DmlIndexWalk::InList(Box::new(target))],
-        };
-        (seek, rank)
+        let walk = RowWalk::InList(Box::new(target));
+        (RowSeek::one(walk, has_residual), rank)
     });
     let disjunctions = conjuncts.iter().filter_map(|conjunct| {
-        let (mut seek, rank) = dml_or_seek(conjunct, table, table_alias, schema, required_index)?;
+        let (mut seek, rank) = or_seek(conjunct, table, table_alias, schema, required_index)?;
         seek.has_residual |= conjuncts.len() > 1;
         Some((seek, rank))
     });
-    let mut best: Option<(DmlIndexSeek<'a, 't>, DmlSeekRank)> = None;
+    let mut best: Option<(RowSeek<'a, 't>, RowSeekRank)> = None;
     for candidate in runs.chain(in_list).chain(disjunctions) {
         if best.as_ref().is_none_or(|(_, rank)| candidate.1 > *rank) {
             best = Some(candidate);
@@ -43647,7 +43848,7 @@ fn dml_index_target<'a, 't>(
     table: &'t TableSchema,
     schema: &[TableSchema],
     rowid_range: Option<RowidRangeTarget<'_>>,
-) -> Result<Option<DmlIndexSeek<'a, 't>>, CodegenError> {
+) -> Result<Option<RowSeek<'a, 't>>, CodegenError> {
     let required_index = match &target.index_hint {
         Some(fsqlite_ast::IndexHint::NotIndexed) => return Ok(None),
         Some(fsqlite_ast::IndexHint::IndexedBy(name)) => Some(name.as_str()),
@@ -43659,12 +43860,13 @@ fn dml_index_target<'a, 't>(
     let seek = filter
         .filter(|filter| !expr_contains_non_numbered_placeholder(filter))
         .and_then(|filter| {
-            dml_index_seek(
+            best_row_seek(
                 filter,
                 table,
                 target.alias.as_deref(),
                 schema,
                 required_index,
+                &|_, _| 0,
             )
         });
     if let Some(name) = required_index
@@ -43678,18 +43880,12 @@ fn dml_index_target<'a, 't>(
         if filter.is_none() && index.where_clause.is_some() {
             return Ok(None);
         }
-        return Ok(Some(DmlIndexSeek {
-            walks: vec![DmlIndexWalk::All(index)],
-            has_residual: filter.is_some(),
-        }));
+        return Ok(Some(RowSeek::one(RowWalk::All(index), filter.is_some())));
     }
     // Rowids in order cost less per row than index entries, so a rowid range
     // that narrows as much stays the plan.
-    let scan_points = rowid_range.map(|range| {
-        range_points(usize::from(range.lower.is_some()) + usize::from(range.upper.is_some()))
-    });
     Ok(seek
-        .filter(|(_, (points, ..))| scan_points.is_none_or(|scan| *points > scan))
+        .filter(|(_, (points, ..))| rowid_range.is_none_or(|range| *points > range.points()))
         .map(|(seek, _)| seek))
 }
 
@@ -43711,19 +43907,17 @@ impl DmlRowFilter<'_> {
 
 /// Pass 1 of a DELETE or UPDATE through `seek`: add the rowids its walks reach
 /// to the RowSet, or with `filter` only those of the rows it accepts, each read
-/// through the table cursor. The indexes are read through `read_cursor` (and
-/// an IN list's probes through the one after it), apart from the cursors that
-/// maintain them in pass 2.
+/// through the table cursor. The indexes are read through `read_cursor`
+/// ([`emit_row_seek`]), apart from the cursors that maintain them in pass 2.
 fn emit_dml_index_collect(
     b: &mut ProgramBuilder,
-    seek: &DmlIndexSeek<'_, '_>,
+    seek: &RowSeek<'_, '_>,
     scan: &ScanCtx<'_>,
     read_cursor: i32,
     rowset_reg: i32,
     rowid_reg: i32,
     filter: Option<DmlRowFilter<'_>>,
 ) {
-    let table = scan.table;
     // Add the rowid in `rowid_reg`, if the filter accepts its row.
     let add_rowid = |b: &mut ProgramBuilder, skip_label: crate::Label| {
         if let Some(filter) = filter {
@@ -43739,50 +43933,127 @@ fn emit_dml_index_collect(
         }
         b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
     };
-    let add_entry = |b: &mut ProgramBuilder, skip_label: crate::Label| {
-        b.emit_op(Opcode::IdxRowid, read_cursor, rowid_reg, 0, P4::None, 0);
-        add_rowid(b, skip_label);
+    emit_row_seek(
+        b,
+        seek,
+        scan.table,
+        read_cursor,
+        Some(rowid_reg),
+        1,
+        add_rowid,
+    );
+}
+
+/// Run the walks of `seek`, with `emit_row` for each row they reach. The code
+/// of `emit_row` jumps to the label it is given to pass over the row.
+///
+/// The row's rowid is in `rowid_reg`. A caller that gives none has opened the
+/// one index `seek` reads ([`RowSeek::only_index`]) and takes the row from its
+/// entry. The indexes are read through `read_cursor`, and the values of a list
+/// sorted through the one after it. The filter's first anonymous `?` is number
+/// `placeholder_base`.
+fn emit_row_seek(
+    b: &mut ProgramBuilder,
+    seek: &RowSeek<'_, '_>,
+    table: &TableSchema,
+    read_cursor: i32,
+    rowid_reg: Option<i32>,
+    placeholder_base: u32,
+    emit_row: impl Fn(&mut ProgramBuilder, crate::Label),
+) {
+    let emit_entry = |b: &mut ProgramBuilder, skip_label: crate::Label| {
+        if let Some(rowid_reg) = rowid_reg {
+            b.emit_op(Opcode::IdxRowid, read_cursor, rowid_reg, 0, P4::None, 0);
+        }
+        emit_row(b, skip_label);
     };
     let open_index = |b: &mut ProgramBuilder, index: &IndexSchema| {
-        b.emit_op(
-            Opcode::OpenRead,
-            read_cursor,
-            index.root_page,
-            0,
-            P4::Index(index.name.clone()),
-            0,
-        );
+        if rowid_reg.is_some() {
+            b.emit_op(
+                Opcode::OpenRead,
+                read_cursor,
+                index.root_page,
+                0,
+                P4::Index(index.name.clone()),
+                0,
+            );
+        }
+    };
+    // Load `value` for a rowid to equal; one that is no integer names no row.
+    let emit_rowid = |b: &mut ProgramBuilder, value: &Expr, no_row: crate::Label| {
+        let rowid_reg = rowid_reg.expect("a walk of rowids has a register for them");
+        emit_expr(b, value, rowid_reg, None);
+        if !matches!(value, Expr::Literal(Literal::Integer(_), _)) {
+            b.emit_jump_to_label(Opcode::MustBeInt, rowid_reg, 0, no_row, P4::None, 0);
+        }
+        rowid_reg
     };
     for walk in &seek.walks {
         match walk {
-            DmlIndexWalk::Rowid(value) => {
-                // As for `WHERE rowid = <value>`: a key that is no integer names no row.
+            RowWalk::Rowid(value) => {
                 let next_walk = b.emit_label();
-                emit_expr(b, value, rowid_reg, None);
-                if !matches!(value, Expr::Literal(Literal::Integer(_), _)) {
-                    b.emit_jump_to_label(Opcode::MustBeInt, rowid_reg, 0, next_walk, P4::None, 0);
-                }
-                add_rowid(b, next_walk);
+                emit_rowid(b, value, next_walk);
+                emit_row(b, next_walk);
                 b.resolve_label(next_walk);
                 continue;
             }
-            DmlIndexWalk::All(index) => {
+            RowWalk::RowidList(list) => {
+                // A sorter needs no MemDatabase, which an ephemeral index does.
+                let sorter = read_cursor + 1;
+                b.emit_op(Opcode::SorterOpen, sorter, 1, 0, P4::Str("+".to_owned()), 0);
+                b.set_next_anon_placeholder(placeholder_base + list.anon_offset);
+                let record = b.alloc_reg();
+                for value in &list.values {
+                    let next_value = b.emit_label();
+                    let rowid_reg = emit_rowid(b, value, next_value);
+                    b.emit_op(Opcode::MakeRecord, rowid_reg, 1, record, P4::None, 0);
+                    b.emit_op(Opcode::SorterInsert, sorter, record, 0, P4::None, 0);
+                    b.resolve_label(next_value);
+                }
+                let previous = b.alloc_reg();
+                b.emit_op(Opcode::Null, 0, previous, 0, P4::None, 0);
+                let walk_done = b.emit_label();
+                b.emit_jump_to_label(Opcode::SorterSort, sorter, 0, walk_done, P4::None, 0);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let walk_top = b.current_addr() as i32;
+                let next_rowid = b.emit_label();
+                let rowid_reg = rowid_reg.expect("a walk of rowids has a register for them");
+                b.emit_op(Opcode::SorterData, sorter, record, 0, P4::None, 0);
+                b.emit_op(Opcode::Column, sorter, 0, rowid_reg, P4::None, 0);
+                // No value equals the NULL before the first.
+                b.emit_jump_to_label(Opcode::Eq, previous, rowid_reg, next_rowid, P4::None, 0);
+                b.emit_op(Opcode::Copy, rowid_reg, previous, 0, P4::None, 0);
+                emit_row(b, next_rowid);
+                b.resolve_label(next_rowid);
+                b.emit_op(Opcode::SorterNext, sorter, walk_top, 0, P4::None, 0);
+                b.resolve_label(walk_done);
+                b.emit_op(Opcode::Close, sorter, 0, 0, P4::None, 0);
+                continue;
+            }
+            RowWalk::All(index) => {
                 open_index(b, index);
                 let walk_done = b.emit_label();
                 b.emit_jump_to_label(Opcode::Rewind, read_cursor, 0, walk_done, P4::None, 0);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let walk_top = b.current_addr() as i32;
                 let next_entry = b.emit_label();
-                add_entry(b, next_entry);
+                emit_entry(b, next_entry);
                 b.resolve_label(next_entry);
                 b.emit_op(Opcode::Next, read_cursor, walk_top, 0, P4::None, 0);
                 b.resolve_label(walk_done);
             }
-            DmlIndexWalk::InList(target) => {
+            RowWalk::InList(target) => {
                 open_index(b, target.index);
-                emit_index_const_list_rows(b, read_cursor, read_cursor + 1, target, 1, add_entry);
+                emit_index_const_list_rows(
+                    b,
+                    read_cursor,
+                    read_cursor + 1,
+                    target,
+                    placeholder_base,
+                    emit_entry,
+                );
             }
-            DmlIndexWalk::Run {
+            RowWalk::Run {
                 index,
                 pins,
                 next_key,
@@ -43790,7 +44061,7 @@ fn emit_dml_index_collect(
                 open_index(b, index);
                 let prefix_len =
                     i32::try_from(pins.len()).expect("an index has fewer than i32::MAX key terms");
-                let is_range = matches!(next_key, Some(DmlNextKey::Range(_)));
+                let is_range = matches!(next_key, Some(NextKey::Range(_)));
                 let keys = b.alloc_regs(prefix_len + i32::from(is_range));
                 // The comparison gives a value the key column's affinity.
                 let emit_key = |b: &mut ProgramBuilder, value: &Expr, position: usize, reg: i32| {
@@ -43816,8 +44087,8 @@ fn emit_dml_index_collect(
                     emit_key(b, value, position, reg);
                 }
                 let next_key = next_key.as_ref().map(|next_key| match next_key {
-                    DmlNextKey::Null => NextKeyRegs::Null,
-                    DmlNextKey::Range(range) => NextKeyRegs::Range {
+                    NextKey::Null => NextKeyRegs::Null,
+                    NextKey::Range(range) => NextKeyRegs::Range {
                         lower_inclusive: range.lower.as_ref().map(|lower| {
                             emit_key(b, lower.expr(), pins.len(), keys + prefix_len);
                             lower.inclusive
@@ -43836,7 +44107,7 @@ fn emit_dml_index_collect(
                     keys,
                     prefix_len,
                     next_key.as_ref(),
-                    add_entry,
+                    emit_entry,
                 );
             }
         }
@@ -43993,7 +44264,7 @@ pub fn codegen_delete(
     let rowid_range = if names_rowids {
         None
     } else {
-        dml_rowid_range(rowid_where, table, stmt.table.alias.as_deref())
+        rowid_scan_range(rowid_where, table, stmt.table.alias.as_deref())
     };
     // TEMP tables back their DML-maintained indexes in `MemDatabase` (which
     // supports point probes/writes, not ordered index-range scans), so never
@@ -44229,13 +44500,14 @@ pub fn codegen_delete(
             .filter(|_| has_residual != Some(false));
         // bd-w4pr1.13.22: a constant-false term deletes no row.
         let per_row_where = emit_loop_invariant_where_terms(b, filter, collect_done_label);
-        let stop = emit_dml_scan_start(
+        let stop = emit_rowid_scan_start(
             b,
             table,
             stmt.table.alias.as_deref(),
             schema,
             table_cursor,
             rowid_range,
+            false,
             collect_done_label,
         );
         let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
@@ -44246,7 +44518,7 @@ pub fn codegen_delete(
         );
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let collect_body = b.current_addr() as i32;
-        emit_dml_scan_stop(b, stop, table_cursor, collect_done_label);
+        emit_rowid_scan_stop(b, stop, table_cursor, collect_done_label);
 
         let collect_skip_label = b.emit_label();
         emit_hoisted_where_comparison_checks(
@@ -64904,6 +65176,9 @@ mod tests {
              ORDER BY k",
             "SELECT id % 3, k, count(*), sum(id) FROM g GROUP BY id % 3, k LIMIT 7 OFFSET 3",
             "SELECT k, sum(id), count(*) FROM g WHERE id > 450 GROUP BY k",
+            "SELECT k, sum(id), count(*) FROM g WHERE id BETWEEN 30 AND 700 GROUP BY k",
+            "SELECT k, sum(id), count(*) FROM g WHERE id < 700 AND id % 3 > 0 GROUP BY k",
+            "SELECT k, sum(id), count(*) FROM g WHERE id = 5 OR id BETWEEN 3 AND 700 GROUP BY k",
             "SELECT id % 50, count(*), sum(v) FROM g GROUP BY id % 50",
             "SELECT k, count(*) FROM g WHERE id < 0 GROUP BY k",
         ];
