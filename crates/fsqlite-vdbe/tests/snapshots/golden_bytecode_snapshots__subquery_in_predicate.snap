@@ -20,23 +20,23 @@ addr  opcode           p1    p2    p3    p4                 p5
 5     Once             0     22    0                        0 
 6     Integer          0     8     0                        0 
 7     Integer          0     9     0                        0 
-8     OpenAutoindex    12293  1     0                        1 
-9     OpenRead         8197  3     0     (tbl)categories    0 
-10    Rewind           8197  21    0                        0 
-11    Column           8197  1     10                       0 
+8     OpenAutoindex    16385  1     0                        1 
+9     OpenRead         16384  3     0     (tbl)categories    0 
+10    Rewind           16384  21    0                        0 
+11    Column           16384  1     10                       0 
 12    Ne               11    20    10                       194
 13    Integer          1     9     0                        0 
-14    Rowid            8197  10    0                        0 
+14    Rowid            16384  10    0                        0 
 15    IsNull           10    19    0                        0 
 16    MakeRecord       10    1     12                       0 
-17    IdxInsert        12293  12    0                        0 
+17    IdxInsert        16385  12    0                        0 
 18    Goto             0     20    0                        0 
 19    Integer          1     8     0                        0 
-20    Next             8197  11    0                        0 
-21    Close            8197  0     0                        0 
+20    Next             16384  11    0                        0 
+21    Close            16384  0     0                        0 
 22    Column           0     1     7                        0 
 23    MakeRecord       7     1     10                       0 
-24    Found            12293  31    10                       1 
+24    Found            16385  31    10                       1 
 25    If               8     33    0                        0 
 26    IsNull           7     28    0                        0 
 27    Goto             0     29    0                        0 

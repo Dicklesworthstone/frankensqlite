@@ -60004,8 +60004,7 @@ fn emit_once_materialized_in_list(
     let done_label = b.emit_label();
     b.emit_jump_to_label(Opcode::IsNull, r_operand, 0, null_label, P4::None, 0);
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let autoindex_cursor = 4096 + b.current_addr() as i32;
+    let autoindex_cursor = b.alloc_aux_cursor_range(1);
     let r_saw_null = b.alloc_reg();
     let build_done = b.emit_label();
     b.emit_jump_to_label(Opcode::Once, 0, 0, build_done, P4::None, 0);
@@ -60086,7 +60085,6 @@ fn emit_once_materialized_in_list(
     b.free_temp(r_operand);
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_once_materialized_in_probe_source(
     b: &mut ProgramBuilder,
     operand: &Expr,
@@ -60102,8 +60100,8 @@ fn emit_once_materialized_in_probe_source(
     let found_label = b.emit_label();
     let done_label = b.emit_label();
 
-    let source_cursor = 8192 + b.current_addr() as i32;
-    let autoindex_cursor = 12288 + b.current_addr() as i32;
+    let source_cursor = b.alloc_aux_cursor_range(2);
+    let autoindex_cursor = source_cursor + 1;
     let r_saw_null = b.alloc_reg();
     let r_rhs_nonempty = b.alloc_reg();
     let probe_scan = ScanCtx {
@@ -78186,6 +78184,27 @@ mod tests {
         );
     }
 
+    /// bd-w4pr1.38.45: the engine keeps a slot for every number below a cursor's,
+    /// except below [`FIRST_AUX_CURSOR`](crate::FIRST_AUX_CURSOR).
+    fn assert_cursor_numbers_leave_no_gap(prog: &crate::VdbeProgram) {
+        let opened: Vec<i32> = prog
+            .ops()
+            .iter()
+            .filter(|op| matches!(op.opcode, Opcode::OpenRead | Opcode::OpenAutoindex))
+            .map(|op| op.p1)
+            .collect();
+        assert!(
+            opened.len() >= 2,
+            "a table and a set are opened: {opened:?}"
+        );
+        for cursor in opened {
+            assert!(
+                cursor % crate::FIRST_AUX_CURSOR < 4,
+                "cursor {cursor} makes the engine keep empty slots"
+            );
+        }
+    }
+
     #[test]
     fn test_codegen_select_large_in_list_uses_once_materialized_autoindex() {
         let values = (1..=8)
@@ -78223,6 +78242,7 @@ mod tests {
             prog.ops().iter().any(|op| op.opcode == Opcode::Found),
             "large IN lists should probe membership via Found"
         );
+        assert_cursor_numbers_leave_no_gap(&prog);
     }
 
     #[test]
@@ -78330,6 +78350,7 @@ mod tests {
             prog.ops().iter().any(|op| op.opcode == Opcode::Found),
             "uncorrelated IN subqueries should probe membership via Found"
         );
+        assert_cursor_numbers_leave_no_gap(&prog);
     }
 
     #[test]
