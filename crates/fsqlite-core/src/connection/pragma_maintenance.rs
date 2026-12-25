@@ -102,7 +102,12 @@ impl Connection {
         Ok(rows)
     }
 
-    fn integrity_table_database(&self, table: &str, scope: PragmaSchemaScope) -> Result<String> {
+    /// The database whose `table` a check in `scope` is about.
+    pub(super) fn integrity_table_database(
+        &self,
+        table: &str,
+        scope: PragmaSchemaScope,
+    ) -> Result<String> {
         let contains = |conn: &Self, local_scope| {
             conn.table_exists_for_scope(table, local_scope)
                 || conn.view_index_for_scope(table, local_scope).is_some()
