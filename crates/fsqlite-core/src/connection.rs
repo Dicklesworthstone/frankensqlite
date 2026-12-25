@@ -150937,15 +150937,13 @@ impl Connection {
     /// truncate optimization does: no WHERE, RETURNING, ORDER BY or LIMIT, on
     /// an ordinary main-database table (a real b-tree, not TEMP, not virtual,
     /// not an internal `sqlite_` table whose contents the connection caches)
-    /// that no DELETE trigger watches and no foreign key touches from either
-    /// side.
+    /// that no DELETE trigger watches and, with foreign keys enforced, no
+    /// foreign key touches from either side (stock's `sqlite3FkRequired`).
     ///
-    /// Everything this reads is schema, so a cached program is recompiled
-    /// whenever the answer could change. The foreign-key test deliberately
-    /// ignores `PRAGMA foreign_keys`: stock also truncates an FK parent or
-    /// child while enforcement is off, and keeping the row path there costs
-    /// only speed, whereas a program that truncated would stay cached when
-    /// the pragma turned enforcement on.
+    /// Everything this reads is schema or `PRAGMA foreign_keys`, and setting
+    /// either expires every compiled program and held prepared statement
+    /// (`expire_prepared_statements_for_pragma_flag`), so a program that
+    /// truncates never runs with enforcement on (bd-w4pr1.38.25).
     fn delete_may_truncate(
         &self,
         delete: &fsqlite_ast::DeleteStatement,
@@ -150971,8 +150969,9 @@ impl Connection {
                 .any(|index| temp_roots.contains(&index.root_page))
             && !table.name.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite_"))
             && !self.has_live_vtab_instance(&table.name)
-            && table.foreign_keys.is_empty()
-            && !self.table_is_foreign_key_parent(&table.name)
+            && (!self.pragma_state.borrow().foreign_keys
+                || (table.foreign_keys.is_empty()
+                    && !self.table_is_foreign_key_parent(&table.name)))
             && !self.has_matching_triggers(
                 &table.name,
                 fsqlite_ast::TriggerTiming::Before,

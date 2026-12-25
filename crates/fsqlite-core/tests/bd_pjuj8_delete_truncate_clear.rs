@@ -1,6 +1,6 @@
 //! bd-pjuj8: a DELETE with no WHERE, RETURNING, ORDER BY or LIMIT, on a table
-//! that no DELETE trigger watches and no foreign key touches, empties its
-//! b-trees with `Clear`, as stock's truncate optimization does, instead of
+//! that no DELETE trigger watches and no enforced foreign key touches, empties
+//! its b-trees with `Clear`, as stock's truncate optimization does, instead of
 //! deleting row by row.
 //!
 //! Differential against bundled SQLite (rusqlite) on file-backed databases.
@@ -304,15 +304,13 @@ fn without_rowid_truncate_counts_primary_key_entries() {
 /// The shapes stock does not truncate keep the row-by-row program, and the
 /// trigger still fires once per row.
 #[test]
-fn triggers_foreign_keys_and_filters_keep_the_row_path() {
+fn triggers_and_filters_keep_the_row_path() {
     asupersync::test_utils::run_test(|| async {
         let p = pair(&[
             "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER)",
             "CREATE TABLE tt(id INTEGER PRIMARY KEY, a INTEGER)",
             "CREATE TABLE log(id INTEGER)",
             "CREATE TRIGGER tt_del AFTER DELETE ON tt BEGIN INSERT INTO log VALUES (old.id); END",
-            "CREATE TABLE p(id INTEGER PRIMARY KEY)",
-            "CREATE TABLE c(x, pid REFERENCES p(id))",
             "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
             "INSERT INTO tt VALUES (1, 1), (2, 2), (3, 3)",
         ])
@@ -320,8 +318,6 @@ fn triggers_foreign_keys_and_filters_keep_the_row_path() {
         assert!(uses_clear(&p.f, "DELETE FROM t").await, "positive control");
         for declined in [
             "DELETE FROM tt",
-            "DELETE FROM p",
-            "DELETE FROM c",
             "DELETE FROM t WHERE 1",
             "DELETE FROM t RETURNING id",
         ] {
@@ -341,6 +337,143 @@ fn triggers_foreign_keys_and_filters_keep_the_row_path() {
             "AFTER DELETE trigger",
         )
         .await;
+    });
+}
+
+/// Parents and children of every kind of foreign key, with rows that refer to
+/// each other and rows nothing refers to.
+const FOREIGN_KEYS: &[&str] = &[
+    "CREATE TABLE p(id INTEGER PRIMARY KEY, v)",
+    "CREATE TABLE c(x, pid REFERENCES p(id))",
+    "CREATE TABLE cascaded(id INTEGER PRIMARY KEY, v)",
+    "CREATE TABLE cc(x, pid REFERENCES cascaded(id) ON DELETE CASCADE)",
+    "CREATE TABLE deferred(id INTEGER PRIMARY KEY, v)",
+    "CREATE TABLE dc(x, pid REFERENCES deferred(id) DEFERRABLE INITIALLY DEFERRED)",
+    "CREATE TABLE tree(id INTEGER PRIMARY KEY, up REFERENCES tree(id))",
+    "CREATE TABLE childless(id INTEGER PRIMARY KEY, v)",
+    "CREATE TABLE none(x, pid REFERENCES childless(id))",
+    "CREATE TABLE wp(k TEXT PRIMARY KEY, v) WITHOUT ROWID",
+    "CREATE INDEX wp_v ON wp(v)",
+    "CREATE TABLE wc(x, k REFERENCES wp(k))",
+    "CREATE TABLE free(id INTEGER PRIMARY KEY, v)",
+    "INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+    "INSERT INTO c VALUES ('c1', 1), ('c2', 2), ('orphan-free', NULL)",
+    "INSERT INTO cascaded VALUES (1, 'a'), (2, 'b')",
+    "INSERT INTO cc VALUES ('k1', 1), ('k2', 1), ('k3', 2)",
+    "INSERT INTO deferred VALUES (1, 'a'), (2, 'b')",
+    "INSERT INTO dc VALUES ('d1', 2)",
+    "INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2)",
+    "INSERT INTO childless VALUES (1, 'a'), (2, 'b')",
+    "INSERT INTO wp VALUES ('x', 1), ('y', 2)",
+    "INSERT INTO wc VALUES ('w1', 'y')",
+    "INSERT INTO free VALUES (1, 'a')",
+];
+
+const FOREIGN_KEY_TABLES: &[&str] = &[
+    "p",
+    "c",
+    "cascaded",
+    "cc",
+    "deferred",
+    "dc",
+    "tree",
+    "childless",
+    "none",
+    "wp",
+    "wc",
+    "free",
+];
+
+/// A statement both engines accept.
+async fn run_both(p: &Pair, sql: &str) {
+    p.f.execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("fsqlite {sql}: {e}"));
+    p.r.execute_batch(sql)
+        .unwrap_or_else(|e| panic!("stock {sql}: {e}"));
+}
+
+/// Every table, the change counters, and what the foreign keys refer to.
+async fn assert_foreign_key_state_agrees(p: &Pair, context: &str) {
+    let mut probes: Vec<String> = FOREIGN_KEY_TABLES
+        .iter()
+        .map(|table| format!("SELECT * FROM {table} ORDER BY 1, 2"))
+        .collect();
+    probes.push("SELECT changes(), total_changes()".to_owned());
+    probes.push("PRAGMA foreign_key_check".to_owned());
+    probes.push("PRAGMA integrity_check".to_owned());
+    let probes: Vec<&str> = probes.iter().map(String::as_str).collect();
+    assert_probes_agree(p, &probes, context).await;
+}
+
+/// bd-w4pr1.38.25: stock truncates the parent or child of a foreign key while
+/// enforcement is off, and takes the row path for either while it is on.
+#[test]
+fn foreign_keys_keep_the_row_path_only_while_they_are_enforced() {
+    asupersync::test_utils::run_test(|| async {
+        for enforced in [false, true] {
+            let p = pair(FOREIGN_KEYS).await;
+            run_both(&p, &format!("PRAGMA foreign_keys = {enforced}")).await;
+            for table in FOREIGN_KEY_TABLES {
+                assert_eq!(
+                    uses_clear(&p.f, &format!("DELETE FROM {table}")).await,
+                    !enforced || *table == "free",
+                    "{table}, foreign keys enforced: {enforced}"
+                );
+            }
+            for table in FOREIGN_KEY_TABLES {
+                let sql = format!("DELETE FROM {table}");
+                // Rolled back first, then for good.
+                for script in [
+                    &["BEGIN", sql.as_str(), "ROLLBACK"][..],
+                    &["BEGIN", sql.as_str(), "COMMIT"][..],
+                ] {
+                    for sql in script {
+                        let ours = p.f.execute(sql).await.is_ok();
+                        let stock = p.r.execute_batch(sql).is_ok();
+                        assert_eq!(ours, stock, "{sql} in {script:?}, enforced: {enforced}");
+                    }
+                    if p.f.in_transaction() {
+                        run_both(&p, "ROLLBACK").await;
+                    }
+                    let context = format!("{script:?}, enforced: {enforced}");
+                    assert_foreign_key_state_agrees(&p, &context).await;
+                }
+            }
+        }
+    });
+}
+
+/// A statement prepared under one setting obeys the other after the switch: it
+/// must not empty a parent whose rows are still referred to.
+#[test]
+fn a_prepared_delete_follows_the_foreign_key_setting() {
+    asupersync::test_utils::run_test(|| async {
+        for (table, refused) in [("p", true), ("cascaded", false), ("wp", true)] {
+            let sql = format!("DELETE FROM {table}");
+            let p = pair(FOREIGN_KEYS).await;
+            run_both(&p, "PRAGMA foreign_keys = OFF").await;
+            let ours = p.f.prepare(&sql).await.unwrap();
+            let mut stock = p.r.prepare(&sql).unwrap();
+            // Run it once with enforcement off, so its program is cached.
+            run_both(&p, "BEGIN").await;
+            assert_eq!(
+                p.f.execute_prepared(&ours).await.unwrap(),
+                stock.execute([]).unwrap(),
+                "{sql} with enforcement off"
+            );
+            run_both(&p, "ROLLBACK").await;
+            run_both(&p, "PRAGMA foreign_keys = ON").await;
+            let ours_ran = p.f.execute_prepared(&ours).await;
+            let stock_ran = stock.execute([]);
+            assert_eq!(ours_ran.is_err(), refused, "{sql}: {ours_ran:?}");
+            assert_eq!(stock_ran.is_err(), refused, "{sql}: {stock_ran:?}");
+            assert_foreign_key_state_agrees(&p, &format!("{sql} once enforced")).await;
+            // And back: the parent goes, its children stay.
+            run_both(&p, "PRAGMA foreign_keys = OFF").await;
+            run_both(&p, &sql).await;
+            assert_foreign_key_state_agrees(&p, &format!("{sql} no longer enforced")).await;
+        }
     });
 }
 
