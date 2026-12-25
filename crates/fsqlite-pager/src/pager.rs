@@ -30330,6 +30330,13 @@ where
             .await?
                 == 0
         {
+            if shared_db_file_read(&db_file, cx)
+                .await?
+                .live_writer_owns_rollback_journal(cx)?
+            {
+                // The first writer is at work. A journal there is its own.
+                return Err(FrankenError::Busy);
+            }
             // GH#543: an existing, zero-length main file represents an empty
             // database. Do not let any recovery sidecar establish its state:
             // the existing-only bootstrap below must remain sidecar-free.
@@ -30442,8 +30449,9 @@ where
                     Box::pin(async move {
                     let journal_exists = vfs.access(cx, journal_path, AccessFlags::EXISTS)?;
                     let file_size = db_file.file_size(cx)?;
-                    // Beside an empty database every journal is a stray one,
-                    // for the recovery to remove.
+                    // Beside an empty database a journal is a stray one, for the
+                    // recovery to remove, or that of the first writer, who is
+                    // at work and keeps the recovery from EXCLUSIVE.
                     if journal_exists
                         && ((file_size == 0 && !*recovered)
                             || Self::rollback_journal_needs_recovery(
@@ -30537,8 +30545,11 @@ where
                 None,
             )
         } else if file_size == 0 {
-            // A first writer on an existing empty main file must initialize
-            // page 1 under EXCLUSIVE, never over a peer's completed bootstrap.
+            // Nothing has kept a peer from creating the database since the look
+            // at the size. Page 1 is written under RESERVED, and never over
+            // what a peer has written or is about to (bd-fpage). RESERVED keeps
+            // every writer out; whoever is only reading finds the database as
+            // empty as before, and need not be waited for.
             let existing_bootstrap = disposition == ReadWriteOpenDisposition::ExistingOnly;
             let reserved_bootstrap = disposition == ReadWriteOpenDisposition::ReservedEmpty;
             // bd-dd24l (GH#376): `pre_open_lock_sidecars` is snapshotted ABOVE,
@@ -30547,14 +30558,11 @@ where
             // and made the AllowExpected reserved validation reject the target,
             // breaking Windows `VACUUM INTO`. The reserved bootstrap still runs
             // the cooperative lock below; only the witness capture moved earlier.
-            let mut bootstrap_lock = (reserved_bootstrap || existing_bootstrap).then(|| {
-                BeginExternalLockState::new(&group_commit_queue, Arc::clone(&db_file), cx)
-            });
-            if let Some(lock) = bootstrap_lock.as_mut() {
-                lock.arm_lock_level(LockLevel::None);
-                shared_db_lock(&db_file, cx, LockLevel::Exclusive).await?;
-                lock.mark_lock_level_acquired();
-            }
+            let mut bootstrap_lock =
+                BeginExternalLockState::new(&group_commit_queue, Arc::clone(&db_file), cx);
+            bootstrap_lock.arm_lock_level(LockLevel::None);
+            shared_db_lock(&db_file, cx, LockLevel::Reserved).await?;
+            bootstrap_lock.mark_lock_level_acquired();
 
             let bootstrap_result = async {
                 let mut file = shared_db_file_write(&db_file, cx).await?;
@@ -30574,13 +30582,17 @@ where
                         )?;
                     }
                     Self::ensure_reserved_recovery_artifacts_absent(cx, &*vfs, &db_path)?;
-                }
-                if existing_bootstrap {
+                } else {
                     if file.file_size(cx)? != 0 {
                         // The peer initialized this database after our probe.
                         // Retry normal open instead of replacing its page 1.
                         return Err(FrankenError::Busy);
                     }
+                    // Nor has one died there: played back, its journal would
+                    // make the file empty again.
+                    Self::verify_readonly_rollback_journal_state(cx, &*vfs, &journal_path).await?;
+                }
+                if existing_bootstrap {
                     if expected_identity.is_some() && file.file_identity()? != expected_identity {
                         return Err(FrankenError::CannotOpen {
                             path: db_path.clone(),
@@ -30629,17 +30641,13 @@ where
             }
             .await;
 
-            let unlock_result = if let Some(lock) = bootstrap_lock.as_mut() {
-                lock.restore().await
-            } else {
-                Ok(())
-            };
+            let unlock_result = bootstrap_lock.restore().await;
             let (header, initialized_size) = match (bootstrap_result, unlock_result) {
                 (Ok(value), Ok(())) => value,
                 (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
                 (Err(bootstrap_error), Err(unlock_error)) => {
                     return Err(FrankenError::internal(format!(
-                        "reserved database bootstrap failed and could not release the main-file lock: bootstrap={bootstrap_error}; unlock={unlock_error}"
+                        "database bootstrap failed and could not release the main-file lock: bootstrap={bootstrap_error}; unlock={unlock_error}"
                     )));
                 }
             };
@@ -53560,7 +53568,8 @@ mod tests {
         }
 
         fn lock(&mut self, cx: &Cx, level: LockLevel) -> Result<()> {
-            if self.observe_lock_state && level == LockLevel::Reserved {
+            // Also on the way to EXCLUSIVE, which leads over RESERVED.
+            if self.observe_lock_state && level >= LockLevel::Reserved {
                 let hook = self.before_reserved_acquisition.lock().unwrap().take();
                 if let Some(hook) = hook {
                     hook()?;
@@ -60467,6 +60476,196 @@ mod tests {
                 .query_row("PRAGMA integrity_check", [], |row| row.get(0))
                 .unwrap();
             assert_eq!((tables, integrity.as_str()), (0, "ok"));
+        });
+    }
+
+    /// bd-fpage: a peer may create the database after this pager has seen an
+    /// empty file, or die while it does. Neither the peer's pages nor the
+    /// journal it owes them to is passed over for a page 1 of our own.
+    #[test]
+    fn a_new_database_is_not_written_over_that_of_a_peer() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let path = PathBuf::from("/created-twice.db");
+            let journal_path = SimplePager::<ObservedLockVfs>::journal_path(&path);
+            let read = async |vfs: &ObservedLockVfs| {
+                let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+                let (file, _) = vfs.open(&cx, Some(&path), flags).unwrap();
+                let mut bytes = vec![0; usize::try_from(file.file_size(&cx).unwrap()).unwrap()];
+                file.read_fully(&cx, &mut bytes, 0).await.unwrap();
+                bytes
+            };
+            let of_a_peer = {
+                let vfs = ObservedLockVfs::new();
+                drop(pager_of_two_pages(&vfs, &path).await);
+                read(&vfs).await
+            };
+            assert_eq!(of_a_peer.len(), 2 * PageSize::DEFAULT.as_usize());
+            let journal = JournalHeader {
+                page_count: -1,
+                nonce: 0x4449_4544,
+                initial_db_size: 0,
+                sector_size: 512,
+                page_size: PageSize::DEFAULT.get(),
+            }
+            .encode_padded();
+
+            for died in [false, true] {
+                let vfs = ObservedLockVfs::new();
+                let (kind, left_at, left) = if died {
+                    (VfsOpenFlags::MAIN_JOURNAL, &journal_path, &journal)
+                } else {
+                    (VfsOpenFlags::MAIN_DB, &path, &of_a_peer)
+                };
+                let (again, left_at, left) = (vfs.clone(), left_at.clone(), left.clone());
+                *vfs.before_reserved_acquisition.lock().unwrap() = Some(Box::new(move || {
+                    let cx = Cx::new();
+                    let flags = VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | kind;
+                    let (file, _) = again.open(&cx, Some(&left_at), flags)?;
+                    // A file in memory is written at once.
+                    let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    let mut write = std::pin::pin!(file.write(&cx, &left, 0));
+                    assert!(write.as_mut().poll(&mut task_cx).is_ready());
+                    Ok(())
+                }));
+
+                let refused = vfs.open_file_backed_pager(&path).await.map(drop);
+                assert!(vfs.before_reserved_acquisition.lock().unwrap().is_none());
+                assert_eq!(*vfs.observed_lock_level.lock().unwrap(), LockLevel::None);
+                if died {
+                    assert!(
+                        matches!(refused, Err(FrankenError::BusyRecovery)),
+                        "{refused:?}"
+                    );
+                    assert!(read(&vfs).await.is_empty());
+                } else {
+                    assert!(matches!(refused, Err(FrankenError::Busy)), "{refused:?}");
+                }
+
+                drop(vfs.open_file_backed_pager(&path).await.unwrap());
+                assert!(!vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+                let opened = read(&vfs).await;
+                if died {
+                    assert_eq!(opened.len(), PageSize::DEFAULT.as_usize());
+                } else {
+                    assert!(opened == of_a_peer, "the peer's database is changed");
+                }
+            }
+        });
+    }
+
+    /// bd-fpage: the first writer of a database holds RESERVED before there is
+    /// anything in the file, and need not have a journal there. The database is
+    /// that writer's to create.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn a_new_database_is_left_to_its_first_writer() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            for (journal_mode, may_create) in [
+                ("memory", true),
+                ("memory", false),
+                ("delete", true),
+                ("delete", false),
+            ] {
+                let case = format!("{journal_mode}, {may_create}");
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("first-writer.db");
+                let journal_path = SimplePager::<UnixVfs>::journal_path(&path);
+                let open = async || {
+                    if may_create {
+                        SimplePager::open(UnixVfs::new(), &path, PageSize::DEFAULT).await
+                    } else {
+                        SimplePager::open_existing_with_cx_and_page_buffer_max(
+                            &cx,
+                            UnixVfs::new(),
+                            &path,
+                            PageSize::DEFAULT,
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                    .map(drop)
+                };
+                let stock = rusqlite::Connection::open(&path).unwrap();
+                stock
+                    .execute_batch(&format!(
+                        "PRAGMA journal_mode = {journal_mode};
+                         BEGIN IMMEDIATE;
+                         CREATE TABLE t(a);
+                         INSERT INTO t VALUES (7);",
+                    ))
+                    .unwrap();
+                assert_eq!(journal_path.exists(), journal_mode == "delete", "{case}");
+
+                let refused = open().await;
+                assert!(
+                    matches!(refused, Err(FrankenError::Busy)),
+                    "{case}: {refused:?}"
+                );
+                assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "{case}");
+
+                stock.execute_batch("COMMIT;").unwrap();
+                open()
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                let row: i64 = stock
+                    .query_row("SELECT a FROM t", [], |row| row.get(0))
+                    .unwrap();
+                let integrity: String = stock
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!((row, integrity.as_str()), (7, "ok"), "{case}");
+            }
+        });
+    }
+
+    /// bd-fpage: who only reads the empty file keeps nobody from opening it.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn a_new_database_is_created_beside_a_reader() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("read-while-empty.db");
+            let tables_seen_by = |stock: &rusqlite::Connection| -> i64 {
+                stock
+                    .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+                    .unwrap()
+            };
+            let stock = rusqlite::Connection::open(&path).unwrap();
+            stock.execute_batch("BEGIN").unwrap();
+            assert_eq!(tables_seen_by(&stock), 0);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+            // It does hold its SHARED: EXCLUSIVE is not to be had. The handle
+            // stays open, since closing it would drop SQLite's locks as well.
+            let no_wait = cx
+                .clone()
+                .with_busy_wait_budget(BusyWaitBudget::new(Duration::ZERO));
+            let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+            let (mut witness, _) = UnixVfs::new().open(&cx, Some(&path), flags).unwrap();
+            assert!(matches!(
+                witness.lock(&no_wait, LockLevel::Exclusive),
+                Err(FrankenError::Busy)
+            ));
+            witness.unlock(&cx, LockLevel::None).unwrap();
+
+            let pager = SimplePager::open(UnixVfs::new(), &path, PageSize::DEFAULT)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                u64::from(PageSize::DEFAULT.get())
+            );
+            assert_eq!(tables_seen_by(&stock), 0);
+            stock.execute_batch("COMMIT").unwrap();
+            assert_eq!(tables_seen_by(&stock), 0);
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            drop(pager);
         });
     }
 
