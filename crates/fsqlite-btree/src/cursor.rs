@@ -6450,13 +6450,14 @@ impl<P: PageReader> BtCursor<P> {
             };
 
             // NOTE (bd-kwei8): this fast path deliberately rebuilds the stack
-            // as JUST the landing leaf — no root-to-leaf path. That is fine
-            // for reads, but every structural mutation entry point must
-            // rebuild a full path first, because the balance machinery
-            // interprets `stack.len() == 1` as "the leaf IS the root"
-            // (`balance_for_delete` skips rebalancing; `balance_for_insert`
-            // pushes the true root down). See the rootless-stack guards in
-            // `delete` and `table_insert`.
+            // as JUST the landing leaf — no root-to-leaf path. That is enough
+            // for a point read and for steps on the leaf. A step off its end
+            // rebuilds the path (`restore_path_to_leaf_cell`), and every
+            // structural mutation entry point must rebuild it first, because
+            // the balance machinery interprets `stack.len() == 1` as "the leaf
+            // IS the root" (`balance_for_delete` skips rebalancing;
+            // `balance_for_insert` pushes the true root down). See the
+            // rootless-stack guards in `delete` and `table_insert`.
             let reuse_current = self
                 .stack
                 .last()
@@ -6641,11 +6642,41 @@ impl<P: PageReader> BtCursor<P> {
         Ok(seek_result)
     }
 
+    /// Whether the stack is a table leaf alone, without the pages between the
+    /// root and it. A seek the seek cache answers leaves it so
+    /// ([`Self::try_table_seek_cache`], [`Self::try_table_seek_within_leaf`]).
+    /// Reads and steps on the leaf need no more; a step off its end does.
+    fn stands_on_a_leaf_without_its_path(&self) -> bool {
+        self.is_table && self.stack.len() == 1 && self.stack[0].page_no != self.root_page
+    }
+
+    /// Descend from the root to the row in cell `cell_idx` of the leaf the
+    /// cursor stands on, for a step off the end of a leaf without its path.
+    ///
+    /// The cursor lands on that row, or, if this transaction has removed it
+    /// since the leaf was read, where [`Self::table_seek_for_insert`] lands for
+    /// a missing rowid. The seek cache is cleared, since it would answer with
+    /// the leaf alone again.
+    async fn restore_path_to_leaf_cell(&mut self, cx: &Cx, cell_idx: u16) -> Result<SeekResult> {
+        let leaf = self
+            .stack
+            .last()
+            .ok_or_else(|| FrankenError::internal("cursor stack empty"))?;
+        let rowid = Self::table_leaf_rowid_at(leaf, cell_idx)?;
+        self.clear_seek_cache();
+        self.table_seek_for_insert(cx, rowid).await
+    }
+
     async fn advance_to_next_table_leaf(&mut self, cx: &Cx) -> Result<bool> {
         let Some(top) = self.stack.last().cloned() else {
             return Ok(false);
         };
         if !top.header.page_type.is_leaf() || top.header.cell_count == 0 {
+            return Ok(false);
+        }
+        // Stepping off a leaf without its path descends from the root to find
+        // the next one. The caller's seek does that for the rowid it wants.
+        if self.stands_on_a_leaf_without_its_path() {
             return Ok(false);
         }
 
@@ -8175,6 +8206,21 @@ impl<P: PageReader> BtCursor<P> {
             // back into `advance_next_impl` when `move_to_leftmost_leaf`
             // returned `false`, which lacked a forward-progress invariant
             // and could re-enter the empty-stack re-seek from `root_page`.
+            if self.stands_on_a_leaf_without_its_path() {
+                let last_cell = cell_count.saturating_sub(1);
+                let landing = self.restore_path_to_leaf_cell(cx, last_cell).await?;
+                if !landing.is_found() && !self.at_eof {
+                    // The row is gone; the cursor stands on the one after it.
+                    return Ok(true);
+                }
+                self.at_eof = false;
+                if let Some(leaf) = self.stack.last_mut()
+                    && leaf.cell_idx + 1 < leaf.header.cell_count
+                {
+                    leaf.cell_idx += 1;
+                    return Ok(true);
+                }
+            }
             self.stack.pop();
             for _ in 0..max_iterations {
                 observe_cursor_cancellation(cx)?;
@@ -8825,6 +8871,21 @@ impl<P: PageReader> BtCursor<P> {
             // is an iterative recovery — the previous implementation
             // recursed back into `advance_prev` when `move_to_rightmost_leaf`
             // returned `false`, which lacked a forward-progress invariant.
+            if self.stands_on_a_leaf_without_its_path() {
+                self.restore_path_to_leaf_cell(cx, 0).await?;
+                if self.at_eof {
+                    // The row is gone and nothing on its leaf follows it; the
+                    // cursor stands on the one before it.
+                    self.at_eof = false;
+                    return Ok(true);
+                }
+                if let Some(leaf) = self.stack.last_mut()
+                    && leaf.cell_idx > 0
+                {
+                    leaf.cell_idx -= 1;
+                    return Ok(true);
+                }
+            }
             self.stack.pop();
             for _ in 0..max_iterations {
                 observe_cursor_cancellation(cx)?;
@@ -14949,7 +15010,8 @@ impl<P: PageWriter> BtCursor<P> {
     /// cursor's declared root page.
     ///
     /// Table seek-cache hits deliberately retain only the landing leaf for
-    /// read performance. Such a stack is safe for reads but not for balancing:
+    /// read performance. Such a stack serves point reads and steps on the leaf
+    /// (a step off its end rebuilds the path) but not balancing:
     /// `stack.len() == 1` is reserved for a tree whose root is itself a leaf.
     /// Re-seek from the root while mutation is still reversible, then let the
     /// insert/delete caller validate whether the target was expected to exist.
@@ -22604,6 +22666,105 @@ mod tests {
                     read_pages.iter().all(|page_no| *page_no != pn(2)),
                     "four-page hot set should satisfy target {target} without revisiting the root: {read_pages:?}"
                 );
+            }
+        });
+    }
+
+    /// A seek the seek cache answers leaves the cursor on a leaf without the
+    /// pages above it. A walk from there, either way, still reaches every row
+    /// beyond the leaf, and turns round at the ends of the table.
+    #[test]
+    fn test_a_walk_from_a_cached_seek_leaves_its_leaf_at_both_ends() {
+        const LEAVES: usize = 5;
+        run_async(async {
+            let rows: Vec<i64> = (0..LEAVES)
+                .map(seek_cache_leaf_first)
+                .flat_map(|first| [first, first + 5, first + 10])
+                .collect();
+            let cx = Cx::new();
+            for synchronous in [false, true] {
+                let store = SeekProbeStore::new(seek_cache_slots_tree(LEAVES));
+                store
+                    .resident
+                    .borrow_mut()
+                    .extend((0..LEAVES).map(|leaf| seek_cache_leaf_page(leaf).get()));
+                let mut cursor = BtCursor::new(store, pn(2), USABLE, true);
+                let mut from_a_lone_leaf = 0;
+                for target in 5..=100_i64 {
+                    let mut seen = [Vec::new(), Vec::new()];
+                    for (forward, seen) in [true, false].into_iter().zip(&mut seen) {
+                        cursor.table_move_to(&cx, target).await.unwrap();
+                        if synchronous {
+                            cursor.try_table_seek_within_leaf(&cx, target).unwrap();
+                        } else {
+                            cursor.table_move_to(&cx, target).await.unwrap();
+                        }
+                        from_a_lone_leaf += usize::from(cursor.stands_on_a_leaf_without_its_path());
+                        if forward {
+                            seen.push(cursor.rowid(&cx).await.unwrap());
+                            while cursor.next(&cx).await.unwrap() {
+                                seen.push(cursor.rowid(&cx).await.unwrap());
+                            }
+                            assert!(cursor.prev(&cx).await.unwrap());
+                            assert_eq!(cursor.rowid(&cx).await.unwrap(), rows[rows.len() - 1]);
+                        } else {
+                            while cursor.prev(&cx).await.unwrap() {
+                                seen.push(cursor.rowid(&cx).await.unwrap());
+                            }
+                            assert!(cursor.next(&cx).await.unwrap());
+                            assert_eq!(cursor.rowid(&cx).await.unwrap(), rows[0]);
+                        }
+                    }
+                    let below = rows.partition_point(|&rowid| rowid < target);
+                    assert_eq!(seen[0], rows[below..], "forward from {target}");
+                    seen[1].reverse();
+                    assert_eq!(seen[1], rows[..below], "backward from {target}");
+                }
+                assert_eq!(
+                    from_a_lone_leaf,
+                    2 * LEAVES * 11,
+                    "every target within a leaf's rows is a cached seek's (synchronous: {synchronous})"
+                );
+            }
+        });
+    }
+
+    /// The path to a leaf that stands alone is found by the row at the leaf's
+    /// end. When this transaction has removed that row since, the walk goes on
+    /// beside the place it had.
+    #[test]
+    fn test_a_walk_leaves_a_lone_leaf_whose_end_row_is_gone() {
+        type Rows<'a> = &'a [(i64, &'a [u8])];
+        run_async(async {
+            // Leaf page 4 held 30, 35, 40 between a leaf that ends at 20 and
+            // one that starts at 50: its rows now, the row the cursor stands
+            // on, whether it steps forward, and the row it must reach.
+            let cases: [(Rows<'_>, i64, bool, i64); 4] = [
+                (&[(30, b"a"), (35, b"b")], 40, true, 50),
+                (&[(30, b"a"), (35, b"b"), (45, b"d")], 40, true, 45),
+                (&[(35, b"b"), (40, b"c")], 30, false, 20),
+                (&[(25, b"z")], 30, false, 25),
+            ];
+            let cx = Cx::new();
+            for (rows_now, standing_on, forward, reached) in cases {
+                let mut store = seek_cache_slots_tree(3);
+                store
+                    .pages
+                    .insert(2, build_interior_table(&[(pn(3), 20), (pn(4), 45)], pn(5)));
+                let mut cursor = BtCursor::new(store, pn(2), USABLE, true);
+                for _ in 0..2 {
+                    let landing = cursor.table_move_to(&cx, standing_on).await.unwrap();
+                    assert!(landing.is_found());
+                }
+                assert!(cursor.stands_on_a_leaf_without_its_path());
+                cursor.pager.pages.insert(4, build_leaf_table(rows_now));
+                let stepped = if forward {
+                    cursor.next(&cx).await.unwrap()
+                } else {
+                    cursor.prev(&cx).await.unwrap()
+                };
+                assert!(stepped, "from {standing_on}");
+                assert_eq!(cursor.rowid(&cx).await.unwrap(), reached);
             }
         });
     }
