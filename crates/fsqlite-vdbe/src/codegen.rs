@@ -14778,6 +14778,27 @@ struct GroupedInnerJoinCountSumPlan<'a> {
     join_lookup: SingleJoinLookupPlan<'a>,
 }
 
+/// Whether [`codegen_select`] has a program for `stmt` as a join of two tables
+/// grouped by one column (`SELECT c.name, count(*), sum(o.amount) FROM c JOIN
+/// o ON o.c_id = c.id GROUP BY c.name`).
+///
+/// The connection routes by this answer and has no second route once it
+/// compiles. Ask with the schema the statement is compiled with and inside the
+/// connection's function context.
+#[must_use]
+pub fn grouped_join_count_sum_is_compiled(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
+    let SelectCore::Select {
+        from: Some(from), ..
+    } = &stmt.body.select
+    else {
+        return false;
+    };
+    matches!(
+        grouped_inner_join_count_sum_plan(stmt, from, schema),
+        Ok(Some(_))
+    )
+}
+
 fn grouped_inner_join_count_sum_plan<'a>(
     stmt: &'a SelectStatement,
     from: &'a FromClause,
@@ -14968,7 +14989,6 @@ fn grouped_inner_join_count_sum_plan<'a>(
     // This lane's index loop matches only keys equal to the raw probe, on a
     // one-key lookup that consumes the whole ON clause.
     if join_lookup.numeric_text_walk
-        || join_lookup.prefix_probe
         || !join_lookup.extra_keys.is_empty()
         || !join_lookup.on_residual.is_empty()
     {
@@ -15092,13 +15112,16 @@ fn codegen_grouped_inner_join_count_sum_select(
             )?;
             b.resolve_label(no_match);
         }
-        SingleJoinLookupTarget::Index(_index) => {
+        SingleJoinLookupTarget::Index(index) => {
             let idx_cursor =
                 index_cursor.expect("grouped index lookup join must open index cursor");
-            let probe_base = b.alloc_regs(2);
+            // The key, and a rowid floor when the index has no further key
+            // term: compared with a second key term, the floor would skip the
+            // entries where that term is NULL.
+            let probe_fields = if plan.join_lookup.prefix_probe { 1 } else { 2 };
+            let probe_base = b.alloc_regs(probe_fields);
             let probe_reg = probe_base;
-            let min_rowid_reg = probe_base + 1;
-            let comparison_p4 = direct_lookup_index_comparison_p4(_index);
+            let comparison_p4 = direct_lookup_index_comparison_p4(index);
             emit_join_probe_source(
                 b,
                 left_cursor,
@@ -15122,12 +15145,14 @@ fn codegen_grouped_inner_join_count_sum_select(
             let no_match = b.emit_label();
             let duplicate_run_done = b.emit_label();
             b.emit_jump_to_label(Opcode::IsNull, probe_reg, 0, no_match, P4::None, 0);
-            b.emit_op(Opcode::Int64, 0, min_rowid_reg, 0, P4::Int64(i64::MIN), 0);
+            if probe_fields == 2 {
+                b.emit_op(Opcode::Int64, 0, probe_base + 1, 0, P4::Int64(i64::MIN), 0);
+            }
             let probe_record_reg = b.alloc_reg();
             b.emit_op(
                 Opcode::MakeRecord,
                 probe_base,
-                2,
+                probe_fields,
                 probe_record_reg,
                 P4::None,
                 0,
@@ -15263,9 +15288,11 @@ fn codegen_grouped_inner_join_count_sum_select(
     b.emit_op(Opcode::Null, 0, count_accum_reg, 0, P4::None, 0);
     b.emit_op(Opcode::Null, 0, sum_accum_reg, 0, P4::None, 0);
 
+    // A group shows its key as its first row spells it (1 and 1.0 are one
+    // group), as stock does (bd-36aed).
     b.resolve_label(first_row_label);
-    b.resolve_label(same_group_label);
     b.emit_op(Opcode::Copy, cur_key_reg, prev_key_reg, 0, P4::None, 0);
+    b.resolve_label(same_group_label);
     b.emit_op(
         Opcode::AggStep,
         0,

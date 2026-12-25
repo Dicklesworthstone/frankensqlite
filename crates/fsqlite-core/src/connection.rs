@@ -292,8 +292,8 @@ use fsqlite_vdbe::codegen::{
     SelectPlannerDirective, Stat1RowEstimates, TableSchema, bind_explicit_index, codegen_delete,
     codegen_insert,
     codegen_select, codegen_update, emit_backfill_column_read, emit_backfill_key_expr,
-    emit_scan_filter, join_select_builds_its_index, join_select_is_lookup_chain,
-    join_select_seeks_outer_table,
+    emit_scan_filter, grouped_join_count_sum_is_compiled, join_select_builds_its_index,
+    join_select_is_lookup_chain, join_select_seeks_outer_table,
     join_select_uses_lookup, join_select_walks_in_order, parse_autoindex_ordinal,
     without_rowid_index_appended_pk, without_rowid_index_appended_pk_slots,
     without_rowid_pk_indices,
@@ -72022,242 +72022,46 @@ impl Connection {
         }
     }
 
+    /// Whether the compiler has a program for this join of two tables grouped
+    /// by one column. No other route takes over when a statement sent to the
+    /// compiler is declined there, so this asks the compiler, with the schema
+    /// it will be given, instead of keeping a copy of its rule: a copy sent
+    /// lookups through a DESC index, a TEMP table's index or into a WITHOUT
+    /// ROWID table to a compile error.
     fn select_grouped_inner_join_count_sum_is_vdbe_eligible(
         &self,
         select: &SelectStatement,
     ) -> bool {
-        use fsqlite_ast::{FunctionArgs, JoinConstraint, JoinKind, TableOrSubquery};
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum JoinSide {
-            Left,
-            Right,
-        }
-
         let SelectCore::Select {
             columns,
             from: Some(from),
-            where_clause,
             group_by,
-            having,
-            distinct,
             ..
         } = &select.body.select
         else {
             return false;
         };
-
+        // Every SELECT is asked; all but this rare shape leave here.
         if from.joins.len() != 1
             || columns.len() != 3
             || group_by.len() != 1
-            || select.with.is_some()
-            || !select.body.compounds.is_empty()
-            || where_clause.is_some()
-            || having.is_some()
-            || !select.order_by.is_empty()
-            || select.limit.is_some()
-            || *distinct != Distinctness::All
-            || has_ordered_aggregate(select)
-            || has_window_functions(select)
-            || has_fallback_from_source(select)
-            || has_table_function_source(select)
-            || select_contains_match_operator(select)
-            || select_contains_rewritable_subquery(select)
-            || select_has_correlated_join_subquery(select)
             || self.select_join_reads_virtual_table(select)
         {
             return false;
         }
-
-        let TableOrSubquery::Table {
-            name: left_name,
-            alias: left_alias,
-            time_travel: None,
-            ..
-        } = &from.source
-        else {
-            return false;
-        };
-        let join = &from.joins[0];
-        if join.join_type.kind != JoinKind::Inner || join.join_type.natural {
-            return false;
+        let temp_roots = self.temp_storage_roots();
+        if temp_roots.is_empty() && self.shadowed_main_tables.borrow().is_empty() {
+            let schema = self.schema.borrow();
+            return self.with_codegen_function_context(|| {
+                grouped_join_count_sum_is_compiled(select, &schema)
+            });
         }
-        let TableOrSubquery::Table {
-            name: right_name,
-            alias: right_alias,
-            time_travel: None,
-            ..
-        } = &join.table
-        else {
-            return false;
-        };
-        let Some(JoinConstraint::On(on_expr)) = join.constraint.as_ref() else {
-            return false;
-        };
-        let Expr::BinaryOp {
-            left: on_left,
-            op: BinaryOp::Eq,
-            right: on_right,
-            ..
-        } = on_expr
-        else {
-            return false;
-        };
-        let (Expr::Column(on_left_col, _), Expr::Column(on_right_col, _)) =
-            (&**on_left, &**on_right)
-        else {
-            return false;
-        };
-        if on_left_col.table.is_none() || on_right_col.table.is_none() {
-            return false;
-        }
-
-        let ResultColumn::Expr {
-            expr: group_key_expr,
-            ..
-        } = &columns[0]
-        else {
-            return false;
-        };
-        let Expr::Column(group_key_col, _) = group_key_expr else {
-            return false;
-        };
-        let Expr::Column(group_by_col, _) = &group_by[0] else {
-            return false;
-        };
-        if group_key_col.table.is_none()
-            || group_by_col.table.is_none()
-            || !group_key_col
-                .column
-                .eq_ignore_ascii_case(&group_by_col.column)
-            || !group_key_col
-                .table
-                .as_deref()
-                .zip(group_by_col.table.as_deref())
-                .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
-        {
-            return false;
-        }
-
-        let ResultColumn::Expr {
-            expr: count_expr, ..
-        } = &columns[1]
-        else {
-            return false;
-        };
-        match count_expr {
-            Expr::FunctionCall {
-                name,
-                args: FunctionArgs::Star,
-                distinct: false,
-                filter: None,
-                over: None,
-                ..
-            } if name.eq_ignore_ascii_case("count") => {}
-            _ => return false,
-        }
-
-        let ResultColumn::Expr { expr: sum_expr, .. } = &columns[2] else {
-            return false;
-        };
-        let sum_arg_expr = match sum_expr {
-            Expr::FunctionCall {
-                name,
-                args: FunctionArgs::List(args),
-                distinct: false,
-                filter: None,
-                over: None,
-                ..
-            } if name.eq_ignore_ascii_case("sum") && args.len() == 1 => &args[0],
-            _ => return false,
-        };
-        let Expr::Column(sum_arg_col, _) = sum_arg_expr else {
-            return false;
-        };
-        if sum_arg_col.table.is_none() {
-            return false;
-        }
-
-        let schema = self.schema.borrow();
-        let left_table = schema
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(&left_name.name));
-        let right_table = schema
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(&right_name.name));
-        let (Some(left_table), Some(right_table)) = (left_table, right_table) else {
-            return false;
-        };
-
-        let resolve_qualified_column = |col_ref: &ColumnRef| -> Option<(JoinSide, &ColumnInfo)> {
-            let qualifier = col_ref.table.as_deref()?;
-            let (side, table) = if qualifier.eq_ignore_ascii_case(&left_name.name)
-                || left_alias
-                    .as_deref()
-                    .is_some_and(|alias| qualifier.eq_ignore_ascii_case(alias))
-            {
-                (JoinSide::Left, left_table)
-            } else if qualifier.eq_ignore_ascii_case(&right_name.name)
-                || right_alias
-                    .as_deref()
-                    .is_some_and(|alias| qualifier.eq_ignore_ascii_case(alias))
-            {
-                (JoinSide::Right, right_table)
-            } else {
-                return None;
-            };
-            table
-                .columns
-                .iter()
-                .find(|column| column.name.eq_ignore_ascii_case(&col_ref.column))
-                .map(|column| (side, column))
-        };
-
-        let group_key_col_info = resolve_qualified_column(group_key_col).map(|(_, column)| column);
-        if !group_key_col_info.is_some_and(|column| {
-            column
-                .collation
-                .as_deref()
-                .is_none_or(|collation| collation.eq_ignore_ascii_case("BINARY"))
-        }) {
-            return false;
-        }
-
-        let join_key_is_supported = |column: &ColumnInfo| {
-            column
-                .collation
-                .as_deref()
-                .is_none_or(|collation| collation.eq_ignore_ascii_case("BINARY"))
-                && (column.is_ipk || matches!(column.affinity, 'D' | 'd' | 'C' | 'c'))
-        };
-
-        let Some((on_left_side, on_left_info)) = resolve_qualified_column(on_left_col) else {
-            return false;
-        };
-        let Some((on_right_side, on_right_info)) = resolve_qualified_column(on_right_col) else {
-            return false;
-        };
-        if on_left_side == on_right_side
-            || !join_key_is_supported(on_left_info)
-            || !join_key_is_supported(on_right_info)
-        {
-            return false;
-        }
-
-        let right_lookup_supported = match (on_left_side, on_right_side) {
-            (JoinSide::Left, JoinSide::Right) => {
-                on_right_info.is_ipk || right_table.index_for_column(&on_right_col.column).is_some()
-            }
-            (JoinSide::Right, JoinSide::Left) => {
-                on_left_info.is_ipk || right_table.index_for_column(&on_left_col.column).is_some()
-            }
-            _ => false,
-        };
-        if !right_lookup_supported {
-            return false;
-        }
-
-        resolve_qualified_column(sum_arg_col).is_some()
+        // As `compile_table_select` prepares them.
+        let mut select = select.clone();
+        let mut schema = self.schema.borrow().clone();
+        self.apply_shadowed_main_substitution(&mut schema, &mut select);
+        Self::suppress_temp_indexes_for_codegen(&mut schema, &temp_roots);
+        self.with_codegen_function_context(|| grouped_join_count_sum_is_compiled(&select, &schema))
     }
 
     /// An implicit aggregate over INNER or LEFT joins of base tables

@@ -20,7 +20,7 @@ fn tag_f(v: &SqliteValue) -> String {
     match v {
         SqliteValue::Null => "NULL".to_owned(),
         SqliteValue::Integer(n) => n.to_string(),
-        SqliteValue::Float(f) => format!("{f}"),
+        SqliteValue::Float(f) => format!("{f:?}"),
         SqliteValue::Text(s) => format!("'{s}'"),
         SqliteValue::Blob(b) => format!("blob{b:?}"),
     }
@@ -30,7 +30,7 @@ fn tag_r(v: &rusqlite::types::Value) -> String {
     match v {
         rusqlite::types::Value::Null => "NULL".to_owned(),
         rusqlite::types::Value::Integer(n) => n.to_string(),
-        rusqlite::types::Value::Real(f) => format!("{f}"),
+        rusqlite::types::Value::Real(f) => format!("{f:?}"),
         rusqlite::types::Value::Text(s) => format!("'{s}'"),
         rusqlite::types::Value::Blob(b) => format!("blob{b:?}"),
     }
@@ -421,4 +421,174 @@ fn join_driven_by_a_desc_column_index_returns_rows_like_sqlite() {
             }
         });
     }
+}
+
+/// A join grouped by one column that selects the column, `count(*)` and a sum
+/// has a program of its own. On a file it was chosen by a copy of the
+/// compiler's rule that asked only for an index led by the join column, and
+/// the statement failed with "JOIN shape not yet supported in VDBE codegen"
+/// when that index had a second column (`ord(cust_id, day)`) or a DESC one, or
+/// belonged to a TEMP or a WITHOUT ROWID table. It also printed a group's key
+/// as the last row spelled it: 2 for a group that begins with 2.0.
+#[test]
+fn a_join_grouped_by_a_column_answers_through_any_index_like_sqlite() {
+    const TABLES: &[(&str, &[&str])] = &[
+        (
+            "rowid tables",
+            &[
+                "CREATE TABLE cust(id INTEGER PRIMARY KEY, code TEXT, name TEXT, k)",
+                "CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, code TEXT, day INTEGER, amount)",
+            ],
+        ),
+        (
+            "TEMP tables",
+            &[
+                "CREATE TEMP TABLE cust(id INTEGER PRIMARY KEY, code TEXT, name TEXT, k)",
+                "CREATE TEMP TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, code TEXT, day INTEGER, amount)",
+            ],
+        ),
+        (
+            "a TEMP table beside another",
+            &[
+                "CREATE TABLE cust(id INTEGER PRIMARY KEY, code TEXT, name TEXT, k)",
+                "CREATE TEMP TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, code TEXT, day INTEGER, amount)",
+            ],
+        ),
+        (
+            "orders WITHOUT ROWID",
+            &[
+                "CREATE TABLE cust(id INTEGER PRIMARY KEY, code TEXT, name TEXT, k)",
+                "CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, code TEXT, day INTEGER, amount) WITHOUT ROWID",
+            ],
+        ),
+        (
+            "customers WITHOUT ROWID",
+            &[
+                "CREATE TABLE cust(id INTEGER PRIMARY KEY, code TEXT, name TEXT, k) WITHOUT ROWID",
+                "CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, code TEXT, day INTEGER, amount)",
+            ],
+        ),
+        (
+            "NOCASE and typeless columns",
+            &[
+                "CREATE TABLE cust(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE, name TEXT COLLATE NOCASE, k)",
+                "CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id, code, day INTEGER, amount)",
+            ],
+        ),
+    ];
+    const INDEXES: &[&[&str]] = &[
+        &[],
+        &[
+            "CREATE INDEX ord_c ON ord(cust_id)",
+            "CREATE INDEX ord_t ON ord(code)",
+        ],
+        &[
+            "CREATE INDEX ord_c ON ord(cust_id, day)",
+            "CREATE INDEX ord_t ON ord(code, day)",
+        ],
+        &[
+            "CREATE UNIQUE INDEX ord_c ON ord(cust_id, id)",
+            "CREATE UNIQUE INDEX ord_t ON ord(code, id)",
+        ],
+        &[
+            "CREATE INDEX ord_c ON ord(cust_id DESC)",
+            "CREATE INDEX ord_t ON ord(code DESC, day)",
+        ],
+        &[
+            "CREATE INDEX ord_c ON ord(cust_id) WHERE day > 1",
+            "CREATE INDEX ord_t ON ord(code COLLATE NOCASE, day)",
+        ],
+    ];
+    // `cust` 2 spells 1 as 1.0 and 5 spells 2.0 as 2; `ord` meets the first
+    // spelling of each first. An order without a day sorts before the others
+    // of its customer in an index on (cust_id, day).
+    const ROWS: &[&str] = &[
+        "INSERT INTO cust VALUES (1, 'a', 'Ann', 1), (2, 'B', 'Bob', 1.0), (3, '3', NULL, 'x'), \
+         (4, 'd', 'Ann', 2.0), (5, 'e', 'Eve', 2), (6, NULL, 'Zed', NULL), (7, 'b', 'bob', x'78')",
+        "INSERT INTO ord VALUES (1, 1, 'a', 1, 10), (2, 1, 'A', NULL, 20.5), (3, 2, 'B', 1, 30), \
+         (4, '3', '3', 2, NULL), (5, 4, 'd', 2, -4), (6, 4, 'd', NULL, '7'), (7, 5, 'e', 3, 1), \
+         (8, 5, 'b', 3, 2), (9, NULL, NULL, 1, 100), (10, 99, 'q', 1, 100), (11, 6, 'a', NULL, 0.25), \
+         (12, 7, 'b', 9, 8), (13, 1, 'a', 1, 3), (14, 2, NULL, NULL, 5)",
+    ];
+    const GROUPED: &[&str] = &[
+        "SELECT c.name, count(*), sum(o.amount) FROM cust c JOIN ord o ON o.cust_id = c.id GROUP BY c.name",
+        "SELECT c.k, count(*), sum(o.amount) FROM cust c JOIN ord o ON c.id = o.cust_id GROUP BY c.k",
+        "SELECT o.day, count(*), sum(o.amount) FROM cust c JOIN ord o ON o.cust_id = c.id GROUP BY o.day",
+        "SELECT o.cust_id, count(*), sum(o.amount) FROM cust c JOIN ord o ON o.cust_id = c.id GROUP BY o.cust_id",
+        "SELECT ord.day, count(*), sum(cust.id) FROM ord JOIN cust ON cust.id = ord.cust_id GROUP BY ord.day",
+        "SELECT c.id, count(*), sum(o.amount) FROM cust c JOIN ord o ON o.code = c.code GROUP BY c.id",
+        "SELECT o.day, count(*), sum(o.id) FROM cust c JOIN ord o ON o.code = c.code GROUP BY o.day",
+        "SELECT c.name, count(*), sum(o.id) FROM cust c JOIN ord o ON o.cust_id = c.code GROUP BY c.name",
+        "SELECT a.day, count(*), sum(b.amount) FROM ord a JOIN ord b ON b.cust_id = a.day GROUP BY a.day",
+    ];
+    for file_backed in [false, true] {
+        asupersync::test_utils::run_test(|| async move {
+            for (tables, create) in TABLES {
+                for indexes in INDEXES {
+                    let dir = tempfile::tempdir().unwrap();
+                    let target = if file_backed {
+                        dir.path().join("grouped.db").to_string_lossy().into_owned()
+                    } else {
+                        ":memory:".to_owned()
+                    };
+                    let f = Connection::open(&target).await.unwrap();
+                    let r = rusqlite::Connection::open_in_memory().unwrap();
+                    for sql in create.iter().chain(*indexes).chain(ROWS) {
+                        f.execute(sql).await.unwrap();
+                        r.execute(sql, []).unwrap();
+                    }
+                    // Stock drives `GROUP BY c.k` from `ord` here, down its
+                    // index on cust_id DESC, and so meets the other spelling
+                    // of a key first; we drive from `cust`.
+                    let other_driver = *tables == "orders WITHOUT ROWID"
+                        && indexes.iter().any(|sql| sql.contains("cust_id DESC"));
+                    for sql in GROUPED {
+                        // No ORDER BY: stock may walk an index of the key.
+                        let sorted = |mut rows: Vec<Vec<String>>| {
+                            if other_driver && sql.ends_with("GROUP BY c.k") {
+                                for row in &mut rows {
+                                    row[0] = row[0].trim_end_matches(".0").to_owned();
+                                }
+                            }
+                            rows.sort();
+                            rows
+                        };
+                        let stock = sorted(rows_r(&r, sql));
+                        assert!(!stock.is_empty(), "fixture must give `{sql}` rows");
+                        let at = format!("{tables}, {indexes:?}, file {file_backed}: `{sql}`");
+                        assert_eq!(sorted(rows_f(&f, sql).await), stock, "{at}");
+                        assert_eq!(
+                            sorted(rows_prepared(&f, sql).await),
+                            stock,
+                            "prepared, {at}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    // An index of two columns serves the compiled join; strict mode refuses
+    // the row evaluator, which the second statement needs.
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("compiled.db")
+            .to_string_lossy()
+            .into_owned();
+        let f = Connection::open(&path).await.unwrap();
+        for sql in TABLES[0].1.iter().chain(INDEXES[2]).chain(ROWS) {
+            f.execute(sql).await.unwrap();
+        }
+        f.execute("PRAGMA fsqlite.parity_cert_strict = ON")
+            .await
+            .unwrap();
+        assert_eq!(rows_f(&f, GROUPED[0]).await.len(), 6);
+        let evaluated = GROUPED[0].replace("sum(", "min(");
+        assert!(
+            f.query(&evaluated).await.is_err(),
+            "`{evaluated}` tells the routes apart"
+        );
+    });
 }
