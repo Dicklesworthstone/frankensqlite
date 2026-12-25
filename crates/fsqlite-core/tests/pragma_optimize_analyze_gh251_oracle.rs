@@ -652,13 +652,40 @@ fn bd_yqkh0_optimize_only_indexless_does_not_create_stat1_under_default() {
     });
 }
 
-/// A query through a non-unique index marks the MAIN table it names for
-/// `PRAGMA optimize` when a TEMP table of the same name hides it (`main.t`),
-/// and the unqualified name reads the TEMP table, which marks nothing.
+/// A query, an UPDATE and a DELETE through a non-unique index mark the MAIN
+/// table they name for `PRAGMA optimize` when a TEMP table of the same name
+/// hides it (`main.t`), and the unqualified name means the TEMP table, which
+/// marks nothing.
 #[test]
 fn optimize_marks_the_main_table_a_temp_table_hides() {
+    const T: &str = "ANALYZE \"main\".\"t\"";
+    const U: &str = "ANALYZE \"main\".\"u\"";
+    /// Statements, each with the tables marked after it.
+    type Marking<'a> = (&'a str, &'a [&'a str]);
+    let by_query: (&[Marking<'_>], &[Marking<'_>]) = (
+        &[],
+        &[
+            ("SELECT b FROM t WHERE a = 1", &[]),
+            ("SELECT b FROM main.t WHERE a = 1", &[T]),
+        ],
+    );
+    let by_change: (&[Marking<'_>], &[Marking<'_>]) = (
+        &[
+            ("UPDATE t SET b = b WHERE a = 1", &[]),
+            ("DELETE FROM t WHERE a = 1000", &[]),
+            ("UPDATE u SET b = b WHERE b = 10", &[]),
+            ("UPDATE main.t SET b = b WHERE a = 1", &[T]),
+            ("DELETE FROM u AS x WHERE x.a = 1000", &[T, U]),
+        ],
+        &[("SELECT b FROM t WHERE a = 1", &[T, U])],
+    );
     asupersync::test_utils::run_test(|| async {
-        for file_backed in [false, true] {
+        for (file_backed, (changes, queries)) in [
+            (false, by_query),
+            (true, by_query),
+            (false, by_change),
+            (true, by_change),
+        ] {
             let mode = if file_backed { "file" } else { "memory" };
             let (_dir, f, r) = open_pair(file_backed).await;
             exec_both(
@@ -686,10 +713,17 @@ fn optimize_marks_the_main_table_a_temp_table_hides() {
                  INSERT INTO temp.t VALUES (1, 1);",
             )
             .await;
-            for (query, listed) in [
-                ("SELECT b FROM t WHERE a = 1", &[][..]),
-                ("SELECT b FROM main.t WHERE a = 1", &["ANALYZE \"main\".\"t\""][..]),
-            ] {
+            for (change, listed) in changes {
+                exec_both(&f, &r, change).await;
+                let ours = frank_debug_optimize(&f, "PRAGMA optimize(0x0003)").await;
+                assert_eq!(
+                    ours,
+                    rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
+                    "{mode}: after `{change}`"
+                );
+                assert_eq!(ours, *listed, "{mode}: stock control after `{change}`");
+            }
+            for (query, listed) in queries {
                 let ours = frank_rows(&f, query).await.len();
                 let stock = r
                     .prepare(query)
@@ -704,7 +738,7 @@ fn optimize_marks_the_main_table_a_temp_table_hides() {
                     rusqlite_debug_optimize(&r, "PRAGMA optimize(0x0003)"),
                     "{mode}: after `{query}`"
                 );
-                assert_eq!(ours, listed, "{mode}: stock control after `{query}`");
+                assert_eq!(ours, *listed, "{mode}: stock control after `{query}`");
             }
         }
     });

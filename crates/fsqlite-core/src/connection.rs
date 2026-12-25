@@ -100208,43 +100208,50 @@ impl Connection {
         }
     }
 
+    /// The indexes ANALYZE reads: a WITHOUT ROWID table's PRIMARY KEY and the
+    /// table's own.
     fn effective_analyze_indexes(table: &TableSchema) -> Vec<IndexSchema> {
-        let mut indexes = Vec::with_capacity(table.indexes.len() + usize::from(table.without_rowid));
-        if table.without_rowid
-            && let Ok(pk_indices) = without_rowid_pk_indices(table)
-            && !pk_indices.is_empty()
-        {
-            let pk_columns: Vec<String> = pk_indices
-                .iter()
-                .filter_map(|&idx| table.columns.get(idx).map(|col| col.name.clone()))
-                .collect();
-            if pk_columns.len() == pk_indices.len() {
-                // bd-12zx7: the PRIMARY KEY terms' collations decide which
-                // stored keys share a prefix, as for any other index.
-                let key_collations = pk_indices
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, &column)| {
-                        table
-                            .without_rowid_pk_collation(slot, column)
-                            .map(str::to_owned)
-                    })
-                    .collect();
-                indexes.push(IndexSchema {
-                    name: table.name.clone(),
-                    root_page: table.root_page,
-                    columns: pk_columns,
-                    key_expressions: Vec::new(),
-                    key_sort_directions: Vec::new(),
-                    where_clause: None,
-                    is_unique: true,
-                    key_collations,
-                    conflict_action: None,
-                });
-            }
+        Self::analyzed_primary_key(table)
+            .into_iter()
+            .chain(table.indexes.iter().cloned())
+            .collect()
+    }
+
+    /// The PRIMARY KEY of a WITHOUT ROWID table as an index.
+    fn analyzed_primary_key(table: &TableSchema) -> Option<IndexSchema> {
+        if !table.without_rowid {
+            return None;
         }
-        indexes.extend(table.indexes.iter().cloned());
-        indexes
+        let pk_indices = without_rowid_pk_indices(table).ok()?;
+        if pk_indices.is_empty() {
+            return None;
+        }
+        let columns = pk_indices
+            .iter()
+            .map(|&idx| table.columns.get(idx).map(|col| col.name.clone()))
+            .collect::<Option<Vec<String>>>()?;
+        // bd-12zx7: the PRIMARY KEY terms' collations decide which stored keys
+        // share a prefix, as for any other index.
+        let key_collations = pk_indices
+            .iter()
+            .enumerate()
+            .map(|(slot, &column)| {
+                table
+                    .without_rowid_pk_collation(slot, column)
+                    .map(str::to_owned)
+            })
+            .collect();
+        Some(IndexSchema {
+            name: table.name.clone(),
+            root_page: table.root_page,
+            columns,
+            key_expressions: Vec::new(),
+            key_sort_directions: Vec::new(),
+            where_clause: None,
+            is_unique: true,
+            key_collations,
+            conflict_action: None,
+        })
     }
 
     fn analyze_target_for_table(table: TableSchema) -> AnalyzeTarget {
@@ -101793,25 +101800,7 @@ impl Connection {
         alias: Option<&str>,
         where_clause: &Expr,
     ) {
-        if let Some(schema_name) = target.schema.as_deref()
-            && !schema_name.eq_ignore_ascii_case("main")
-        {
-            return;
-        }
-        let target_lc = target.name.to_ascii_lowercase();
-        if target.schema.is_none() && self.temp_table_names.borrow().contains(&target_lc) {
-            return;
-        }
-        let main_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
-        if let Some(table) = main_tables
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(&target.name))
-            && table_where_uses_non_unique_index(table, alias, where_clause)
-        {
-            self.optimize_maybe_reanalyze_tables
-                .borrow_mut()
-                .insert(target_lc);
-        }
+        self.note_optimize_maybe_reanalyze_tables(&[(target, alias)], &[where_clause]);
     }
 
     fn note_optimize_maybe_reanalyze_in_select(&self, select: &SelectStatement) {
@@ -101826,7 +101815,7 @@ impl Connection {
         }
     }
 
-    fn note_optimize_maybe_reanalyze_in_select_core(&self, core: &SelectCore) {
+    fn note_optimize_maybe_reanalyze_in_select_core<'select>(&self, core: &'select SelectCore) {
         let SelectCore::Select {
             from: Some(from),
             where_clause,
@@ -101836,14 +101825,14 @@ impl Connection {
             return;
         };
 
-        let mut referenced: Vec<(QualifiedName, Option<String>)> = Vec::new();
-        let mut predicates: Vec<&Expr> = Vec::new();
-        if let Some(expr) = where_clause.as_ref() {
+        let mut referenced: SmallVec<[(&QualifiedName, Option<&str>); 4]> = SmallVec::new();
+        let mut predicates: SmallVec<[&Expr; 4]> = SmallVec::new();
+        if let Some(expr) = where_clause.as_deref() {
             predicates.push(expr);
         }
-        let mut collect_source = |source: &TableOrSubquery| match source {
+        let mut collect_source = |source: &'select TableOrSubquery| match source {
             TableOrSubquery::Table { name, alias, .. } => {
-                referenced.push((name.clone(), alias.clone()));
+                referenced.push((name, alias.as_deref()));
             }
             TableOrSubquery::Subquery { query, .. } => {
                 self.note_optimize_maybe_reanalyze_in_select(query);
@@ -101857,17 +101846,28 @@ impl Connection {
                 predicates.push(expr);
             }
         }
+        self.note_optimize_maybe_reanalyze_tables(&referenced, &predicates);
+    }
+
+    /// Record the signal for each MAIN table of `referenced`, given with its
+    /// alias, that a predicate constrains through such an index.
+    ///
+    /// This runs for every new statement text with a WHERE, so it looks up only
+    /// the tables the statement names: a copy of all MAIN tables made each one
+    /// cost time in proportion to the schema (bd-optcp).
+    fn note_optimize_maybe_reanalyze_tables(
+        &self,
+        referenced: &[(&QualifiedName, Option<&str>)],
+        predicates: &[&Expr],
+    ) {
         if referenced.is_empty() || predicates.is_empty() {
             return;
         }
-
-        // Look up only the tables the statement names: cloning every MAIN table
-        // here made each filtered SELECT cost time in proportion to the schema.
         let schema = self.schema.borrow();
         let shadowed_main_tables = self.shadowed_main_tables.borrow();
         let temp_names = self.temp_table_names.borrow();
         let mut matched_tables = Vec::new();
-        for (name, alias) in &referenced {
+        for &(name, alias) in referenced {
             if let Some(schema_name) = name.schema.as_deref()
                 && !schema_name.eq_ignore_ascii_case("main")
             {
@@ -101892,9 +101892,9 @@ impl Connection {
                     .find(|table| table.name.eq_ignore_ascii_case(&name.name))
             });
             if let Some(table) = main_table
-                && predicates.iter().any(|expr| {
-                    table_where_uses_non_unique_index(table, alias.as_deref(), expr)
-                })
+                && predicates
+                    .iter()
+                    .any(|expr| table_where_uses_non_unique_index(table, alias, expr))
             {
                 matched_tables.push(name_lc);
             }
@@ -214547,8 +214547,7 @@ fn table_where_uses_non_unique_index(
     alias: Option<&str>,
     where_expr: &Expr,
 ) -> bool {
-    let indexes = Connection::effective_analyze_indexes(table);
-    if indexes.is_empty() {
+    if table.indexes.is_empty() && !table.without_rowid {
         return false;
     }
     let mut eq_cols = HashSet::new();
@@ -214557,7 +214556,8 @@ fn table_where_uses_non_unique_index(
     if constrained_cols.is_empty() {
         return false;
     }
-    indexes.iter().any(|index| {
+    let primary_key = Connection::analyzed_primary_key(table);
+    primary_key.iter().chain(&table.indexes).any(|index| {
         let Some(leading_col) = index.columns.first() else {
             // Expression index: non-unique expression index with a table predicate.
             return !index.is_unique && !index.key_expressions.is_empty();
