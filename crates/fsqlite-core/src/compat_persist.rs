@@ -1221,8 +1221,12 @@ pub async fn persist_to_sqlite_with_header(
     .await
 }
 
-/// Persist `schema` + `db` plus additional sqlite_master rows using the
-/// provided database header template.
+/// Persist `schema` + `db` using the provided database header template.
+///
+/// `master_rows` are the source's sqlite_master rows in the order in which
+/// their objects were created. They give the tables and indexes their order in
+/// the new file; the rows of views, triggers and virtual tables are copied.
+/// Tables and indexes that have no row here follow in schema order.
 #[allow(clippy::too_many_lines)]
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub async fn persist_to_sqlite_with_header_and_master_entries<S: BuildHasher>(
@@ -1231,7 +1235,7 @@ pub async fn persist_to_sqlite_with_header_and_master_entries<S: BuildHasher>(
     schema: &[TableSchema],
     db: &MemDatabase,
     header_template: &DatabaseHeader,
-    extra_master_entries: &[SqliteMasterEntry],
+    master_rows: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
 ) -> Result<()> {
     persist_to_sqlite_with_header_and_master_entries_impl(
@@ -1240,7 +1244,7 @@ pub async fn persist_to_sqlite_with_header_and_master_entries<S: BuildHasher>(
         schema,
         db,
         header_template,
-        extra_master_entries,
+        master_rows,
         original_ddl,
         None,
         None,
@@ -1263,7 +1267,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries<S: BuildH
     schema: &[TableSchema],
     db: &MemDatabase,
     header_template: &DatabaseHeader,
-    extra_master_entries: &[SqliteMasterEntry],
+    master_rows: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
 ) -> Result<()> {
     persist_to_sqlite_with_header_and_master_entries_impl(
@@ -1272,7 +1276,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries<S: BuildH
         schema,
         db,
         header_template,
-        extra_master_entries,
+        master_rows,
         original_ddl,
         Some(expected_identity),
         None,
@@ -1297,7 +1301,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_ciphe
     schema: &[TableSchema],
     db: &MemDatabase,
     header_template: &DatabaseHeader,
-    extra_master_entries: &[SqliteMasterEntry],
+    master_rows: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
@@ -1308,7 +1312,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_ciphe
         schema,
         db,
         header_template,
-        extra_master_entries,
+        master_rows,
         original_ddl,
         Some(expected_identity),
         page_cipher,
@@ -1325,7 +1329,7 @@ async fn persist_to_sqlite_with_header_and_master_entries_impl<S: BuildHasher>(
     schema: &[TableSchema],
     db: &MemDatabase,
     header_template: &DatabaseHeader,
-    extra_master_entries: &[SqliteMasterEntry],
+    master_rows: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
     expected_empty_identity: Option<FileIdentity>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
@@ -1362,7 +1366,7 @@ async fn persist_to_sqlite_with_header_and_master_entries_impl<S: BuildHasher>(
         schema,
         db,
         header_template,
-        extra_master_entries,
+        master_rows,
         original_ddl,
         collation_registry,
     )
@@ -1380,7 +1384,7 @@ pub async fn persist_to_memory_image_bytes<S: BuildHasher>(
     schema: &[TableSchema],
     db: &MemDatabase,
     header_template: &DatabaseHeader,
-    extra_master_entries: &[SqliteMasterEntry],
+    master_rows: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
@@ -1400,7 +1404,7 @@ pub async fn persist_to_memory_image_bytes<S: BuildHasher>(
         schema,
         db,
         header_template,
-        extra_master_entries,
+        master_rows,
         original_ddl,
         collation_registry,
     )
@@ -1431,6 +1435,75 @@ pub async fn persist_to_memory_image_bytes<S: BuildHasher>(
     Ok((bytes, committed_header))
 }
 
+/// An object with a b-tree of its own, by its place in the schema.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RebuiltObject {
+    Table(usize),
+    /// The table's place, then the index's place in the table.
+    Index(usize, usize),
+}
+
+/// The tables and indexes of a rebuilt file in the order in which SQLite's
+/// VACUUM creates them: the tables as `master_rows` lists them, each followed
+/// by the indexes of its constraints, then the indexes that CREATE INDEX made.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+fn objects_to_rebuild<S: BuildHasher>(
+    schema: &[TableSchema],
+    db: &MemDatabase,
+    master_rows: &[SqliteMasterEntry],
+    original_ddl: &HashMap<String, String, S>,
+) -> Vec<RebuiltObject> {
+    let places: HashMap<String, usize> = master_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| matches!(row.0.as_str(), "table" | "index"))
+        .map(|(place, row)| (row.1.to_ascii_lowercase(), place))
+        .collect();
+    let place = |name: &str| {
+        places
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+
+    let mut tables: Vec<usize> = (0..schema.len())
+        .filter(|&table| db.get_table(schema[table].root_page).is_some())
+        .collect();
+    tables.sort_by_cached_key(|&table| place(&schema[table].name));
+
+    let mut objects = Vec::new();
+    let mut created_indexes = Vec::new();
+    for table_idx in tables {
+        let table = &schema[table_idx];
+        objects.push(RebuiltObject::Table(table_idx));
+        let mut constraint_indexes = Vec::new();
+        for (idx_pos, index) in table.indexes.iter().enumerate() {
+            if index.columns.is_empty() && index.key_expressions.is_empty() {
+                continue;
+            }
+            match parse_autoindex_ordinal(&index.name, &table.name) {
+                Some(ordinal) if !original_ddl.contains_key(&index.name.to_ascii_lowercase()) => {
+                    constraint_indexes.push((ordinal, idx_pos));
+                }
+                _ => created_indexes.push((
+                    place(&index.name),
+                    RebuiltObject::Index(table_idx, idx_pos),
+                )),
+            }
+        }
+        constraint_indexes.sort_unstable();
+        objects.extend(
+            constraint_indexes
+                .into_iter()
+                .map(|(_, idx_pos)| RebuiltObject::Index(table_idx, idx_pos)),
+        );
+    }
+    created_indexes.sort_by_key(|(place, _)| *place);
+    objects.extend(created_indexes.into_iter().map(|(_, index)| index));
+    objects
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -1443,7 +1516,7 @@ async fn persist_into_open_pager<V: fsqlite_vfs::Vfs, S: BuildHasher>(
     schema: &[TableSchema],
     db: &MemDatabase,
     header_template: &DatabaseHeader,
-    extra_master_entries: &[SqliteMasterEntry],
+    master_rows: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
     collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
 ) -> Result<()>
@@ -1458,62 +1531,48 @@ where
     let full_page_size = page_size.get();
     let auto_vacuum_mode = header_template.auto_vacuum_mode();
     let uses_pointer_map = auto_vacuum_mode.uses_pointer_map();
-    let mut preallocated_table_roots: HashMap<usize, PageNumber> = HashMap::new();
-    let mut preallocated_index_roots: HashMap<(usize, usize), PageNumber> = HashMap::new();
-    let mut largest_root_page: u32 = if uses_pointer_map { 1 } else { 0 };
+    // Every root page is allocated before any row is written, so the roots sit
+    // together at the start of the file in SQLite's order (bd-uy4pm). In
+    // auto-vacuum mode (bd-1q134) that also keeps every data and overflow page
+    // above `largest_root_page`.
+    let objects = objects_to_rebuild(schema, db, master_rows, original_ddl);
+    let mut roots: HashMap<RebuiltObject, PageNumber> = HashMap::with_capacity(objects.len());
+    let mut largest_root_page: u32 = 1;
     if uses_pointer_map {
         txn.set_auto_vacuum_state(auto_vacuum_mode, 1);
-        // Pass 1 (bd-1q134): in auto-vacuum mode, allocate every table and index
-        // root page before inserting any rows so all roots sit contiguously in
-        // `3..=largest_root_page` (skipping pointer-map/lock-byte pages) and no
-        // non-root data or overflow page is ever placed below `largest_root_page`.
-        for (table_idx, table) in schema.iter().enumerate() {
-            if db.get_table(table.root_page).is_none() {
-                continue;
-            }
-            let table_root = txn.allocate_page(cx).await?;
+    }
+    for object in &objects {
+        let root = txn.allocate_page(cx).await?;
+        if uses_pointer_map {
             txn.write_ptrmap_entry(
                 cx,
-                table_root,
+                root,
                 fsqlite_types::PtrMapEntry {
                     kind: fsqlite_types::PtrMapType::RootPage,
                     parent: None,
                 },
             )
             .await?;
-            largest_root_page = largest_root_page.max(table_root.get());
-            preallocated_table_roots.insert(table_idx, table_root);
-            for (idx_pos, index) in table.indexes.iter().enumerate() {
-                let is_expression_index =
-                    index.columns.is_empty() && !index.key_expressions.is_empty();
-                if index.columns.is_empty() && !is_expression_index {
-                    continue;
-                }
-                let idx_root = txn.allocate_page(cx).await?;
-                txn.write_ptrmap_entry(
-                    cx,
-                    idx_root,
-                    fsqlite_types::PtrMapEntry {
-                        kind: fsqlite_types::PtrMapType::RootPage,
-                        parent: None,
-                    },
-                )
-                .await?;
-                largest_root_page = largest_root_page.max(idx_root.get());
-                preallocated_index_roots.insert((table_idx, idx_pos), idx_root);
-            }
         }
+        largest_root_page = largest_root_page.max(root.get());
+        roots.insert(*object, root);
+    }
+    if uses_pointer_map {
         txn.set_auto_vacuum_state(auto_vacuum_mode, largest_root_page);
     }
 
-    // Track (type, name, tbl_name, root_page, create_sql) for sqlite_master entries.
-    // Extended from just tables to also include indexes, views, and triggers.
-    // The sql column is Option<String> because autoindex entries (sqlite_autoindex_*)
-    // must have NULL sql, matching stock SQLite behavior.
-    let mut master_entries: Vec<SqliteMasterEntry> = Vec::new();
+    // The sqlite_master row of every object built below. The sql column is
+    // Option<String> because autoindex entries (sqlite_autoindex_*) must have
+    // NULL sql, matching stock SQLite behavior.
+    let mut rows: HashMap<RebuiltObject, SqliteMasterEntry> =
+        HashMap::with_capacity(objects.len());
 
     // Write each table's data into its own B-tree.
-    for (table_idx, table) in schema.iter().enumerate() {
+    for object in &objects {
+        let RebuiltObject::Table(table_idx) = *object else {
+            continue;
+        };
+        let table = &schema[table_idx];
         let Some(mem_table) = db.get_table(table.root_page) else {
             continue;
         };
@@ -1547,13 +1606,7 @@ where
             None
         };
 
-        // Allocate a fresh root page for this table in the on-disk file (or use
-        // the pre-allocated contiguous root in auto-vacuum mode).
-        let root_page = if let Some(&pre) = preallocated_table_roots.get(&table_idx) {
-            pre
-        } else {
-            txn.allocate_page(cx).await?
-        };
+        let root_page = roots[object];
 
         if let Some(pk) = without_rowid_pk.as_ref() {
             // Index root (0x0A), not a table root (0x0D). Flipping only the
@@ -1715,13 +1768,16 @@ where
         }
 
         let table_name = table.name.clone();
-        master_entries.push((
-            "table".to_owned(),
-            table_name.clone(),
-            table_name.clone(),
-            root_page.get(),
-            Some(create_sql),
-        ));
+        rows.insert(
+            *object,
+            (
+                "table".to_owned(),
+                table_name.clone(),
+                table_name.clone(),
+                root_page.get(),
+                Some(create_sql),
+            ),
+        );
 
         // Build column map once for evaluating partial index WHERE predicates
         // and expression keys. [(table_name, column_name, is_rowid_alias), ...]
@@ -1752,10 +1808,11 @@ where
         // "wrong # of entries in index" and "page N: never used" errors when
         // stock SQLite runs integrity_check (issue #55).
         for (idx_pos, index) in table.indexes.iter().enumerate() {
-            let is_expression_index = index.columns.is_empty() && !index.key_expressions.is_empty();
-            if index.columns.is_empty() && !is_expression_index {
+            let index_object = RebuiltObject::Index(table_idx, idx_pos);
+            let Some(&idx_root) = roots.get(&index_object) else {
                 continue;
-            }
+            };
+            let is_expression_index = index.columns.is_empty();
             let key_exprs = if is_expression_index {
                 index
                     .key_expressions
@@ -1772,12 +1829,7 @@ where
             } else {
                 Vec::new()
             };
-            // Allocate and initialize root page as leaf index page (0x0A).
-            let idx_root = if let Some(&pre) = preallocated_index_roots.get(&(table_idx, idx_pos)) {
-                pre
-            } else {
-                txn.allocate_page(cx).await?
-            };
+            // Initialize the root page as leaf index page (0x0A).
             init_leaf_index_page(cx, &mut txn, idx_root, page_size_usize, usable_size).await?;
 
             // Parse the partial index WHERE clause (if any) so we can skip
@@ -2071,17 +2123,36 @@ where
                     }
                 }
             });
-            master_entries.push((
-                "index".to_owned(),
-                index.name.clone(),
-                table_name.clone(),
-                idx_root.get(),
-                idx_sql,
-            ));
+            rows.insert(
+                index_object,
+                (
+                    "index".to_owned(),
+                    index.name.clone(),
+                    table_name.clone(),
+                    idx_root.get(),
+                    idx_sql,
+                ),
+            );
         }
     }
 
-    master_entries.extend(extra_master_entries.iter().cloned());
+    // The rows of what has no b-tree follow, copied as they are. bd-o01lp /
+    // GH#357: a virtual table is one of them (root page 0); without its row
+    // its shadow tables would be orphaned.
+    let master_entries = objects
+        .iter()
+        .filter_map(|object| rows.remove(object))
+        .chain(
+            master_rows
+                .iter()
+                .filter(|(type_, _, _, root_page, sql)| match type_.as_str() {
+                    "table" => *root_page == 0 && sql.as_deref().is_some_and(is_virtual_table_sql),
+                    "index" => false,
+                    _ => true,
+                })
+                .cloned(),
+        )
+        .collect::<Vec<SqliteMasterEntry>>();
 
     // Write sqlite_master entries into page 1's B-tree.
     // sqlite_master columns: type TEXT, name TEXT, tbl_name TEXT, rootpage INTEGER, sql TEXT

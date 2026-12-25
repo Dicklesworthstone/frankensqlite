@@ -31,9 +31,8 @@ struct Script {
     checks: &'static [&'static str],
 }
 
-/// The stored texts of MAIN. The rows of `sqlite_schema` have another order in
-/// fsqlite (bd-uy4pm).
-const TEXTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name";
+/// The stored texts of MAIN.
+const TEXTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema";
 
 const SCRIPTS: &[Script] = &[
     Script {

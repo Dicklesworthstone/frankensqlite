@@ -69,6 +69,7 @@ mod iterative_resolvers;
 mod pragma_maintenance;
 mod qualified_column_binding;
 mod schema_quotes;
+mod schema_rows;
 #[cfg(test)]
 mod select_nesting_stack;
 mod txn_replay;
@@ -92,6 +93,7 @@ enum MemdbRowHydrationMode {
 }
 
 use conformal_retry::{ConformalRetryBudget, ConformalRetryBudgetCell};
+use schema_rows::SchemaRowIds;
 
 use hashbrown::HashMap as HbHashMap;
 use lru::LruCache;
@@ -16819,12 +16821,9 @@ enum SnapshotSchemaState {
     /// schema-changing statements).
     Shared(Box<SchemaSnapshot>),
     /// An explicit transaction's snapshot (bd-w4pr1.7 round 5): the
-    /// [`TxnRestorableCell`]s keep what changes, and only the two scalars are
+    /// [`TxnRestorableCell`]s keep what changes, and only this scalar is
     /// stored here.
-    InCells {
-        temp_default_cache_size: i64,
-        next_master_rowid: i64,
-    },
+    InCells { temp_default_cache_size: i64 },
 }
 
 /// The schema-metadata half of a [`DbSnapshot`]: the values of the
@@ -16842,7 +16841,8 @@ struct SchemaSnapshot {
     triggers: Arc<Vec<Arc<TriggerDef>>>,
     autoincrement_tables: Arc<HashSet<String>>,
     original_ddl_sql: Arc<HashMap<String, String>>,
-    next_master_rowid: i64,
+    master_rowids: Arc<SchemaRowIds>,
+    temp_master_rowids: Arc<SchemaRowIds>,
     catalog_version: u64,
 }
 
@@ -19575,10 +19575,10 @@ pub struct Connection {
     /// TEMP AUTOINCREMENT declarations, independent of whether a user has
     /// deleted or edited the corresponding row in temp.sqlite_sequence.
     temp_autoincrement_tables: RefCell<HashSet<String>>,
-    /// Next rowid to use when inserting into the sqlite_master B-tree on
-    /// page 1.  Starts at 1 for a fresh database; 5A.4 (schema loading)
-    /// will advance this past any existing entries.
-    next_master_rowid: RefCell<i64>,
+    /// The rowid of every row in the sqlite_master B-tree on page 1.
+    master_rowids: TxnRestorableCell<SchemaRowIds>,
+    /// The rowids of the rows `temp.sqlite_master` shows.
+    temp_master_rowids: TxnRestorableCell<SchemaRowIds>,
     /// Schema cookie (offset 40 in the database header).  Incremented on
     /// every DDL operation (CREATE TABLE, DROP TABLE, ALTER TABLE, CREATE
     /// INDEX, CREATE VIEW, etc.).  Prepared statements cache this value at
@@ -22298,7 +22298,8 @@ impl Connection {
             autoincrement_tables: TxnRestorableCell::new(HashSet::new()),
             sqlite_sequence_cache: RefCell::new(HashMap::new()),
             temp_autoincrement_tables: RefCell::new(HashSet::new()),
-            next_master_rowid: RefCell::new(1),
+            master_rowids: TxnRestorableCell::new(SchemaRowIds::default()),
+            temp_master_rowids: TxnRestorableCell::new(SchemaRowIds::default()),
             schema_cookie: RefCell::new(0),
             schema_generation: Cell::new(0),
             local_ddl_epoch: Cell::new(0),
@@ -23606,7 +23607,8 @@ impl Connection {
             autoincrement_tables: TxnRestorableCell::new(HashSet::new()),
             sqlite_sequence_cache: RefCell::new(HashMap::new()),
             temp_autoincrement_tables: RefCell::new(HashSet::new()),
-            next_master_rowid: RefCell::new(1),
+            master_rowids: TxnRestorableCell::new(SchemaRowIds::default()),
+            temp_master_rowids: TxnRestorableCell::new(SchemaRowIds::default()),
             schema_cookie: RefCell::new(0),
             schema_generation: Cell::new(0),
             local_ddl_epoch: Cell::new(0),
@@ -24474,7 +24476,7 @@ impl Connection {
             .ok_or_else(|| FrankenError::DatabaseCorrupt {
                 detail: "rekey source has no initialized database header".to_owned(),
             })?;
-        let extra_master_entries = self.vacuum_extra_sqlite_master_entries();
+        let master_entries = self.sqlite_master_entries_for_rebuild();
         let schema = self.main_table_schema();
         let db = self.db.borrow().clone();
         let ddl = self.original_ddl_sql.borrow().clone();
@@ -24519,7 +24521,7 @@ impl Connection {
             &schema,
             &db,
             &target_header,
-            &extra_master_entries,
+            &master_entries,
             &ddl,
             new_encryption.as_ref().map(|(_, _, active)| active.clone()),
             &rebuild_collations,
@@ -27985,56 +27987,6 @@ impl Connection {
                 ),
             },
         }
-    }
-
-    fn vacuum_extra_sqlite_master_entries(&self) -> Vec<crate::compat_persist::SqliteMasterEntry> {
-        self.build_sqlite_master_rows()
-            .into_iter()
-            .filter_map(|row| {
-                if row.len() < 5 {
-                    return None;
-                }
-                let entry_type = match &row[0] {
-                    SqliteValue::Text(text) => text.to_string(),
-                    _ => return None,
-                };
-                let name = match &row[1] {
-                    SqliteValue::Text(text) => text.to_string(),
-                    _ => return None,
-                };
-                let tbl_name = match &row[2] {
-                    SqliteValue::Text(text) => text.to_string(),
-                    _ => return None,
-                };
-                let root_page = match row.get(3) {
-                    Some(SqliteValue::Integer(n)) if *n >= 0 => u32::try_from(*n).ok()?,
-                    _ => return None,
-                };
-                let sql = match row.get(4) {
-                    Some(SqliteValue::Text(text)) => Some(text.to_string()),
-                    Some(SqliteValue::Null) => None,
-                    _ => return None,
-                };
-                // bd-o01lp / GH#357: the VACUUM INTO b-tree rebuild reconstructs
-                // every real table and index from its own root, so re-carrying
-                // those as "extra" master entries would duplicate them — hence
-                // the skip. But a VIRTUAL table has no b-tree of its own: its
-                // sqlite_master row records `root_page == 0` and a
-                // `CREATE VIRTUAL TABLE ...` statement, so the rebuild never
-                // re-emits it. Dropping it (as the blanket `table`/`index` skip
-                // did) left the vtab's real shadow tables orphaned in the output.
-                // Keep virtual-table rows; still drop real tables and all indexes.
-                if entry_type.eq_ignore_ascii_case("index") {
-                    return None;
-                }
-                if entry_type.eq_ignore_ascii_case("table")
-                    && !(root_page == 0 && sql.as_deref().is_some_and(is_virtual_table_sql))
-                {
-                    return None;
-                }
-                Some((entry_type, name, tbl_name, root_page, sql))
-            })
-            .collect()
     }
 
     /// Dirty-write-set accounting since the write-set ceiling was installed,
@@ -93627,11 +93579,10 @@ impl Connection {
         rootpage: i32,
         sql: Option<&str>,
     ) -> Result<()> {
-        self.with_pager_write_txn(async |cx, txn| {
+        let rowid = self.with_pager_write_txn(async |cx, txn| {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, PageNumber::ONE, true).await?;
 
-            // Defensive allocation: derive a floor from actual sqlite_master
-            // rowids so stale in-memory counters can never reissue rowids.
+            // Stock's rule: one above the highest rowid stored.
             let mut max_rowid = 0_i64;
             #[cfg(feature = "bench-internals")]
             let mut scan_record = CatalogRowidScanRecord::start();
@@ -93651,13 +93602,7 @@ impl Connection {
             if let Some(record) = scan_record {
                 record.complete();
             }
-            let rowid = {
-                let mut rid = self.next_master_rowid.borrow_mut();
-                let floor = max_rowid.saturating_add(1).max(1);
-                let chosen = (*rid).max(floor);
-                *rid = chosen.saturating_add(1);
-                chosen
-            };
+            let rowid = max_rowid.saturating_add(1);
 
             // bd-bld9w.7: encode sqlite_master TEXT columns in the database
             // text encoding (UTF-16LE/BE) so a UTF-16 database's schema row is
@@ -93674,9 +93619,11 @@ impl Connection {
                 ],
                 self.db_text_encoding.get(),
             );
-            cursor.table_insert(cx, rowid, &record).await
+            cursor.table_insert(cx, rowid, &record).await?;
+            Ok(rowid)
         })
         .await?;
+        self.master_rowids.borrow_mut().insert(type_, name, rowid);
         // Cache original DDL text for sqlite_master sql column queries.
         // Triggers are intentionally excluded: SQLite allows trigger names to
         // collide with table/view names, while this cache is keyed by name
@@ -93784,7 +93731,7 @@ impl Connection {
 
     async fn insert_sqlite_master_raw_row(&self, values: &[SqliteValue]) -> Result<()> {
         let row = Self::sqlite_master_insert_row_from_values(&[], values)?;
-        self.with_pager_write_txn(async |cx, txn| {
+        let rowid = self.with_pager_write_txn(async |cx, txn| {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, PageNumber::ONE, true).await?;
 
             let mut max_rowid = 0_i64;
@@ -93796,20 +93743,16 @@ impl Connection {
                     }
                 }
             }
-            let rowid = {
-                let mut rid = self.next_master_rowid.borrow_mut();
-                let floor = max_rowid.saturating_add(1).max(1);
-                let chosen = (*rid).max(floor);
-                *rid = chosen.saturating_add(1);
-                chosen
-            };
+            let rowid = max_rowid.saturating_add(1);
 
             // bd-bld9w.7: encode raw sqlite_master row TEXT in the DB encoding
             // (byte-identical for UTF-8; inert until write-admission lifts).
             let record = serialize_record_with_encoding(&row, self.db_text_encoding.get());
-            cursor.table_insert(cx, rowid, &record).await
+            cursor.table_insert(cx, rowid, &record).await?;
+            Ok(rowid)
         })
         .await?;
+        self.master_rowids.borrow_mut().insert_row(rowid, &row);
         self.cache_original_ddl_from_sqlite_master_row(&row);
         Ok(())
     }
@@ -93865,13 +93808,18 @@ impl Connection {
                     let record =
                         serialize_record_with_encoding(&updated, self.db_text_encoding.get());
                     cursor.table_insert(cx, rowid, &record).await?;
-                    cache_updates.push((old, updated));
+                    cache_updates.push((rowid, old, updated));
                 }
                 Ok(affected)
             })
             .await?;
 
-        for (old, new) in cache_updates {
+        for (rowid, old, new) in cache_updates {
+            {
+                let mut rowids = self.master_rowids.borrow_mut();
+                rowids.remove_row(&old);
+                rowids.insert_row(rowid, &new);
+            }
             self.remove_original_ddl_cache_for_sqlite_master_row(&old);
             self.cache_original_ddl_from_sqlite_master_row(&new);
         }
@@ -93925,6 +93873,7 @@ impl Connection {
             .await?;
 
         for old in cache_removals {
+            self.master_rowids.borrow_mut().remove_row(&old);
             self.remove_original_ddl_cache_for_sqlite_master_row(&old);
         }
         Ok(affected)
@@ -94154,6 +94103,12 @@ impl Connection {
             }
         })
         .await?;
+        {
+            let mut rowids = self.master_rowids.borrow_mut();
+            for kind in type_.as_ref().map_or(&["table", "trigger"][..], std::slice::from_ref) {
+                rowids.remove(kind, name);
+            }
+        }
         if !type_.is_some_and(|type_| type_.eq_ignore_ascii_case("trigger")) {
             self.original_ddl_sql
                 .borrow_mut()
@@ -94323,7 +94278,7 @@ impl Connection {
         old_name: &str,
         new_name: &str,
         new_tbl_name: &str,
-        new_sql: &str,
+        new_sql: Option<&str>,
     ) -> Result<()> {
         self.with_pager_write_txn(async |cx, txn| {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, PageNumber::ONE, true).await?;
@@ -94352,7 +94307,8 @@ impl Connection {
                     }
                     updated[1] = SqliteValue::Text(new_name.into());
                     updated[2] = SqliteValue::Text(new_tbl_name.into());
-                    updated[4] = SqliteValue::Text(new_sql.into());
+                    updated[4] =
+                        new_sql.map_or(SqliteValue::Null, |sql| SqliteValue::Text(sql.into()));
                     // bd-bld9w.7: encode in the DB text encoding (byte-identical
                     // for UTF-8; inert until write-admission lifts).
                     let record =
@@ -94371,10 +94327,15 @@ impl Connection {
             )))
         })
         .await?;
+        self.master_rowids
+            .borrow_mut()
+            .rename(type_, old_name, new_name);
         if !type_.eq_ignore_ascii_case("trigger") {
             let mut ddl_cache = self.original_ddl_sql.borrow_mut();
             ddl_cache.remove(&old_name.to_ascii_lowercase());
-            ddl_cache.insert(new_name.to_ascii_lowercase(), new_sql.to_owned());
+            if let Some(sql) = new_sql {
+                ddl_cache.insert(new_name.to_ascii_lowercase(), sql.to_owned());
+            }
         }
         Ok(())
     }
@@ -99167,7 +99128,7 @@ impl Connection {
         let mut dependent_table_schema_updates = Vec::new();
         let mut dependent_view_sql_updates = Vec::new();
         let mut dependent_trigger_sql_updates = Vec::new();
-        let mut renamed_autoindex_master_rows = Vec::new();
+        let mut renamed_autoindexes = Vec::new();
         // A rewrite can break a previously valid reference. Keep the pre-edit
         // catalog until the new definitions resolve, including in autocommit
         // where there is no enclosing BEGIN snapshot to restore.
@@ -99252,11 +99213,7 @@ impl Connection {
                         &mut index.name,
                         format!("sqlite_autoindex_{new_name}_{ordinal}"),
                     );
-                    renamed_autoindex_master_rows.push((
-                        old_index_name,
-                        index.name.clone(),
-                        index.root_page,
-                    ));
+                    renamed_autoindexes.push((old_index_name, index.name.clone()));
                 }
                 for (idx, dependent_table) in schema.iter().enumerate() {
                     if idx == table_idx || !rewritten_dependent_create_sql.contains_key(&dependent_table.name.to_ascii_lowercase()) {
@@ -100344,6 +100301,13 @@ impl Connection {
                 }
             }
             if let AlterTableAction::RenameTo(new_name) = &alter.action {
+                {
+                    let mut rowids = self.temp_master_rowids.borrow_mut();
+                    rowids.rename("table", &old_name, new_name);
+                    for (old_index_name, new_index_name) in &renamed_autoindexes {
+                        rowids.rename("index", old_index_name, new_index_name);
+                    }
+                }
                 let old_key = old_name.to_ascii_lowercase();
                 let new_key = new_name.to_ascii_lowercase();
                 let mut names = self.temp_table_names.borrow_mut();
@@ -100379,20 +100343,18 @@ impl Connection {
                 &old_name,
                 &new_schema.name,
                 &new_schema.name,
-                &create_sql,
+                Some(&create_sql),
             )
             .await?;
 
             // Also update sqlite_master tbl_name for indexes.
             if let AlterTableAction::RenameTo(new_name) = &alter.action {
-                for (old_index_name, new_index_name, root_page) in &renamed_autoindex_master_rows {
-                    self.delete_sqlite_master_typed_row("index", old_index_name)
-                        .await?;
-                    self.insert_sqlite_master_row_with_sql(
+                for (old_index_name, new_index_name) in &renamed_autoindexes {
+                    self.update_sqlite_master_typed_name_tbl_name_and_sql(
                         "index",
+                        old_index_name,
                         new_index_name,
                         new_name,
-                        *root_page,
                         None,
                     )
                     .await?;
@@ -100566,16 +100528,12 @@ impl Connection {
             self.fts5_sparse_content_root(old_name, &stored)?;
         }
 
-        // Old shadow names and new shadow defs are built by the same helpers,
-        // in the same order and with the same conditional inclusion, so they
-        // zip element-for-element.
-        let old_shadow_names = fts5_shadow_drop_names(old_name, &args);
+        // One helper builds both lists, so they pair up element for element.
+        let old_shadow_names: Vec<String> = fts5_shadow_table_defs(old_name, &args, &fts_columns)
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
         let new_shadow_defs = fts5_shadow_table_defs(new_name, &args, &fts_columns);
-        if old_shadow_names.len() != new_shadow_defs.len() {
-            return Err(FrankenError::Internal(
-                "FTS5 shadow-name derivation mismatch during rename".to_owned(),
-            ));
-        }
 
         // Rewrite the vtab's own CREATE VIRTUAL TABLE SQL: only the table name
         // changes; the `USING fts5(...)` argument text is preserved.
@@ -100628,7 +100586,7 @@ impl Connection {
             old_name,
             new_name,
             new_name,
-            &new_vtab_sql,
+            Some(&new_vtab_sql),
         )
         .await?;
 
@@ -100640,7 +100598,7 @@ impl Connection {
                 old_shadow,
                 &new_def.name,
                 &new_def.name,
-                &new_def.create_sql,
+                Some(&new_def.create_sql),
             )
             .await?;
         }
@@ -102015,7 +101973,7 @@ impl Connection {
                 });
             }
         }
-        let extra_master_entries = self.vacuum_extra_sqlite_master_entries();
+        let master_entries = self.sqlite_master_entries_for_rebuild();
         let target_reservation = target_value
             .as_ref()
             .map(|target_value| {
@@ -102048,7 +102006,7 @@ impl Connection {
             lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         ));
         let persistence_result: Result<Option<(Vec<u8>, DatabaseHeader)>> = {
-            let schema = self.main_table_schema();
+            let schema = self.tables_for_vacuum();
             let db = self.db.borrow().clone();
             let ddl = self.original_ddl_sql.borrow().clone();
 
@@ -102065,7 +102023,7 @@ impl Connection {
                     &schema,
                     &db,
                     &into_header,
-                    &extra_master_entries,
+                    &master_entries,
                     &ddl,
                     &rebuild_collations,
                 )
@@ -102089,7 +102047,7 @@ impl Connection {
                     &schema,
                     &db,
                     &rebuilt_header,
-                    &extra_master_entries,
+                    &master_entries,
                     &ddl,
                     &rebuild_collations,
                 )
@@ -102116,7 +102074,7 @@ impl Connection {
                     &schema,
                     &db,
                     &rebuilt_header,
-                    &extra_master_entries,
+                    &master_entries,
                     &ddl,
                     self.pager.page_cipher_slot().get(),
                     &rebuild_collations,
@@ -114098,9 +114056,9 @@ impl Connection {
                     .map(|rows| (rows, None));
             }
 
-            let main_rows = self.build_sqlite_master_rows();
+            let main_rows = self.sqlite_master_rows();
             let temp_rows = if referenced.iter().any(|(_, is_temp)| *is_temp) {
-                self.build_sqlite_temp_master_rows()
+                self.sqlite_temp_master_rows()
             } else {
                 Vec::new()
             };
@@ -114131,10 +114089,8 @@ impl Connection {
                 self.rebuild_schema_indices();
 
                 if let Some(table) = self.db.borrow_mut().get_table_mut(root_page) {
-                    for (idx, row_values) in virtual_rows.iter().enumerate() {
-                        #[allow(clippy::cast_possible_wrap)]
-                        let rowid = (idx + 1) as i64;
-                        table.insert_row(rowid, row_values.clone());
+                    for (rowid, row_values) in virtual_rows {
+                        table.insert_row(*rowid, row_values.clone());
                     }
                 }
 
@@ -114598,7 +114554,8 @@ impl Connection {
                 triggers: self.triggers.share(),
                 autoincrement_tables: self.autoincrement_tables.share(),
                 original_ddl_sql: self.original_ddl_sql.share(),
-                next_master_rowid: *self.next_master_rowid.borrow(),
+                master_rowids: self.master_rowids.share(),
+                temp_master_rowids: self.temp_master_rowids.share(),
                 catalog_version: self.catalog_version(),
             }))
         } else {
@@ -114636,9 +114593,10 @@ impl Connection {
         self.triggers.arm();
         self.autoincrement_tables.arm();
         self.original_ddl_sql.arm();
+        self.master_rowids.arm();
+        self.temp_master_rowids.arm();
         self.snapshot_with_schema_state(SnapshotSchemaState::InCells {
             temp_default_cache_size: self.pragma_state.borrow().temp_default_cache_size,
-            next_master_rowid: *self.next_master_rowid.borrow(),
         })
     }
 
@@ -114653,6 +114611,8 @@ impl Connection {
         self.triggers.end_txn();
         self.autoincrement_tables.end_txn();
         self.original_ddl_sql.end_txn();
+        self.master_rowids.end_txn();
+        self.temp_master_rowids.end_txn();
     }
 
     /// Restore a snapshot, replacing the current database + schema state.
@@ -114730,7 +114690,6 @@ impl Connection {
             SnapshotSchemaState::Shared(state) => state,
             SnapshotSchemaState::InCells {
                 temp_default_cache_size,
-                next_master_rowid,
             } => {
                 // Every cell the transaction changed kept its BEGIN-time
                 // value at the first change; the others still hold it.
@@ -114742,6 +114701,8 @@ impl Connection {
                 let triggers_restored = self.triggers.restore_before_txn();
                 let autoincrement_restored = self.autoincrement_tables.restore_before_txn();
                 let original_ddl_restored = self.original_ddl_sql.restore_before_txn();
+                self.master_rowids.restore_before_txn();
+                self.temp_master_rowids.restore_before_txn();
                 let catalog_restored = schema_restored
                     || temp_table_names_restored
                     || temp_table_sql_restored
@@ -114758,7 +114719,6 @@ impl Connection {
                 }
                 self.validate_schema_index();
                 self.pragma_state.borrow_mut().temp_default_cache_size = *temp_default_cache_size;
-                *self.next_master_rowid.borrow_mut() = *next_master_rowid;
                 *self.schema_cookie.borrow_mut() = snap.schema_cookie;
                 if schema_changed {
                     self.invalidate_compilation_state_after_schema_rollback(snap.schema_generation);
@@ -114808,7 +114768,10 @@ impl Connection {
         }
         self.validate_schema_index();
         self.pragma_state.borrow_mut().temp_default_cache_size = state.temp_default_cache_size;
-        *self.next_master_rowid.borrow_mut() = state.next_master_rowid;
+        // Not part of the catalog version.
+        self.master_rowids.restore_shared(&state.master_rowids);
+        self.temp_master_rowids
+            .restore_shared(&state.temp_master_rowids);
         *self.schema_cookie.borrow_mut() = snap.schema_cookie;
         if schema_changed {
             self.invalidate_compilation_state_after_schema_rollback(snap.schema_generation);
@@ -153974,6 +153937,7 @@ impl Connection {
     /// snapshot). `schema_generation` is the local prepared-statement guard.
     fn note_temp_schema_change(&self) {
         self.temp_db_initialized.set(true);
+        self.follow_temp_schema_rows();
         self.set_fast_path_bit(fast_path_gate::SCHEMA_STABLE, false);
         self.schema_generation
             .set(self.schema_generation.get().wrapping_add(1));
@@ -155672,7 +155636,7 @@ impl Connection {
         self.live_vtab_transactions.borrow_mut().clear();
         self.live_vtab_registry_undo.borrow_mut().clear();
         self.live_vtab_failed_begin_cleanup.borrow_mut().clear();
-        *self.next_master_rowid.borrow_mut() = 1;
+        *self.master_rowids.borrow_mut() = SchemaRowIds::default();
         let old_schema_cookie = self.schema_cookie.replace(0);
         self.schema_generation
             .set(self.schema_generation.get().wrapping_add(1));
@@ -156412,9 +156376,9 @@ impl Connection {
                 FSQLITE_MEMDB_TXN_SCHEMA_FULL_SCANS.fetch_add(1, AtomicOrdering::Relaxed);
             }
             // Read sqlite_master entries from page 1's B-tree.
-            let (master_entries, max_master_rowid) = {
+            let (master_entries, new_master_rowids) = {
                 let mut entries = Vec::new();
-                let mut max_rowid = 0_i64;
+                let mut rowids = SchemaRowIds::default();
                 let master_root = PageNumber::ONE;
                 let mut cursor = Self::new_header_btree_cursor(
                     txn,
@@ -156427,7 +156391,6 @@ impl Connection {
                 if cursor.first(cx).await? {
                     loop {
                         let (rowid, payload) = cursor.rowid_and_payload_cow(cx).await?;
-                        max_rowid = max_rowid.max(rowid);
                         // bd-bld9w.3: decode sqlite_master rows through the DB
                         // text encoding so a UTF-16 database's create_sql/name/
                         // type reconstruct correctly (not t\0a\0b\0l\0e\0). Inert
@@ -156444,13 +156407,14 @@ impl Connection {
                                 "sqlite_master row {rowid} payload is not a valid SQLite record"
                             ),
                         })?;
+                        rowids.insert_row(rowid, &values);
                         entries.push(values);
                         if !cursor.next(cx).await? {
                             break;
                         }
                     }
                 }
-                (entries, max_rowid)
+                (entries, rowids)
             };
             let visible_page_bound = txn.visible_db_size_bound();
             let max_root_page = if visible_page_bound == 0 {
@@ -157329,10 +157293,7 @@ impl Connection {
             let displaced_any_live_vtab = displaced_live_vtabs.as_ref().is_some_and(|displaced| {
                 !displaced.live.is_empty() || !displaced.dropped.is_empty()
             });
-            #[allow(clippy::cast_possible_wrap)]
-            {
-                *self.next_master_rowid.borrow_mut() = max_master_rowid.saturating_add(1).max(1);
-            }
+            *self.master_rowids.borrow_mut() = new_master_rowids;
             {
                 let mut pragma_state = self.pragma_state.borrow_mut();
                 // Signed 32-bit header fields — sign-reinterpret on hydration
@@ -217509,13 +217470,6 @@ fn fts5_shadow_table_defs(
             ),
             name: idx_name,
         },
-        Fts5ShadowTableDef {
-            create_sql: format!(
-                "CREATE TABLE {}(k PRIMARY KEY, v) WITHOUT ROWID",
-                quote_identifier(&config_name)
-            ),
-            name: config_name,
-        },
     ];
 
     let full_content = virtual_table_option_value(args, "content").is_none();
@@ -217564,6 +217518,13 @@ fn fts5_shadow_table_defs(
         });
     }
 
+    defs.push(Fts5ShadowTableDef {
+        create_sql: format!(
+            "CREATE TABLE {}(k PRIMARY KEY, v) WITHOUT ROWID",
+            quote_identifier(&config_name)
+        ),
+        name: config_name,
+    });
     defs
 }
 
@@ -281831,7 +281792,8 @@ mod tests {
             conn.execute("SAVEPOINT sp;").await.unwrap();
             let before_views = conn.views.borrow().len();
             let before_aliases = aliases(&conn);
-            let before_next_master_rowid = *conn.next_master_rowid.borrow();
+            let before_master_rowids = conn.master_rowids.borrow().clone();
+            assert_eq!(before_master_rowids.highest(), 1);
 
             conn.execute("CREATE TABLE temp_t (id INTEGER PRIMARY KEY, x TEXT);")
                 .await
@@ -281842,13 +281804,13 @@ mod tests {
 
             assert!(aliases(&conn).contains(&("temp_t".to_owned(), Some(0))));
             assert!(conn.views.borrow().iter().any(|v| v.name == "temp_v"));
-            assert!(*conn.next_master_rowid.borrow() > before_next_master_rowid);
+            assert_eq!(conn.master_rowids.borrow().highest(), 3);
 
             conn.execute("ROLLBACK TO sp;").await.unwrap();
 
             assert_eq!(conn.views.borrow().len(), before_views);
             assert_eq!(aliases(&conn), before_aliases);
-            assert_eq!(*conn.next_master_rowid.borrow(), before_next_master_rowid);
+            assert_eq!(*conn.master_rowids.borrow(), before_master_rowids);
             assert!(!conn.views.borrow().iter().any(|v| v.name == "temp_v"));
 
             conn.execute("ROLLBACK;").await.unwrap();
@@ -298928,9 +298890,14 @@ mod autocommit_txn_tests {
                 .map(|(name, index)| format!("{name}={}", schema[*index].name)),
         );
         drop(schema);
+        let numbered = |rows: Vec<(i64, Vec<SqliteValue>)>| {
+            rows.iter()
+                .map(|(rowid, row)| format!("{rowid}={:?} {:?}", row[0], row[1]))
+                .collect::<Vec<_>>()
+        };
         format!(
             "tables={tables:?} by_name={by_name:?} temp={:?} shadowed={:?} views={:?} triggers={:?} \
-             autoinc={:?} ddl={:?} master_rowid={}",
+             autoinc={:?} ddl={:?} master_rowids={:?} temp_master_rowids={:?}",
             sorted(conn.temp_table_names.borrow().iter().cloned()),
             sorted(conn.shadowed_main_tables.borrow().keys().cloned()),
             sorted(conn.views.borrow().iter().map(|view| view.name.clone())),
@@ -298947,11 +298914,12 @@ mod autocommit_txn_tests {
                     .iter()
                     .map(|(name, sql)| format!("{name}={sql}"))
             ),
-            *conn.next_master_rowid.borrow(),
+            numbered(conn.sqlite_master_rows()),
+            numbered(conn.sqlite_temp_master_rows()),
         )
     }
 
-    fn txn_catalog_cells(conn: &Connection) -> [(bool, bool); 7] {
+    fn txn_catalog_cells(conn: &Connection) -> [(bool, bool); 9] {
         [
             (conn.schema.is_armed(), conn.schema.keeps_before_txn_copy()),
             (
@@ -298974,6 +298942,14 @@ mod autocommit_txn_tests {
             (
                 conn.original_ddl_sql.is_armed(),
                 conn.original_ddl_sql.keeps_before_txn_copy(),
+            ),
+            (
+                conn.master_rowids.is_armed(),
+                conn.master_rowids.keeps_before_txn_copy(),
+            ),
+            (
+                conn.temp_master_rowids.is_armed(),
+                conn.temp_master_rowids.keeps_before_txn_copy(),
             ),
         ]
     }
@@ -299015,7 +298991,7 @@ mod autocommit_txn_tests {
             conn.execute("BEGIN;").await.unwrap();
             assert_eq!(
                 txn_catalog_cells(&conn),
-                [(true, false); 7],
+                [(true, false); 9],
                 "BEGIN arms every catalog cell and copies none"
             );
             for sql in [
@@ -299036,7 +299012,7 @@ mod autocommit_txn_tests {
                 txn_catalog_cells(&conn)
             );
             conn.execute("COMMIT;").await.unwrap();
-            assert_eq!(txn_catalog_cells(&conn), [(false, false); 7]);
+            assert_eq!(txn_catalog_cells(&conn), [(false, false); 9]);
             assert_eq!(txn_catalog_fingerprint(&conn), before);
 
             // Every kind of catalog change, rolled back.
@@ -299072,7 +299048,7 @@ mod autocommit_txn_tests {
                 .filter(|(_, kept)| *kept)
                 .count();
             assert!(
-                kept >= 6,
+                kept >= 8,
                 "the changed cells kept their BEGIN-time values: {:?}",
                 txn_catalog_cells(&conn)
             );
@@ -299082,7 +299058,7 @@ mod autocommit_txn_tests {
                 before,
                 "ROLLBACK restores the catalog BEGIN saw"
             );
-            assert_eq!(txn_catalog_cells(&conn), [(false, false); 7]);
+            assert_eq!(txn_catalog_cells(&conn), [(false, false); 9]);
             assert_eq!(master(conn.query(master_sql).await.unwrap()), master_before);
             for gone in [
                 "SELECT * FROM n1r;",
@@ -308442,7 +308418,7 @@ fts5(title, body, content=docs, content_rowid=id)'
     }
 
     #[test]
-    fn test_next_master_rowid_advanced_past_loaded() {
+    fn test_master_rowids_are_read_from_the_file() {
         asupersync::test_utils::run_test(|| async {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("master_rowid.db");
@@ -308456,17 +308432,13 @@ fts5(title, body, content=docs, content_rowid=id)'
                 conn.execute("CREATE TABLE t3 (c REAL);").await.unwrap();
             }
 
-            // Reopen — next_master_rowid should be > 3.
             {
                 let conn = Connection::open(db_str).await.unwrap();
-                let next = *conn.next_master_rowid.borrow();
-                assert!(
-                    next > 3,
-                    "next_master_rowid should be past the 3 loaded entries, got {next}"
-                );
+                assert_eq!(conn.master_rowids.borrow().highest(), 3);
 
                 // Creating another table should work without rowid collision.
                 conn.execute("CREATE TABLE t4 (d BLOB);").await.unwrap();
+                assert_eq!(conn.master_rowids.borrow().highest(), 4);
                 let schema = conn.schema.borrow();
                 assert_eq!(schema.len(), 4);
             }
@@ -308474,7 +308446,7 @@ fts5(title, body, content=docs, content_rowid=id)'
     }
 
     #[test]
-    fn test_next_master_rowid_uses_max_rowid_after_schema_holes() {
+    fn test_new_master_row_goes_above_the_highest_after_schema_holes() {
         asupersync::test_utils::run_test(|| async {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("master_rowid_hole.db");
@@ -308489,7 +308461,7 @@ fts5(title, body, content=docs, content_rowid=id)'
                 conn.execute("DROP TABLE t2;").await.unwrap();
             }
 
-            // Reopen and create one more table. If next_master_rowid is derived
+            // Reopen and create one more table. If the new rowid is derived
             // from count instead of max(rowid), this would collide on rowid=3.
             {
                 let conn = Connection::open(db_str).await.unwrap();
@@ -308506,18 +308478,19 @@ fts5(title, body, content=docs, content_rowid=id)'
     }
 
     #[test]
-    fn test_insert_sqlite_master_row_recovers_from_stale_counter() {
+    fn test_insert_sqlite_master_row_reads_the_stored_rowids() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
             conn.execute("CREATE TABLE t1 (a INTEGER);").await.unwrap();
             conn.execute("CREATE TABLE t2 (b INTEGER);").await.unwrap();
 
             // Simulate stale in-memory rowid state (e.g., after drift/reload anomalies).
-            *conn.next_master_rowid.borrow_mut() = 1;
+            *conn.master_rowids.borrow_mut() = SchemaRowIds::default();
 
             conn.execute("CREATE TABLE t3 (c INTEGER);")
                 .await
-                .expect("sqlite_master allocator should self-heal from stale counters");
+                .expect("the new rowid should come from the stored rows");
+            assert_eq!(conn.master_rowids.borrow().highest(), 3);
             let rows = conn.query("SELECT COUNT(*) FROM t3;").await.unwrap();
             assert_eq!(rows[0].values()[0], SqliteValue::Integer(0));
         });
@@ -308610,7 +308583,7 @@ fts5(title, body, content=docs, content_rowid=id)'
             conn.execute("CREATE TABLE scan_two(v TEXT);").await.unwrap();
             conn.execute("CREATE TABLE scan_three(v TEXT);").await.unwrap();
             conn.execute("DROP TABLE scan_two;").await.unwrap();
-            *conn.next_master_rowid.borrow_mut() = 1;
+            *conn.master_rowids.borrow_mut() = SchemaRowIds::default();
 
             let capture = CatalogRowidScanCapture::start().unwrap();
             conn.execute("CREATE TABLE scan_four(v TEXT);").await.unwrap();
