@@ -40113,6 +40113,7 @@ impl Connection {
             && !self.pager.is_memory()
             && self.pager.journal_mode() == JournalMode::Wal
             && !self.pager.is_readonly()
+        {
             // bd-lcuoc: only a connection that performed a durable write may fold
             // the WAL into the main DB at close. The close-time passive checkpoint
             // is opportunistic WAL hygiene (a WAL-preserving close is fully
@@ -40121,22 +40122,37 @@ impl Connection {
             // (MTDT's source-integrity law). `is_readonly()` above only covers
             // O_RDONLY opens; a read-write open that never committed a write was
             // still mutating the file here.
-            && self.data_version_own_commits.get() > 0
-            && !self.wal_checkpoint_blocked_by_active_concurrent_txns()
-            // bd-reality-check-1022-llk6g.5.7: as stock's sqlite3WalClose,
-            // only a connection no other process shares the file with folds
-            // the WAL in at close (stock needs EXCLUSIVE on the database file
-            // for it). The passive checkpoint holds the WAL checkpoint lock,
-            // and a stock wal_checkpoint(TRUNCATE/RESTART) that meets it
-            // answers SQLITE_BUSY at once, without its busy handler. A VFS
-            // that cannot tell keeps the checkpoint.
-            && !matches!(self.pager.main_file_attached_elsewhere(&cx).await, Ok(true))
-        {
-            if best_effort {
-                let _ = self.pager.checkpoint(&cx, CheckpointMode::Passive).await;
-            } else {
-                match self.pager.checkpoint(&cx, CheckpointMode::Passive).await {
+            //
+            // bd-lstcl: a writer that closes beside an open transaction cannot
+            // fold its frames in, so it leaves that to a later close of this
+            // process, whether or not that connection wrote. The debt is noted
+            // before the open transactions are counted, and a transaction ends
+            // before its connection's close looks for the debt, so one of two
+            // closes that race always sees it.
+            let checkpoint_owed = &self._shared_mvcc_state._coordination.close_checkpoint_owed;
+            if self.data_version_own_commits.get() > 0 {
+                checkpoint_owed.store(true, AtomicOrdering::SeqCst);
+            }
+            if !self.wal_checkpoint_blocked_by_active_concurrent_txns()
+                && checkpoint_owed.load(AtomicOrdering::SeqCst)
+                // bd-reality-check-1022-llk6g.5.7: as stock's sqlite3WalClose,
+                // only a connection no other process shares the file with folds
+                // the WAL in at close (stock needs EXCLUSIVE on the database file
+                // for it). The passive checkpoint holds the WAL checkpoint lock,
+                // and a stock wal_checkpoint(TRUNCATE/RESTART) that meets it
+                // answers SQLITE_BUSY at once, without its busy handler. A VFS
+                // that cannot tell keeps the checkpoint.
+                && !matches!(self.pager.main_file_attached_elsewhere(&cx).await, Ok(true))
+            {
+                // A writer that closes from here on notes its own debt.
+                checkpoint_owed.store(false, AtomicOrdering::SeqCst);
+                let result = self.pager.checkpoint(&cx, CheckpointMode::Passive).await;
+                if !matches!(&result, Ok(done) if done.completed) {
+                    checkpoint_owed.store(true, AtomicOrdering::SeqCst);
+                }
+                match result {
                     Ok(_) => {}
+                    Err(_) if best_effort => {}
                     // GH #333: the close-time passive checkpoint is
                     // opportunistic WAL hygiene, not part of the close
                     // contract — `close_without_checkpoint` documents that a
@@ -40164,8 +40180,9 @@ impl Connection {
         // bd-rjezr: as stock's sqlite3WalClose, the last closer removes -wal
         // and -shm once every frame is in the database file, whether or not it
         // wrote: a writer after its close-time checkpoint above, a reader with
-        // nothing to fold (a reader never checkpoints, bd-lcuoc, so a WAL with
-        // frames it did not fold stays). Only `close()` does this;
+        // nothing to fold (a reader checkpoints only for a writer of this
+        // process that could not, bd-lcuoc and bd-lstcl, so a WAL with other
+        // frames stays). Only `close()` does this;
         // `close_without_checkpoint` and `Drop` keep the WAL as documented.
         // Only this process's sole connection tries. Beside an open sibling
         // the VFS refuses the -shm unlink anyway (the sibling owns the
@@ -180438,6 +180455,9 @@ struct SharedMvccCoordinationState {
     /// commit registry guard once the commit is physically visible. See
     /// `Connection::concurrent_write_generation`.
     concurrent_write_generation: Arc<AtomicU64>,
+    /// bd-lstcl: a connection that wrote has closed without folding the whole
+    /// WAL into the database file, which a later close of this process does.
+    close_checkpoint_owed: AtomicBool,
     /// File-scoped background-worker poison, shared by EVERY connection to the
     /// same file regardless of which [`RuntimeContext`] opened it.
     ///
@@ -180506,6 +180526,7 @@ impl SharedMvccCoordinationState {
             open_connection_count: Arc::new(AtomicUsize::new(0)),
             data_version_global: Arc::new(AtomicU64::new(0)),
             concurrent_write_generation,
+            close_checkpoint_owed: AtomicBool::new(false),
             is_poisoned: AtomicBool::new(false),
             poison_cause: Mutex::new(None),
         }

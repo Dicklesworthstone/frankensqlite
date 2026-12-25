@@ -270,6 +270,104 @@ fn readonly_connection_close_does_not_mutate_main_db_bytes() {
     });
 }
 
+/// bd-lstcl: a writer that closes beside an open transaction cannot fold its
+/// frames into the database file. The last connection of the process then does
+/// it, as SQLite's last connection does, even if it only read. Before, `-wal`
+/// stayed behind with the frames, and after a program had deleted the database
+/// file no new one could be made under its name.
+///
+/// Negative cases: while another transaction is open, a reader's close folds
+/// nothing; and a writer closed by `close_without_checkpoint` leaves its frames
+/// in the WAL on purpose, which no reader's close undoes.
+#[cfg(all(unix, feature = "native"))]
+#[test]
+fn the_last_close_folds_what_a_writer_left_beside_an_open_transaction() {
+    let row_in_file_alone = |db: &str| {
+        let alone = format!("{db}.alone");
+        std::fs::copy(db, &alone).expect("copy the database file without its WAL");
+        rusqlite::Connection::open(&alone)
+            .and_then(|stock| stock.query_row("SELECT count(*) FROM t", [], |row| row.get(0)))
+            .unwrap_or(0_i64)
+    };
+    let side_files = |db: &str| {
+        ["-wal", "-shm"].map(|suffix| std::path::Path::new(&format!("{db}{suffix}")).exists())
+    };
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (number, reads) in [false, true].into_iter().enumerate() {
+            let path = |name: &str| {
+                let path = dir.path().join(format!("{name}{number}.db"));
+                path.to_str().expect("a UTF-8 path").to_owned()
+            };
+
+            // SQLite's answer: the last close leaves the database file alone.
+            let db = path("stock");
+            let open = || rusqlite::Connection::open(&db).expect("open");
+            let (writer, peer) = (open(), open());
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);",
+                )
+                .expect("write");
+            peer.execute_batch("BEGIN").expect("begin");
+            if reads {
+                peer.execute_batch("SELECT * FROM t").expect("read");
+            }
+            writer.close().expect("close the writer");
+            // A BEGIN that has read nothing yet is no obstacle in SQLite.
+            assert_eq!(side_files(&db), [reads; 2]);
+            peer.close().expect("close the last connection");
+            assert_eq!((side_files(&db), row_in_file_alone(&db)), ([false; 2], 1));
+
+            let db = path("ours");
+            let writer = Connection::open(&db).await.expect("open");
+            let peer = Connection::open(&db).await.expect("open");
+            let other = Connection::open(&db).await.expect("open");
+            for sql in ["CREATE TABLE t(x)", "INSERT INTO t VALUES (1)"] {
+                writer.execute(sql).await.expect("write");
+            }
+            for conn in [&peer, &other] {
+                conn.execute("BEGIN").await.expect("begin");
+                if reads {
+                    conn.query("SELECT * FROM t").await.expect("read");
+                }
+            }
+            writer.close().await.expect("close the writer");
+            peer.close().await.expect("close beside a transaction");
+            assert_eq!(side_files(&db), [true, true], "reads: {reads}");
+            assert_eq!(row_in_file_alone(&db), 0, "reads: {reads}");
+            other.close().await.expect("close the last connection");
+            assert_eq!(side_files(&db), [false, false], "reads: {reads}");
+            assert_eq!(row_in_file_alone(&db), 1, "reads: {reads}");
+
+            std::fs::remove_file(&db).expect("delete the database file");
+            let fresh = Connection::open(&db)
+                .await
+                .expect("a new file of that name");
+            fresh
+                .execute("CREATE TABLE t(y)")
+                .await
+                .expect("a new table");
+            fresh.close().await.expect("close");
+
+            let db = path("kept");
+            let writer = Connection::open(&db).await.expect("open");
+            let reader = Connection::open(&db).await.expect("open");
+            for sql in ["CREATE TABLE t(x)", "INSERT INTO t VALUES (1)"] {
+                writer.execute(sql).await.expect("write");
+            }
+            reader.query("SELECT * FROM t").await.expect("read");
+            writer
+                .close_without_checkpoint()
+                .await
+                .expect("close the writer");
+            reader.close().await.expect("close the reader");
+            assert_eq!(side_files(&db), [true, true]);
+            assert_eq!(row_in_file_alone(&db), 0);
+        }
+    });
+}
+
 #[cfg(all(unix, feature = "native"))]
 #[test]
 fn strict_readonly_reopens_while_same_process_wal_writer_remains_alive() {
