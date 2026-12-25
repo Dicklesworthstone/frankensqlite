@@ -847,10 +847,19 @@ async fn cache_budget_assert_rows(
     assert_eq!(actual.as_slice(), expected, "{sql}");
 }
 
+/// Stock SQLite 3.54.1's page budget for a `cache_size` setting
+/// (`numberOfCachePages()`, pcache.c): a non-negative setting is a page count,
+/// a negative one a KiB budget divided by `page_size + szExtra`, where szExtra
+/// is `ROUND8(sizeof(MemPage))`, 136 bytes on 64-bit builds, clamped to
+/// 1,000,000,000 pages. `q17_cache_budget_expectation_is_stocks_page_count`
+/// checks this against stock's own reading.
 fn cache_budget_pages(setting: i64, actual_page_size: usize) -> usize {
+    const STOCK_PCACHE_EXTRA_BYTES: u64 = 136;
+    const STOCK_MAX_CACHE_PAGES: u64 = 1_000_000_000;
     if setting < 0 {
-        usize::try_from(setting.unsigned_abs() * 1024 / u64::try_from(actual_page_size).unwrap())
-            .unwrap()
+        let page_bytes = u64::try_from(actual_page_size).unwrap() + STOCK_PCACHE_EXTRA_BYTES;
+        let pages = (setting.unsigned_abs() * 1024 / page_bytes).min(STOCK_MAX_CACHE_PAGES);
+        usize::try_from(pages).unwrap()
     } else {
         usize::try_from(setting).unwrap()
     }
@@ -985,11 +994,12 @@ fn q10_cache_budget_prepared_and_actual_page_size() {
         conn.execute("PRAGMA page_size=4096").await.unwrap();
         assert_eq!(conn.memory_stats().unwrap().page_size_bytes, 8192);
         conn.execute("PRAGMA cache_size=-32").await.unwrap();
-        run.assert_quiescent_budget("negative_uses_actual_page_size", &conn, 4);
+        let kib_pages = cache_budget_pages(-32, 8192);
+        run.assert_quiescent_budget("negative_uses_actual_page_size", &conn, kib_pages);
         conn.execute("PRAGMA page_size=16384").await.unwrap();
-        run.assert_quiescent_budget("converted_page_count_stays_frozen", &conn, 4);
+        run.assert_quiescent_budget("converted_page_count_stays_frozen", &conn, kib_pages);
         cache_budget_assert_rows(&conn, CACHE_BUDGET_SELECT, &expected).await;
-        run.assert_quiescent_budget("prepared_scan", &conn, 4);
+        run.assert_quiescent_budget("prepared_scan", &conn, kib_pages);
         conn.close().await.unwrap();
         assert_eq!(cache_budget_oracle_rows(&path), expected);
     });
@@ -1076,7 +1086,11 @@ fn q11_cache_budget_oversized_transactions() {
             cache_budget_integer(&reopened, "PRAGMA cache_size").await,
             -2000
         );
-        run.assert_quiescent_budget("connection_setting_did_not_persist", &reopened, 500);
+        run.assert_quiescent_budget(
+            "connection_setting_did_not_persist",
+            &reopened,
+            cache_budget_pages(-2000, 4096),
+        );
         cache_budget_assert_rows(&reopened, CACHE_BUDGET_SELECT, &committed).await;
         reopened.close().await.unwrap();
     });
@@ -1132,9 +1146,10 @@ fn q12_cache_budget_independent_connections_and_close_orders() {
                 .await
                 .unwrap();
             large.execute("PRAGMA cache_size=128").await.unwrap();
+            let small_pages = cache_budget_pages(small_setting, 4096);
             cache_budget_assert_rows(&small, CACHE_BUDGET_SELECT, &initial).await;
             cache_budget_assert_rows(&large, CACHE_BUDGET_SELECT, &initial).await;
-            run.assert_quiescent_budget("small_before_overlap", &small, 8);
+            run.assert_quiescent_budget("small_before_overlap", &small, small_pages);
             run.assert_quiescent_budget("large_before_overlap", &large, 128);
             assert!(large.memory_stats().unwrap().page_cache.cached_pages > 8);
 
@@ -1157,7 +1172,7 @@ fn q12_cache_budget_independent_connections_and_close_orders() {
             small.execute("ROLLBACK").await.unwrap();
             cache_budget_assert_rows(&small, CACHE_BUDGET_SELECT, &committed).await;
             cache_budget_assert_rows(&large, CACHE_BUDGET_SELECT, &committed).await;
-            run.assert_quiescent_budget("small_after_overlap", &small, 8);
+            run.assert_quiescent_budget("small_after_overlap", &small, small_pages);
             run.assert_quiescent_budget("large_after_overlap", &large, 128);
             assert_eq!(
                 cache_budget_integer(&small, "PRAGMA cache_size").await,
@@ -1174,7 +1189,7 @@ fn q12_cache_budget_independent_connections_and_close_orders() {
             } else {
                 large.close().await.unwrap();
                 cache_budget_assert_rows(&small, CACHE_BUDGET_SELECT, &committed).await;
-                run.assert_quiescent_budget("large_closed_first", &small, 8);
+                run.assert_quiescent_budget("large_closed_first", &small, small_pages);
                 small.close().await.unwrap();
             }
             assert_eq!(cache_budget_oracle_rows(&path), committed);
@@ -1742,4 +1757,36 @@ fn q16_cache_budget_rollback_restores_header_not_runtime() {
             assert_eq!(cache_budget_oracle_rows(&affected_path), expected);
         }
     });
+}
+
+/// Every budget keeper here checks fsqlite against `cache_budget_pages`, so
+/// that expectation is pinned to stock's own count. A bare `PRAGMA cache_spill`
+/// returns `max(numberOfCachePages(), szSpill)`, and szSpill is 1 until
+/// `cache_spill` sets it (pcache.c `sqlite3PcacheSetSpillsize`). The pragma
+/// reads the schema first, so stock's pager has the file's page size.
+#[test]
+fn q17_cache_budget_expectation_is_stocks_page_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut checked = 0_usize;
+    for page_size in [512, 4096, 8192, 65536] {
+        let path = dir.path().join(format!("stock-{page_size}.db"));
+        seed_cache_budget_database(&path, page_size);
+        let oracle = rusqlite::Connection::open(&path).unwrap();
+        for setting in [-2000_i64, -32, -1, 1, 8, 128, 256, -2_147_483_648] {
+            oracle
+                .execute_batch(&format!("PRAGMA cache_size={setting}"))
+                .unwrap();
+            let stock: i64 = oracle
+                .query_row("PRAGMA cache_spill", [], |r| r.get(0))
+                .unwrap();
+            let expected = cache_budget_pages(setting, page_size).max(1);
+            assert_eq!(
+                i64::try_from(expected).unwrap(),
+                stock,
+                "page_size {page_size}, cache_size {setting}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 32);
 }
