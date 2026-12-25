@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fsqlite::compat::{OpenFlags, open_with_vfs_and_flags};
-use fsqlite::{Connection, DynVfs, FrankenError, PagerBackend, SqliteValue};
+use fsqlite::{
+    Connection, ConnectionEnv, DynVfs, FrankenError, PagerBackend, RuntimeConfig, SqliteValue,
+};
 use fsqlite_types::LockLevel;
 use fsqlite_types::cx::Cx;
 use fsqlite_types::flags::{AccessFlags, SyncFlags, VfsOpenFlags};
@@ -69,6 +71,11 @@ enum InjectedFault {
         min_write_len: usize,
         message: String,
         capture_snapshot: bool,
+    },
+    /// The next `close` of a file whose path ends with the suffix fails.
+    FailClose {
+        path_suffix: String,
+        message: String,
     },
 }
 
@@ -212,6 +219,29 @@ impl RecordingVirtualVfs {
         });
     }
 
+    fn arm_close_failure(&self, path_suffix: impl Into<String>, message: impl Into<String>) {
+        let mut state = self.state.lock().expect("vfs state lock");
+        state.faults.push_back(InjectedFault::FailClose {
+            path_suffix: path_suffix.into(),
+            message: message.into(),
+        });
+    }
+
+    /// How many times each path was opened and closed.
+    fn open_close_counts(&self) -> BTreeMap<PathBuf, (usize, usize)> {
+        let mut counts = BTreeMap::new();
+        for event in self.trace_events() {
+            let entry = counts.entry(event.path).or_insert((0, 0));
+            match event.op {
+                TraceOp::Open => entry.0 += 1,
+                TraceOp::Close => entry.1 += 1,
+                _ => {}
+            }
+        }
+        counts.retain(|_, (opens, closes)| *opens > 0 || *closes > 0);
+        counts
+    }
+
     fn clear_faults(&self) {
         let mut state = self.state.lock().expect("vfs state lock");
         state.faults.clear();
@@ -285,6 +315,25 @@ impl VfsFile for RecordingVirtualFile {
         self.closed = true;
         let mut state = self.state.lock().expect("vfs state lock");
         state.ever_closed_paths.insert(self.path.clone());
+        let path_str = self.path.to_string_lossy().into_owned();
+        let failing = state.faults.iter().position(|fault| {
+            matches!(
+                fault,
+                InjectedFault::FailClose { path_suffix, .. } if path_str.ends_with(path_suffix)
+            )
+        });
+        if let Some(idx) = failing {
+            let Some(InjectedFault::FailClose { message, .. }) = state.faults.remove(idx) else {
+                unreachable!("failing must point to FailClose");
+            };
+            state.record(
+                TraceOp::Close,
+                self.path.clone(),
+                format!("err={message}"),
+                true,
+            );
+            return Err(FrankenError::Io(io::Error::other(message)));
+        }
         state.record(
             TraceOp::Close,
             self.path.clone(),
@@ -1807,5 +1856,130 @@ fn bd_xxz26_a_repeated_transaction_brings_back_none_that_the_crash_took() {
         last.close().await.expect("close");
         conn.close().await.expect("close the live database");
         left.assert_zero_host_escape();
+    });
+}
+
+/// The connection of a bd-w4pr1.39 case: rooted in `root`, in WAL mode, with
+/// one committed row in `t` (and in `aux.u` when `attach`).
+async fn wal_connection_under(
+    vfs: &Arc<RecordingVirtualVfs>,
+    root: &Cx,
+    attach: bool,
+) -> Connection {
+    let env = ConnectionEnv::new_with_root_cx(RuntimeConfig::default(), root);
+    let conn = Connection::open_with_vfs_and_env(vfs.db_path("main.db"), Arc::clone(vfs), env)
+        .await
+        .expect("open through the recording VFS");
+    for sql in [
+        "PRAGMA journal_mode = WAL;",
+        "CREATE TABLE t(x);",
+        "INSERT INTO t VALUES (1);",
+    ] {
+        conn.execute(sql).await.expect(sql);
+    }
+    if attach {
+        let aux = vfs.db_path("aux.db");
+        conn.execute(&format!("ATTACH DATABASE '{aux}' AS aux;"))
+            .await
+            .expect("attach through the recording VFS");
+        for sql in ["CREATE TABLE aux.u(y);", "INSERT INTO aux.u VALUES (2);"] {
+            conn.execute(sql).await.expect(sql);
+        }
+    }
+    conn
+}
+
+/// Every path the connection opened, each closed as often as it was opened.
+fn assert_every_file_closed(vfs: &RecordingVirtualVfs, label: &str, expect: &[&str]) {
+    let counts = vfs.open_close_counts();
+    for name in expect {
+        let path = PathBuf::from(vfs.db_path(name));
+        assert!(
+            counts.contains_key(&path),
+            "{label}: {name} was never opened: {counts:?}"
+        );
+    }
+    let unbalanced: Vec<_> = counts
+        .iter()
+        .filter(|(_, (opens, closes))| opens != closes)
+        .collect();
+    assert!(
+        unbalanced.is_empty(),
+        "{label}: files not closed once per open (path: opens, closes): {unbalanced:?}"
+    );
+}
+
+/// bd-w4pr1.39: closing a connection whose context was cancelled closes every
+/// file it opened through the VFS, once: `close()`, the best-effort close and
+/// a close with an attached database. A failing `VfsFile::close` still reaches
+/// the caller, and the cancelled context still stops a statement afterwards,
+/// so the close's mask does not outlive it.
+#[test]
+fn ucr06_close_under_a_cancelled_context_closes_every_file() {
+    asupersync::test_utils::run_test(|| async {
+        for (label, attach) in [("close", false), ("attached", true)] {
+            let vfs = Arc::new(RecordingVirtualVfs::new(&format!("w4pr1_39_{label}")));
+            let root = Cx::new();
+            let conn = wal_connection_under(&vfs, &root, attach).await;
+            root.cancel();
+            conn.execute("INSERT INTO t VALUES (3);")
+                .await
+                .expect_err("a cancelled context stops a statement");
+            conn.close()
+                .await
+                .expect("a close under a cancelled context finishes");
+            let mut expect = vec!["main.db", "main.db-wal"];
+            if attach {
+                expect.push("aux.db");
+            }
+            assert_every_file_closed(&vfs, label, &expect);
+            vfs.assert_zero_host_escape();
+
+            let reopened = Connection::open_with_vfs(vfs.db_path("main.db"), Arc::clone(&vfs))
+                .await
+                .expect("reopen");
+            let rows = reopened.query("SELECT x FROM t").await.expect("read back");
+            let values: Vec<_> = rows.iter().map(|row| row.values().to_vec()).collect();
+            assert_eq!(values, vec![vec![SqliteValue::Integer(1)]], "{label}");
+            reopened
+                .close()
+                .await
+                .expect("close the reopened connection");
+        }
+
+        let vfs = Arc::new(RecordingVirtualVfs::new("w4pr1_39_best_effort"));
+        let root = Cx::new();
+        let mut conn = wal_connection_under(&vfs, &root, false).await;
+        root.cancel();
+        conn.close_best_effort_in_place().await;
+        assert_every_file_closed(&vfs, "best effort", &["main.db", "main.db-wal"]);
+
+        let vfs = Arc::new(RecordingVirtualVfs::new("w4pr1_39_close_error"));
+        let root = Cx::new();
+        let mut conn = wal_connection_under(&vfs, &root, false).await;
+        root.cancel();
+        let refused = conn
+            .execute("SELECT x FROM t;")
+            .await
+            .expect_err("a cancelled context stops a statement")
+            .to_string();
+        vfs.arm_close_failure("main.db", "bd-w4pr1.39 injected close failure");
+        let error = conn
+            .close_in_place()
+            .await
+            .expect_err("a failing VfsFile::close reaches the caller");
+        assert!(
+            error
+                .to_string()
+                .contains("bd-w4pr1.39 injected close failure"),
+            "unexpected close error: {error}"
+        );
+        assert_every_file_closed(&vfs, "close error", &["main.db", "main.db-wal"]);
+        let after = conn
+            .execute("SELECT x FROM t;")
+            .await
+            .expect_err("the cancelled context still stops a statement after the close")
+            .to_string();
+        assert_eq!(after, refused, "the close's mask outlived it");
     });
 }

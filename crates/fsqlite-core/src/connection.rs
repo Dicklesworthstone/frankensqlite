@@ -39324,6 +39324,14 @@ impl Connection {
         let close_memory_db = self.pager.is_memory();
 
         let cx = self.teardown_cx();
+        // bd-w4pr1.39: a close runs to its end when the connection's context
+        // was cancelled, as stock's sqlite3_close does. It still commits the
+        // writes it holds and closes every file through the VFS, so a
+        // caller-provided VFS sees each `VfsFile::close`. Unmasked, the first
+        // lock wait or checkpoint refused the cancelled context with `Abort`
+        // and the close returned before any file was closed. The mask is on
+        // this close's own child context and ends with it.
+        let _close_mask = cx.masked();
         // Drop any parked recycled transaction shell before tearing down the pager.
         let _ = self.recycled_txn.get_mut().take();
         // Rollback any cached read-only snapshot before closing.

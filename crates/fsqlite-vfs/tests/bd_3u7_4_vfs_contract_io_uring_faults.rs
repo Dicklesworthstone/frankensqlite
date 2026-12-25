@@ -353,6 +353,16 @@ impl<V: Vfs> Vfs for TestFaultVfs<V> {
     fn is_memory(&self) -> bool {
         self.inner.is_memory()
     }
+
+    // bd-w4pr1.39: the pager takes its path from these two, so the wrapper
+    // reports what the VFS it wraps reports, not the trait's defaults.
+    fn uses_host_filesystem(&self) -> bool {
+        self.inner.uses_host_filesystem()
+    }
+
+    fn supports_native_wal_shm(&self) -> bool {
+        self.inner.supports_native_wal_shm()
+    }
 }
 
 impl<F: VfsFile> VfsFile for TestFaultFile<F> {
