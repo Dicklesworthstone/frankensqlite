@@ -8,7 +8,7 @@
 use fsqlite::Connection;
 use fsqlite::compat::*;
 use fsqlite::params;
-use fsqlite_error::FrankenError;
+use fsqlite_error::{ErrorCode, FrankenError};
 use fsqlite_types::value::SqliteValue;
 use rusqlite::Connection as RusqliteConnection;
 
@@ -1311,7 +1311,8 @@ fn open_with_flags_read_write_without_create_preserves_malformed_db() {
             .await
             .expect_err("READ_WRITE without CREATE must reject a malformed database");
 
-        assert!(matches!(error, FrankenError::DatabaseCorrupt { .. }));
+        // SQLite: SQLITE_NOTADB, "file is not a database".
+        assert_eq!(error.error_code(), ErrorCode::NotADb, "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
     });
 }

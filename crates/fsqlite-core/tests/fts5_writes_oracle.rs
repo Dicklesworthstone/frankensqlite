@@ -13,6 +13,7 @@
 use std::path::Path;
 
 use fsqlite_core::connection::Connection;
+use fsqlite_error::FrankenError;
 use fsqlite_types::value::SqliteValue;
 
 const STORED_OPTIONS: &[&str] = &[
@@ -861,6 +862,109 @@ fn a_one_row_write_appends_instead_of_rewriting_the_index() {
     });
 }
 
+/// 'merge' with a positive count waits for a level with `usermerge` segments,
+/// or with `deletemerge` percent of its rows deleted. It wrote the whole index
+/// anew each time, for a program that calls it after each of its writes too.
+#[test]
+fn merge_waits_for_as_many_segments_as_stock() {
+    const PAGES: &str = "SELECT id, hex(block) FROM f_data ORDER BY id";
+    const MATCH: &str = "SELECT rowid FROM f WHERE f MATCH 'fox' ORDER BY rowid";
+    let mut cases: Vec<(&str, String, Vec<String>)> = Vec::new();
+    for usermerge in [2, 4, 16] {
+        for rows in [1, 2, 3, 4, 5, 15] {
+            let inserts = (0..rows)
+                .map(|row| format!("INSERT INTO f(rowid, a) VALUES ({row}, 'red fox {row}')"))
+                .collect();
+            cases.push(("", format!("'usermerge', {usermerge}"), inserts));
+        }
+    }
+    for deletemerge in [0, 10, 50, 100] {
+        for gone in [0, 1, 5, 10] {
+            cases.push((
+                ", content='', contentless_delete=1",
+                format!("'deletemerge', {deletemerge}"),
+                vec![
+                    "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 9) \
+                     INSERT INTO f(rowid, a) SELECT i, 'red fox ' || i FROM n"
+                        .to_owned(),
+                    format!("DELETE FROM f WHERE rowid < {gone}"),
+                ],
+            ));
+        }
+    }
+    // The segments of an index, and how many of their rows are deleted.
+    let segments = |conn: &rusqlite::Connection| {
+        let block: Vec<u8> = conn
+            .query_row("SELECT block FROM f_data WHERE id = 10", [], |row| {
+                row.get(0)
+            })
+            .expect("structure record");
+        let structure =
+            fsqlite_ext_fts5::Fts5StructureRecord::decode(&block).expect("structure decodes");
+        let deleted: u64 = structure
+            .levels
+            .iter()
+            .flat_map(|level| &level.segments)
+            .map(|segment| segment.tombstone_entry_count)
+            .sum();
+        (structure.segment_count(), deleted)
+    };
+    asupersync::test_utils::run_test(|| async {
+        let (mut left_alone, mut merged) = (0, 0);
+        for (options, setting, writes) in &cases {
+            let label = format!(
+                "[{options}] {setting}, {} writes, {:?}",
+                writes.len(),
+                writes.last()
+            );
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("stock.db");
+            let oracle = rusqlite::Connection::open(&path).expect("stock makes the file");
+            for sql in [
+                format!("CREATE VIRTUAL TABLE f USING fts5(a{options})").as_str(),
+                "INSERT INTO f(f, rank) VALUES ('automerge', 0)",
+                format!("INSERT INTO f(f, rank) VALUES ({setting})").as_str(),
+            ]
+            .into_iter()
+            .chain(writes.iter().map(String::as_str))
+            {
+                stock_run(&oracle, sql).expect(sql);
+            }
+            let before = segments(&oracle);
+            drop(oracle);
+            let our_path = dir.path().join("ours.db");
+            std::fs::copy(&path, &our_path).expect("a copy for fsqlite");
+
+            let merge = "INSERT INTO f(f, rank) VALUES ('merge', 100)";
+            let oracle = rusqlite::Connection::open(&path).expect("stock reopens");
+            stock_run(&oracle, merge).expect(merge);
+            let expected = segments(&oracle);
+            let conn = Connection::open(our_path.to_str().expect("UTF-8 path"))
+                .await
+                .expect("open");
+            let pages = ours(&conn, PAGES).await;
+            conn.execute(merge)
+                .await
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            if expected == before {
+                left_alone += 1;
+                assert_eq!(ours(&conn, PAGES).await, pages, "{label}: wrote something");
+            } else {
+                merged += 1;
+            }
+            assert_eq!(ours(&conn, MATCH).await, stock(&oracle, MATCH), "{label}");
+            drop(conn);
+            stock_verifies(&our_path, options.is_empty(), &label);
+            let conn = rusqlite::Connection::open(&our_path).expect("stock reads ours");
+            assert_eq!(segments(&conn), expected, "{label}: from {before:?}");
+        }
+        assert!(
+            left_alone > 9 && merged > 9,
+            "{left_alone} left, {merged} merged"
+        );
+    });
+}
+
 /// Without sizes a contentless table counts one of -1 for each indexed column,
 /// so the order of its results must not depend on which columns those are, nor
 /// change when the file is opened again.
@@ -1120,6 +1224,265 @@ fn a_damaged_index_does_not_keep_the_database_from_opening() {
                 );
                 drop(conn);
                 stock_verifies(&path, true, &label);
+            }
+        }
+    });
+}
+
+/// A program learns from `SQLITE_CORRUPT_VTAB` that an index wants a
+/// 'rebuild'. Damage came out as the plain `SQLITE_ERROR` of a mistyped query,
+/// and a row missing from the table's own content as one of NULLs.
+#[test]
+fn damage_has_the_code_it_has_in_stock() {
+    const CORRUPT: i32 = 11;
+    const CORRUPT_VTAB: i32 = 267;
+    const EXTERNAL: &str = ", content='d', content_rowid='id'";
+    const CONTENTLESS: &str = ", content=''";
+    const DELETABLE: &str = ", content='', contentless_delete=1";
+    let cases = [
+        // Six bytes: stock reads zeros past a record's end, and a structure
+        // record of only four as that of an empty index.
+        (
+            "",
+            "UPDATE f_data SET block = x'ffffffffffff' WHERE id = 10",
+        ),
+        (
+            "",
+            "UPDATE f_data SET block = x'ffffffffffff' WHERE id > 10",
+        ),
+        ("", "DELETE FROM f_data WHERE id > 10"),
+        ("", "UPDATE f_data SET block = x'ff' WHERE id = 1"),
+        ("", "DELETE FROM f_docsize WHERE id = 2"),
+        ("", "DELETE FROM f_content WHERE id = 2"),
+        (EXTERNAL, "DELETE FROM d WHERE id = 2"),
+        (EXTERNAL, "ALTER TABLE d RENAME TO elsewhere"),
+        // CREATE writes both records. Without the first an index was taken for
+        // empty: it matched nothing, and the next INSERT replaced it.
+        ("", "DELETE FROM f_data WHERE id = 10"),
+        (EXTERNAL, "DELETE FROM f_data WHERE id = 10"),
+        (CONTENTLESS, "DELETE FROM f_data WHERE id = 10"),
+        (DELETABLE, "DELETE FROM f_data WHERE id = 10"),
+        ("", "DELETE FROM f_data WHERE id = 1"),
+        (EXTERNAL, "DELETE FROM f_data WHERE id = 1"),
+        (CONTENTLESS, "DELETE FROM f_data WHERE id = 1"),
+        (DELETABLE, "DELETE FROM f_data WHERE id = 1"),
+        (
+            DELETABLE,
+            "UPDATE f_data SET block = x'ffffffffffff' WHERE id = 10",
+        ),
+    ];
+    let statements = [
+        "SELECT rowid FROM f WHERE f MATCH 'fox'",
+        "SELECT a FROM f WHERE f MATCH 'fox'",
+        "SELECT a FROM f WHERE f MATCH 'fox' AND rowid = 1",
+        "SELECT count(*) FROM f WHERE f MATCH 'fox' AND a LIKE '%x'",
+        "SELECT rowid FROM f WHERE f MATCH 'fox' ORDER BY rank",
+        "SELECT rowid FROM f WHERE f MATCH 'fox' ORDER BY bm25(f)",
+        "SELECT highlight(f, 0, '<', '>') FROM f WHERE f MATCH 'fox'",
+        "SELECT d.id FROM d JOIN f ON f.rowid = d.id WHERE f MATCH 'fox'",
+        "SELECT rowid FROM f WHERE f MATCH '\"fox'",
+        CHECKS[0],
+        CHECKS[1],
+        "SELECT rowid FROM f WHERE f MATCH '\"\"'",
+        "INSERT INTO f(rowid, a, b) VALUES (9, 'red', 'fox')",
+        "INSERT INTO f(f) VALUES ('optimize')",
+        "INSERT INTO f(f, rank) VALUES ('merge', 4)",
+        "INSERT INTO f(f) VALUES ('merge')",
+        "INSERT INTO f(f, rank) VALUES ('pgsz', 1000)",
+    ];
+    let stock_code = |path: &Path, sql: &str| {
+        let conn = rusqlite::Connection::open(path).expect("stock open");
+        let result = conn.prepare(sql).and_then(|mut stmt| {
+            let mut rows = stmt.query([])?;
+            while rows.next()?.is_some() {}
+            Ok(())
+        });
+        let error = result.err()?;
+        Some(error.sqlite_error().expect(sql).extended_code)
+    };
+    asupersync::test_utils::run_test(|| async {
+        for (options, damage) in cases {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("stock.db");
+            let maker = rusqlite::Connection::open(&path).expect("stock makes the file");
+            for sql in [
+                "CREATE TABLE d(id INTEGER PRIMARY KEY, a, b)",
+                "INSERT INTO d VALUES (1, 'red fox', 'one'), (2, 'fox', 'two fox'), (3, 'hen', 'x')",
+                &format!("CREATE VIRTUAL TABLE f USING fts5(a, b{options})"),
+                "INSERT INTO f(rowid, a, b) SELECT * FROM d",
+                damage,
+            ] {
+                stock_run(&maker, sql).expect(sql);
+            }
+            drop(maker);
+            let our_path = dir.path().join("ours.db");
+            std::fs::copy(&path, &our_path).expect("a copy for fsqlite");
+            for sql in statements {
+                let expected = match stock_code(&path, sql) {
+                    // Stock's own statement for a sort by rank loses the rest
+                    // of the code.
+                    Some(CORRUPT) => Some(CORRUPT_VTAB),
+                    // From damaged totals stock ranks, and counts on; and where
+                    // it has no text to check them against, it does not look.
+                    None if damage.ends_with("id = 1")
+                        && ["ORDER BY", "VALUES (9", "integrity-check"]
+                            .iter()
+                            .any(|reads_totals| sql.contains(reads_totals)) =>
+                    {
+                        Some(CORRUPT_VTAB)
+                    }
+                    code => code,
+                };
+                let conn = Connection::open(our_path.to_str().expect("UTF-8 path"))
+                    .await
+                    .unwrap_or_else(|error| panic!("[{options}] {damage}: open: {error}"));
+                let error = conn.query(sql).await.err();
+                assert_eq!(
+                    error.as_ref().map(FrankenError::extended_error_code),
+                    expected,
+                    "[{options}] {damage}\n  {sql}\n  fsqlite {error:?}"
+                );
+            }
+        }
+    });
+}
+
+/// 'rebuild' and 'delete-all' are what is left for an index that cannot be read
+/// any more. 'delete-all' did nothing to one without a structure record, and
+/// gave a damaged record back as the error it was to repair.
+#[test]
+fn rebuild_and_delete_all_repair_a_damaged_index() {
+    const PROBES: [&str; 4] = [
+        "SELECT rowid FROM f WHERE f MATCH 'fox' ORDER BY rowid",
+        "SELECT count(*) FROM f",
+        "SELECT count(*) FROM f_data",
+        "SELECT count(*) FROM f_docsize",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        for options in [
+            "",
+            ", content='d', content_rowid='id'",
+            ", content=''",
+            ", content='', contentless_delete=1",
+        ] {
+            for damage in [
+                "DELETE FROM f_data WHERE id = 10",
+                "UPDATE f_data SET block = x'ffffffffffff' WHERE id = 10",
+                "DELETE FROM f_data WHERE id = 1",
+                "DELETE FROM f_data WHERE id > 0",
+            ] {
+                for command in ["rebuild", "delete-all"] {
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let path = dir.path().join("stock.db");
+                    let oracle = rusqlite::Connection::open(&path).expect("stock makes the file");
+                    for sql in [
+                        "CREATE TABLE d(id INTEGER PRIMARY KEY, a, b)",
+                        "INSERT INTO d VALUES (1, 'red fox', 'one'), (2, 'fox', 'two fox'), (3, 'hen', 'x')",
+                        &format!("CREATE VIRTUAL TABLE f USING fts5(a, b{options})"),
+                        "INSERT INTO f(rowid, a, b) SELECT * FROM d",
+                        damage,
+                    ] {
+                        stock_run(&oracle, sql).expect(sql);
+                    }
+                    drop(oracle);
+                    let our_path = dir.path().join("ours.db");
+                    std::fs::copy(&path, &our_path).expect("a copy for fsqlite");
+                    let oracle = rusqlite::Connection::open(&path).expect("stock reopens");
+                    let conn = Connection::open(our_path.to_str().expect("UTF-8 path"))
+                        .await
+                        .expect("open");
+                    let repair = format!("INSERT INTO f(f) VALUES ('{command}')");
+                    for (step, sql) in [
+                        repair.as_str(),
+                        "INSERT INTO f(rowid, a, b) VALUES (9, 'red', 'fox')",
+                        "DELETE FROM f WHERE rowid = 9",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let label = format!("[{options}] {damage}, {command}\n  {sql}");
+                        let expected = stock_run(&oracle, sql);
+                        let got = conn.execute(sql).await;
+                        assert_eq!(
+                            got.is_ok(),
+                            expected.is_ok(),
+                            "{label}: fsqlite {got:?}, stock {expected:?}"
+                        );
+                        if step == 0 && expected.is_err() {
+                            break;
+                        }
+                        for probe in PROBES {
+                            // Stock notes a deleted row beside its segment. An
+                            // index this small is written anew here.
+                            if step == 2
+                                && options.contains("contentless_delete")
+                                && probe.ends_with("f_data")
+                            {
+                                continue;
+                            }
+                            assert_eq!(
+                                ours(&conn, probe).await,
+                                stock(&oracle, probe),
+                                "{label}\n  {probe}"
+                            );
+                        }
+                        stock_verifies(&our_path, options.is_empty(), &label);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// A program limits the time of a query in its progress handler. Reading a
+/// full-text index told the handler nothing, so a MATCH ran to its end, and
+/// where it did stop it reported a storage error.
+#[test]
+fn reading_an_index_stops_when_the_progress_handler_says_so() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("stopped.db");
+        let maker = rusqlite::Connection::open(&path).expect("stock makes the file");
+        stock_run(
+            &maker,
+            "CREATE VIRTUAL TABLE f USING fts5(a);
+             WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+             INSERT INTO f(rowid, a) SELECT i, 'fox w' || i FROM n;",
+        )
+        .expect("rows");
+        drop(maker);
+        let conn = Connection::open(path.to_str().expect("UTF-8 path"))
+            .await
+            .expect("open");
+        for sql in [
+            "SELECT count(*) FROM f WHERE f MATCH 'fox OR w1*'",
+            "SELECT rowid FROM f WHERE f MATCH 'fox' ORDER BY rank LIMIT 3",
+            CHECKS[0],
+            "PRAGMA integrity_check",
+        ] {
+            for allowed in [0, 1, 2, 20, 500, usize::MAX] {
+                let mut calls = 0;
+                let handler = move || {
+                    calls += 1;
+                    calls > allowed
+                };
+                conn.set_progress_handler(1, Some(Box::new(handler)));
+                let result = match conn.begin_interruptible() {
+                    Ok(statement) => {
+                        let statement = statement.expect("a handler is set");
+                        let result = conn.query(sql).await;
+                        statement.finish(Some(sql), result).await
+                    }
+                    Err(error) => Err(error),
+                };
+                if allowed == usize::MAX {
+                    result.unwrap_or_else(|error| panic!("{sql}: {error}"));
+                } else {
+                    assert!(
+                        matches!(result, Err(FrankenError::Interrupt)),
+                        "{sql}: stopped after {allowed} calls: {result:?}"
+                    );
+                }
             }
         }
     });

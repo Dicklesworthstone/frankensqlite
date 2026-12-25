@@ -1966,54 +1966,24 @@ pub struct Fts5DeleteAllFlush {
     /// The reset averages row (zero rows, zero per-column token totals — encodes
     /// to an empty block).
     pub averages_data_row: Fts5DataRow,
-    /// Every segment's `_data` rows (segment leaves + tombstone pages) to
-    /// physically delete, reclaiming the whole on-disk corpus.
-    pub deleted_data_rowids: Vec<i64>,
 }
 
-/// Encode a contentless `'delete-all'` maintenance command: drop every on-disk
-/// segment and reset the structure + averages to empty, WITHOUT hydrating or
-/// rebuilding the corpus.
+/// Encode a contentless `'delete-all'` maintenance command: reset the structure
+/// and averages to empty, WITHOUT hydrating or rebuilding the corpus. They are
+/// the only `_data` rows left after it.
 ///
 /// This preserves the lazy-read invariant this epic exists to keep.
 ///
-/// Reads nothing but the decoded structure, so it is `O(segments)` regardless
-/// of corpus size. The structure cookie survives, and the table stays in its
+/// The structure cookie survives, and the table stays in its
 /// current (legacy or v2 origin-tracking) mode: `origin_counter` is kept `> 0`
 /// in-memory so `encode` re-emits the v2 marker (the counter value is not a
 /// persisted field — decode reconstructs it to `1` for an emptied index, which
-/// is safe since no live segments remain). Mirrors the
-/// segment `_data`-rowid enumeration used by [`encode_merged_segment`]
-/// (segment leaves over `pgno_first..=pgno_last` plus `0..tombstone_page_count`
-/// tombstone pages), which is complete for lazily-written segments.
+/// is safe since no live segments remain).
+#[must_use]
 pub fn encode_contentless_delete_all_flush(
     existing_structure: &Fts5StructureRecord,
     column_count: usize,
-) -> Result<Fts5DeleteAllFlush> {
-    let mut deleted_data_rowids = Vec::new();
-    for level in &existing_structure.levels {
-        for segment in &level.segments {
-            for pgno in segment.pgno_first..=segment.pgno_last {
-                deleted_data_rowids.push(
-                    Fts5DataRowid::SegmentLeaf {
-                        segid: segment.segid,
-                        pgno,
-                    }
-                    .encode()?,
-                );
-            }
-            for hash_pgno in 0..segment.tombstone_page_count {
-                deleted_data_rowids.push(
-                    Fts5DataRowid::Tombstone {
-                        segid: segment.segid,
-                        hash_pgno,
-                    }
-                    .encode()?,
-                );
-            }
-        }
-    }
-
+) -> Fts5DeleteAllFlush {
     let mut structure = existing_structure.clone();
     structure.levels.clear();
     structure.write_counter = structure.write_counter.saturating_add(1);
@@ -2025,11 +1995,10 @@ pub fn encode_contentless_delete_all_flush(
     // record counts INDEXED documents, of which there are now none.
     let averages = Fts5AveragesRecord::new(0, vec![0; column_count]);
 
-    Ok(Fts5DeleteAllFlush {
+    Fts5DeleteAllFlush {
         structure_data_row: Fts5DataRow::new(FTS5_STRUCTURE_ROWID, structure.encode()),
         averages_data_row: Fts5DataRow::new(FTS5_AVERAGES_ROWID, averages.encode()),
-        deleted_data_rowids,
-    })
+    }
 }
 
 /// The persist payload for merging several on-disk segments into one.
@@ -2903,6 +2872,7 @@ pub enum Fts5MergeKind {
     Auto,
     Crisis,
     Optimize,
+    User,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2965,6 +2935,65 @@ impl Fts5MergeScheduler {
         }
 
         None
+    }
+
+    /// What `'merge'` with a positive count merges next: all of one level.
+    ///
+    /// As in stock's `fts5IndexMerge`, that is the level with the most
+    /// segments if it has `usermerge` of them (a paused merge goes on first),
+    /// or else the one with the largest share of deleted rows if that reaches
+    /// `deletemerge` percent.
+    #[must_use]
+    pub fn user_plan(
+        &self,
+        structure: &Fts5StructureRecord,
+        delete_merge: i64,
+    ) -> Option<Fts5MergePlan> {
+        let (mut best, mut most) = (0, 0);
+        for (level, record) in structure.levels.iter().enumerate() {
+            let paused = usize::try_from(record.merge_inputs).unwrap_or(usize::MAX);
+            if paused > most {
+                (best, most) = (level, self.usermerge);
+            }
+            if paused > 0 {
+                break;
+            }
+            if record.segments.len() > most {
+                (best, most) = (level, record.segments.len());
+            }
+        }
+        let mut plan = (most > 0 && most >= self.usermerge).then_some(best);
+        if plan.is_none() && delete_merge > 0 {
+            let mut largest = 0;
+            for (level, record) in structure.levels.iter().enumerate() {
+                let (rows, deleted) =
+                    record
+                        .segments
+                        .iter()
+                        .fold((0_u64, 0_u64), |(rows, deleted), segment| {
+                            (
+                                rows.saturating_add(segment.entry_count),
+                                deleted.saturating_add(segment.tombstone_entry_count),
+                            )
+                        });
+                let share = deleted.saturating_mul(100).checked_div(rows).unwrap_or(0);
+                if share >= delete_merge.unsigned_abs() && share > largest {
+                    largest = share;
+                    plan = Some(level);
+                }
+                if record.merge_inputs != 0 {
+                    break;
+                }
+            }
+        }
+        let level = plan?;
+        let segment_count = structure.levels[level].segments.len();
+        Some(Fts5MergePlan {
+            kind: Fts5MergeKind::User,
+            level,
+            segment_count,
+            merge_inputs: u32::try_from(segment_count).unwrap_or(u32::MAX),
+        })
     }
 
     #[must_use]
@@ -3489,9 +3518,11 @@ impl Fts5ScoreSnapshot {
         // Stock asks for the size first. A row without one was deleted from
         // the table while the index still lists it, and stock refuses it.
         let missing = || {
-            Fts5QueryError::ShadowStorage(format!(
-                "database disk image is malformed: row {rowid} is indexed but has no size"
-            ))
+            shadow_query_storage_error(FrankenError::VirtualTableCorrupt {
+                detail: format!(
+                    "database disk image is malformed: row {rowid} is indexed but has no size"
+                ),
+            })
         };
         let stored = self
             .lengths
@@ -3750,6 +3781,24 @@ pub trait Fts5OnDiskReader {
 
     /// Raw `_data.block` bytes for an encoded id, or `None` if the row is absent.
     async fn read_data_block(&mut self, id: i64) -> Result<Option<Vec<u8>>>;
+
+    /// The structure record, which lists the segments. `CREATE` writes the
+    /// first one, so an index without it is damaged and not empty: a write that
+    /// took it for empty would replace the index by its own rows.
+    async fn read_structure(&mut self) -> Result<Fts5StructureRecord> {
+        match self.read_data_block(FTS5_STRUCTURE_ROWID).await? {
+            Some(block) => Fts5StructureRecord::decode(&block),
+            None => Err(fts5_data_error("the structure record is missing")),
+        }
+    }
+
+    /// The totals ranking and writes go by. `CREATE` writes them as well.
+    async fn read_averages(&mut self, column_count: usize) -> Result<Fts5AveragesRecord> {
+        match self.read_data_block(FTS5_AVERAGES_ROWID).await? {
+            Some(block) => Fts5AveragesRecord::decode(&block, column_count),
+            None => Err(fts5_data_error("the averages record is missing")),
+        }
+    }
 
     /// The `_idx` leaf page to begin scanning for `term` within segment
     /// `segid`: the page of the largest indexed term `<= term`. `None` means
@@ -4589,8 +4638,12 @@ fn apply_config_metadata_row(
     value.is_some()
 }
 
+/// The index holds something that no FTS5 writes, `SQLITE_CORRUPT_VTAB`. A
+/// program that rebuilds a damaged index goes by this code.
 fn fts5_data_error(detail: impl Into<String>) -> FrankenError {
-    FrankenError::function_error(format!("fts5: corrupt %_data record: {}", detail.into()))
+    FrankenError::VirtualTableCorrupt {
+        detail: format!("fts5: corrupt %_data record: {}", detail.into()),
+    }
 }
 
 fn fts5_push_varint(block: &mut Vec<u8>, value: u64) {
@@ -6219,7 +6272,7 @@ const FTS5_PARSER_STACK: usize = 99;
 const FTS5_DEFAULT_NEAR_DISTANCE: u32 = 10;
 
 /// Why a MATCH query was refused, in SQLite's words.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Fts5QueryError {
     /// The query breaks the grammar at this token (empty at the query's end).
     Syntax(String),
@@ -6235,8 +6288,18 @@ pub enum Fts5QueryError {
     UnsupportedByDetail(&'static str),
     /// `MATCH '*name'` asks SQLite for one of its internal counters.
     UnknownSpecialQuery(String),
-    ShadowStorage(String),
+    /// The index could not be read: the statement was interrupted, the file
+    /// below failed or was locked, or what the index holds is damaged.
+    Storage(Box<FrankenError>),
 }
+
+impl PartialEq for Fts5QueryError {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_string() == other.to_string()
+    }
+}
+
+impl Eq for Fts5QueryError {}
 
 impl std::fmt::Display for Fts5QueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -6252,14 +6315,17 @@ impl std::fmt::Display for Fts5QueryError {
             ),
             Self::UnsupportedByDetail(queries) => write!(f, "fts5: {queries}"),
             Self::UnknownSpecialQuery(name) => write!(f, "unknown special query: {name}"),
-            Self::ShadowStorage(detail) => write!(f, "FTS5 shadow storage error: {detail}"),
+            Self::Storage(error) => write!(f, "{error}"),
         }
     }
 }
 
 impl From<Fts5QueryError> for FrankenError {
     fn from(error: Fts5QueryError) -> Self {
-        Self::function_error(error.to_string())
+        match error {
+            Fts5QueryError::Storage(error) => *error,
+            refused => Self::function_error(refused.to_string()),
+        }
     }
 }
 
@@ -8155,7 +8221,7 @@ fn difference_sorted(a: &[i64], b: &[i64]) -> Vec<i64> {
 }
 
 fn shadow_query_storage_error(error: FrankenError) -> Fts5QueryError {
-    Fts5QueryError::ShadowStorage(error.to_string())
+    Fts5QueryError::Storage(Box::new(error))
 }
 
 /// Report the occurrences that decoded doclist entries hold.
@@ -8382,8 +8448,8 @@ pub struct Fts5LazyQuery<'a, R: Fts5OnDiskReader> {
     columns: &'a [String],
     tokenizer: &'a dyn Fts5Tokenizer,
     detail: DetailMode,
-    structure: Fts5StructureRecord,
-    averages: Option<Fts5AveragesRecord>,
+    /// None until [`Self::prefetch_corpus`] has read it.
+    corpus: Option<Fts5Corpus>,
     column_count: usize,
     doclist_cache: HashMap<Fts5PhraseTerm, Vec<Fts5DoclistEntry>>,
     /// None for a row that has no `%_docsize` row.
@@ -8391,80 +8457,24 @@ pub struct Fts5LazyQuery<'a, R: Fts5OnDiskReader> {
 }
 
 impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
-    /// Build a lazy query over `reader`, reading the structure (id=10) and
-    /// averages (id=1) records ONCE up front. A missing structure row means an
-    /// empty index (every query yields nothing); a missing averages row leaves
-    /// BM25 `N`/`avgdl` at zero (a freshly flushed segment always writes it).
-    pub async fn new(
+    /// Build a lazy query over `reader`. Nothing is read before the query's text
+    /// is parsed: a mistake in it is reported even where the index is damaged.
+    pub fn new(
         reader: &'a mut R,
         columns: &'a [String],
         tokenizer: &'a dyn Fts5Tokenizer,
         detail: DetailMode,
-    ) -> std::result::Result<Self, Fts5QueryError> {
-        let dbg = std::env::var("FSQLITE_FTS5_SCANDBG").is_ok();
-        if dbg {
-            eprintln!("FTS5_SCANDBG LazyQuery::new start (reading structure)");
-        }
-        let column_count = columns.len();
-        let structure = match reader
-            .read_data_block(FTS5_STRUCTURE_ROWID)
-            .await
-            .map_err(shadow_query_storage_error)?
-        {
-            Some(block) => {
-                if dbg {
-                    eprintln!(
-                        "FTS5_SCANDBG   structure block {} bytes; decoding",
-                        block.len()
-                    );
-                }
-                let s = Fts5StructureRecord::decode(&block).map_err(shadow_query_storage_error)?;
-                if dbg {
-                    let seg: usize = s.levels.iter().map(|l| l.segments.len()).sum();
-                    eprintln!(
-                        "FTS5_SCANDBG   structure decoded: levels={} segments={seg} origin_tracking={}",
-                        s.levels.len(),
-                        s.uses_origin_tracking()
-                    );
-                    for (li, level) in s.levels.iter().enumerate() {
-                        for seg in &level.segments {
-                            eprintln!(
-                                "FTS5_SCANDBG     L{li} segid={} pgno_first={} pgno_last={} tomb_pages={} entry_count={}",
-                                seg.segid,
-                                seg.pgno_first,
-                                seg.pgno_last,
-                                seg.tombstone_page_count,
-                                seg.entry_count
-                            );
-                        }
-                    }
-                }
-                s
-            }
-            None => Fts5StructureRecord::empty_legacy(0),
-        };
-        let averages = match reader
-            .read_data_block(FTS5_AVERAGES_ROWID)
-            .await
-            .map_err(shadow_query_storage_error)?
-        {
-            Some(block) => Some(
-                Fts5AveragesRecord::decode(&block, column_count)
-                    .map_err(shadow_query_storage_error)?,
-            ),
-            None => None,
-        };
-        Ok(Self {
+    ) -> Self {
+        Self {
             reader,
             columns,
             tokenizer,
             detail,
-            structure,
-            averages,
-            column_count,
+            corpus: None,
+            column_count: columns.len(),
             doclist_cache: HashMap::new(),
             docsize_cache: HashMap::new(),
-        })
+        }
     }
 
     fn parse_queries<'q, Q>(
@@ -8508,6 +8518,7 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
         let matching_docs = self.rows_matching_all(&queries)?;
         let t2 = self.reader.diagnostic_time();
         let n_docs = matching_docs.len();
+        self.prefetch_corpus().await?;
         self.prefetch_doc_lengths(&matching_docs).await?;
         let t3 = self.reader.diagnostic_time();
         let ranked = self.rank_rows(matching_docs, &queries, weights);
@@ -8573,11 +8584,20 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
     }
 
     /// Read the postings of every term of `queries`: evaluation itself cannot
-    /// wait for the disk.
+    /// wait for the disk. The structure record comes first, and even for a
+    /// query without a term, as in SQLite.
     async fn prefetch_query_doclists(
         &mut self,
         queries: &[Fts5Expr],
     ) -> std::result::Result<(), Fts5QueryError> {
+        let structure = self
+            .reader
+            .read_structure()
+            .await
+            .map_err(shadow_query_storage_error)?;
+        if std::env::var("FSQLITE_FTS5_SCANDBG").is_ok() {
+            eprintln!("FTS5_SCANDBG   structure: {structure:?}");
+        }
         let mut terms = Vec::new();
         for query in queries {
             query.collect_terms(&mut terms);
@@ -8588,14 +8608,26 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
             }
             let (reader, key) = (&mut *self.reader, term.text.as_bytes());
             let entries = if term.prefix {
-                lazy_prefix_doclist_entries_for_detail(reader, &self.structure, key, self.detail)
-                    .await
+                lazy_prefix_doclist_entries_for_detail(reader, &structure, key, self.detail).await
             } else {
-                lazy_exact_doclist_entries_for_detail(reader, &self.structure, key, self.detail)
-                    .await
+                lazy_exact_doclist_entries_for_detail(reader, &structure, key, self.detail).await
             }
             .map_err(shadow_query_storage_error)?;
             self.doclist_cache.insert(term, entries);
+        }
+        Ok(())
+    }
+
+    /// Read the averages record (id=1), which only ranking uses. As in SQLite,
+    /// damage in it does not keep a plain MATCH from its rows.
+    async fn prefetch_corpus(&mut self) -> std::result::Result<(), Fts5QueryError> {
+        if self.corpus.is_none() {
+            let averages = self
+                .reader
+                .read_averages(self.column_count)
+                .await
+                .map_err(shadow_query_storage_error)?;
+            self.corpus = Some(averages.corpus());
         }
         Ok(())
     }
@@ -8628,7 +8660,10 @@ impl<R: Fts5OnDiskReader> Fts5TermSource for Fts5LazyQuery<'_, R> {
         visit: &mut dyn FnMut(i64, u32, &[u32]),
     ) -> std::result::Result<(), Fts5QueryError> {
         let entries = self.doclist_cache.get(term).ok_or_else(|| {
-            Fts5QueryError::ShadowStorage(format!("doclist `{}` was not prefetched", term.text))
+            shadow_query_storage_error(FrankenError::internal(format!(
+                "FTS5 doclist `{}` was not prefetched",
+                term.text
+            )))
         })?;
         visit_doclist_entries(entries, visit);
         Ok(())
@@ -8636,13 +8671,16 @@ impl<R: Fts5OnDiskReader> Fts5TermSource for Fts5LazyQuery<'_, R> {
 
     fn stored_length(&self, rowid: i64) -> std::result::Result<Option<u32>, Fts5QueryError> {
         self.docsize_cache.get(&rowid).copied().ok_or_else(|| {
-            Fts5QueryError::ShadowStorage(format!("docsize row {rowid} was not prefetched"))
+            shadow_query_storage_error(FrankenError::internal(format!(
+                "FTS5 docsize row {rowid} was not prefetched"
+            )))
         })
     }
 
     fn corpus(&self) -> std::result::Result<Fts5Corpus, Fts5QueryError> {
-        let averages = self.averages.as_ref();
-        Ok(averages.map_or_else(Fts5Corpus::default, Fts5AveragesRecord::corpus))
+        self.corpus.ok_or_else(|| {
+            shadow_query_storage_error(FrankenError::internal("FTS5 averages were not prefetched"))
+        })
     }
 }
 
@@ -9590,9 +9628,9 @@ impl Fts5Table {
         Q: Copy + Into<Fts5MatchQuery<'q>>,
     {
         if self.is_lazy_on_disk() {
-            return Err(Fts5QueryError::ShadowStorage(
-                "lazy FTS5 match requires an on-disk reader".to_owned(),
-            ));
+            return Err(shadow_query_storage_error(FrankenError::internal(
+                "lazy FTS5 match requires an on-disk reader",
+            )));
         }
         let queries = self.parse_queries(queries)?;
         self.with_term_source(|index| index.rows_matching_all(&queries))
@@ -9818,8 +9856,7 @@ impl Fts5Table {
             &self.columns,
             tokenizer.as_ref(),
             self.config.detail_mode(),
-        )
-        .await?;
+        );
         let ranked = query.search_queries_with_weights(queries, weights).await?;
         let t_content = query.reader.diagnostic_time();
         let n_ranked = ranked.len();
@@ -9857,8 +9894,7 @@ impl Fts5Table {
             &self.columns,
             tokenizer.as_ref(),
             self.config.detail_mode(),
-        )
-        .await?;
+        );
         let rowids = query.matched_rowids(queries).await?;
         let t_content = query.reader.diagnostic_time();
         let n = rowids.len();
@@ -9949,10 +9985,10 @@ impl Fts5Table {
         let queries = self.parse_queries(queries)?;
         let tokenizer = self.create_tokenizer_instance();
         let detail = self.config.detail_mode();
-        let mut index =
-            Fts5LazyQuery::new(reader, &self.columns, tokenizer.as_ref(), detail).await?;
+        let mut index = Fts5LazyQuery::new(reader, &self.columns, tokenizer.as_ref(), detail);
         index.prefetch_query_doclists(&queries).await?;
         let rows = index.rows_matching_all(&queries)?;
+        index.prefetch_corpus().await?;
         if self.config.columnsize_enabled() {
             index.prefetch_doc_lengths(&rows).await?;
         }
@@ -15589,7 +15625,7 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_contentless_delete_all_flush_resets_and_deletes_all_segments() {
+    fn test_encode_contentless_delete_all_flush_resets_the_index() {
         // Two segments across two levels; segid 2 spans three leaves and carries
         // two tombstone pages. Origin tracking (v2) is active.
         let structure = Fts5StructureRecord {
@@ -15608,7 +15644,7 @@ mod tests {
             ],
         };
 
-        let flush = encode_contentless_delete_all_flush(&structure, 2).unwrap();
+        let flush = encode_contentless_delete_all_flush(&structure, 2);
 
         // Structure reset: no levels; cookie preserved; write_counter bumped;
         // v2 mode preserved. origin_counter is not persisted — decode
@@ -15633,39 +15669,6 @@ mod tests {
             flush.averages_data_row.block.is_empty(),
             "zeroed averages encode to an empty block"
         );
-
-        // Delete list = every segment's leaves (segid1: pgno 1; segid2: pgno
-        // 1..=3) plus segid2's two tombstone pages.
-        let mut want: Vec<i64> = vec![
-            Fts5DataRowid::SegmentLeaf { segid: 1, pgno: 1 }
-                .encode()
-                .unwrap(),
-            Fts5DataRowid::SegmentLeaf { segid: 2, pgno: 1 }
-                .encode()
-                .unwrap(),
-            Fts5DataRowid::SegmentLeaf { segid: 2, pgno: 2 }
-                .encode()
-                .unwrap(),
-            Fts5DataRowid::SegmentLeaf { segid: 2, pgno: 3 }
-                .encode()
-                .unwrap(),
-            Fts5DataRowid::Tombstone {
-                segid: 2,
-                hash_pgno: 0,
-            }
-            .encode()
-            .unwrap(),
-            Fts5DataRowid::Tombstone {
-                segid: 2,
-                hash_pgno: 1,
-            }
-            .encode()
-            .unwrap(),
-        ];
-        want.sort_unstable();
-        let mut got = flush.deleted_data_rowids.clone();
-        got.sort_unstable();
-        assert_eq!(got, want, "delete-all enumerates every segment's data rows");
     }
 
     #[test]
@@ -15681,7 +15684,7 @@ mod tests {
             )],
         };
 
-        let flush = encode_contentless_delete_all_flush(&structure, 1).unwrap();
+        let flush = encode_contentless_delete_all_flush(&structure, 1);
         let reset = Fts5StructureRecord::decode(&flush.structure_data_row.block).unwrap();
         assert!(reset.levels.is_empty());
         assert!(
@@ -15689,15 +15692,6 @@ mod tests {
             "legacy structure stays legacy after delete-all"
         );
         assert_eq!(reset.write_counter, 3, "write_counter bumped");
-        assert_eq!(
-            flush.deleted_data_rowids,
-            vec![
-                Fts5DataRowid::SegmentLeaf { segid: 1, pgno: 1 }
-                    .encode()
-                    .unwrap()
-            ],
-            "single-leaf segment enumerated"
-        );
     }
 
     #[test]
@@ -16462,6 +16456,51 @@ mod tests {
             scheduler.next_plan(&crisis).map(|plan| plan.kind),
             Some(Fts5MergeKind::Crisis)
         );
+    }
+
+    #[test]
+    fn test_fts5_user_merge_takes_what_stock_takes() {
+        let scheduler = Fts5MergeScheduler {
+            automerge: 0,
+            usermerge: 3,
+            crisismerge: 16,
+        };
+        // One level per entry: the inputs of a paused merge, and how many of
+        // the 100 rows of each of its segments are deleted.
+        let plan = |levels: &[(u32, &[u64])], delete_merge| {
+            let segment = |deleted: &u64| {
+                Fts5StructureSegment::new(1, 1, 1).with_origin_tracking(1, 1, 1, *deleted, 100)
+            };
+            let structure = Fts5StructureRecord {
+                cookie: 0,
+                write_counter: 0,
+                origin_counter: 1,
+                levels: levels
+                    .iter()
+                    .map(|(paused, segments)| {
+                        Fts5StructureLevel::new(*paused, segments.iter().map(segment).collect())
+                    })
+                    .collect(),
+            };
+            scheduler
+                .user_plan(&structure, delete_merge)
+                .map(|plan| (plan.level, plan.segment_count))
+        };
+
+        assert_eq!(plan(&[], 10), None);
+        assert_eq!(plan(&[(0, &[0, 0]), (0, &[0, 0])], 10), None);
+        assert_eq!(plan(&[(0, &[0; 3]), (0, &[0; 4])], 10), Some((1, 4)));
+        // A paused merge goes on although its level has too few segments, but
+        // not before a level above it that has more than it has inputs.
+        assert_eq!(plan(&[(2, &[0; 2]), (0, &[0; 9])], 10), Some((0, 2)));
+        assert_eq!(plan(&[(0, &[0; 4]), (3, &[0; 3])], 10), Some((0, 4)));
+        assert_eq!(plan(&[(0, &[0; 3]), (4, &[0; 4])], 10), Some((1, 4)));
+        // Deleted rows count only where no level is full.
+        assert_eq!(plan(&[(0, &[5]), (0, &[20])], 10), Some((1, 1)));
+        assert_eq!(plan(&[(0, &[20, 0]), (0, &[20])], 10), Some((1, 1)));
+        assert_eq!(plan(&[(0, &[0; 3]), (0, &[90])], 10), Some((0, 3)));
+        assert_eq!(plan(&[(0, &[5]), (0, &[20])], 21), None);
+        assert_eq!(plan(&[(0, &[100])], 0), None);
     }
 
     #[test]

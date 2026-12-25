@@ -162,7 +162,7 @@ impl Connection {
         } else {
             self.validate_database_integrity_reporting(quick, scope, &mut reports).await
         };
-        if let Err(error) = &structural && error.is_transient() {
+        if let Err(error) = &structural && check_was_cut_short(error) {
             return structural;
         }
         if !reports.findings.is_empty() {
@@ -208,7 +208,7 @@ impl Connection {
                 *remaining -= findings.len();
                 rows.extend(findings);
             }
-            Err(error) if error.is_transient() => return Err(error),
+            Err(error) if check_was_cut_short(&error) => return Err(error),
             Err(error) => {
                 *remaining -= 1;
                 rows.push(if schema == "main" {
@@ -488,6 +488,13 @@ fn integrity_check_error_limit(value: Option<&fsqlite_ast::PragmaValue>) -> usiz
         }
         _ => 100,
     }
+}
+
+/// Whether an integrity check stopped for a reason that says nothing about the
+/// database: a lock, or an interrupted statement. It then ends the statement,
+/// and is not one of its findings.
+pub(super) fn check_was_cut_short(error: &FrankenError) -> bool {
+    error.is_transient() || matches!(error, FrankenError::Abort | FrankenError::Interrupt)
 }
 
 /// `PRAGMA integrity_check(T)` / `('T')` limits the check to one table.

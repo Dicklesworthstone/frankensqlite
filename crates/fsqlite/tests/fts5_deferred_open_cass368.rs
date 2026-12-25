@@ -1,10 +1,10 @@
 //! Regression for cass GH #368 defect 3: a database whose FTS5 `%_data` shadow
 //! structure record is corrupt could not be opened even to repair it, because
-//! the schema reload read + validated that record on every open. Ordinary opens
-//! now leave the record of a contentless table to the first query. The
-//! `open_existing_schema_only_deferred_fts5` family keeps the bare (empty) FTS5
-//! vtab and skips the `%_data` read, so a repair path can drop+recreate the
-//! corrupt shadow.
+//! the schema reload read and validated that record on every open. Now, as in
+//! SQLite, every open succeeds and the statement that reads the index reports
+//! the damage. The `open_existing_schema_only_deferred_fts5` family keeps the
+//! bare (empty) FTS5 vtab and skips the `%_data` read, so a repair path can
+//! drop+recreate the corrupt shadow.
 //!
 //! Run: `cargo test -p fsqlite --features fts5 --test fts5_deferred_open_cass368`
 
@@ -52,23 +52,18 @@ fn deferred_fts5_open_survives_corrupt_shadow_structure() {
             .expect("overwrite fts5 structure record");
         }
 
-        // A normal existing-schema open binds the table without reading it, as
-        // stock does (1e4db3c69). The first query to read the corrupt record
-        // reports it: no rows would be a wrong answer.
-        {
-            let normal = Connection::open_existing_schema_only(&path)
-                .await
-                .expect("an open reads no FTS5 structure record");
-            let error = normal
-                .query("SELECT rowid FROM idx WHERE idx MATCH 'hello'")
-                .await
-                .expect_err("a MATCH must not answer from a corrupt FTS5 structure record");
-            let message = format!("{error:#}");
-            assert!(
-                message.contains("%_data"),
-                "expected an FTS5 %_data corruption error, got: {message}"
-            );
-        }
+        // A normal existing-schema open succeeds, as SQLite's does. A MATCH then
+        // reports the damage, here as there `SQLITE_CORRUPT_VTAB`.
+        let normal = Connection::open_existing_schema_only(&path)
+            .await
+            .expect("damage in one index must not keep the database from opening");
+        let error = normal
+            .query("SELECT rowid FROM idx WHERE idx MATCH 'hello'")
+            .await
+            .expect_err("a MATCH cannot be answered from a corrupt structure record");
+        assert_eq!(error.extended_error_code(), 267, "{error}");
+        assert!(error.to_string().contains("%_data"), "{error}");
+        drop(normal);
 
         // The deferred-hydration repair open must SUCCEED: it keeps the bare FTS5
         // vtab and never reads %_data (#368 defect 3), so a repair path can now
