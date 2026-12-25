@@ -479,7 +479,7 @@ impl Connection {
             return Ok(None);
         }
         let identity = self.insert_replay_identity();
-        let program = self.compile_table_insert(insert, None).await?;
+        let program = self.compile_table_insert(insert, None, false).await?;
         if self.insert_replay_identity() != identity {
             return Ok(None);
         }
@@ -2550,6 +2550,10 @@ impl Connection {
                             insert.table.schema.as_deref(),
                             affected,
                             last_insert_rowid,
+                            self.allocated_autoincrement_rowid(
+                                &insert.table.name,
+                                insert.table.schema.as_deref(),
+                            ),
                         ))
                         .await?;
                     }
@@ -2987,15 +2991,6 @@ impl Connection {
             self.log_mem_execution_fallback("insert", "with_clause_materialization")?;
             return Box::pin(self.execute_insert_with_ctes(insert, params)).await;
         }
-        // bd-vtvdt: TEMP tables suppress separate index B-trees in codegen
-        // because `MemTable` enforces uniqueness directly (honoring implicit
-        // bytewise keys vs live named collation overrides). Execute TEMP
-        // UPSERTs row-by-row against the live `MemTable` and real table schema
-        // so `ON CONFLICT(...) DO NOTHING / DO UPDATE` resolves every arbiter
-        // with SQLite's exact collation rules.
-        if !insert.upsert.is_empty() && self.targets_temp_table(&insert.table) {
-            return Box::pin(self.execute_temp_table_upsert(insert, params)).await;
-        }
 
         let table_name = &insert.table.name;
         let insert_event = fsqlite_ast::TriggerEvent::Insert;
@@ -3005,71 +3000,25 @@ impl Connection {
             fsqlite_ast::TriggerTiming::Before,
             &insert_event,
         );
-        let has_after_insert =
-            self.has_matching_triggers(table_name, fsqlite_ast::TriggerTiming::After, &insert_event);
-        // bd-y7old: a conflicting ON CONFLICT DO UPDATE resolves to the
-        // UPDATE path, so it must fire BEFORE/AFTER UPDATE triggers (and
-        // NOT AFTER INSERT). Compute their presence for the DO-UPDATE case.
+        let has_after_insert = self.has_matching_triggers(
+            table_name,
+            fsqlite_ast::TriggerTiming::After,
+            &insert_event,
+        );
+        let insert_has_outbound_fk = self.insert_has_outbound_fk(insert);
         let is_do_update_upsert = insert
             .upsert
             .iter()
             .any(|clause| matches!(clause.action, fsqlite_ast::UpsertAction::Update { .. }));
-        // `UPDATE OF <cols>` triggers match on the SET-assigned columns.
-        // The exact event depends on WHICH ON CONFLICT clause is taken,
-        // which is only known after conflict routing (bd-bwm0x): with
-        // multiple DO-UPDATE clauses a LATER clause with different SET
-        // columns can be the one applied. Here we only need a COARSE gate —
-        // whether ANY DO-UPDATE clause could fire a BEFORE/AFTER UPDATE
-        // trigger — to decide whether the (potentially expensive) conflict
-        // routing runs at all. Use the union of every DO-UPDATE clause's
-        // SET columns; the precise taken-clause event is derived below.
-        let table_has_upsert_update_trigger = if is_do_update_upsert {
-            let upsert_all_update_cols: Vec<String> = insert
-                .upsert
-                .iter()
-                .filter_map(|clause| match &clause.action {
-                    fsqlite_ast::UpsertAction::Update { assignments, .. } => {
-                        Some(Self::assignment_target_column_names(assignments))
-                    }
-                    fsqlite_ast::UpsertAction::Nothing => None,
-                })
-                .flatten()
-                .collect();
-            let coarse_update_event = fsqlite_ast::TriggerEvent::Update(upsert_all_update_cols);
-            self.has_matching_triggers(
-                table_name,
-                fsqlite_ast::TriggerTiming::Before,
-                &coarse_update_event,
-            ) || self.has_matching_triggers(
-                table_name,
-                fsqlite_ast::TriggerTiming::After,
-                &coarse_update_event,
-            )
-        } else {
-            false
-        };
-        // bd-d8s37: a conflicting DO UPDATE on a foreign-key parent table must
-        // enforce ON UPDATE RESTRICT / NO ACTION and execute ON UPDATE CASCADE /
-        // SET NULL / SET DEFAULT before the parent's AFTER UPDATE triggers fire.
-        let table_has_upsert_fk_parent_work = is_do_update_upsert
-            && self.fk_cascade_propagation_enabled()
-            && self.table_is_foreign_key_parent(table_name);
-        // bd-jxurb: a DO UPDATE subquery the compiled program cannot answer
-        // is bound for each row's conflicting row, one row at a time.
-        let upsert_binds_subqueries = is_do_update_upsert
+        // bd-y2qch: a conflicting row of a DO UPDATE is an UPDATE of the row
+        // it met. The INSERT program applies it itself when nothing but that
+        // row is concerned; otherwise the program reports the conflict and
+        // the DO UPDATE runs as an UPDATE statement, one attempted row at a
+        // time.
+        let upsert_reports_conflict = is_do_update_upsert
             && !is_live_vtab
-            && self.upsert_has_uncompiled_correlated_subquery(insert);
-        // The conflict/OLD-NEW plan is needed whenever a conflicting row
-        // would change which triggers fire or enforce parent-side FK actions:
-        // BEFORE/AFTER UPDATE must fire for the update, AFTER INSERT must be
-        // SUPPRESSED because no insert happened, and parent-side ON UPDATE FK
-        // checks/cascades must run on the updated parent key; or when the
-        // conflicting row binds the DO UPDATE's subqueries.
-        let upsert_needs_conflict_plan = is_do_update_upsert
             && (has_after_insert
-                || table_has_upsert_update_trigger
-                || table_has_upsert_fk_parent_work
-                || upsert_binds_subqueries);
+                || self.upsert_update_needs_a_statement(insert, insert_has_outbound_fk));
         if is_live_vtab {
             if !insert.returning.is_empty() {
                 return Err(FrankenError::NotImplemented(
@@ -3109,7 +3058,6 @@ impl Connection {
         } else {
             None
         };
-        let insert_has_outbound_fk = self.insert_has_outbound_fk(insert);
         let insert_may_delete_fk_parent = self.insert_may_delete_fk_parent_victim(insert);
         let insert_supports_batched_fk =
             insert_has_outbound_fk && self.insert_supports_batched_fk_replay(insert);
@@ -3175,7 +3123,7 @@ impl Connection {
             // even under PRAGMA foreign_keys = ON.
             let needs_row_by_row_replay = has_before_insert
                 || has_after_insert
-                || upsert_needs_conflict_plan
+                || upsert_reports_conflict
                 || returning_projection.is_some()
                 || insert_has_outbound_fk
                 || insert_may_delete_fk_parent;
@@ -3208,7 +3156,7 @@ impl Connection {
             }
         }
         // bd-5ofes (GH#496): multi-row INSERT VALUES only needs row-by-row
-        // replay for triggers, UPSERT conflict routing, deferred RETURNING,
+        // replay for triggers, reported UPSERT conflicts, deferred RETURNING,
         // non-batched FK shapes (OR IGNORE/REPLACE/FAIL/ROLLBACK, parent
         // replace victims, generated/IPK/volatile-default FK columns), or
         // small (<64) outbound-FK VALUES containing volatile/subquery
@@ -3220,7 +3168,7 @@ impl Connection {
             && rows.len() > 1
             && (has_before_insert
                 || has_after_insert
-                || upsert_needs_conflict_plan
+                || upsert_reports_conflict
                 || returning_projection.is_some()
                 || insert_needs_row_by_row_fk
                 || (insert_supports_batched_fk
@@ -3292,16 +3240,13 @@ impl Connection {
             let _ = self.execute_morsel_insert(insert, source_rows).await?;
             return Ok(Vec::new());
         }
-        // bd-newim: the triggers' NEW row, the upsert's conflict plan and the
-        // foreign key check are computed apart from the row the program
-        // writes. A value that differs between two evaluations
-        // (`hex(randomblob(16))`) is evaluated here, once, and bound.
+        // bd-newim: the triggers' NEW row and the foreign key check are
+        // computed apart from the row the program writes. A value that differs
+        // between two evaluations (`hex(randomblob(16))`) is evaluated here,
+        // once, and bound.
         let frozen_insert;
         let (statement, insert, params, precompiled) = if !is_live_vtab
-            && (has_before_insert
-                || has_after_insert
-                || upsert_needs_conflict_plan
-                || insert_has_outbound_fk)
+            && (has_before_insert || has_after_insert || insert_has_outbound_fk)
             && let Some(volatile_defaults) = self.volatile_insert_row(insert)
         {
             match Box::pin(self.freeze_volatile_insert_row(insert, params, volatile_defaults))
@@ -3341,7 +3286,7 @@ impl Connection {
         let (mut trigger_new_rows, trigger_new_explicit_rowids): (
             Vec<Vec<SqliteValue>>,
             Vec<Option<i64>>,
-        ) = if has_before_insert || has_after_insert || upsert_needs_conflict_plan {
+        ) = if has_before_insert || has_after_insert {
             if let Some(rows) = live_insert_rows.as_ref() {
                 // Live virtual-table rows are inserted through the module's
                 // xUpdate; the rowid is chosen there, not known pre-insert.
@@ -3478,148 +3423,6 @@ impl Connection {
             (statement, insert, params, precompiled)
         };
 
-        // bd-jxurb: after BEFORE INSERT (whose effects a DO UPDATE sees), the
-        // subqueries the compiled DO UPDATE cannot answer take their values
-        // for this row, and the statement with those values is what the
-        // program is compiled from and what the routing below reads.
-        let bound_upsert;
-        let (statement, insert, precompiled) = if upsert_binds_subqueries {
-            let [attempted] = trigger_new_rows.as_slice() else {
-                return Err(FrankenError::internal(
-                    "an upsert binding its DO UPDATE subqueries needs exactly one attempted row",
-                ));
-            };
-            let bound =
-                Box::pin(self.bind_upsert_uncompiled_subqueries(insert, attempted, params)).await?;
-            bound_upsert = (Statement::Insert(bound.clone()), bound);
-            (&bound_upsert.0, &bound_upsert.1, None)
-        } else {
-            (statement, insert, precompiled)
-        };
-
-        // bd-y7old / bd-bwm0x: a DO UPDATE upsert whose single attempted row
-        // conflicts resolves to the UPDATE path. Determine the conflict +
-        // OLD/NEW BEFORE running the VDBE program (which itself does the
-        // insert-or-update), fire the BEFORE UPDATE trigger here, and
-        // remember to fire AFTER UPDATE / suppress AFTER INSERT below. A
-        // non-conflicting row keeps the ordinary insert path unchanged.
-        //
-        // Routing mirrors the VDBE (bd-aap9u/xa2qv): the FIRST ON CONFLICT
-        // clause whose conflict target is violated is the one applied, so
-        // `route_upsert_conflict` walks the clauses in order and returns the
-        // TAKEN clause's SET columns (for `UPDATE OF <col>` matching) plus
-        // its OLD/NEW plan — not always the first DO-UPDATE clause. Returns
-        // None (fall back to VDBE-only triggers) when no clause conflicts, a
-        // DO NOTHING conflict is taken (AFTER INSERT is then suppressed by
-        // the affected==0 path), an indeterminate conflict target is reached
-        // (expression/partial index, or an omitted target on a table without
-        // an INTEGER PRIMARY KEY), or the taken clause's OLD/NEW cannot be
-        // evaluated.
-        let mut taken_clause = None;
-        let (update_event, has_before_update, has_after_update, upsert_update_plan) =
-            if upsert_needs_conflict_plan && trigger_new_rows.len() == 1 {
-                match self
-                    .route_upsert_conflict(insert, &trigger_new_rows[0], params)
-                    .await?
-                {
-                    Some((clause, event_cols, plan)) => {
-                        taken_clause = Some(clause);
-                        let event = fsqlite_ast::TriggerEvent::Update(event_cols);
-                        let hbu = self.has_matching_triggers(
-                            table_name,
-                            fsqlite_ast::TriggerTiming::Before,
-                            &event,
-                        );
-                        let hau = self.has_matching_triggers(
-                            table_name,
-                            fsqlite_ast::TriggerTiming::After,
-                            &event,
-                        );
-                        (event, hbu, hau, Some(plan))
-                    }
-                    None => (
-                        fsqlite_ast::TriggerEvent::Update(Vec::new()),
-                        false,
-                        false,
-                        None,
-                    ),
-                }
-            } else {
-                (
-                    fsqlite_ast::TriggerEvent::Update(Vec::new()),
-                    false,
-                    false,
-                    None,
-                )
-            };
-        // A conflict (plan present) always suppresses AFTER INSERT — whether
-        // the DO UPDATE ... WHERE applies (an update) or not (a no-op that
-        // still fired only BEFORE INSERT in stock).
-        let upsert_conflicted = upsert_update_plan.is_some();
-        // bd-newim: likewise the program writes the row the taken DO UPDATE's
-        // triggers and parent key actions are given.
-        let frozen_upsert;
-        let (statement, insert, params, precompiled) = match (taken_clause, &upsert_update_plan) {
-            (Some(clause), Some(plan)) => {
-                match self.freeze_volatile_do_update(insert, params, clause, plan)? {
-                    Some((frozen, frozen_params)) => {
-                        frozen_upsert = (Statement::Insert(frozen.clone()), frozen, frozen_params);
-                        let (statement, insert, params) = &frozen_upsert;
-                        (statement, insert, Some(params.as_slice()), None)
-                    }
-                    None => (statement, insert, params, precompiled),
-                }
-            }
-            _ => (statement, insert, params, precompiled),
-        };
-        let upsert_before_update_ignored =
-            if let Some((rowid, old_row, new_row, where_true)) = &upsert_update_plan
-                && *where_true
-                && has_before_update
-            {
-                // bd-nn29x: stock runs the DO UPDATE, and so the triggers
-                // it fires, under ABORT whatever this INSERT's clause is.
-                let _do_update_clause = DmlConflictClauseGuard::new(
-                    &self.dml_conflict_clause,
-                    Some(fsqlite_ast::ConflictAction::Abort),
-                );
-                lean_future(|| {
-                    self.fire_before_triggers(
-                        &insert.table,
-                        &update_event,
-                        Some(old_row),
-                        Some(new_row),
-                        *rowid,
-                        *rowid,
-                    )
-                })
-                .await?
-            } else {
-                false
-            };
-        if upsert_before_update_ignored {
-            // BEFORE UPDATE raised RAISE(IGNORE): skip this row's update
-            // entirely (no mutation, no AFTER UPDATE, no AFTER INSERT).
-            // BEFORE INSERT already fired above.
-            self.reset_statement_change_count();
-            return Ok(Vec::new());
-        }
-
-        // bd-d8s37: Parent-side FK enforcement for a conflicting DO UPDATE arm.
-        // Run AFTER BEFORE UPDATE triggers (so trigger-side child edits are
-        // observed) and BEFORE writing the parent row (so ON UPDATE RESTRICT
-        // rejects cleanly without mutating the table).
-        let mut pending_upsert_fk_actions = Vec::new();
-        if table_has_upsert_fk_parent_work
-            && let Some((_, old_row, new_row, true)) = &upsert_update_plan
-        {
-            pending_upsert_fk_actions =
-                Box::pin(self.check_fk_on_update(table_name, old_row, new_row)).await?;
-            if !pending_upsert_fk_actions.is_empty() {
-                self.ensure_trigger_program_admission_available()?;
-            }
-        }
-
         // Phase 5B.2 (bd-1yi8): INSERT OR REPLACE / INSERT OR IGNORE
         // routes through VDBE which has UPSERT semantics in the
         // Insert opcode (table_move_to + delete + insert). The
@@ -3636,8 +3439,14 @@ impl Connection {
         // later must not re-read a key that an UPSERT changed, nor use the
         // candidate values when defaults, affinity or generated columns have
         // changed them. Multi-row inputs were replayed above so this snapshot
-        // is evaluated before the next row and before AFTER triggers.
-        let fk_snapshot = self.upsert_foreign_key_snapshot(insert);
+        // is evaluated before the next row and before AFTER triggers. A program
+        // that reports its conflict writes only rows it inserts, whose child
+        // keys are checked as any INSERT's.
+        let fk_snapshot = if upsert_reports_conflict {
+            None
+        } else {
+            self.upsert_foreign_key_snapshot(insert)
+        };
         let snapshot_statement = if returning_projection.is_some() || fk_snapshot.is_some() {
             // A snapshot recompiles the statement instead of reusing its
             // prepared program. Number every original placeholder before
@@ -3669,9 +3478,11 @@ impl Connection {
         };
         let arc_prog;
         // A BEFORE trigger can invalidate code compiled at batch entry.
-        // Check again here, after BEFORE and immediately before the write.
+        // Check again here, after BEFORE and immediately before the write. The
+        // caller's program applies its DO UPDATE itself.
         let program: &VdbeProgram = if let Some(p) = precompiled.filter(|_| {
             snapshot_statement.is_none()
+                && !upsert_reports_conflict
                 && replay_identity.is_none_or(|identity| self.insert_replay_identity() == identity)
         }) {
             p
@@ -3684,19 +3495,30 @@ impl Connection {
             );
             record_trace_span_created();
             let _plan_guard = plan_span.enter();
-            let (sql_text, sql_key) =
+            let (mut sql_text, mut sql_key) =
                 self.dispatch_statement_text(params, compiled_statement, |seen| &mut seen.inserts);
+            if upsert_reports_conflict {
+                // Not the program this text names anywhere else.
+                let reporting = format!("{} -- reports its conflict", &*sql_text);
+                sql_key = Self::sql_hash(&reporting);
+                sql_text = DispatchStatementText::Rendered(reporting);
+            }
             // Resolved VALUES subqueries hold this execution's values.
             // A RETURNING snapshot also changes the compiled shape independently
             // of any original SQL text retained by the dispatcher.
-            // bd-jxurb: so do the values bound into an upsert's DO UPDATE.
             let _insert_cache_bypass = (insert_values_have_subquery(insert)
-                || snapshot_statement.is_some()
-                || upsert_binds_subqueries)
-                .then(|| BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true));
+                || snapshot_statement.is_some())
+            .then(|| BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true));
             arc_prog = self
                 .compile_with_cache(sql_key, &sql_text, async |conn| {
-                    conn.compile_table_insert(compiled_insert, params).await
+                    if upsert_reports_conflict && conn.upsert_update_has_compiled_subquery(insert) {
+                        // The reporting program leaves the DO UPDATE out, but
+                        // stock refuses a name its subqueries cannot resolve
+                        // whether or not a row conflicts.
+                        conn.compile_table_insert(insert, params, false).await?;
+                    }
+                    conn.compile_table_insert(compiled_insert, params, upsert_reports_conflict)
+                        .await
                 })
                 .await?;
             &arc_prog
@@ -3731,7 +3553,41 @@ impl Connection {
             }
         };
 
-        if is_do_update_upsert {
+        // bd-y2qch: read before the program's engine is reset by whatever runs
+        // next, the DO UPDATE below, a trigger or a foreign key action.
+        let is_autoincrement = !table_name.eq_ignore_ascii_case("sqlite_sequence")
+            && self.is_autoincrement_target(table_name, insert.table.schema.as_deref());
+        let allocated_rowid = if is_autoincrement {
+            self.allocated_autoincrement_rowid(table_name, insert.table.schema.as_deref())
+        } else {
+            None
+        };
+        if upsert_reports_conflict {
+            if affected == 0
+                && let Some(reported) = rows.pop()
+            {
+                let width = self
+                    .local_dml_target_table(table_name, insert.table.schema.as_deref())
+                    .map_or(0, |table| table.columns.len());
+                let Some(conflict) = UpsertConflict::from_row(reported.values, width) else {
+                    return Err(FrankenError::internal("an upsert's conflict is damaged"));
+                };
+                let returned =
+                    Box::pin(self.execute_upsert_update(insert, params, conflict)).await?;
+                if is_autoincrement {
+                    // The row the clause handled used up its rowid all the same.
+                    Box::pin(self.refresh_autoincrement_sequence_after_insert(
+                        table_name,
+                        insert.table.schema.as_deref(),
+                        0,
+                        None,
+                        allocated_rowid,
+                    ))
+                    .await?;
+                }
+                return Ok(returned);
+            }
+        } else if is_do_update_upsert {
             self.note_parked_upsert_updates();
         }
 
@@ -3790,19 +3646,6 @@ impl Connection {
                 .await?;
         }
 
-        // bd-d8s37: SQLite's parent ON UPDATE FK programs (CASCADE / SET NULL /
-        // SET DEFAULT) observe the updated parent row and run BEFORE the
-        // parent's RETURNING projection and AFTER UPDATE triggers.
-        if affected > 0 && !pending_upsert_fk_actions.is_empty() {
-            let _do_update_clause = DmlConflictClauseGuard::new(
-                &self.dml_conflict_clause,
-                Some(fsqlite_ast::ConflictAction::Abort),
-            );
-            for action in &pending_upsert_fk_actions {
-                Box::pin(self.execute_fk_update_action(action)).await?;
-            }
-        }
-
         let rows = if let Some(projection) = &returning_projection {
             Box::pin(self.project_dml_returning(projection, rows, params)).await?
         } else {
@@ -3840,9 +3683,7 @@ impl Connection {
         // INTEGER PRIMARY KEY carry the rowid in a snapshotted column and
         // resolve the alias there; passing it additionally is harmless and
         // makes `NEW.rowid` resolve on tables without an IPK column. (GH #205)
-        // bd-y7old: a conflicting DO UPDATE upsert resolves to the UPDATE
-        // path, so it fires AFTER UPDATE (below) rather than AFTER INSERT.
-        if has_after_insert && !upsert_conflicted {
+        if has_after_insert {
             let after_insert_rowid = self.current_last_insert_rowid();
             for new_values in &trigger_new_rows {
                 if let Err(error) = lean_future(|| {
@@ -3862,40 +3703,12 @@ impl Connection {
                 }
             }
         }
-        // bd-y7old: fire AFTER UPDATE for a conflicting DO UPDATE whose WHERE
-        // applied (the VDBE program performed the update above); a WHERE-false
-        // conflict is a no-op that fires neither AFTER INSERT nor AFTER UPDATE.
-        if let Some((rowid, old_row, new_row, where_true)) = &upsert_update_plan
-            && *where_true
-            && has_after_update
-        {
-            // bd-nn29x: the DO UPDATE's triggers run under ABORT.
-            let _do_update_clause = DmlConflictClauseGuard::new(
-                &self.dml_conflict_clause,
-                Some(fsqlite_ast::ConflictAction::Abort),
-            );
-            if let Err(error) = lean_future(|| {
-                self.fire_after_triggers(
-                    &insert.table,
-                    &update_event,
-                    Some(old_row),
-                    Some(new_row),
-                    *rowid,
-                    *rowid,
-                )
-            })
-            .await
-            {
-                self.record_after_trigger_error_state(affected, None);
-                return Err(error);
-            }
-        }
 
         if table_name.eq_ignore_ascii_case("sqlite_sequence") {
             if !self.targets_temp_table(&insert.table) {
                 Box::pin(self.refresh_sqlite_sequence_cache()).await?;
             }
-        } else if self.is_autoincrement_target(table_name, insert.table.schema.as_deref()) {
+        } else if is_autoincrement {
             // Only an AUTOINCREMENT table has a high-water to refresh; other
             // tables do not allocate the refresh future.
             Box::pin(self.refresh_autoincrement_sequence_after_insert(
@@ -3903,6 +3716,7 @@ impl Connection {
                 insert.table.schema.as_deref(),
                 affected,
                 last_insert_rowid,
+                allocated_rowid,
             ))
             .await?;
         }
@@ -4052,64 +3866,40 @@ impl Connection {
         Ok(Some((frozen, frozen_params)))
     }
 
-    /// bd-newim: `insert` with the volatile SET values and WHERE of its DO
-    /// UPDATE `clause` replaced by what `plan`, the row its triggers and
-    /// parent key actions are given, holds, and the parameters to run it
-    /// with. `None` when the clause has none.
-    fn freeze_volatile_do_update(
+    /// bd-y2qch: whether a DO UPDATE of `insert` concerns more than the row it
+    /// changes, so that it has to run as an UPDATE statement: an UPDATE trigger
+    /// can fire, a foreign key refers to the table, the row's own foreign keys
+    /// need checks the INSERT program gives no receipt for, it holds a subquery
+    /// that program cannot answer (bd-jxurb), or the table is a TEMP one, whose
+    /// UNIQUE keys the program has no index to rewrite.
+    fn upsert_update_needs_a_statement(
         &self,
         insert: &fsqlite_ast::InsertStatement,
-        params: Option<&[SqliteValue]>,
-        clause: usize,
-        (_, _, new_values, where_true): &UpsertUpdatePlan,
-    ) -> Result<Option<(fsqlite_ast::InsertStatement, Vec<SqliteValue>)>> {
-        let Some(fsqlite_ast::UpsertAction::Update {
-            assignments,
-            where_clause,
-        }) = insert.upsert.get(clause).map(|clause| &clause.action)
-        else {
-            return Ok(None);
-        };
-        let set_is_volatile = assignments
+        has_outbound_fk: bool,
+    ) -> bool {
+        if self.targets_temp_table(&insert.table) {
+            return true;
+        }
+        let table_name = &insert.table.name;
+        // `UPDATE OF <column>` triggers: the columns any of the clauses sets.
+        let set_columns = insert
+            .upsert
             .iter()
-            .any(|assignment| self.expr_is_volatile(&assignment.value));
-        let where_is_volatile = where_clause
-            .as_deref()
-            .is_some_and(|predicate| self.expr_is_volatile(predicate));
-        if !set_is_volatile && !where_is_volatile {
-            return Ok(None);
-        }
-        let mut bind_state = BindParamState::default();
-        let mut frozen = canonicalize_insert_placeholders_with_state(insert, &mut bind_state)?;
-        let Some(mut frozen_params) = frozen_statement_params(&bind_state, params) else {
-            return Ok(None);
-        };
-        if let fsqlite_ast::UpsertAction::Update {
-            assignments,
-            where_clause,
-        } = &mut frozen.upsert[clause].action
-        {
-            if where_is_volatile {
-                *where_clause = Some(Box::new(Expr::Literal(
-                    Literal::Integer(i64::from(*where_true)),
-                    Span::ZERO,
-                )));
-            }
-            if set_is_volatile
-                && let Some(set_params) = self.freeze_update_assignments_to_trigger_new_values(
-                    &insert.table.name,
-                    false,
-                    assignments,
-                    new_values,
-                    None,
-                    Some(&frozen_params),
-                    Some(frozen_params.len()),
-                )?
-            {
-                frozen_params = set_params;
-            }
-        }
-        Ok(Some((frozen, frozen_params)))
+            .filter_map(|clause| match &clause.action {
+                fsqlite_ast::UpsertAction::Update { assignments, .. } => {
+                    Some(Self::assignment_target_column_names(assignments))
+                }
+                fsqlite_ast::UpsertAction::Nothing => None,
+            })
+            .flatten()
+            .collect();
+        let event = fsqlite_ast::TriggerEvent::Update(set_columns);
+        self.has_matching_triggers(table_name, fsqlite_ast::TriggerTiming::Before, &event)
+            || self.has_matching_triggers(table_name, fsqlite_ast::TriggerTiming::After, &event)
+            || (self.fk_cascade_propagation_enabled()
+                && self.table_is_foreign_key_parent(table_name))
+            || (has_outbound_fk && self.upsert_foreign_key_snapshot(insert).is_none())
+            || self.upsert_has_uncompiled_correlated_subquery(insert)
     }
 
     /// bd-jxurb: whether a DO UPDATE clause of `insert` holds, in its SET
@@ -4117,784 +3907,209 @@ impl Connection {
     /// cannot answer: a scalar or EXISTS subquery over anything but one base
     /// table (a derived table, a compound, a join, a CTE, GROUP BY, a view),
     /// or a correlated IN subquery. The compiled DO UPDATE reads such a
-    /// subquery's first table, or NULL, so the dispatcher binds it instead
-    /// ([`Self::bind_upsert_uncompiled_subqueries`]).
+    /// subquery's first table, or NULL, so it runs as an UPDATE statement
+    /// instead ([`Self::execute_upsert_update`]).
     pub(super) fn upsert_has_uncompiled_correlated_subquery(
         &self,
         insert: &fsqlite_ast::InsertStatement,
     ) -> bool {
-        insert
-            .upsert
-            .iter()
-            .any(|clause| self.upsert_clause_has_uncompiled_correlated_subquery(clause))
+        upsert_updates_have(insert, |expr| {
+            dml_expr_has_uncompiled_correlated_subquery(expr, self)
+        })
     }
 
-    fn upsert_clause_has_uncompiled_correlated_subquery(
-        &self,
-        clause: &fsqlite_ast::UpsertClause,
-    ) -> bool {
-        match &clause.action {
-            fsqlite_ast::UpsertAction::Update {
-                assignments,
-                where_clause,
-            } => {
-                assignments.iter().any(|assignment| {
-                    dml_expr_has_uncompiled_correlated_subquery(&assignment.value, self)
-                }) || where_clause.as_deref().is_some_and(|predicate| {
-                    dml_expr_has_uncompiled_correlated_subquery(predicate, self)
-                })
-            }
-            fsqlite_ast::UpsertAction::Nothing => false,
-        }
+    /// bd-y2qch: whether the DO UPDATE clauses of `insert` hold subqueries, all
+    /// of which its own program can answer.
+    fn upsert_update_has_compiled_subquery(&self, insert: &fsqlite_ast::InsertStatement) -> bool {
+        upsert_updates_have(insert, expr_has_any_subquery)
+            && !self.upsert_has_uncompiled_correlated_subquery(insert)
     }
 
-    /// bd-jxurb: `insert` (one attempted row, `attempted`) with the
-    /// subqueries of [`Self::upsert_has_uncompiled_correlated_subquery`]
-    /// replaced by their values for that row, as stock evaluates them.
+    /// bd-y2qch: apply the DO UPDATE clause that `conflict` names, as the
+    /// UPDATE of one row that it is, with its triggers and foreign key work,
+    /// and return its RETURNING rows. Its change count is the statement's.
     ///
-    /// The clause the row takes is the first whose conflict target an
-    /// existing row violates, as the program routes it. In that clause each
-    /// such subquery runs through the SELECT path with the existing row's
-    /// columns bound (their declared affinity and collation, as a column of
-    /// the target table carries) and `excluded`'s bound (no affinity and no
-    /// collation, as stock's excluded registers carry), and is replaced by
-    /// its value with the subquery's own result affinity; a row-value SET
-    /// source becomes the row value of its first row. A clause the row does
-    /// not take never runs its DO UPDATE, so its subqueries stay as they are,
-    /// but a row-value source the program cannot compile reads NULLs there.
-    ///
-    /// The placeholders are numbered first, so a subquery run alone binds the
-    /// statement's own parameter slots. A conflict target this probe cannot
-    /// locate (an expression or partial index, or an omitted target without
-    /// an INTEGER PRIMARY KEY) before the clause that needs binding is
-    /// refused rather than guessed.
-    pub(super) async fn bind_upsert_uncompiled_subqueries(
-        &self,
-        insert: &fsqlite_ast::InsertStatement,
-        attempted: &[SqliteValue],
-        params: Option<&[SqliteValue]>,
-    ) -> Result<fsqlite_ast::InsertStatement> {
-        let attempted = &*self.upsert_attempted_row(&insert.table.name, attempted)?;
-        let mut bound =
-            canonicalize_insert_placeholders_with_state(insert, &mut BindParamState::default())?;
-        let mut taken = None;
-        for (index, clause) in insert.upsert.iter().enumerate() {
-            match self
-                .probe_upsert_conflict_row(insert, clause.target.as_ref(), attempted, params)
-                .await?
-            {
-                UpsertConflictProbe::NoConflict => {}
-                UpsertConflictProbe::Conflict { rowid, old_values } => {
-                    taken = Some((index, rowid, old_values));
-                    break;
-                }
-                UpsertConflictProbe::Indeterminate => {
-                    if insert.upsert[index..]
-                        .iter()
-                        .any(|clause| self.upsert_clause_has_uncompiled_correlated_subquery(clause))
-                    {
-                        return Err(FrankenError::NotImplemented(
-                            "an upsert DO UPDATE whose correlated subquery is not one SELECT of \
-                             one table, after a conflict target that is an expression or partial \
-                             index, or an omitted target on a table without an INTEGER PRIMARY KEY"
-                                .to_owned(),
-                        ));
-                    }
-                    break;
-                }
-            }
-        }
-        let binding = match &taken {
-            Some((_, rowid, old_values)) => {
-                Some(self.upsert_row_binding(insert, *rowid, old_values, attempted)?)
-            }
-            None => None,
-        };
-        for (index, clause) in bound.upsert.iter_mut().enumerate() {
-            let fsqlite_ast::UpsertAction::Update {
-                assignments,
-                where_clause,
-            } = &mut clause.action
-            else {
-                continue;
-            };
-            let Some(binding) = binding
-                .as_ref()
-                .filter(|_| taken.as_ref().is_some_and(|(taken, _, _)| *taken == index))
-            else {
-                // Not this row's clause: its DO UPDATE never runs.
-                for assignment in assignments.iter_mut() {
-                    if let fsqlite_ast::AssignmentTarget::ColumnList(targets) = &assignment.target
-                        && targets.len() > 1
-                        && matches!(assignment.value, Expr::Subquery(..))
-                    {
-                        let span = assignment.value.span();
-                        assignment.value = Expr::RowValue(
-                            vec![Expr::Literal(Literal::Null, span); targets.len()],
-                            span,
-                        );
-                    }
-                }
-                continue;
-            };
-            // Stock tests the DO UPDATE's WHERE before it computes the SET.
-            if let Some(predicate) = where_clause.as_deref_mut() {
-                Box::pin(self.bind_upsert_subqueries_in_expr(predicate, binding, params)).await?;
-            }
-            for assignment in assignments.iter_mut() {
-                let row_value = matches!(
-                    &assignment.target,
-                    fsqlite_ast::AssignmentTarget::ColumnList(targets) if targets.len() > 1
-                );
-                if row_value && self.upsert_subquery_needs_binding(&assignment.value) {
-                    let source = std::mem::replace(
-                        &mut assignment.value,
-                        Expr::Literal(Literal::Null, Span::ZERO),
-                    );
-                    assignment.value =
-                        Box::pin(self.evaluate_bound_upsert_subquery(source, binding, true, params))
-                            .await?;
-                } else {
-                    Box::pin(self.bind_upsert_subqueries_in_expr(
-                        &mut assignment.value,
-                        binding,
-                        params,
-                    ))
-                    .await?;
-                }
-            }
-        }
-        Ok(bound)
-    }
-
-    /// bd-jxurb: a subquery node the compiled DO UPDATE cannot answer: a
-    /// scalar, EXISTS or IN subquery holding a correlated subquery its scan
-    /// does not answer (the node itself or one nested in it).
-    fn upsert_subquery_needs_binding(&self, expr: &Expr) -> bool {
-        matches!(
-            expr,
-            Expr::Subquery(..)
-                | Expr::Exists { .. }
-                | Expr::In {
-                    set: InSet::Subquery(_),
-                    ..
-                }
-        ) && dml_expr_has_uncompiled_correlated_subquery(expr, self)
-    }
-
-    /// bd-jxurb: the names a DO UPDATE reads for the row it updates. The
-    /// target's columns (under the INSERT's alias, else its name) and its
-    /// rowid bind the existing row; `excluded.*` binds the attempted row and
-    /// is never reached unqualified (its entries are skipped as a USING
-    /// join's are).
-    fn upsert_row_binding(
-        &self,
-        insert: &fsqlite_ast::InsertStatement,
-        rowid: Option<i64>,
-        old_values: &[SqliteValue],
-        attempted: &[SqliteValue],
-    ) -> Result<UpsertRowBinding> {
-        let schema = self.schema.borrow();
-        let table = schema
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(&insert.table.name))
-            .ok_or_else(|| {
-                FrankenError::internal("an upsert binding its DO UPDATE lost its target table")
-            })?;
-        if old_values.len() != table.columns.len() || attempted.len() != table.columns.len() {
-            return Err(FrankenError::internal(
-                "an upsert binding its DO UPDATE read a row of the wrong width",
-            ));
-        }
-        let label = insert.alias.as_deref().unwrap_or(&insert.table.name);
-        let mut binding = UpsertRowBinding::default();
-        for (column, value) in table.columns.iter().zip(old_values) {
-            binding.push(
-                (label.to_owned(), column.name.clone(), false),
-                Expr::BoundOuterValue {
-                    value: value.clone(),
-                    collation: BoundCollation::from_declared_name(column.collation.clone()),
-                    affinity: Some(affinity_char_to_type(column.affinity)),
-                    span: Span::ZERO,
-                },
-                false,
-            );
-        }
-        if let Some(rowid) = rowid {
-            binding.push(
-                (label.to_owned(), "rowid".to_owned(), true),
-                Expr::BoundOuterValue {
-                    value: SqliteValue::Integer(rowid),
-                    collation: BoundCollation::Binary,
-                    affinity: Some(TypeAffinity::Integer),
-                    span: Span::ZERO,
-                },
-                false,
-            );
-        }
-        for (column, value) in table.columns.iter().zip(attempted) {
-            binding.push(
-                ("excluded".to_owned(), column.name.clone(), false),
-                Expr::BoundOuterValue {
-                    value: value.clone(),
-                    collation: BoundCollation::Unspecified,
-                    affinity: None,
-                    span: Span::ZERO,
-                },
-                true,
-            );
-        }
-        Ok(binding)
-    }
-
-    /// bd-jxurb: replace each subquery node of `expr` the compiled DO UPDATE
-    /// cannot answer by its value for the bound row.
-    async fn bind_upsert_subqueries_in_expr(
-        &self,
-        expr: &mut Expr,
-        binding: &UpsertRowBinding,
-        params: Option<&[SqliteValue]>,
-    ) -> Result<()> {
-        let mut nodes = Vec::new();
-        walk_expr_mut(expr, UNPLACED_AGGREGATE_WALK_SITE, false, &mut |node, _| {
-            if self.upsert_subquery_needs_binding(node) {
-                nodes.push(node.clone());
-                return false;
-            }
-            true
-        });
-        if nodes.is_empty() {
-            return Ok(());
-        }
-        let mut values = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            values.push(
-                Box::pin(self.evaluate_bound_upsert_subquery(node, binding, false, params)).await?,
-            );
-        }
-        let mut values = values.into_iter();
-        walk_expr_mut(expr, UNPLACED_AGGREGATE_WALK_SITE, false, &mut |node, _| {
-            if self.upsert_subquery_needs_binding(node) {
-                if let Some(value) = values.next() {
-                    *node = value;
-                }
-                return false;
-            }
-            true
-        });
-        Ok(())
-    }
-
-    /// bd-jxurb: the value of one subquery node for the bound row: a scalar
-    /// subquery's first row (NULL when it has none) with its result affinity,
-    /// a row-value source's first row as a row value, or an EXISTS or IN
-    /// node's truth value. Run through the SELECT path, which answers every
-    /// source shape.
-    async fn evaluate_bound_upsert_subquery(
-        &self,
-        mut node: Expr,
-        binding: &UpsertRowBinding,
-        row_value: bool,
-        params: Option<&[SqliteValue]>,
-    ) -> Result<Expr> {
-        {
-            let schema = self.schema.borrow();
-            let lookup = OuterReferenceLookup {
-                row: &binding.row,
-                col_map: &binding.col_map,
-                using_skip: Some(&binding.excluded),
-                replacement_exprs: Some(&binding.replacements),
-                column_collations: None,
-                column_affinities: None,
-                declared_blob_columns: None,
-                schema: &schema,
-                connection: Some(self),
-                probe_unqualified_external_ref: false,
-            };
-            substitute_outer_refs_in_expr_mut(
-                &mut node,
-                &lookup,
-                &[],
-                Some(&HashSet::new()),
-                &HashSet::new(),
-                &CteScopes::new(),
-            );
-        }
-        // Bound values identify no reusable program.
-        let _cache_bypass = BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true);
-        match node {
-            Expr::Subquery(subquery, span) => {
-                let donor = (*subquery).clone();
-                self.validate_select_column_references(&donor)?;
-                if !row_value {
-                    self.validate_scalar_subquery_column_count(&donor)?;
-                }
-                let mut probe = *subquery;
-                self.limit_probe_to_its_first_row(&mut probe);
-                let rows = Box::pin(self.execute_statement(&Statement::Select(probe), params)).await?;
-                self.materialize_scalar_subquery_in_operand(&donor, rows, span)
-            }
-            node => {
-                let span = node.span();
-                let probe = select_of_result_exprs(vec![node], None);
-                let rows = Box::pin(self.execute_statement(&Statement::Select(probe), params)).await?;
-                let value = rows
-                    .into_iter()
-                    .next()
-                    .and_then(|row| row.values.into_iter().next())
-                    .unwrap_or(SqliteValue::Null);
-                Ok(Expr::BoundOuterValue {
-                    value,
-                    collation: BoundCollation::Unspecified,
-                    affinity: None,
-                    span,
-                })
-            }
-        }
-    }
-
-    /// bd-vtvdt: locate a conflicting rowid on a `TEMP` table for one UPSERT
-    /// clause using the live `MemTable` and real `TableSchema` (with its
-    /// `indexes` intact). Implicit (`None`) index collations preserve SQLite's
-    /// fixed bytewise comparator even when `BINARY` is overridden, while named
-    /// collations (`Some(name)`) consult the live `CollationRegistry`.
-    async fn probe_temp_upsert_clause_conflict(
-        &self,
-        cx: &Cx,
-        table: &TableSchema,
-        insert: &fsqlite_ast::InsertStatement,
-        target: Option<&fsqlite_ast::UpsertTarget>,
-        attempted: &[SqliteValue],
-        explicit_rowid: Option<i64>,
-    ) -> Result<Option<i64>> {
-        let encoding = self.db_text_encoding.get();
-        let collation_registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
-        let probe_index = |index: &fsqlite_vdbe::codegen::IndexSchema| -> Result<Option<Option<i64>>> {
-            if !index.has_plain_column_key() || index.where_clause.is_some() {
-                return Ok(None);
-            }
-            // The stored rows hold NULL for a VIRTUAL column.
-            if index
-                .columns
-                .iter()
-                .filter_map(|name| table.column_index(name))
-                .any(|column| table.columns[column].is_virtual_generated())
-            {
-                return Ok(None);
-            }
-            let Some(col_indices) = index
-                .columns
-                .iter()
-                .map(|name| table.column_index(name))
-                .collect::<Option<Vec<usize>>>()
-            else {
-                return Ok(None);
-            };
-            let db = self.db.borrow();
-            let Some(mem_table) = db.get_table(table.root_page) else {
-                return Ok(Some(None));
-            };
-            mem_table
-                .find_conflicting_rowid_for_columns(
-                    cx,
-                    &col_indices,
-                    &index.key_collations,
-                    attempted,
-                    &collation_registry,
-                    encoding,
-                )
-                .map(Some)
-        };
-        let probe_rowid_pk = || -> Option<i64> {
-            let rid = explicit_rowid?;
-            self.db
-                .borrow()
-                .get_table(table.root_page)
-                .is_some_and(|mem_table| mem_table.has_rowid(rid))
-                .then_some(rid)
-        };
-        let probe_without_rowid_pk = || -> Result<Option<i64>> {
-            let pk_cols = without_rowid_pk_indices(table).map_err(codegen_error_to_franken)?;
-            let pk_collations: Vec<Option<String>> = pk_cols
-                .iter()
-                .map(|&col_idx| table.columns[col_idx].collation.clone())
-                .collect();
-            let db = self.db.borrow();
-            let Some(mem_table) = db.get_table(table.root_page) else {
-                return Ok(None);
-            };
-            mem_table.find_conflicting_rowid_for_columns(
-                cx,
-                &pk_cols,
-                &pk_collations,
-                attempted,
-                &collation_registry,
-                encoding,
-            )
-        };
-
-        match target {
-            Some(target)
-                if fsqlite_vdbe::codegen::upsert_target_matches_rowid_primary_key(table, target) =>
-            {
-                Ok(probe_rowid_pk())
-            }
-            Some(target) => {
-                if let Some((_, index)) =
-                    fsqlite_vdbe::codegen::find_upsert_target_index(table, Some(target))
-                {
-                    if let Some(hit) = probe_index(index)? {
-                        return Ok(hit);
-                    }
-                    return match self
-                        .probe_upsert_conflict_row(insert, Some(target), attempted, None)
-                        .await?
-                    {
-                        UpsertConflictProbe::Conflict { rowid, .. } => Ok(rowid),
-                        UpsertConflictProbe::NoConflict | UpsertConflictProbe::Indeterminate => {
-                            Ok(None)
-                        }
-                    };
-                }
-                if fsqlite_vdbe::codegen::upsert_target_matches_without_rowid_primary_key(
-                    table, target,
-                ) {
-                    return probe_without_rowid_pk();
-                }
-                Ok(None)
-            }
-            None => {
-                if table.without_rowid {
-                    if let Some(hit) = probe_without_rowid_pk()? {
-                        return Ok(Some(hit));
-                    }
-                } else if let Some(hit) = probe_rowid_pk() {
-                    return Ok(Some(hit));
-                }
-                for index in table.indexes.iter().filter(|idx| idx.is_unique) {
-                    if let Some(hit) = probe_index(index)? {
-                        if hit.is_some() {
-                            return Ok(hit);
-                        }
-                    } else if let UpsertConflictProbe::Conflict {
-                        rowid: Some(rid), ..
-                    } = self
-                        .probe_upsert_conflict_row(insert, None, attempted, None)
-                        .await?
-                    {
-                        return Ok(Some(rid));
-                    }
-                }
-                Ok(None)
-            }
-        }
-    }
-
-    /// bd-vtvdt: execute an `INSERT ... ON CONFLICT` targeting a `TEMP` table
-    /// row-by-row against `MemTable` so declared `UNIQUE` / `PRIMARY KEY`
-    /// arbiters and live collation overrides match SQLite even though codegen
-    /// suppresses separate TEMP index B-trees.
-    #[allow(clippy::too_many_lines)]
-    async fn execute_temp_table_upsert(
+    /// Stock reads `excluded` from the registers that hold the attempted row,
+    /// so its values take part in a comparison without affinity or collation,
+    /// as parameters do. The update runs under ABORT whatever the INSERT's OR
+    /// clause is (bd-nn29x), and an UPDATE's RETURNING knows the same names as
+    /// an INSERT's.
+    async fn execute_upsert_update(
         &self,
         insert: &fsqlite_ast::InsertStatement,
         params: Option<&[SqliteValue]>,
+        conflict: UpsertConflict,
     ) -> Result<Vec<Row>> {
-        self.validate_upsert_conflict_target(insert)?;
-        let table = {
-            let schema = self.schema.borrow();
-            schema
-                .iter()
-                .find(|tbl| tbl.name.eq_ignore_ascii_case(&insert.table.name))
-                .cloned()
-                .ok_or_else(|| FrankenError::NoSuchTable {
-                    name: insert.table.name.clone(),
-                })?
+        let UpsertConflict {
+            clause,
+            attempted_rowid,
+            attempted,
+            key,
+        } = conflict;
+        let table = fsqlite_ast::QualifiedTableRef {
+            name: insert.table.clone(),
+            alias: insert.alias.clone(),
+            index_hint: None,
+            time_travel: None,
         };
-        Self::validate_insert_target_columns(&table, &insert.table, &insert.columns)?;
+        let column_names: Vec<String> = self.with_dml_target_table(&table, |table| {
+            let columns = table.columns.iter();
+            columns.map(|column| column.name.clone()).collect()
+        })?;
 
         let mut bind_state = BindParamState::default();
-        let mut bound_insert =
-            canonicalize_insert_placeholders_with_state(insert, &mut bind_state)?;
-        let incoming_rows = self.collect_insert_trigger_rows(&bound_insert, params).await?;
-        let unbound_params;
-        let original_params = if let Some(params) = params {
-            params
-        } else {
-            let parameter_slots =
-                usize::try_from(bind_state.next_index.saturating_sub(1)).unwrap_or(0);
-            unbound_params = vec![SqliteValue::Null; parameter_slots];
-            &unbound_params
+        let mut numbered = canonicalize_insert_placeholders_with_state(insert, &mut bind_state)?;
+        let mut params = params.map_or_else(Vec::new, <[SqliteValue]>::to_vec);
+        // A parameter nobody bound reads NULL.
+        let slots = usize::try_from(bind_state.next_index.saturating_sub(1)).unwrap_or(0);
+        if params.len() < slots {
+            params.resize(slots, SqliteValue::Null);
+        }
+        let Some(fsqlite_ast::UpsertAction::Update {
+            assignments,
+            where_clause,
+        }) = (clause < numbered.upsert.len()).then(|| numbered.upsert.swap_remove(clause).action)
+        else {
+            return Err(FrankenError::internal(
+                "an upsert reported a conflict for a clause without DO UPDATE",
+            ));
         };
-        bind_placeholders_in_insert_statement(
-            &mut bound_insert,
-            &mut BindParamState::default(),
-            original_params,
-        )?;
+        let mut update = fsqlite_ast::UpdateStatement {
+            with: None,
+            or_conflict: Some(fsqlite_ast::ConflictAction::Abort),
+            table,
+            assignments,
+            from: None,
+            where_clause: where_clause.map(|predicate| *predicate),
+            returning: numbered.returning,
+            order_by: Vec::new(),
+            limit: None,
+        };
 
-        let cx = self.op_cx()?;
-        let column_names: Vec<String> = table.columns.iter().map(|col| col.name.clone()).collect();
-        let ipk_idx = table.columns.iter().position(|col| col.is_ipk);
-        let rowid_alias = self.ignore_skip_rowid_alias(&insert.table);
-        let non_generated_cols: Vec<(usize, String)> = table
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, col)| col.generated_expr.is_none())
-            .map(|(idx, col)| (idx, col.name.clone()))
-            .collect();
-
-        let previous_total_changes = self.total_changes.get();
-        let previous_last_insert_rowid = self.current_last_insert_rowid();
-        let preserve_on_fail =
-            bound_insert.or_conflict == Some(fsqlite_ast::ConflictAction::Fail);
-        let memdb_stmt_guard = MemDbStatementGuard::enter(&self.db);
-        let mut statement_changes = 0usize;
-        let mut returning_rows = Vec::new();
-        let autoincrement = self.is_autoincrement_target(&table.name, Some("temp"));
-        let stored_defaults = self.not_null_defaults_stored(
-            &table.name,
-            insert.table.schema.as_deref(),
-            insert.or_conflict,
-        );
-
-        let run_result: Result<()> = async {
-            if autoincrement && incoming_rows.is_empty() {
-                self.write_temp_sequence(&table.name, None)?;
-            }
-            for (mut attempted_values, explicit_rowid) in incoming_rows {
-                // bd-nndef: conflict targets and `excluded` read the DEFAULT a
-                // NOT NULL constraint stores. The plain INSERT below stores it
-                // itself, after its BEFORE triggers.
-                let given_values = if stored_defaults.is_empty() {
-                    None
-                } else {
-                    let given = attempted_values.clone();
-                    Box::pin(self.store_not_null_defaults(&stored_defaults, &mut attempted_values))
-                        .await?;
-                    Some(given)
+        // Some subquery paths run a subquery without the statement's parameters
+        // or bake its result into the program (see
+        // `bind_trigger_body_statement`), so there the values are literals.
+        let literals = update_contains_rewritable_subquery(&update);
+        // A target called `excluded` keeps its own columns under that name.
+        let target_is_excluded = insert
+            .alias
+            .as_deref()
+            .unwrap_or(&insert.table.name)
+            .eq_ignore_ascii_case("excluded");
+        {
+            let mut attempted_value = |column: &ColumnRef, span: Span| {
+                let value = match find_column_index_case_insensitive(&column_names, &column.column)
+                {
+                    Some(_) if target_is_excluded => return None,
+                    Some(index) => attempted.get(index)?.clone(),
+                    None if is_rowid_alias(&column.column) => {
+                        SqliteValue::Integer(attempted_rowid?)
+                    }
+                    None => return None,
                 };
-                for (col_idx, col) in table.columns.iter().enumerate() {
-                    if col.generated_expr.is_none()
-                        && Some(col_idx) != ipk_idx
-                        && let Some(slot) = attempted_values.get_mut(col_idx)
-                    {
-                        let converted =
-                            slot.clone().apply_affinity(affinity_char_to_type(col.affinity));
-                        *slot = converted;
-                    }
-                }
-                if non_generated_cols.len() < table.columns.len() {
-                    attempted_values =
-                        self.row_with_generated_columns(&table, &attempted_values)?;
-                }
-                // A handled UPSERT bypasses the INSERT program. Its candidate
-                // rowid still feeds excluded.id and advances sqlite_sequence.
-                let mut attempted_id = None;
-                let mut handled = false;
-                for clause in &bound_insert.upsert {
-                    let Some(conflict_rowid) = self
-                        .probe_temp_upsert_clause_conflict(
-                            &cx,
-                            &table,
-                            &bound_insert,
-                            clause.target.as_ref(),
-                            &attempted_values,
-                            explicit_rowid,
-                        )
-                        .await?
-                    else {
-                        continue;
-                    };
-                    if autoincrement {
-                        let id = if let Some(id) = explicit_rowid {
-                            id
-                        } else {
-                            let seed = self.autoincrement_sequence(table.root_page, &table.name)?;
-                            self.db
-                                .borrow()
-                                .get_table(table.root_page)
-                                .ok_or_else(|| FrankenError::internal("missing TEMP UPSERT table"))?
-                                .next_autoincrement_rowid(seed)?
-                        };
-                        if let Some(slot) = ipk_idx {
-                            attempted_values[slot] = SqliteValue::Integer(id);
-                        }
-                        attempted_id = Some(id);
-                    }
-                    match &clause.action {
-                        fsqlite_ast::UpsertAction::Nothing => {
-                            handled = true;
-                            break;
-                        }
-                        fsqlite_ast::UpsertAction::Update {
-                            assignments,
-                            where_clause,
-                        } => {
-                            let mut bound_assignments = assignments.clone();
-                            for assignment in &mut bound_assignments {
-                                substitute_excluded_columns_in_expr(
-                                    &mut assignment.value,
-                                    &column_names,
-                                    &attempted_values,
-                                );
-                            }
-                            let mut bound_where =
-                                where_clause.as_deref().cloned();
-                            if let Some(predicate) = bound_where.as_mut() {
-                                substitute_excluded_columns_in_expr(
-                                    predicate,
-                                    &column_names,
-                                    &attempted_values,
-                                );
-                            }
-                            let rowid_filter = Expr::BinaryOp {
-                                left: Box::new(Expr::Column(
-                                    fsqlite_ast::ColumnRef::bare(rowid_alias),
-                                    Span::ZERO,
-                                )),
-                                op: fsqlite_ast::BinaryOp::Eq,
-                                right: Box::new(value_to_literal_expr(SqliteValue::Integer(
-                                    conflict_rowid,
-                                ))),
-                                span: Span::ZERO,
-                            };
-                            let combined_where = Some(match bound_where {
-                                Some(predicate) => Expr::BinaryOp {
-                                    left: Box::new(rowid_filter),
-                                    op: fsqlite_ast::BinaryOp::And,
-                                    right: Box::new(predicate),
-                                    span: Span::ZERO,
-                                },
-                                None => rowid_filter,
-                            });
-                            let row_update = fsqlite_ast::UpdateStatement {
-                                with: None,
-                                or_conflict: bound_insert.or_conflict,
-                                table: fsqlite_ast::QualifiedTableRef {
-                                    name: bound_insert.table.clone(),
-                                    alias: bound_insert.alias.clone(),
-                                    index_hint: None,
-                                    time_travel: None,
-                                },
-                                assignments: bound_assignments,
-                                from: None,
-                                where_clause: combined_where,
-                                returning: bound_insert.returning.clone(),
-                                order_by: Vec::new(),
-                                limit: None,
-                            };
-                            let rows = Box::pin(
-                                self.execute_statement(&Statement::Update(row_update), None),
-                            )
-                            .await?;
-                            self.note_upsert_updates(self.last_changes.get());
-                            statement_changes =
-                                statement_changes.saturating_add(self.last_changes.get());
-                            returning_rows.extend(rows);
-                            handled = true;
-                            break;
-                        }
-                    }
-                }
-                if let Some(id) = attempted_id {
-                    self.write_temp_sequence(&table.name, Some(id))?;
-                }
-                if !handled {
-                    let mut columns: Vec<String> = non_generated_cols
-                        .iter()
-                        .map(|(_, name)| name.clone())
-                        .collect();
-                    let mut values: Vec<Expr> = non_generated_cols
-                        .iter()
-                        .map(|(idx, _)| {
-                            value_to_literal_expr(
-                                given_values
-                                    .as_ref()
-                                    .unwrap_or(&attempted_values)
-                                    .get(*idx)
-                                    .cloned()
-                                    .unwrap_or(SqliteValue::Null),
-                            )
-                        })
-                        .collect();
-                    if ipk_idx.is_none()
-                        && let Some(rid) = explicit_rowid
-                    {
-                        columns.push(rowid_alias.to_owned());
-                        values.push(value_to_literal_expr(SqliteValue::Integer(rid)));
-                    }
-                    let plain_insert = fsqlite_ast::InsertStatement {
-                        with: None,
-                        or_conflict: bound_insert.or_conflict,
-                        table: bound_insert.table.clone(),
-                        alias: bound_insert.alias.clone(),
-                        columns,
-                        source: fsqlite_ast::InsertSource::Values(vec![values]),
-                        upsert: Vec::new(),
-                        returning: bound_insert.returning.clone(),
-                    };
-                    let rows = Box::pin(
-                        self.execute_statement(&Statement::Insert(plain_insert), None),
-                    )
-                    .await?;
-                    statement_changes =
-                        statement_changes.saturating_add(self.last_changes.get());
-                    returning_rows.extend(rows);
-                }
-            }
-            Ok(())
-        }
-        .await;
-
-        match run_result {
-            Ok(()) => {
-                memdb_stmt_guard.finish(false);
-                self.set_statement_change_count(statement_changes);
-                Ok(returning_rows)
-            }
-            Err(error) => {
-                let preserve_rows = self.statement_failure_keeps_rows(preserve_on_fail, &error);
-                memdb_stmt_guard.finish(!preserve_rows);
-                if preserve_rows {
-                    self.set_statement_change_count(statement_changes);
+                Some(if literals {
+                    materialized_expr(sqlite_value_to_literal(&value), span)
                 } else {
-                    self.restore_change_tracking_state(
-                        0,
-                        previous_total_changes,
-                        previous_last_insert_rowid,
-                    );
-                }
-                Err(error)
+                    freeze_value(value, &mut params)
+                })
+            };
+            for assignment in &mut update.assignments {
+                substitute_excluded_columns_in_expr(&mut assignment.value, &mut attempted_value);
+            }
+            if let Some(predicate) = &mut update.where_clause {
+                substitute_excluded_columns_in_expr(predicate, &mut attempted_value);
             }
         }
-    }
-}
-
-/// bd-jxurb: the existing row's and `excluded`'s names for an upsert's DO
-/// UPDATE, as a replacement lookup: `col_map[i]` is replaced by
-/// `replacements[i]` (`row[i]` is its value), and the `excluded` entries
-/// resolve only qualified.
-#[derive(Default)]
-struct UpsertRowBinding {
-    col_map: Vec<(String, String, bool)>,
-    row: Vec<SqliteValue>,
-    replacements: Vec<Expr>,
-    excluded: HashSet<usize>,
-}
-
-impl UpsertRowBinding {
-    fn push(&mut self, entry: (String, String, bool), replacement: Expr, excluded: bool) {
-        if excluded {
-            self.excluded.insert(self.col_map.len());
-        }
-        self.row.push(match &replacement {
-            Expr::BoundOuterValue { value, .. } => value.clone(),
-            _ => SqliteValue::Null,
+        let this_row = self.upsert_conflict_row_filter(
+            &update.table,
+            key,
+            (!literals).then_some(&mut params),
+        )?;
+        update.where_clause = Some(match update.where_clause.take() {
+            Some(predicate) => Expr::BinaryOp {
+                left: Box::new(this_row),
+                op: BinaryOp::And,
+                right: Box::new(predicate),
+                span: Span::ZERO,
+            },
+            None => this_row,
         });
-        self.col_map.push(entry);
-        self.replacements.push(replacement);
+
+        let update = Statement::Update(update);
+        let rows = self
+            .execute_statement_impl_after_background_status(&update, Some(&params), None, false)
+            .await?;
+        self.note_upsert_updates(self.last_changes.get());
+        Ok(rows)
     }
+
+    /// bd-y2qch: the WHERE that finds the row an upsert conflicts with by
+    /// `key` ([`UpsertConflict::key`]). The values become parameters added to
+    /// `params`, or literals without `params`.
+    fn upsert_conflict_row_filter(
+        &self,
+        table_ref: &fsqlite_ast::QualifiedTableRef,
+        key: Vec<SqliteValue>,
+        mut params: Option<&mut Vec<SqliteValue>>,
+    ) -> Result<Expr> {
+        if let Some(columns) = self.dml_replay_locator_columns(table_ref)? {
+            let key = DmlRowKey {
+                columns,
+                values: key,
+            };
+            return self.dml_row_key_filter(table_ref, key, params);
+        }
+        // Columns take all the names of this table's rowid. The row's key in the
+        // violated index is not NULL, so no other row holds the same values.
+        let columns: Vec<String> = self.with_dml_target_table(table_ref, |table| {
+            row_key_columns(table)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|column| table.columns[column].name.clone())
+                .collect()
+        })?;
+        columns
+            .iter()
+            .zip(key)
+            .map(|(name, value)| Expr::BinaryOp {
+                left: Box::new(Expr::Collate {
+                    expr: Box::new(Self::build_limit_scope_projection_expr(table_ref, name)),
+                    collation: "BINARY".to_owned(),
+                    span: Span::ZERO,
+                }),
+                op: BinaryOp::Is,
+                right: Box::new(match params.as_deref_mut() {
+                    Some(params) => freeze_value(value, params),
+                    None => value_to_literal_expr(value),
+                }),
+                span: Span::ZERO,
+            })
+            .reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: BinaryOp::And,
+                right: Box::new(right),
+                span: Span::ZERO,
+            })
+            .ok_or_else(|| FrankenError::internal("an upsert conflict names no row"))
+    }
+}
+
+/// Whether a SET value or the WHERE of a DO UPDATE clause of `insert` passes
+/// `test`.
+fn upsert_updates_have(
+    insert: &fsqlite_ast::InsertStatement,
+    test: impl Fn(&Expr) -> bool,
+) -> bool {
+    insert.upsert.iter().any(|clause| match &clause.action {
+        fsqlite_ast::UpsertAction::Update {
+            assignments,
+            where_clause,
+        } => {
+            assignments.iter().any(|assignment| test(&assignment.value))
+                || where_clause.as_deref().is_some_and(&test)
+        }
+        fsqlite_ast::UpsertAction::Nothing => false,
+    })
 }
 
 #[cfg(test)]

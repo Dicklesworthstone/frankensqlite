@@ -11,6 +11,10 @@
 //!   triggers, so a trigger that changed the row, or a table the WHERE reads,
 //!   made it lose the row, and one that moved the row made it change that row
 //!   under its new key. Stock finds the row again by its old key alone.
+//! - bd-y2qch: a DO UPDATE was worked out twice, for its triggers and foreign
+//!   keys and by the program that wrote the row, and the two disagreed on
+//!   rowids, automatic ids and rows a BEFORE UPDATE trigger touched. TEMP
+//!   tables had a third evaluator.
 //!
 //! Every case is compared against stock SQLite (rusqlite), in memory and
 //! file-backed.
@@ -687,28 +691,418 @@ const TOUCHED_ROW_SCENARIOS: &[Scenario] = &[
     },
 ];
 
-#[test]
-fn a_row_its_before_trigger_touched_is_found_by_its_key_like_stock() {
-    asupersync::test_utils::run_test(|| async {
-        let mut diffs = Vec::new();
-        for scenario in TOUCHED_ROW_SCENARIOS {
-            let row_keys = if scenario.setup.contains('#') {
-                ROW_KEYS
-            } else {
-                &ROW_KEYS[..1]
-            };
-            for row_key in row_keys {
-                for kind in ["", "TEMP "] {
-                    let setup = scenario.setup.replace('@', kind).replace('#', row_key);
-                    for diff in scenario_differences(scenario, &setup).await {
-                        diffs.push(format!("{kind}t({row_key} {diff}"));
-                    }
+/// What a DO UPDATE compares its `excluded` values and its row's columns with,
+/// inside and outside subqueries. `s` holds rowids 1 to 4, `sx` the same rows
+/// with indexes; a sum of bits says which of them a predicate admits.
+const EXCLUDED_COMPARISONS: &[&str] = &[
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = (excluded.n = 'abc') || (excluded.k = 5) || (excluded.id = '1') || (excluded.r = '2') \
+     || (t.n = excluded.n) || (excluded.n = t.n) RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = (SELECT count(*) FROM s WHERE excluded.n = 'abc') || (SELECT count(*) FROM s WHERE excluded.k = 5) \
+     || (SELECT count(*) FROM s WHERE excluded.id = '1') || (SELECT excluded.n = 'abc') RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = json_array((SELECT sum(1 << rowid) FROM s WHERE a = excluded.k), \
+        (SELECT sum(1 << rowid) FROM s WHERE excluded.k = a), \
+        (SELECT sum(1 << rowid) FROM s WHERE a = excluded.n), \
+        (SELECT sum(1 << rowid) FROM s WHERE excluded.n = a), \
+        (SELECT sum(1 << rowid) FROM s WHERE excluded.n = b), \
+        (SELECT sum(1 << rowid) FROM s WHERE excluded.id = b), \
+        (SELECT sum(1 << rowid) FROM s WHERE excluded.n = c), \
+        (SELECT sum(1 << rowid) FROM s WHERE excluded.k = d)) RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = json_array((SELECT sum(1 << rowid) FROM sx WHERE a = excluded.k), \
+        (SELECT sum(1 << rowid) FROM sx WHERE excluded.k = a), \
+        (SELECT sum(1 << rowid) FROM sx WHERE a = excluded.n), \
+        (SELECT sum(1 << rowid) FROM sx WHERE excluded.n = a), \
+        (SELECT sum(1 << rowid) FROM sx WHERE excluded.n = b), \
+        (SELECT sum(1 << rowid) FROM sx WHERE excluded.id = b), \
+        (SELECT sum(1 << rowid) FROM sx WHERE excluded.n = c), \
+        (SELECT sum(1 << rowid) FROM sx WHERE excluded.k = d)) RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = (excluded.n IN (SELECT a FROM s WHERE d = 7)) || (excluded.k IN (SELECT a FROM s WHERE d = 1)) \
+     || (excluded.id IN (SELECT b FROM s)) RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = EXISTS (SELECT 1 FROM s WHERE d = 7 AND a = excluded.n) \
+     || EXISTS (SELECT 1 FROM sx WHERE d = 7 AND excluded.n = a) RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = ((SELECT excluded.n) = 'abc') || ((SELECT excluded.k) = 5) \
+     || ((SELECT excluded.k FROM s LIMIT 1) = 5) || (SELECT count(*) FROM s WHERE (SELECT excluded.k) = 5) \
+     RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = (SELECT count(*) FROM s WHERE excluded.n IS 'abc') \
+     || (SELECT count(*) FROM s WHERE excluded.n IN ('abc', 'z')) \
+     || (SELECT count(*) FROM s WHERE excluded.n BETWEEN 'abb' AND 'abd') \
+     || (SELECT max(CASE excluded.n WHEN 'abc' THEN 1 ELSE 0 END) FROM s) RETURNING v",
+    // The columns of the row itself keep theirs, by a bare name too.
+    "INSERT INTO t VALUES (1, 'zzz', '9', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET \
+     v = json_array((SELECT count(*) FROM s WHERE n = 'ABC'), \
+        (SELECT count(*) FROM s WHERE t.n = 'ABC'), (SELECT count(*) FROM s WHERE k = 5), \
+        (SELECT count(*) FROM s WHERE id = '1'), (SELECT sum(1 << rowid) FROM s WHERE n = a), \
+        (SELECT sum(1 << rowid) FROM sx WHERE n = a), \
+        (SELECT sum(1 << rowid) FROM s WHERE a = n), (SELECT k) = 5) RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET v = 'wrong' \
+     WHERE (SELECT count(*) FROM s WHERE excluded.n = 'abc') RETURNING v",
+    "INSERT INTO t VALUES (1, 'ABC', '5', 2, 7, 0) ON CONFLICT(id) DO UPDATE SET v = 'wrong' \
+     WHERE EXISTS (SELECT 1 FROM s WHERE excluded.k = 5) RETURNING v",
+];
+
+/// bd-y2qch: a conflicting row of an upsert is an UPDATE of the row it met.
+/// `@` and `#` as in [`TOUCHED_ROW_SCENARIOS`].
+const UPSERT_SCENARIOS: &[Scenario] = &[
+    // As there, `v` says what the BEFORE UPDATE triggers do to the row: change
+    // it, delete it, take away the key that conflicted, or move it.
+    Scenario {
+        name: "a_before_trigger_touches_the_row",
+        setup: "\
+            CREATE @TABLE log(w, a, b, c);\
+            CREATE @TABLE t(#;\
+            CREATE UNIQUE INDEX t_n ON t(n);\
+            INSERT INTO t VALUES (1, 10, 'bump', 'a'), (2, 20, 'gone', 'b'), (3, 30, 'key', 'c'), \
+                (4, 40, 'move', 'd'), (5, 50, 'plain', 'e'), (6, 60, 'bump', 'f');\
+            CREATE @TRIGGER bi BEFORE INSERT ON t BEGIN \
+                INSERT INTO log VALUES ('bi', NEW.id, NEW.n, NEW.v || NEW.note); END;\
+            CREATE @TRIGGER ai AFTER INSERT ON t BEGIN \
+                INSERT INTO log VALUES ('ai', NEW.id, NEW.n, NEW.v || NEW.note); END;\
+            CREATE @TRIGGER bu1 BEFORE UPDATE OF note ON t WHEN OLD.v = 'bump' BEGIN \
+                UPDATE t SET v = 'bumped' WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu2 BEFORE UPDATE OF note ON t WHEN OLD.v = 'gone' BEGIN \
+                DELETE FROM t WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu3 BEFORE UPDATE OF note ON t WHEN OLD.v = 'key' BEGIN \
+                UPDATE t SET n = n + 1000 WHERE id = OLD.id; END;\
+            CREATE @TRIGGER bu4 BEFORE UPDATE OF note ON t WHEN OLD.v = 'move' BEGIN \
+                UPDATE t SET id = id + 100 WHERE id = OLD.id; END;\
+            CREATE @TRIGGER au AFTER UPDATE OF note ON t BEGIN INSERT INTO log VALUES \
+                ('au', OLD.id || '>' || NEW.id, OLD.n || '>' || NEW.n, \
+                 OLD.v || OLD.note || '>' || NEW.v || NEW.note); END;",
+        statements: &[
+            "INSERT INTO t VALUES (91, 10, 'x', 'A') ON CONFLICT(n) DO UPDATE \
+             SET note = note || excluded.note || excluded.id RETURNING id, n, v, note",
+            "SELECT changes()",
+            "INSERT INTO t VALUES (92, 20, 'x', 'B') ON CONFLICT(n) DO UPDATE SET note = 'lost' \
+             RETURNING id",
+            "SELECT changes()",
+            "INSERT INTO t VALUES (93, 30, 'x', 'C') ON CONFLICT(n) DO UPDATE \
+             SET note = excluded.note || n WHERE t.n = 30",
+            "SELECT changes()",
+            "INSERT INTO t VALUES (94, 40, 'x', 'D') ON CONFLICT(n) DO UPDATE SET note = 'moved'",
+            "SELECT changes()",
+            "INSERT INTO t AS y VALUES (?5, ?1 * 50, 'x', 'E') ON CONFLICT(n) DO UPDATE \
+             SET note = y.note || ?3 || excluded.id WHERE y.n > ?2 RETURNING note, ?4",
+            "INSERT INTO t VALUES (96, 60, 'x', 'F'), (97, 70, 'x', 'G'), (98, 70, 'y', 'H') \
+             ON CONFLICT(n) DO UPDATE SET note = note || excluded.note, v = excluded.v \
+             RETURNING id, n, v, note",
+            "SELECT changes()",
+            "INSERT INTO t(n, v, note) VALUES (50, 'x', 'auto') ON CONFLICT(n) DO UPDATE \
+             SET note = note || coalesce(excluded.id, 'null')",
+            "INSERT INTO t SELECT id + 200, n, v, note || '2' FROM t WHERE n IN (50, 70) \
+             ON CONFLICT(n) DO UPDATE SET note = excluded.note",
+            "SELECT changes()",
+            "INSERT INTO t VALUES (5, 50, 'x', 'I') ON CONFLICT DO UPDATE \
+             SET note = 'any', id = 55 RETURNING id, note",
+        ],
+        dumps: &[
+            "SELECT * FROM t ORDER BY id",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+    Scenario {
+        name: "rowids_and_automatic_ids",
+        setup: "\
+            CREATE @TABLE log(w, a, b, c, d);\
+            CREATE @TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, n);\
+            CREATE @TABLE h(k INTEGER UNIQUE, n);\
+            CREATE @TABLE g(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, n, \
+                v AS (id * 2 + k), s AS (id * 3) STORED);\
+            INSERT INTO t VALUES (1, 10, 0), (5, 50, 0), (7, 70, 0);\
+            INSERT INTO h VALUES (10, 0), (20, 0), (30, 0);\
+            INSERT INTO g(id, k, n) VALUES (1, 10, 0), (4, 40, 0);\
+            CREATE @TRIGGER t_ai AFTER INSERT ON t BEGIN \
+                INSERT INTO log VALUES ('t ai', NEW.id, NEW.k, NEW.n, NEW.rowid); END;\
+            CREATE @TRIGGER t_bu BEFORE UPDATE ON t BEGIN \
+                INSERT INTO log VALUES ('t bu', OLD.n, NEW.n, OLD.rowid, NEW.rowid); END;\
+            CREATE @TRIGGER t_au AFTER UPDATE ON t BEGIN \
+                INSERT INTO log VALUES ('t au', OLD.n, NEW.n, OLD.rowid, NEW.rowid); END;\
+            CREATE @TRIGGER h_ai AFTER INSERT ON h BEGIN \
+                INSERT INTO log VALUES ('h ai', NEW.k, NEW.n, NEW.rowid, NULL); END;\
+            CREATE @TRIGGER h_au AFTER UPDATE ON h BEGIN \
+                INSERT INTO log VALUES ('h au', OLD.n, NEW.n, OLD.rowid, NEW.rowid); END;\
+            CREATE @TRIGGER g_au AFTER UPDATE ON g BEGIN \
+                INSERT INTO log VALUES ('g au', OLD.n, NEW.n, OLD.v || ':' || OLD.s, \
+                    NEW.v || ':' || NEW.s); END;",
+        statements: &[
+            "INSERT INTO t(k, n) VALUES (10, 0) ON CONFLICT(k) DO UPDATE SET n = excluded.id RETURNING *",
+            "INSERT INTO t(k, n) VALUES (50, 0) ON CONFLICT(k) DO UPDATE SET n = excluded.rowid * 10",
+            "INSERT INTO t VALUES (NULL, 50, 0) ON CONFLICT(k) DO UPDATE SET n = excluded._rowid_ * 100",
+            "INSERT INTO t VALUES (NULL, 70, 0) ON CONFLICT(k) DO UPDATE SET n = 'x' WHERE excluded.oid > t.oid",
+            "INSERT INTO t VALUES (NULL, 70, 0) ON CONFLICT(k) DO UPDATE SET n = 'never' WHERE excluded.id IS NULL",
+            "INSERT INTO t VALUES (NULL, 70, 0) ON CONFLICT DO UPDATE SET n = (SELECT excluded.id + count(*) FROM t)",
+            "INSERT INTO t VALUES ('4', 70, 0) ON CONFLICT(k) DO UPDATE SET n = typeof(excluded.rowid) || excluded.id",
+            "INSERT INTO t VALUES (NULL, 10, 0) ON CONFLICT(k) DO UPDATE SET rowid = 21, n = 'rowid 21'",
+            "INSERT INTO t VALUES (NULL, 10, 0) ON CONFLICT(k) DO UPDATE SET id = excluded.id, n = 'its own'",
+            "INSERT INTO t VALUES (NULL, 10, 0) ON CONFLICT(k) DO UPDATE SET (oid, n) = (31, 'oid 31')",
+            "INSERT INTO t VALUES (NULL, 10, 0) ON CONFLICT(k) DO UPDATE \
+             SET n = (SELECT count(*) FROM t AS o WHERE o.rowid < t.rowid)",
+            "INSERT INTO t AS x VALUES (NULL, 50, 0) ON CONFLICT(k) DO UPDATE SET n = x.rowid + (SELECT x._rowid_ * 100)",
+            "INSERT INTO t VALUES (NULL, 50, 0) ON CONFLICT(k) DO UPDATE SET n = 'i' \
+             WHERE rowid IN (SELECT id FROM t AS o WHERE o.k = excluded.k)",
+            "INSERT INTO t(k, n) VALUES (60, 'x'), (60, 'z'), (10, 'v') ON CONFLICT(k) DO UPDATE \
+             SET n = excluded.n || excluded.id RETURNING id, k, n",
+            "SELECT changes(), last_insert_rowid()",
+            "INSERT INTO t VALUES (NULL, 60, 0) ON CONFLICT(k) DO UPDATE SET id = 'x'",
+            "INSERT INTO h VALUES (10, 0) ON CONFLICT(k) DO UPDATE SET n = rowid || '-' || excluded.oid",
+            "INSERT INTO h(rowid, k, n) VALUES (77, 20, 0) ON CONFLICT(k) DO UPDATE SET n = excluded.rowid",
+            "INSERT INTO h(rowid, k, n) VALUES (3, 99, 0) ON CONFLICT DO UPDATE SET n = 'by rowid'",
+            "INSERT INTO h(rowid, k, n) VALUES (3, 98, 'c') ON CONFLICT(rowid) DO UPDATE SET n = excluded.n || excluded.rowid",
+            "INSERT INTO h VALUES (30, 0) ON CONFLICT(k) DO UPDATE SET rowid = 40, n = 'moved'",
+            "INSERT INTO h VALUES (30, 0) ON CONFLICT(k) DO UPDATE SET (n, _rowid_) = ('again', excluded.rowid + 1)",
+            "INSERT INTO h VALUES (10, 0), (60, 0), (30, 0) ON CONFLICT(k) DO UPDATE SET n = excluded.rowid",
+            "INSERT INTO g(k, n) VALUES (10, 0) ON CONFLICT(k) DO UPDATE SET n = excluded.v || ':' || excluded.s",
+            "INSERT INTO g(k, n) VALUES (40, 0) ON CONFLICT(k) DO UPDATE SET n = (SELECT excluded.v + excluded.s + rowid)",
+            "INSERT INTO g(k, n) VALUES (40, 0) ON CONFLICT(k) DO UPDATE SET id = 6, n = g.v",
+        ],
+        dumps: &[
+            "SELECT * FROM t ORDER BY id",
+            "SELECT rowid, * FROM h ORDER BY rowid",
+            "SELECT * FROM g ORDER BY id",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+    // Every conflicting row uses up a number, with an UPDATE trigger or not.
+    Scenario {
+        name: "autoincrement",
+        setup: "\
+            CREATE @TABLE log(w, a, b);\
+            CREATE @TABLE s(id INTEGER PRIMARY KEY AUTOINCREMENT, k INTEGER UNIQUE, n);\
+            CREATE @TABLE q(id INTEGER PRIMARY KEY AUTOINCREMENT, k INTEGER UNIQUE, n);\
+            INSERT INTO s(k, n) VALUES (10, 0), (20, 0);\
+            INSERT INTO q(k, n) VALUES (10, 0), (20, 0);\
+            CREATE @TRIGGER q_au AFTER UPDATE ON q BEGIN \
+                INSERT INTO log VALUES (NEW.id, OLD.n, NEW.n); END;",
+        statements: &[
+            "INSERT INTO s(k, n) VALUES (10, 1) ON CONFLICT(k) DO UPDATE SET n = excluded.id",
+            "INSERT INTO s(id, k, n) VALUES (50, 10, 1) ON CONFLICT(k) DO UPDATE SET n = excluded.id",
+            "INSERT INTO s(k, n) VALUES (10, 1) ON CONFLICT(k) DO NOTHING",
+            "INSERT INTO s(k, n) VALUES (20, 1), (30, 1), (10, 2) ON CONFLICT(k) DO UPDATE SET n = excluded.id",
+            "SELECT * FROM s ORDER BY id",
+            "INSERT INTO q(k, n) VALUES (10, 1) ON CONFLICT(k) DO UPDATE SET n = excluded.id",
+            "INSERT INTO q(id, k, n) VALUES (50, 10, 1) ON CONFLICT(k) DO UPDATE SET n = excluded.id",
+            "INSERT INTO q(k, n) VALUES (10, 1) ON CONFLICT(k) DO UPDATE SET n = excluded.id WHERE 0",
+            "INSERT INTO q(k, n) VALUES (20, 1), (30, 1), (10, 2) ON CONFLICT(k) DO UPDATE SET n = excluded.id",
+            "SELECT * FROM q ORDER BY id",
+        ],
+        dumps: &[
+            "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+    Scenario {
+        name: "clauses_and_keys",
+        setup: "\
+            CREATE @TABLE log(w, a, b, c);\
+            CREATE @TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, live INTEGER, n, b, \
+                g AS (n % 10), UNIQUE(id, b));\
+            CREATE UNIQUE INDEX t_x ON t(x);\
+            CREATE UNIQUE INDEX t_len ON t(length(x) * 100 + b);\
+            CREATE UNIQUE INDEX t_live ON t(live) WHERE live > 0;\
+            CREATE UNIQUE INDEX t_g ON t(g);\
+            INSERT INTO t(id, x, live, n, b) VALUES (1, 'Ab', 1, 1, 10), (2, 'Cde', 0, 2, 20), \
+                (3, 'Fghi', 0, 3, 30);\
+            CREATE @TABLE excluded(id INTEGER PRIMARY KEY, k UNIQUE, n);\
+            INSERT INTO excluded VALUES (1, 10, 'old');\
+            CREATE @TRIGGER t_ai AFTER INSERT ON t BEGIN \
+                INSERT INTO log VALUES ('ai', NEW.id, NEW.x, NEW.n); END;\
+            CREATE @TRIGGER t_au AFTER UPDATE ON t BEGIN \
+                INSERT INTO log VALUES ('au', NEW.id, NEW.x, OLD.live || '>' || NEW.live); END;\
+            CREATE @TRIGGER x_au AFTER UPDATE ON excluded BEGIN \
+                INSERT INTO log VALUES ('xu', NEW.rowid, OLD.n, NEW.n); END;",
+        statements: &[
+            "INSERT INTO t(x, live, n, b) VALUES ('aB', 0, 4, 40) ON CONFLICT(x) DO UPDATE SET live = 100 + excluded.id",
+            "INSERT INTO t(x, live, n, b) VALUES ('zz', 0, 4, 10) ON CONFLICT(length(x) * 100 + b) DO UPDATE SET live = 200",
+            "INSERT INTO t(x, live, n, b) VALUES ('q', 200, 4, 50) ON CONFLICT(live) WHERE live > 0 DO UPDATE SET live = 300",
+            "INSERT INTO t(x, live, n, b) VALUES ('q', 0, 12, 50) ON CONFLICT(g) DO UPDATE SET live = -excluded.g",
+            "INSERT INTO t(id, x, live, n, b) VALUES (3, 'q', 0, 4, 30) ON CONFLICT(id, b) DO UPDATE SET live = -7",
+            "INSERT INTO t(x, live, n, b) VALUES ('CDE', 0, 4, 50) ON CONFLICT DO UPDATE SET live = -excluded.rowid",
+            "INSERT INTO t(id, x, live, n, b) VALUES (1, 'cde', 0, 4, 50) ON CONFLICT(x) DO UPDATE SET live = -20 \
+             ON CONFLICT(id) DO UPDATE SET live = -21",
+            "INSERT INTO t(id, x, live, n, b) VALUES (1, 'q', 0, 4, 50) ON CONFLICT(x) DO UPDATE SET live = -30 \
+             ON CONFLICT DO UPDATE SET live = -31",
+            "INSERT INTO t(id, x, live, n, b) VALUES (1, 'q', 0, 4, 50) ON CONFLICT(x) DO UPDATE SET live = -40 \
+             ON CONFLICT DO NOTHING",
+            "INSERT INTO t(x, live, n, b) VALUES ('new', 0, 6, 60) ON CONFLICT(x) DO UPDATE SET live = -50 \
+             ON CONFLICT DO UPDATE SET live = -51 RETURNING id, x, live, g",
+            "INSERT INTO t(x, live, n, b) VALUES ('NEW', 0, 6, 60) ON CONFLICT(x) DO UPDATE \
+             SET (live, b) = (SELECT -count(*), max(b) + 1 FROM t) RETURNING id, x, live, b",
+            "INSERT INTO excluded VALUES (7, 10, 'new') ON CONFLICT(k) DO UPDATE \
+             SET n = excluded.n || excluded.id || excluded.rowid",
+            "INSERT INTO t(id, x, live, n, b) VALUES (9, 'Ab', 0, 4, 40) ON CONFLICT(x) DO UPDATE SET n = 12",
+        ],
+        dumps: &[
+            "SELECT * FROM t ORDER BY id",
+            "SELECT * FROM excluded",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+    // The attempted row is checked before its conflict is looked for, and the
+    // update runs under ABORT whatever the INSERT's OR clause.
+    Scenario {
+        name: "checks_and_or_clauses",
+        setup: "\
+            CREATE @TABLE log(w, a, b);\
+            CREATE @TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, \
+                n INTEGER NOT NULL CHECK (n < 100), m UNIQUE);\
+            INSERT INTO t VALUES (1, 10, 1, 'a'), (2, 20, 2, 'b');\
+            CREATE @TRIGGER bi BEFORE INSERT ON t BEGIN \
+                INSERT INTO log VALUES ('bi', NEW.k, NEW.n); END;\
+            CREATE @TRIGGER bu BEFORE UPDATE ON t BEGIN \
+                INSERT INTO log VALUES ('bu', OLD.n, NEW.n); END;",
+        statements: &[
+            "INSERT INTO t VALUES (9, 10, NULL, 'x') ON CONFLICT(k) DO UPDATE SET n = 5",
+            "INSERT INTO t VALUES (9, 10, 500, 'x') ON CONFLICT(k) DO UPDATE SET n = 5",
+            "INSERT OR IGNORE INTO t VALUES (9, 10, NULL, 'x') ON CONFLICT(k) DO UPDATE SET n = 5",
+            "INSERT OR IGNORE INTO t VALUES (9, 10, 500, 'x') ON CONFLICT(k) DO UPDATE SET n = 5",
+            "INSERT INTO t VALUES (9, 10, 3, 'x') ON CONFLICT(k) DO UPDATE SET n = 101",
+            "INSERT INTO t VALUES (9, 10, 3, 'x') ON CONFLICT(k) DO UPDATE SET n = NULL",
+            "INSERT OR REPLACE INTO t VALUES (9, 10, 3, 'x') ON CONFLICT(k) DO UPDATE SET m = 'b'",
+            "INSERT OR IGNORE INTO t VALUES (9, 10, 3, 'x') ON CONFLICT(k) DO UPDATE SET m = 'b'",
+            "INSERT OR FAIL INTO t VALUES (8, 80, 8, 'h'), (9, 10, 3, 'x') ON CONFLICT(k) DO UPDATE SET m = 'b'",
+            "SELECT * FROM t ORDER BY id",
+            "INSERT OR IGNORE INTO t VALUES (8, 80, 8, 'a'), (9, 10, 3, 'x') ON CONFLICT(k) DO UPDATE SET n = 9",
+            "INSERT OR REPLACE INTO t VALUES (8, 80, 8, 'b'), (9, 10, 3, 'x') ON CONFLICT(k) DO UPDATE SET n = 8",
+            "SELECT changes()",
+        ],
+        dumps: &[
+            "SELECT * FROM t ORDER BY id",
+            "SELECT * FROM log ORDER BY rowid",
+        ],
+    },
+    Scenario {
+        name: "foreign_keys",
+        setup: "\
+            PRAGMA foreign_keys = ON;\
+            CREATE @TABLE t(id INTEGER PRIMARY KEY, code INTEGER UNIQUE, k INTEGER UNIQUE);\
+            CREATE @TABLE c(t_id INTEGER REFERENCES t(id) ON UPDATE CASCADE, \
+                t_code INTEGER REFERENCES t(code) ON UPDATE CASCADE);\
+            CREATE @TABLE d(t_code INTEGER REFERENCES t(code) ON UPDATE RESTRICT);\
+            CREATE @TABLE w(k INTEGER NOT NULL, a REFERENCES t, b REFERENCES t, n, PRIMARY KEY(k), \
+                UNIQUE(n)) WITHOUT ROWID;\
+            CREATE @TABLE r(k INTEGER PRIMARY KEY, a REFERENCES t, b REFERENCES t, n UNIQUE);\
+            INSERT INTO t VALUES (1, 100, 10), (2, 200, 20), (3, 300, 30);\
+            INSERT INTO c VALUES (1, 100), (2, 200), (3, 300);\
+            INSERT INTO d VALUES (300);\
+            INSERT INTO w VALUES (1, 1, 1, 10), (2, 2, 2, 20);\
+            INSERT INTO r VALUES (1, 1, 1, 10), (2, 2, 2, 20);",
+        statements: &[
+            "INSERT INTO t VALUES (NULL, 0, 10) ON CONFLICT(k) DO UPDATE SET code = excluded.rowid + 100",
+            "INSERT INTO t VALUES (NULL, 0, 20) ON CONFLICT(k) DO UPDATE SET code = t.rowid + 200",
+            "INSERT INTO t VALUES (NULL, 0, 30) ON CONFLICT(k) DO UPDATE SET code = rowid",
+            "INSERT INTO t VALUES (NULL, 0, 30) ON CONFLICT(k) DO UPDATE SET code = 300",
+            // Only the keys the update assigns are checked.
+            "INSERT INTO w VALUES (1, 99, 1, 0) ON CONFLICT(k) DO UPDATE SET n = 11",
+            "INSERT INTO w VALUES (1, 1, 1, 0) ON CONFLICT(k) DO UPDATE SET a = 99",
+            "INSERT INTO w VALUES (3, 99, 1, 30) ON CONFLICT(k) DO UPDATE SET a = 1",
+            "INSERT INTO r VALUES (1, 99, 1, 0) ON CONFLICT(k) DO UPDATE SET n = 11 \
+             ON CONFLICT(n) DO UPDATE SET b = 2",
+            "INSERT INTO r VALUES (7, 1, 1, 20) ON CONFLICT(k) DO UPDATE SET n = 12 \
+             ON CONFLICT(n) DO UPDATE SET b = 98",
+            "INSERT INTO r VALUES (7, 97, 1, 70) ON CONFLICT(k) DO UPDATE SET n = 12 \
+             ON CONFLICT(n) DO UPDATE SET b = 2",
+            "INSERT INTO r VALUES (2, 99, 1, 0) ON CONFLICT(k) DO UPDATE SET a = 96 WHERE 0",
+            "INSERT INTO r VALUES (1, 1, 1, 0), (2, 1, 1, 0) ON CONFLICT(k) DO UPDATE \
+             SET a = CASE k WHEN 2 THEN 95 ELSE 2 END",
+            "INSERT INTO r VALUES (1, 99, 1, 0), (5, 1, 1, 50) ON CONFLICT(k) DO UPDATE SET b = 2 \
+             ON CONFLICT(n) DO UPDATE SET a = 1 RETURNING *",
+            "SELECT changes()",
+            "INSERT INTO t VALUES (NULL, 0, 20) ON CONFLICT(k) DO UPDATE SET id = 22",
+        ],
+        dumps: &[
+            "SELECT * FROM t ORDER BY id",
+            "SELECT * FROM c ORDER BY t_code",
+            "SELECT * FROM d",
+            "SELECT * FROM w ORDER BY k",
+            "SELECT * FROM r ORDER BY k",
+            "PRAGMA foreign_key_check",
+        ],
+    },
+    Scenario {
+        name: "excluded_values_have_no_affinity",
+        setup: "\
+            CREATE @TABLE t(id INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE, k TEXT, r REAL, x, v);\
+            CREATE @TABLE s(a, b TEXT, c TEXT COLLATE NOCASE, d INTEGER);\
+            CREATE @TABLE sx(a, b TEXT, c TEXT COLLATE NOCASE, d INTEGER);\
+            CREATE INDEX sx_a ON sx(a);\
+            CREATE INDEX sx_b ON sx(b);\
+            CREATE INDEX sx_c ON sx(c);\
+            CREATE INDEX sx_d ON sx(d);\
+            INSERT INTO s VALUES (5, '5', 'abc', 1), ('5', '1', 'ABC', 5), ('abc', 'abc', 'x', 7), \
+                ('ABC', 'ABC', 'q', 2);\
+            INSERT INTO sx SELECT * FROM s;\
+            INSERT INTO t VALUES (1, 'abc', '5', 1.5, 7, 0);",
+        statements: EXCLUDED_COMPARISONS,
+        dumps: &["SELECT * FROM t"],
+    },
+    Scenario {
+        name: "excluded_values_have_no_affinity_beside_a_trigger",
+        setup: "\
+            CREATE @TABLE log(a, b);\
+            CREATE @TABLE t(id INTEGER, n TEXT COLLATE NOCASE, k TEXT, r REAL, x, v, \
+                PRIMARY KEY(id)) WITHOUT ROWID;\
+            CREATE @TABLE s(a, b TEXT, c TEXT COLLATE NOCASE, d INTEGER);\
+            CREATE @TABLE sx(a, b TEXT, c TEXT COLLATE NOCASE, d INTEGER);\
+            CREATE INDEX sx_a ON sx(a);\
+            INSERT INTO s VALUES (5, '5', 'abc', 1), ('5', '1', 'ABC', 5), ('abc', 'abc', 'x', 7), \
+                ('ABC', 'ABC', 'q', 2);\
+            INSERT INTO sx SELECT * FROM s;\
+            INSERT INTO t VALUES (1, 'abc', '5', 1.5, 7, 0);\
+            CREATE @TRIGGER au AFTER UPDATE ON t BEGIN \
+                INSERT INTO log VALUES (OLD.v, NEW.v); END;",
+        statements: EXCLUDED_COMPARISONS,
+        dumps: &["SELECT * FROM t", "SELECT * FROM log ORDER BY rowid"],
+    },
+];
+
+/// Where `scenarios` answer unlike stock on plain and on TEMP tables, whose
+/// rows are named in each of [`ROW_KEYS`] when a scenario leaves that open.
+async fn scenarios_unlike_stock(scenarios: &[Scenario]) -> Vec<String> {
+    let mut diffs = Vec::new();
+    for scenario in scenarios {
+        let row_keys = if scenario.setup.contains('#') {
+            ROW_KEYS
+        } else {
+            &ROW_KEYS[..1]
+        };
+        for row_key in row_keys {
+            for kind in ["", "TEMP "] {
+                let setup = scenario.setup.replace('@', kind).replace('#', row_key);
+                for diff in scenario_differences(scenario, &setup).await {
+                    diffs.push(format!("{kind}t({row_key} {diff}"));
                 }
             }
         }
+    }
+    diffs
+}
+
+#[test]
+fn a_row_its_before_trigger_touched_is_found_by_its_key_like_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let diffs = scenarios_unlike_stock(TOUCHED_ROW_SCENARIOS).await;
         assert!(
             diffs.is_empty(),
             "bd-qcjpc: {} answers differ from stock:\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    });
+}
+
+#[test]
+fn an_upsert_updates_the_row_it_met_like_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let diffs = scenarios_unlike_stock(UPSERT_SCENARIOS).await;
+        assert!(
+            diffs.is_empty(),
+            "bd-y2qch: {} answers differ from stock:\n{}",
             diffs.len(),
             diffs.join("\n")
         );

@@ -289,12 +289,12 @@ use fsqlite_types::{
 use fsqlite_vdbe::codegen::{
     CheckConstraint, CodegenContext, CodegenError, ColumnInfo, FkActionType, FkDef, IndexSchema,
     PlannerIndexRangeBound, PlannerIndexRangeTarget, PlannerSelectAccessKind,
-    SelectPlannerDirective, Stat1RowEstimates, TableSchema, bind_explicit_index, codegen_delete,
-    codegen_insert,
+    SelectPlannerDirective, Stat1RowEstimates, TableSchema, UpsertConflict, bind_explicit_index,
+    codegen_delete, codegen_insert,
     codegen_select, codegen_update, emit_backfill_column_read, emit_backfill_key_expr,
     emit_scan_filter, grouped_join_count_sum_is_compiled, join_select_builds_its_index,
     join_select_is_lookup_chain, join_select_seeks_outer_table,
-    join_select_uses_lookup, join_select_walks_in_order, parse_autoindex_ordinal,
+    join_select_uses_lookup, join_select_walks_in_order, parse_autoindex_ordinal, row_key_columns,
     without_rowid_index_appended_pk, without_rowid_index_appended_pk_slots,
     without_rowid_pk_indices,
     without_rowid_pk_ordinal,
@@ -15180,39 +15180,6 @@ enum TriggerStatementOutcome {
     SkipDml,
 }
 
-/// Result of building a conflict-lookup predicate for one UNIQUE index against
-/// an attempted UPSERT row.
-enum UpsertIndexConflictMatch {
-    /// A key expression or partial-index predicate could not be parsed or
-    /// evaluated.
-    Indeterminate,
-    /// The attempted row definitely cannot conflict on this index (partial
-    /// predicate evaluated false/NULL, or a key term evaluated to NULL).
-    CannotConflict,
-    /// Exact WHERE predicate matching an existing row with the same key.
-    Matched(Box<Expr>),
-}
-
-/// bd-bwm0x: Result of probing whether an attempted upsert row conflicts on one
-/// ON CONFLICT clause's conflict target. Used to route multi-clause upserts to
-/// the taken clause for BEFORE/AFTER UPDATE trigger firing, mirroring the VDBE
-/// (bd-aap9u/xa2qv): the first clause whose target is violated is the one applied.
-enum UpsertConflictProbe {
-    /// The clause's conflict target cannot be reconstructed here (an expression /
-    /// partial-index target, or an omitted target on a table without an INTEGER
-    /// PRIMARY KEY). Routing cannot proceed past this clause; the caller keeps its
-    /// prior VDBE-only trigger behavior.
-    Indeterminate,
-    /// No existing row conflicts on this clause's target; try the next clause.
-    NoConflict,
-    /// An existing row conflicts; carries its rowid (rowid tables only) and column
-    /// values, so this clause is the one the VDBE applies.
-    Conflict {
-        rowid: Option<i64>,
-        old_values: Vec<SqliteValue>,
-    },
-}
-
 /// Whether `execute_create_table` creates the table or only makes the checks
 /// stock's parser makes while it prepares the statement (bd-nnnd8).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15220,12 +15187,6 @@ enum CreateTableRun {
     Execute,
     PrepareChecks,
 }
-
-/// bd-y7old / bd-bwm0x: `(rowid, old_row, new_row, where_true)` snapshot for firing
-/// BEFORE/AFTER UPDATE triggers around a conflicting DO UPDATE upsert's VDBE apply.
-/// `where_true` is the truthiness of the clause's `DO UPDATE ... WHERE` (always
-/// true when omitted); a false value means the update is a no-op.
-type UpsertUpdatePlan = (Option<i64>, Vec<SqliteValue>, Vec<SqliteValue>, bool);
 
 /// Which child rows a search for a parent key's children finds. Stock has two
 /// rules. They differ when the child column does not store a value as the key
@@ -50726,12 +50687,14 @@ impl Connection {
                 boxed_future(|| self.refresh_sqlite_sequence_cache()).await?;
             }
             PreparedInsertPostWriteAction::RefreshAutoincrementSequence => {
+                let allocated = self.allocated_autoincrement_rowid(table_name, None);
                 boxed_future(|| {
                     self.refresh_autoincrement_sequence_after_insert(
                         table_name,
                         None,
                         affected,
                         last_insert_rowid,
+                        allocated,
                     )
                 })
                 .await?;
@@ -50770,7 +50733,7 @@ impl Connection {
             .then(|| BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true));
         let program = self
             .compile_with_cache(sql_key, stmt.sql.as_ref(), async |conn| {
-                conn.compile_table_insert(&insert, params).await
+                conn.compile_table_insert(&insert, params, false).await
             })
             .await?;
         let fallback_stmt = stmt.clone_with_program(program);
@@ -59829,12 +59792,17 @@ impl Connection {
                     && self
                         .is_autoincrement_target(&insert.table.name, insert.table.schema.as_deref())
                 {
+                    let allocated = self.allocated_autoincrement_rowid(
+                        &insert.table.name,
+                        insert.table.schema.as_deref(),
+                    );
                     boxed_future(|| {
                         self.refresh_autoincrement_sequence_after_insert(
                             &insert.table.name,
                             insert.table.schema.as_deref(),
                             0,
                             None,
+                            allocated,
                         )
                     })
                     .await?;
@@ -69837,7 +69805,7 @@ impl Connection {
                     } else {
                         let sql_key = Self::sql_hash(sql);
                         self.compile_with_cache(sql_key, sql, async |conn| {
-                            conn.compile_table_insert(insert, None).await
+                            conn.compile_table_insert(insert, None, false).await
                         })
                         .await?
                     };
@@ -71004,15 +70972,12 @@ impl Connection {
         }
         // bd-x5eqm: DML on a view runs its INSTEAD OF triggers (or stock's
         // refusal) in the dispatcher; table bytecode finds no such table.
-        // bd-jxurb: so does an upsert whose DO UPDATE subqueries the
-        // dispatcher binds for each conflicting row.
+        // bd-jxurb: so does an upsert whose DO UPDATE subqueries only an UPDATE
+        // statement answers.
         // bd-mqsc4: an accepted multi-row INSERT ... VALUES holding an
         // aggregate or window call is lowered in the dispatcher to a UNION ALL
         // of single-row SELECTs so each row evaluates aggregates/windows rather
         // than scalar codegen's NULL.
-        // bd-vtvdt: TEMP tables suppress index B-trees during codegen because
-        // `MemTable` enforces uniqueness directly; TEMP UPSERTs therefore run
-        // through the dispatcher's `MemTable`-backed conflict path.
         // bd-w4pr1.38.3: the dispatcher also notes a write to a virtual
         // table's shadow table.
         Ok(self.targets_shadowed_main(&insert.table)
@@ -71020,7 +70985,6 @@ impl Connection {
             || self.foreign_keys_need_a_database()
             || self.main_target_is_temp_only(&insert.table)
             || self.temp_target_is_missing(&insert.table).is_some()
-            || (!insert.upsert.is_empty() && self.targets_temp_table(&insert.table))
             || self.view_index_of(&insert.table.name).is_some()
             || self.upsert_has_uncompiled_correlated_subquery(insert)
             || insert_multi_row_values_has_agg_or_window(insert)
@@ -86329,525 +86293,6 @@ impl Connection {
         Ok(trigger_rows)
     }
 
-    /// bd-bwm0x: Probe whether the attempted upsert row conflicts on ONE ON
-    /// bd-bwm0x / bd-d8s37: Probe whether the attempted upsert row conflicts on
-    /// ONE ON CONFLICT clause's conflict `target`, locating the existing row
-    /// (and its rowid on rowid tables). Supports plain column targets, rowid /
-    /// WITHOUT ROWID primary keys, expression and partial UNIQUE indexes, and
-    /// targetless `ON CONFLICT DO UPDATE` (probing the primary key and every
-    /// UNIQUE index on the table). See [`UpsertConflictProbe`] for the
-    /// tri-state result.
-    async fn probe_upsert_conflict_row(
-        &self,
-        insert: &fsqlite_ast::InsertStatement,
-        target: Option<&fsqlite_ast::UpsertTarget>,
-        attempted: &[SqliteValue],
-        _params: Option<&[SqliteValue]>,
-    ) -> Result<UpsertConflictProbe> {
-        let table_name = &insert.table.name;
-        let Some(table) = self
-            .local_dml_target_table(table_name, insert.table.schema.as_deref())
-            .map(|table| table.clone())
-        else {
-            return Ok(UpsertConflictProbe::Indeterminate);
-        };
-        if attempted.len() != table.columns.len() {
-            return Ok(UpsertConflictProbe::Indeterminate);
-        }
-
-        let is_rowid_table = !table.without_rowid;
-        let ipk_idx = table.columns.iter().position(|c| c.is_ipk);
-        let table_label = insert.alias.as_deref().unwrap_or(table_name).to_owned();
-        let mut candidate_predicates = Vec::new();
-        let mut saw_indeterminate = false;
-
-        // Both the write and the trigger/RETURNING probe must pick the same
-        // unique constraint when the incoming row conflicts with several rows.
-        // None in this order denotes the table's own primary key.
-        let arbiters = match target {
-            Some(target)
-                if fsqlite_vdbe::codegen::upsert_target_matches_rowid_primary_key(
-                    &table, target,
-                ) =>
-            {
-                vec![None]
-            }
-            Some(target) => {
-                if let Some((index, _)) =
-                    fsqlite_vdbe::codegen::find_upsert_target_index(&table, Some(target))
-                {
-                    vec![Some(index)]
-                } else if fsqlite_vdbe::codegen::upsert_target_matches_without_rowid_primary_key(
-                    &table, target,
-                ) {
-                    vec![None]
-                } else {
-                    let column_names: Vec<String> =
-                        table.columns.iter().map(|c| c.name.clone()).collect();
-                    if let Some(expr) = Self::build_upsert_conflict_match_expr(
-                        &column_names,
-                        ipk_idx,
-                        Some(target),
-                        attempted,
-                    ) {
-                        candidate_predicates.push(expr);
-                    } else {
-                        saw_indeterminate = true;
-                    }
-                    Vec::new()
-                }
-            }
-            None => fsqlite_vdbe::codegen::upsert_probe_order(&table),
-        };
-        for arbiter in arbiters {
-            if let Some(offset) = arbiter {
-                match self.build_upsert_index_conflict_match_expr(
-                    &table,
-                    &table_label,
-                    &table.indexes[offset],
-                    attempted,
-                ) {
-                    UpsertIndexConflictMatch::Matched(expr) => candidate_predicates.push(*expr),
-                    UpsertIndexConflictMatch::CannotConflict => {}
-                    UpsertIndexConflictMatch::Indeterminate => saw_indeterminate = true,
-                }
-            } else {
-                let columns = if table.without_rowid {
-                    without_rowid_pk_indices(&table).ok()
-                } else {
-                    ipk_idx.map(|ipk| vec![ipk])
-                };
-                if let Some(columns) = columns {
-                    if let Some(expr) =
-                        Self::build_upsert_primary_key_match_expr(&table, &columns, attempted)
-                    {
-                        candidate_predicates.push(expr);
-                    }
-                } else if target.is_some() || table.without_rowid {
-                    saw_indeterminate = true;
-                }
-            }
-        }
-
-        // Locate the conflicting existing row (if any). Rowid tables project the
-        // implicit rowid via the shadow-aware alias, mirroring the UPDATE trigger
-        // snapshot collector.
-        let table_ref = fsqlite_ast::QualifiedTableRef {
-            name: insert.table.clone(),
-            alias: insert.alias.clone(),
-            index_hint: None,
-            time_travel: None,
-        };
-        let projected = if is_rowid_table {
-            let rowid_alias = self.ignore_skip_rowid_alias(&insert.table);
-            vec![
-                ResultColumn::Expr {
-                    expr: Expr::Column(
-                        fsqlite_ast::ColumnRef::bare(rowid_alias),
-                        fsqlite_ast::Span::new(0, 0),
-                    ),
-                    alias: None,
-                },
-                ResultColumn::Star,
-            ]
-        } else {
-            vec![ResultColumn::Star]
-        };
-
-        for match_where in &candidate_predicates {
-            let sel = Self::build_single_table_select(
-                &table_ref,
-                projected.clone(),
-                Some(match_where),
-                &[],
-                None,
-            );
-            let matched = self
-                .execute_statement(&Statement::Select(sel), None)
-                .await?;
-            let Some(first) = matched.into_iter().next() else {
-                continue;
-            };
-            let values = first.values();
-            let (rowid, old_values): (Option<i64>, Vec<SqliteValue>) = if is_rowid_table {
-                let rowid = match values.first() {
-                    Some(SqliteValue::Integer(n)) => Some(*n),
-                    _ => None,
-                };
-                (
-                    rowid,
-                    values
-                        .get(1..)
-                        .map(<[SqliteValue]>::to_vec)
-                        .unwrap_or_default(),
-                )
-            } else {
-                (None, values.to_vec())
-            };
-            if old_values.len() != table.columns.len() {
-                return Ok(UpsertConflictProbe::Indeterminate);
-            }
-            return Ok(UpsertConflictProbe::Conflict { rowid, old_values });
-        }
-
-        if saw_indeterminate {
-            Ok(UpsertConflictProbe::Indeterminate)
-        } else {
-            Ok(UpsertConflictProbe::NoConflict)
-        }
-    }
-
-    /// Build a primary-key equality predicate in physical key order.
-    /// Returns `None` if any column value in `attempted` is NULL (NULL never
-    /// conflicts on a PK/UNIQUE constraint in SQLite).
-    fn build_upsert_primary_key_match_expr(
-        table: &TableSchema,
-        col_indices: &[usize],
-        attempted: &[SqliteValue],
-    ) -> Option<Expr> {
-        if col_indices.is_empty() {
-            return None;
-        }
-        let mut predicate: Option<Expr> = None;
-        for (slot, &idx) in col_indices.iter().enumerate() {
-            let col = table.columns.get(idx)?;
-            let val = attempted.get(idx)?;
-            if val.is_null() {
-                return None;
-            }
-            let expr = Expr::Column(fsqlite_ast::ColumnRef::bare(col.name.clone()), Span::ZERO);
-            let eq = Expr::BinaryOp {
-                left: Box::new(Self::primary_key_comparison_expr(table, slot, idx, expr)),
-                op: fsqlite_ast::BinaryOp::Eq,
-                right: Box::new(value_to_literal_expr(val.clone())),
-                span: fsqlite_ast::Span::new(0, 0),
-            };
-            predicate = Some(match predicate {
-                Some(existing) => Expr::BinaryOp {
-                    left: Box::new(existing),
-                    op: fsqlite_ast::BinaryOp::And,
-                    right: Box::new(eq),
-                    span: fsqlite_ast::Span::new(0, 0),
-                },
-                None => eq,
-            });
-        }
-        predicate
-    }
-
-    /// Build a WHERE predicate matching an existing row that would conflict
-    /// with `attempted` on a UNIQUE `index` (plain, expression, collated, or
-    /// partial).
-    fn build_upsert_index_conflict_match_expr(
-        &self,
-        table: &TableSchema,
-        table_label: &str,
-        index: &fsqlite_vdbe::codegen::IndexSchema,
-        attempted: &[SqliteValue],
-    ) -> UpsertIndexConflictMatch {
-        let key_terms = index.key_term_count();
-        if key_terms == 0 {
-            return UpsertIndexConflictMatch::CannotConflict;
-        }
-        let col_map: Vec<(String, String, bool)> = table
-            .columns
-            .iter()
-            .map(|c| (table_label.to_owned(), c.name.clone(), false))
-            .collect();
-
-        let mut predicate: Option<Expr> = None;
-        if let Some(pred_sql) = index.where_clause.as_deref() {
-            let Ok(mut pred_expr) = fsqlite_parser::expr::parse_expr(pred_sql) else {
-                return UpsertIndexConflictMatch::Indeterminate;
-            };
-            resolve_table_true_false_columns(&mut pred_expr, table);
-            let Ok(pred_val) = self.eval_join_expr_with_registry(&pred_expr, attempted, &col_map)
-            else {
-                return UpsertIndexConflictMatch::Indeterminate;
-            };
-            if pred_val.is_null() || !is_sqlite_truthy(&pred_val) {
-                return UpsertIndexConflictMatch::CannotConflict;
-            }
-            predicate = Some(pred_expr);
-        }
-
-        for key_pos in 0..key_terms {
-            let (key_expr, key_val) = if index.has_plain_column_key() {
-                let Some(col_name) = index.columns.get(key_pos) else {
-                    return UpsertIndexConflictMatch::Indeterminate;
-                };
-                let Some(col_idx) = table.column_index(col_name) else {
-                    return UpsertIndexConflictMatch::Indeterminate;
-                };
-                let Some(val) = attempted.get(col_idx).cloned() else {
-                    return UpsertIndexConflictMatch::Indeterminate;
-                };
-                (
-                    Expr::Column(
-                        fsqlite_ast::ColumnRef::bare(col_name.clone()),
-                        fsqlite_ast::Span::new(0, 0),
-                    ),
-                    val,
-                )
-            } else {
-                let Some(mut expr) = index.key_term_expr(key_pos) else {
-                    return UpsertIndexConflictMatch::Indeterminate;
-                };
-                resolve_table_true_false_columns(&mut expr, table);
-                let Ok(val) = self.eval_join_expr_with_registry(&expr, attempted, &col_map) else {
-                    return UpsertIndexConflictMatch::Indeterminate;
-                };
-                (expr, val)
-            };
-            if key_val.is_null() {
-                return UpsertIndexConflictMatch::CannotConflict;
-            }
-            let lhs = if let Some(collation) = index.key_term_collation(key_pos) {
-                Expr::Collate {
-                    expr: Box::new(key_expr),
-                    collation: collation.to_owned(),
-                    span: fsqlite_ast::Span::new(0, 0),
-                }
-            } else {
-                key_expr
-            };
-            let eq = Expr::BinaryOp {
-                left: Box::new(lhs),
-                op: fsqlite_ast::BinaryOp::Eq,
-                right: Box::new(value_to_literal_expr(key_val)),
-                span: fsqlite_ast::Span::new(0, 0),
-            };
-            predicate = Some(match predicate {
-                Some(existing) => Expr::BinaryOp {
-                    left: Box::new(existing),
-                    op: fsqlite_ast::BinaryOp::And,
-                    right: Box::new(eq),
-                    span: fsqlite_ast::Span::new(0, 0),
-                },
-                None => eq,
-            });
-        }
-        predicate.map_or(UpsertIndexConflictMatch::CannotConflict, |expr| {
-            UpsertIndexConflictMatch::Matched(Box::new(expr))
-        })
-    }
-
-    /// bd-y7old / bd-bwm0x / bd-d8s37: Given the conflicting existing row
-    /// (`rowid`, `old_values`) a taken DO UPDATE clause updates, compute
-    /// `(rowid, old_row, new_row, where_true)` so the INSERT dispatch can fire
-    /// BEFORE/AFTER UPDATE triggers and enforce parent-side ON UPDATE FK
-    /// actions around the VDBE apply. Returns `Ok(None)` when the SET / WHERE
-    /// cannot be evaluated — the caller then keeps its prior (VDBE-only)
-    /// behavior rather than erroring.
-    ///
-    /// `new_row` / `where_true` reuse the same interpreted SET evaluation the plain
-    /// UPDATE trigger snapshot uses (with scalar-subquery support and column
-    /// affinity coercion), with a column map that resolves unqualified /
-    /// target-table columns against the existing row; `excluded.*` references
-    /// are spliced to the attempted-insert literals.
-    #[allow(clippy::too_many_arguments)]
-    async fn compute_upsert_update_row(
-        &self,
-        insert: &fsqlite_ast::InsertStatement,
-        assignments: &[fsqlite_ast::Assignment],
-        do_update_where: Option<&Expr>,
-        rowid: Option<i64>,
-        old_values: Vec<SqliteValue>,
-        attempted: &[SqliteValue],
-        params: Option<&[SqliteValue]>,
-    ) -> Result<Option<UpsertUpdatePlan>> {
-        let table_name = &insert.table.name;
-        let (column_names, column_affinities, ipk_idx, eval_context) = {
-            let schema = self.schema.borrow();
-            let Some(table) = schema
-                .iter()
-                .find(|table| table.name.eq_ignore_ascii_case(table_name))
-            else {
-                return Ok(None);
-            };
-            (
-                table
-                    .columns
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect::<Vec<_>>(),
-                table.columns.iter().map(|c| c.affinity).collect::<Vec<_>>(),
-                table.columns.iter().position(|c| c.is_ipk),
-                self.table_row_eval_context(table),
-            )
-        };
-        // bd-320n3: the SET values and the DO UPDATE WHERE compare under the
-        // table's collations and affinities, as the VDBE program does; this
-        // image decides whether the UPDATE triggers fire and what NEW holds.
-        // `excluded.*` becomes a literal below, so it carries no affinity, as
-        // stock's TK_REGISTER does.
-
-        // Column map over the EXISTING row only. `excluded.*` references are
-        // substituted to literals below (rather than added to the map) so that an
-        // unqualified column stays unambiguous — a combined existing+excluded map
-        // would make the bare `v` in `v + excluded.v` match two entries.
-        let table_label = insert.alias.as_deref().unwrap_or(table_name).to_owned();
-        let col_map: Vec<(String, String, bool)> = column_names
-            .iter()
-            .map(|name| (table_label.clone(), name.clone(), false))
-            .collect();
-
-        // Bind placeholders (params may carry ?N), then splice `excluded.*` to the
-        // attempted-insert literals in the SET/WHERE expressions.
-        let (bound_assignments, bound_where) = if let Some(p) = params {
-            let mut bind_state = BindParamState::default();
-            let mut cloned = assignments.to_vec();
-            for assignment in &mut cloned {
-                bind_placeholders_in_expr(&mut assignment.value, &mut bind_state, p)?;
-            }
-            let bound_where = match do_update_where {
-                Some(where_expr) => {
-                    let mut where_expr = where_expr.clone();
-                    bind_placeholders_in_expr(&mut where_expr, &mut bind_state, p)?;
-                    Some(where_expr)
-                }
-                None => None,
-            };
-            (cloned, bound_where)
-        } else {
-            (assignments.to_vec(), do_update_where.cloned())
-        };
-
-        let resolve_target_idx = |name: &str| -> Option<usize> {
-            find_column_index_case_insensitive(&column_names, name)
-                .or_else(|| is_hidden_rowid_alias_name(name).then_some(ipk_idx).flatten())
-        };
-
-        // NEW = existing row with the SET assignments applied. SQLite evaluates
-        // every SET RHS against the ORIGINAL row, so `old_values` is not mutated
-        // between assignments. When the target itself is named/aliased `excluded`,
-        // `excluded.<col>` names the target row rather than the excluded pseudo-table.
-        let excluded_is_pseudo = !table_label.eq_ignore_ascii_case("excluded");
-        let mut new_values = old_values.clone();
-        for assignment in &bound_assignments {
-            match &assignment.target {
-                fsqlite_ast::AssignmentTarget::Column(name) => {
-                    let Some(idx) = resolve_target_idx(name) else {
-                        return Ok(None);
-                    };
-                    let mut value_expr = assignment.value.clone();
-                    if excluded_is_pseudo {
-                        substitute_excluded_columns_in_expr(&mut value_expr, &column_names, attempted);
-                    }
-                    let Ok(value) = self
-                        .eval_upsert_row_expr(&value_expr, &old_values, &col_map, &eval_context)
-                        .await
-                    else {
-                        return Ok(None);
-                    };
-                    new_values[idx] =
-                        value.apply_affinity(affinity_char_to_type(column_affinities[idx]));
-                }
-                fsqlite_ast::AssignmentTarget::ColumnList(names) => {
-                    let value_exprs: Vec<Expr> = match &assignment.value {
-                        Expr::RowValue(values, _) if values.len() == names.len() => values.clone(),
-                        other if names.len() == 1 => vec![other.clone()],
-                        _ => return Ok(None),
-                    };
-                    for (name, mut value_expr) in names.iter().zip(value_exprs) {
-                        let Some(idx) = resolve_target_idx(name) else {
-                            return Ok(None);
-                        };
-                        if excluded_is_pseudo {
-                            substitute_excluded_columns_in_expr(
-                                &mut value_expr,
-                                &column_names,
-                                attempted,
-                            );
-                        }
-                        let Ok(value) = self
-                            .eval_upsert_row_expr(&value_expr, &old_values, &col_map, &eval_context)
-                            .await
-                        else {
-                            return Ok(None);
-                        };
-                        new_values[idx] =
-                            value.apply_affinity(affinity_char_to_type(column_affinities[idx]));
-                    }
-                }
-            }
-        }
-
-        let where_true = match bound_where {
-            Some(mut where_expr) => {
-                if excluded_is_pseudo {
-                    substitute_excluded_columns_in_expr(&mut where_expr, &column_names, attempted);
-                }
-                let Ok(holds) = self
-                    .eval_upsert_row_condition(&where_expr, &old_values, &col_map, &eval_context)
-                    .await
-                else {
-                    return Ok(None);
-                };
-                holds
-            }
-            None => true,
-        };
-
-        Ok(Some((rowid, old_values, new_values, where_true)))
-    }
-
-    /// bd-320n3: evaluate an UPSERT DO UPDATE SET value or WHERE against the
-    /// existing row under `context`, the table's collations and affinities.
-    ///
-    /// Subqueries run first, with no context pushed, and are spliced in as
-    /// values; a comparison operand keeps its result column's affinity and
-    /// collation. The statement-free rest then evaluates synchronously, so the
-    /// context never spans an `.await`, where a nested statement or another
-    /// connection on this thread would read it. A shape the synchronous
-    /// evaluator rejects is evaluated as before, without the context.
-    async fn eval_upsert_row_expr(
-        &self,
-        expr: &Expr,
-        row: &[SqliteValue],
-        col_map: &[(String, String, bool)],
-        context: &Arc<JoinEvalCollationContext>,
-    ) -> Result<SqliteValue> {
-        if let Ok(inlined) = self.inline_subqueries_in_expr(expr, row, col_map).await {
-            let _join_eval_collation_guard =
-                JoinEvalCollationContextGuard::push_shared(Arc::clone(context));
-            if let Ok(value) = self.eval_join_expr_with_registry(&inlined, row, col_map) {
-                return Ok(value);
-            }
-        }
-        self.eval_expr_with_subqueries(expr, row, col_map, None)
-            .await
-    }
-
-    /// The row an upsert attempts as its program holds it: each value with its
-    /// column's affinity applied, and the generated columns computed. The
-    /// image has the statement's values, and NULL for a generated column, but
-    /// a conflict target or `excluded` may name any of them.
-    fn upsert_attempted_row<'a>(
-        &self,
-        table_name: &str,
-        attempted: &'a [SqliteValue],
-    ) -> Result<Cow<'a, [SqliteValue]>> {
-        let schema = self.schema.borrow();
-        let Some(table) = schema
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(table_name))
-            .filter(|table| {
-                table.columns.iter().zip(attempted).any(|(column, value)| {
-                    column.generated_expr.is_some()
-                        || !value_matches_column_affinity(
-                            value,
-                            Some(affinity_char_to_type(column.affinity)),
-                        )
-                })
-            })
-        else {
-            return Ok(Cow::Borrowed(attempted));
-        };
-        self.row_with_generated_columns(table, attempted)
-            .map(Cow::Owned)
-    }
-
     /// `row`, a row about to be written, with its generated columns computed
     /// from its other columns.
     fn row_with_generated_columns(
@@ -86873,140 +86318,6 @@ impl Connection {
             Self::fill_generated_columns(table, rowid, rowid_alias, &mut row, true)
         })?;
         Ok(row)
-    }
-
-    /// Whether the UPSERT's DO UPDATE WHERE `expr` holds for the existing row,
-    /// evaluated as [`Self::eval_upsert_row_expr`] is but as a jump
-    /// (`sqlite3ExprIfFalse`), so an operand it does not reach never runs
-    /// (bd-lexzp).
-    async fn eval_upsert_row_condition(
-        &self,
-        expr: &Expr,
-        row: &[SqliteValue],
-        col_map: &[(String, String, bool)],
-        context: &Arc<JoinEvalCollationContext>,
-    ) -> Result<bool> {
-        if let Ok(inlined) = self.inline_subqueries_in_expr(expr, row, col_map).await {
-            let _join_eval_collation_guard =
-                JoinEvalCollationContextGuard::push_shared(Arc::clone(context));
-            if let Ok(holds) =
-                self.with_fallback_function_registry(|| eval_join_predicate(&inlined, row, col_map))
-            {
-                return Ok(holds);
-            }
-        }
-        let truth = self
-            .eval_expr_truthiness(expr, true, row, col_map, None)
-            .await?;
-        Ok(truth == Some(true))
-    }
-
-    /// bd-bwm0x: Route a (single-row) upsert to the ON CONFLICT clause the VDBE
-    /// would apply, and return that TAKEN clause's position, its `UPDATE OF`
-    /// columns and its OLD/NEW plan for BEFORE/AFTER UPDATE trigger firing and
-    /// parent-side FK actions.
-    async fn route_upsert_conflict(
-        &self,
-        insert: &fsqlite_ast::InsertStatement,
-        attempted: &[SqliteValue],
-        params: Option<&[SqliteValue]>,
-    ) -> Result<Option<(usize, Vec<String>, UpsertUpdatePlan)>> {
-        let attempted = &*self.upsert_attempted_row(&insert.table.name, attempted)?;
-        for (position, clause) in insert.upsert.iter().enumerate() {
-            match self
-                .probe_upsert_conflict_row(insert, clause.target.as_ref(), attempted, params)
-                .await?
-            {
-                // Cannot determine whether the VDBE routes to this clause; stop and
-                // keep the prior behavior rather than risk firing the wrong clause.
-                UpsertConflictProbe::Indeterminate => return Ok(None),
-                // This clause's target is not violated; the VDBE moves to the next.
-                UpsertConflictProbe::NoConflict => {}
-                UpsertConflictProbe::Conflict { rowid, old_values } => {
-                    // The VDBE applies THIS clause. A DO NOTHING conflict writes no
-                    // row (AFTER INSERT is then suppressed by the affected==0 path),
-                    // so there is no UPDATE trigger plan to build.
-                    let fsqlite_ast::UpsertAction::Update {
-                        assignments,
-                        where_clause,
-                    } = &clause.action
-                    else {
-                        return Ok(None);
-                    };
-                    let plan = self
-                        .compute_upsert_update_row(
-                            insert,
-                            assignments,
-                            where_clause.as_deref(),
-                            rowid,
-                            old_values,
-                            attempted,
-                            params,
-                        )
-                        .await?;
-                    return Ok(plan.map(|plan| {
-                        let columns = Self::assignment_target_column_names(assignments);
-                        (position, columns, plan)
-                    }));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Build the `col = <attempted literal> AND ...` predicate that locates the
-    /// row an UPSERT would conflict with, from its conflict target. Returns `None`
-    /// for targets this reconstruction does not cover (an expression /
-    /// partial-index target, or an omitted target on a table without an INTEGER
-    /// PRIMARY KEY) so the caller falls back to its prior behavior.
-    fn build_upsert_conflict_match_expr(
-        column_names: &[String],
-        ipk_idx: Option<usize>,
-        target: Option<&fsqlite_ast::UpsertTarget>,
-        attempted: &[SqliteValue],
-    ) -> Option<Expr> {
-        let match_cols: Vec<usize> = match target {
-            Some(target) => {
-                if target.where_clause.is_some() {
-                    return None; // partial-index target — unhandled.
-                }
-                let mut idxs = Vec::with_capacity(target.columns.len());
-                for indexed in &target.columns {
-                    let Expr::Column(col_ref, _) = &indexed.expr else {
-                        return None; // expression target — unhandled.
-                    };
-                    let idx = find_column_index_case_insensitive(column_names, &col_ref.column)?;
-                    idxs.push(idx);
-                }
-                if idxs.is_empty() {
-                    return None;
-                }
-                idxs
-            }
-            None => vec![ipk_idx?],
-        };
-        let mut predicate: Option<Expr> = None;
-        for &idx in &match_cols {
-            let eq = Expr::BinaryOp {
-                left: Box::new(Expr::Column(
-                    fsqlite_ast::ColumnRef::bare(column_names[idx].clone()),
-                    fsqlite_ast::Span::new(0, 0),
-                )),
-                op: fsqlite_ast::BinaryOp::Eq,
-                right: Box::new(value_to_literal_expr(attempted[idx].clone())),
-                span: fsqlite_ast::Span::new(0, 0),
-            };
-            predicate = Some(match predicate {
-                Some(existing) => Expr::BinaryOp {
-                    left: Box::new(existing),
-                    op: fsqlite_ast::BinaryOp::And,
-                    right: Box::new(eq),
-                    span: fsqlite_ast::Span::new(0, 0),
-                },
-                None => eq,
-            });
-        }
-        predicate
     }
 
     /// Replace each SET value of a single-row UPDATE with the NEW value its
@@ -95289,21 +94600,23 @@ impl Connection {
         self.refresh_sqlite_sequence_cache().await
     }
 
-    /// The highest AUTOINCREMENT rowid the just-executed program recorded for
-    /// `table_name` beyond the rows it kept (0 when none). The engine stays
-    /// parked in `cached_vdbe_engine` until the next program resets it.
-    fn recorded_autoincrement_high_water(&self, root_page: i32) -> i64 {
+    /// The highest AUTOINCREMENT rowid the just-executed program allocated for
+    /// `table_name`, whether or not it kept the row (`None` when it allocated
+    /// none). The engine stays parked in `cached_vdbe_engine` until the next
+    /// program resets it: read this before a trigger or a foreign key action
+    /// runs (bd-y2qch).
+    fn allocated_autoincrement_rowid(&self, table_name: &str, schema: Option<&str>) -> Option<i64> {
+        let root_page = self.local_dml_target_table(table_name, schema)?.root_page;
         self.cached_vdbe_engine
             .borrow()
             .as_ref()
             .and_then(|engine| engine.autoinc_alloc_high_water_for(root_page))
-            .unwrap_or(0)
     }
 
     async fn try_fast_path_autoincrement_sequence_after_insert(
         &self,
         table_name: &str,
-        root_page: i32,
+        allocated: Option<i64>,
         affected: usize,
         last_insert_rowid: Option<i64>,
     ) -> Result<bool> {
@@ -95316,7 +94629,7 @@ impl Connection {
         // The one row inserted need not carry the statement's highest rowid:
         // the program also records a rowid an OR IGNORE burned (GH #186) or
         // an IGNORE discarded (bd-jlbrk).
-        let inserted_rowid = last_rowid.max(self.recorded_autoincrement_high_water(root_page));
+        let inserted_rowid = last_rowid.max(allocated.unwrap_or(0));
 
         self.ensure_sqlite_sequence_table_exists(false).await?;
         let recorded_seq = self.sqlite_sequence_cache.borrow().get(table_name).copied();
@@ -95429,12 +94742,17 @@ impl Connection {
         )
     }
 
+    /// Write the AUTOINCREMENT counter of `table_name` back after an INSERT
+    /// that stored `affected` rows, the last under `last_insert_rowid`, and
+    /// whose program allocated rowids up to `allocated`
+    /// ([`Self::allocated_autoincrement_rowid`]).
     async fn refresh_autoincrement_sequence_after_insert(
         &self,
         table_name: &str,
         schema: Option<&str>,
         affected: usize,
         last_insert_rowid: Option<i64>,
+        allocated: Option<i64>,
     ) -> Result<()> {
         if !self.is_autoincrement_target(table_name, schema) {
             return Ok(());
@@ -95446,11 +94764,6 @@ impl Connection {
                 return Ok(());
             };
             if self.temp_table_sql.borrow().contains_key(&table.root_page) {
-                let allocated = self
-                    .cached_vdbe_engine
-                    .borrow()
-                    .as_ref()
-                    .and_then(|engine| engine.autoinc_alloc_high_water_for(table.root_page));
                 return self.write_temp_sequence(&table.name, allocated.max(last_insert_rowid));
             }
             (table.root_page, table.name.clone())
@@ -95459,7 +94772,7 @@ impl Connection {
         if self
             .try_fast_path_autoincrement_sequence_after_insert(
                 table_name,
-                root_page,
+                allocated,
                 affected,
                 last_insert_rowid,
             )
@@ -95474,17 +94787,10 @@ impl Connection {
         self.with_pager_write_txn(async |cx, txn| {
             // GH #186: an INSERT OR IGNORE conflict allocates (burns) an
             // AUTOINCREMENT rowid via NewRowid but inserts no row, so the
-            // stored-row scan misses it. The just-executed engine (parked in
-            // `cached_vdbe_engine` until the next program resets it) recorded the
-            // allocated high-water; fold it in so sqlite_sequence advances past
-            // the burned rowid, matching stock sqlite3. The borrow is copied out
-            // immediately so nothing is held across the await below.
-            let allocated_hw = self
-                .cached_vdbe_engine
-                .borrow()
-                .as_ref()
-                .and_then(|engine| engine.autoinc_alloc_high_water_for(root_page))
-                .unwrap_or(0);
+            // stored-row scan misses it. Fold in the highest rowid the program
+            // allocated so sqlite_sequence advances past the burned rowid,
+            // matching stock sqlite3.
+            let allocated_hw = allocated.unwrap_or(0);
             // Stock's counter takes the rowids the statement computed
             // (autoIncStep), not the table's: an INSERT that stored nothing
             // raises it only to the rowids it burned, even below older rows
@@ -112937,8 +112243,8 @@ impl Connection {
                 return Ok(());
             }
             if in_upsert {
-                // bd-jxurb: the dispatcher binds this source for the row the
-                // DO UPDATE changes (`bind_upsert_uncompiled_subqueries`).
+                // bd-jxurb: the UPDATE statement a DO UPDATE runs as reads this
+                // source for the row it changes (`execute_upsert_update`).
                 return Ok(());
             }
             assignment.value = Expr::RowValue(row_value_set_cte_projections(subquery, width, span), span);
@@ -150510,11 +149816,15 @@ impl Connection {
 
     /// Compile an INSERT through the VDBE codegen. `params` are the parameters
     /// the program will execute with, which VALUES subqueries need because
-    /// they are evaluated now (see `resolve_insert_values_subqueries`).
+    /// they are evaluated now (see `resolve_insert_values_subqueries`). With
+    /// `reports_conflict` the program returns a row that conflicts under a DO
+    /// UPDATE clause instead of updating it
+    /// ([`CodegenContext::upsert_reports_conflict`]).
     async fn compile_table_insert(
         &self,
         insert: &fsqlite_ast::InsertStatement,
         params: Option<&[SqliteValue]>,
+        reports_conflict: bool,
     ) -> Result<VdbeProgram> {
         // GH #284: reject direct DML on the schema table with writable_schema
         // OFF (SQLITE_ERROR), rather than the generic "no such table" the
@@ -150577,6 +149887,15 @@ impl Connection {
                 && self.insert_may_transfer(&insert, &temp_roots),
             autoincrement_target: self
                 .is_autoincrement_target(&insert.table.name, insert.table.schema.as_deref()),
+            upsert_reports_conflict: reports_conflict,
+            upsert_target_indexes: if insert.upsert.is_empty()
+                || !self.targets_temp_table(&insert.table)
+            {
+                None
+            } else {
+                self.local_dml_target_table(&insert.table.name, insert.table.schema.as_deref())
+                    .map(|table| table.indexes.clone())
+            },
             ..CodegenContext::default()
         };
         let mut insert = insert;
@@ -151033,7 +150352,7 @@ impl Connection {
     async fn try_compile_statement(&self, stmt: &Statement) -> Result<VdbeProgram> {
         match stmt {
             Statement::Select(select) => self.compile_table_select(select).await,
-            Statement::Insert(insert) => self.compile_table_insert(insert, None).await,
+            Statement::Insert(insert) => self.compile_table_insert(insert, None, false).await,
             Statement::Update(update) => self.compile_table_update(update),
             Statement::Delete(delete) => self.compile_table_delete(delete),
             _ => Err(FrankenError::not_implemented(format!(
@@ -182992,20 +182311,14 @@ fn value_to_literal_expr(val: SqliteValue) -> Expr {
     }
 }
 
-/// bd-y7old: Replace every `excluded.<col>` reference in `expr` with the literal
-/// attempted-insert value for that column. Used to evaluate an UPSERT DO UPDATE
-/// SET/WHERE expression against the existing row: after substitution the
-/// expression contains only target-table columns (which resolve against the
-/// existing row) and literals, so an unqualified column reference is unambiguous
-/// (a combined `existing`+`excluded` column map would make a bare `v` in
-/// `v + excluded.v` ambiguous). Correlated `excluded.<col>` references inside
-/// subqueries (`IN (SELECT ...)`, scalar subqueries, and `EXISTS`) are also
-/// substituted unless shadowed by an inner FROM source named/aliased `excluded`
-/// (bd-tjaw5).
+/// bd-y7old: give every `excluded.<name>` in an upsert's DO UPDATE `expr` the
+/// expression `replace` returns for it, the attempted row's value, or leave it
+/// where that is `None`. What remains names the existing row alone, so the
+/// clause can run as an UPDATE of that row. References inside subqueries count
+/// too, unless an inner FROM source is itself called `excluded` (bd-tjaw5).
 fn substitute_excluded_columns_in_expr(
     expr: &mut Expr,
-    column_names: &[String],
-    attempted: &[SqliteValue],
+    replace: &mut dyn FnMut(&ColumnRef, Span) -> Option<Expr>,
 ) {
     match expr {
         Expr::Column(col_ref, span) => {
@@ -183013,33 +182326,32 @@ fn substitute_excluded_columns_in_expr(
                 .table
                 .as_deref()
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("excluded"))
-                && let Some(idx) = find_column_index_case_insensitive(column_names, &col_ref.column)
-                && let Some(value) = attempted.get(idx)
+                && let Some(value) = replace(col_ref, *span)
             {
-                *expr = materialized_expr(sqlite_value_to_literal(value), *span);
+                *expr = value;
             }
         }
         Expr::Raise { message, .. } => {
             if let Some(message) = message {
-                substitute_excluded_columns_in_expr(message, column_names, attempted);
+                substitute_excluded_columns_in_expr(message, replace);
             }
         }
         Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => {}
         Expr::Exists { subquery, .. } => {
-            substitute_excluded_columns_in_select(subquery, column_names, attempted);
+            substitute_excluded_columns_in_select(subquery, replace);
         }
         Expr::Subquery(subquery, _) => {
-            substitute_excluded_columns_in_select(subquery, column_names, attempted);
+            substitute_excluded_columns_in_select(subquery, replace);
         }
         Expr::BinaryOp { left, right, .. } => {
-            substitute_excluded_columns_in_expr(left, column_names, attempted);
-            substitute_excluded_columns_in_expr(right, column_names, attempted);
+            substitute_excluded_columns_in_expr(left, replace);
+            substitute_excluded_columns_in_expr(right, replace);
         }
         Expr::UnaryOp { expr: inner, .. }
         | Expr::Cast { expr: inner, .. }
         | Expr::Collate { expr: inner, .. }
         | Expr::IsNull { expr: inner, .. } => {
-            substitute_excluded_columns_in_expr(inner, column_names, attempted);
+            substitute_excluded_columns_in_expr(inner, replace);
         }
         Expr::Between {
             expr: inner,
@@ -183047,22 +182359,22 @@ fn substitute_excluded_columns_in_expr(
             high,
             ..
         } => {
-            substitute_excluded_columns_in_expr(inner, column_names, attempted);
-            substitute_excluded_columns_in_expr(low, column_names, attempted);
-            substitute_excluded_columns_in_expr(high, column_names, attempted);
+            substitute_excluded_columns_in_expr(inner, replace);
+            substitute_excluded_columns_in_expr(low, replace);
+            substitute_excluded_columns_in_expr(high, replace);
         }
         Expr::In {
             expr: inner, set, ..
         } => {
-            substitute_excluded_columns_in_expr(inner, column_names, attempted);
+            substitute_excluded_columns_in_expr(inner, replace);
             match set {
                 InSet::List(values) => {
                     for value in values {
-                        substitute_excluded_columns_in_expr(value, column_names, attempted);
+                        substitute_excluded_columns_in_expr(value, replace);
                     }
                 }
                 InSet::Subquery(subquery) => {
-                    substitute_excluded_columns_in_select(subquery, column_names, attempted);
+                    substitute_excluded_columns_in_select(subquery, replace);
                 }
                 InSet::Table(_) => {}
             }
@@ -183073,10 +182385,10 @@ fn substitute_excluded_columns_in_expr(
             escape,
             ..
         } => {
-            substitute_excluded_columns_in_expr(inner, column_names, attempted);
-            substitute_excluded_columns_in_expr(pattern, column_names, attempted);
+            substitute_excluded_columns_in_expr(inner, replace);
+            substitute_excluded_columns_in_expr(pattern, replace);
             if let Some(escape_expr) = escape {
-                substitute_excluded_columns_in_expr(escape_expr, column_names, attempted);
+                substitute_excluded_columns_in_expr(escape_expr, replace);
             }
         }
         Expr::Case {
@@ -183086,14 +182398,14 @@ fn substitute_excluded_columns_in_expr(
             ..
         } => {
             if let Some(operand) = operand {
-                substitute_excluded_columns_in_expr(operand, column_names, attempted);
+                substitute_excluded_columns_in_expr(operand, replace);
             }
             for (when_expr, then_expr) in whens {
-                substitute_excluded_columns_in_expr(when_expr, column_names, attempted);
-                substitute_excluded_columns_in_expr(then_expr, column_names, attempted);
+                substitute_excluded_columns_in_expr(when_expr, replace);
+                substitute_excluded_columns_in_expr(then_expr, replace);
             }
             if let Some(else_expr) = else_expr {
-                substitute_excluded_columns_in_expr(else_expr, column_names, attempted);
+                substitute_excluded_columns_in_expr(else_expr, replace);
             }
         }
         Expr::FunctionCall {
@@ -183105,28 +182417,28 @@ fn substitute_excluded_columns_in_expr(
         } => {
             if let FunctionArgs::List(arg_exprs) = args {
                 for arg in arg_exprs {
-                    substitute_excluded_columns_in_expr(arg, column_names, attempted);
+                    substitute_excluded_columns_in_expr(arg, replace);
                 }
             }
             for ordering in order_by {
-                substitute_excluded_columns_in_expr(&mut ordering.expr, column_names, attempted);
+                substitute_excluded_columns_in_expr(&mut ordering.expr, replace);
             }
             if let Some(filter_expr) = filter {
-                substitute_excluded_columns_in_expr(filter_expr, column_names, attempted);
+                substitute_excluded_columns_in_expr(filter_expr, replace);
             }
             if let Some(window_spec) = over {
-                substitute_excluded_columns_in_window_spec(window_spec, column_names, attempted);
+                substitute_excluded_columns_in_window_spec(window_spec, replace);
             }
         }
         Expr::JsonAccess {
             expr: inner, path, ..
         } => {
-            substitute_excluded_columns_in_expr(inner, column_names, attempted);
-            substitute_excluded_columns_in_expr(path, column_names, attempted);
+            substitute_excluded_columns_in_expr(inner, replace);
+            substitute_excluded_columns_in_expr(path, replace);
         }
         Expr::RowValue(values, _) => {
             for value in values {
-                substitute_excluded_columns_in_expr(value, column_names, attempted);
+                substitute_excluded_columns_in_expr(value, replace);
             }
         }
     }
@@ -183134,21 +182446,20 @@ fn substitute_excluded_columns_in_expr(
 
 fn substitute_excluded_columns_in_window_spec(
     spec: &mut fsqlite_ast::WindowSpec,
-    column_names: &[String],
-    attempted: &[SqliteValue],
+    replace: &mut dyn FnMut(&ColumnRef, Span) -> Option<Expr>,
 ) {
     for expr in &mut spec.partition_by {
-        substitute_excluded_columns_in_expr(expr, column_names, attempted);
+        substitute_excluded_columns_in_expr(expr, replace);
     }
     for term in &mut spec.order_by {
-        substitute_excluded_columns_in_expr(&mut term.expr, column_names, attempted);
+        substitute_excluded_columns_in_expr(&mut term.expr, replace);
     }
     if let Some(frame) = &mut spec.frame {
         for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
             match bound {
                 fsqlite_ast::FrameBound::Preceding(expr)
                 | fsqlite_ast::FrameBound::Following(expr) => {
-                    substitute_excluded_columns_in_expr(expr, column_names, attempted);
+                    substitute_excluded_columns_in_expr(expr, replace);
                 }
                 fsqlite_ast::FrameBound::UnboundedPreceding
                 | fsqlite_ast::FrameBound::CurrentRow
@@ -183185,60 +182496,47 @@ fn from_clause_shadows_excluded(from: &FromClause) -> bool {
 
 fn substitute_excluded_columns_in_table_or_subquery(
     source: &mut TableOrSubquery,
-    column_names: &[String],
-    attempted: &[SqliteValue],
     outer_shadowed: bool,
+    replace: &mut dyn FnMut(&ColumnRef, Span) -> Option<Expr>,
 ) {
     match source {
         TableOrSubquery::Table { .. } => {}
         TableOrSubquery::Subquery { query, .. } => {
-            substitute_excluded_columns_in_select(query, column_names, attempted);
+            substitute_excluded_columns_in_select(query, replace);
         }
         TableOrSubquery::TableFunction { args, .. } => {
             if !outer_shadowed {
                 for arg in args {
-                    substitute_excluded_columns_in_expr(arg, column_names, attempted);
+                    substitute_excluded_columns_in_expr(arg, replace);
                 }
             }
         }
         TableOrSubquery::ParenJoin(from) => {
             let shadowed = outer_shadowed || from_clause_shadows_excluded(from);
-            substitute_excluded_columns_in_from_clause(from, column_names, attempted, shadowed);
+            substitute_excluded_columns_in_from_clause(from, shadowed, replace);
         }
     }
 }
 
 fn substitute_excluded_columns_in_from_clause(
     from: &mut FromClause,
-    column_names: &[String],
-    attempted: &[SqliteValue],
     shadowed: bool,
+    replace: &mut dyn FnMut(&ColumnRef, Span) -> Option<Expr>,
 ) {
-    substitute_excluded_columns_in_table_or_subquery(
-        &mut from.source,
-        column_names,
-        attempted,
-        shadowed,
-    );
+    substitute_excluded_columns_in_table_or_subquery(&mut from.source, shadowed, replace);
     for join in &mut from.joins {
-        substitute_excluded_columns_in_table_or_subquery(
-            &mut join.table,
-            column_names,
-            attempted,
-            shadowed,
-        );
+        substitute_excluded_columns_in_table_or_subquery(&mut join.table, shadowed, replace);
         if !shadowed
             && let Some(fsqlite_ast::JoinConstraint::On(on_expr)) = &mut join.constraint
         {
-            substitute_excluded_columns_in_expr(on_expr, column_names, attempted);
+            substitute_excluded_columns_in_expr(on_expr, replace);
         }
     }
 }
 
 fn substitute_excluded_columns_in_select_core(
     core: &mut SelectCore,
-    column_names: &[String],
-    attempted: &[SqliteValue],
+    replace: &mut dyn FnMut(&ColumnRef, Span) -> Option<Expr>,
 ) -> bool {
     match core {
         SelectCore::Select {
@@ -183252,34 +182550,25 @@ fn substitute_excluded_columns_in_select_core(
         } => {
             let shadowed = from.as_ref().is_some_and(from_clause_shadows_excluded);
             if let Some(from_clause) = from {
-                substitute_excluded_columns_in_from_clause(
-                    from_clause,
-                    column_names,
-                    attempted,
-                    shadowed,
-                );
+                substitute_excluded_columns_in_from_clause(from_clause, shadowed, replace);
             }
             if !shadowed {
                 for column in columns {
                     if let ResultColumn::Expr { expr, .. } = column {
-                        substitute_excluded_columns_in_expr(expr, column_names, attempted);
+                        substitute_excluded_columns_in_expr(expr, replace);
                     }
                 }
                 if let Some(where_expr) = where_clause {
-                    substitute_excluded_columns_in_expr(where_expr, column_names, attempted);
+                    substitute_excluded_columns_in_expr(where_expr, replace);
                 }
                 for group_expr in group_by {
-                    substitute_excluded_columns_in_expr(group_expr, column_names, attempted);
+                    substitute_excluded_columns_in_expr(group_expr, replace);
                 }
                 if let Some(having_expr) = having {
-                    substitute_excluded_columns_in_expr(having_expr, column_names, attempted);
+                    substitute_excluded_columns_in_expr(having_expr, replace);
                 }
                 for window in windows {
-                    substitute_excluded_columns_in_window_spec(
-                        &mut window.spec,
-                        column_names,
-                        attempted,
-                    );
+                    substitute_excluded_columns_in_window_spec(&mut window.spec, replace);
                 }
             }
             shadowed
@@ -183287,7 +182576,7 @@ fn substitute_excluded_columns_in_select_core(
         SelectCore::Values(values) => {
             for row in values.iter_mut() {
                 for expr in row {
-                    substitute_excluded_columns_in_expr(expr, column_names, attempted);
+                    substitute_excluded_columns_in_expr(expr, replace);
                 }
             }
             false
@@ -183297,27 +182586,26 @@ fn substitute_excluded_columns_in_select_core(
 
 fn substitute_excluded_columns_in_select(
     select: &mut SelectStatement,
-    column_names: &[String],
-    attempted: &[SqliteValue],
+    replace: &mut dyn FnMut(&ColumnRef, Span) -> Option<Expr>,
 ) {
     if let Some(with) = &mut select.with {
         for cte in &mut with.ctes {
-            substitute_excluded_columns_in_select(&mut cte.query, column_names, attempted);
+            substitute_excluded_columns_in_select(&mut cte.query, replace);
         }
     }
     let primary_shadowed =
-        substitute_excluded_columns_in_select_core(&mut select.body.select, column_names, attempted);
+        substitute_excluded_columns_in_select_core(&mut select.body.select, replace);
     for (_, core) in &mut select.body.compounds {
-        substitute_excluded_columns_in_select_core(core, column_names, attempted);
+        substitute_excluded_columns_in_select_core(core, replace);
     }
     if !primary_shadowed {
         for term in &mut select.order_by {
-            substitute_excluded_columns_in_expr(&mut term.expr, column_names, attempted);
+            substitute_excluded_columns_in_expr(&mut term.expr, replace);
         }
         if let Some(limit) = &mut select.limit {
-            substitute_excluded_columns_in_expr(&mut limit.limit, column_names, attempted);
+            substitute_excluded_columns_in_expr(&mut limit.limit, replace);
             if let Some(offset) = &mut limit.offset {
-                substitute_excluded_columns_in_expr(offset, column_names, attempted);
+                substitute_excluded_columns_in_expr(offset, replace);
             }
         }
     }
@@ -280652,7 +279940,10 @@ mod tests {
                 other => unreachable!("expected INSERT statement, got {other:?}"),
             };
 
-            let program = conn.compile_table_insert(&insert, None).await.unwrap();
+            let program = conn
+                .compile_table_insert(&insert, None, false)
+                .await
+                .unwrap();
             let blob_ops: Vec<_> = program
                 .ops()
                 .iter()
@@ -280688,7 +279979,10 @@ mod tests {
                 other => unreachable!("expected INSERT statement, got {other:?}"),
             };
 
-            let program = conn.compile_table_insert(&insert, None).await.unwrap();
+            let program = conn
+                .compile_table_insert(&insert, None, false)
+                .await
+                .unwrap();
             let nr = program
                 .ops()
                 .iter()
@@ -280716,7 +280010,10 @@ mod tests {
                 other => unreachable!("expected INSERT statement, got {other:?}"),
             };
 
-            let program = conn.compile_table_insert(&insert, None).await.unwrap();
+            let program = conn
+                .compile_table_insert(&insert, None, false)
+                .await
+                .unwrap();
             let nr = program
                 .ops()
                 .iter()

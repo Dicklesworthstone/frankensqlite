@@ -1775,7 +1775,9 @@ impl MemTable {
         Ok(conflicts.into_iter().collect())
     }
 
-    /// bd-towj6: the label of the first UNIQUE constraint `new_values` violates.
+    /// bd-towj6: the label of the UNIQUE constraint `new_values` violates.
+    ///
+    /// Of several it is the newest one, which stock checks first.
     ///
     /// Error path only — callers use [`Self::find_unique_conflicts`] to decide
     /// *whether* there is a conflict, and reach for this only once they are
@@ -1785,7 +1787,7 @@ impl MemTable {
     /// place. The flag is whether that constraint is the table's PRIMARY KEY.
     pub fn find_unique_conflict_label(&self, cx: &Cx, new_values: &[SqliteValue]) -> Result<Option<(&str, bool)>> {
         let mut collations = None;
-        for constraint in self.unique_constraints.iter() {
+        for constraint in self.unique_constraints.iter().rev() {
             let registry = collations.get_or_insert_with(|| {
                 self.collation_registry
                     .lock()
@@ -2253,36 +2255,62 @@ impl MemTable {
             .is_ok()
     }
 
-    /// Locate the first existing rowid in `self` whose `columns` match
-    /// `candidate_values` under `collations`, preserving implicit bytewise
-    /// semantics (`None`) while consulting `registry` for named collations
-    /// (`Some(name)`).
-    pub fn find_conflicting_rowid_for_columns(
+    /// The rowid of the row whose `columns` hold `key`, compared as the UNIQUE
+    /// constraint over those columns and `collations` compares them. A NULL in
+    /// `key` equals nothing.
+    ///
+    /// Answered from that constraint's own index while its collations are the
+    /// built-in ones, otherwise by reading the rows.
+    fn find_rowid_by_unique_key(
         &self,
         cx: &Cx,
         columns: &[usize],
         collations: &[Option<String>],
-        candidate_values: &[SqliteValue],
+        key: &[SqliteValue],
         registry: &CollationRegistry,
-        encoding: TextEncoding,
     ) -> Result<Option<i64>> {
-        if columns.is_empty()
-            || columns
-                .iter()
-                .any(|&col_idx| candidate_values.get(col_idx).is_none_or(SqliteValue::is_null))
+        if columns.is_empty() || key.len() != columns.len() || key.iter().any(SqliteValue::is_null)
         {
             return Ok(None);
         }
+        let collation = |position: usize| collations.get(position).and_then(Option::as_deref);
+        let same_collation = |position: usize, own: Option<&str>| match (own, collation(position)) {
+            (Some(own), Some(wanted)) => own.eq_ignore_ascii_case(wanted),
+            (own, wanted) => own.is_none() && wanted.is_none(),
+        };
+        let encoding = self.unique_key_encoding();
+        let index = self
+            .unique_constraints
+            .iter()
+            .find(|constraint| {
+                let mut own = constraint.collations.iter().enumerate();
+                constraint.columns == columns
+                    && own.all(|(position, own)| same_collation(position, own.as_deref()))
+            })
+            .and_then(|constraint| constraint.index_for_registry(registry));
+        if let Some(index) = index {
+            let positions: Vec<usize> = (0..key.len()).collect();
+            return Ok(
+                Self::unique_key_for_constraint(key, &positions, collations, encoding)
+                    .and_then(|key| index.get(&key))
+                    .and_then(|rowids| rowids.first().copied()),
+            );
+        }
         for row in self.rows.iter() {
             let existing = self.read_row_values(cx, row)?;
-            if Self::unique_constraint_matches_row(
-                &existing,
-                candidate_values,
-                columns,
-                collations,
-                registry,
-                encoding,
-            ) {
+            let holds = |position: usize| {
+                existing.get(columns[position]).is_some_and(|stored| {
+                    !stored.is_null()
+                        && cmp_values_collated(
+                            stored,
+                            &key[position],
+                            collation(position),
+                            registry,
+                            encoding,
+                        ) == Ordering::Equal
+                })
+            };
+            if (0..key.len()).all(holds) {
                 return Ok(Some(row.rowid));
             }
         }
@@ -2646,6 +2674,9 @@ struct MemCursor {
     writable: bool,
     /// Current row position (None = not positioned).
     position: Option<usize>,
+    /// The rowid in the entry the last `NoConflict` found, for a cursor on a
+    /// TEMP index: its entries are records, not rows a position could name.
+    index_entry_rowid: Option<i64>,
     /// Pseudo-table data (for OpenPseudo: a single row set by RowData/MakeRecord).
     pseudo_row: Option<Vec<SqliteValue>>,
     /// Cached pseudo-row values parsed from `pseudo_reg`.
@@ -2662,6 +2693,7 @@ impl MemCursor {
             root_page,
             writable,
             position: None,
+            index_entry_rowid: None,
             pseudo_row: None,
             cached_pseudo_row: None,
             pseudo_reg: None,
@@ -2674,6 +2706,7 @@ impl MemCursor {
             root_page: -1,
             writable: false,
             position: None,
+            index_entry_rowid: None,
             pseudo_row: None,
             cached_pseudo_row: None,
             pseudo_reg: Some(reg),
@@ -23112,6 +23145,8 @@ impl VdbeEngine {
                     // cursor P1.  Falls through when a conflict IS found
                     // (cursor positioned on the conflicting entry).
                     // NULL in any key field → always jump (no conflict).
+                    // With a P4 string, P1 is the cursor of a TEMP table and P4
+                    // the UNIQUE key of it to search (bd-y2qch).
                     let cursor_id = op.p1;
                     if self.storage_cursors.contains_key(&cursor_id) {
                         self.pending_next_after_delete.remove(cursor_id);
@@ -23189,32 +23224,8 @@ impl VdbeEngine {
                                 })
                                 .await?
                             }
-                        } else if let Some(root_page) =
-                            self.cursors.get(&cursor_id).map(|cursor| cursor.root_page)
-                        {
-                            let probe_cols = parse_record_with_encoding(bytes, self.text_encoding)
-                                .map_or(0, |vals| vals.len());
-                            let registry = self
-                                .collation_registry
-                                .lock()
-                                .unwrap_or_else(|err| err.into_inner());
-                            self.db
-                                .as_ref()
-                                .and_then(|db| db.get_table(root_page))
-                                .map(|table| {
-                                    table.find_conflicting_index_entry_readonly(
-                                        bytes,
-                                        probe_cols,
-                                        &index_collations,
-                                        &registry,
-                                        self.text_encoding,
-                                    )
-                                })
-                                .transpose()?
-                                .flatten()
-                                .is_some()
                         } else {
-                            false
+                            self.mem_cursor_finds_unique_key(op, bytes, &index_collations)?
                         }
                     } else {
                         false
@@ -23927,12 +23938,6 @@ impl VdbeEngine {
                                         }
                                         _ => {
                                             // Default (ABORT/FAIL/ROLLBACK): constraint error.
-                                            if let Some(update_restore) =
-                                                pending_update_restore.clone()
-                                            {
-                                                lean_future(|| self.restore_pending_update_after_conflict(update_restore))
-                                                .await?;
-                                            }
                                             // bd-977wx: name the IPK column so a
                                             // rowid/IPK collision reads as
                                             // `UNIQUE constraint failed: t.k`.
@@ -23945,20 +23950,29 @@ impl VdbeEngine {
                                             // reported against the IPK column
                                             // too. Prefer that constraint's own
                                             // label when it is the one violated.
+                                            // Ask for it before an UPDATE's old
+                                            // row is put back: that row holds
+                                            // the keys the update leaves alone,
+                                            // and would be found in their place
+                                            // (bd-y2qch).
                                             //
                                             // bd-w4pr1.22: an IPK collision, or
                                             // a violated PRIMARY KEY constraint,
                                             // halts with SQLITE_CONSTRAINT_PRIMARYKEY.
                                             let unique_label = if rowid_conflict {
-                                                None
+                                                Ok(None)
                                             } else {
-                                                self.db.as_ref().and_then(|db| db.get_table(root))
-                                                    .map(|table| table.find_unique_conflict_label(&mem_op_cx, &values))
-                                                    .transpose()?
-                                                    .flatten()
-                                                    .map(|(label, primary_key)| (label.to_owned(), primary_key))
+                                                db.get_table(root)
+                                                    .map_or(Ok(None), |table| table.find_unique_conflict_label(&mem_op_cx, &values))
+                                                    .map(|found| found.map(|(label, primary_key)| (label.to_owned(), primary_key)))
                                             };
-                                            let (message, code) = match unique_label {
+                                            if let Some(update_restore) =
+                                                pending_update_restore.clone()
+                                            {
+                                                lean_future(|| self.restore_pending_update_after_conflict(update_restore))
+                                                .await?;
+                                            }
+                                            let (message, code) = match unique_label? {
                                                 Some((label, primary_key)) => (
                                                     format!("UNIQUE constraint failed: {label}"),
                                                     if primary_key {
@@ -33293,7 +33307,94 @@ impl VdbeEngine {
         {
             return Ok(SqliteValue::Integer(row.rowid));
         }
+        if let Some(rowid) = self
+            .cursors
+            .get(&cursor_id)
+            .and_then(|cursor| cursor.index_entry_rowid)
+        {
+            return Ok(SqliteValue::Integer(rowid));
+        }
         Ok(SqliteValue::Null)
+    }
+
+    /// `NoConflict` on a cursor of the in-memory database: whether some row has
+    /// the key in the record `key_bytes`. The cursor then stands on that row,
+    /// or on that row's entry when it is an index cursor.
+    ///
+    /// A TEMP table enforces the UNIQUE keys over its columns itself, without
+    /// an index to open, so for those the op's cursor is the table's and its P4
+    /// names the key: the column numbers, comma-separated, then each one's
+    /// collation, all tab-separated and empty for SQLite's bytewise default
+    /// (bd-y2qch).
+    fn mem_cursor_finds_unique_key(
+        &mut self,
+        op: &VdbeOp,
+        key_bytes: &[u8],
+        index_collations: &[Option<String>],
+    ) -> Result<bool> {
+        let Some(root_page) = self.cursors.get(&op.p1).map(|cursor| cursor.root_page) else {
+            return Ok(false);
+        };
+        let Some(table) = self.db.as_ref().and_then(|db| db.get_table(root_page)) else {
+            return Ok(false);
+        };
+        let key = parse_record_with_encoding(key_bytes, self.text_encoding);
+        let registry = self
+            .collation_registry
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut position = None;
+        let mut index_entry_rowid = None;
+        let found = if let P4::Str(spec) = &op.p4 {
+            let mut fields = spec.split('\t');
+            let columns = fields
+                .next()
+                .unwrap_or_default()
+                .split(',')
+                .map(|column| column.parse().ok())
+                .collect::<Option<Vec<usize>>>();
+            let collations: Vec<Option<String>> = fields
+                .map(|name| (!name.is_empty()).then(|| name.to_owned()))
+                .collect();
+            let (Some(columns), Some(key)) = (columns, key) else {
+                return Err(FrankenError::internal(
+                    "NoConflict: malformed TEMP table key",
+                ));
+            };
+            position = table
+                .find_rowid_by_unique_key(
+                    &self.execution_cx,
+                    &columns,
+                    &collations,
+                    &key,
+                    &registry,
+                )?
+                .and_then(|rowid| table.find_by_rowid(rowid));
+            position.is_some()
+        } else {
+            let entry = table.find_conflicting_index_entry_readonly(
+                key_bytes,
+                key.map_or(0, |key| key.len()),
+                index_collations,
+                &registry,
+                self.text_encoding,
+            )?;
+            // The rowid ends an index entry.
+            index_entry_rowid = entry
+                .as_deref()
+                .and_then(|entry| parse_record_with_encoding(entry, self.text_encoding))
+                .and_then(|values| match values.last() {
+                    Some(SqliteValue::Integer(rowid)) => Some(*rowid),
+                    _ => None,
+                });
+            entry.is_some()
+        };
+        drop(registry);
+        if let Some(cursor) = self.cursors.get_mut(&op.p1) {
+            cursor.position = position;
+            cursor.index_entry_rowid = index_entry_rowid;
+        }
+        Ok(found)
     }
 
     /// Preserve terminal cancellation separately from an ordinary cursor refusal.
@@ -49576,6 +49677,38 @@ mod tests {
     }
 
     #[test]
+    fn test_memtable_names_the_newest_unique_key_of_several_broken_ones() {
+        let cx = Cx::new();
+        let mut table = MemTable::new(3);
+        for (column, label) in ["t.a", "t.b", "t.c"].into_iter().enumerate() {
+            table
+                .add_unique_column_group_labeled(
+                    &cx,
+                    vec![column],
+                    vec![None],
+                    Some(label.to_owned()),
+                    column == 0,
+                )
+                .unwrap();
+        }
+        let row = |values: [i64; 3]| values.map(SqliteValue::Integer).to_vec();
+        table.insert(1, row([1, 2, 3]));
+        table.insert(2, row([4, 5, 6]));
+        for (values, label) in [
+            ([1, 2, 3], Some(("t.c", false))),
+            ([1, 5, 9], Some(("t.b", false))),
+            ([4, 9, 9], Some(("t.a", true))),
+            ([7, 8, 9], None),
+        ] {
+            assert_eq!(
+                table.find_unique_conflict_label(&cx, &row(values)).unwrap(),
+                label,
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_memtable_uniques_recheck_replaced_builtin_collation() {
         struct ExactRtrim;
 
@@ -52861,6 +52994,94 @@ mod tests {
             ],
             "NoConflict must honor per-index NOCASE equality when probing storage indexes"
         );
+    }
+
+    /// bd-y2qch: an upsert into a TEMP table asks for the row in its way by a
+    /// UNIQUE key the table enforces itself, or by an index of its own.
+    #[test]
+    fn test_no_conflict_opcode_finds_the_row_of_a_temp_table() {
+        let _guard = VDBE_OBSERVABILITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let text = |value: &str| SqliteValue::Text(value.into());
+        let int = SqliteValue::Integer;
+        let cx = Cx::new();
+        let mut db = MemDatabase::new();
+        let table_root = db.create_table(3);
+        let table = db.get_table_mut(table_root).expect("table should exist");
+        table
+            .add_unique_column_group_with_collations(
+                &cx,
+                vec![2, 0],
+                vec![Some("NOCASE".to_owned()), None],
+            )
+            .unwrap();
+        table.insert_row(4, vec![int(1), int(10), text("Ab")]);
+        table.insert_row(9, vec![int(2), int(20), text("ab")]);
+        table.insert_row(11, vec![int(3), int(30), SqliteValue::Null]);
+        let index_root = db.create_table(0);
+        for (key, rowid) in [(10, 4), (20, 9), (30, 11)] {
+            assert!(db.insert_index_entry(index_root, encode_record(&[int(key), int(rowid)])));
+        }
+
+        // The key's columns are (2, 0), the second collated bytewise.
+        let unique_key = P4::Str("2,0\tNOCASE\t".to_owned());
+        let probes: Vec<(i32, P4, Vec<SqliteValue>)> = vec![
+            (0, unique_key.clone(), vec![text("AB"), int(2)]),
+            (0, unique_key.clone(), vec![text("aB"), int(1)]),
+            (0, unique_key.clone(), vec![text("AB"), int(3)]),
+            (0, unique_key.clone(), vec![SqliteValue::Null, int(3)]),
+            // No constraint covers these columns: the rows answer.
+            (0, P4::Str("1\t".to_owned()), vec![int(20)]),
+            (0, P4::Str("2\tNOCASE".to_owned()), vec![text("AB")]),
+            (0, P4::Str("2\t".to_owned()), vec![text("AB")]),
+            (1, P4::None, vec![int(30)]),
+            (1, P4::None, vec![int(31)]),
+        ];
+
+        let mut b = ProgramBuilder::new();
+        let end = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+        b.emit_op(Opcode::OpenWrite, 0, table_root, 1, P4::Int(3), 0);
+        b.emit_op(Opcode::OpenWrite, 1, index_root, 1, P4::Int(1), 0);
+        let r_key = b.alloc_reg();
+        let r_out = b.alloc_reg();
+        for (cursor, key, values) in probes {
+            let miss = b.emit_label();
+            let done = b.emit_label();
+            b.emit_op(
+                Opcode::Blob,
+                0,
+                r_key,
+                0,
+                P4::Blob(encode_record(&values)),
+                0,
+            );
+            b.emit_jump_to_label(Opcode::NoConflict, cursor, r_key, miss, key, 0);
+            let read_rowid = if cursor == 0 {
+                Opcode::Rowid
+            } else {
+                Opcode::IdxRowid
+            };
+            b.emit_op(read_rowid, cursor, r_out, 0, P4::None, 0);
+            b.emit_jump_to_label(Opcode::Goto, 0, 0, done, P4::None, 0);
+            b.resolve_label(miss);
+            b.emit_op(Opcode::Integer, -1, r_out, 0, P4::None, 0);
+            b.resolve_label(done);
+            b.emit_op(Opcode::ResultRow, r_out, 1, 0, P4::None, 0);
+        }
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+        let program = b.finish().expect("program should build");
+
+        let mut engine = VdbeEngine::new(program.register_count());
+        engine.set_database(db);
+        let rows = execute_program_with_engine(&mut engine, &program);
+        let expected: Vec<Vec<SqliteValue>> = [9, 4, -1, -1, 9, 4, -1, 11, -1]
+            .into_iter()
+            .map(|rowid| vec![int(rowid)])
+            .collect();
+        assert_eq!(rows, expected);
     }
 
     #[test]

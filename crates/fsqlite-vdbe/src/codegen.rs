@@ -1799,6 +1799,21 @@ pub fn find_upsert_target_index<'a>(
             };
             Some(exprs)
         };
+        // As in stock, no target names a key that lists the INTEGER PRIMARY
+        // KEY itself: `ON CONFLICT(id, b)` does not match UNIQUE(id, b), and a
+        // lone `id` means the rowid. Inside a key's expression it does match.
+        let rowid_alias = table.rowid_alias_column();
+        let is_rowid =
+            |name: &str| rowid_alias.is_some() && table.column_index(name) == rowid_alias;
+        let lists_rowid = match &key_exprs {
+            None => index.columns.iter().any(|name| is_rowid(name)),
+            Some(exprs) => exprs
+                .iter()
+                .any(|key| matches!(key, Expr::Column(column, _) if is_rowid(&column.column))),
+        };
+        if lists_rowid {
+            continue;
+        }
         let term_matches_key = |term: &Expr, collation: Option<&str>, key_pos: usize| {
             collation.is_none_or(|collation| {
                 index
@@ -3071,6 +3086,74 @@ pub struct CodegenContext {
     pub insert_transfer: bool,
     /// bd-eq8pg: the INSERT's target is an AUTOINCREMENT table.
     pub autoincrement_target: bool,
+    /// bd-y2qch: a row that conflicts under a DO UPDATE clause is not updated
+    /// by the INSERT program but returned, as [`UpsertConflict`] reads it, for
+    /// the connection to run the DO UPDATE as the UPDATE it is, with its
+    /// triggers and foreign key actions.
+    pub upsert_reports_conflict: bool,
+    /// bd-y2qch: every index of an UPSERT's TEMP target, whose schema here has
+    /// only those the program maintains: the table enforces the UNIQUE keys
+    /// over its columns itself. The ON CONFLICT clauses are resolved among
+    /// these.
+    pub upsert_target_indexes: Option<Vec<IndexSchema>>,
+}
+
+/// bd-y2qch: the row an INSERT program compiled with
+/// [`CodegenContext::upsert_reports_conflict`] returns in place of a DO UPDATE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertConflict {
+    /// The position of the clause to apply in the INSERT's ON CONFLICT chain.
+    pub clause: usize,
+    /// The rowid the attempted row has or would have got; `None` in a WITHOUT
+    /// ROWID table.
+    pub attempted_rowid: Option<i64>,
+    /// The attempted row's columns, its generated ones computed.
+    pub attempted: Vec<SqliteValue>,
+    /// What names the existing row: the columns of [`row_key_columns`], or its
+    /// rowid.
+    pub key: Vec<SqliteValue>,
+}
+
+impl UpsertConflict {
+    /// The conflict in `row`, returned for a table of `n_cols` columns.
+    #[must_use]
+    pub fn from_row(mut row: Vec<SqliteValue>, n_cols: usize) -> Option<Self> {
+        let key = (row.len() > n_cols + 2).then(|| row.split_off(n_cols + 2))?;
+        let attempted = row.split_off(2);
+        let [SqliteValue::Integer(clause), attempted_rowid] = row.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            clause: usize::try_from(*clause).ok()?,
+            attempted_rowid: match attempted_rowid {
+                SqliteValue::Integer(rowid) => Some(*rowid),
+                _ => None,
+            },
+            attempted,
+            key,
+        })
+    }
+}
+
+/// The columns whose values name one row of `table` where its rowid cannot.
+///
+/// They are the PRIMARY KEY of a WITHOUT ROWID table, or every stored column
+/// when columns of a rowid table take all three names of its rowid. `None`
+/// when the rowid names the row.
+#[must_use]
+pub fn row_key_columns(table: &TableSchema) -> Option<Vec<usize>> {
+    if table.without_rowid {
+        return without_rowid_pk_indices(table).ok();
+    }
+    let names_rowid = table.columns.iter().any(|column| column.is_ipk)
+        || ["rowid", "_rowid_", "oid"]
+            .iter()
+            .any(|name| table.resolves_to_hidden_rowid(name));
+    (!names_rowid).then(|| {
+        (0..table.columns.len())
+            .filter(|&column| !table.columns[column].is_virtual_generated())
+            .collect()
+    })
 }
 
 /// Row estimates in `sqlite_stat1`'s shape, keyed by lowercased table and
@@ -38694,9 +38777,10 @@ pub fn codegen_insert(
     let stmt_level: Option<ConflictAction> = stmt.or_conflict;
     // Validate every clause's conflict target + DO UPDATE assignment/WHERE
     // columns up front for error parity.
+    let upsert_keys = upsert_key_table(table, ctx);
     for clause in &stmt.upsert {
         if let Some(target) = clause.target.as_ref()
-            && find_upsert_target_index(table, Some(target)).is_none()
+            && find_upsert_target_index(&upsert_keys, Some(target)).is_none()
             && !upsert_target_matches_rowid_primary_key(table, target)
             && !upsert_target_matches_without_rowid_primary_key(table, target)
         {
@@ -39035,19 +39119,17 @@ fn build_insert_target_mapping(
 /// Emit the check-before-insert conflict probe for one UPSERT `ON CONFLICT`
 /// clause (rowid table).
 ///
-/// `target` is the clause's conflict target (`None` for a bare `ON CONFLICT`).
+/// `target` is the clause's conflict target (`None` for a bare `ON CONFLICT`),
+/// resolved among the indexes of `keys` ([`upsert_key_table`]).
 /// On NO conflict, control jumps to `no_conflict_label` (the next clause in the
 /// chain, or the normal-insert path for the last clause). On conflict, control
 /// falls through with the table cursor positioned on the conflicting row; the
 /// returned register holds that row's rowid.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::too_many_arguments
-)]
+#[allow(clippy::too_many_arguments)]
 fn emit_upsert_probe(
     b: &mut ProgramBuilder,
     table: &TableSchema,
+    keys: &TableSchema,
     cursor: i32,
     val_regs: i32,
     rowid_reg: i32,
@@ -39067,72 +39149,9 @@ fn emit_upsert_probe(
         register_base: Some(RegisterRow::with_rowid(val_regs, rowid_reg)),
         secondaries: &[],
     };
-    if let Some((idx_offset, index)) = find_upsert_target_index(table, target) {
-        emit_index_predicate_guard(b, index, &attempted_row_ctx, no_conflict_label);
-
-        // UNIQUE index conflict check.
-        #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-        let idx_cursor = cursor + 1 + idx_offset as i32;
-        let n_key_cols = index.key_term_count() as i32;
-
-        // The probe key is computed from the attempted row as index
-        // maintenance computes it. A VIRTUAL column's register holds NULL, so
-        // its value is computed too: copying the register, a probe on such a
-        // key never found the conflict.
-        let key_val_regs = b.alloc_regs(n_key_cols);
-        #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-        for key_pos in 0..index.key_term_count() {
-            emit_index_key_term(
-                b,
-                index,
-                key_pos,
-                key_val_regs + key_pos as i32,
-                &attempted_row_ctx,
-            );
-        }
-        let key_rec_reg = b.alloc_reg();
-        b.emit_op(
-            Opcode::MakeRecord,
-            key_val_regs,
-            n_key_cols,
-            key_rec_reg,
-            P4::None,
-            0,
-        );
-
-        // NoConflict: jump to no_conflict_label if no match found.
-        b.emit_jump_to_label(
-            Opcode::NoConflict,
-            idx_cursor,
-            key_rec_reg,
-            no_conflict_label,
-            P4::None,
-            0,
-        );
-
-        // Conflict: extract existing row's rowid from index.
-        let existing_rowid_reg = b.alloc_reg();
-        b.emit_op(
-            Opcode::IdxRowid,
-            idx_cursor,
-            existing_rowid_reg,
-            0,
-            P4::None,
-            0,
-        );
-
-        // Seek table cursor to the existing row.
-        b.emit_jump_to_label(
-            Opcode::NotExists,
-            cursor,
-            existing_rowid_reg,
-            no_conflict_label,
-            P4::None,
-            0,
-        );
-
-        existing_rowid_reg
-    } else if target.is_none() && table.indexes.iter().any(|index| index.is_unique) {
+    if let Some((_, index)) = find_upsert_target_index(keys, target) {
+        emit_unique_key_probe(b, index, &attempted_row_ctx, None, no_conflict_label)
+    } else if target.is_none() && keys.indexes.iter().any(|index| index.is_unique) {
         // Omitted conflict target (SQLite 3.35+): DO UPDATE fires on whichever
         // uniqueness constraint the new row violates first. Probe the rowid/IPK
         // PRIMARY KEY, then every UNIQUE index in stock's check order; the first
@@ -39147,58 +39166,17 @@ fn emit_upsert_probe(
         b.emit_op(Opcode::Copy, rowid_reg, found_rowid_reg, 0, P4::None, 0);
         b.emit_jump_to_label(Opcode::Goto, 0, 0, conflict_label, P4::None, 0);
         b.resolve_label(pk_miss);
-        #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-        for (idx_offset, index) in indexes_in_conflict_check_order(table) {
+        for (_, index) in indexes_in_conflict_check_order(keys) {
             if !index.is_unique {
                 continue;
             }
             let idx_miss = b.emit_label();
-            emit_index_predicate_guard(b, index, &attempted_row_ctx, idx_miss);
-            let idx_cursor = cursor + 1 + idx_offset as i32;
-            let n_key_cols = index.key_term_count() as i32;
-            let key_val_regs = b.alloc_regs(n_key_cols);
-            #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-            for key_pos in 0..index.key_term_count() {
-                emit_index_key_term(
-                    b,
-                    index,
-                    key_pos,
-                    key_val_regs + key_pos as i32,
-                    &attempted_row_ctx,
-                );
-            }
-            let key_rec_reg = b.alloc_reg();
-            b.emit_op(
-                Opcode::MakeRecord,
-                key_val_regs,
-                n_key_cols,
-                key_rec_reg,
-                P4::None,
-                0,
-            );
-            b.emit_jump_to_label(
-                Opcode::NoConflict,
-                idx_cursor,
-                key_rec_reg,
+            emit_unique_key_probe(
+                b,
+                index,
+                &attempted_row_ctx,
+                Some(found_rowid_reg),
                 idx_miss,
-                P4::None,
-                0,
-            );
-            b.emit_op(
-                Opcode::IdxRowid,
-                idx_cursor,
-                found_rowid_reg,
-                0,
-                P4::None,
-                0,
-            );
-            b.emit_jump_to_label(
-                Opcode::NotExists,
-                cursor,
-                found_rowid_reg,
-                idx_miss,
-                P4::None,
-                0,
             );
             b.emit_jump_to_label(Opcode::Goto, 0, 0, conflict_label, P4::None, 0);
             b.resolve_label(idx_miss);
@@ -39219,6 +39197,219 @@ fn emit_upsert_probe(
         );
         rowid_reg
     }
+}
+
+/// `table` with every index its ON CONFLICT clauses may name
+/// ([`CodegenContext::upsert_target_indexes`]).
+fn upsert_key_table<'a>(
+    table: &'a TableSchema,
+    ctx: &CodegenContext,
+) -> std::borrow::Cow<'a, TableSchema> {
+    ctx.upsert_target_indexes
+        .as_ref()
+        .map_or(std::borrow::Cow::Borrowed(table), |indexes| {
+            std::borrow::Cow::Owned(TableSchema {
+                indexes: indexes.clone(),
+                ..table.clone()
+            })
+        })
+}
+
+/// Search for the row that has the attempted row's key of the UNIQUE `index`.
+/// Without one, control jumps to `miss`; otherwise it falls through with the
+/// table cursor on that row and its rowid in the returned register, which is
+/// `found_rowid_reg` when given.
+///
+/// An index the table's schema does not list is a key a TEMP table enforces
+/// itself, so the table is asked for the row (bd-y2qch).
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn emit_unique_key_probe(
+    b: &mut ProgramBuilder,
+    index: &IndexSchema,
+    attempted_row: &ScanCtx<'_>,
+    found_rowid_reg: Option<i32>,
+    miss: Label,
+) -> i32 {
+    const JUMPIFNULL: u16 = 0x10; // Ne also jumps when either operand is NULL.
+    let (table, cursor) = (attempted_row.table, attempted_row.cursor);
+    emit_index_predicate_guard(b, index, attempted_row, miss);
+
+    // The probe key is computed from the attempted row as index maintenance
+    // computes it. A VIRTUAL column's register holds NULL, so its value is
+    // computed too: copying the register, a probe on such a key never found
+    // the conflict.
+    let key_terms = index.key_term_count();
+    let n_key_cols = key_terms as i32;
+    let key_val_regs = b.alloc_regs(n_key_cols);
+    for key_pos in 0..key_terms {
+        emit_index_key_term(b, index, key_pos, key_val_regs + key_pos as i32, attempted_row);
+    }
+    let offset = table
+        .indexes
+        .iter()
+        .position(|own| own.name.eq_ignore_ascii_case(&index.name));
+
+    let key_columns: Vec<Option<usize>> = if offset.is_some() {
+        Vec::new()
+    } else {
+        index
+            .columns
+            .iter()
+            .map(|name| table.column_index(name))
+            .collect()
+    };
+    if let Some(ipk) = table.rowid_alias_column()
+        && let Some(ipk_pos) = key_columns.iter().position(|column| *column == Some(ipk))
+    {
+        // A TEMP table's rows hold NULL in place of their INTEGER PRIMARY KEY.
+        // Only the row with that rowid can have a key that includes it.
+        let found_rowid_reg = found_rowid_reg.unwrap_or_else(|| b.alloc_reg());
+        let ipk_reg = key_val_regs + ipk_pos as i32;
+        b.emit_op(Opcode::Copy, ipk_reg, found_rowid_reg, 0, P4::None, 0);
+        b.emit_jump_to_label(
+            Opcode::NotExists,
+            cursor,
+            found_rowid_reg,
+            miss,
+            P4::None,
+            0,
+        );
+        for (key_pos, column) in key_columns.iter().enumerate() {
+            let Some(column) = column.filter(|_| key_pos != ipk_pos) else {
+                continue;
+            };
+            let stored = b.alloc_reg();
+            emit_table_column_read(b, cursor, table, None, None, column, stored);
+            let collation = index
+                .key_term_collation(key_pos)
+                .map_or(P4::None, |name| P4::Collation(name.to_owned()));
+            let key_reg = key_val_regs + key_pos as i32;
+            b.emit_jump_to_label(Opcode::Ne, key_reg, stored, miss, collation, JUMPIFNULL);
+        }
+        return found_rowid_reg;
+    }
+
+    let key_rec_reg = b.alloc_reg();
+    b.emit_op(
+        Opcode::MakeRecord,
+        key_val_regs,
+        n_key_cols,
+        key_rec_reg,
+        P4::None,
+        0,
+    );
+    let Some(offset) = offset else {
+        let key = P4::Str(temp_unique_key_p4(index, &key_columns));
+        b.emit_jump_to_label(Opcode::NoConflict, cursor, key_rec_reg, miss, key, 0);
+        let found_rowid_reg = found_rowid_reg.unwrap_or_else(|| b.alloc_reg());
+        b.emit_op(Opcode::Rowid, cursor, found_rowid_reg, 0, P4::None, 0);
+        return found_rowid_reg;
+    };
+    // The conflicting row's rowid is read from the index entry, then the table
+    // cursor seeks to it.
+    let idx_cursor = cursor + 1 + offset as i32;
+    b.emit_jump_to_label(
+        Opcode::NoConflict,
+        idx_cursor,
+        key_rec_reg,
+        miss,
+        P4::None,
+        0,
+    );
+    let found_rowid_reg = found_rowid_reg.unwrap_or_else(|| b.alloc_reg());
+    b.emit_op(
+        Opcode::IdxRowid,
+        idx_cursor,
+        found_rowid_reg,
+        0,
+        P4::None,
+        0,
+    );
+    b.emit_jump_to_label(
+        Opcode::NotExists,
+        cursor,
+        found_rowid_reg,
+        miss,
+        P4::None,
+        0,
+    );
+    found_rowid_reg
+}
+
+/// `Opcode::NoConflict`'s P4 for a UNIQUE key a TEMP table enforces itself: the
+/// numbers of its columns, comma-separated, then each one's collation, empty
+/// for SQLite's bytewise default, tab-separated.
+fn temp_unique_key_p4(index: &IndexSchema, columns: &[Option<usize>]) -> String {
+    // A name that is no column cannot happen; it would be refused as malformed.
+    let mut key = columns
+        .iter()
+        .map(|column| column.map_or_else(String::new, |column| column.to_string()))
+        .collect::<Vec<_>>()
+        .join(",");
+    for key_pos in 0..columns.len() {
+        key.push('\t');
+        key.push_str(index.key_term_collation(key_pos).unwrap_or_default());
+    }
+    key
+}
+
+/// bd-y2qch: return the conflict an UPSERT clause found, in the layout
+/// [`UpsertConflict::from_row`] reads, instead of applying its DO UPDATE.
+///
+/// `attempted` is the row the INSERT would have stored, `cursor` stands on the
+/// row in its way, whose rowid is in `existing_rowid_reg` (unused for a
+/// WITHOUT ROWID table). Does not emit the jump to the chain's done label.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn emit_upsert_conflict_report(
+    b: &mut ProgramBuilder,
+    table: &TableSchema,
+    cursor: i32,
+    clause_idx: usize,
+    attempted: RegisterRow,
+    existing_rowid_reg: i32,
+) {
+    let n_cols = table.columns.len();
+    let key = row_key_columns(table);
+    let n_key = key.as_ref().map_or(1, Vec::len);
+    let n_report = (2 + n_cols + n_key) as i32;
+    let report = b.alloc_regs(n_report);
+    b.emit_op(Opcode::Integer, clause_idx as i32, report, 0, P4::None, 0);
+    if let Some(rowid_reg) = attempted.rowid {
+        b.emit_op(Opcode::Copy, rowid_reg, report + 1, 0, P4::None, 0);
+    } else {
+        b.emit_op(Opcode::Null, 0, report + 1, 0, P4::None, 0);
+    }
+
+    // A VIRTUAL column's register holds NULL, so its value is computed here;
+    // the INTEGER PRIMARY KEY's register already holds the rowid.
+    let attempted_row = ScanCtx {
+        cursor,
+        table,
+        table_alias: None,
+        schema: None,
+        register_base: Some(attempted),
+        secondaries: &[],
+    };
+    for (col_idx, column) in table.columns.iter().enumerate() {
+        let target = report + 2 + col_idx as i32;
+        if let Some(generated_expr) = virtual_generated_column_expr(column, table) {
+            emit_virtual_generated_column(b, col_idx, &generated_expr, target, &attempted_row);
+        } else {
+            let source = attempted.columns + col_idx as i32;
+            b.emit_op(Opcode::Copy, source, target, 0, P4::None, 0);
+        }
+    }
+
+    let key_regs = report + 2 + n_cols as i32;
+    if let Some(columns) = key {
+        for (slot, col_idx) in columns.into_iter().enumerate() {
+            let target = key_regs + slot as i32;
+            b.emit_op(Opcode::Column, cursor, col_idx as i32, target, P4::None, 0);
+        }
+    } else {
+        b.emit_op(Opcode::Copy, existing_rowid_reg, key_regs, 0, P4::None, 0);
+    }
+    b.emit_op(Opcode::ResultRow, report, n_report, 0, P4::None, 0);
 }
 
 /// Emit the DO UPDATE apply body for one UPSERT clause (rowid table): read the
@@ -39502,6 +39693,7 @@ fn codegen_insert_values(
     // statement-level `INSERT OR <algo>` overrides the IPK column's declared
     // `PRIMARY KEY ON CONFLICT <algo>`.
     let pk_oe = effective_rowid_oe(table, stmt_level);
+    let upsert_keys = upsert_key_table(table, ctx);
     let n_source_cols = rows
         .first()
         .ok_or_else(|| CodegenError::Unsupported("empty VALUES".to_owned()))?
@@ -39879,6 +40071,7 @@ fn codegen_insert_values(
                 let existing_rowid_reg = emit_upsert_probe(
                     b,
                     table,
+                    &upsert_keys,
                     cursor,
                     val_regs,
                     rowid_reg,
@@ -39888,6 +40081,17 @@ fn codegen_insert_values(
                 match &clause.action {
                     UpsertAction::Nothing => {
                         // Conflict on this target -> skip the insert entirely.
+                        b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+                    }
+                    UpsertAction::Update { .. } if ctx.upsert_reports_conflict => {
+                        emit_upsert_conflict_report(
+                            b,
+                            table,
+                            cursor,
+                            clause_idx,
+                            RegisterRow::with_rowid(val_regs, rowid_reg),
+                            existing_rowid_reg,
+                        );
                         b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
                     }
                     UpsertAction::Update {
@@ -44992,33 +45196,13 @@ fn without_rowid_conflict_checks<'a, T>(
 ///
 /// None denotes the clustered primary key, Some(offset) a UNIQUE secondary
 /// index. The first conflicting constraint determines which existing row a
-/// targetless clause updates. Both bytecode and trigger dispatch probe in this
-/// order.
-#[must_use]
-pub fn without_rowid_upsert_probe_order(table: &TableSchema) -> Vec<Option<usize>> {
+/// targetless clause updates.
+fn without_rowid_upsert_probe_order(table: &TableSchema) -> Vec<Option<usize>> {
     let secondary: Vec<_> = indexes_in_conflict_check_order(table)
         .filter_map(|(offset, index)| index.is_unique.then_some(offset))
         .collect();
     without_rowid_conflict_checks(table, &secondary, |offset| *offset)
         .map(|offset| offset.copied())
-        .collect()
-}
-
-/// The order in which an UPSERT meets the uniqueness constraints of `table`.
-///
-/// In the terms of [`without_rowid_upsert_probe_order`]: for a rowid table the
-/// rowid (`None`), then the UNIQUE indexes as the program checks them.
-#[must_use]
-pub fn upsert_probe_order(table: &TableSchema) -> Vec<Option<usize>> {
-    if table.without_rowid {
-        return without_rowid_upsert_probe_order(table);
-    }
-    std::iter::once(None)
-        .chain(
-            indexes_in_conflict_check_order(table)
-                .filter(|(_, index)| index.is_unique)
-                .map(|(offset, _)| Some(offset)),
-        )
         .collect()
 }
 
@@ -45594,6 +45778,7 @@ fn emit_without_rowid_row_insert(
     oe_flag: u16,
     stmt_level: Option<ConflictAction>,
     upserts: &[UpsertClause],
+    upsert_reports_conflict: bool,
     target_alias: Option<&str>,
     returning: &[ResultColumn],
     schema: &[TableSchema],
@@ -45689,6 +45874,18 @@ fn emit_without_rowid_row_insert(
             match &clause.action {
                 UpsertAction::Nothing => {
                     // Conflict on this target -> skip the insert entirely.
+                    b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+                }
+                UpsertAction::Update { .. } if upsert_reports_conflict => {
+                    // The key is the PRIMARY KEY; there is no rowid to read.
+                    emit_upsert_conflict_report(
+                        b,
+                        table,
+                        table_cursor,
+                        clause_idx,
+                        RegisterRow::columns(val_regs),
+                        0,
+                    );
                     b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
                 }
                 UpsertAction::Update {
@@ -46233,7 +46430,7 @@ fn codegen_insert_without_rowid(
     stmt: &InsertStatement,
     table: &TableSchema,
     schema: &[TableSchema],
-    _ctx: &CodegenContext,
+    ctx: &CodegenContext,
 ) -> Result<(), CodegenError> {
     let pk_indices = without_rowid_pk_indices(table)?;
     let table_cursor = 0_i32;
@@ -46360,6 +46557,7 @@ fn codegen_insert_without_rowid(
                     oe_flag,
                     stmt_level,
                     &stmt.upsert,
+                    ctx.upsert_reports_conflict,
                     target_alias,
                     &stmt.returning,
                     schema,
@@ -46380,6 +46578,7 @@ fn codegen_insert_without_rowid(
                 oe_flag,
                 stmt_level,
                 &stmt.upsert,
+                ctx.upsert_reports_conflict,
                 target_alias,
                 &stmt.returning,
                 schema,
@@ -46397,6 +46596,7 @@ fn codegen_insert_without_rowid(
                 oe_flag,
                 stmt_level,
                 &stmt.upsert,
+                ctx.upsert_reports_conflict,
                 target_alias,
                 target_mapping.as_ref(),
                 table_cursor,
@@ -46437,6 +46637,7 @@ fn emit_without_rowid_insert_select(
     oe_flag: u16,
     stmt_level: Option<ConflictAction>,
     upserts: &[UpsertClause],
+    upsert_reports_conflict: bool,
     target_alias: Option<&str>,
     target_mapping: Option<&InsertTargetMapping>,
     table_cursor: i32,
@@ -46588,6 +46789,7 @@ fn emit_without_rowid_insert_select(
             oe_flag,
             stmt_level,
             upserts,
+            upsert_reports_conflict,
             target_alias,
             returning,
             schema,
@@ -46630,6 +46832,7 @@ fn emit_without_rowid_insert_select(
             oe_flag,
             stmt_level,
             upserts,
+            upsert_reports_conflict,
             target_alias,
             returning,
             schema,
@@ -51522,14 +51725,16 @@ fn combine_declared_comparison_affinity(
 /// `sqlite3ExprAffinity` above `SQLITE_AFF_NONE`): a column resolved in scope,
 /// a CAST, a bound outer column value, or a scalar subquery whose first result
 /// is itself one of those, a typeless column included (bd-bsajz). Literals and
-/// computed expressions carry none.
+/// computed expressions carry none, nor do an upsert's `excluded` values.
 fn expr_has_declared_affinity(expr: &Expr, ctx: Option<&ScanCtx<'_>>) -> bool {
     match strip_collate_wrappers(expr) {
         Expr::BoundOuterValue { affinity, .. } => affinity.is_some(),
         Expr::Cast { .. } => true,
         Expr::Column(col_ref, _) => {
             !col_ref.column.starts_with(HAVING_COMPUTED_COL_PREFIX)
-                && ctx.is_some_and(|ctx| column_ref_resolves_in_ctx(col_ref, ctx))
+                && ctx.is_some_and(|ctx| {
+                    column_ref_resolves_in_ctx(col_ref, ctx) && !names_excluded_row(col_ref, ctx)
+                })
         }
         Expr::Subquery(select, _) => {
             scalar_subquery_affinity_in_scan(select, ctx).is_some_and(|result| result.declared)
@@ -56524,6 +56729,15 @@ struct SecondaryScan<'a> {
     /// attempted-insert values live in registers (`val_regs`), not on a cursor
     /// (bd-xjfrt).
     register_base: Option<RegisterRow>,
+}
+
+impl SecondaryScan<'_> {
+    /// Whether this is an upsert's `excluded` row, the only one held in
+    /// registers. SQLite compares its values without the affinity and the
+    /// collation of their columns, and a bare name never means them (bd-y2qch).
+    const fn is_excluded_row(&self) -> bool {
+        self.register_base.is_some()
+    }
 }
 
 fn literal_integer_value(expr: &Expr) -> Option<i64> {
@@ -62759,6 +62973,20 @@ fn column_ref_resolves_in_ctx(col_ref: &ColumnRef, ctx: &ScanCtx<'_>) -> bool {
             .any(|secondary| table_has_column_or_rowid(secondary.table, &col_ref.column))
 }
 
+/// Whether `col_ref` names a value of an upsert's `excluded` row.
+fn names_excluded_row(col_ref: &ColumnRef, ctx: &ScanCtx<'_>) -> bool {
+    col_ref.table.as_deref().is_some_and(|qualifier| {
+        !matches_table_or_alias(qualifier, ctx.table, ctx.table_alias)
+            && ctx
+                .secondaries
+                .iter()
+                .find(|secondary| {
+                    matches_table_or_alias(qualifier, secondary.table, secondary.table_alias)
+                })
+                .is_some_and(SecondaryScan::is_excluded_row)
+    })
+}
+
 /// Map an AST `BinaryOp` to the corresponding VDBE opcode.
 fn binary_op_to_opcode(op: fsqlite_ast::BinaryOp) -> Opcode {
     match op {
@@ -63236,11 +63464,14 @@ fn declared_collation_ctx<'a>(expr: &'a Expr, ctx: Option<&'a ScanCtx<'_>>) -> O
             .then_some("BINARY")
     };
 
+    let secondaries = || {
+        ctx.secondaries
+            .iter()
+            .filter(|secondary| !secondary.is_excluded_row())
+    };
     if col_ref.table.is_some() {
         return in_table(ctx.table, ctx.table_alias).or_else(|| {
-            ctx.secondaries
-                .iter()
-                .find_map(|secondary| in_table(secondary.table, secondary.table_alias))
+            secondaries().find_map(|secondary| in_table(secondary.table, secondary.table_alias))
         });
     }
 
@@ -63253,7 +63484,7 @@ fn declared_collation_ctx<'a>(expr: &'a Expr, ctx: Option<&'a ScanCtx<'_>>) -> O
         })
     };
     let mut winner = declared_in_table(ctx.table);
-    for secondary in ctx.secondaries {
+    for secondary in secondaries() {
         if let Some(collation) = declared_in_table(secondary.table) {
             if winner.is_some() {
                 return None;
@@ -63266,7 +63497,7 @@ fn declared_collation_ctx<'a>(expr: &'a Expr, ctx: Option<&'a ScanCtx<'_>>) -> O
     }
 
     let mut winner = in_table(ctx.table, ctx.table_alias);
-    for secondary in ctx.secondaries {
+    for secondary in secondaries() {
         if let Some(collation) = in_table(secondary.table, secondary.table_alias) {
             if winner.is_some() {
                 // Validation reports the ambiguous column before execution.
@@ -63915,6 +64146,7 @@ fn affinity_scope_from_scan<'a>(ctx: &ScanCtx<'a>) -> Vec<AffinityTableBinding<'
     .chain(
         ctx.secondaries
             .iter()
+            .filter(|secondary| !secondary.is_excluded_row())
             .map(|secondary| AffinityTableBinding {
                 table: secondary.table,
                 alias: secondary.table_alias.map(str::to_owned),
@@ -64216,6 +64448,9 @@ fn expr_affinity(expr: &Expr, ctx: Option<&ScanCtx<'_>>) -> u8 {
         Expr::Column(col_ref, _) => {
             // Look up column type in the table schema
             if let Some(ctx) = ctx {
+                if names_excluded_row(col_ref, ctx) {
+                    return b'A';
+                }
                 // Check primary table
                 let check_table = |table: &TableSchema, alias: Option<&str>| -> Option<u8> {
                     if let Some(qualifier) = &col_ref.table
@@ -64350,8 +64585,12 @@ fn fallback_expr_has_declared_affinity(
 ) -> bool {
     match strip_collate_wrappers(expr) {
         Expr::Column(col_ref, _) => {
-            column_ref_resolves_in_ctx(col_ref, inner)
-                || outer.is_some_and(|outer| column_ref_resolves_in_ctx(col_ref, outer))
+            if column_ref_resolves_in_ctx(col_ref, inner) {
+                return !names_excluded_row(col_ref, inner);
+            }
+            outer.is_some_and(|outer| {
+                column_ref_resolves_in_ctx(col_ref, outer) && !names_excluded_row(col_ref, outer)
+            })
         }
         Expr::Subquery(select, _) => scalar_subquery_affinity_with_fallback(select, inner, outer)
             .is_some_and(|result| result.declared),
@@ -85797,6 +86036,141 @@ mod tests {
                 if message.contains("does not match any PRIMARY KEY or UNIQUE constraint")),
             "unexpected unmatched-target error: {error:?}"
         );
+    }
+
+    /// bd-y2qch: stock takes no target for a key that lists the INTEGER
+    /// PRIMARY KEY itself, but does for one that computes with it.
+    #[test]
+    fn upsert_target_matches_no_key_that_lists_the_rowid() {
+        let mut table = partial_unique_upsert_schema().remove(0);
+        table.indexes[0].where_clause = None;
+        table.indexes[0].columns = vec!["id".to_owned(), "email".to_owned()];
+        table.indexes[0].key_sort_directions = vec![SortDirection::Asc; 2];
+        table.indexes[0].key_collations = vec![None, None];
+        let target = |terms: &[&str]| UpsertTarget {
+            columns: terms
+                .iter()
+                .map(|term| IndexedColumn {
+                    expr: expr_sql(term),
+                    collation: None,
+                    direction: None,
+                })
+                .collect(),
+            where_clause: None,
+        };
+        let matched = |table: &TableSchema, terms: &[&str]| {
+            find_upsert_target_index(table, Some(&target(terms))).is_some()
+        };
+        assert!(!matched(&table, &["id", "email"]));
+        assert!(!matched(&table, &["email", "id"]));
+
+        table.indexes[0].columns = vec!["active".to_owned(), "email".to_owned()];
+        assert!(matched(&table, &["email", "active"]));
+
+        // A lone `id` is the rowid, with an index of its own or without.
+        table.indexes[0].columns = vec!["id".to_owned()];
+        table.indexes[0].key_sort_directions = vec![SortDirection::Asc];
+        table.indexes[0].key_collations = vec![None];
+        assert!(!matched(&table, &["id"]));
+        assert!(upsert_target_matches_rowid_primary_key(
+            &table,
+            &target(&["id"])
+        ));
+
+        table.indexes[0].columns = Vec::new();
+        table.indexes[0].key_expressions = vec!["id + 0".to_owned()];
+        assert!(matched(&table, &["id + 0"]));
+    }
+
+    /// bd-y2qch: a program that reports its conflict returns the row it met
+    /// and leaves the DO UPDATE, and every write to that row, to the caller.
+    #[test]
+    fn upsert_reporting_its_conflict_leaves_the_row_alone() {
+        let schema = partial_unique_upsert_schema();
+        let statement = partial_unique_upsert_statement("active = 1");
+        let ctx = CodegenContext {
+            rowid_alias_col_idx: Some(0),
+            upsert_reports_conflict: true,
+            ..CodegenContext::default()
+        };
+        let mut builder = ProgramBuilder::new();
+        codegen_insert(&mut builder, &statement, &schema, &ctx)
+            .expect("an UPSERT that reports its conflict should compile");
+        let program = builder.finish().expect("UPSERT program should finish");
+        let positions = |opcode: Opcode| -> Vec<usize> {
+            (0..program.ops().len())
+                .filter(|&addr| program.ops()[addr].opcode == opcode)
+                .collect()
+        };
+
+        // The clause, the attempted rowid, three columns and the row's rowid.
+        let reports = positions(Opcode::ResultRow);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(program.ops()[reports[0]].p2, 6);
+        assert!(
+            positions(Opcode::NoConflict)
+                .iter()
+                .any(|&probe| program.ops()[probe].p1 == 1 && probe < reports[0]),
+            "the conflict is looked for before it is reported"
+        );
+        assert!(positions(Opcode::Delete).is_empty());
+        let inserts = positions(Opcode::Insert);
+        assert_eq!(
+            inserts.len(),
+            1,
+            "only the row without a conflict is stored"
+        );
+        assert_eq!(program.ops()[inserts[0]].p5 & OPFLAG_ISUPDATE, 0);
+    }
+
+    #[test]
+    fn upsert_conflict_is_read_from_the_row_that_reports_it() {
+        let int = SqliteValue::Integer;
+        let row = vec![int(1), int(12), int(12), SqliteValue::Null, int(7)];
+        assert_eq!(
+            UpsertConflict::from_row(row.clone(), 2),
+            Some(UpsertConflict {
+                clause: 1,
+                attempted_rowid: Some(12),
+                attempted: vec![int(12), SqliteValue::Null],
+                key: vec![int(7)],
+            })
+        );
+        // A WITHOUT ROWID table's row has no rowid and a key of its own width.
+        assert_eq!(
+            UpsertConflict::from_row(vec![int(0), SqliteValue::Null, int(3), int(4), int(5)], 1),
+            Some(UpsertConflict {
+                clause: 0,
+                attempted_rowid: None,
+                attempted: vec![int(3)],
+                key: vec![int(4), int(5)],
+            })
+        );
+        // Rows without a key, or without a clause, report nothing.
+        assert_eq!(UpsertConflict::from_row(row.clone(), 3), None);
+        assert_eq!(UpsertConflict::from_row(row, 9), None);
+        assert_eq!(
+            UpsertConflict::from_row(vec![int(-1), int(1), int(1), int(1)], 1),
+            None
+        );
+        assert_eq!(UpsertConflict::from_row(Vec::new(), 0), None);
+    }
+
+    #[test]
+    fn row_key_columns_name_a_row_without_a_rowid_name() {
+        let mut table = partial_unique_upsert_schema().remove(0);
+        assert_eq!(row_key_columns(&table), None, "the INTEGER PRIMARY KEY");
+
+        table.columns[0] = ColumnInfo::basic("rowid", 'D', false);
+        table.columns[1] = ColumnInfo::basic("OID", 'B', false);
+        assert_eq!(row_key_columns(&table), None, "`_rowid_` is left");
+
+        table.columns[2] = ColumnInfo::basic("_rowid_", 'D', false);
+        assert_eq!(row_key_columns(&table), Some(vec![0, 1, 2]));
+
+        table.without_rowid = true;
+        table.primary_key_constraints = vec![vec!["_rowid_".to_owned(), "rowid".to_owned()]];
+        assert_eq!(row_key_columns(&table), Some(vec![2, 0]));
     }
 
     #[test]
