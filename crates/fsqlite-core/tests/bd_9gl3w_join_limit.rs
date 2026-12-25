@@ -16,7 +16,9 @@
 //! numbered in text order), ad hoc and prepared. The shapes are also checked
 //! as correlated EXISTS probes, which now carry LIMIT 1 over a lookup join.
 //! The opcode keeper pins the early exit: the hot-path profile counters are
-//! process-global, so the tests here run one at a time.
+//! process-global, so the tests here run one at a time. Chains of three or
+//! more tables in their written order (bd-w4pr1.38.4) and `CROSS JOIN ... ON`
+//! (bd-w4pr1.38.5) take the same lanes and are covered with them.
 //!
 //! Left out, each diverging the same way before this change: a correlated
 //! EXISTS with a WHERE term on the joined table (bd-jf4s4) or with an OFFSET
@@ -125,6 +127,29 @@ const SHAPES: &[(&str, bool)] = &[
     ("SELECT * FROM t JOIN k ON t.g = k.g", true),
     // No index on q.x: a nested loop, which keeps the materializing executor.
     ("SELECT t.id, q.y FROM t JOIN q ON q.x = t.n", true),
+    // bd-w4pr1.38.5: CROSS JOIN ... ON, whose written order stock keeps.
+    (
+        "SELECT t.id, u.w FROM t CROSS JOIN u ON u.tid = t.id",
+        true,
+    ),
+    (
+        "SELECT * FROM t CROSS JOIN k ON t.g = k.g WHERE t.n > 1",
+        true,
+    ),
+    // bd-w4pr1.38.4: chains of lookups in the written order.
+    (
+        "SELECT t.id, k.label, u.w FROM t CROSS JOIN k ON t.g = k.g CROSS JOIN u ON u.tid = t.id",
+        true,
+    ),
+    (
+        "SELECT * FROM t CROSS JOIN k ON t.g = k.g LEFT JOIN u ON u.tid = t.id AND u.id > 5",
+        true,
+    ),
+    (
+        "SELECT t.id, u.w, p.note FROM t CROSS JOIN u CROSS JOIN p ON p.code = t.v \
+         WHERE u.tid = t.id AND t.n <> 2 AND u.w <> 'w9'",
+        false,
+    ),
 ];
 
 /// The LIMIT forms an EXISTS probe also takes; none has an OFFSET past the
@@ -1133,44 +1158,144 @@ fn join_limit_stops_after_its_last_row() {
             ))
             .await
             .expect("schema");
-            let mut opcodes = Vec::new();
-            for limit in ["LIMIT 10", "LIMIT -1"] {
-                let sql = format!("SELECT t.v, k.label FROM t JOIN k ON t.g = k.g {limit}");
-                set_hot_path_profile_enabled(true);
-                reset_hot_path_profile();
-                let rows = conn.query(&sql).await.expect("join");
-                opcodes.push(hot_path_profile_snapshot().vdbe.opcodes_executed_total);
-                set_hot_path_profile_enabled(false);
-                let expected = if limit == "LIMIT 10" {
-                    10
-                } else {
-                    ROWS as usize
-                };
-                assert_eq!(rows.len(), expected, "`{sql}` (file={file_backed})");
-                let first = tag_rows(&rows[..1]);
-                assert_eq!(
-                    first,
-                    vec![vec!["text:v1".to_owned(), "text:k1".to_owned()]]
+            for join in [
+                "SELECT t.v, k.label FROM t JOIN k ON t.g = k.g",
+                // bd-w4pr1.38.5 and .4: CROSS JOIN ... ON, and a chain.
+                "SELECT t.v, k.label FROM t CROSS JOIN k ON t.g = k.g",
+                "SELECT t.v, k.label FROM t JOIN k ON t.g = k.g JOIN k AS l ON l.g = k.g",
+            ] {
+                let mut opcodes = Vec::new();
+                for limit in ["LIMIT 10", "LIMIT -1"] {
+                    let sql = format!("{join} {limit}");
+                    let (rows, ran) = count_opcodes(&conn, &sql).await;
+                    opcodes.push(ran);
+                    let expected = if limit == "LIMIT 10" {
+                        10
+                    } else {
+                        ROWS as usize
+                    };
+                    assert_eq!(rows.len(), expected, "`{sql}` (file={file_backed})");
+                    assert_eq!(
+                        rows[0],
+                        ["text:v1".to_owned(), "text:k1".to_owned()],
+                        "`{sql}` (file={file_backed})"
+                    );
+                }
+                eprintln!(
+                    "bd-9gl3w (file={file_backed}) `{join}`: LIMIT 10 ran {} opcodes, LIMIT -1 \
+                     ran {}",
+                    opcodes[0], opcodes[1]
+                );
+                assert!(
+                    opcodes[0] > 0 && opcodes[0] <= MAX_LIMITED_OPCODES,
+                    "bd-9gl3w (file={file_backed}) `{join}`: LIMIT 10 ran {} VDBE opcodes; it \
+                     must run in the VDBE (more than 0) and stop after its tenth row (at most \
+                     {MAX_LIMITED_OPCODES})",
+                    opcodes[0]
+                );
+                assert!(
+                    opcodes[1] >= ROWS as u64,
+                    "bd-9gl3w (file={file_backed}) `{join}`: LIMIT -1 ran {} opcodes for {ROWS} \
+                     outer rows; the counter does not see this statement",
+                    opcodes[1]
                 );
             }
-            eprintln!(
-                "bd-9gl3w (file={file_backed}): LIMIT 10 ran {} opcodes, LIMIT -1 ran {}",
-                opcodes[0], opcodes[1]
-            );
-            assert!(
-                opcodes[0] > 0 && opcodes[0] <= MAX_LIMITED_OPCODES,
-                "bd-9gl3w (file={file_backed}): a LIMIT 10 lookup join ran {} VDBE opcodes; it \
-                 must run in the VDBE (more than 0) and stop after its tenth row (at most \
-                 {MAX_LIMITED_OPCODES})",
-                opcodes[0]
-            );
-            assert!(
-                opcodes[1] >= ROWS as u64,
-                "bd-9gl3w (file={file_backed}): LIMIT -1 ran {} opcodes for {ROWS} outer rows; \
-                 the counter does not see this statement",
-                opcodes[1]
-            );
             conn.close().await.unwrap();
+        }
+    });
+}
+
+/// The rows of `sql` and how many VDBE opcodes it ran.
+async fn count_opcodes(conn: &Connection, sql: &str) -> (Vec<Vec<String>>, u64) {
+    set_hot_path_profile_enabled(true);
+    reset_hot_path_profile();
+    let rows = conn.query(sql).await;
+    let ran = hot_path_profile_snapshot().vdbe.opcodes_executed_total;
+    set_hot_path_profile_enabled(false);
+    let rows = rows.unwrap_or_else(|err| panic!("`{sql}`: {err}"));
+    (tag_rows(&rows), ran)
+}
+
+/// bd-w4pr1.38.4: a chain of lookups whose WHERE, or an inner ON, pins an
+/// indexed column of its first table seeks that table's rows. Three customers
+/// have the region at either size, so four times the customers must not cost
+/// more; a term no index serves (`c.name`) is the control that does scan.
+#[test]
+fn a_filtered_chain_reads_only_the_driving_rows_it_needs() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let seeking = [
+            "SELECT c.id, o.day, i.sku FROM cust c JOIN ord o ON o.cust_id = c.id \
+             JOIN item i ON i.ord_id = o.id WHERE c.region = 'r7'",
+            "SELECT c.id, o.day, i.sku FROM cust c JOIN ord o ON o.cust_id = c.id \
+             JOIN item i ON i.ord_id = o.id AND c.region = 'r7'",
+            "SELECT c.id, o.day, i.sku FROM cust c JOIN ord o ON o.cust_id = c.id \
+             LEFT JOIN item i ON i.ord_id = o.id WHERE c.region = 'r7' AND o.day >= 0",
+            "SELECT c.id, o.day, i.sku FROM cust c, ord o, item i \
+             WHERE o.cust_id = c.id AND i.ord_id = o.id AND c.region = 'r7'",
+            "SELECT count(*), sum(i.id), max(o.day) FROM cust c JOIN ord o ON o.cust_id = c.id \
+             JOIN item i ON i.ord_id = o.id WHERE c.region = 'r7'",
+        ];
+        let scanning = "SELECT c.id, o.day, i.sku FROM cust c JOIN ord o ON o.cust_id = c.id \
+                        JOIN item i ON i.ord_id = o.id WHERE c.name = 'n7'";
+        for file_backed in [false, true] {
+            let mut ran: Vec<Vec<u64>> = Vec::new();
+            for customers in [1_000, 4_000] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("f.db");
+                let conn = if file_backed {
+                    Connection::open(path.to_str().unwrap()).await.unwrap()
+                } else {
+                    Connection::open(":memory:").await.unwrap()
+                };
+                let stock = rusqlite::Connection::open_in_memory().unwrap();
+                let setup = format!(
+                    "CREATE TABLE cust(id INTEGER PRIMARY KEY, region TEXT, name TEXT);\
+                     CREATE INDEX cust_region ON cust(region);\
+                     CREATE TABLE ord(id INTEGER PRIMARY KEY, cust_id INTEGER, day INTEGER);\
+                     CREATE INDEX ord_cust ON ord(cust_id);\
+                     CREATE TABLE item(id INTEGER PRIMARY KEY, ord_id INTEGER, sku TEXT);\
+                     CREATE INDEX item_ord ON item(ord_id);\
+                     INSERT INTO cust WITH RECURSIVE s(i) AS \
+                       (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {customers}) \
+                       SELECT i, CASE WHEN i IN (5, 9, 700) THEN 'r7' ELSE 'r' || (i % 5) END, \
+                         CASE i WHEN 5 THEN 'n7' ELSE 'n' END FROM s;\
+                     INSERT INTO ord SELECT id * 2 + d, id, d FROM cust, \
+                       (SELECT 0 AS d UNION ALL SELECT 1);\
+                     INSERT INTO item SELECT id, id, 's' || id FROM ord;"
+                );
+                conn.execute_batch(&setup).await.expect("schema");
+                stock.execute_batch(&setup).expect("stock schema");
+                let mut counts = Vec::new();
+                for sql in seeking.iter().copied().chain([scanning]) {
+                    let (mut rows, opcodes) = count_opcodes(&conn, sql).await;
+                    let mut expected = rq(&stock, sql, &[]).expect(sql);
+                    rows.sort();
+                    expected.sort();
+                    assert!(!expected.is_empty(), "vacuous: `{sql}`");
+                    assert_eq!(rows, expected, "`{sql}` (file={file_backed}, {customers})");
+                    counts.push(opcodes);
+                }
+                ran.push(counts);
+                conn.close().await.unwrap();
+            }
+            for (n, sql) in seeking.iter().enumerate() {
+                assert!(
+                    ran[0][n] > 0 && ran[0][n] == ran[1][n],
+                    "`{sql}` (file={file_backed}) ran {} opcodes over 1,000 customers and {} over \
+                     4,000; it must run in the VDBE and read the three customers it needs",
+                    ran[0][n],
+                    ran[1][n]
+                );
+            }
+            let control = seeking.len();
+            assert!(
+                ran[1][control] >= 3 * ran[0][control] && ran[0][control] >= 1_000,
+                "`{scanning}` (file={file_backed}) ran {} and {} opcodes; the counter does not \
+                 see a scan",
+                ran[0][control],
+                ran[1][control]
+            );
         }
     });
 }
@@ -1200,6 +1325,17 @@ const ORDERED_SHAPES: &[&str] = &[
     "SELECT t.id, q.y FROM t JOIN q ON q.x < t.n ORDER BY t.id, q.y",
     // A GH#386 keyset candidate: keeps the materializing executor.
     "SELECT t.id, k.label FROM t JOIN k ON t.g = k.g WHERE t.id > 10 ORDER BY t.id",
+    // bd-w4pr1.38.4: chains of lookups.
+    "SELECT t.id, k.label, u.w FROM t JOIN k ON t.g = k.g JOIN u ON u.tid = t.id ORDER BY u.id DESC",
+    "SELECT t.id, k.label, u.w FROM t JOIN k ON t.g = k.g LEFT JOIN u ON u.tid = t.id \
+     ORDER BY k.label DESC, t.id, u.id",
+    "SELECT t.id, k.label, u.w FROM t, k, u WHERE t.g = k.g AND u.tid = t.id AND t.n < 4 \
+     ORDER BY u.id",
+    "SELECT t.id, k.label, p.note FROM t JOIN k ON t.g = k.g JOIN p ON p.code = t.v \
+     WHERE t.id > 10 ORDER BY t.id",
+    "SELECT t.id, u.w FROM t CROSS JOIN u ON u.tid = t.id ORDER BY u.w DESC",
+    // A step with no index: keeps the materializing executor.
+    "SELECT t.id, k.label, q.y FROM t JOIN k ON t.g = k.g JOIN q ON q.x = t.n ORDER BY t.id, q.y",
 ];
 
 #[test]
@@ -1260,6 +1396,13 @@ fn join_order_by_limit_runs_in_the_vdbe() {
              LIMIT 3 OFFSET 4",
             "SELECT t.id, k.label FROM t, k WHERE t.g = k.g ORDER BY t.id DESC LIMIT 2",
             "SELECT t.id, q.y FROM t JOIN q ON q.x = t.n ORDER BY t.id, q.y LIMIT 3",
+            "SELECT t.id, k.label, u.w FROM t JOIN k ON t.g = k.g JOIN u ON u.tid = t.id \
+             ORDER BY u.id DESC LIMIT 3",
+            "SELECT t.id, k.label, u.w FROM t JOIN k ON t.g = k.g LEFT JOIN u ON u.tid = t.id \
+             LIMIT 3",
+            "SELECT t.id, k.label, p.note FROM t JOIN k ON t.g = k.g JOIN p ON p.code = t.v \
+             WHERE t.id > 10 ORDER BY t.id LIMIT 3",
+            "SELECT t.id, u.w FROM t CROSS JOIN u ON u.tid = t.id LIMIT 3",
         ] {
             let rows = f.query(sql).await;
             assert!(
@@ -1272,6 +1415,8 @@ fn join_order_by_limit_runs_in_the_vdbe() {
             "SELECT t.id, q.y FROM t JOIN q ON q.x < t.n ORDER BY t.id, q.y LIMIT 3",
             "SELECT t.id, k.label FROM t JOIN k ON t.g = k.g WHERE t.id > 10 ORDER BY t.id \
              LIMIT 3",
+            "SELECT t.id, k.label, q.y FROM t JOIN k ON t.g = k.g JOIN q ON q.x = t.n \
+             ORDER BY t.id, q.y LIMIT 3",
         ] {
             assert!(
                 f.query(sql).await.is_err(),

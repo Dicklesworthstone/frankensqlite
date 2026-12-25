@@ -30,6 +30,13 @@
 //! aggregates with stock; the plan keeper pins the scan levels and their
 //! order, and the negative case that an unindexed equality keeps the
 //! executor.
+//!
+//! bd-w4pr1.38.4: a chain of lookups that exists in the written order ran in
+//! the executor all the same, because only a reordered one was admitted (40
+//! times stock's instructions for three tables). `WRITTEN_CHAINS` covers it,
+//! with a driving table sought by an indexed equality; the route keeper runs
+//! them in strict parity-cert mode, which refuses the executor. bd-w4pr1.38.5:
+//! `CROSS JOIN ... ON` likewise (262 times), in its written order.
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
@@ -125,8 +132,75 @@ fn schema() -> String {
     );
     // An empty table, for a scan level with no rows.
     sql.push_str("CREATE TABLE e(id INTEGER PRIMARY KEY, v INTEGER);");
+    // Index lookups whose keys collate, repeat, are NULL, or mix storage
+    // classes in a column without a type.
+    sql.push_str(
+        "CREATE TABLE g(id INTEGER PRIMARY KEY, nick TEXT COLLATE NOCASE, k INTEGER);\
+         CREATE INDEX g_nick_k ON g(nick, k);\
+         CREATE TABLE m(k, v INTEGER);\
+         CREATE INDEX m_k ON m(k);\
+         INSERT INTO g VALUES (1, 'C1', 3), (2, 'c1', 1), (3, 'C3', 2), (4, NULL, 1),\
+           (5, 'c8', NULL), (6, 'c1', 2);\
+         INSERT INTO m VALUES (1, 10), ('1', 11), (1.0, 12), (3, 13), ('c1', 14), (NULL, 15),\
+           (x'31', 16), (3, 17), ('C1', 18), (2.5, 19);",
+    );
     sql
 }
+
+/// Joins whose every table after the first has a lookup from the tables
+/// before it: `c` 1:1 to `p` (NULL and dangling keys), `p` to its `c` rows (an
+/// index with duplicates), and a UNIQUE, a composite NOCASE and a typeless
+/// index.
+const WRITTEN_CHAINS: &[&str] = &[
+    "SELECT x6, x2, x8 FROM t6 JOIN t2 ON a2=b6 JOIN t8 ON a8=b2",
+    "SELECT * FROM t6 JOIN t2 ON a2=b6 JOIN t8 ON a8=b2 JOIN t1 ON a1=b8 JOIN t4 ON a4=b1 \
+     JOIN t7 ON a7=b4",
+    "SELECT t1.x1, p.code, c.w FROM t1 JOIN p ON p.code = t1.x1 JOIN c ON c.pid = p.id",
+    "SELECT d.w, p.id, c.w, c.id FROM c AS d JOIN p ON p.id = d.pid JOIN c ON c.pid = p.id",
+    "SELECT c.w, p.n, g.id, g.nick FROM c JOIN p ON p.id = c.pid JOIN g ON g.nick = c.w",
+    // Conditions that read earlier tables only, this table, and several.
+    "SELECT c.w, p.n, g.id FROM c JOIN p ON p.id = c.pid AND c.id < 7 AND p.n > 2 \
+     JOIN g ON g.nick = c.w AND c.id <> 3 AND g.k + p.n > 5 WHERE g.id <> c.id + 1",
+    // A LEFT JOIN last: matched, unmatched and rejected by its ON or by WHERE.
+    "SELECT c.id, p.code, g.id FROM c JOIN p ON p.id = c.pid LEFT JOIN g ON g.nick = c.w",
+    "SELECT c.id, p.code, g.id FROM c JOIN p ON p.id = c.pid \
+     LEFT JOIN g ON g.nick = c.w AND g.k > 1 AND p.n > 3 WHERE g.id IS NULL OR g.id > 2",
+    "SELECT * FROM c JOIN p ON p.id = c.pid LEFT JOIN e ON e.id = c.id",
+    // Written with commas, or CROSS JOIN with ON, WHERE or both.
+    "SELECT c.w, p.n, g.id FROM c, p, g WHERE p.id = c.pid AND g.nick = c.w AND g.k < 3",
+    "SELECT c.w, p.n, g.id FROM c CROSS JOIN p ON p.id = c.pid CROSS JOIN g ON g.nick = c.w",
+    "SELECT * FROM c CROSS JOIN p JOIN g ON g.nick = c.w WHERE p.id = c.pid AND p.n <> 7",
+    "SELECT c.w, p.n, g.id FROM c CROSS JOIN p ON p.id = c.pid LEFT JOIN g ON g.nick = c.w",
+    // The driving table sought: by an index (an integer, text and a real that
+    // convert to its key), by a UNIQUE one, by rowid, and from an ON clause.
+    "SELECT c.w, p.code, t1.x1 FROM c JOIN p ON p.id = c.pid JOIN t1 ON a1 = p.n WHERE c.pid = 1",
+    "SELECT c.w, p.code, t1.x1 FROM c JOIN p ON p.id = c.pid JOIN t1 ON a1 = p.n WHERE '4' = c.pid",
+    "SELECT c.w, p.code FROM c JOIN p ON p.id = c.pid JOIN t1 ON a1 = p.n AND c.pid = 4.0",
+    "SELECT p.id, c.w, t1.x1 FROM p JOIN c ON c.pid = p.id JOIN t1 ON a1 = p.n \
+     WHERE p.code = 'table t1 row 3' AND c.id > 1",
+    "SELECT p.id, c.w, t1.x1 FROM p JOIN c ON c.pid = p.id JOIN t1 ON a1 = p.n WHERE p.id = 4",
+    "SELECT g.id, c.w, p.n FROM g JOIN c ON c.id = g.k JOIN p ON p.id = c.pid WHERE g.nick = 'C1'",
+];
+
+/// Two-table joins the VDBE runs in their written order because it is a CROSS
+/// JOIN, also when the WHERE pins the other table.
+const CROSS_ON: &[&str] = &[
+    "SELECT c.w, p.code FROM c CROSS JOIN p ON p.id = c.pid",
+    "SELECT * FROM c CROSS JOIN p ON p.id = c.pid WHERE p.code = 'table t1 row 3'",
+    "SELECT count(*), sum(p.n), max(c.w) FROM c CROSS JOIN p ON p.id = c.pid",
+    "SELECT count(*) FROM c CROSS JOIN p ON p.id = c.pid WHERE p.code = 'table t1 row 3'",
+    "SELECT count(*), min(c.id) FROM c CROSS JOIN p ON p.id = c.pid CROSS JOIN g ON g.nick = c.w",
+    // No index on the key: an automatic one.
+    "SELECT t1.x1, t2.x2 FROM t1 CROSS JOIN t2 ON b2 = b1",
+    // A numeric key into a typeless index: stock scans `c` first.
+    "SELECT c.id, m.v FROM c CROSS JOIN m ON m.k = c.pid",
+];
+
+/// Joins of these tables that keep the executor: a step without a lookup.
+const NOT_CHAINS: &[&str] = &[
+    "SELECT c.w, p.n, g.id FROM c JOIN p ON p.id = c.pid LEFT JOIN g ON g.k = p.n",
+    "SELECT c.w, p.n, m.v FROM c JOIN p ON p.id = c.pid LEFT JOIN m ON m.v = c.id + 9",
+];
 
 /// bd-gixsh: a product of select5 tables with a lookup chain inside it and a
 /// rowid pin. 1 x 10 x 1 x 10 x 10 x 10 = 10^4 rows.
@@ -252,6 +326,16 @@ fn ordered_shapes() -> Vec<String> {
         ),
         "SELECT count(*), sum(a4) FROM t1, t3, t4 WHERE a3 = b1 AND b4 < a1".to_owned(),
         "SELECT count(*) FROM t1, e, t6, t5 WHERE a6=b5".to_owned(),
+        // bd-w4pr1.38.4: an empty table inside a chain, and rows of one key in
+        // a stated order.
+        "SELECT count(*) FROM (SELECT x6 FROM t6 JOIN e ON e.id=b6 JOIN t2 ON a2=b6 LIMIT 9)"
+            .to_owned(),
+        "SELECT DISTINCT p.code FROM c JOIN p ON p.id = c.pid JOIN g ON g.nick <> c.w \
+         ORDER BY p.code"
+            .to_owned(),
+        "SELECT d.id, p.id, c.id FROM c AS d JOIN p ON p.id = d.pid JOIN c ON c.pid = p.id \
+         ORDER BY p.n DESC, c.id, d.id LIMIT 5 OFFSET 1"
+            .to_owned(),
         "SELECT a5, a1, x6 FROM t1, t6, t5, t2 WHERE a6=b5 AND a2=5 \
          ORDER BY a1 DESC, a5 LIMIT 7 OFFSET 3"
             .to_owned(),
@@ -288,6 +372,12 @@ async fn compare(file_backed: bool) -> (Vec<String>, usize) {
     let mut statements = 0;
     let shapes = unordered_shapes()
         .into_iter()
+        .chain(
+            [WRITTEN_CHAINS, CROSS_ON, NOT_CHAINS]
+                .concat()
+                .into_iter()
+                .map(str::to_owned),
+        )
         .map(|sql| (sql, false))
         .chain(ordered_shapes().into_iter().map(|sql| (sql, true)));
     for (sql, ordered) in shapes {
@@ -377,6 +467,30 @@ fn comma_join_parameters_match_stock() {
                 .to_owned(),
             vec![2],
         ),
+        // bd-w4pr1.38.4: a parameter that seeks the driving table, from the
+        // WHERE and from an ON clause, and one per table of a chain.
+        (
+            "SELECT c.w, x1 FROM c JOIN p ON p.id = c.pid JOIN t1 ON a1 = p.n WHERE c.pid = ?"
+                .to_owned(),
+            vec![1],
+        ),
+        (
+            "SELECT c.w, x1 FROM c JOIN p ON p.id = c.pid AND p.n < ? \
+             LEFT JOIN t1 ON a1 = p.n AND a1 <> ? WHERE c.pid = ? AND c.id > ?"
+                .to_owned(),
+            vec![6, 4, 1, 1],
+        ),
+        (
+            "SELECT p.id, c.w, x1 FROM p JOIN c ON c.pid = p.id JOIN t1 ON a1 = p.n AND p.id = ?2 \
+             WHERE c.id > ?1"
+                .to_owned(),
+            vec![1, 4],
+        ),
+        (
+            "SELECT c.w, p.n FROM c CROSS JOIN p ON p.id = c.pid WHERE p.n > ? AND c.id < ?"
+                .to_owned(),
+            vec![3, 6],
+        ),
         // bd-gixsh: numbered parameters in the terms of scan levels.
         (
             "SELECT a5, a1 FROM t1, t6, t5, t2 WHERE a6=b5 AND a2=?1 AND b1 > ?2".to_owned(),
@@ -437,6 +551,81 @@ async fn eqp(conn: &Connection, sql: &str) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+/// bd-w4pr1.38.4, .5: the chains and the CROSS JOINs run in the VDBE. Strict
+/// parity-cert mode refuses the executor, and the joins with a step that has
+/// no lookup are the control that it does. In memory, because a file database
+/// may run the executor's join on the real backend without asking strict mode.
+#[test]
+fn written_chains_and_cross_joins_run_in_the_vdbe() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        f.execute_batch(&schema()).await.unwrap();
+        f.execute("PRAGMA fsqlite.parity_cert_strict = ON;")
+            .await
+            .unwrap();
+        let mut wrong = Vec::new();
+        for sql in WRITTEN_CHAINS.iter().chain(CROSS_ON) {
+            if let Err(err) = fq(&f, sql).await {
+                wrong.push(format!("left the VDBE: `{sql}`: {err}"));
+            }
+        }
+        for sql in NOT_CHAINS {
+            if fq(&f, sql).await.is_ok() {
+                wrong.push(format!("strict mode took a join without a lookup: `{sql}`"));
+            }
+        }
+        f.close().await.unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
+
+/// bd-w4pr1.38.4, .5: the plans. A chain scans its written first table, or
+/// seeks it when an equality pins an indexed column of it. A CROSS JOIN scans
+/// its first table even when the WHERE pins the second by a UNIQUE key.
+#[test]
+fn a_written_chain_seeks_its_first_table_and_a_cross_join_never_swaps() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        f.execute_batch(&schema()).await.unwrap();
+        let rowid = |table: &str| format!("SEARCH {table} USING INTEGER PRIMARY KEY (rowid=?)");
+        for (sql, expected) in [
+            (
+                "SELECT x6, x2, x8 FROM t6 JOIN t2 ON a2=b6 JOIN t8 ON a8=b2",
+                vec!["SCAN t6".to_owned(), rowid("t2"), rowid("t8")],
+            ),
+            (
+                "SELECT c.w, x1 FROM c JOIN p ON p.id = c.pid JOIN t1 ON a1 = p.n WHERE c.pid = 1",
+                vec![
+                    "SEARCH c USING INDEX c_pid (pid=?)".to_owned(),
+                    rowid("p"),
+                    rowid("t1"),
+                ],
+            ),
+            (
+                "SELECT c.w, x1 FROM c JOIN p ON p.id = c.pid JOIN t1 ON a1 = p.n AND c.pid = 1",
+                vec![
+                    "SEARCH c USING INDEX c_pid (pid=?)".to_owned(),
+                    rowid("p"),
+                    rowid("t1"),
+                ],
+            ),
+            (
+                "SELECT c.w, p.n FROM c CROSS JOIN p ON p.id = c.pid \
+                 WHERE p.code = 'table t1 row 3'",
+                vec!["SCAN c".to_owned(), rowid("p")],
+            ),
+            (
+                "SELECT count(*) FROM c CROSS JOIN p ON p.id = c.pid \
+                 WHERE p.code = 'table t1 row 3'",
+                vec!["SCAN c".to_owned(), rowid("p")],
+            ),
+        ] {
+            assert_eq!(eqp(&f, sql).await, expected, "`{sql}`");
+        }
+        f.close().await.unwrap();
+    });
 }
 
 /// The chain runs as one scan and seven rowid lookups, in the reordered

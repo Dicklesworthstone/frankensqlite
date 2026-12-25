@@ -15651,8 +15651,11 @@ fn codegen_join_aggregate_select(
                 return Err(unsupported());
             }
             let (kind, on_expr) = match (join.constraint.as_ref(), join.join_type.kind) {
-                (Some(JoinConstraint::On(on_expr)), kind @ (JoinKind::Inner | JoinKind::Left)) => {
-                    (kind, Some(on_expr))
+                (Some(JoinConstraint::On(on_expr)), JoinKind::Inner | JoinKind::Cross) => {
+                    (JoinKind::Inner, Some(on_expr))
+                }
+                (Some(JoinConstraint::On(on_expr)), JoinKind::Left) => {
+                    (JoinKind::Left, Some(on_expr))
                 }
                 (None, JoinKind::Inner | JoinKind::Cross) if where_clause.is_some() => {
                     (JoinKind::Inner, None)
@@ -15698,8 +15701,8 @@ fn codegen_join_aggregate_select(
                 aggregates,
             );
         }
-        // The loop above normalizes unconstrained CROSS to INNER. Check the
-        // original kinds before moving a predicate across a join boundary.
+        // The loop above normalizes CROSS to INNER. A CROSS JOIN fixes the
+        // order of its tables, so check the original kinds.
         if from
             .joins
             .iter()
@@ -15751,9 +15754,8 @@ fn codegen_join_aggregate_select(
     // t.id = p.k`, `p CROSS JOIN t WHERE ...`) is joined by its WHERE clause,
     // which is then the whole join condition: the lookup is planned from it
     // and the conjuncts the lookup does not consume are checked for every row
-    // it reaches (bd-w4pr1.13.6). `Cross` covers both a comma and CROSS JOIN,
-    // and stock never reorders a CROSS JOIN, so such a join keeps its written
-    // order.
+    // it reaches (bd-w4pr1.13.6). Stock never reorders a CROSS JOIN, with or
+    // without an ON clause, so it keeps its written order (bd-w4pr1.38.5).
     let (on_expr, where_clause, kind, keeps_written_order) = match (
         join.constraint.as_ref(),
         join.join_type.natural,
@@ -15766,6 +15768,9 @@ fn codegen_join_aggregate_select(
             kind @ (JoinKind::Inner | JoinKind::Left),
             where_clause,
         ) => (on_expr, where_clause, kind, false),
+        (Some(JoinConstraint::On(on_expr)), false, JoinKind::Cross, where_clause) => {
+            (on_expr, where_clause, JoinKind::Inner, true)
+        }
         (None, false, kind @ (JoinKind::Inner | JoinKind::Cross), Some(join_condition)) => (
             join_condition,
             None,
@@ -17054,7 +17059,8 @@ enum OuterEqualitySeek<'a> {
 /// The two tables of `stmt`'s two-table join and the single-join lookup
 /// `codegen_join_select` compiles it to. The join condition is the `ON`
 /// clause, or for an inner or cross join written without a constraint the
-/// WHERE clause (`joined_by_where`, bd-w4pr1.13.16).
+/// WHERE clause (`joined_by_where`, bd-w4pr1.13.16). A CROSS JOIN fixes the
+/// order of its tables (`keeps_written_order`), as in stock.
 struct SingleJoinLookupSelect<'a> {
     left_table: &'a TableSchema,
     left_alias: Option<&'a str>,
@@ -17063,6 +17069,7 @@ struct SingleJoinLookupSelect<'a> {
     on_expr: &'a Expr,
     plan: SingleJoinLookupPlan<'a>,
     joined_by_where: bool,
+    keeps_written_order: bool,
 }
 
 fn single_join_lookup_select<'a>(
@@ -17103,7 +17110,9 @@ fn single_join_lookup_select<'a>(
     };
     let (on_expr, join_kind, joined_by_where) =
         match (&join.constraint, join.join_type.kind, where_clause.as_deref()) {
-            (Some(fsqlite_ast::JoinConstraint::On(on_expr)), kind, _) => (on_expr, kind, false),
+            (Some(fsqlite_ast::JoinConstraint::On(on_expr)), kind, _) => {
+                (on_expr, cross_join_as_inner(kind), false)
+            }
             (
                 None,
                 fsqlite_ast::JoinKind::Inner | fsqlite_ast::JoinKind::Cross,
@@ -17128,7 +17137,17 @@ fn single_join_lookup_select<'a>(
         on_expr,
         plan,
         joined_by_where,
+        keeps_written_order: join.join_type.kind == fsqlite_ast::JoinKind::Cross,
     })
+}
+
+/// A CROSS JOIN produces the rows of an inner join. All it adds is that its
+/// tables keep their written order, which its callers see to.
+const fn cross_join_as_inner(kind: fsqlite_ast::JoinKind) -> fsqlite_ast::JoinKind {
+    match kind {
+        fsqlite_ast::JoinKind::Cross => fsqlite_ast::JoinKind::Inner,
+        other => other,
+    }
 }
 
 /// bd-9gl3w: whether `codegen_join_select` seeks the inner rows of a two-table join.
@@ -17143,15 +17162,55 @@ pub fn join_select_uses_lookup(stmt: &SelectStatement, schema: &[TableSchema]) -
     single_join_lookup_select(stmt, schema).is_some()
 }
 
-/// bd-9nh8k, bd-3jyou: whether `codegen_join_select` runs an inner join as lookups in
-/// another order than written.
+/// The FROM clause of a join of base tables as the join codegen takes it.
+struct JoinSources<'a> {
+    left_table: &'a TableSchema,
+    left_alias: Option<&'a str>,
+    joins: Vec<JoinTableEntry<'a>>,
+}
+
+/// The [`JoinSources`] of `from`, or `None` for a FROM the join codegen does
+/// not take: a source that is not a table of `schema`, NATURAL or USING.
+fn join_sources<'a>(from: &'a FromClause, schema: &'a [TableSchema]) -> Option<JoinSources<'a>> {
+    let TableOrSubquery::Table { name, alias, .. } = &from.source else {
+        return None;
+    };
+    let left_table = find_table(schema, &name.name).ok()?;
+    let joins = from
+        .joins
+        .iter()
+        .map(|join| {
+            let TableOrSubquery::Table { name, alias, .. } = &join.table else {
+                return None;
+            };
+            let on = match &join.constraint {
+                _ if join.join_type.natural => return None,
+                Some(fsqlite_ast::JoinConstraint::Using(_)) => return None,
+                Some(fsqlite_ast::JoinConstraint::On(expr)) => Some(expr),
+                None => None,
+            };
+            let table = find_table(schema, &name.name).ok()?;
+            Some((table, alias.clone(), join.join_type.kind, on))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(JoinSources {
+        left_table,
+        left_alias: alias.as_deref(),
+        joins,
+    })
+}
+
+/// Whether `codegen_join_select` runs a join of three or more tables as a
+/// chain of lookups: one scan, or seek, of the driving table, and for each of
+/// its rows a rowid or index seek into every other table.
 ///
-/// That is a join of three or more tables (`FROM a, b, c WHERE ...`) whose
-/// written order has no all-lookup plan. Run in the written order, it is a
-/// nested loop over the cross product of its first tables when they share no
-/// equality.
+/// The chain runs in the written order when each table has a lookup from the
+/// tables before it (bd-w4pr1.38.4), and otherwise, for an inner join, in
+/// another order that gives it such a plan (bd-9nh8k, bd-3jyou). Run in the
+/// written order, a join whose first tables share no equality is a nested
+/// loop over their cross product.
 #[must_use]
-pub fn join_select_reorders_for_lookups(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
+pub fn join_select_is_lookup_chain(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
     let SelectCore::Select {
         from: Some(from),
         where_clause,
@@ -17160,43 +17219,18 @@ pub fn join_select_reorders_for_lookups(stmt: &SelectStatement, schema: &[TableS
     else {
         return false;
     };
-    let TableOrSubquery::Table {
-        name: left_name,
-        alias: left_alias,
-        ..
-    } = &from.source
+    let Some(JoinSources {
+        left_table,
+        left_alias,
+        joins,
+    }) = join_sources(from, schema)
     else {
         return false;
     };
-    let Ok(left_table) = find_table(schema, &left_name.name) else {
-        return false;
-    };
-    let mut join_tables: Vec<JoinTableEntry<'_>> = Vec::with_capacity(from.joins.len());
-    for join in &from.joins {
-        let TableOrSubquery::Table { name, alias, .. } = &join.table else {
-            return false;
-        };
-        let Ok(table) = find_table(schema, &name.name) else {
-            return false;
-        };
-        if join.join_type.natural || join.join_type.kind != fsqlite_ast::JoinKind::Inner {
-            return false;
-        }
-        let on = match &join.constraint {
-            Some(fsqlite_ast::JoinConstraint::On(expr)) => Some(expr),
-            Some(fsqlite_ast::JoinConstraint::Using(_)) => return false,
-            None => None,
-        };
-        join_tables.push((table, alias.clone(), join.join_type.kind, on));
-    }
-    reordered_inner_join(
-        stmt,
-        left_table,
-        left_alias.as_deref(),
-        &join_tables,
-        where_clause.as_deref(),
-    )
-    .is_some_and(|join| join.lookup_plan().is_some())
+    let where_clause = where_clause.as_deref();
+    resolve_multi_join_lookup_plan(left_table, left_alias, &joins, where_clause, false).is_some()
+        || reordered_inner_join(stmt, left_table, left_alias, &joins, where_clause)
+            .is_some_and(|join| join.lookup_plan().is_some())
 }
 
 /// bd-8c68u: whether `codegen_join_select` seeks the outer table of `stmt`.
@@ -17223,6 +17257,7 @@ pub fn join_select_seeks_outer_table(stmt: &SelectStatement, schema: &[TableSche
         on_expr,
         plan,
         joined_by_where,
+        keeps_written_order,
     }) = single_join_lookup_select(stmt, schema)
     else {
         return false;
@@ -17242,9 +17277,10 @@ pub fn join_select_seeks_outer_table(stmt: &SelectStatement, schema: &[TableSche
     }
     let where_clause = where_clause.as_deref();
     // Mirror codegen_join_select's choice of the driving table.
-    if !columns
-        .iter()
-        .any(|column| matches!(column, ResultColumn::Star))
+    if !keeps_written_order
+        && !columns
+            .iter()
+            .any(|column| matches!(column, ResultColumn::Star))
         && swapped_join_lookup_plan_avoiding_text_walk(
             &plan,
             left_table,
@@ -19088,7 +19124,7 @@ fn resolve_multi_join_eq_lookup<'a>(
 /// lookup (unique or non-unique) against an already-bound table.
 ///
 /// Restrictions (conservatively applied):
-/// - Every join must be INNER (or CROSS with WHERE) or a terminal LEFT JOIN.
+/// - Every join must be INNER, CROSS or a terminal LEFT JOIN.
 /// - Every join's ON clause (or WHERE clause for a constraintless INNER/CROSS
 ///   join) must contain at least one `col_a = col_b` conjunct joining the new
 ///   right table's rowid or indexed column to an already-bound table.
@@ -19144,7 +19180,7 @@ fn resolve_multi_join_lookup_plan<'a>(
         join_tables.iter().enumerate()
     {
         let normalized_kind = match (join_kind, on_expr) {
-            (JoinKind::Inner, _) | (JoinKind::Cross, None) => JoinKind::Inner,
+            (JoinKind::Inner | JoinKind::Cross, _) => JoinKind::Inner,
             (JoinKind::Left, Some(_)) if step_idx == last_index => JoinKind::Left,
             _ => return None,
         };
@@ -19993,6 +20029,7 @@ fn codegen_multi_join_lookup_select(
     let can_hoist_where = !plan
         .where_terms
         .iter()
+        .chain(plan.steps.iter().flat_map(|step| &step.on_residual))
         .any(|term| count_anon_placeholders(term) > 0);
     let mut where_at_table: Vec<Vec<&Expr>> = vec![Vec::new(); all_tables.len()];
     for &term in &plan.where_terms {
@@ -20002,6 +20039,22 @@ fn codegen_multi_join_lookup_select(
             last_table_index
         };
         where_at_table[bucket].push(term);
+    }
+    // An inner step's ON terms filter as WHERE terms do. One that reads only
+    // earlier tables (`JOIN t ON t.k = d.k AND d.x = 5`) decides their row
+    // before this step seeks, and can seek the driving table.
+    let mut on_residuals: Vec<Vec<&Expr>> = Vec::with_capacity(plan.steps.len());
+    for (i, step) in plan.steps.iter().enumerate() {
+        let mut kept = Vec::new();
+        for &term in &step.on_residual {
+            let bucket = expr_max_join_table_index(term, &all_tables);
+            if can_hoist_where && matches!(step.join_kind, JoinKind::Inner) && bucket <= i {
+                where_at_table[bucket].push(term);
+            } else {
+                kept.push(term);
+            }
+        }
+        on_residuals.push(kept);
     }
 
     // Determine for each step whether its table B-tree row must be fetched via
@@ -20181,10 +20234,26 @@ fn codegen_multi_join_lookup_select(
             (None, None, None)
         };
 
+    // Without a rowid range, a term that pins an indexed driver column (`WHERE
+    // c.region = 5`) seeks its rows, as the two-table lookup does
+    // (bd-w4pr1.38.4). Every column these terms read resolved to the driver
+    // alone when they were partitioned.
+    let driver_seek = if driver_rowid_range.is_none() {
+        resolve_outer_equality_seek_terms(
+            where_at_table[0].clone(),
+            left_table,
+            left_alias,
+            None,
+            None,
+        )
+    } else {
+        None
+    };
+
     // Single outer seek/rewind over the driver.
     let next_left_label = b.emit_label();
     let outer_advance_label = b.emit_label();
-    if let Some((range, _)) = driver_rowid_range
+    let driver_loop = if let Some((range, _)) = driver_rowid_range
         && let Some(bound) = range.lower
     {
         let seek_opcode = if bound.inclusive {
@@ -20200,9 +20269,10 @@ fn codegen_multi_join_lookup_select(
             P4::None,
             0,
         );
+        OuterLoop::Scan
     } else {
-        b.emit_jump_to_label(Opcode::Rewind, left_cursor, 0, done_label, P4::None, 0);
-    }
+        emit_outer_loop_start(b, driver_seek.as_ref(), left_cursor, done_label, None, None)
+    };
     b.resolve_label(next_left_label);
 
     if let Some((range, _)) = driver_rowid_range
@@ -20287,6 +20357,7 @@ fn codegen_multi_join_lookup_select(
     for (i, step) in plan.steps.iter().enumerate() {
         let right_cursor = (i + 1) as i32;
         let table_where_terms = &where_at_table[i + 1];
+        let on_residual = &on_residuals[i];
 
         let (MultiJoinStepAccess::Lookup(lookup), Some(probe_base)) =
             (&step.access, step_probe_bases[i])
@@ -20369,7 +20440,7 @@ fn codegen_multi_join_lookup_select(
                     );
                     emit_join_on_residual(
                         b,
-                        &step.on_residual,
+                        on_residual,
                         after_search_label,
                         &all_tables,
                         ctx,
@@ -20474,7 +20545,7 @@ fn codegen_multi_join_lookup_select(
                     }
                     emit_join_on_residual(
                         b,
-                        &step.on_residual,
+                        on_residual,
                         match_advance,
                         &all_tables,
                         ctx,
@@ -20589,7 +20660,7 @@ fn codegen_multi_join_lookup_select(
                 );
                 emit_join_on_residual(
                     b,
-                    &step.on_residual,
+                    on_residual,
                     current_advance,
                     &all_tables,
                     ctx,
@@ -20670,7 +20741,7 @@ fn codegen_multi_join_lookup_select(
                         0,
                     );
                 }
-                emit_join_on_residual(b, &step.on_residual, step_advance, &all_tables, ctx, None)?;
+                emit_join_on_residual(b, on_residual, step_advance, &all_tables, ctx, None)?;
                 for &term in table_where_terms {
                     let cond_reg = b.alloc_reg();
                     emit_join_expr(b, term, cond_reg, &all_tables, ctx, None)?;
@@ -20712,9 +20783,12 @@ fn codegen_multi_join_lookup_select(
     }
 
     b.resolve_label(outer_advance_label);
-    b.emit_jump_to_label(Opcode::Next, left_cursor, 0, next_left_label, P4::None, 0);
+    emit_outer_loop_advance(b, &driver_loop, left_cursor, next_left_label, done_label);
 
     b.resolve_label(done_label);
+    if let OuterLoop::IndexSeek { idx_cursor, .. } = driver_loop {
+        b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+    }
 
     if let Some(base) = accum_base {
         for (i, term) in aggregates.iter().enumerate() {
@@ -20823,9 +20897,8 @@ fn codegen_join_select(
     // (`FROM t, u WHERE u.a = t.a`) is joined by its WHERE clause, which is
     // then the whole join condition: the lookup is planned from it, and the
     // conjuncts the lookup does not consume are checked for every row it
-    // reaches, as ON residuals are. The tables keep their written order
-    // (stock never reorders a CROSS JOIN, and the parser does not tell a
-    // comma from one). This is the plan `join_select_uses_lookup` reports.
+    // reaches, as ON residuals are. The tables keep their written order.
+    // This is the plan `join_select_uses_lookup` reports.
     if let [(right_table, right_alias, JoinKind::Inner | JoinKind::Cross, None)] =
         join_tables.as_slice()
         && !from.joins[0].join_type.natural
@@ -20863,12 +20936,15 @@ fn codegen_join_select(
             left_alias,
             right_table,
             right_alias.as_deref(),
-            *join_kind,
+            cross_join_as_inner(*join_kind),
             *on_expr,
         )
     {
-        // `*` lists columns in cursor order, so it keeps the written order.
-        if !columns.iter().any(|column| matches!(column, ResultColumn::Star))
+        // `*` lists columns in cursor order, so it keeps the written order;
+        // so does a CROSS JOIN (bd-w4pr1.38.5).
+        let may_swap = *join_kind != JoinKind::Cross
+            && !columns.iter().any(|column| matches!(column, ResultColumn::Star));
+        if may_swap
             && let Some(swapped) = swapped_join_lookup_plan_avoiding_text_walk(
                 &plan,
                 left_table,
@@ -20892,7 +20968,7 @@ fn codegen_join_select(
                 &[],
             );
         }
-        if !columns.iter().any(|column| matches!(column, ResultColumn::Star))
+        if may_swap
             && let Some(on_expr) = *on_expr
             && let Some(swapped) = swapped_join_lookup_plan_driving_filtered_side(
                 &plan,

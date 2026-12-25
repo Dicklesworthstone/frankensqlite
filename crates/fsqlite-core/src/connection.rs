@@ -292,7 +292,7 @@ use fsqlite_vdbe::codegen::{
     SelectPlannerDirective, Stat1RowEstimates, TableSchema, bind_explicit_index, codegen_delete,
     codegen_insert,
     codegen_select, codegen_update, emit_backfill_column_read, emit_backfill_key_expr,
-    emit_scan_filter, join_select_reorders_for_lookups, join_select_seeks_outer_table,
+    emit_scan_filter, join_select_is_lookup_chain, join_select_seeks_outer_table,
     join_select_uses_lookup, parse_autoindex_ordinal, without_rowid_index_appended_pk,
     without_rowid_index_appended_pk_slots,
     without_rowid_pk_indices,
@@ -36186,7 +36186,7 @@ impl Connection {
             let schema = self.schema.borrow();
             select_limited_join_is_vdbe_eligible(select, &schema)
                 || select_where_joined_lookup_is_vdbe_eligible(select, &schema)
-                || select_reordered_inner_join_is_vdbe_eligible(select, &schema)
+                || select_join_chain_is_vdbe_eligible(select, &schema)
         }) && !self.select_join_reads_virtual_table(select)
     }
 
@@ -59492,23 +59492,9 @@ impl Connection {
                         || self.prefer_memdb_hash_join_dispatch(select))
                     && !self.select_grouped_inner_join_count_sum_is_vdbe_eligible(select)
                 {
-                    // Bead bd-bldc5.4.2 (T21): VDBE JOIN routing
-                    //
-                    // VDBE codegen for JOINs exists (codegen_join_select) and the
-                    // eligibility check is ready (select_join_is_vdbe_eligible).
-                    // Currently disabled because codegen produces incorrect results
-                    // for several JOIN shapes (NATURAL, CROSS, multi-table, complex
-                    // ON conditions). To enable:
-                    // 1. Run oracle conformance suite through codegen_join_select
-                    // 2. Fix failing cases in fsqlite-vdbe/src/codegen.rs
-                    // 3. Uncomment routing:
-                    //    if select_join_is_vdbe_eligible(select) {
-                    //        try compile_table_select → execute_table_program
-                    //    }
-                    // 4. Keep fallback for unsupported patterns (subquery sources)
-
-                    // Fallback path: eagerly rewrite IN subqueries.
-                    // Also handles derived tables even without explicit JOINs.
+                    // The materializing executor, for the joins and derived
+                    // tables `select_join_runs_in_vdbe` does not admit.
+                    // It takes no IN subqueries, so rewrite them first.
                     let rewritten = lean_future(|| self.rewrite_in_subqueries_select(select, params)).await?;
                     let native_join_dispatch =
                         self.can_execute_join_select_on_real_backend(rewritten.as_ref());
@@ -72200,8 +72186,10 @@ impl Connection {
                 && where_clause.is_some()
         };
         let joined_by_on = |join: &fsqlite_ast::JoinClause| {
-            matches!(join.join_type.kind, JoinKind::Inner | JoinKind::Left)
-                && matches!(&join.constraint, Some(JoinConstraint::On(on)) if vdbe_expr(on))
+            matches!(
+                join.join_type.kind,
+                JoinKind::Inner | JoinKind::Cross | JoinKind::Left
+            ) && matches!(&join.constraint, Some(JoinConstraint::On(on)) if vdbe_expr(on))
         };
         if !base_table(&from.source)
             || from.joins.iter().any(|join| {
@@ -72303,8 +72291,10 @@ impl Connection {
                 && where_clause.is_some()
         };
         let joined_by_on = |join: &fsqlite_ast::JoinClause| {
-            matches!(join.join_type.kind, JoinKind::Inner | JoinKind::Left)
-                && matches!(&join.constraint, Some(JoinConstraint::On(on)) if vdbe_expr(on))
+            matches!(
+                join.join_type.kind,
+                JoinKind::Inner | JoinKind::Cross | JoinKind::Left
+            ) && matches!(&join.constraint, Some(JoinConstraint::On(on)) if vdbe_expr(on))
         };
         if from.joins.iter().any(|join| {
             join.join_type.natural || !(joined_by_on(join) || joined_by_where(join))
@@ -162976,8 +162966,8 @@ fn select_where_joined_lookup_is_vdbe_eligible(
 }
 
 /// The shape test of the VDBE join lanes for a join that is `joined_by_where`
-/// (no constraint; inner or cross; a WHERE clause) or joined by ON (inner or
-/// left).
+/// (no constraint; inner or cross; a WHERE clause) or joined by ON (inner,
+/// cross or left).
 fn select_join_shape_is_vdbe_eligible_as(select: &SelectStatement, joined_by_where: bool) -> bool {
     let Some(from) = select_join_from_is_vdbe_eligible(select) else {
         return false;
@@ -162988,16 +162978,10 @@ fn select_join_shape_is_vdbe_eligible_as(select: &SelectStatement, joined_by_whe
     let [join] = from.joins.as_slice() else {
         return false;
     };
-    let kind_is_eligible = if joined_by_where {
-        matches!(
-            join.join_type.kind,
-            fsqlite_ast::JoinKind::Inner | fsqlite_ast::JoinKind::Cross
-        )
-    } else {
-        matches!(
-            join.join_type.kind,
-            fsqlite_ast::JoinKind::Inner | fsqlite_ast::JoinKind::Left
-        )
+    let kind_is_eligible = match join.join_type.kind {
+        fsqlite_ast::JoinKind::Inner | fsqlite_ast::JoinKind::Cross => true,
+        fsqlite_ast::JoinKind::Left => !joined_by_where,
+        fsqlite_ast::JoinKind::Right | fsqlite_ast::JoinKind::Full => false,
     };
     if !kind_is_eligible || join.join_type.natural {
         return false;
@@ -163019,47 +163003,46 @@ fn select_join_shape_is_vdbe_eligible_as(select: &SelectStatement, joined_by_whe
     }
 }
 
-/// bd-9nh8k, bd-3jyou: an inner join of three or more tables
-/// whose written order has no all-lookup plan but which the VDBE join codegen
-/// runs as a chain of lookups in another order, as stock would
-/// ([`join_select_reorders_for_lookups`]). The materializing executor joins
-/// the tables pairwise in the written order, so first tables that share no
+/// bd-9nh8k, bd-3jyou, bd-w4pr1.38.4: a join of three or more tables that the
+/// VDBE join codegen runs as a chain of lookups, in the written order or in
+/// another one, as stock would ([`join_select_is_lookup_chain`]). The
+/// materializing executor joins the tables pairwise, building every joined
+/// row of each step (`FROM t JOIN p ON p.id = t.pid JOIN d ON d.id = t.did`
+/// cost 40 times stock's instructions), and first tables that share no
 /// equality multiply into a cross product (select5.test of the sqllogictest
-/// corpus: a 15-table join stock answers in 4.8 MB grew past 6 GiB). Only
-/// comma joins keep the existing LIMIT path. Changing which rows are seen
-/// first can change an unordered LIMIT or the choice among ORDER BY ties.
-fn select_reordered_inner_join_is_vdbe_eligible(
-    select: &SelectStatement,
-    schema: &[TableSchema],
-) -> bool {
+/// corpus: a 15-table join stock answers in 4.8 MB grew past 6 GiB).
+///
+/// The codegen takes no other order for ON joins with a LIMIT: changing which
+/// rows are seen first can change an unordered LIMIT or the choice among
+/// ORDER BY ties.
+fn select_join_chain_is_vdbe_eligible(select: &SelectStatement, schema: &[TableSchema]) -> bool {
+    use fsqlite_ast::{JoinConstraint, JoinKind};
+
     let Some(from) = select_join_from_is_vdbe_eligible(select) else {
         return false;
     };
     from.joins.len() >= 2
         && from.joins.iter().all(|join| {
-            join.join_type.kind == fsqlite_ast::JoinKind::Inner
-                && !join.join_type.natural
+            !join.join_type.natural
                 && matches!(&join.table, TableOrSubquery::Table { .. })
                 && !table_or_subquery_in_attached_schema(&join.table)
-                && match &join.constraint {
-                    None => true,
-                    Some(fsqlite_ast::JoinConstraint::On(expr)) => {
-                        select.limit.is_none()
-                            && !expr_has_any_subquery(expr)
-                            && join_expr_is_vdbe_eligible(expr)
-                    }
-                    Some(fsqlite_ast::JoinConstraint::Using(_)) => false,
+                && match (join.join_type.kind, &join.constraint) {
+                    (JoinKind::Inner | JoinKind::Cross, None) => true,
+                    (
+                        JoinKind::Inner | JoinKind::Cross | JoinKind::Left,
+                        Some(JoinConstraint::On(expr)),
+                    ) => !expr_has_any_subquery(expr) && join_expr_is_vdbe_eligible(expr),
+                    _ => false,
                 }
         })
         && select.limit.as_ref().is_none_or(|clause| {
-            (select.order_by.is_empty() || !join_keyset_limit_pushdown_candidate(select))
-                && !expr_has_any_subquery(&clause.limit)
+            !expr_has_any_subquery(&clause.limit)
                 && clause
                     .offset
                     .as_ref()
                     .is_none_or(|offset| !expr_has_any_subquery(offset))
         })
-        && join_select_reorders_for_lookups(select, schema)
+        && join_select_is_lookup_chain(select, schema)
 }
 
 /// The checks every VDBE join lane makes of a join SELECT apart from its
@@ -384695,7 +384678,7 @@ mod join_projection_prune_tests {
         format!("body {id} ").repeat(BODY_BYTES / 8)
     }
 
-    /// Statements the generic fallback runs (three sources or a subquery
+    /// Statements the generic fallback can run (three sources or a subquery
     /// source), whether `big.body` must survive: it is named, or `*` expands
     /// it. `rowid` alone does not keep it (the rowid alias is kept). And the
     /// `big` rowid the WHERE pins, if any: the fallback then reads that row of
@@ -384805,6 +384788,23 @@ mod join_projection_prune_tests {
                         .execute_group_by_join_select(&cx, &select, None, None)
                         .await
                         .unwrap();
+                    assert_eq!(values_of(&fallback), stock_rows(&stock, sql, []), "{sql}");
+                    profile = *conn.join_materialization_profile.borrow();
+                } else if pinned_big_rowid.is_some() {
+                    // A chain of lookups whose WHERE pins its first table is
+                    // compiled since bd-w4pr1.38.4 and seeks that one row, so
+                    // the fallback is asked directly here too.
+                    assert_eq!(profile.generic_route_hits, 0, "{sql}: {profile:?}");
+                    assert_eq!(profile.generic_source_rows, 0, "{sql}: {profile:?}");
+
+                    let super::Statement::Select(select) =
+                        super::parse_single_statement(sql).unwrap()
+                    else {
+                        panic!("expected SELECT");
+                    };
+                    conn.join_materialization_profile
+                        .replace(Default::default());
+                    let fallback = conn.execute_join_select(&select, None).await.unwrap();
                     assert_eq!(values_of(&fallback), stock_rows(&stock, sql, []), "{sql}");
                     profile = *conn.join_materialization_profile.borrow();
                 }

@@ -5,14 +5,14 @@ expression: three_way_ordered
 case: multi_join_three_way_ordered
 sql: SELECT docs.id, categories.name, events.score FROM docs JOIN categories ON docs.category_id = categories.id JOIN events ON events.category_id = categories.id WHERE docs.category_id = 7 ORDER BY events.score DESC
 status: ok
-registers: 17
+registers: 22
 bind_parameters: 0
 requires_attached_memdb: false
 requires_version_store: false
 
 addr  opcode           p1    p2    p3    p4                 p5
 ----  ---------------  ----  ----  ----  -----------------  --
-0     Init             0     47    0                        0 
+0     Init             0     57    0                        0 
 1     Transaction      0     0     0                        0 
 2     OpenRead         0     2     0     (tbl)docs          0 
 3     OpenRead         1     3     0     (tbl)categories    0 
@@ -20,42 +20,52 @@ addr  opcode           p1    p2    p3    p4                 p5
 5     OpenRead         3     13    0     (idx)idx_events_category  0 
 6     SorterOpen       4     1     0     (str)-             0 
 7     Int64            0     11    0     (i64)-9223372036854775808  0 
-8     Rewind           0     34    0                        0 
-9     Column           0     1     13                       0 
-10    Integer          7     14    0                        0 
-11    Eq               14    12    13    (coll)BINARY       99
-12    IfNot            12    33    1                        0 
-13    Column           0     1     9                        0 
-14    SeekRowid        1     33    9                        0 
-15    Rowid            1     10    0                        0 
-16    IsNull           10    33    0                        0 
-17    MakeRecord       10    2     15                       0 
-18    SeekGE           3     33    15                       0 
-19    Column           3     0     16                       0 
-20    Ne               10    33    16                       0 
-21    IdxRowid         3     17    0                        0 
-22    SeekRowid        2     32    17                       0 
-23    Rowid            0     1     0                        0 
-24    Column           1     1     2                        0 
-25    Column           2     2     3                        0 
-26    Column           2     2     4                        0 
-27    SCopy            1     5     0                        0 
-28    SCopy            2     6     0                        0 
-29    SCopy            3     7     0                        0 
-30    MakeRecord       4     4     8                        0 
-31    SorterInsert     4     8     0                        0 
-32    Next             3     19    0                        0 
-33    Next             0     9     0                        0 
-34    SorterSort       4     41    0                        0 
-35    SorterData       4     4     0                        0 
-36    Column           4     1     1                        0 
-37    Column           4     2     2                        0 
-38    Column           4     3     3                        0 
-39    ResultRow        1     3     0                        0 
-40    SorterNext       4     35    0                        0 
-41    Close            4     0     0                        0 
-42    Close            3     0     0                        0 
-43    Close            1     0     0                        0 
-44    Close            2     0     0                        0 
-45    Close            0     0     0                        0 
-46    Halt             0     0     0                        0
+8     Integer          7     12    0                        0 
+9     IsNull           12    43    0                        0 
+10    Int64            0     13    0     (i64)-9223372036854775808  0 
+11    MakeRecord       12    2     14                       0 
+12    OpenRead         16384  10    0     (idx)idx_docs_category  0 
+13    SeekGE           16384  43    14                       0 
+14    Column           16384  0     15                       0 
+15    Ne               12    43    15                       16
+16    IdxRowid         16384  16    0                        0 
+17    SeekRowid        0     42    16                       0 
+18    Column           0     1     18                       0 
+19    Integer          7     19    0                        0 
+20    Eq               19    17    18    (coll)BINARY       99
+21    IfNot            17    42    1                        0 
+22    Column           0     1     9                        0 
+23    SeekRowid        1     42    9                        0 
+24    Rowid            1     10    0                        0 
+25    IsNull           10    42    0                        0 
+26    MakeRecord       10    2     20                       0 
+27    SeekGE           3     42    20                       0 
+28    Column           3     0     21                       0 
+29    Ne               10    42    21                       0 
+30    IdxRowid         3     22    0                        0 
+31    SeekRowid        2     41    22                       0 
+32    Rowid            0     1     0                        0 
+33    Column           1     1     2                        0 
+34    Column           2     2     3                        0 
+35    Column           2     2     4                        0 
+36    SCopy            1     5     0                        0 
+37    SCopy            2     6     0                        0 
+38    SCopy            3     7     0                        0 
+39    MakeRecord       4     4     8                        0 
+40    SorterInsert     4     8     0                        0 
+41    Next             3     28    0                        0 
+42    Next             16384  14    0                        0 
+43    Close            16384  0     0                        0 
+44    SorterSort       4     51    0                        0 
+45    SorterData       4     4     0                        0 
+46    Column           4     1     1                        0 
+47    Column           4     2     2                        0 
+48    Column           4     3     3                        0 
+49    ResultRow        1     3     0                        0 
+50    SorterNext       4     45    0                        0 
+51    Close            4     0     0                        0 
+52    Close            3     0     0                        0 
+53    Close            1     0     0                        0 
+54    Close            2     0     0                        0 
+55    Close            0     0     0                        0 
+56    Halt             0     0     0                        0
