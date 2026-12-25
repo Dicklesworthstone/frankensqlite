@@ -116911,8 +116911,15 @@ impl Connection {
             // commit model. The pager's physical commit takes its own
             // `PagerInner` mutex and never reaches back into
             // `concurrent_registry`, and the commit-clock helpers lock only
-            // `active_commit_seqs`, so holding the registry guard across them is
-            // free of lock-order inversion.
+            // `active_commit_seqs`.
+            //
+            // bd-qmhlu: the physical commit can still wait for the WAL write
+            // lock under this guard, and a connection of this process that
+            // owns that lock needs the guard for its own COMMIT. A
+            // non-schema-changing commit lets go of the guard for the wait; a
+            // schema change keeps it, so the pager refuses after a few short
+            // retries (`FLUSH_LOCAL_TRANSACTION_REFUSAL_RETRIES`) and the
+            // rest of busy_timeout is waited out without the guard.
             // bd-4iaoi: a serialized (non-CONCURRENT) write commit also holds
             // the registry guard, from before its physical commit until it has
             // bumped the write generation and published any new schema cookie.

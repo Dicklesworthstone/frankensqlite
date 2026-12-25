@@ -358,6 +358,136 @@ fn retried_create_index_persists_verbatim_sql_and_leaves_no_residue() {
     });
 }
 
+/// bd-qmhlu: a schema change holds the commit registry guard while its commit
+/// waits for the write lock, and the owner of that lock needs the guard for
+/// its own COMMIT. The wait must let go of the guard: the owner commits at
+/// once, and the schema change then goes through on the owner's rows.
+#[test]
+fn a_waiting_schema_change_does_not_block_the_lock_owners_commit() {
+    const HOLD: Duration = Duration::from_millis(400);
+    // The statements of the waiting connection, and whether they run inside a
+    // transaction the application opened.
+    const FORMS: &[(&[&str], bool)] = &[
+        (&["CREATE TABLE c(x)"], false),
+        (&["CREATE INDEX a_x ON a(x)"], false),
+        (&["BEGIN", "CREATE TABLE c(x)", "COMMIT"], true),
+        (&["BEGIN", "CREATE INDEX a_x ON a(x)", "COMMIT"], true),
+        (&["BEGIN CONCURRENT", "CREATE INDEX a_x ON a(x)", "COMMIT"], true),
+    ];
+
+    for &(statements, explicit) in FORMS {
+        let label = statements.join("; ");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("qmhlu.db");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(&path).await.expect("open seed");
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE a(x); INSERT INTO a VALUES (1), (2);",
+            )
+            .await
+            .expect("seed");
+            conn.close().await.expect("close seed");
+        });
+
+        let lock_held = Arc::new(std::sync::Barrier::new(2));
+        let owner = {
+            let path = path.clone();
+            let lock_held = Arc::clone(&lock_held);
+            let commit_took = Arc::new(Mutex::new(Duration::ZERO));
+            std::thread::spawn(move || {
+                let out = Arc::clone(&commit_took);
+                asupersync::test_utils::run_test(move || async move {
+                    let conn = Connection::open(&path).await.expect("open owner");
+                    conn.execute(&format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MS}"))
+                        .await
+                        .expect("busy_timeout");
+                    conn.execute("BEGIN IMMEDIATE").await.expect("take the write lock");
+                    conn.execute("INSERT INTO a VALUES (3)").await.expect("owner insert");
+                    lock_held.wait();
+                    std::thread::sleep(HOLD);
+                    let started = Instant::now();
+                    conn.execute("COMMIT").await.expect("owner COMMIT");
+                    *out.lock().unwrap() = started.elapsed();
+                    conn.close().await.expect("close owner");
+                });
+                *commit_took.lock().unwrap()
+            })
+        };
+
+        let waiter = Arc::new(Mutex::new((Duration::ZERO, Ok(()))));
+        {
+            let path = path.clone();
+            let waiter = Arc::clone(&waiter);
+            let lock_held = Arc::clone(&lock_held);
+            asupersync::test_utils::run_test(move || async move {
+                let conn = Connection::open(&path).await.expect("open waiter");
+                conn.execute(&format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MS}"))
+                    .await
+                    .expect("busy_timeout");
+                lock_held.wait();
+                let started = Instant::now();
+                let mut result = Ok(());
+                for sql in statements {
+                    if let Err(error) = conn.execute(sql).await {
+                        result = Err((*sql, error));
+                        break;
+                    }
+                }
+                let took = started.elapsed();
+                // An application's own transaction may lose to the owner's
+                // rows (first committer wins). It ends there, and the same
+                // statements then run without a wait.
+                let result = match result {
+                    Err((_, error)) if explicit && error.is_transient() => {
+                        let _ = conn.execute("ROLLBACK").await;
+                        let mut again = Ok(());
+                        for sql in statements {
+                            if let Err(error) = conn.execute(sql).await {
+                                again = Err(format!("second run of {sql}: {error}"));
+                                break;
+                            }
+                        }
+                        again
+                    }
+                    Err((sql, error)) => Err(format!("{sql}: {error}")),
+                    Ok(()) => Ok(()),
+                };
+                *waiter.lock().unwrap() = (took, result);
+                conn.close().await.expect("close waiter");
+            });
+        }
+
+        let owner_commit = owner.join().expect("owner thread");
+        let (waited, result) = waiter.lock().unwrap().clone();
+        println!("{label}: owner's COMMIT {owner_commit:?}, waiter {waited:?} {result:?}");
+        assert!(
+            waited >= HOLD / 2,
+            "{label}: the schema change ended after {waited:?}, so it never met the held lock"
+        );
+        assert!(
+            owner_commit < Duration::from_millis(BUSY_TIMEOUT_MS / 2),
+            "{label}: the lock owner's COMMIT took {owner_commit:?} behind a waiting schema change"
+        );
+        assert_eq!(result, Ok(()), "{label}: the schema change must go through");
+
+        let stock = rusqlite::Connection::open(&path).expect("open with stock");
+        let verdict: String = stock
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity_check");
+        assert_eq!(verdict, "ok", "{label}");
+        let source = if label.contains("INDEX") {
+            "a INDEXED BY a_x WHERE x > 0"
+        } else {
+            "a, (SELECT count(*) FROM c)"
+        };
+        let rows: i64 = stock
+            .query_row(&format!("SELECT count(*) FROM {source}"), [], |row| row.get(0))
+            .expect("read through the new schema");
+        assert_eq!(rows, 3, "{label}: the owner's row is missing");
+    }
+}
+
 #[test]
 #[ignore = "bd-orwh0 characterisation probe; prints the whole table, run explicitly"]
 fn statement_shape_busy_table() {
